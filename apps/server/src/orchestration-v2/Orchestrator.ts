@@ -5016,13 +5016,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (command.type === "thread.settle") {
       const projection = yield* loadProjectionForCommand(
         command,
-        ["runs", "runtimeRequests", "turnItems"],
+      const projection = yield* loadProjectionForCommand(
+        command,
+        ["runs", "runtimeRequests", "providerThreads", "turnItems"],
         {
           turnItemTypes:
             command.expectedLatestRunId === undefined
-              ? ["secret_request"]
-              : ["secret_request", "email_request"],
-          turnItemStatuses: ["waiting"],
+              ? ["secret_request", "command_execution", "dynamic_tool", "subagent"]
+              : [
+                  "secret_request",
+                  "email_request",
+                  "command_execution",
+                  "dynamic_tool",
+                  "subagent",
+                ],
+          turnItemStatuses: ["pending", "running", "waiting"],
         },
       );
       if (
@@ -5082,14 +5090,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const blockingRequestExists = pendingRequests.some(
         (request) => request.kind !== "user_input" || request.responseCapability.type !== "message",
       );
+      const pendingInteractiveItemExists = projection.turnItems.some(
+        (item) => item.type === "secret_request" || item.type === "email_request",
+      );
+      // Settling detaches the provider session, which ends the work running inside it. Hold for
+      // the work auto-settle waits on. Delegated tasks run in their own thread and survive.
+      const awaitedSessionWorkExists =
+        !runningRunExists &&
+        backgroundWorkHoldsCompletion(
+          derivePendingBackgroundWork({
+            latestRun: projection.runs.findLast((run) => run.status !== "queued"),
+            providerThreads: projection.providerThreads,
+            turnItems: projection.turnItems.filter(
+              (item) => item.type !== "subagent" || item.origin !== "app_owned",
+            ),
+            activeProviderThreadId: projection.thread.activeProviderThreadId,
+            runs: projection.runs,
+          }),
+        );
       const blocker =
-        blockingRequestExists || projection.turnItems.length > 0
+        blockingRequestExists || pendingInteractiveItemExists
           ? "is waiting on an approval or question. Answer it before settling."
           : runningRunExists
             ? "is still running. Stop it before settling."
             : queuedMessageExists
               ? "has a queued message. Send it or remove it from the queue before settling."
-              : null;
+              : awaitedSessionWorkExists
+                ? "is still running background agents or commands, and settling would end them. Wait for them to finish, or press Stop, then settle."
+                : null;
       if (blocker !== null) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
