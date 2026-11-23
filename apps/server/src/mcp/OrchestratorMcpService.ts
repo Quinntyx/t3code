@@ -3288,11 +3288,7 @@ const make = Effect.gen(function* () {
         (view === "human_messages"
           ? DEFAULT_HUMAN_MESSAGE_MAX_CHARS
           : DEFAULT_THREAD_ITEM_MAX_CHARS);
-      // Client callers (the CLI) page forward from a cursorless read.
-      const newestFirst =
-        input.beforePosition !== undefined ||
-        (input.afterPosition === undefined &&
-          (scope.thread !== undefined || scope.client?.linked === true));
+      const newestFirst = input.beforePosition !== undefined || input.afterPosition === undefined;
       const timeline = yield* threadManagement
         .getTimelinePage(threadId, {
           ...(input.afterPosition === undefined ? {} : { afterPosition: input.afterPosition }),
