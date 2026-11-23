@@ -764,6 +764,9 @@ export const layer: Layer.Layer<
                   occurredAt,
                   ...(failingModel === null ? {} : { usageLimitFallbackModel: failingModel }),
                   payload: makeProviderFailureTurnItem({
+                    ...(input.event.failureItemId === undefined
+                      ? {}
+                      : { id: input.event.failureItemId }),
                     driver: input.event.driver,
                     threadId: input.threadId,
                     runId: input.runId ?? null,
