@@ -55,6 +55,7 @@ import { offHeadPullRequestCheckoutToast } from "./pullRequestCheckoutToast";
 import {
   checkoutFailureDescription,
   appendHandoff,
+  mergeHeadPin,
   readableFailure,
   resolvePullRequestMergeMethod,
 } from "./pullRequestDetail.logic";
@@ -256,12 +257,17 @@ const actionFailureHints = (term: ChangeRequestTermKind): Record<PullRequestActi
 export function usePullRequestActionRunner({
   environmentId,
   reference,
+  headSha,
   terminology,
   onSuccess,
+  onFailure,
   resolveMergeMethod,
 }: {
   environmentId: EnvironmentId;
   reference: PullRequestRef | null;
+  /** The head on screen, which a merge is pinned to. */
+  headSha?: string | undefined;
+  onFailure?: (action: PullRequestAction) => void;
   terminology: ChangeRequestTerminology;
   onSuccess?: (action: PullRequestAction, reply: PullRequestSummary | undefined) => void;
   /** Resolve repository settings on click to avoid per-row reads. */
@@ -296,6 +302,7 @@ export function usePullRequestActionRunner({
       input: {
         ...reference,
         action,
+        ...mergeHeadPin(action, headSha),
         ...(method ? { mergeMethod: method } : resolveMergeMethod ? { resolveMergeMethod } : {}),
       },
     });
@@ -310,6 +317,7 @@ export function usePullRequestActionRunner({
           actionFailureHints(changeRequestTermKind(terminology))[action],
         ),
       });
+      onFailure?.(action);
       return;
     }
     toastManager.add({

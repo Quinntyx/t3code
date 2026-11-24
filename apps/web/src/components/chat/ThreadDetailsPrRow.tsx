@@ -157,14 +157,19 @@ export function ThreadDetailsPrRow({
     checks: detail?.checks ?? [],
   });
 
+  const [armedMergeHead, setArmedMergeHead] = useState<string>();
   const { actionPending, pendingAction, perform } = usePullRequestActionRunner({
     environmentId,
     reference,
+    // The row shows no diff, so a merge lands the head it had when the confirmation opened.
+    headSha: armedMergeHead ?? detail?.headSha,
     terminology,
     onSuccess: () => {
       checksQuery.refresh();
       onActed?.();
     },
+    // A refused merge usually means the row is stale, so show what the host has now.
+    onFailure: () => detailQuery.refresh(),
   });
   const { handoff, startHandoff } = usePullRequestHandoffs({ environmentId, detail });
   const lastSelectedMergeMethod = useUiStateStore((state) => state.pullRequestMergeMethod);
@@ -441,7 +446,14 @@ export function ThreadDetailsPrRow({
                     method: mergeMethodKey,
                   },
                 ),
+<<<<<<< HEAD
                 onClick: () => void perform("merge", selectedMergeMethod),
+=======
+                onClick: () => {
+                  setArmedMergeHead(detail?.headSha);
+                  setConfirmingMerge(true);
+                },
+>>>>>>> 78cffe29ec (fix: a merge or review stays on the commit you opened the pull request on (#41761))
               }
             : null;
 
@@ -549,7 +561,9 @@ export function ThreadDetailsPrRow({
                       tone={trailingAction.destructive ? "destructive" : "primary"}
                       disabled={actionPending || handoff !== null}
                       {...(rowAction === "merge"
-                        ? inlineConfirm.props("merge", trailingAction.onClick)
+                        ? inlineConfirm.props("merge", trailingAction.onClick, () =>
+                            setArmedMergeHead(detail?.headSha),
+                          )
                         : { onClick: trailingAction.onClick })}
                     />
                   }
