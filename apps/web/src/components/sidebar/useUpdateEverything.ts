@@ -110,6 +110,7 @@ export function useUpdateEverything(
       servers.length > 0 ||
       providers.hasUpdates ||
       (localUpdateVersion !== null && providers.machines.length > 0),
+    machines,
     ...view,
     restarts,
     run: async ({
