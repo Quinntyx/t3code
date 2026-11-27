@@ -47,9 +47,16 @@ const makeHarness = Effect.fn(function* (options: {
   readonly history?: string;
   readonly opening?: Deferred.Deferred<void>;
   readonly shell?: string | null;
+  readonly trigger?: "setup" | "settle";
 }) {
   const listeners = new Set<(event: TerminalEvent) => Effect.Effect<void>>();
   const opens: TerminalOpenInput[] = [];
+<<<<<<< HEAD
+=======
+  const closed: Array<string | undefined> = [];
+  const openedSessions: TerminalSessionSnapshot[] = [];
+  let session = options.previousSession;
+>>>>>>> c042549955 (fix(server): a successful settle script's terminal no longer stays open in the worktree (#44351))
   const writes = yield* Queue.unbounded<string>();
   const outputLines = yield* Queue.unbounded<string>();
   const terminals = Layer.mock(TerminalManager.TerminalManager)({
@@ -72,6 +79,21 @@ const makeHarness = Effect.fn(function* (options: {
         return () => listeners.delete(listener);
       }),
     write: (input) => Queue.offer(writes, input.data).pipe(Effect.asVoid),
+<<<<<<< HEAD
+=======
+    close: (input) =>
+      Effect.sync(() => {
+        closed.push(input.terminalId);
+        session = undefined;
+      }).pipe(
+        Effect.andThen(
+          Effect.forEach([...listeners], (listener) => listener({ ...event, type: "closed" }), {
+            discard: true,
+          }),
+        ),
+      ),
+    // As if a prompt hook were still running: the idle check keeps the shell.
+>>>>>>> c042549955 (fix(server): a successful settle script's terminal no longer stays open in the worktree (#44351))
     closeIdle: () => Effect.void,
     closeOnSettle: () => Effect.void,
   });
@@ -91,6 +113,7 @@ const makeHarness = Effect.fn(function* (options: {
   const start = runner.runForThread({
     threadId,
     worktreePath: "/repo/.t3/worktrees/feature",
+    ...(options.trigger ? { trigger: options.trigger } : {}),
     observeCompletion: { onOutputLine: (line) => Queue.offer(outputLines, line) },
     project: {
       id: ProjectId.make("project-1"),
@@ -102,13 +125,18 @@ const makeHarness = Effect.fn(function* (options: {
           command: options.command ?? "vp i",
           icon: "configure",
           runOnWorktreeCreate: true,
+          ...(options.trigger === "settle" ? { runOnSettle: true } : {}),
         },
       ],
     },
   });
   const emit = (terminalEvent: TerminalEvent) =>
     Effect.forEach([...listeners], (listener) => listener(terminalEvent), { discard: true });
+<<<<<<< HEAD
   return { start, listeners, writes, outputLines, emit, opens };
+=======
+  return { start, listeners, writes, outputLines, emit, openedSessions, opens, closed };
+>>>>>>> c042549955 (fix(server): a successful settle script's terminal no longer stays open in the worktree (#44351))
 });
 
 const setup = Effect.fn(function* (
@@ -116,6 +144,7 @@ const setup = Effect.fn(function* (
     readonly command?: string;
     readonly history?: string;
     readonly shell?: string | null;
+    readonly trigger?: "setup" | "settle";
   } = {},
 ) {
   const harness = yield* makeHarness(options);
@@ -182,6 +211,22 @@ describe("ProjectSetupScriptRunner", () => {
       yield* emit({ ...event, type: "activity", hasRunningSubprocess: false, label: "zsh" });
       yield* emit({ ...event, type: "output", data: "\r\n% \x1b[?2004h" });
       expect(yield* Queue.take(writes)).toContain("vp i");
+    }),
+  );
+
+  it.effect("closes a successful settle shell even while its prompt is still busy", () =>
+    Effect.gen(function* () {
+      const { result, completion, writes, emit, closed } = yield* setup({ trigger: "settle" });
+      if (result.status !== "started") return yield* Effect.die("settle did not start");
+      const settleEvent = { ...event, terminalId: result.terminalId };
+      yield* emit({ ...settleEvent, type: "output", data: "% \x1b[?2004h" });
+      const sentinel = (yield* Queue.take(writes)).match(/__T3_SETUP_DONE___[a-f0-9]+:/)?.[0];
+      // No prompt follows: the prompt hook is still running when the wait for it ends.
+      yield* emit({ ...settleEvent, type: "output", data: `\r\n${sentinel}0\r\n` });
+      const done = yield* completion.pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      expect(yield* Fiber.join(done)).toMatchObject({ exitCode: 0 });
+      expect(closed).toEqual([result.terminalId]);
     }),
   );
 
