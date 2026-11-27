@@ -661,17 +661,44 @@ export const OpenCodeDriver: ProviderDriver<
         makePendingOpenCodeProvider(settings.provider).pipe(Effect.map(stampIdentity)),
       checkProvider,
       checkUsageLimits,
-      enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
-        resolveMaintenance().pipe(
-          Effect.flatMap((maintenanceCapabilities) =>
-            enrichProviderSnapshotWithVersionAdvisory(snapshot, maintenanceCapabilities, {
-              enableProviderUpdateChecks: settings.enableProviderUpdateChecks,
-            }),
+      recoverUsageOnInterval: true,
+      enrichSnapshot: ({ settings, snapshot, publishSnapshot }) => {
+        let enriched = snapshot;
+        let catalog: ReadonlyArray<OpenCode2Model> | undefined;
+        // Each publication replaces the whole snapshot, so both sources publish their combination.
+        const publishing = Semaphore.makeUnsafe(1);
+        const publish = publishing.withPermit(
+          Effect.suspend(() =>
+            publishSnapshot(
+              catalog === undefined
+                ? enriched
+                : withOpenCode2Catalog(enriched, effectiveConfig, catalog),
+            ),
           ),
-          Effect.provideService(HttpClient.HttpClient, httpClient),
-          Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, latestVersions),
-          Effect.flatMap((enrichedSnapshot) => publishSnapshot(enrichedSnapshot)),
-        ),
+        );
+        return Effect.all(
+          [
+            resolveMaintenance().pipe(
+              Effect.flatMap((maintenanceCapabilities) =>
+                enrichProviderSnapshotWithVersionAdvisory(snapshot, maintenanceCapabilities, {
+                  enableProviderUpdateChecks: settings.enableProviderUpdateChecks,
+                }),
+              ),
+              Effect.provideService(HttpClient.HttpClient, httpClient),
+              Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, latestVersions),
+              Effect.flatMap((enrichedSnapshot) => {
+                enriched = enrichedSnapshot;
+                return publish;
+              }),
+            ),
+            Stream.runForEach(catalogWatch.changes, (listed) => {
+              catalog = listed;
+              return publish;
+            }),
+          ],
+          { concurrency: "unbounded", discard: true },
+        );
+      },
     }).pipe(
       Effect.mapError(
         (cause) =>
