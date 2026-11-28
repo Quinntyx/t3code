@@ -1,26 +1,34 @@
+import type { ThreadRepositorySection } from "@t3tools/client-runtime/state/thread-repositories";
+import { changeRequestTermKind } from "../../../lib/changeRequestTerm";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { useGT } from "gt-react-native";
 import { useEffect } from "react";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { RefreshControl } from "../../../components/ui/RefreshControl";
+import { NativeScrollView } from "../../../native/NativeScrollViewMarker";
 
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppBar } from "../../../components/ui/AppBar";
-import { AppText as Text } from "../../../components/ui/AppText";
 import { ListRow } from "../../../components/ui/ListRow";
 import { ListSection } from "../../../components/ui/ListSection";
 import { groupedListInsets } from "../../../components/ui/listMetrics";
-import { RefreshControl } from "../../../components/ui/RefreshControl";
 import { ScreenContent } from "../../../components/ui/ScreenContent";
 import { SheetPane } from "../../../components/ui/SheetPane";
-import { changeRequestTermKind } from "../../../lib/changeRequestTerm";
-import { NativeScrollView } from "../../../native/NativeScrollViewMarker";
-import { LinkedPullRequestRow, linkedPullRequestKey } from "../LinkedPullRequestList";
+import { AppText as Text } from "../../../components/ui/AppText";
+import {
+  gitRepositoryTargetFromRoute,
+  type GitRepositoryRouteParams,
+} from "../../../state/thread-git-target";
 import { menuItemIconName } from "./gitSheetComponents";
+import { ThreadRepositoryRows } from "./ThreadRepositoryRows";
+import { LinkedPullRequestRow, linkedPullRequestKey } from "../LinkedPullRequestList";
 import { useGitOverview } from "./useGitOverview";
 
-type GitOverviewSheetProps = StaticScreenProps<{
-  readonly environmentId: string;
-  readonly threadId: string;
-}> & {
+type GitOverviewSheetProps = StaticScreenProps<
+  {
+    readonly environmentId: string;
+    readonly threadId: string;
+  } & GitRepositoryRouteParams
+> & {
   readonly presentation?: "sheet" | "inspector";
 };
 
@@ -42,9 +50,15 @@ function GitOverviewSheetContent(props: GitOverviewSheetProps) {
   const insets = useSafeAreaInsets();
   const presentation = props.presentation ?? "sheet";
   const isInspector = presentation === "inspector";
-  const { environmentId, threadId } = props.route.params;
-  const git = useGitOverview({ environmentId, threadId, presentation });
-  const { busy, isRepo, behindCount } = git;
+  const git = useGitOverview({
+    environmentId: props.route.params.environmentId,
+    threadId: props.route.params.threadId,
+    presentation,
+    repository: gitRepositoryTargetFromRoute(props.route.params),
+  });
+  const { linkedPrActions } = git;
+
+  const openRepository = (section: ThreadRepositorySection) => git.openRepository(section);
 
   const content = (
     <NativeScrollView
@@ -62,83 +76,113 @@ function GitOverviewSheetContent(props: GitOverviewSheetProps) {
         <RefreshControl refreshing={git.isRefreshing} onRefresh={() => void git.refresh()} />
       }
     >
-      <ListSection>
-        {git.menuItems.map(({ item, disabledReason, statusDetail }) => (
-          <ListRow
-            key={`${item.id}-${item.label}`}
-            icon={menuItemIconName(item.icon)}
-            label={item.label}
-            description={disabledReason ?? statusDetail}
-            disabled={item.disabled}
-            onPress={() => void git.onPressMenuItem(item)}
-          />
-        ))}
-        {behindCount > 0 ? (
-          <ListRow
-            icon="arrow.down.circle"
-            label={gt("Pull latest")}
-            description={
-              git.canWriteSourceControl
-                ? gt(
-                    "{count, plural, one {{count} commit behind upstream} other {{count} commits behind upstream}}",
-                    { count: behindCount },
-                  )
-                : gt("This connection cannot change source control.")
-            }
-            disabled={!git.canWriteSourceControl || busy || !isRepo}
-            onPress={git.pull}
-          />
-        ) : null}
-        <ListRow
-          icon="text.bubble"
-          label={gt("Review changes")}
-          description={gt("Inspect changes, uncommitted edits, and turn diffs")}
-          disabled={busy || !isRepo}
-          onPress={git.openReview}
-        />
-        <ListRow
-          icon="point.topleft.down.curvedto.point.bottomright.up"
-          label={gt("Branches & worktrees")}
-          description={
-            git.canChangeThreadBranch
-              ? gt("Switch branch, create branch, or move to a worktree")
-              : gt("View branches and worktrees")
-          }
-          disabled={busy || !isRepo}
-          onPress={git.openBranches}
-        />
-        {git.linkedPrActions.canLink ? (
-          <ListRow
-            icon="link"
-            label={gt(
-              "{term, select, mr {Link merge request} cr {Link change request} other {Link pull request}}",
-              {
-                term: changeRequestTermKind(git.linkedPrActions.terminology),
-              },
-            )}
-            description={gt(
-              "{term, select, mr {Attach a merge request by URL or number} cr {Attach a change request by URL or number} other {Attach a pull request by URL or number}}",
-              {
-                term: changeRequestTermKind(git.linkedPrActions.terminology),
-              },
-            )}
-            onPress={git.linkedPrActions.promptLink}
-          />
-        ) : null}
-      </ListSection>
+      {git.sheetMenuItems.length > 0 || git.behindCount > 0 ? (
+        <ListSection>
+          {git.sheetMenuItems.map(({ item, disabledReason }) => (
+            <ListRow
+              key={`${item.id}-${item.label}`}
+              icon={menuItemIconName(item.icon)}
+              label={item.label}
+              description={disabledReason ?? git.rowStatusDetail(item)}
+              disabled={item.disabled}
+              onPress={() => void git.onPressMenuItem(item)}
+            />
+          ))}
+          {git.behindCount > 0 ? (
+            <ListRow
+              icon="arrow.down.circle"
+              label={gt("Pull latest")}
+              description={
+                git.canWriteSourceControl
+                  ? gt(
+                      "{count, plural, one {{count} commit behind upstream} other {{count} commits behind upstream}}",
+                      { count: git.behindCount },
+                    )
+                  : gt("This connection cannot change source control.")
+              }
+              disabled={!git.canWriteSourceControl || git.busy || !git.isRepo}
+              onPress={git.pull}
+            />
+          ) : null}
+        </ListSection>
+      ) : null}
 
-      {git.linkedPrLines.length > 0 ? (
-        <ListSection
-          title={gt("Linked {terms}", { terms: git.linkedPrActions.terminology.plural })}
-        >
+      {git.listsRepositories && git.projectId !== null ? (
+        <ThreadRepositoryRows
+          threadRef={git.threadRef}
+          projectId={git.projectId}
+          threadCwd={git.selectedThreadCwd}
+          taskFolder={git.taskFolder}
+          reachesTracked={git.reachesTracked}
+          onTaskFolderChange={git.refreshTaskFolder}
+          explainsEmpty={!git.isRepo}
+          onOpen={openRepository}
+        />
+      ) : null}
+
+      {git.repository === undefined || git.isPinnedRepository ? (
+        <ListSection>
+          {git.repository === undefined ? (
+            <>
+              <ListRow
+                icon="text.bubble"
+                label={gt("Review changes")}
+                description={
+                  git.trackedRepositoryCount > 0
+                    ? gt("Inspect turn diffs")
+                    : gt("Inspect changes, uncommitted edits, and turn diffs")
+                }
+                disabled={git.busy || !(git.isRepo || git.trackedRepositoryCount > 0)}
+                onPress={git.openReview}
+              />
+              <ListRow
+                icon="point.topleft.down.curvedto.point.bottomright.up"
+                label={gt("Branches & worktrees")}
+                description={
+                  git.canChangeThreadBranch
+                    ? gt("Switch branch, create branch, or move to a worktree")
+                    : gt("View branches and worktrees")
+                }
+                disabled={git.busy || !git.isRepo}
+                onPress={git.openBranches}
+              />
+              {linkedPrActions.canLink ? (
+                <ListRow
+                  icon="link"
+                  label={gt(
+                    "{term, select, mr {Link merge request} cr {Link change request} other {Link pull request}}",
+                    { term: changeRequestTermKind(linkedPrActions.terminology) },
+                  )}
+                  description={gt(
+                    "{term, select, mr {Attach a merge request by URL or number} cr {Attach a change request by URL or number} other {Attach a pull request by URL or number}}",
+                    { term: changeRequestTermKind(linkedPrActions.terminology) },
+                  )}
+                  onPress={linkedPrActions.promptLink}
+                />
+              ) : null}
+            </>
+          ) : git.isPinnedRepository ? (
+            <ListRow
+              icon="pin.slash"
+              label={gt("Remove from this thread")}
+              description={gt("The repository stays tracked by the project")}
+              disabled={git.busy}
+              onPress={git.unpinRepository}
+            />
+          ) : null}
+        </ListSection>
+      ) : null}
+
+      {git.repository === undefined && git.linkedPrLines.length > 0 ? (
+        <ListSection title={gt("Linked {terms}", { terms: linkedPrActions.terminology.plural })}>
           {git.linkedPrLines.map((line, index) => (
             <LinkedPullRequestRow
               key={linkedPullRequestKey(line)}
               line={line}
               separator={index < git.linkedPrLines.length - 1}
               surfaceClassName="text-grouped-card"
-              openPullRequest={git.openLinkedPullRequest}
-              actions={git.linkedPrActions}
+              openPullRequest={git.openPullRequest}
+              actions={linkedPrActions}
             />
           ))}
         </ListSection>
@@ -154,6 +198,12 @@ function GitOverviewSheetContent(props: GitOverviewSheetProps) {
     </NativeScrollView>
   );
 
+  const refresh = {
+    accessibilityLabel: gt("Refresh repository status"),
+    disabled: git.busy || git.isRefreshing,
+    onPress: () => void git.refresh(),
+  };
+
   return (
     <SheetPane surface={isInspector ? "screen" : "sheet"}>
       <AppBar
@@ -161,11 +211,7 @@ function GitOverviewSheetContent(props: GitOverviewSheetProps) {
         subtitle={git.currentStatusSummary}
         hideBottomBorder={!isInspector}
         onClose={isInspector ? undefined : () => navigation.goBack()}
-        refresh={{
-          accessibilityLabel: gt("Refresh repository status"),
-          disabled: busy || git.isRefreshing,
-          onPress: () => void git.refresh(),
-        }}
+        refresh={refresh}
       />
       <ScreenContent insetHorizontal={isInspector ? true : undefined}>{content}</ScreenContent>
     </SheetPane>

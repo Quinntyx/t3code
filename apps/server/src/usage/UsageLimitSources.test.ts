@@ -402,6 +402,7 @@ const spent = (id: string, hours: number): ServerProviderUsageWindow => ({
 const hub = (
   accounts: ReadonlyArray<{
     driver?: string;
+    models?: ReadonlyArray<string>;
     windows?: ReadonlyArray<ServerProviderUsageWindow>;
     unavailable?: true;
   }>,
@@ -413,6 +414,7 @@ const hub = (
   accounts: accounts.map((account, index) => ({
     id: `account-${index}`,
     driver: ProviderDriverKind.make(account.driver ?? "claudeAgent"),
+    ...(account.models ? { models: account.models } : {}),
     usageLimits: {
       checkedAt: at(0),
       windows: account.windows ?? [],
@@ -468,6 +470,86 @@ it.each([
     model: "claude-haiku-5-5",
     expected: null,
   },
+  // regression: #30778 only the accounts the hub routes the model to can refill it
+  {
+    name: "an account of another driver the hub routes the model to counts",
+    accounts: [
+      { driver: "codex", models: ["gpt-5.6-sol"], windows: [spent("five_hour", 3)] },
+      { models: ["claude-sonnet-4-6"], windows: [] },
+    ],
+    model: "gpt-5.6-sol",
+    expected: at(3),
+  },
+  {
+    name: "an account that lists no models is left out of an alias",
+    accounts: [{ windows: [spent("five_hour", 1)] }, { models: [], windows: [] }],
+    model: "opus",
+    expected: at(1),
+  },
+  {
+    name: "a spent Gemini quota does not hold back Claude on Antigravity",
+    accounts: [
+      {
+        driver: "antigravity",
+        models: ["claude-opus-4-6-thinking"],
+        windows: [spent("3p-5h", 1), spent("gemini-5h", 24)],
+      },
+    ],
+    model: "claude-opus-4-6-thinking",
+    expected: at(1),
+  },
+  {
+    name: "a hub thinking suffix routes by its base model",
+    accounts: [
+      { driver: "codex", models: ["gpt-5.2"], windows: [spent("five_hour", 3)] },
+      { models: ["claude-sonnet-4-6"], windows: [] },
+    ],
+    model: "gpt-5.2(high)",
+    expected: at(3),
+  },
+  {
+    name: "a prefixed Gemini model is held back by the Gemini quota",
+    accounts: [
+      {
+        driver: "antigravity",
+        models: ["ag/gemini-3.1-pro-high"],
+        windows: [spent("3p-5h", 1), spent("gemini-5h", 24)],
+      },
+    ],
+    model: "ag/gemini-3.1-pro-high",
+    expected: at(24),
+  },
+  {
+    name: "an alias of unknown family is held back by every Antigravity quota",
+    accounts: [{ driver: "antigravity", models: ["fast"], windows: [spent("gemini-5h", 24)] }],
+    model: "fast",
+    expected: at(24),
+  },
+  {
+    name: "an own-driver account whose model list was unread still counts",
+    accounts: [
+      { windows: [spent("five_hour", 1)] },
+      {
+        driver: "antigravity",
+        models: ["claude-sonnet-4-6"],
+        windows: [spent("3p-5h", 8)],
+      },
+    ],
+    model: "claude-sonnet-4-6",
+    expected: at(1),
+  },
+  {
+    name: "an Argon model waits only for the Argon quota",
+    accounts: [
+      {
+        driver: "antigravity",
+        models: ["gemini-4-argon-high"],
+        windows: [spent("gemini-argon-5h", 2), spent("gemini-carbon-weekly", 96)],
+      },
+    ],
+    model: "gemini-4-argon-high",
+    expected: at(2),
+  },
 ])("hub pool reset: $name", ({ accounts, model, expected }) => {
   expect(
     UsageLimitSources.hubPoolResetAt(
@@ -497,10 +579,12 @@ it.effect("the reset fallback refreshes its hub, and a stalled hub cannot hold t
     let refresh: Effect.Effect<void> = Effect.sync(() => {
       current = [roomLeft];
     });
+    const claudeAt = (endpoint: string) => ({
+      driver: ProviderDriverKind.make("claudeAgent"),
+      auth: { status: "authenticated" as const, endpoint },
+    });
     const lookup = UsageLimitSources.UsageLimitResetFallback.pipe(
-      Effect.flatMap((fallback) =>
-        fallback.resetAt(ProviderDriverKind.make("claudeAgent"), "http://hub.test", null),
-      ),
+      Effect.flatMap((fallback) => fallback.resetAt(claudeAt("http://hub.test"), null)),
       Effect.provide(
         UsageLimitSources.layerResetFallback.pipe(
           Layer.provide(
@@ -514,6 +598,47 @@ it.effect("the reset fallback refreshes its hub, and a stalled hub cannot hold t
     );
     // The last poll saw room; the account was spent after it.
     expect(yield* lookup).toBe(at(2));
+    // Loopback aliases (127.0.0.1 vs localhost) match the same hub origin.
+    const loopbackHub = { ...roomLeft, origin: "http://127.0.0.1:8317" };
+    current = [loopbackHub];
+    const loopbackLookup = UsageLimitSources.UsageLimitResetFallback.pipe(
+      Effect.flatMap((fallback) => fallback.resetAt(claudeAt("http://localhost:8317"), null)),
+      Effect.provide(
+        UsageLimitSources.layerResetFallback.pipe(
+          Layer.provide(
+            Layer.mock(UsageLimitSources.UsageLimitSources)({
+              current: Effect.sync(() => current),
+              refresh: Effect.void,
+            }),
+          ),
+        ),
+      ),
+    );
+    expect(yield* loopbackLookup).toBe(at(2));
+    // A non-hub auth.endpoint with a hub in usageRoutes still matches and refreshes that hub.
+    const multiOriginProvider = {
+      driver: ProviderDriverKind.make("pi"),
+      auth: { status: "authenticated" as const, endpoint: "http://other.local:9999" },
+      usageRoutes: [
+        { driver: ProviderDriverKind.make("claudeAgent"), origin: "http://localhost:8317" },
+      ],
+    };
+    const multiOriginLookup = UsageLimitSources.UsageLimitResetFallback.pipe(
+      Effect.flatMap((fallback) =>
+        fallback.resetAt(multiOriginProvider, "cliproxyapi/claude-opus-4-6"),
+      ),
+      Effect.provide(
+        UsageLimitSources.layerResetFallback.pipe(
+          Layer.provide(
+            Layer.mock(UsageLimitSources.UsageLimitSources)({
+              current: Effect.sync(() => current),
+              refresh: Effect.void,
+            }),
+          ),
+        ),
+      ),
+    );
+    expect(yield* multiOriginLookup).toBe(at(2));
     current = [cached];
     refresh = Effect.never;
     const stalled = yield* Effect.forkChild(lookup);

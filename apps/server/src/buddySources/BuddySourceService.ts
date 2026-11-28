@@ -1,14 +1,16 @@
 import { TrimmedNonEmptyString } from "@t3tools/contracts";
+import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
 
-import * as ServerConfig from "../config.ts";
-import { SourceControlRepositoryService } from "../sourceControl/SourceControlRepositoryService.ts";
+class BuddySourceError extends Schema.TaggedError<BuddySourceError>()("BuddySourceError", {
+  message: Schema.String,
+}) {}
 
-/** One buddy folder in a source repository. */
+/** One buddy folder on disk. */
 export interface BuddyManifest {
   readonly id: string;
   readonly name: string;
@@ -21,11 +23,16 @@ export interface BuddyManifest {
   readonly clips: Readonly<Record<string, string>>;
 }
 
-export interface BuddySourceCatalogEntry {
-  readonly repositoryUrl: string;
+export interface BuddyFolderCatalogEntry {
+  readonly folderPath: string;
   readonly buddies: ReadonlyArray<BuddyManifest>;
-  /** Why this source could not be read, so one bad source does not hide the rest. */
+  /** Why this folder could not be read, so one bad folder does not hide the rest. */
   readonly error: string | null;
+}
+
+interface ScannedBuddy {
+  readonly manifest: BuddyManifest;
+  readonly directory: string;
 }
 
 const BuddyManifestJson = Schema.Struct({
@@ -41,21 +48,8 @@ const BuddyManifestJson = Schema.Struct({
 
 const decodeBuddyManifest = Schema.decodeUnknownOption(BuddyManifestJson);
 
-// Clones for one source must not overlap: two refreshes share a staging directory.
-let syncLock: Semaphore.Semaphore | undefined;
-const syncSemaphore = Effect.gen(function* () {
-  syncLock ??= yield* Semaphore.make(1);
-  return syncLock;
-});
-
 const MANIFEST_FILE = "buddy.json";
 const CLIP_SUFFIX = ".webm";
-
-/** A readable, collision-free directory name for a remote URL. */
-const sourceSlug = (repositoryUrl: string): string => {
-  const withoutScheme = repositoryUrl.replace(/^[a-z+]+:\/\//i, "").replace(/\.git$/i, "");
-  return withoutScheme.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
-};
 
 const isPlainSegment = (value: string): boolean =>
   value.length > 0 &&
@@ -64,6 +58,11 @@ const isPlainSegment = (value: string): boolean =>
   !value.includes("/") &&
   !value.includes("\\") &&
   !value.includes("\0");
+
+const isInsideDirectory = (parent: string, target: string, sep: string): boolean => {
+  const prefix = parent.endsWith(sep) ? parent : `${parent}${sep}`;
+  return target.startsWith(prefix);
+};
 
 const parseBuddyManifest = (raw: string): BuddyManifest | null => {
   let parsed: unknown;
@@ -95,107 +94,142 @@ const parseBuddyManifest = (raw: string): BuddyManifest | null => {
   };
 };
 
-const checkoutDir = Effect.fn("buddySources.checkoutDir")(function* (repositoryUrl: string) {
-  const config = yield* ServerConfig.ServerConfig;
-  const path = yield* Path.Path;
-  return path.join(config.baseDir, "userdata", "buddy-sources", sourceSlug(repositoryUrl));
+const realPathOrNull = Effect.fnUntraced(function* (target: string) {
+  const fs = yield* FileSystem.FileSystem;
+  return yield* fs.realPath(target).pipe(Effect.orElseSucceed((): string | null => null));
 });
 
-const readManifests = Effect.fn("buddySources.readManifests")(function* (directory: string) {
+const resolveConfiguredFolder = Effect.fn("buddySources.resolveFolder")(function* (
+  folderPath: string,
+) {
+  const trimmed = folderPath.trim();
+  if (trimmed.length === 0 || trimmed.includes("\0")) {
+    return yield* new BuddySourceError({ message: "Folder path is empty or invalid." });
+  }
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const homeDirectory = yield* HostProcess.HomeDirectory;
+  const expanded = path.resolve(expandHomePath(trimmed, homeDirectory));
+  const realFolder = yield* realPathOrNull(expanded);
+  if (realFolder === null) {
+    return yield* new BuddySourceError({ message: `Folder not found: ${folderPath}` });
+  }
+  const info = yield* fs.stat(realFolder).pipe(Effect.orElseSucceed(() => null));
+  if (info?.type !== "Directory") {
+    return yield* new BuddySourceError({ message: `Path is not a folder: ${folderPath}` });
+  }
+  return realFolder;
+});
+
+const readManifestAt = Effect.fnUntraced(function* (realFolder: string, candidateDir: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const manifestPath = path.join(candidateDir, MANIFEST_FILE);
+  const realManifestPath = yield* realPathOrNull(manifestPath);
+  if (realManifestPath === null) return null;
+  if (!isInsideDirectory(realFolder, realManifestPath, path.sep)) {
+    yield* Effect.logWarning("ignoring buddy manifest outside its configured folder", {
+      path: manifestPath,
+    });
+    return null;
+  }
+  const realBuddyDir = path.dirname(realManifestPath);
+  if (realBuddyDir !== realFolder && !isInsideDirectory(realFolder, realBuddyDir, path.sep)) {
+    return null;
+  }
+  const raw = yield* fs
+    .readFileString(realManifestPath)
+    .pipe(Effect.orElseSucceed((): string | null => null));
+  if (raw === null) return null;
+  const manifest = parseBuddyManifest(raw);
+  if (manifest === null) {
+    yield* Effect.logWarning("ignoring unusable buddy manifest", { path: manifestPath });
+    return null;
+  }
+  return { manifest, directory: realBuddyDir } satisfies ScannedBuddy;
+});
+
+/**
+ * Scans a configured folder for buddies. Supports both a single buddy folder containing
+ * `buddy.json` directly and a collection folder containing one subfolder per buddy.
+ */
+const scanBuddyFolder = Effect.fn("buddySources.scanFolder")(function* (folderPath: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const realFolder = yield* resolveConfiguredFolder(folderPath);
+  const discovered: Array<ScannedBuddy> = [];
+  const seenIds = new Set<string>();
+
+  const addIfUnique = (entry: ScannedBuddy | null) => {
+    if (entry === null || seenIds.has(entry.manifest.id)) return;
+    seenIds.add(entry.manifest.id);
+    discovered.push(entry);
+  };
+
+  addIfUnique(yield* readManifestAt(realFolder, realFolder));
+
   const entries = yield* fs
-    .readDirectory(directory)
+    .readDirectory(realFolder)
     .pipe(Effect.orElseSucceed((): Array<string> => []));
-  const manifests: Array<BuddyManifest> = [];
   for (const entry of entries.toSorted()) {
     if (!isPlainSegment(entry)) continue;
-    const manifestPath = path.join(directory, entry, MANIFEST_FILE);
-    const raw = yield* fs
-      .readFileString(manifestPath)
-      .pipe(Effect.orElseSucceed((): string | null => null));
-    if (raw === null) continue;
-    const manifest = parseBuddyManifest(raw);
-    if (manifest === null) {
-      yield* Effect.logWarning("ignoring unusable buddy manifest", { path: manifestPath });
-      continue;
-    }
-    manifests.push(manifest);
-  }
-  return manifests;
-});
-
-const ensureCheckout = Effect.fn("buddySources.ensureCheckout")(function* (
-  repositoryUrl: string,
-  refresh: boolean,
-) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const repositories = yield* SourceControlRepositoryService;
-  const destination = yield* checkoutDir(repositoryUrl);
-  const present = yield* fs.exists(destination).pipe(Effect.orElseSucceed(() => false));
-  if (present && !refresh) return destination;
-
-  if (!present) {
-    yield* fs.makeDirectory(path.dirname(destination), { recursive: true });
-    // Cloning goes through the configured provider, so existing credentials apply.
-    yield* repositories.cloneRepository({
-      remoteUrl: repositoryUrl,
-      destinationPath: destination,
-    });
-    return destination;
+    addIfUnique(yield* readManifestAt(realFolder, path.join(realFolder, entry)));
   }
 
-  // Refresh beside the live copy: a failed clone must not leave the source empty.
-  const staging = `${destination}.incoming`;
-  yield* fs.remove(staging, { recursive: true, force: true }).pipe(Effect.ignore);
-  yield* repositories.cloneRepository({ remoteUrl: repositoryUrl, destinationPath: staging });
-  yield* repositories.discardClone(destination);
-  yield* fs.rename(staging, destination);
-  return destination;
+  return { realFolder, buddies: discovered };
 });
 
-/** Clones each source that is missing, then reads every buddy it publishes. */
+/** Reads every configured buddy folder from disk without mutating anything. */
 export const buddyCatalogEntries = Effect.fn("buddySources.catalog")(function* (
-  repositoryUrls: ReadonlyArray<string>,
-  options?: { readonly refresh?: boolean },
+  folderPaths: ReadonlyArray<string>,
 ) {
-  const entries: Array<BuddySourceCatalogEntry> = [];
-  const lock = yield* syncSemaphore;
-  // Sequential keeps clone progress and disk use predictable on first run.
-  for (const repositoryUrl of repositoryUrls) {
-    const settled = yield* ensureCheckout(repositoryUrl, options?.refresh ?? false).pipe(
-      Effect.flatMap(readManifests),
-      Effect.map((buddies): BuddySourceCatalogEntry => ({ repositoryUrl, buddies, error: null })),
+  const entries: Array<BuddyFolderCatalogEntry> = [];
+  for (const folderPath of folderPaths) {
+    const settled = yield* scanBuddyFolder(folderPath).pipe(
+      Effect.map(({ buddies }): BuddyFolderCatalogEntry => ({
+        folderPath,
+        buddies: buddies.map((entry) => entry.manifest),
+        error: null,
+      })),
       Effect.catch((error) =>
-        Effect.logWarning("buddy source unavailable", { repositoryUrl, cause: error }).pipe(
-          Effect.as<BuddySourceCatalogEntry>({
-            repositoryUrl,
+        Effect.logWarning("buddy folder unavailable", { folderPath, cause: error }).pipe(
+          Effect.as<BuddyFolderCatalogEntry>({
+            folderPath,
             buddies: [],
-            error: `Could not read ${repositoryUrl}.`,
+            error: error.message,
           }),
         ),
       ),
-      lock.withPermits(1),
     );
     entries.push(settled);
   }
   return entries;
 });
 
-/** Resolves one clip, or null when it is not a clip this source ships. */
+/**
+ * Resolves one declared clip from a configured buddy folder, or null when the folder is not
+ * configured, the buddy/clip is not declared in its manifest, or a symlink escapes the folder.
+ */
 export const buddyClipPath = Effect.fn("buddySources.clipPath")(function* (input: {
-  readonly repositoryUrl: string;
+  readonly configuredFolders: ReadonlyArray<string>;
+  readonly folderPath: string;
   readonly buddyId: string;
   readonly file: string;
 }) {
+  if (!input.configuredFolders.includes(input.folderPath)) return null;
   if (!isPlainSegment(input.buddyId) || !isPlainSegment(input.file)) return null;
   if (!input.file.endsWith(CLIP_SUFFIX)) return null;
-  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const directory = yield* checkoutDir(input.repositoryUrl);
-  if (!(yield* fs.exists(directory).pipe(Effect.orElseSucceed(() => false)))) return null;
-  const filePath = path.join(directory, input.buddyId, input.file);
-  const present = yield* fs.exists(filePath).pipe(Effect.orElseSucceed(() => false));
-  return present ? filePath : null;
+  const scanned = yield* scanBuddyFolder(input.folderPath).pipe(Effect.orElseSucceed(() => null));
+  if (scanned === null) return null;
+  const match = scanned.buddies.find((entry) => entry.manifest.id === input.buddyId);
+  if (match === undefined) return null;
+  if (!Object.values(match.manifest.clips).includes(input.file)) return null;
+  const filePath = path.join(match.directory, input.file);
+  const realFilePath = yield* realPathOrNull(filePath);
+  if (realFilePath === null) return null;
+  return isInsideDirectory(match.directory, realFilePath, path.sep) &&
+    isInsideDirectory(scanned.realFolder, realFilePath, path.sep)
+    ? realFilePath
+    : null;
 });

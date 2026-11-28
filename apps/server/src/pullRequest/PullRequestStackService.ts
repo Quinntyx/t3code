@@ -25,8 +25,11 @@ import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
+import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import { busyThreadsInCheckout, resolveSharedCheckoutScope } from "../git/sharedCheckoutGuard.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -47,6 +50,16 @@ export interface PullRequestStackMergeOptions extends PullRequestMergeStackInput
   readonly requireMultiLayer?: boolean | undefined;
 }
 
+export interface RestackDependentsInput extends GitRestackThreadsInput {
+  /**
+   * Runs for every candidate child before any of them is rebased, force-pushed, or handed to
+   * its agent, so one unauthorized sibling stops the whole restack untouched.
+   */
+  readonly authorizeTarget?: (
+    target: OrchestrationV2ThreadShell,
+  ) => Effect.Effect<void, GitRestackError>;
+}
+
 export class PullRequestStackService extends Context.Service<
   PullRequestStackService,
   {
@@ -59,7 +72,7 @@ export class PullRequestStackService extends Context.Service<
       merged: PullRequestService.PullRequestMergeEvent,
     ) => Effect.Effect<StackMergeReport>;
     readonly restackDependents: (
-      input: GitRestackThreadsInput,
+      input: RestackDependentsInput,
     ) => Effect.Effect<GitRestackThreadsResult, GitRestackError>;
     readonly mergeStack: (
       input: PullRequestStackMergeOptions,
@@ -86,7 +99,11 @@ export const mergeNativeStack = Effect.fn("PullRequestStackService.mergeNativeSt
       ? preloadedStack
       : yield* pullRequests.stack(ref, { bypassCache: true });
   const end = nativeStack?.layers.findIndex((layer) => layer.number === input.number) ?? -1;
-  if (nativeStack === null || end === -1) {
+  if (
+    nativeStack === null ||
+    end === -1 ||
+    (input.requireMultiLayer === true && nativeStack.layers.length <= 1)
+  ) {
     return yield* new PullRequestOperationError({
       operation: "mergeStack",
       detail: `PR #${input.number} is not in a stack this host can merge. Merge it without stack.`,
@@ -96,7 +113,14 @@ export const mergeNativeStack = Effect.fn("PullRequestStackService.mergeNativeSt
   for (const layer of nativeStack.layers.slice(0, end + 1)) {
     if (layer.state === "merged") continue;
     const headSha =
-      layer.number === input.number ? (input.expectedHeadSha ?? layer.headSha) : layer.headSha;
+      layer.number !== input.number
+        ? layer.headSha
+        : input.expectedHeadSha === undefined
+          ? layer.headSha
+          : layer.headSha !== undefined &&
+              PullRequestService.isHeadSha(layer.headSha, input.expectedHeadSha)
+            ? layer.headSha
+            : input.expectedHeadSha;
     if (headSha === undefined) {
       return yield* new PullRequestOperationError({
         operation: "mergeStack",
@@ -168,11 +192,16 @@ const shouldRetarget = (
 /** Why a restack cannot run unattended, or null when it can. */
 function restackBlocker(input: {
   readonly thread: Pick<OrchestrationV2ThreadShell, "activeRunId" | "pendingRuntimeRequest">;
+  readonly sharedCheckoutBusy?: boolean;
   readonly checkedOutBranch: string | null;
   readonly branch: string;
   readonly hasWorkingTreeChanges: boolean;
 }): GitRestackHandoffReason | null {
-  if (input.thread.activeRunId !== null || input.thread.pendingRuntimeRequest !== null) {
+  if (
+    input.thread.activeRunId !== null ||
+    input.thread.pendingRuntimeRequest !== null ||
+    input.sharedCheckoutBusy === true
+  ) {
     return "busy";
   }
   if (input.checkedOutBranch !== input.branch) return "checkout";
@@ -228,6 +257,12 @@ export const make = Effect.gen(function* () {
   const projectStore = yield* ProjectStore.ProjectStoreV2;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const git = yield* GitVcsDriver.GitVcsDriver;
+  const gitWorkflow = Option.getOrUndefined(
+    yield* Effect.serviceOption(GitWorkflowService.GitWorkflowService),
+  );
+  const projectService = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProjectService.ProjectService),
+  );
   const random = yield* SecureRandom.SecureRandom;
   const reports = new Map<string, Deferred.Deferred<StackMergeReport>>();
 
@@ -238,13 +273,23 @@ export const make = Effect.gen(function* () {
         Effect.map((snapshot) => snapshot.threads.filter((thread) => thread.deletedAt === null)),
       );
 
-  const workspaceRoot = (projectId: ProjectId) =>
+  const resolveProjectRoot = (projectId: ProjectId) =>
     projectStore
       .getShell(projectId)
       .pipe(
-        Effect.map(Option.map((project) => project.workspaceRoot)),
-        Effect.map(Option.getOrNull),
+        Effect.map((found) =>
+          Option.isNone(found)
+            ? ({ kind: "missing" } as const)
+            : (found.value.trackedFolders?.length ?? 0) > 0
+              ? ({ kind: "multi_repo" } as const)
+              : ({ kind: "repo", root: found.value.workspaceRoot } as const),
+        ),
       );
+
+  const workspaceRoot = (projectId: ProjectId) =>
+    resolveProjectRoot(projectId).pipe(
+      Effect.map((resolved) => (resolved.kind === "repo" ? resolved.root : null)),
+    );
 
   const tellAgent = Effect.fn("PullRequestStackService.tellAgent")(function* (
     thread: OrchestrationV2ThreadShell,
@@ -318,9 +363,41 @@ export const make = Effect.gen(function* () {
             }),
           ).pipe(Effect.as({ result: result("agent-asked", { reason }), headSha: null }));
 
+    const projects = projectService
+      ? yield* projectService.snapshot.pipe(
+          Effect.map((snapshot) => snapshot.projects),
+          Effect.orElseSucceed(() => []),
+        )
+      : [];
+    const { checkoutPaths, projectIds } = yield* resolveSharedCheckoutScope(cwd, {
+      gitWorkflow,
+      projects,
+      fallbackProjectIds: cwd === plan.root ? [thread.projectId] : [],
+    });
+    const checkoutSnapshots = yield* Effect.forEach(
+      [
+        ...[...projectIds].map((projectId) => projections.getShellSnapshot({ projectId })),
+        ...checkoutPaths.map((worktreePath) => projections.getShellSnapshot({ worktreePath })),
+      ],
+      (snapshot) =>
+        snapshot.pipe(Effect.orElseSucceed(() => ({ threads: [], archivedThreads: [] }))),
+      { concurrency: "unbounded" },
+    );
+    const sharedCheckoutBusy =
+      busyThreadsInCheckout({
+        checkoutPaths,
+        projectIds,
+        threads: checkoutSnapshots.flatMap((snapshot) => [
+          ...snapshot.threads,
+          ...snapshot.archivedThreads,
+        ]),
+        excludeThreadId: thread.id,
+        includePendingRequests: true,
+      }).length > 0;
     const status = yield* git.statusDetailsLocal(cwd);
     const blocker = restackBlocker({
       thread,
+      sharedCheckoutBusy,
       branch,
       checkedOutBranch: status.branch,
       hasWorkingTreeChanges: status.hasWorkingTreeChanges,
@@ -472,7 +549,8 @@ export const make = Effect.gen(function* () {
                 baseBranch: merged.baseBranch,
               });
             }
-            if (cwd !== null) {
+            // A multi-repo project has no stack root, and a task folder there is not a checkout.
+            if (root !== null && cwd !== null) {
               yield* git.writeBranchBase({ cwd, branch, baseBranch: merged.baseBranch });
             }
           }
@@ -558,15 +636,22 @@ export const make = Effect.gen(function* () {
     const threads = yield* projectThreads(parent.projectId).pipe(
       Effect.mapError(failure("The project's threads could not be read.")),
     );
-    const root = yield* workspaceRoot(parent.projectId).pipe(
+    const projectRoot = yield* resolveProjectRoot(parent.projectId).pipe(
       Effect.mapError(failure("The project could not be read.")),
     );
-    if (root === null) {
+    if (projectRoot.kind === "multi_repo") {
+      return yield* new GitRestackError({
+        threadId: input.threadId,
+        detail: "Restacking stacked branches is not supported for multi-repo projects.",
+      });
+    }
+    if (projectRoot.kind === "missing") {
       return yield* new GitRestackError({
         threadId: input.threadId,
         detail: "The project was not found.",
       });
     }
+    const root = projectRoot.root;
     const children = threads.filter(
       (thread) =>
         thread.id !== parent.id &&
@@ -574,6 +659,10 @@ export const make = Effect.gen(function* () {
         thread.branch !== parentBranch &&
         stackBase(thread) === parentBranch,
     );
+    // Authorize every sibling before touching any of them; the guard rebases and force-pushes.
+    if (input.authorizeTarget !== undefined) {
+      yield* Effect.forEach(children, input.authorizeTarget, { concurrency: 1 });
+    }
     const restacked = yield* Effect.forEach(
       children,
       (thread) =>
@@ -604,6 +693,11 @@ export const make = Effect.gen(function* () {
       repository: input.repository,
       ...(input.host === undefined ? {} : { host: input.host }),
     };
+    // A multi-repo project has no single stack root, but a host-owned native stack still merges
+    // through the forge. Derived stacks reject below before mutating anything.
+    const projectRoot = yield* resolveProjectRoot(input.projectId).pipe(
+      Effect.mapError((cause) => stop("The project could not be read.", cause)),
+    );
     const target = yield* pullRequests.summary(
       { ...ref, number: input.number, allowStale: false },
       { bypassCache: true },
@@ -622,7 +716,46 @@ export const make = Effect.gen(function* () {
         { bypassCache: true },
       );
       if (nativeStack !== null) {
-        return yield* mergeNativeStack(pullRequests, input, nativeStack);
+        if (nativeSupported) {
+          return yield* mergeNativeStack(pullRequests, input, nativeStack);
+        }
+        // Native-stack host without a separate stack action (such as TanStack Source): merging
+        // the target PR directly lands every unmerged layer below it on its own.
+        const targetIndex = nativeStack.layers.findIndex((layer) => layer.number === target.number);
+        if (
+          targetIndex < 0 ||
+          (input.requireMultiLayer === true && nativeStack.layers.length <= 1)
+        ) {
+          return yield* stop(
+            `PR #${target.number} is not in a stack this host can merge. Merge it without stack.`,
+          );
+        }
+        const mergedLayers = nativeStack.layers
+          .slice(0, targetIndex + 1)
+          .filter((layer) => layer.state !== "merged")
+          .map((layer) => layer.number);
+        const resolvedExpectedHeadSha =
+          input.expectedHeadSha === undefined
+            ? undefined
+            : target.headSha !== undefined &&
+                PullRequestService.isHeadSha(target.headSha, input.expectedHeadSha)
+              ? target.headSha
+              : null;
+        if (resolvedExpectedHeadSha === null) {
+          return yield* stop(
+            `PR #${target.number} moved since it was read (expected ${input.expectedHeadSha}, found ${target.headSha ?? "unknown"}).`,
+          );
+        }
+        yield* pullRequests.runAction({
+          ...ref,
+          number: target.number,
+          action: "merge",
+          ...(resolvedExpectedHeadSha === undefined
+            ? {}
+            : { expectedHeadSha: resolvedExpectedHeadSha }),
+          ...(input.mergeMethod === undefined ? {} : { mergeMethod: input.mergeMethod }),
+        });
+        return { merged: mergedLayers.length > 0 ? mergedLayers : [target.number] };
       }
       if (target.stack != null) {
         return yield* stop(
@@ -631,12 +764,24 @@ export const make = Effect.gen(function* () {
       }
     }
 
+    // Only derived stacks need a single root checkout to rebase in.
+    if (projectRoot.kind === "multi_repo") {
+      return yield* stop("Stack merge is not supported for multi-repo projects.");
+    }
+
     const threads = yield* projectThreads(target.projectId).pipe(
       Effect.mapError((cause) => stop("The project's threads could not be read.", cause)),
     );
-    const root = yield* workspaceRoot(target.projectId).pipe(
-      Effect.mapError((cause) => stop("The project could not be read.", cause)),
-    );
+    const targetProjectRoot =
+      target.projectId === input.projectId
+        ? projectRoot
+        : yield* resolveProjectRoot(target.projectId).pipe(
+            Effect.mapError((cause) => stop("The project could not be read.", cause)),
+          );
+    if (targetProjectRoot.kind === "multi_repo") {
+      return yield* stop("Stack merge is not supported for multi-repo projects.");
+    }
+    const root = targetProjectRoot.kind === "repo" ? targetProjectRoot.root : null;
     const chain: PullRequestSummary[] = [target];
     while (true) {
       const below = chain[0]!;
@@ -671,15 +816,17 @@ export const make = Effect.gen(function* () {
         );
       }
     }
-    if (input.expectedHeadSha !== undefined && target.headSha !== input.expectedHeadSha) {
+    if (
+      input.expectedHeadSha !== undefined &&
+      !PullRequestService.isHeadSha(target.headSha ?? "", input.expectedHeadSha)
+    ) {
       return yield* stop(
         `PR #${target.number} moved since it was read (expected ${input.expectedHeadSha}, found ${target.headSha ?? "unknown"}).`,
       );
     }
 
     const merged: number[] = [];
-    let currentLayerHeadSha: string =
-      chain.length === 1 ? (input.expectedHeadSha ?? chain[0]!.headSha!) : chain[0]!.headSha!;
+    let currentLayerHeadSha: string = chain[0]!.headSha!;
     for (const [index, layer] of chain.entries()) {
       const stoppedBefore = (reason: string) =>
         merged.length === 0
@@ -751,7 +898,9 @@ export const make = Effect.gen(function* () {
             ),
           );
       }
-      const ownerId = threads.find((thread) => thread.branch === next.headBranch)?.id;
+      // A worktree thread owns its branch; a shared-checkout thread only shares the name.
+      const owners = threads.filter((thread) => thread.branch === next.headBranch);
+      const ownerId = (owners.find((thread) => thread.worktreePath !== null) ?? owners[0])?.id;
       const owner =
         ownerId === undefined
           ? null

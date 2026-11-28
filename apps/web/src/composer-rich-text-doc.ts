@@ -54,6 +54,7 @@ import {
 } from "~/composer-rich-text";
 import { collectInlineContextIds } from "~/lib/composerContextReferences";
 import { composerMathRanges } from "@t3tools/shared/composerInlineTokens";
+import { markdownMathRanges } from "~/markdown/wordsHast";
 import { formatScratchImageMarkdown, parseScratchImageLine } from "@t3tools/shared/scratchDocument";
 
 export type SkillMeta = { label: string; description: string | null };
@@ -958,7 +959,7 @@ export function buildTiptapContent(
   const atomSources: string[] = [];
   const literal = value.slice(0, options?.literalLength ?? 0);
   const remainder = value.slice(literal.length);
-  const formulas = composerMathRanges(remainder);
+  const formulas = composerMathRanges(remainder, markdownMathRanges);
   let offset = 0;
   const chunks: Array<{ text: string } | { source: string }> = [];
   for (const formula of formulas) {

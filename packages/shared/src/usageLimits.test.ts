@@ -4,6 +4,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
+  type UsageLimitSourceAccount,
   UsageLimitSourceId,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
@@ -20,8 +21,13 @@ import {
   collectLimitPools,
   elapsedShare,
   exhaustedUsageWindow,
+  hubPoolResetAt,
+  hubRoutes,
   paceOf,
   paceRemainingPercent,
+  resolveInstanceHubRoutes,
+  resolveUsageLimitResetAt,
+  summarizeProviderLimits,
   usesChatGptSharing,
   resolveNewThreadModelSelection,
 } from "./usageLimits.ts";
@@ -1411,6 +1417,7 @@ describe("/usage-limits", () => {
       id: UsageLimitSourceId.make("hub"),
       kind: "cliproxy" as const,
       label: "Accounts",
+      origin: "http://hub:8317",
       checkedAt: limits.checkedAt,
       accounts: [
         {
@@ -1577,6 +1584,72 @@ describe("/usage-limits", () => {
       plan: "Codex OSS",
     });
     expect(report?.notices).toEqual([]);
+  });
+
+  it("shows a proxied instance the hub accounts its model routes to, of any driver", () => {
+    const routed = [
+      {
+        ...sources[0]!,
+        accounts: sources[0]!.accounts.map((account) =>
+          account.id === "oss" ? { ...account, models: ["gpt-5.6-sol"] } : account,
+        ),
+      },
+    ];
+    const proxy = provider({
+      instanceId: ProviderInstanceId.make("claudex"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      auth: { status: "authenticated", type: "customEndpoint", endpoint: "http://hub:8317" },
+    });
+    // regression: #30778 a local login the hub does not route to is not this thread's account
+    const unrelated = provider({
+      instanceId: ProviderInstanceId.make("codex-personal"),
+      usageLimits: limits,
+      auth: { status: "authenticated", email: "personal@example.com" },
+    });
+    const ids = (instance: ServerProvider, model: string | null) =>
+      collectProviderUsageLimits(
+        instance.instanceId,
+        [selected, proxy, unrelated],
+        routed,
+        now,
+        model,
+      )?.accounts.map((account) => account.id);
+    expect(ids(proxy, "gpt-5.6-sol[1m]")).toEqual(["codex", "hub:oss"]);
+    // regression: #30778 another hub's model list does not decide this hub's routing
+    const other = {
+      ...routed[0]!,
+      id: UsageLimitSourceId.make("other"),
+      origin: "http://other:8317",
+      accounts: [
+        {
+          id: "x",
+          driver: ProviderDriverKind.make("grok"),
+          models: ["gpt-5.6-sol"],
+          usageLimits: limits,
+        },
+      ],
+    };
+    expect(
+      collectProviderUsageLimits(
+        proxy.instanceId,
+        [selected, proxy],
+        [other, ...routed],
+        now,
+        "gpt-5.6-sol",
+      )?.accounts.map((account) => account.id),
+    ).toEqual(["codex", "hub:oss"]);
+    // regression: #30778 a custom endpoint other than the hub does not follow the hub's routing
+    const elsewhere = { ...proxy, auth: { ...proxy.auth, endpoint: "http://other:8317" } };
+    expect(
+      collectProviderUsageLimits(
+        proxy.instanceId,
+        [selected, elsewhere],
+        routed,
+        now,
+        "gpt-5.6-sol",
+      ),
+    ).toBeNull();
+    expect(ids(selected, "gpt-5.6-sol")).toEqual(["codex", "codex-personal", "hub:oss"]);
   });
 
   it("keeps the freshest usable native duplicate and the freshest native credits in either order", () => {
@@ -1844,6 +1917,112 @@ describe("external usage settings", () => {
     ]);
     expect(collectLimitNotices(presentations)).toEqual(["Host · codex: Could not read limits."]);
   });
+
+  it("shows the reason an account's limits are unsupported, but not a bare unsupported", () => {
+    const unsupported = (message?: string) =>
+      provider({
+        usageLimits: {
+          checkedAt: "2026-09-03T11:00:00.000Z",
+          windows: [],
+          unavailable: { reason: "unsupported", ...(message ? { message } : {}) },
+        },
+      });
+    const notices = (limited: ServerProvider) =>
+      collectLimitNotices(
+        new Map([
+          [
+            EnvironmentId.make("a"),
+            { entry: { target: { label: "Host" } }, serverConfig: { providers: [limited] } },
+          ],
+        ]),
+      );
+    expect(notices(unsupported("Sign in with Google to see Antigravity limits."))).toEqual([
+      "codex: Sign in with Google to see Antigravity limits.",
+    ]);
+    expect(notices(unsupported())).toEqual([]);
+  });
+
+  it("names a hub account whose read failed unless another environment read it", () => {
+    const checkedAt = "2026-09-03T11:00:00.000Z";
+    const account = {
+      id: "claude-tg@example.com.json",
+      driver: ProviderDriverKind.make("claudeAgent"),
+      email: "tg@example.com",
+    };
+    const failed = {
+      ...account,
+      usageLimits: {
+        checkedAt,
+        windows: [],
+        unavailable: {
+          reason: "probeFailed" as const,
+          message: "The provider refused the hub request (HTTP 429).",
+        },
+      },
+    };
+    const read = {
+      ...account,
+      usageLimits: { checkedAt, windows: [{ ...window, usedPercent: 10 }] },
+    };
+    const hub = (accounts: readonly UsageLimitSourceAccount[]) => ({
+      providers: [],
+      usageLimitSources: [
+        {
+          id: UsageLimitSourceId.make("hub"),
+          kind: "cliproxy" as const,
+          label: "hub",
+          checkedAt,
+          accounts,
+        },
+      ],
+    });
+    const desktop = { entry: { target: { label: "Desktop" } }, serverConfig: hub([failed]) };
+    expect(collectLimitNotices(new Map([[EnvironmentId.make("a"), desktop]]))).toEqual([
+      "hub · tg@example.com: The provider refused the hub request (HTTP 429).",
+    ]);
+    expect(
+      collectLimitNotices(
+        new Map([
+          [EnvironmentId.make("a"), desktop],
+          [
+            EnvironmentId.make("b"),
+            { entry: { target: { label: "WSL" } }, serverConfig: hub([read]) },
+          ],
+        ]),
+      ),
+    ).toEqual([]);
+    // The row resolves an omitted workspace to the only one known, so the notice must too.
+    expect(
+      collectLimitNotices(
+        new Map([
+          [EnvironmentId.make("a"), desktop],
+          [
+            EnvironmentId.make("b"),
+            {
+              entry: { target: { label: "WSL" } },
+              serverConfig: hub([{ ...read, workspaceId: "ws-1" }]),
+            },
+          ],
+        ]),
+      ),
+    ).toEqual([]);
+    // Without an email, same-named auth files on two environment-local hubs are different accounts.
+    const { email: _failedEmail, ...anonymousFailed } = failed;
+    const { email: _readEmail, ...anonymousRead } = read;
+    expect(
+      collectLimitNotices(
+        new Map([
+          [EnvironmentId.make("a"), { ...desktop, serverConfig: hub([anonymousFailed]) }],
+          [
+            EnvironmentId.make("b"),
+            { entry: { target: { label: "WSL" } }, serverConfig: hub([anonymousRead]) },
+          ],
+        ]),
+      ),
+    ).toEqual([
+      "Desktop · hub · claude-tg@example.com: The provider refused the hub request (HTTP 429).",
+    ]);
+  });
 });
 
 describe("ChatGPT sharing presentation", () => {
@@ -1859,5 +2038,413 @@ describe("ChatGPT sharing presentation", () => {
         auth: { status: "unauthenticated", subscriptionSharing: true },
       }),
     ).toBe(false);
+  });
+});
+
+describe("hub routing and pool resets", () => {
+  const claude = ProviderDriverKind.make("claudeAgent");
+  const pi = ProviderDriverKind.make("pi");
+  const checkedAt = "2026-09-03T11:00:00.000Z";
+  const spentWindow = {
+    id: "five_hour",
+    kind: "session" as const,
+    label: "Session",
+    usedPercent: 100,
+    resetsAt: "2026-09-03T14:00:00.000Z",
+  };
+  const openWindow = { ...spentWindow, usedPercent: 40 };
+
+  it("matches hubs across loopback aliases, usageRoutes, :fast suffixes, t3-discover-*, and multi-hub isolation", () => {
+    const codex = ProviderDriverKind.make("codex");
+    const hubA = {
+      id: UsageLimitSourceId.make("hub-a"),
+      kind: "cliproxy" as const,
+      label: "Hub A",
+      origin: "http://127.0.0.1:8317",
+      checkedAt,
+      accounts: [
+        {
+          id: "claude.json",
+          driver: claude,
+          usageLimits: { checkedAt, windows: [spentWindow] },
+        },
+      ],
+    };
+    const hubB = {
+      id: UsageLimitSourceId.make("hub-b"),
+      kind: "cliproxy" as const,
+      label: "Hub B",
+      origin: "http://127.0.0.1:8318",
+      checkedAt,
+      accounts: [
+        {
+          id: "claude-spare.json",
+          driver: claude,
+          usageLimits: { checkedAt, windows: [openWindow] },
+        },
+        {
+          id: "codex.json",
+          driver: ProviderDriverKind.make("codex"),
+          usageLimits: { checkedAt, windows: [spentWindow] },
+        },
+      ],
+    };
+    const piProvider = provider({
+      instanceId: ProviderInstanceId.make("pi"),
+      driver: pi,
+      auth: { status: "authenticated" },
+      usageLimits: undefined,
+      usageRoutes: [
+        { origin: "http://localhost:8317", driver: claude },
+        { origin: "http://localhost:8318", driver: codex },
+      ],
+    });
+    // Per-driver multi-hub isolation + :fast + t3-discover-*
+    expect(
+      resolveInstanceHubRoutes(piProvider, [hubA, hubB], "cliproxy/claude-opus-4-6:fast"),
+    ).toMatchObject({
+      driver: claude,
+      hubs: [hubA],
+      origins: ["http://localhost:8317"],
+      directOnly: false,
+    });
+    expect(
+      resolveInstanceHubRoutes(piProvider, [hubA, hubB], "t3-discover-local/gpt-5.4:fast"),
+    ).toMatchObject({
+      driver: codex,
+      hubs: [hubB],
+      origins: ["http://localhost:8318"],
+      directOnly: false,
+    });
+    // Direct non-hub Pi model skips CLIProxyAPI hubs.
+    expect(
+      resolveInstanceHubRoutes(piProvider, [hubA, hubB], "openai-codex/gpt-5.4"),
+    ).toMatchObject({
+      driver: codex,
+      hubs: [],
+      origins: [],
+      directOnly: true,
+    });
+    // Because Hub B is routed only for Codex, Hub B's open Claude account does not suppress Hub A's Claude reset.
+    expect(
+      resolveUsageLimitResetAt([hubA, hubB], piProvider, now, "cliproxy/claude-opus-4-6:fast"),
+    ).toBe("2026-09-03T14:00:00.000Z");
+    // collectProviderUsageLimits uses quotaDriverForModel and respects Pi direct vs routed boundaries.
+    const routedReport = collectProviderUsageLimits(
+      piProvider.instanceId,
+      [piProvider],
+      [hubA, hubB],
+      now,
+      "cliproxy/claude-opus-4-6:fast",
+    );
+    expect(routedReport?.accounts.map((account) => account.id)).toEqual(["hub-a:claude.json"]);
+    const directReport = collectProviderUsageLimits(
+      piProvider.instanceId,
+      [piProvider],
+      [hubA, hubB],
+      now,
+      "anthropic/claude-opus-4-6",
+    );
+    expect(directReport).toBeNull();
+    // Unmatched custom auth.endpoint does not leak unrelated configured hubs.
+    const customEndpointProvider = provider({
+      instanceId: ProviderInstanceId.make("claude-custom"),
+      driver: claude,
+      auth: { status: "authenticated", type: "customEndpoint", endpoint: "http://other:9999" },
+      usageLimits: undefined,
+    });
+    expect(
+      collectProviderUsageLimits(
+        customEndpointProvider.instanceId,
+        [customEndpointProvider],
+        [hubA, hubB],
+        now,
+        "claude-opus-4-6",
+      ),
+    ).toBeNull();
+    // Pi with local OpenCode Go usageLimits + ChatGPT usageSources + CLIProxyAPI hub isolates each family.
+    const opencode = ProviderDriverKind.make("opencode");
+    const piMultiSource: ServerProvider = {
+      ...piProvider,
+      usageLimits: {
+        checkedAt,
+        ownerDriver: opencode,
+        windows: [{ id: "go_five_hour", kind: "session", label: "5h", usedPercent: 15 }],
+      },
+      usageSources: [
+        {
+          id: "chatgpt",
+          label: "ChatGPT",
+          driver: ProviderDriverKind.make("codex"),
+          limits: {
+            checkedAt,
+            windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 30 }],
+          },
+        },
+      ],
+    };
+    expect(
+      collectProviderUsageLimits(
+        piMultiSource.instanceId,
+        [piMultiSource],
+        [hubA, hubB],
+        now,
+        "cliproxy/claude-opus-4-6",
+      )?.accounts.map((account) => account.id),
+    ).toEqual(["hub-a:claude.json"]);
+    expect(
+      collectProviderUsageLimits(
+        piMultiSource.instanceId,
+        [piMultiSource],
+        [hubA, hubB],
+        now,
+        "openai-codex/gpt-5.4",
+      )?.accounts.map((account) => account.id),
+    ).toEqual(["pi:chatgpt"]);
+    // summarizeProviderLimits hides origin-scoped hubs from direct providers and reports hub exhaustion.
+    const directClaude = provider({
+      instanceId: ProviderInstanceId.make("claude-direct"),
+      driver: claude,
+      usageLimits: undefined,
+    });
+    expect(summarizeProviderLimits(directClaude, [directClaude], [hubA], now)).toBeNull();
+    const routedSummary = summarizeProviderLimits(piProvider, [piProvider], [hubA], now);
+    expect(routedSummary?.exhausted).toBe(true);
+    expect(routedSummary?.sources.map((source) => source.id)).toEqual(["hub-a:claudeAgent"]);
+    // A healthy localSource prevents false exhaustion when a routed hub pool is exhausted.
+    const piWithHealthyLocal: ServerProvider = {
+      ...piProvider,
+      usageLimits: undefined,
+      usageSources: [
+        {
+          id: "chatgpt",
+          label: "ChatGPT",
+          driver: ProviderDriverKind.make("codex"),
+          limits: {
+            checkedAt,
+            windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 25 }],
+          },
+        },
+      ],
+    };
+    expect(
+      summarizeProviderLimits(piWithHealthyLocal, [piWithHealthyLocal], [hubA], now)?.exhausted,
+    ).toBe(false);
+    // All-exhausted localSources without hubs reports exhausted: true.
+    const piOnlyExhaustedLocal: ServerProvider = {
+      ...piProvider,
+      usageLimits: undefined,
+      usageRoutes: [],
+      usageSources: [
+        {
+          id: "chatgpt",
+          label: "ChatGPT",
+          driver: ProviderDriverKind.make("codex"),
+          limits: {
+            checkedAt,
+            windows: [spentWindow],
+          },
+        },
+      ],
+    };
+    expect(
+      summarizeProviderLimits(piOnlyExhaustedLocal, [piOnlyExhaustedLocal], [], now)?.exhausted,
+    ).toBe(true);
+    // Non-Claude/non-Codex v8 CLIProxyAPI models on Pi still match configured hub routes.
+    const openrouter = ProviderDriverKind.make("openrouter");
+    const v8Hub = {
+      id: UsageLimitSourceId.make("v8-routed"),
+      kind: "cliproxy" as const,
+      label: "V8 Hub",
+      origin: "http://127.0.0.1:8317",
+      checkedAt,
+      accounts: [
+        {
+          id: "openrouter:1",
+          driver: openrouter,
+          models: ["z-ai/glm-5.3-flash"],
+          usageLimits: { checkedAt, windows: [spentWindow] },
+        },
+      ],
+    };
+    expect(
+      resolveInstanceHubRoutes(piProvider, [v8Hub], "cliproxyapi/z-ai/glm-5.3-flash").hubs.map(
+        (source) => source.id,
+      ),
+    ).toEqual(["v8-routed"]);
+    expect(
+      collectProviderUsageLimits(
+        piProvider.instanceId,
+        [piProvider],
+        [v8Hub],
+        now,
+        "cliproxyapi/z-ai/glm-5.3-flash",
+      )?.accounts.map((account) => account.id),
+    ).toEqual(["v8-routed:openrouter:1"]);
+  });
+
+  it("routes vendor-namespaced v8 slugs and ignores expired windows in hubPoolResetAt", () => {
+    const openrouter = ProviderDriverKind.make("openrouter");
+    const v8Hub = {
+      id: UsageLimitSourceId.make("v8"),
+      kind: "cliproxy" as const,
+      label: "V8 Hub",
+      origin: "http://127.0.0.1:8317",
+      checkedAt,
+      accounts: [
+        {
+          id: "openrouter:1",
+          driver: openrouter,
+          models: ["z-ai/glm-5.3-flash"],
+          usageLimits: { checkedAt, windows: [spentWindow] },
+        },
+      ],
+    };
+    const matcher = hubRoutes([v8Hub], pi, "cliproxyapi/z-ai/glm-5.3-flash");
+    expect(v8Hub.accounts.filter(matcher).map((account) => account.id)).toEqual(["openrouter:1"]);
+
+    // An expired exhausted window must not override or block reset computation when paired with an active exhausted window.
+    const expiredWindow = { ...spentWindow, id: "expired", resetsAt: "2026-09-03T10:00:00.000Z" };
+    const undatedWindow = {
+      id: "undated",
+      kind: "weekly" as const,
+      label: "Weekly",
+      usedPercent: 100,
+    };
+    const hubWithExpired = {
+      ...v8Hub,
+      accounts: [
+        {
+          id: "a.json",
+          driver: claude,
+          usageLimits: { checkedAt, windows: [expiredWindow, spentWindow] },
+        },
+      ],
+    };
+    expect(hubPoolResetAt([hubWithExpired], claude, "claude-opus-4-6", now)).toBe(
+      "2026-09-03T14:00:00.000Z",
+    );
+    const hubWithUndated = {
+      ...v8Hub,
+      accounts: [
+        {
+          id: "a.json",
+          driver: claude,
+          usageLimits: { checkedAt, windows: [expiredWindow, undatedWindow] },
+        },
+      ],
+    };
+    expect(hubPoolResetAt([hubWithUndated], claude, "claude-opus-4-6", now)).toBeNull();
+  });
+
+  it("returns null from resolveUsageLimitResetAt when any routed hub account still has room", () => {
+    const claudeHubProvider = provider({
+      driver: claude,
+      auth: { status: "authenticated", endpoint: "http://localhost:8317" },
+    });
+    const mixedHub = {
+      id: UsageLimitSourceId.make("hub"),
+      kind: "cliproxy" as const,
+      label: "Hub",
+      origin: "http://127.0.0.1:8317",
+      checkedAt,
+      accounts: [
+        {
+          id: "a.json",
+          driver: claude,
+          models: ["claude-opus-4-6"],
+          usageLimits: { checkedAt, windows: [spentWindow] },
+        },
+        {
+          id: "b.json",
+          driver: claude,
+          models: ["claude-opus-4-6"],
+          usageLimits: { checkedAt, windows: [openWindow] },
+        },
+      ],
+    };
+    expect(
+      resolveUsageLimitResetAt([mixedHub], claudeHubProvider, now, "claude-opus-4-6"),
+    ).toBeNull();
+    const allSpentHub = {
+      ...mixedHub,
+      accounts: mixedHub.accounts.map((account) => ({
+        ...account,
+        usageLimits: { checkedAt, windows: [spentWindow] },
+      })),
+    };
+    expect(resolveUsageLimitResetAt([allSpentHub], claudeHubProvider, now, "claude-opus-4-6")).toBe(
+      "2026-09-03T14:00:00.000Z",
+    );
+
+    // resolveUsageLimitResetAt never leaks local CLI resets onto hub-routed instances.
+    const claudeHubWithLocalSpent: ServerProvider = {
+      ...claudeHubProvider,
+      usageLimits: { checkedAt, windows: [spentWindow] },
+    };
+    expect(
+      resolveUsageLimitResetAt([mixedHub], claudeHubWithLocalSpent, now, "claude-opus-4-6"),
+    ).toBeNull();
+    expect(
+      resolveUsageLimitResetAt(
+        [{ ...allSpentHub, error: "hub unreachable" }],
+        claudeHubWithLocalSpent,
+        now,
+        "claude-opus-4-6",
+      ),
+    ).toBeNull();
+
+    // collectProviderUsageLimits respects ownerDriver on Pi OpenCode Go and routes hub accounts when model is null.
+    const piDriver = ProviderDriverKind.make("pi");
+    const opencodeDriver = ProviderDriverKind.make("opencode");
+    const piOpenCode: ServerProvider = {
+      ...claudeHubProvider,
+      instanceId: ProviderInstanceId.make("pi-go"),
+      driver: piDriver,
+      auth: { status: "authenticated" },
+      usageLimits: {
+        checkedAt,
+        ownerDriver: opencodeDriver,
+        windows: [openWindow],
+      },
+      usageRoutes: [{ driver: claude, origin: "http://127.0.0.1:8317" }],
+    };
+    const opencodeReport = collectProviderUsageLimits(
+      piOpenCode.instanceId,
+      [piOpenCode],
+      [mixedHub],
+      now,
+      "opencode-go/glm-5",
+    );
+    expect(opencodeReport?.accounts).toHaveLength(1);
+    expect(opencodeReport?.accounts[0]?.driver).toBe(opencodeDriver);
+
+    const nullModelReport = collectProviderUsageLimits(
+      piOpenCode.instanceId,
+      [piOpenCode],
+      [mixedHub],
+      now,
+      null,
+    );
+    expect(nullModelReport?.accounts.some((account) => account.driver === claude)).toBe(true);
+
+    // Pi ChatGPT usageSource resolves resets for openai-codex/* models, never for direct openai/* API keys.
+    const piWithCodexSource: ServerProvider = {
+      ...piOpenCode,
+      usageLimits: undefined,
+      usageRoutes: [],
+      usageSources: [
+        {
+          id: "chatgpt",
+          label: "ChatGPT",
+          driver: ProviderDriverKind.make("codex"),
+          limits: { checkedAt, windows: [spentWindow] },
+        },
+      ],
+    };
+    expect(resolveUsageLimitResetAt([], piWithCodexSource, now, "openai-codex/gpt-5.4")).toBe(
+      "2026-09-03T14:00:00.000Z",
+    );
+    expect(resolveUsageLimitResetAt([], piWithCodexSource, now, "openai/gpt-5.4")).toBeNull();
   });
 });

@@ -8,6 +8,7 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type ModelSelection,
+  type ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
@@ -29,7 +30,7 @@ import * as SqlError from "effect/sql/SqlError";
 
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
-import { usageLimitResetAt, usageLimitSourceResetAt } from "@t3tools/shared/usageLimits";
+import { resolveInstanceHubRoutes, resolveUsageLimitResetAt } from "@t3tools/shared/usageLimits";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
@@ -261,22 +262,21 @@ export const layer: Layer.Layer<
     );
     const scope = yield* Effect.scope;
 
-    const fallbackUsageLimitResetAt = Effect.fnUntraced(function* (
+    const fallbackUsageLimitResetAt = (
       snapshot: ServerProvider | undefined,
+      driver: ProviderDriverKind,
       occurredAt: DateTime.Utc,
-      model: string | undefined,
-    ) {
+      model: string | null,
+    ): Effect.Effect<string | null> => {
+      if (!snapshot) return Effect.succeed(null);
       const now = DateTime.toEpochMillis(occurredAt);
-      return (
-        usageLimitResetAt(snapshot, now, model) ??
-        usageLimitSourceResetAt(
-          usageSources ? yield* usageSources.current : [],
-          snapshot,
-          now,
-          model,
-        )
-      );
-    });
+      const normalized = { ...snapshot, driver: snapshot.driver ?? driver };
+      // Hub-routed instances spend their hub pool; never leak unrelated local CLI login resets.
+      if (resolveInstanceHubRoutes(normalized, [], model).origins.length > 0) {
+        return usageLimitResets.resetAt(normalized, model);
+      }
+      return Effect.succeed(resolveUsageLimitResetAt([], normalized, now, model));
+    };
 
     const makeDomainEvent =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
@@ -289,7 +289,7 @@ export const layer: Layer.Layer<
           readonly runId?: RunId | null;
           readonly nodeId?: NodeId | null;
           readonly occurredAt?: DateTime.Utc;
-          readonly skipUsageLimitResetFallback?: boolean;
+          readonly usageLimitFallbackModel?: string | null;
         },
       ) {
         const threadId = payloadInput.threadId ?? input.threadId;
@@ -300,7 +300,6 @@ export const layer: Layer.Layer<
         const occurredAt = payloadInput.occurredAt ?? (yield* DateTime.now);
         let payload = payloadInput.payload;
         if (
-          payloadInput.skipUsageLimitResetFallback !== true &&
           payloadInput.type === "turn-item.updated" &&
           "type" in payload &&
           payload.type === "error" &&
@@ -309,8 +308,13 @@ export const layer: Layer.Layer<
         ) {
           const instance = yield* instances.getInstance(input.providerInstanceId);
           const snapshot = instance ? yield* instance.snapshot.getSnapshot : undefined;
-          const model = input.model;
-          const resetAt = yield* fallbackUsageLimitResetAt(snapshot, occurredAt, model);
+          const model = payloadInput.usageLimitFallbackModel ?? input.model ?? null;
+          const resetAt = yield* fallbackUsageLimitResetAt(
+            snapshot,
+            input.event.driver,
+            occurredAt,
+            model,
+          );
           if (resetAt !== null) payload = { ...payload, failure: { ...payload.failure, resetAt } };
         }
         return yield* decodeDomainEvent(
@@ -530,6 +534,37 @@ export const layer: Layer.Layer<
                 }),
               ];
             }
+            case "thread_model_selection.updated": {
+              const { instanceId, changes } = input.event;
+              const thread = yield* projections.getThread(input.event.threadId).pipe(
+                Effect.catchTags({
+                  ProjectionStoreThreadNotFoundError: () => Effect.succeed(null),
+                }),
+              );
+              const current = thread?.modelSelection;
+              if (thread === null || current?.instanceId !== instanceId || !current.options) {
+                return [];
+              }
+              let changed = false;
+              const options = current.options.map((option) => {
+                const change = changes.find(
+                  (candidate) => candidate.id === option.id && candidate.from === option.value,
+                );
+                if (change === undefined) return option;
+                changed = true;
+                return { ...option, value: change.to };
+              });
+              if (!changed) return [];
+              const now = yield* DateTime.now;
+              return [
+                yield* makeDomainEvent(input, {
+                  type: "thread.model-selection-updated",
+                  threadId: thread.id,
+                  payload: { ...thread, modelSelection: { ...current, options }, updatedAt: now },
+                  occurredAt: now,
+                }),
+              ];
+            }
             case "provider_session.updated":
               return [
                 yield* makeDomainEvent(input, {
@@ -685,9 +720,10 @@ export const layer: Layer.Layer<
             }
             case "background_work.updated":
               return [];
+            case "background_work.lost":
             case "command_output.delta":
             case "prompt_suggestion.updated":
-              // The session manager serves these to clients before ingestion.
+              // The session manager handles these before ingestion.
               return [];
             case "turn.terminal": {
               const dismissed = yield* dismissNativeUserInputs(
@@ -706,47 +742,27 @@ export const layer: Layer.Layer<
               // A proxied CLI can drop the reset time; the hub still knows when its pool refills.
               const needsUsageLimitReset =
                 reported.class === "usage_limit" && reported.resetAt == null;
-              const snapshot = needsUsageLimitReset
-                ? yield* Effect.flatMap(
-                    instances.getInstance(input.providerInstanceId),
-                    (instance) => instance?.snapshot.getSnapshot ?? Effect.undefined,
-                  )
-                : undefined;
-              const endpoint = snapshot?.auth.endpoint;
-              const failingModel =
-                needsUsageLimitReset && (endpoint !== undefined || input.model === undefined)
-                  ? yield* Effect.gen(function* () {
-                      // The failing run's model, which may differ from a selection changed mid-turn.
-                      const { runs } =
-                        input.runId === undefined
-                          ? { runs: [] }
-                          : yield* projections.getThreadRecords(input.threadId, ["runs"], {
-                              runIds: [input.runId],
-                            });
-                      return (
-                        runs[0]?.modelSelection ??
-                        (yield* projections.getThread(input.threadId)).modelSelection
-                      ).model;
-                    }).pipe(Effect.orElseSucceed(() => null))
-                  : null;
-              const hubResetAt =
-                endpoint === undefined
-                  ? null
-                  : yield* usageLimitResets.resetAt(input.event.driver, endpoint, failingModel);
-              const resetAt = needsUsageLimitReset
-                ? (hubResetAt ??
-                  (yield* fallbackUsageLimitResetAt(
-                    snapshot,
-                    occurredAt,
-                    input.model ?? failingModel ?? undefined,
-                  )))
+              const failingModel = needsUsageLimitReset
+                ? yield* Effect.gen(function* () {
+                    // The failing run's model, which may differ from a selection changed mid-turn.
+                    const { runs } =
+                      input.runId === undefined
+                        ? { runs: [] }
+                        : yield* projections.getThreadRecords(input.threadId, ["runs"], {
+                            runIds: [input.runId],
+                          });
+                    return (
+                      runs[0]?.modelSelection ??
+                      (yield* projections.getThread(input.threadId)).modelSelection
+                    ).model;
+                  }).pipe(Effect.orElseSucceed(() => input.model ?? null))
                 : null;
-              const failure = resetAt === null ? reported : { ...reported, resetAt };
               return [
                 ...dismissed,
                 yield* makeDomainEvent(input, {
                   type: "turn-item.updated",
-                  skipUsageLimitResetFallback: needsUsageLimitReset,
+                  occurredAt,
+                  ...(failingModel === null ? {} : { usageLimitFallbackModel: failingModel }),
                   payload: makeProviderFailureTurnItem({
                     driver: input.event.driver,
                     threadId: input.threadId,
@@ -755,7 +771,7 @@ export const layer: Layer.Layer<
                     providerThreadId: input.event.providerThreadId,
                     providerTurnId: input.event.providerTurnId,
                     itemOrdinal: input.event.failureItemOrdinal,
-                    failure,
+                    failure: reported,
                     ...(input.event.retry === undefined ? {} : { retry: input.event.retry }),
                     ...(input.event.retryStartedAt === undefined
                       ? {}
@@ -903,7 +919,9 @@ export const layer: Layer.Layer<
               (effect) =>
                 input.event.type === "app_thread.created"
                   ? threadCommands.withLock(input.event.appThread.id, effect)
-                  : effect,
+                  : input.event.type === "thread_model_selection.updated"
+                    ? threadCommands.withLock(input.event.threadId, effect)
+                    : effect,
             ),
         ),
     });

@@ -98,6 +98,12 @@ const make = Effect.gen(function* () {
             projection.subagents.some((task) =>
               ["idle", "pending", "running", "waiting"].includes(task.status),
             ) ||
+            (projection.thread.threadWatches?.length ?? 0) > 0 ||
+            (projection.thread.awaitedScheduledTaskIds?.length ?? 0) > 0 ||
+            (projection.thread.pullRequests ?? []).some(
+              (pullRequest) =>
+                pullRequest.watch !== undefined && pullRequest.source !== "stack-dismissed",
+            ) ||
             projection.turnItems.some(
               (item) =>
                 item.status === "running" || item.status === "pending" || item.status === "waiting",
@@ -110,6 +116,11 @@ const make = Effect.gen(function* () {
           const project = yield* projects.get(projection.thread.projectId);
           if (Option.isNone(project))
             return yield* new MachineHandoffError({ message: "Source project is unavailable" });
+          if (project.value.trackedFolders.length > 0) {
+            return yield* new MachineHandoffError({
+              message: "Machine handoff is not supported for multi-repo projects",
+            });
+          }
           const transcript = yield* threads
             .getThreadTranscript(input.threadId)
             .pipe(Effect.provideService(ServerEnvironment.ServerEnvironmentIdentity, environment));
@@ -176,6 +187,10 @@ const make = Effect.gen(function* () {
           if (Option.isNone(project))
             return yield* new MachineHandoffError({
               message: "Clone and register the destination project before importing",
+            });
+          if (project.value.trackedFolders.length > 0)
+            return yield* new MachineHandoffError({
+              message: "Machine handoff is not supported for multi-repo projects",
             });
           const identity = digest(yield* encodeImport(input));
           const completedMarker = path.join(

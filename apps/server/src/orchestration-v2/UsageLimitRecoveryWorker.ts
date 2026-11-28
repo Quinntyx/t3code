@@ -14,8 +14,7 @@ import {
 import { waitingOnAgents } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
   exhaustedUsageWindow,
-  usageLimitResetAt,
-  usageLimitSourceResetAt,
+  resolveUsageLimitResetAt,
   usageWindowsForModel,
 } from "@t3tools/shared/usageLimits";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -696,9 +695,7 @@ const makeSweep = Effect.gen(function* () {
           if (instance === undefined) return;
           const snapshot = yield* instance.snapshot.getSnapshot;
           const model = run.modelSelection.model;
-          const resetAt =
-            usageLimitResetAt(snapshot, nowMs, model) ??
-            usageLimitSourceResetAt(sources, snapshot, nowMs, model);
+          const resetAt = resolveUsageLimitResetAt(sources, snapshot, nowMs, model);
           if (resetAt === null) return;
           yield* eventSink.writeWithEffects({
             fillUsageLimitResetAtOnly: true,
@@ -748,18 +745,24 @@ const makeSweep = Effect.gen(function* () {
         ? []
         : [{ hasLinkedPullRequest: thread.hasLinkedPullRequest, thread, command }];
     });
+    const armCommands = ready.filter((entry) => entry.command.type === "thread.metadata.update");
+    const resumeCommands = ready.filter((entry) => entry.command.type !== "thread.metadata.update");
     const prioritizePullRequests =
       preferences.autoResumeLimitedThreads && preferences.autoResumePullRequestThreadsFirst;
     const activePullRequestThread =
       prioritizePullRequests &&
-      ready.length > 0 &&
-      ready.every((entry) => !entry.hasLinkedPullRequest)
+      resumeCommands.length > 0 &&
+      resumeCommands.every((entry) => !entry.hasLinkedPullRequest)
         ? yield* projections.hasActivePullRequestThread()
         : false;
-    const selected = selectLimitRecoveryCandidates(ready, {
-      prioritizePullRequests,
-      activePullRequestThread,
-    });
+    // Arming/snoozing never consumes provider allowance, so PR-first priority gates only resumes.
+    const selected = [
+      ...armCommands,
+      ...selectLimitRecoveryCandidates(resumeCommands, {
+        prioritizePullRequests,
+        activePullRequestThread,
+      }),
+    ];
     for (const { thread, command } of selected) {
       yield* Effect.gen(function* () {
         if (command.type === "thread.metadata.update" && command.limitRecovery != null) {

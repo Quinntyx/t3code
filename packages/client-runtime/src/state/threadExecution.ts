@@ -15,8 +15,9 @@ import {
   type ModelSelection,
   type OrchestrationV2NotificationSource,
   type OrchestrationV2PendingBackgroundTask,
-  type OrchestrationV2Goal,
+  type OrchestrationV2ProviderGoal,
   type OrchestrationV2ProviderSession,
+  type ProviderOptionDescriptor,
   type ServerProvider,
   type ServerProviderModel,
   type OrchestrationV2ExecutionNode,
@@ -35,6 +36,7 @@ import {
   waitingOnAgents,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
+  DEFAULT_VARIANT_CHOICE_ID,
   getModelSelectionStringOptionValue,
   getProviderOptionCurrentLabel,
   getProviderOptionStatedValue,
@@ -239,6 +241,7 @@ export const REASONING_EFFORT_OPTION_IDS: ReadonlyArray<string> = [
   "variant",
   "reasoning_effort",
   "thinking_level",
+  "thought_level",
 ];
 
 export function formatModelSelectionEffort(
@@ -250,11 +253,21 @@ export function formatModelSelectionEffort(
   if (!caps) return null;
   const options = withLegacyUltracodeEffort(caps.optionDescriptors, selection.options);
   const current = options ? { ...selection, options } : selection;
-  for (const id of REASONING_EFFORT_OPTION_IDS) {
-    const descriptor = caps.optionDescriptors?.find((candidate) => candidate.id === id);
-    if (descriptor?.type !== "select") continue;
-    const value = getProviderOptionStatedValue(id, current, reportedSelection);
-    if (value === undefined && id !== "variant") continue;
+  const selectDescriptors = (caps.optionDescriptors ?? []).filter(
+    (candidate) => candidate.type === "select",
+  );
+  const reasoningDescriptors = [
+    ...selectDescriptors.filter((candidate) => candidate.role === "reasoning"),
+    ...REASONING_EFFORT_OPTION_IDS.flatMap((id) => {
+      const descriptor = selectDescriptors.find(
+        (candidate) => candidate.id === id && candidate.role !== "reasoning",
+      );
+      return descriptor ? [descriptor] : [];
+    }),
+  ];
+  for (const descriptor of reasoningDescriptors) {
+    const value = getProviderOptionStatedValue(descriptor.id, current, reportedSelection);
+    if (value === undefined && descriptor.id !== "variant") continue;
     if (typeof value === "boolean") continue;
     // Bypass picker normalization so an obsolete choice cannot become a catalog default.
     const label = getProviderOptionCurrentLabel(
@@ -282,10 +295,24 @@ export function formatSubagentEffort(input: {
   if (provider.models.some((model) => model.slug === modelSlug)) {
     return formatModelSelectionEffort({ ...selection, model: modelSlug }, provider.models);
   }
+  return readSelectedEffortValue(selection);
+}
+
+/** The raw saved effort, preferring the option the model marks as its reasoning control. */
+export function readSelectedEffortValue(
+  selection: ModelSelection | undefined,
+  descriptors: ReadonlyArray<ProviderOptionDescriptor> = [],
+): string | null {
+  const ids = [
+    ...descriptors.flatMap((descriptor) =>
+      descriptor.type === "select" && descriptor.role === "reasoning" ? [descriptor.id] : [],
+    ),
+    ...REASONING_EFFORT_OPTION_IDS,
+  ];
   return (
-    REASONING_EFFORT_OPTION_IDS.map((id) => getModelSelectionStringOptionValue(selection, id)).find(
-      Boolean,
-    ) ?? null
+    ids
+      .map((id) => getModelSelectionStringOptionValue(selection, id))
+      .find((value) => value && value !== DEFAULT_VARIANT_CHOICE_ID) ?? null
   );
 }
 
@@ -332,7 +359,6 @@ export function deriveResumableRunId(
         "turnItems" | "attempts" | "providerTurns" | "providerThreads" | "providerSessions"
       >
     >,
-  _runtime?: Pick<ThreadStructureRuntime, "lastErrorClass"> | null,
 ): RunId | null {
   const run = resumableContinuationRun(projection.runs);
   if (run === null) return null;
@@ -408,7 +434,6 @@ export function deriveThreadStructureRuntime(
     (session) => session.providerInstanceId === projection.thread.providerInstanceId,
   );
   const usageLimitedRun = presentedUsageLimitRun(projection);
-  const capHit = projection.thread.consumptionCapHit ?? null;
   const latestRunProjection = presentedLatestRun(projection);
   const activityRun = deriveThreadActivityRun(projection);
   const liveActivityRun = latestMatchingRun(projection, (run) =>
@@ -427,13 +452,12 @@ export function deriveThreadStructureRuntime(
   const backgroundWorkHoldsRun = backgroundWorkHoldsCompletion(pendingBackgroundTasks);
   const agentsHoldRun = waitingOnAgents({ pendingBackgroundTasks });
   // A pull request watch can hold a thread that never ran.
-  if (latestRun === null && !backgroundWorkHoldsRun && capHit === null) return null;
+  if (latestRun === null && !backgroundWorkHoldsRun) return null;
   const activeRunId =
     latestMatchingRun(projection, (run) => INTERRUPTIBLE_RUN_STATUSES.has(run.status))?.id ?? null;
   const failureItem = latestRootProviderFailureItem(latestRunProjection, projection.turnItems);
   const sessionError = providerSession?.lastError ?? null;
-  const stalledRunId =
-    capHit === null ? (stalledRun(projection.runs, projection.turnItems)?.id ?? null) : null;
+  const stalledRunId = stalledRun(projection.runs, projection.turnItems)?.id ?? null;
   const stalled = presentThreadStall({
     stalled: stalledRunId !== null,
     runId: stalledRunId,
@@ -441,17 +465,14 @@ export function deriveThreadStructureRuntime(
   });
   return {
     // Active subagents/workflows keep the thread parked in Working (Delegating) and intentionally
-    // defer the usage-limit recovery notice until delegated work settles (unless cap-blocked).
-    status:
-      capHit !== null
+    // defer the usage-limit recovery notice until delegated work settles.
+    status: agentsHoldRun
+      ? "idle"
+      : usageLimitedRun
         ? "failed"
-        : agentsHoldRun
+        : backgroundWorkHoldsRun && latestRunProjection?.status !== "failed"
           ? "idle"
-          : usageLimitedRun
-            ? "failed"
-            : backgroundWorkHoldsRun && latestRunProjection?.status !== "failed"
-              ? "idle"
-              : (activityRun?.status ?? "idle"),
+          : (activityRun?.status ?? "idle"),
     activeRunId,
     activityStartedAt:
       liveActivityRun === null
@@ -459,18 +480,8 @@ export function deriveThreadStructureRuntime(
         : DateTime.formatIso(orchestrationV2RunWorkStartedAt(liveActivityRun)),
     providerInstanceId: projection.thread.providerInstanceId,
     providerName: providerSession?.driver ?? null,
-    ...(capHit === null
-      ? threadErrorSummary(failureItem?.failure ?? null, sessionError)
-      : {
-          lastError: capHit.reason,
-          lastErrorClass: "usage_limit" as const,
-          lastErrorCode: "consumption_cap",
-          usageLimitResetAt: null,
-        }),
-    lastErrorSource:
-      capHit === null
-        ? threadErrorSource(failureItem, sessionError, projection)
-        : `consumption_cap@${capHit.at}`,
+    ...threadErrorSummary(failureItem?.failure ?? null, sessionError),
+    lastErrorSource: threadErrorSource(failureItem, sessionError, projection),
     ...stalled,
   };
 }
@@ -940,7 +951,7 @@ export interface ProviderGoalPresentation {
   readonly canResume: boolean;
 }
 
-const PROVIDER_GOAL_TITLES: Record<OrchestrationV2Goal["status"], string> = {
+const PROVIDER_GOAL_TITLES: Record<OrchestrationV2ProviderGoal["status"], string> = {
   active: msg("Pursuing goal"),
   paused: msg("Goal paused"),
   blocked: msg("Goal blocked"),
@@ -957,7 +968,7 @@ function formatGoalTokens(tokens: number): string {
 }
 
 export function presentProviderGoal(
-  goal: OrchestrationV2Goal,
+  goal: OrchestrationV2ProviderGoal,
   working: boolean,
   resolve: MFunctionType = mFallback,
 ): ProviderGoalPresentation {

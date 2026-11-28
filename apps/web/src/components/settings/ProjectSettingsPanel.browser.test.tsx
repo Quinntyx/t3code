@@ -421,6 +421,12 @@ describe("project settings permissions", () => {
 
   it("moves a draft on the removed checkout to a remaining checkout of the group", async () => {
     setup();
+    const initialDrafts = useComposerDraftStore.getState();
+    using stack = new DisposableStack();
+    stack.defer(() => {
+      useComposerDraftStore.setState(initialDrafts, true);
+      useComposerDraftStore.persist.clearStorage();
+    });
     const draftId = DraftId.make("draft-handed-off");
     const [primaryProject, remoteProject] = state.projects;
     const drafts = useComposerDraftStore.getState();
@@ -536,13 +542,16 @@ describe("project identity reset", () => {
         input: { projectId: state.projects[0]!.id, title: "No project" },
       }),
     );
-    await userEvent.click(resetButton(screen, "project icon")!);
+    const iconReset = resetButton(screen, "project icon")!;
+    const iconRow = iconReset.closest('[data-slot="settings-row"]');
+    await userEvent.click(iconReset);
     await vi.waitFor(() =>
       expect(state.update).toHaveBeenLastCalledWith({
         environmentId: primaryId,
         input: { projectId: state.projects[0]!.id, faviconPath: null, projectIcon: scratchIcon },
       }),
     );
+    expect(document.activeElement).toBe(iconRow);
   });
 
   it("resets each member of a mixed group to its own default icon", async () => {

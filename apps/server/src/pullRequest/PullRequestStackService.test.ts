@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  GitRestackError,
   ProjectId,
   ProviderInstanceId,
   PullRequestOperationError,
@@ -131,7 +132,13 @@ function summary(
 
 const makeService = Effect.fn("makeStackService")(function* (input: {
   readonly root: string;
+  readonly trackedFolders?: ReadonlyArray<{
+    readonly id: string;
+    readonly name: string;
+    readonly path: string;
+  }>;
   readonly threads: ReadonlyArray<OrchestrationV2ThreadShell>;
+  readonly archivedThreads?: ReadonlyArray<OrchestrationV2ThreadShell>;
   readonly summaries: ReadonlyArray<PullRequestSummary>;
   readonly failMerge?: number;
   readonly supportsNativeStacks?: boolean;
@@ -145,6 +152,8 @@ const makeService = Effect.fn("makeStackService")(function* (input: {
 }) {
   const summaries = new Map(input.summaries.map((entry) => [entry.number, entry]));
   const summaryReads: number[] = [];
+  const nativeStackSupportReads: number[] = [];
+  const nativeStackReads: number[] = [];
   const retargets: Array<{ readonly number: number; readonly baseBranch: string }> = [];
   const merges: number[] = [];
   const mergeExpectedHeads: Array<{
@@ -177,8 +186,15 @@ const makeService = Effect.fn("makeStackService")(function* (input: {
               const headSha = yield* input.resolveHeadSha(entry);
               return headSha === undefined ? entry : { ...entry, headSha };
             }),
-          supportsNativeStacks: () => Effect.succeed(input.supportsNativeStacks ?? false),
-          stack: () => input.nativeStack ?? Effect.succeed(null),
+          supportsNativeStacks: (ref) =>
+            Effect.sync(() => {
+              nativeStackSupportReads.push(ref.number);
+              return input.supportsNativeStacks ?? false;
+            }),
+          stack: (ref) =>
+            Effect.sync(() => {
+              nativeStackReads.push(ref.number);
+            }).pipe(Effect.andThen(input.nativeStack ?? Effect.succeed(null))),
           changeBaseBranch: (ref) =>
             found(ref.number).pipe(
               Effect.map((entry) => {
@@ -217,7 +233,7 @@ const makeService = Effect.fn("makeStackService")(function* (input: {
               schemaVersion: 1,
               snapshotSequence: 1,
               threads: input.threads,
-              archivedThreads: [],
+              archivedThreads: input.archivedThreads ?? [],
             }),
           getThreadShell: (threadId) =>
             Effect.succeed(input.threads.find((candidate) => candidate.id === threadId) ?? null),
@@ -229,6 +245,9 @@ const makeService = Effect.fn("makeStackService")(function* (input: {
               title: "app",
               hasCustomTitle: false,
               workspaceRoot: input.root,
+              ...(input.trackedFolders === undefined
+                ? {}
+                : { trackedFolders: input.trackedFolders }),
               repositoryIdentity: null,
               defaultModelSelection: null,
               defaultThreadEnvMode: null,
@@ -255,6 +274,8 @@ const makeService = Effect.fn("makeStackService")(function* (input: {
   return {
     service,
     summaryReads,
+    nativeStackSupportReads,
+    nativeStackReads,
     retargets,
     merges,
     mergeExpectedHeads,
@@ -313,6 +334,43 @@ it.layer(layerTest)("PullRequestStackService", (it) => {
   });
 
   describe("after a merge", () => {
+    it.effect("leaves a multi-repo project's task folders untouched", () =>
+      Effect.gen(function* () {
+        const { root, worktrees } = yield* makeRepository;
+        const harness = yield* makeService({
+          root,
+          trackedFolders: [{ id: "repo-a", name: "a", path: `${root}/a` }],
+          threads: [
+            thread("b", {
+              branch: "b",
+              baseBranch: "a",
+              worktreePath: worktrees.b,
+              pullRequests: [link(2, { head: "b", base: "a" })],
+            }),
+          ],
+          summaries: [summary(2, "b", "a")],
+        });
+
+        const report = yield* harness.service.afterMerge({
+          projectId: PROJECT_ID,
+          repository: REPOSITORY,
+          number: 1,
+          mergedAt: "2026-11-02T00:00:00.000Z",
+          headBranch: "a",
+          baseBranch: "main",
+          restackDependents: false,
+        });
+
+        assert.deepStrictEqual(report, { retargeted: [2], failed: [], restacks: [] });
+        const writtenBase = yield* git(worktrees.b, [
+          "config",
+          "--get",
+          "branch.b.t3-merge-base",
+        ]).pipe(Effect.match({ onFailure: () => null, onSuccess: (value) => value }));
+        assert.equal(writtenBase, null);
+      }),
+    );
+
     it.effect(
       "retargets only open, linked, host-unstacked pull requests based on the merged branch",
       () =>
@@ -446,6 +504,34 @@ it.layer(layerTest)("PullRequestStackService", (it) => {
         yield* git(worktrees.b, ["rev-parse", "HEAD"]),
       );
       assert.equal(yield* git(worktrees.c, ["log", "--format=%s", "b..HEAD"]), "c work 2\nc work");
+    }),
+  );
+
+  it.effect("authorizes every stacked sibling before restacking any of them", () =>
+    Effect.gen(function* () {
+      const { root, worktrees } = yield* makeRepository;
+      yield* commit(worktrees.b, "b2.txt", "more b work");
+      const headBefore = yield* git(worktrees.c, ["rev-parse", "HEAD"]);
+      const threads = [
+        thread("b", { branch: "b", baseBranch: "a", worktreePath: worktrees.b }),
+        thread("c", { branch: "c", baseBranch: "b", worktreePath: worktrees.c }),
+      ];
+      const harness = yield* makeService({ root, threads, summaries: [] });
+      const authorized: string[] = [];
+
+      const error = yield* harness.service
+        .restackDependents({
+          threadId: ThreadId.make("b"),
+          authorizeTarget: (target) => {
+            authorized.push(target.id);
+            return Effect.fail(new GitRestackError({ threadId: target.id, detail: "not allowed" }));
+          },
+        })
+        .pipe(Effect.flip);
+
+      assert.deepStrictEqual(authorized, ["c"]);
+      assert.include(error.message, "not allowed");
+      assert.equal(yield* git(worktrees.c, ["rev-parse", "HEAD"]), headBefore);
     }),
   );
 
@@ -597,7 +683,262 @@ it.layer(layerTest)("PullRequestStackService", (it) => {
         const err = yield* failingNative.service.mergeStack(target).pipe(Effect.flip);
         assert.include(err.message, "Host stack API down.");
         assert.deepStrictEqual(failingNative.merges, []);
+
+        // Native-stack host without stackActions (e.g. TanStack Source): merges the target PR
+        // directly without `stackNumber`, since the host lands every layer below it automatically.
+        const tanstackStyle = yield* makeService({
+          root,
+          threads: stack(worktrees).threads,
+          summaries: [
+            summary(1, "a", "main"),
+            summary(2, "b", "a"),
+            summary(3, "c", "b", "open", {
+              stack: { number: 9, position: 3, size: 3, base: "main" },
+            }),
+          ],
+          supportsNativeStacks: false,
+          nativeStack: Effect.succeed({
+            id: "stack-9",
+            number: 9,
+            url: "https://source.tanstack.com/acme/app/stacks/9",
+            base: "main",
+            layers: [
+              {
+                number: 1,
+                title: "#1",
+                url: "https://source.tanstack.com/acme/app/pull/1",
+                state: "merged",
+                isDraft: false,
+                headBranch: "a",
+                baseBranch: "main",
+                headSha: "aaa",
+              },
+              {
+                number: 2,
+                title: "#2",
+                url: "https://source.tanstack.com/acme/app/pull/2",
+                state: "open",
+                isDraft: false,
+                headBranch: "b",
+                baseBranch: "a",
+                headSha: "bbb",
+              },
+              {
+                number: 3,
+                title: "#3",
+                url: "https://source.tanstack.com/acme/app/pull/3",
+                state: "open",
+                isDraft: false,
+                headBranch: "c",
+                baseBranch: "b",
+                headSha: "ccc",
+              },
+            ],
+          }),
+        });
+        assert.deepStrictEqual(yield* tanstackStyle.service.mergeStack(target), { merged: [2, 3] });
+        assert.deepStrictEqual(tanstackStyle.merges, [3]);
+        assert.deepStrictEqual(tanstackStyle.nativeStackMerges, []);
+
+        // TanStack Source style: requireMultiLayer refuses a single-layer stack, and short expectedHeadSha resolves to full headSha.
+        const fullHead = "abcdef1234567890abcdef1234567890abcdef12";
+        const tanstackSingle = yield* makeService({
+          root,
+          threads: [],
+          summaries: [
+            summary(3, "c", "main", "open", {
+              headSha: fullHead,
+              stack: { number: 9, position: 1, size: 1, base: "main" },
+            }),
+          ],
+          supportsNativeStacks: false,
+          nativeStack: Effect.succeed({
+            id: "stack-9",
+            number: 9,
+            url: "https://source.test/stacks/9",
+            base: "main",
+            layers: [{ number: 3, state: "open", headBranch: "c", headSha: fullHead }],
+          }),
+        });
+        const singleErr = yield* tanstackSingle.service
+          .mergeStack({ ...target, requireMultiLayer: true, expectedHeadSha: "abcdef12" })
+          .pipe(Effect.flip);
+        assert.include(singleErr.message, "not in a stack this host can merge");
+
+        const tanstackShortSha = yield* makeService({
+          root,
+          threads: [],
+          summaries: [
+            summary(3, "c", "b", "open", {
+              headSha: fullHead,
+              stack: { number: 9, position: 2, size: 2, base: "main" },
+            }),
+          ],
+          supportsNativeStacks: false,
+          nativeStack: Effect.succeed({
+            id: "stack-9",
+            number: 9,
+            url: "https://source.test/stacks/9",
+            base: "main",
+            layers: [
+              { number: 2, state: "open", headBranch: "b", headSha: "22222222" },
+              { number: 3, state: "open", headBranch: "c", headSha: fullHead },
+            ],
+          }),
+        });
+        assert.deepStrictEqual(
+          yield* tanstackShortSha.service.mergeStack({
+            ...target,
+            requireMultiLayer: true,
+            expectedHeadSha: "abcdef12",
+          }),
+          { merged: [2, 3] },
+        );
+        assert.deepStrictEqual(tanstackShortSha.mergeExpectedHeads, [
+          { number: 3, expectedHeadSha: fullHead },
+        ]);
+
+        // Derived stacks in multi-repo projects reject before mutating the forge; the summary
+        // read is only how the merge learns the PR has no host-managed stack.
+        const multiRepo = yield* makeService({
+          root,
+          trackedFolders: [{ id: "repo-a", name: "a", path: `${root}/a` }],
+          threads: [],
+          summaries: [
+            summary(1, "a", "main", "open", { headSha: "11111111" }),
+            summary(2, "b", "a", "open", { headSha: "22222222" }),
+          ],
+        });
+        const multiRepoErr = yield* multiRepo.service
+          .mergeStack({ projectId: PROJECT_ID, repository: REPOSITORY, number: 2 })
+          .pipe(Effect.flip);
+        assert.include(multiRepoErr.message, "not supported for multi-repo projects");
+        assert.deepStrictEqual(multiRepo.merges, []);
+        assert.deepStrictEqual(multiRepo.summaryReads, [2]);
+        assert.deepStrictEqual(multiRepo.nativeStackSupportReads, [2]);
+        assert.deepStrictEqual(multiRepo.nativeStackReads, []);
+
+        // A host-owned native stack still merges through the forge in a multi-repo project.
+        const multiRepoNative = yield* makeService({
+          root,
+          trackedFolders: [{ id: "repo-a", name: "a", path: `${root}/a` }],
+          threads: [],
+          summaries: [summary(2, "b", "a", "open", { headSha: "22222222" })],
+          supportsNativeStacks: true,
+          nativeStack: Effect.succeed({
+            id: "stack-9",
+            number: 9,
+            url: "https://github.com/acme/app/stacks/9",
+            base: "main",
+            layers: [{ number: 2, state: "open", headBranch: "b", headSha: "22222222" }],
+          }),
+        });
+        assert.deepStrictEqual(
+          yield* multiRepoNative.service.mergeStack({
+            projectId: PROJECT_ID,
+            repository: REPOSITORY,
+            number: 2,
+          }),
+          { merged: [2] },
+        );
+        assert.deepStrictEqual(multiRepoNative.nativeStackMerges, [
+          {
+            number: 2,
+            stackNumber: 9,
+            expectedStackHeads: [{ number: 2, headSha: "22222222" }],
+          },
+        ]);
+        assert.deepStrictEqual(multiRepoNative.merges, []);
+        assert.deepStrictEqual(multiRepoNative.summaryReads, [2]);
+
+        const multiRepoStacked = yield* makeService({
+          root,
+          trackedFolders: [{ id: "repo-a", name: "a", path: `${root}/a` }],
+          threads: [],
+          summaries: [
+            summary(2, "b", "a", "open", {
+              headSha: "22222222",
+              stack: { number: 9, position: 1, size: 2, base: "main" },
+            }),
+          ],
+          supportsNativeStacks: false,
+          nativeStack: Effect.succeed({
+            id: "stack-9",
+            number: 9,
+            url: "https://source.test/stacks/9",
+            base: "main",
+            layers: [{ number: 2, state: "open", headBranch: "b", headSha: "22222222" }],
+          }),
+        });
+        assert.deepStrictEqual(
+          yield* multiRepoStacked.service.mergeStack({
+            projectId: PROJECT_ID,
+            repository: REPOSITORY,
+            number: 2,
+          }),
+          { merged: [2] },
+        );
+        assert.deepStrictEqual(multiRepoStacked.summaryReads, [2]);
+        assert.deepStrictEqual(multiRepoStacked.nativeStackReads, [2]);
+        assert.deepStrictEqual(multiRepoStacked.merges, [2]);
       }),
+    );
+
+    it.effect(
+      "refuses restacking a shared-checkout thread while another active or archived thread is busy there",
+      () =>
+        Effect.gen(function* () {
+          const { root, worktrees } = yield* makeRepository;
+          const { resolveHeadSha } = yield* attachOrigin(root, worktrees);
+          const base = stack(worktrees);
+          // Thread b runs in the shared project root (worktreePath: null), alongside an active sibling.
+          const sharedThreads = [
+            ...base.threads.map((thread) =>
+              thread.branch === "b" ? { ...thread, worktreePath: null } : thread,
+            ),
+            {
+              ...base.threads[0]!,
+              id: ThreadId.make("thread-shared-busy"),
+              branch: "other",
+              worktreePath: null,
+              activeRunId: RunId.make("run-busy-shared"),
+            },
+          ];
+          const sharedHarness = yield* makeService({
+            root,
+            resolveHeadSha,
+            threads: sharedThreads,
+            summaries: base.summaries,
+          });
+          const err = yield* sharedHarness.service.mergeStack(target).pipe(Effect.flip);
+          assert.deepStrictEqual(sharedHarness.merges, [1]);
+          assert.include(err.message, "a turn was running");
+
+          // Archived thread with an active run in the same shared checkout also blocks restacking.
+          const { root: rootArchived, worktrees: wtArchived } = yield* makeRepository;
+          const { resolveHeadSha: resolveArchived } = yield* attachOrigin(rootArchived, wtArchived);
+          const baseArchived = stack(wtArchived);
+          const archivedHarness = yield* makeService({
+            root: rootArchived,
+            resolveHeadSha: resolveArchived,
+            threads: baseArchived.threads.map((thread) =>
+              thread.branch === "b" ? { ...thread, worktreePath: null } : thread,
+            ),
+            archivedThreads: [
+              {
+                ...baseArchived.threads[0]!,
+                id: ThreadId.make("thread-archived-busy"),
+                branch: "archived-other",
+                worktreePath: null,
+                activityRunStatus: "running",
+              },
+            ],
+            summaries: baseArchived.summaries,
+          });
+          const archivedErr = yield* archivedHarness.service.mergeStack(target).pipe(Effect.flip);
+          assert.deepStrictEqual(archivedHarness.merges, [1]);
+          assert.include(archivedErr.message, "a turn was running");
+        }),
     );
 
     it.effect(

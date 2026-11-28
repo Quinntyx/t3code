@@ -1,4 +1,4 @@
-import { IsoDateTime, RunId } from "@t3tools/contracts";
+import { RunId } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -6,7 +6,7 @@ import { usageLimitRecoveryBannerItem } from "./UsageLimitRecoveryBanner";
 
 const stoppedAt = new Date(2026, 9, 20, 12, 0);
 
-function bannerDescription(resetAt: Date, timestampFormat: TimestampFormat) {
+function bannerItem(resetAt: Date, timestampFormat: TimestampFormat = "24-hour") {
   return usageLimitRecoveryBannerItem({
     runId: RunId.make("run-1"),
     errorCode: null,
@@ -18,7 +18,7 @@ function bannerDescription(resetAt: Date, timestampFormat: TimestampFormat) {
     recovery: null,
     timestampFormat,
     onChange: async () => {},
-  }).description;
+  });
 }
 
 describe("usageLimitRecoveryBannerItem", () => {
@@ -27,35 +27,60 @@ describe("usageLimitRecoveryBannerItem", () => {
     ["24-hour", "Resets 17:30"],
   ] as const)("formats a same-day reset with the %s setting", (timestampFormat, expected) => {
     using _now = vi.spyOn(Date, "now").mockReturnValue(stoppedAt.getTime());
-    expect(bannerDescription(new Date(2026, 9, 20, 17, 30), timestampFormat)).toBe(expected);
-  });
-
-  it("does not offer provider recovery for a thread's own consumption cap", () => {
-    const item = usageLimitRecoveryBannerItem({
-      runId: RunId.make("run-1"),
-      errorCode: null,
-      resetAt: new Date(2026, 9, 20, 17, 30).toISOString(),
-      stoppedAt: stoppedAt.toISOString(),
-      settled: false,
-      requestPending: false,
-      snoozedUntil: null,
-      recovery: null,
-      consumptionCapHit: {
-        at: IsoDateTime.make(stoppedAt.toISOString()),
-        reason: "API spend reached $1.00.",
-      },
-      timestampFormat: "24-hour",
-      onChange: async () => {},
-    });
-    expect(item.actions).toBeUndefined();
-    expect(item.title).toBe("Consumption cap reached");
-    expect(item.description).toContain("Raise or remove the thread's consumption cap");
+    expect(bannerItem(new Date(2026, 9, 20, 17, 30), timestampFormat).description).toBe(expected);
   });
 
   it("names the day when the reset is tomorrow", () => {
     using _now = vi.spyOn(Date, "now").mockReturnValue(stoppedAt.getTime());
-    expect(bannerDescription(new Date(2026, 9, 21, 17, 30), "24-hour")).toBe(
-      "Resets tomorrow at 17:30",
-    );
+    expect(bannerItem(new Date(2026, 9, 21, 17, 30)).description).toBe("Resets tomorrow at 17:30");
+  });
+
+  it("uses past-tense copy after the reset time has passed", () => {
+    const resetAt = new Date(2026, 9, 20, 15, 0);
+    {
+      using _before = vi
+        .spyOn(Date, "now")
+        .mockReturnValue(new Date(2026, 9, 20, 14, 57).getTime());
+      expect(bannerItem(resetAt).description).toBe("Resets 15:00");
+    }
+    {
+      using _after = vi.spyOn(Date, "now").mockReturnValue(new Date(2026, 9, 20, 15, 14).getTime());
+      expect(bannerItem(resetAt).description).toBe("Reset 15:00");
+    }
+  });
+
+  it("keeps Resumes copy until a later snooze wake time, then falls back to Reset", () => {
+    const resetAt = new Date(2026, 9, 20, 15, 0);
+    const snoozedUntil = new Date(2026, 9, 20, 16, 0);
+    const runId = RunId.make("run-1");
+    const makeScheduled = () =>
+      usageLimitRecoveryBannerItem({
+        runId,
+        errorCode: null,
+        resetAt: resetAt.toISOString(),
+        stoppedAt: stoppedAt.toISOString(),
+        settled: false,
+        requestPending: false,
+        snoozedUntil: snoozedUntil.toISOString(),
+        recovery: {
+          runId,
+          resetAt: resetAt.toISOString(),
+          autoResume: true,
+        },
+        timestampFormat: "24-hour",
+        onChange: async () => {},
+      });
+    {
+      using _between = vi
+        .spyOn(Date, "now")
+        .mockReturnValue(new Date(2026, 9, 20, 15, 14).getTime());
+      expect(makeScheduled().description).toBe("Resumes 16:00");
+    }
+    {
+      using _afterSnooze = vi
+        .spyOn(Date, "now")
+        .mockReturnValue(new Date(2026, 9, 20, 16, 5).getTime());
+      expect(makeScheduled().description).toBe("Reset 15:00");
+    }
   });
 });

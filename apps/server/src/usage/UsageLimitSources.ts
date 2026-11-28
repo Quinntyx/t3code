@@ -4,7 +4,6 @@ import {
   type ProviderConsumeResetCreditOutcome,
   type UsageLimitSourceConsumeResetCreditInput,
   type ProviderConsumeResetCreditResult,
-  type ProviderDriverKind,
   type ServerProvider,
   type ServerSettings,
   UsageLimitSourceConfig,
@@ -13,6 +12,11 @@ import {
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
+import {
+  hubPoolResetAt,
+  resolveInstanceHubRoutes,
+  resolveUsageLimitResetAt,
+} from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -30,7 +34,6 @@ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretReso
 import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
 import { resolveSettingsSecrets } from "../secrets/settingsSecretValue.ts";
 import * as Settings from "../serverSettings.ts";
-import { windowLimitsModel } from "../provider/claudeUsageLimits.ts";
 import { makeCliproxyApi } from "./cliproxyApi.ts";
 
 export class UsageLimitSources extends Context.Service<
@@ -88,7 +91,9 @@ function keepLastGoodReadings(
             candidate.email === account.email &&
             candidate.workspaceId === account.workspaceId,
         );
-        return last && !last.usageLimits.unavailable ? last : account;
+        if (!last || last.usageLimits.unavailable) return account;
+        // Only the reading is lent; an unread model list stays unknown.
+        return { ...last, models: account.models };
       }),
     };
   });
@@ -330,37 +335,11 @@ export const layer = Layer.effect(UsageLimitSources, make).pipe(
   Layer.provide(SecretResolverLayer.layer),
 );
 
-/** A hub answers with a usage limit only when every account it routes the driver to is spent. */
-export function hubPoolResetAt(
-  sources: ReadonlyArray<UsageLimitSourceSnapshot>,
-  driver: ProviderDriverKind,
-  model: string | null,
-  now: number,
-): string | null {
-  let earliest: number | null = null;
-  for (const source of sources) {
-    for (const account of source.accounts) {
-      if (account.driver !== driver) continue;
-      // An unread account may be the one still blocked, so its refill is unknown.
-      if (account.usageLimits.unavailable) return null;
-      const spent = account.usageLimits.windows.filter(
-        (window) => window.usedPercent >= 100 && windowLimitsModel(window, model),
-      );
-      if (spent.length === 0) return null;
-      const resets = spent.map((window) => Date.parse(window.resetsAt ?? ""));
-      if (resets.some((reset) => !Number.isFinite(reset))) return null;
-      const recoversAt = Math.max(...resets);
-      if (recoversAt <= now) return null;
-      earliest = earliest === null ? recoversAt : Math.min(earliest, recoversAt);
-    }
-  }
-  return earliest === null ? null : DateTime.formatIso(DateTime.makeUnsafe(earliest));
-}
+export { hubPoolResetAt };
 
 export class UsageLimitResetFallback extends Context.Reference<{
   readonly resetAt: (
-    driver: ProviderDriverKind,
-    endpoint: string,
+    provider: Pick<ServerProvider, "driver" | "auth" | "usageRoutes">,
     model: string | null,
   ) => Effect.Effect<string | null>;
 }>("t3/usage/UsageLimitResetFallback", {
@@ -372,19 +351,18 @@ export const layerResetFallback = Layer.effect(
   Effect.gen(function* () {
     const sources = yield* UsageLimitSources;
     return {
-      resetAt: Effect.fn("UsageLimitResetFallback.resetAt")(function* (driver, endpoint, model) {
-        // Only the hub at the instance's endpoint serves its turns.
-        const atEndpoint = Effect.map(sources.current, (current) =>
-          current.filter((source) => source.origin === endpoint),
-        );
-        if ((yield* atEndpoint).length === 0) return null;
+      resetAt: Effect.fn("UsageLimitResetFallback.resetAt")(function* (provider, model) {
+        // Only the hubs routed for this provider and model serve its turns.
+        if (resolveInstanceHubRoutes(provider, yield* sources.current, model).hubs.length === 0) {
+          return null;
+        }
         // The pool usually ran out after the last poll, so the cached accounts still show room.
         yield* sources.refresh.pipe(Effect.timeout("5 seconds"), Effect.ignore);
-        return hubPoolResetAt(
-          yield* atEndpoint,
-          driver,
-          model,
+        return resolveUsageLimitResetAt(
+          yield* sources.current,
+          provider,
           DateTime.toEpochMillis(yield* DateTime.now),
+          model,
         );
       }),
     };

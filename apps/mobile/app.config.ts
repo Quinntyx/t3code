@@ -360,7 +360,12 @@ const config: ExpoConfig = {
             },
             {
               fontFamily: "DMSans-Bold",
-              fontDefinitions: [{ path: dmSansFonts.bold, weight: 700 }],
+              // Android picks fallback glyphs (such as Vietnamese) at the requested weight, so bold text
+              // asks for 700; the 400 entry lets a relative bold step (Typeface.BOLD) land on 700 too.
+              fontDefinitions: [
+                { path: dmSansFonts.bold, weight: 400 },
+                { path: dmSansFonts.bold, weight: 700 },
+              ],
             },
             {
               fontFamily: "AtkinsonHyperlegible-Regular",
@@ -368,7 +373,11 @@ const config: ExpoConfig = {
             },
             {
               fontFamily: "AtkinsonHyperlegible-Bold",
-              fontDefinitions: [{ path: atkinsonFonts.bold, weight: 700 }],
+              // Like DM Sans: 400 catches a relative bold step, 700 keeps fallback glyphs bold.
+              fontDefinitions: [
+                { path: atkinsonFonts.bold, weight: 400 },
+                { path: atkinsonFonts.bold, weight: 700 },
+              ],
             },
             // Code surfaces bold tokens by weight, so this family keeps both weights; iOS uses the same family name.
             {
@@ -497,9 +506,6 @@ const config: ExpoConfig = {
   ],
   extra: {
     appVariant: APP_VARIANT,
-    secretsFeatureEnabled: ["1", "true"].includes(
-      process.env.T3CODE_FEATURE_SECRETS?.trim().toLowerCase() ?? "",
-    ),
     iosPersonalTeamBuild: isIosPersonalTeamBuild,
     relay: {
       url: repoEnv.T3CODE_RELAY_URL ?? null,

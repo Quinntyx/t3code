@@ -88,7 +88,6 @@ export interface ProjectThreadAwarenessV2Input {
   readonly thread: Pick<
     OrchestrationV2ThreadShell,
     | "activityRunStatus"
-    | "consumptionCapHit"
     | "id"
     | "lineage"
     | "latestRunBackgroundWake"
@@ -170,7 +169,7 @@ function resolveThreadAwarenessPhaseV2(
   if (subagentRequest !== null) {
     return subagentRequest.waitsForInput === true ? "waiting_for_input" : "waiting_for_approval";
   }
-  // A stalled thread's failed run is retried by the server, so it is still working.
+  // A stalled thread's failed run is retried by the server.
   if (thread.stalled === true) return "running";
   switch (thread.activityRunStatus ?? thread.status) {
     case "preparing":
@@ -185,7 +184,7 @@ function resolveThreadAwarenessPhaseV2(
         ? "running"
         : "completed";
     case "failed":
-      return thread.consumptionCapHit == null && waitingOnAgents(thread) ? "running" : "failed";
+      return waitingOnAgents(thread) ? "running" : "failed";
     case "idle":
     case "queued":
     case "interrupted":

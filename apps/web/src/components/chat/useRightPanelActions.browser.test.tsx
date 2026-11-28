@@ -76,7 +76,7 @@ function Harness() {
     threadPanelPresentation: "inline",
     isServerThread: true,
     embedded: false,
-    isGitRepo: true,
+    diffAvailable: true,
     browserAvailable: false,
     canOperatePreview: false,
     diffOpen,
@@ -114,7 +114,7 @@ function reset() {
     byThreadKey: {},
     voiceOpen: false,
     voiceActive: false,
-    visibleThreadKey: null,
+    visibleThreadKey: "env-1:thread-A",
     userActionRevisionByThreadKey: {},
     closeRevisionByThreadKey: {},
   });

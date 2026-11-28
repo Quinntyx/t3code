@@ -11,6 +11,12 @@ import { createJSONStorage, persist } from "zustand/middleware";
 import { useClosedViewStore } from "./closedViewStore";
 import { m } from "./i18n/messages";
 import { resolveStorage } from "./lib/storage";
+import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
+import {
+  decodeLinkedThreadSurface,
+  linkedThreadSurface,
+  type LinkedThreadSurface,
+} from "./linkedThreadSurface";
 import type { ThreadPanelPresentation } from "./rightPanelLayout";
 import type { ChatFileAttachment } from "./types";
 
@@ -25,7 +31,8 @@ const RIGHT_PANEL_KINDS = [
   "pull-requests",
   "issue",
   "notebook",
-  "side-chat",
+  "thread",
+  "linked-thread",
 ] as const;
 /**
  * Per-thread panel surfaces. Voice is not one: it is a single app-wide surface pinned into every
@@ -102,7 +109,31 @@ export type ThreadRightPanelSurface =
       url?: string;
     }
   | { id: "notebook"; kind: "notebook" }
-  | { id: `side-chat:${string}`; kind: "side-chat"; threadId: ThreadId };
+  /**
+   * A thread of the panel's environment shown beside it: a side chat or a subagent. Which one is
+   * the thread's own lineage, so the surface only names it.
+   */
+  | ThreadSurface
+  /** A linked environment's thread, read through `viaEnvironmentId`; it has no thread here. */
+  | LinkedThreadSurface;
+
+export type ThreadSurface = { id: `thread:${string}`; kind: "thread"; threadId: ThreadId };
+
+const threadSurface = (threadId: ThreadId): ThreadSurface => ({
+  id: `thread:${threadId}`,
+  kind: "thread",
+  threadId,
+});
+
+/**
+ * A saved thread surface with its id rebuilt, or null when it names no thread. Builds before
+ * subagents opened here saved it as `side-chat`.
+ */
+export function decodeThreadSurface(surface: object): ThreadSurface | null {
+  const { kind, threadId } = surface as Record<string, unknown>;
+  if ((kind !== "thread" && kind !== "side-chat") || typeof threadId !== "string") return null;
+  return threadId === "" ? null : threadSurface(ThreadId.make(threadId));
+}
 
 /**
  * The one app-wide Voice surface. It is pinned into whichever panel is on screen rather than
@@ -113,7 +144,7 @@ const VOICE_SURFACE: VoiceSurface = { id: "voice", kind: "voice" };
 export type RightPanelSurface = ThreadRightPanelSurface | VoiceSurface;
 
 const RIGHT_PANEL_STORAGE_KEY = "t3code:right-panel-state:v2";
-const RIGHT_PANEL_STORAGE_VERSION = 15;
+const RIGHT_PANEL_STORAGE_VERSION = 16;
 
 export const PULL_REQUESTS_PANEL_REF = scopeThreadRef(
   EnvironmentId.make("pull-requests-panel"),
@@ -176,9 +207,16 @@ export interface RightPanelStoreState {
   ) => boolean;
   open: (
     ref: ScopedThreadRef,
-    kind: Exclude<RightPanelKind, "file" | "terminal" | "pull-request" | "issue" | "side-chat">,
+    kind: Exclude<
+      RightPanelKind,
+      "file" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread"
+    >,
   ) => void;
-  openSideChat: (ref: ScopedThreadRef, threadId: ThreadId) => void;
+  /** Opens a side chat or subagent of `ref`'s environment as a tab; `ref` itself has no tab. */
+  openThread: (ref: ScopedThreadRef, threadId: ThreadId) => void;
+  openLinkedThread: (ref: ScopedThreadRef, target: LinkedThreadTarget) => void;
+  /** Records the title the linked environment gave, so the tab and a reopened one show it. */
+  setLinkedThreadTitle: (ref: ScopedThreadRef, surfaceId: string, title: string) => void;
   openDevice: (ref: ScopedThreadRef, target: DeviceTabTarget, automatic?: boolean) => void;
   renameDevice: (ref: ScopedThreadRef, surfaceId: string, title: string) => void;
   openBrowser: (ref: ScopedThreadRef, tabId: string | null) => void;
@@ -243,7 +281,10 @@ export interface RightPanelStoreState {
   toggleVisibility: (ref: ScopedThreadRef) => void;
   toggle: (
     ref: ScopedThreadRef,
-    kind: Exclude<RightPanelKind, "file" | "terminal" | "pull-request" | "issue" | "side-chat">,
+    kind: Exclude<
+      RightPanelKind,
+      "file" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread"
+    >,
   ) => void;
   setThreadPanelOpen: (
     ref: ScopedThreadRef,
@@ -268,7 +309,7 @@ const DEFAULT_THREAD_PANEL_VISIBILITY: ThreadPanelVisibility = {
 const singletonSurface = (
   kind: Exclude<
     RightPanelKind,
-    "file" | "preview" | "terminal" | "pull-request" | "issue" | "side-chat"
+    "file" | "preview" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread"
   >,
 ): ThreadRightPanelSurface => {
   switch (kind) {
@@ -507,17 +548,27 @@ export function rightPanelHostRef(ref: ScopedThreadRef): ScopedThreadRef {
   return panelHosts.get(scopedThreadKey(ref)) ?? ref;
 }
 
+interface RightPanelUserActionOptions {
+  readonly closesView?: boolean;
+  /** The user picked a thread surface, so the panel should show it rather than Voice. */
+  readonly selectsSurface: boolean;
+}
+
 const userAction = (
   state: RightPanelStoreState,
   guestKey: string,
   updater: (current: ThreadRightPanelState) => ThreadRightPanelState,
-  closesView = false,
-  /** The user picked a thread surface, so the panel should show it rather than Voice. */
-  selectsSurface = false,
+  options: RightPanelUserActionOptions,
 ): Partial<RightPanelStoreState> => {
   const host = panelHosts.get(guestKey);
   const threadKey = host === undefined ? guestKey : scopedThreadKey(host);
-  return userActionOnThread(state, threadKey, updater, closesView, selectsSurface);
+  return userActionOnThread(
+    state,
+    threadKey,
+    updater,
+    options.closesView ?? false,
+    options.selectsSurface,
+  );
 };
 
 const userActionOnThread = (
@@ -593,7 +644,8 @@ const closeAction = (
   state: RightPanelStoreState,
   threadKey: string,
   updater: (current: ThreadRightPanelState) => ThreadRightPanelState,
-): Partial<RightPanelStoreState> => userAction(state, threadKey, updater, true);
+): Partial<RightPanelStoreState> =>
+  userAction(state, threadKey, updater, { closesView: true, selectsSurface: false });
 
 /** The thread surfaces a bulk close removes, in the order the panel displays them. Voice is pinned
  * into that display but belongs to the app, so it is never a target or a victim. */
@@ -650,9 +702,20 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                 threadState && typeof threadState === "object" ? threadState : null;
               const surfaces = Array.isArray(validThreadState?.surfaces)
                 ? validThreadState.surfaces.flatMap<ThreadRightPanelSurface>((surface) => {
+                    if (!surface || typeof surface !== "object") return [];
                     const kind = (surface as { kind?: string }).kind;
                     // Voice is app-wide state now, not a thread's surface.
                     if (kind === "plan" || kind === "agents" || kind === "voice") return [];
+                    if (kind === "thread" || kind === "side-chat") {
+                      const decoded = decodeThreadSurface(surface);
+                      return decoded === null ? [] : [decoded];
+                    }
+                    // Also drops kinds this build does not know, such as one a newer build saved.
+                    if (!(RIGHT_PANEL_KINDS as ReadonlyArray<unknown>).includes(kind)) return [];
+                    if (surface.kind === "linked-thread") {
+                      const decoded = decodeLinkedThreadSurface(surface);
+                      return decoded === null ? [] : [decoded];
+                    }
                     if (
                       (surface.kind === "file" || surface.kind === "files") &&
                       "folderTrail" in surface &&
@@ -744,7 +807,12 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                     ];
                   })
                 : [];
-              const rawActiveSurfaceId = validThreadState?.activeSurfaceId;
+              const savedActiveSurfaceId = validThreadState?.activeSurfaceId;
+              const rawActiveSurfaceId =
+                typeof savedActiveSurfaceId === "string" &&
+                savedActiveSurfaceId.startsWith("side-chat:")
+                  ? `thread:${savedActiveSurfaceId.slice("side-chat:".length)}`
+                  : savedActiveSurfaceId;
               const persistedActiveSurfaceId = surfaces.some(
                 (surface) => surface.id === rawActiveSurfaceId,
               )
@@ -894,70 +962,105 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               }
               return upsertSurface(current, singletonSurface(kind));
             },
-            false,
-            true,
+            { selectsSurface: true },
           ),
         ),
       openDevice: (ref, target, automatic = false) =>
+        set((state) => {
+          const update = (current: ThreadRightPanelState) => {
+            const id =
+              `device:${encodeURIComponent(target.hostId)}:${encodeURIComponent(target.deviceId)}` as const;
+            if (automatic && current.dismissedDeviceSurfaceIds?.includes(id)) return current;
+            const surface: ThreadRightPanelSurface = { id, kind: "device", target };
+            const existing = current.surfaces.find((entry) => entry.id === id);
+            const surfaces = existing
+              ? current.surfaces.filter((entry) => entry.id !== "device")
+              : current.surfaces.map((entry) => (entry.id === "device" ? surface : entry));
+            return upsertSurface(
+              {
+                ...current,
+                surfaces,
+                dismissedDeviceSurfaceIds: (current.dismissedDeviceSurfaceIds ?? []).filter(
+                  (entry) => entry !== id,
+                ),
+              },
+              existing ?? surface,
+            );
+          };
+          const key = scopedThreadKey(ref);
+          return automatic
+            ? automaticUpdate(state, key, update)
+            : userAction(state, key, update, { selectsSurface: true });
+        }),
+      openThread: (ref, threadId) =>
         set((state) =>
-          (automatic ? automaticUpdate : userAction)(
-            state,
-            scopedThreadKey(ref),
-            (current) => {
-              const id =
-                `device:${encodeURIComponent(target.hostId)}:${encodeURIComponent(target.deviceId)}` as const;
-              if (automatic && current.dismissedDeviceSurfaceIds?.includes(id)) return current;
-              const surface: ThreadRightPanelSurface = { id, kind: "device", target };
-              const existing = current.surfaces.find((entry) => entry.id === id);
-              const surfaces = existing
-                ? current.surfaces.filter((entry) => entry.id !== "device")
-                : current.surfaces.map((entry) => (entry.id === "device" ? surface : entry));
-              return upsertSurface(
-                {
-                  ...current,
-                  surfaces,
-                  dismissedDeviceSurfaceIds: (current.dismissedDeviceSurfaceIds ?? []).filter(
-                    (entry) => entry !== id,
-                  ),
-                },
-                existing ?? surface,
-              );
-            },
-            false,
-            true,
-          ),
+          rightPanelHostRef(ref).threadId === threadId
+            ? state
+            : userAction(
+                state,
+                scopedThreadKey(ref),
+                (current) => upsertSurface(current, threadSurface(threadId)),
+                { selectsSurface: true },
+              ),
         ),
-      openSideChat: (ref, threadId) =>
+      openLinkedThread: (ref, target) =>
         set((state) =>
           userAction(
             state,
             scopedThreadKey(ref),
-            (current) =>
-              upsertSurface(current, {
-                id: `side-chat:${threadId}`,
-                kind: "side-chat",
-                threadId,
-              }),
-            false,
-            true,
+            (current) => {
+              const surface = linkedThreadSurface(target);
+              const next = upsertSurface(current, surface);
+              return {
+                ...next,
+                // A later click may know the title or label an earlier one did not.
+                surfaces: next.surfaces.map((entry) =>
+                  entry.id === surface.id && entry.kind === "linked-thread"
+                    ? { ...surface, title: surface.title ?? entry.title }
+                    : entry,
+                ),
+              };
+            },
+            { selectsSurface: true },
           ),
         ),
-      renameDevice: (ref, surfaceId, title) =>
-        set((state) =>
-          userAction(state, scopedThreadKey(ref), (current) => ({
+      setLinkedThreadTitle: (ref, surfaceId, title) =>
+        set((state) => {
+          const threadKey = scopedThreadKey(rightPanelHostRef(ref));
+          const existing = state.byThreadKey[threadKey]?.surfaces.find(
+            (surface) => surface.id === surfaceId,
+          );
+          if (existing?.kind !== "linked-thread" || existing.title === title) return state;
+          return automaticUpdate(state, threadKey, (current) => ({
             ...current,
             surfaces: current.surfaces.map((surface) =>
-              surface.id === surfaceId && surface.kind === "device"
-                ? {
-                    ...surface,
-                    title:
-                      title.trim() ||
-                      surface.target?.name ||
-                      m(msg("Device", { $context: "a simulator or emulator" })),
-                  }
+              surface.id === surfaceId && surface.kind === "linked-thread"
+                ? { ...surface, title }
                 : surface,
             ),
-          })),
+          }));
+        }),
+      renameDevice: (ref, surfaceId, title) =>
+        set((state) =>
+          userAction(
+            state,
+            scopedThreadKey(ref),
+            (current) => ({
+              ...current,
+              surfaces: current.surfaces.map((surface) =>
+                surface.id === surfaceId && surface.kind === "device"
+                  ? {
+                      ...surface,
+                      title:
+                        title.trim() ||
+                        surface.target?.name ||
+                        m(msg("Device", { $context: "a simulator or emulator" })),
+                    }
+                  : surface,
+              ),
+            }),
+            { selectsSurface: false },
+          ),
         ),
       openBrowser: (ref, tabId) =>
         set((state) =>
@@ -971,8 +1074,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
                 : current.surfaces;
               return upsertSurface({ ...current, surfaces: withoutPlaceholder }, surface);
             },
-            false,
-            true,
+            { selectsSurface: true },
           ),
         ),
       openPullRequest: (ref, target) =>
@@ -995,8 +1097,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
                 }),
               };
             },
-            false,
-            true,
+            { selectsSurface: true },
           ),
         ),
       openIssue: (ref, target) =>
@@ -1016,8 +1117,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
                   }
                 : next;
             },
-            false,
-            true,
+            { selectsSurface: true },
           ),
         ),
       setPullRequestDetailTab: (ref, surfaceId, detailTab) =>
@@ -1088,8 +1188,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
                   : [...withoutStandaloneExplorer, surface],
               };
             },
-            false,
-            true,
+            { selectsSurface: true },
           ),
         ),
       navigateFolder: (ref, surfaceId, relativePath, folderTrail, keepSource = false) =>
@@ -1120,8 +1219,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               });
               return { ...current, isOpen: true, activeSurfaceId: target.id, surfaces };
             },
-            false,
-            true,
+            { selectsSurface: true },
           ),
         ),
       openAttachment: (ref, attachment) =>
@@ -1138,8 +1236,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
                 attachmentSurface(attachment),
               );
             },
-            false,
-            true,
+            { selectsSurface: true },
           ),
         ),
       openTerminal: (ref, terminalId) =>
@@ -1148,8 +1245,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             state,
             scopedThreadKey(ref),
             (current) => upsertSurface(current, terminalSurface(terminalId)),
-            false,
-            true,
+            { selectsSurface: true },
           ),
         ),
       splitTerminal: (ref, surfaceId, terminalId, direction = "horizontal") =>
@@ -1174,23 +1270,27 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
                 };
               }),
             }),
-            false,
-            true,
+            { selectsSurface: true },
           ),
         ),
       activateTerminal: (ref, surfaceId, terminalId) =>
         set((state) =>
-          userAction(state, scopedThreadKey(ref), (current) => ({
-            ...current,
-            activeSurfaceId: surfaceId,
-            surfaces: current.surfaces.map((surface) =>
-              surface.id === surfaceId &&
-              surface.kind === "terminal" &&
-              surface.terminalIds.includes(terminalId)
-                ? { ...surface, activeTerminalId: terminalId }
-                : surface,
-            ),
-          })),
+          userAction(
+            state,
+            scopedThreadKey(ref),
+            (current) => ({
+              ...current,
+              activeSurfaceId: surfaceId,
+              surfaces: current.surfaces.map((surface) =>
+                surface.id === surfaceId &&
+                surface.kind === "terminal" &&
+                surface.terminalIds.includes(terminalId)
+                  ? { ...surface, activeTerminalId: terminalId }
+                  : surface,
+              ),
+            }),
+            { selectsSurface: true },
+          ),
         ),
       closeTerminal: (ref, surfaceId, terminalId) =>
         set((state) =>
@@ -1233,13 +1333,9 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         ),
       activateSurface: (ref, surfaceId) =>
         set((state) =>
-          userAction(
-            state,
-            scopedThreadKey(ref),
-            (current) => activated(current, surfaceId),
-            false,
-            true,
-          ),
+          userAction(state, scopedThreadKey(ref), (current) => activated(current, surfaceId), {
+            selectsSurface: true,
+          }),
         ),
       revealSurface: (ref, surfaceId) =>
         set((state) => revealAction(state, scopedThreadKey(ref), surfaceId)),
@@ -1373,14 +1469,16 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             state,
             scopedThreadKey(ref),
             (current) => (current.isOpen ? current : { ...current, isOpen: true }),
-            false,
-            true,
+            { selectsSurface: true },
           ),
         ),
       close: (ref) =>
         set((state) =>
-          userAction(state, scopedThreadKey(ref), (current) =>
-            current.isOpen ? { ...current, isOpen: false } : current,
+          userAction(
+            state,
+            scopedThreadKey(ref),
+            (current) => (current.isOpen ? { ...current, isOpen: false } : current),
+            { selectsSurface: false },
           ),
         ),
       setMaximized: (ref, maximized) =>
@@ -1393,10 +1491,15 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         ),
       toggleVisibility: (ref) =>
         set((state) =>
-          userAction(state, scopedThreadKey(ref), (current) => ({
-            ...current,
-            isOpen: !current.isOpen,
-          })),
+          userAction(
+            state,
+            scopedThreadKey(ref),
+            (current) => ({
+              ...current,
+              isOpen: !current.isOpen,
+            }),
+            { selectsSurface: false },
+          ),
         ),
       toggle: (ref, kind) =>
         set((state) =>
@@ -1419,8 +1522,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               }
               return upsertSurface(current, singletonSurface(kind));
             },
-            false,
-            true,
+            { selectsSurface: true },
           ),
         ),
       setThreadPanelOpen: (ref, presentation, open) =>

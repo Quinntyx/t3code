@@ -377,31 +377,81 @@ interface PiMessageUsage {
   readonly reasoningTokens?: number;
 }
 
+type PiMessageTokenUsage = Pick<
+  OrchestrationV2ProviderTurnTokenUsage,
+  "inputTokens" | "cachedInputTokens" | "outputTokens"
+>;
+
+function nonNegativeInteger(input: unknown, key: string): number | undefined {
+  const value = recordNumber(input, key);
+  return value === undefined || value < 0 ? undefined : Math.trunc(value);
+}
+
+function optionalNonNegativeInteger(
+  input: unknown,
+  key: string,
+): { readonly ok: true; readonly value: number | undefined } | { readonly ok: false } {
+  const raw = recordField(input, key);
+  if (raw === undefined) return { ok: true, value: undefined };
+  const value = recordNumber(input, key);
+  return value === undefined || !Number.isSafeInteger(value) || value < 0
+    ? { ok: false }
+    : { ok: true, value };
+}
+
 function piMessageUsage(usage: unknown): PiMessageUsage | null {
-  const input = recordNumber(usage, "input");
-  const output = recordNumber(usage, "output");
-  const cacheRead = recordNumber(usage, "cacheRead");
-  const cacheWrite = recordNumber(usage, "cacheWrite");
+  const input = optionalNonNegativeInteger(usage, "input");
+  const output = optionalNonNegativeInteger(usage, "output");
+  const cacheRead = optionalNonNegativeInteger(usage, "cacheRead");
+  const cacheWrite = optionalNonNegativeInteger(usage, "cacheWrite");
   if (
-    input === undefined ||
-    output === undefined ||
-    cacheRead === undefined ||
-    cacheWrite === undefined ||
-    ![input, output, cacheRead, cacheWrite].every(
-      (value) => Number.isSafeInteger(value) && value >= 0,
-    )
+    !input.ok ||
+    !output.ok ||
+    !cacheRead.ok ||
+    !cacheWrite.ok ||
+    input.value === undefined ||
+    output.value === undefined
   )
     return null;
-  const reasoning = recordNumber(usage, "reasoning");
+  const cachedInputTokens = cacheRead.value ?? 0;
+  const cacheCreationTokens = cacheWrite.value ?? 0;
+  const reasoning = optionalNonNegativeInteger(usage, "reasoning");
   return {
     // Pi reports disjoint input/cache counters; T3 input includes both cache categories.
-    inputTokens: input + cacheRead + cacheWrite,
-    outputTokens: output,
-    cachedInputTokens: cacheRead,
-    cacheCreationTokens: cacheWrite,
-    ...(reasoning !== undefined && Number.isSafeInteger(reasoning) && reasoning >= 0
-      ? { reasoningTokens: Math.min(output, reasoning) }
+    inputTokens: input.value + cachedInputTokens + cacheCreationTokens,
+    outputTokens: output.value,
+    cachedInputTokens,
+    cacheCreationTokens,
+    ...(reasoning.ok && reasoning.value !== undefined
+      ? { reasoningTokens: Math.min(output.value, reasoning.value) }
       : {}),
+  };
+}
+
+function toPiMessageTokenUsage(usage: PiMessageUsage): PiMessageTokenUsage {
+  return {
+    inputTokens: usage.inputTokens,
+    cachedInputTokens: usage.cachedInputTokens,
+    outputTokens: usage.outputTokens,
+  };
+}
+
+/** Partial fallback when a live streaming chunk omits fields required by `piMessageUsage`. */
+function partialPiMessageTokenUsage(usage: unknown): PiMessageTokenUsage {
+  const uncachedInputTokens = nonNegativeInteger(usage, "input");
+  const cachedInputTokens = nonNegativeInteger(usage, "cacheRead");
+  const outputTokens = nonNegativeInteger(usage, "output");
+  return {
+    ...(uncachedInputTokens === undefined
+      ? {}
+      : {
+          inputTokens:
+            uncachedInputTokens +
+            (cachedInputTokens ?? 0) +
+            (nonNegativeInteger(usage, "cacheWrite") ?? 0),
+        }),
+    ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
+    ...(outputTokens === undefined ? {} : { outputTokens }),
   };
 }
 
@@ -510,6 +560,7 @@ interface ActivePiTurn {
     string,
     { readonly usage: PiSubagentUsage | null; readonly complete: boolean }
   >;
+  lastMessageUsage: PiMessageTokenUsage | undefined;
   settleProbeGeneration: number;
   /** An extension may start compaction immediately after Pi emits agent_settled. */
   settleWhenIdle: boolean;
@@ -1055,11 +1106,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         );
       });
 
-      const nonNegativeInteger = (input: unknown, key: string): number | undefined => {
-        const value = recordNumber(input, key);
-        return value === undefined ? undefined : Math.max(0, Math.trunc(value));
-      };
-
       const rememberModelContextWindow = (model: unknown): number | null => {
         const provider = recordString(model, "provider");
         const id = recordString(model, "id");
@@ -1150,6 +1196,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const tokenUsageFromStats = (
         stats: unknown,
         fallbackUsedTokens: number | null,
+        messageUsage: PiMessageTokenUsage | undefined,
         updatedAt: DateTime.Utc,
       ): OrchestrationV2ProviderTurnTokenUsage | undefined => {
         const contextUsage = recordField(stats, "contextUsage");
@@ -1158,24 +1205,20 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           nonNegativeInteger(contextUsage, "tokens") ?? fallbackUsedTokens ?? undefined;
         if (usedTokens === undefined || maxTokens === undefined || maxTokens === 0)
           return undefined;
-
-        const totals = recordField(stats, "tokens");
-        const inputTokens = nonNegativeInteger(totals, "input");
-        const cachedInputTokens = nonNegativeInteger(totals, "cacheRead");
-        const outputTokens = nonNegativeInteger(totals, "output");
-        return {
-          usedTokens,
-          maxTokens,
-          ...(inputTokens === undefined ? {} : { inputTokens }),
-          ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
-          ...(outputTokens === undefined ? {} : { outputTokens }),
-          updatedAt: DateTime.formatIso(updatedAt),
-        };
+        // Stats `tokens` are whole-session totals; the breakdown comes from the turn's last message.
+        return { usedTokens, maxTokens, ...messageUsage, updatedAt: DateTime.formatIso(updatedAt) };
       };
 
-      const readTokenUsage = (fallbackUsedTokens: number | null, updatedAt: DateTime.Utc) =>
+      const readTokenUsage = (turn: ActivePiTurn, updatedAt: DateTime.Utc) =>
         request({ type: "get_session_stats" }, 2_000).pipe(
-          Effect.map((stats) => tokenUsageFromStats(stats, fallbackUsedTokens, updatedAt)),
+          Effect.map((stats) =>
+            tokenUsageFromStats(
+              stats,
+              turn.latestCompactionAfterTokens,
+              turn.lastMessageUsage,
+              updatedAt,
+            ),
+          ),
           Effect.orElseSucceed(() => undefined),
         );
 
@@ -1190,6 +1233,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             messageUsage !== null && !samePiMessageUsage(turn.pendingUsage, messageUsage);
           if (messageUsage !== null) turn.pendingUsage = messageUsage;
           const usedTokens = nonNegativeInteger(usage, "totalTokens");
+          if (usedTokens !== undefined && usedTokens > 0) {
+            turn.lastMessageUsage =
+              messageUsage !== null
+                ? toPiMessageTokenUsage(messageUsage)
+                : partialPiMessageTokenUsage(usage);
+          }
           const contextChanged =
             usedTokens !== undefined &&
             usedTokens > 0 &&
@@ -1198,9 +1247,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             contextWindow > 0;
           if (!consumptionChanged && !contextChanged) return;
           if (contextChanged) turn.lastLiveUsedTokens = usedTokens;
-          const inputTokens = nonNegativeInteger(usage, "input");
-          const cachedInputTokens = nonNegativeInteger(usage, "cacheRead");
-          const outputTokens = nonNegativeInteger(usage, "output");
           const updatedAt = yield* DateTime.now;
           yield* emit({
             type: "provider_turn.updated",
@@ -1214,9 +1260,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                     tokenUsage: {
                       usedTokens,
                       maxTokens: contextWindow,
-                      ...(inputTokens === undefined ? {} : { inputTokens }),
-                      ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
-                      ...(outputTokens === undefined ? {} : { outputTokens }),
+                      ...turn.lastMessageUsage,
                       updatedAt: DateTime.formatIso(updatedAt),
                     },
                   }
@@ -1830,12 +1874,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         run: unknown,
       ) {
         const children = recordField(run, "children");
+        let childrenSettled = true;
         for (const child of Array.isArray(children) ? children : []) {
           const id = recordString(child, "id");
           const agent = recordString(child, "agent");
           const status = piAsyncSubagentStatus(recordString(child, "state"));
           if (recordString(child, "kind") !== "step" || id === undefined) continue;
           if (agent === undefined || status === undefined) continue;
+          if (status === "running" || status === "pending") childrenSettled = false;
           const model = recordString(child, "model") ?? null;
           const key = `${status}:${model}`;
           if (tracked.emitted.get(id) === key) continue;
@@ -1850,6 +1896,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         }
         const runStatus = piAsyncSubagentStatus(recordString(run, "state"));
         if (runStatus === undefined || runStatus === "running" || runStatus === "pending") return;
+        // pi-subagents can settle the run one snapshot before its last step.
+        if (!childrenSettled) return;
         piAsyncRuns.delete(runId);
         const providerTurnId = tracked.turn.providerTurn.id;
         for (const other of piAsyncRuns.values()) {
@@ -2283,9 +2331,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         }
         const treeRefs =
           turn.stopTreeRefs !== undefined ? turn.stopTreeRefs : yield* captureTurnTreeRefs();
-        const tokenUsage = readUsage
-          ? yield* readTokenUsage(turn.latestCompactionAfterTokens, completedAt)
-          : undefined;
+        const tokenUsage = readUsage ? yield* readTokenUsage(turn, completedAt) : undefined;
         const failure = interrupted ? null : (turn.rejectedPromptFailure ?? turn.failure);
         yield* emit({
           type: "provider_turn.updated",
@@ -2586,6 +2632,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             const message = event["message"];
             if (recordString(message, "role") !== "assistant") return;
             const finalUsage = piMessageUsage(recordField(message, "usage"));
+            if (finalUsage !== null) {
+              turn.lastMessageUsage = toPiMessageTokenUsage(finalUsage);
+            }
             const usage = finalUsage ?? turn.pendingUsage;
             if (usage !== null)
               turn.completedUsage =
@@ -3742,6 +3791,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               usageComplete: true,
               hasSubagents: false,
               subagentUsage: new Map(),
+              lastMessageUsage: undefined,
               settleProbeGeneration: 0,
               settleWhenIdle: false,
               compactionCancelled: false,

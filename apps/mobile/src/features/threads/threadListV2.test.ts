@@ -285,19 +285,6 @@ describe("resolveThreadListV2Status", () => {
     const delegating = presentThreadShell(environmentId, decodeThreadShell(raw));
     expect(isThreadWorking(delegating)).toBe(true);
     expect(resolveThreadListV2Status(delegating)).toBe("waiting");
-
-    const capBlocked = presentThreadShell(
-      environmentId,
-      decodeThreadShell({
-        ...raw,
-        consumptionCapHit: {
-          at: NOW,
-          reason: "Daily spending limit reached",
-        },
-      }),
-    );
-    expect(isThreadWorking(capBlocked)).toBe(false);
-    expect(resolveThreadListV2Status(capBlocked)).toBe("limited");
   });
 });
 
@@ -943,6 +930,9 @@ describe("buildThreadListV2ListItems", () => {
               : "settled-shelf",
       ),
     ).toEqual(["unsent", "queued-1", "queued-2", "active", "settled-shelf", "settled"]);
+    expect(threadJumpTarget(items, "thread.jump.1")).toMatchObject({
+      pendingTask: { draftKey: "new-task:unsent" },
+    });
     expect(
       items.flatMap((item) => (item.type === "v2-pending" ? [item.showPendingDivider] : [])),
     ).toEqual([true, false, false]);
@@ -991,9 +981,17 @@ describe("buildThreadListV2ListItems", () => {
       "v2-settled-shelf",
       "v2-thread",
     ]);
-    expect(threadJumpTarget(items, "thread.jump.1")?.id).toBe("active");
-    expect(threadJumpTarget(items, "thread.jump.2")?.id).toBe("settled");
-    expect(threadJumpTarget(items, "thread.jump.3")).toBeNull();
+    expect(threadJumpTarget(items, "thread.jump.1")).toMatchObject({
+      type: "v2-pending",
+      pendingTask: { key: "pending-task:queued" },
+    });
+    expect(threadJumpTarget(items, "thread.jump.2")).toMatchObject({
+      item: { thread: { id: "active" } },
+    });
+    expect(threadJumpTarget(items, "thread.jump.3")).toMatchObject({
+      item: { thread: { id: "settled" } },
+    });
+    expect(threadJumpTarget(items, "thread.jump.4")).toBeNull();
   });
 });
 
