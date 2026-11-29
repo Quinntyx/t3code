@@ -271,6 +271,7 @@ interface MessagesTimelineProps {
   runningRunId?: RunId | null;
   turnDiffSummaries: ReadonlyArray<TurnDiffSummary>;
   routeThreadKey: string;
+  deferredWorkThreadRef?: TimelineRowSharedState["deferredWorkThreadRef"];
   displayThreadKey?: string;
   /** Off where another region already speaks the thread's status, like a subagent's bar. */
   announceTurnStatus?: boolean;
@@ -399,6 +400,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   runningRunId = null,
   turnDiffSummaries,
   routeThreadKey,
+  deferredWorkThreadRef,
   displayThreadKey,
   announceTurnStatus = true,
   onOpenToolDiff,
@@ -1135,6 +1137,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     listRef,
     timestampFormat,
     routeThreadKey,
+    deferredWorkThreadRef,
     threadRef: citationThreadRef,
     markdownCwd,
     resolvedTheme,
@@ -1852,7 +1855,7 @@ function useDeferredWorkLoading(
   const gt = useGT();
   const ctx = use(TimelineRowCtx);
   const loadWork = useAtomCommand(threadEnvironment.loadEarlierHistory, { reportFailure: false });
-  const ref = parseScopedThreadKey(ctx.routeThreadKey);
+  const ref = ctx.deferredWorkThreadRef ?? parseScopedThreadKey(ctx.routeThreadKey);
   const environmentId = ref?.environmentId;
   const threadId = ref?.threadId;
   const anchorsKey = row.deferredWorkItemIds?.join("\n") ?? "";

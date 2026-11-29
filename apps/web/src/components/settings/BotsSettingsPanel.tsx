@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import type {
   Bot,
   BotId,
+  BotRoom,
   BotRoomId,
   EnvironmentId,
   EventSource,
@@ -205,15 +206,34 @@ function SourceSchedulePill({ source }: { readonly source: ConfigurableSource })
 function SourceAudiencePill({
   source,
   bots,
+  rooms,
 }: {
   readonly source: ConfigurableSource;
   readonly bots: readonly Bot[];
+  readonly rooms: readonly BotRoom[];
 }) {
   const targetBotIds = source.targetBotIds ?? [];
+  const scope = source.scope;
   if (targetBotIds.length === 0) {
+    if (scope.kind === "bot") {
+      const bot = bots.find((candidate) => candidate.id === scope.botId);
+      return (
+        <Badge size="sm" variant="secondary">
+          {bot ? bot.name : <T>Scoped bot</T>}
+        </Badge>
+      );
+    }
+    if (scope.kind === "channel") {
+      const room = rooms.find((candidate) => candidate.id === scope.roomId);
+      return (
+        <Badge size="sm" variant="secondary">
+          {room ? `#${room.slug}` : <T>Channel</T>}
+        </Badge>
+      );
+    }
     return (
       <Badge size="sm" variant="secondary">
-        <T>All bots</T>
+        <T>All bots &amp; channels</T>
       </Badge>
     );
   }
@@ -427,16 +447,33 @@ export function BotsSettingsPanel(target: {
   const handleSubmitSource = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeEnvironmentId || !sourceName.trim()) return;
-    if (sourceAudienceMode === "specific" && sourceTargetBotIds.length === 0) return;
     const scope: EventSourceScope =
       sourceScopeValue === "__global__"
         ? { kind: "global" }
         : sourceScopeValue.startsWith("room:")
           ? { kind: "channel", roomId: sourceScopeValue.slice("room:".length) as BotRoomId }
           : { kind: "bot", botId: sourceScopeValue as BotId };
+    const isBotScope = scope.kind === "bot";
+    const eligibleAudienceBotIds = (() => {
+      if (scope.kind === "channel") {
+        const room = rooms.find((candidate) => candidate.id === scope.roomId);
+        if (!room) return new Set<string>();
+        const members = new Set<string>(room.memberBotIds);
+        if (room.leadBotId) members.add(room.leadBotId);
+        return members;
+      }
+      return null;
+    })();
+    const scopedTargetBotIds =
+      eligibleAudienceBotIds === null
+        ? sourceTargetBotIds
+        : sourceTargetBotIds.filter((id) => eligibleAudienceBotIds.has(id));
+    if (!isBotScope && sourceAudienceMode === "specific" && scopedTargetBotIds.length === 0) return;
+
     const trimmedSecret = sourceWebhookSecret.trim();
+    const existingConfig = editingSource?.config;
     const existingSignature =
-      editingSource?.config.kind === "webhook" ? (editingSource.config.signature ?? null) : null;
+      existingConfig?.kind === "webhook" ? (existingConfig.signature ?? null) : null;
     let config: EventSourceConfig;
     if (sourceKind === "timer_interval") {
       const mins = Math.max(1, Math.min(10080, Math.round(Number(sourceIntervalMinutes) || 15)));
@@ -446,30 +483,40 @@ export function BotsSettingsPanel(target: {
         eventType: sourceEventType.trim() || "timer.tick",
       };
     } else if (sourceKind === "timer_fixed_time") {
+      const preservedWeekdays =
+        existingConfig?.kind === "timer_fixed_time" ? existingConfig.weekdays : undefined;
       config = {
         kind: "timer_fixed_time",
         timeOfDay: sourceTimeOfDay || "03:00",
+        ...(preservedWeekdays ? { weekdays: preservedWeekdays } : {}),
         eventType: sourceEventType.trim() || "timer.daily",
       };
     } else if (sourceKind === "webhook") {
       const signature = trimmedSecret
         ? { header: "x-hub-signature-256", prefix: "sha256=", encoding: "hex" as const }
         : (existingSignature ?? undefined);
+      const preservedMaxAge =
+        existingConfig?.kind === "webhook" ? existingConfig.maxDeliveryAgeMinutes : undefined;
       config = {
         kind: "webhook",
         eventType: sourceEventType.trim() || "webhook.received",
         ...(signature ? { signature } : {}),
+        ...(preservedMaxAge !== undefined ? { maxDeliveryAgeMinutes: preservedMaxAge } : {}),
       };
     } else {
+      const preservedEventType =
+        existingConfig?.kind === "mcp_push" ? existingConfig.eventType : undefined;
       config = {
         kind: "mcp_push",
         ...(sourceMcpServerId.trim() ? { serverId: sourceMcpServerId.trim() } : {}),
         methodPattern: sourceMcpMethod.trim() || "notifications/*",
+        ...(preservedEventType ? { eventType: preservedEventType } : {}),
       };
     }
-    const targetBotIds =
-      sourceAudienceMode === "specific" && sourceTargetBotIds.length > 0
-        ? [...sourceTargetBotIds]
+    const targetBotIds = isBotScope
+      ? [scope.botId]
+      : sourceAudienceMode === "specific" && scopedTargetBotIds.length > 0
+        ? [...scopedTargetBotIds]
         : null;
     const isEditing = editingSourceId !== null;
 
@@ -702,7 +749,7 @@ export function BotsSettingsPanel(target: {
                 description={
                   <span className="flex flex-wrap items-center gap-1.5">
                     <SourceSchedulePill source={source} />
-                    <SourceAudiencePill source={source} bots={bots} />
+                    <SourceAudiencePill source={source} bots={bots} rooms={rooms} />
                   </span>
                 }
                 control={
@@ -1056,66 +1103,86 @@ export function BotsSettingsPanel(target: {
                 </div>
               </div>
 
-              <div className="space-y-1.5">
-                <Label>
-                  <T>Publishes to</T>
-                </Label>
-                <Select
-                  value={sourceAudienceMode}
-                  onValueChange={(value) => {
-                    if (value === null) return;
-                    setSourceAudienceMode(value as "all" | "specific");
-                  }}
-                >
-                  <SelectTrigger>
-                    <SelectValue>
-                      {sourceAudienceMode === "all" ? (
+              {sourceScopeValue === "__global__" || sourceScopeValue.startsWith("room:") ? (
+                <div className="space-y-1.5">
+                  <Label>
+                    <T>Publishes to</T>
+                  </Label>
+                  <Select
+                    value={sourceAudienceMode}
+                    onValueChange={(value) => {
+                      if (value === null) return;
+                      setSourceAudienceMode(value as "all" | "specific");
+                    }}
+                  >
+                    <SelectTrigger>
+                      <SelectValue>
+                        {sourceAudienceMode === "all" ? (
+                          <T>All bots &amp; channels</T>
+                        ) : (
+                          <T>Specific bots</T>
+                        )}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      <SelectItem value="all">
                         <T>All bots &amp; channels</T>
-                      ) : (
+                      </SelectItem>
+                      <SelectItem value="specific">
                         <T>Specific bots</T>
-                      )}
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectPopup>
-                    <SelectItem value="all">
-                      <T>All bots &amp; channels</T>
-                    </SelectItem>
-                    <SelectItem value="specific">
-                      <T>Specific bots</T>
-                    </SelectItem>
-                  </SelectPopup>
-                </Select>
-                {sourceAudienceMode === "specific" ? (
-                  <div className="flex flex-wrap gap-1.5 pt-0.5">
-                    {bots.length === 0 ? (
-                      <p className="text-xs text-muted-foreground">
-                        <T>No bots yet. Create a bot first.</T>
-                      </p>
-                    ) : sourceTargetBotIds.length === 0 ? (
-                      <p className="text-xs text-muted-foreground">
-                        <T>Pick at least one bot, or switch back to All bots.</T>
-                      </p>
-                    ) : null}
-                    {bots.map((bot) => {
-                      const selected = sourceTargetBotIds.includes(bot.id);
-                      return (
-                        <Button
-                          key={bot.id}
-                          type="button"
-                          size="xs"
-                          variant={selected ? "secondary" : "outline"}
-                          aria-pressed={selected}
-                          onClick={() => toggleTargetBot(bot.id)}
-                        >
-                          {selected ? <CheckIcon className="size-3.5" /> : null}
-                          <span aria-hidden>{bot.avatarEmoji ?? "🤖"}</span>
-                          <span>{bot.name}</span>
-                        </Button>
-                      );
-                    })}
-                  </div>
-                ) : null}
-              </div>
+                      </SelectItem>
+                    </SelectPopup>
+                  </Select>
+                  {sourceAudienceMode === "specific"
+                    ? (() => {
+                        const selectableBots = sourceScopeValue.startsWith("room:")
+                          ? (() => {
+                              const room = rooms.find(
+                                (r) => r.id === sourceScopeValue.slice("room:".length),
+                              );
+                              if (!room) return [] as readonly Bot[];
+                              const memberSet = new Set<string>(room.memberBotIds);
+                              if (room.leadBotId) memberSet.add(room.leadBotId);
+                              return bots.filter((bot) => memberSet.has(bot.id));
+                            })()
+                          : bots;
+                        const selectedInScope = sourceTargetBotIds.filter((id) =>
+                          selectableBots.some((bot) => bot.id === id),
+                        );
+                        return (
+                          <div className="flex flex-wrap gap-1.5 pt-0.5">
+                            {selectableBots.length === 0 ? (
+                              <p className="text-xs text-muted-foreground">
+                                <T>No eligible bots in this scope.</T>
+                              </p>
+                            ) : selectedInScope.length === 0 ? (
+                              <p className="text-xs text-muted-foreground">
+                                <T>Pick at least one bot, or switch back to All bots.</T>
+                              </p>
+                            ) : null}
+                            {selectableBots.map((bot) => {
+                              const selected = sourceTargetBotIds.includes(bot.id);
+                              return (
+                                <Button
+                                  key={bot.id}
+                                  type="button"
+                                  size="xs"
+                                  variant={selected ? "secondary" : "outline"}
+                                  aria-pressed={selected}
+                                  onClick={() => toggleTargetBot(bot.id)}
+                                >
+                                  {selected ? <CheckIcon className="size-3.5" /> : null}
+                                  <span aria-hidden>{bot.avatarEmoji ?? "🤖"}</span>
+                                  <span>{bot.name}</span>
+                                </Button>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()
+                    : null}
+                </div>
+              ) : null}
 
               {sourceKind === "webhook" ? (
                 <div className="space-y-1">
@@ -1215,7 +1282,19 @@ export function BotsSettingsPanel(target: {
                     busy ||
                     !canManageEvents ||
                     !sourceName.trim() ||
-                    (sourceAudienceMode === "specific" && sourceTargetBotIds.length === 0)
+                    ((sourceScopeValue === "__global__" || sourceScopeValue.startsWith("room:")) &&
+                      sourceAudienceMode === "specific" &&
+                      (sourceScopeValue.startsWith("room:")
+                        ? (() => {
+                            const room = rooms.find(
+                              (r) => r.id === sourceScopeValue.slice("room:".length),
+                            );
+                            if (!room) return true;
+                            const memberSet = new Set<string>(room.memberBotIds);
+                            if (room.leadBotId) memberSet.add(room.leadBotId);
+                            return !sourceTargetBotIds.some((id) => memberSet.has(id));
+                          })()
+                        : sourceTargetBotIds.length === 0))
                   }
                 >
                   {editingSource ? <T>Save source</T> : <T>Create source</T>}

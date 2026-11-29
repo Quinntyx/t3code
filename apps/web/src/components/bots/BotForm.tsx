@@ -510,7 +510,7 @@ export function BotForm({
       <p className="text-xs text-muted-foreground">
         <T>
           Bots are reactive by default. Attach heartbeats, daily dreaming, webhooks, or MCP push
-          listeners in the Events tab.
+          listeners in the bot's profile.
         </T>
       </p>
 

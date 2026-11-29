@@ -9,6 +9,7 @@ import {
   EnvironmentId,
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2ThreadProjection,
+  type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { useRef, useState, type ReactNode } from "react";
 
@@ -40,6 +41,8 @@ const ignore = () => {};
 export function ReadOnlyThreadTimeline(props: {
   /** Keys the list. It holds no ":" so the timeline finds no environment thread behind it. */
   readonly threadKey: string;
+  /** Optional real scoped thread ref so expanding deferred work groups can load server history. */
+  readonly deferredWorkThreadRef?: ScopedThreadRef | undefined;
   readonly projection: OrchestrationV2ThreadProjection;
   readonly historyControls: MessagesTimelineHistoryControls | undefined;
   /** Where expanded rows read an item's detail. */
@@ -106,6 +109,7 @@ export function ReadOnlyThreadTimeline(props: {
             turnDiffSummaries={NO_TURN_DIFFS}
             runs={projection.runs}
             routeThreadKey={threadKey}
+            deferredWorkThreadRef={props.deferredWorkThreadRef}
             onOpenThread={ignore}
             supportsConversationRollback={false}
             onRevertToTurnCount={ignore}

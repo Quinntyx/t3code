@@ -26,7 +26,6 @@ import {
   ListIcon,
   MoonIcon,
   PauseIcon,
-  PencilIcon,
   PlayIcon,
   PlusIcon,
   SettingsIcon,
@@ -1279,10 +1278,6 @@ function ListenersTab(props: {
         <ListIcon className="size-3" />
         <span>
           <T>Event sources are created and edited in Settings, not here.</T>
-        </span>
-        <PencilIcon className="size-3" />
-        <span>
-          <T>Bot messages stay in the DM thread.</T>
         </span>
       </p>
     </div>

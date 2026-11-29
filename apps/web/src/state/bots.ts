@@ -3,6 +3,7 @@ import {
   type Bot,
   type BotId,
   type BotListResult,
+  type BotMessageId,
   type BotRoomId,
   type BotThreadLifetime,
   type EnvironmentId,
@@ -111,6 +112,22 @@ export function useBotMessages(
       ? serverEnvironment.botMessagesLive({
           environmentId,
           input: target.kind === "dm" ? { botId: target.botId } : { roomId: target.roomId },
+        })
+      : null,
+  );
+}
+
+/** Hydrates specific bot messages by ID (e.g. older Agent Trace bubbles beyond the latest chat page). */
+export function useHydratedBotMessages(
+  environmentId: EnvironmentId | null,
+  botId: BotId | null,
+  includeMessageIds: ReadonlyArray<BotMessageId>,
+) {
+  return useEnvironmentQuery(
+    environmentId && botId && includeMessageIds.length > 0
+      ? serverEnvironment.botMessagesLive({
+          environmentId,
+          input: { botId, limit: 1, includeMessageIds },
         })
       : null,
   );

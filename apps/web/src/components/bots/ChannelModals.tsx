@@ -124,7 +124,7 @@ export function AddBotsToChannelModal({
         {room ? (
           <DialogPanel>
             <AddBotsEditor
-              key={`${room.id}:${room.memberBotIds.join(",")}`}
+              key={`${room.id}:${room.leadBotId ?? ""}:${room.memberBotIds.join(",")}`}
               environmentId={environmentId}
               room={room}
               bots={bots}
@@ -146,8 +146,12 @@ function AddBotsEditor(props: {
   const { environmentId, room, bots } = props;
   const gt = useGT();
   const m = useMessages();
+  const baselineMemberIds: ReadonlyArray<BotId> =
+    room.leadBotId && !room.memberBotIds.includes(room.leadBotId)
+      ? [room.leadBotId, ...room.memberBotIds]
+      : room.memberBotIds;
   const [search, setSearch] = useState("");
-  const [selected, setSelected] = useState<ReadonlyArray<BotId>>(room.memberBotIds);
+  const [selected, setSelected] = useState<ReadonlyArray<BotId>>(baselineMemberIds);
   const [saving, setSaving] = useState(false);
   const upsertRoom = useAtomCommand(serverEnvironment.upsertBotRoom);
   const canEdit = useAtomValue(serverEnvironment.upsertBotRoom.permissionAtom(environmentId));
@@ -167,8 +171,8 @@ function AddBotsEditor(props: {
   ];
   const selectedSet = new Set(selected);
   const dirty =
-    selected.length !== room.memberBotIds.length ||
-    room.memberBotIds.some((botId) => !selectedSet.has(botId));
+    selected.length !== baselineMemberIds.length ||
+    baselineMemberIds.some((botId) => !selectedSet.has(botId));
 
   const toggle = (botId: BotId) => {
     setSelected((prev) =>
@@ -375,15 +379,13 @@ function ChannelListenersEditor(props: {
       (listener.action.kind === "room_message" && listener.action.roomId === room.id),
   );
 
-  const memberBotIds = new Set<string>(room.memberBotIds);
-  if (room.leadBotId) memberBotIds.add(room.leadBotId);
+  // Sources restricted to "Specific bots" cannot publish directly into a shared channel.
   const eligibleSources = sources.filter((source) => {
     if (source.config.kind === "thread") return false;
     if (source.scope.kind === "bot") return false;
     if (source.scope.kind === "channel" && source.scope.roomId !== room.id) return false;
     const targets = source.targetBotIds;
-    if (!targets || targets.length === 0) return true;
-    return targets.some((botId) => memberBotIds.has(botId));
+    return !targets || targets.length === 0;
   });
   const selectedSource = eligibleSources.find((source) => source.id === sourceId) ?? null;
   const defaultPattern = defaultEventPatternForSource(selectedSource);

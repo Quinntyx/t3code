@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import {
   BOT_MAX_MENTION_HOPS,
+  BotId,
   EventListenerId,
   EventSourceId,
   ProjectId,
@@ -32,6 +33,7 @@ interface MockDispatchRecord {
   readonly kind: "create" | "send" | "dispatch";
   readonly threadId: ThreadId;
   readonly text?: string;
+  readonly mode?: string;
 }
 
 const makeTestLayer = () => {
@@ -44,12 +46,12 @@ const makeTestLayer = () => {
         readonly id: ThreadId;
         readonly projectId: ProjectId;
         readonly title: string;
-        readonly activeRunId: null;
+        readonly activeRunId: RunId | null;
         readonly deletedAt: null;
         readonly settledAt: DateTime.Utc | null;
         readonly updatedAt: DateTime.Utc;
         readonly createdAt: DateTime.Utc;
-        readonly status: "idle";
+        readonly status: "idle" | "running";
       }
     >
   >(new Map());
@@ -101,6 +103,7 @@ const makeTestLayer = () => {
           kind: "send",
           threadId: input.threadId,
           text: input.text,
+          mode: input.mode,
         };
         yield* Ref.update(dispatchedRef, (list) => [...list, rec]);
         return {
@@ -259,7 +262,7 @@ it.effect(
 it.effect(
   "enforces deferred brainstorm context release, explicit reset, worker context lookup, and actionRef ownership security",
   () => {
-    const { botLayer, threadsRef, scratchProjectId } = makeTestLayer();
+    const { botLayer, dispatchedRef, threadsRef, scratchProjectId } = makeTestLayer();
     return Effect.gen(function* () {
       const bots = yield* BotService.BotService;
       const bus = yield* EventBusService.EventBusService;
@@ -630,6 +633,99 @@ it.effect(
       expect(deployEvent?.roomId).toBeNull();
       expect(deployEvent?.threadId).toBeNull();
       expect(deployEvent?.projectId).toBeNull();
+
+      // thread_wake honors explicit event urgency: silent does not wake, when_idle queues on busy, interrupt steers on busy.
+      const wakeThread = ThreadId.make("thread:wake-urgency");
+      const wakeNow = DateTime.makeUnsafe("2026-11-29T00:00:00.000Z");
+      yield* Ref.update(threadsRef, (map) => {
+        const next = new Map(map);
+        next.set(wakeThread, {
+          id: wakeThread,
+          projectId: scratchProjectId,
+          title: "Busy Worker",
+          activeRunId: RunId.make("run:busy-worker"),
+          deletedAt: null,
+          settledAt: null,
+          updatedAt: wakeNow,
+          createdAt: wakeNow,
+          status: "running",
+        });
+        return next;
+      });
+      yield* bus.upsertListener({
+        name: "Wake worker on signal",
+        owner: { kind: "thread", threadId: wakeThread },
+        scope: { kind: "global" },
+        eventTypePattern: "signal.*",
+        once: false,
+        action: { kind: "thread_wake", threadId: wakeThread },
+      });
+      const sendsBeforeSignal = (yield* Ref.get(dispatchedRef)).filter(
+        (d) => d.kind === "send" && d.threadId === wakeThread,
+      ).length;
+      yield* bus.emit({
+        eventType: "signal.quiet",
+        scope: { kind: "global" },
+        urgency: "silent",
+        title: "Quiet signal",
+      });
+      expect(
+        (yield* Ref.get(dispatchedRef)).filter(
+          (d) => d.kind === "send" && d.threadId === wakeThread,
+        ).length,
+      ).toBe(sendsBeforeSignal);
+      yield* bus.emit({
+        eventType: "signal.idle",
+        scope: { kind: "global" },
+        urgency: "when_idle",
+        title: "Queue signal",
+      });
+      yield* bus.emit({
+        eventType: "signal.urgent",
+        scope: { kind: "global" },
+        urgency: "interrupt",
+        title: "Urgent signal",
+      });
+      const wakeSends = (yield* Ref.get(dispatchedRef)).filter(
+        (d) => d.kind === "send" && d.threadId === wakeThread,
+      );
+      expect(wakeSends.slice(sendsBeforeSignal).map((d) => d.mode)).toEqual(["queue", "steer"]);
+
+      // Pre-upgrade bot with thread_listener_seeded=0 gets seeded on first worker notify without needing assignThread.
+      const legacyBotId = BotId.make("bot:legacy-upgrade");
+      const legacyThreadId = ThreadId.make("thread:legacy-worker");
+      const legacyNow = DateTime.formatIso(yield* DateTime.now);
+      yield* sql`
+        INSERT INTO bots (bot_id, handle, name, model_selection_json, thread_listener_seeded, created_at, updated_at)
+        VALUES (${legacyBotId}, 'legacy', 'Legacy Bot', '{"instanceId":"codex","model":"gpt-6.1-sol"}', 0, ${legacyNow}, ${legacyNow})
+      `;
+      yield* sql`
+        INSERT INTO bot_thread_assignments (thread_id, bot_id, assigned_at)
+        VALUES (${legacyThreadId}, ${legacyBotId}, ${legacyNow})
+      `;
+      const legacyNotify = yield* bots.notifyBotFromThread({
+        threadId: legacyThreadId,
+        urgency: "silent",
+        title: "Legacy update",
+        message: "Still arrives after upgrade.",
+      });
+      expect(legacyNotify).toEqual({ delivered: true, botId: legacyBotId });
+
+      // listMessages hydrates specific older message IDs beyond limit for Agent Trace history.
+      const m1 = yield* bots.recordBotMessage({
+        botId: ops.id,
+        roomId: null,
+        text: "Older message 1",
+      });
+      yield* bots.recordBotMessage({ botId: ops.id, roomId: null, text: "Newest message 2" });
+      const hydrated = yield* bots.listMessages({
+        botId: ops.id,
+        limit: 1,
+        includeMessageIds: [m1.id],
+      });
+      expect(hydrated.messages.some((m) => m.id === m1.id && m.text === "Older message 1")).toBe(
+        true,
+      );
 
       // Room listener publishes directly as a visible channel message when an event fires!
       const deploySource = (yield* bus.upsertSource({

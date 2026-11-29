@@ -2,8 +2,10 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import { BotId, BotRoomId, EventSourceId, ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -14,18 +16,24 @@ import { ThreadManagementService } from "../orchestration-v2/ThreadManagementSer
 const makeTestLayer = (options?: {
   readonly awaitedByThread?: Map<string, Set<string>>;
   readonly failWaitDispatch?: boolean;
+  readonly onGetThreadRecords?: (threadId: string) => Effect.Effect<void>;
 }) => {
   const awaitedByThread = options?.awaitedByThread ?? new Map<string, Set<string>>();
   const mockThreadManagement = Layer.mock(ThreadManagementService)({
     getThreadRecords: (threadId) =>
-      Effect.succeed({
-        thread: {
-          id: threadId,
-          deletedAt: null,
-          runtimeMode: "full-access",
-          awaitedScheduledTaskIds: [...(awaitedByThread.get(threadId) ?? [])],
-        },
-      } as never),
+      Effect.gen(function* () {
+        if (options?.onGetThreadRecords) {
+          yield* options.onGetThreadRecords(threadId);
+        }
+        return {
+          thread: {
+            id: threadId,
+            deletedAt: null,
+            runtimeMode: "full-access",
+            awaitedScheduledTaskIds: [...(awaitedByThread.get(threadId) ?? [])],
+          },
+        } as never;
+      }),
     dispatch: (command) => {
       if (command.type === "thread.metadata.update" && command.scheduledTaskWait !== undefined) {
         if (options?.failWaitDispatch) {
@@ -734,6 +742,27 @@ it.effect(
         })
         .pipe(Effect.flip);
       expect(deniedTargetErr.message).toContain("does not publish to that bot");
+      // "Specific bots" sources must NEVER publish directly to a shared channel, even if a targeted bot is a member.
+      yield* sql`
+        INSERT OR IGNORE INTO bot_rooms (room_id, slug, name, lead_bot_id, created_at, updated_at)
+        VALUES ('room:shared', 'shared', 'Shared', ${botA}, ${nowIso}, ${nowIso})
+      `;
+      const deniedRoomTargetErr = yield* bus
+        .upsertListener({
+          name: "room-sub-to-bot-a-only-source",
+          owner: { kind: "room", roomId: BotRoomId.make("room:shared") },
+          scope: { kind: "global" },
+          sourceId: targetedSource.id,
+          eventTypePattern: "targeted.*",
+          action: { kind: "room_message", roomId: BotRoomId.make("room:shared") },
+        })
+        .pipe(Effect.flip);
+      expect(deniedRoomTargetErr.message).toContain("cannot post directly to a channel");
+      // snapshot({ threadId }) hides targetBotIds-restricted global sources from unowned threads.
+      const unownedThreadSnap = yield* bus.snapshot({
+        threadId: ThreadId.make("thread:unowned-viewer"),
+      });
+      expect(unownedThreadSnap.sources.some((s) => s.id === targetedSource.id)).toBe(false);
 
       // Pending event from targetedSource is hidden from botB snapshot and cancelled on deleteSource (never fails open).
       yield* bus.upsertListener({
@@ -843,5 +872,63 @@ it.effect(
       yield* bus.deleteSource({ sourceId: waitSource.id });
       expect(awaitedByThread.get(waitThread)?.has(threadLis.id)).toBe(false);
     }).pipe(Effect.provide(makeTestLayer({ awaitedByThread })));
+  },
+);
+
+it.effect(
+  "reconciles awaitListeners when a one-shot listener fires concurrently during registration",
+  () => {
+    const awaitedByThread = new Map<string, Set<string>>();
+    const enteredLookup = Deferred.makeUnsafe<void>();
+    const resumeLookup = Deferred.makeUnsafe<void>();
+    let pauseNextLookup = false;
+    return Effect.gen(function* () {
+      const bus = yield* EventBusService.EventBusService;
+      yield* bus.registerActionExecutor(() => Effect.succeed("handled" as const));
+      const raceThread = ThreadId.make("thread:race-wait");
+      const onceListener = (yield* bus.upsertListener({
+        name: "race-once",
+        owner: { kind: "thread", threadId: raceThread },
+        scope: { kind: "global" },
+        eventTypePattern: "race.done",
+        once: true,
+        action: { kind: "thread_wake", threadId: raceThread },
+      })).listener;
+
+      pauseNextLookup = true;
+      const waitFiber = yield* Effect.forkChild(
+        bus.awaitListeners({
+          threadId: raceThread,
+          listenerIds: [onceListener.id],
+          awaited: true,
+        }),
+      );
+      yield* Deferred.await(enteredLookup);
+
+      // Fire the matching one-shot event while awaitListeners is paused before writing wait state.
+      yield* bus.emit({
+        eventType: "race.done",
+        scope: { kind: "global" },
+        title: "Race finished",
+      });
+      yield* Deferred.succeed(resumeLookup, undefined);
+
+      const res = yield* Fiber.join(waitFiber);
+      expect(res.matched).toEqual([]);
+      expect(awaitedByThread.get(raceThread)?.has(onceListener.id) ?? false).toBe(false);
+    }).pipe(
+      Effect.provide(
+        makeTestLayer({
+          awaitedByThread,
+          onGetThreadRecords: () =>
+            Effect.gen(function* () {
+              if (!pauseNextLookup) return;
+              pauseNextLookup = false;
+              yield* Deferred.succeed(enteredLookup, undefined);
+              yield* Deferred.await(resumeLookup);
+            }),
+        }),
+      ),
+    );
   },
 );

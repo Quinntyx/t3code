@@ -249,6 +249,9 @@ describe("bots.logic", () => {
     expect(inject("hey @ops can you look")).toBe(
       "hey [@Ops](t3-context://v1/bot-mention/Ops) can you look",
     );
+    expect(inject("please **@ops** and *@review* check")).toBe(
+      "please **[@Ops](t3-context://v1/bot-mention/Ops)** and *[@review](t3-context://v1/bot-mention/review)* check",
+    );
     expect(inject("@ops, ping (@review)!")).toBe(
       "[@Ops](t3-context://v1/bot-mention/Ops), ping ([@review](t3-context://v1/bot-mention/review))!",
     );
@@ -256,6 +259,9 @@ describe("bots.logic", () => {
     expect(inject("ping @unknown")).toBe("ping @unknown");
     expect(inject("```\n@ops\n```")).toBe("```\n@ops\n```");
     expect(inject("~~~\n@ops\n~~~")).toBe("~~~\n@ops\n~~~");
+    expect(inject("intro\n\n    @ops\n    const x = 1;")).toBe(
+      "intro\n\n    @ops\n    const x = 1;",
+    );
     expect(inject("run `@ops` now")).toBe("run `@ops` now");
     expect(inject("run ``use `@ops` here`` now")).toBe("run ``use `@ops` here`` now");
     expect(inject("run `line 1\n@ops\nline 2` now")).toBe("run `line 1\n@ops\nline 2` now");

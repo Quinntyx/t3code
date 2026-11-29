@@ -101,7 +101,7 @@ export function botAccentClasses(color: BotAccentColor) {
   };
 }
 
-const MENTION_BOUNDARY = /[\s([{>.,!?:;"'-]/;
+const MENTION_BOUNDARY = /[\s([{>.,!?:;"'*~_-]/;
 const HANDLE_CHARS = /[A-Za-z0-9_-]/;
 const BOT_MENTION_URL_PREFIX = "t3-context://v1/bot-mention/";
 
@@ -178,6 +178,7 @@ export function injectBotMentionLinks(
   let out = "";
   let index = 0;
   let atLineStart = true;
+  let prevLineBlankOrIndentedCode = true;
   let fenceChar = "";
   let fenceLen = 0;
 
@@ -200,6 +201,7 @@ export function injectBotMentionLinks(
         out += lineEnd === -1 ? line : `${line}\n`;
         index = lineEnd === -1 ? text.length : lineEnd + 1;
         atLineStart = true;
+        prevLineBlankOrIndentedCode = true;
         continue;
       }
       if (fenceMatch && !(fenceMatch[1]![0] === "`" && fenceMatch[2]!.includes("`"))) {
@@ -208,8 +210,18 @@ export function injectBotMentionLinks(
         out += lineEnd === -1 ? line : `${line}\n`;
         index = lineEnd === -1 ? text.length : lineEnd + 1;
         atLineStart = true;
+        prevLineBlankOrIndentedCode = false;
         continue;
       }
+      // CommonMark indented code block (4 spaces or a tab after a blank line / start of block).
+      if (prevLineBlankOrIndentedCode && /^(?: {4}|\t)/.test(line)) {
+        out += lineEnd === -1 ? line : `${line}\n`;
+        index = lineEnd === -1 ? text.length : lineEnd + 1;
+        atLineStart = true;
+        prevLineBlankOrIndentedCode = true;
+        continue;
+      }
+      prevLineBlankOrIndentedCode = line.trim().length === 0;
     }
 
     const char = text[index]!;

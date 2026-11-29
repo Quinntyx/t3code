@@ -58,6 +58,8 @@ export interface TimelineRowSharedState {
   listRef: React.RefObject<LegendListRef | null>;
   timestampFormat: TimestampFormat;
   routeThreadKey: string;
+  /** Optional real scoped thread ref used by deferred-work loading when `routeThreadKey` is synthetic. */
+  deferredWorkThreadRef: ScopedThreadRef | undefined;
   threadRef: ScopedThreadRef | null;
   markdownCwd: string | undefined;
   resolvedTheme: "light" | "dark";

@@ -367,6 +367,7 @@ export const BotMessagesSubscribeInput = Schema.Struct({
   botId: Schema.optional(BotId),
   roomId: Schema.optional(BotRoomId),
   limit: Schema.optional(PositiveInt.check(Schema.isLessThanOrEqualTo(500))),
+  includeMessageIds: Schema.optional(Schema.Array(BotMessageId).check(Schema.isMaxLength(200))),
 });
 export type BotMessagesSubscribeInput = typeof BotMessagesSubscribeInput.Type;
 

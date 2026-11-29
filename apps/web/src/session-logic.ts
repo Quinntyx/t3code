@@ -738,12 +738,19 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
         ? botSentMessageFromToolItem(item)
         : undefined;
     if (botSentMessage !== undefined) {
+      const inputMessage =
+        item.type === "dynamic_tool" &&
+        typeof item.input === "object" &&
+        item.input !== null &&
+        typeof (item.input as { readonly message?: unknown }).message === "string"
+          ? (item.input as { readonly message: string }).message
+          : "";
       entries.push({
         id: item.id,
         kind: "sent-message",
         createdAt,
         runId: item.runId,
-        text: "",
+        text: inputMessage,
         botMessage: botSentMessage,
         ...attemptMetadata,
       });

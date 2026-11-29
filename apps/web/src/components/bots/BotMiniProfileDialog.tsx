@@ -1,6 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
 import type { Bot, BotId, BotThreadLifetime, EnvironmentId, ThreadId } from "@t3tools/contracts";
-import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT, useMessages } from "gt-react";
 import {
@@ -12,24 +10,16 @@ import {
   PencilIcon,
   XIcon,
 } from "lucide-react";
-import { useState } from "react";
 
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { cn } from "../../lib/utils";
 import { useBotInbox, useEnvironmentEvents } from "../../state/bots";
 import { useThreadShells } from "../../state/entities";
-import { serverEnvironment } from "../../state/server";
-import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
 import { BotAvatar } from "./BotRightPanel";
 import type { BotProfileTab } from "./BotProfileModal";
-import {
-  botAccentClasses,
-  formatBotLifetimeDisplay,
-  parseNowMinuteMs,
-  unwrapBotCommandResult,
-} from "./bots.logic";
+import { botAccentClasses, formatBotLifetimeDisplay, parseNowMinuteMs } from "./bots.logic";
 
 export interface BotMiniProfileDialogProps {
   readonly environmentId: EnvironmentId;
@@ -77,7 +67,6 @@ export function BotMiniProfileDialog({
   const m = useMessages();
   const navigate = useNavigate();
   const nowMs = parseNowMinuteMs(useNowMinute());
-  const [busy, setBusy] = useState(false);
 
   const { listeners } = useEnvironmentEvents(environmentId);
   const inbox = useBotInbox(environmentId, bot?.id ?? null);
@@ -85,10 +74,6 @@ export function BotMiniProfileDialog({
     useThreadShells()
       .filter((shell) => shell.environmentId === environmentId)
       .map((shell) => [shell.id, shell.title]),
-  );
-  const extendLifetime = useAtomCommand(serverEnvironment.extendBotThreadLifetime);
-  const canExtendLifetime = useAtomValue(
-    serverEnvironment.extendBotThreadLifetime.permissionAtom(environmentId),
   );
 
   if (!bot) return null;
@@ -114,20 +99,6 @@ export function BotMiniProfileDialog({
     });
   };
 
-  const runExtend = async (threadId: ThreadId): Promise<void> => {
-    setBusy(true);
-    const result = await extendLifetime({
-      environmentId,
-      input: { threadId, additionalMinutes: 30 },
-    });
-    setBusy(false);
-    unwrapBotCommandResult(
-      result as AtomCommandResult<unknown, unknown>,
-      gt("Could not extend lifetime"),
-      m,
-    );
-  };
-
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup className="max-w-sm overflow-hidden" showCloseButton={false}>
@@ -139,19 +110,19 @@ export function BotMiniProfileDialog({
                 type="button"
                 size="icon-sm-pill"
                 variant="media-close"
-                aria-label={gt("Close profile")}
-                onClick={() => onOpenChange(false)}
+                aria-label={gt("Edit bot profile")}
+                onClick={() => onEditProfile(bot.id, "profile")}
               >
-                <XIcon className="size-3.5" />
+                <PencilIcon className="size-3.5" />
               </Button>
               <Button
                 type="button"
                 size="icon-sm-pill"
                 variant="media-close"
-                aria-label={gt("Edit bot profile")}
-                onClick={() => onEditProfile(bot.id, "profile")}
+                aria-label={gt("Close profile")}
+                onClick={() => onOpenChange(false)}
               >
-                <PencilIcon className="size-3.5" />
+                <XIcon className="size-3.5" />
               </Button>
             </div>
           </div>
@@ -218,8 +189,8 @@ export function BotMiniProfileDialog({
                             <ExternalLinkIcon className="size-3" />
                           </Button>
                         </div>
-                        <div className="flex items-center justify-between gap-1">
-                          {display ? (
+                        {display ? (
+                          <div>
                             <span
                               className={cn(
                                 "rounded border px-1 text-3xs",
@@ -232,21 +203,8 @@ export function BotMiniProfileDialog({
                             >
                               {display.label}
                             </span>
-                          ) : (
-                            <span />
-                          )}
-                          {lifetime && lifetime.settledAt === null ? (
-                            <Button
-                              type="button"
-                              size="micro"
-                              variant="outline"
-                              disabled={busy || !canExtendLifetime}
-                              onClick={() => void runExtend(threadId)}
-                            >
-                              <T>+30m</T>
-                            </Button>
-                          ) : null}
-                        </div>
+                          </div>
+                        ) : null}
                       </li>
                     );
                   })}

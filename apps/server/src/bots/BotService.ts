@@ -1818,7 +1818,7 @@ export const layer = Layer.effect(
       "BotService.listMessages",
     )(function* (input) {
       const limit = input.limit ?? 200;
-      const rows =
+      let rows: ReadonlyArray<BotMessageRow> =
         input.roomId !== undefined
           ? yield* sql<BotMessageRow>`
               SELECT message_id, bot_id, room_id, role, visibility, kind, text, run_id, thread_id, action_ref_json, created_at
@@ -1866,6 +1866,41 @@ export const layer = Layer.effect(
                 Effect.mapError(mapUnknownBotError("Could not load bot messages.", input.botId)),
               )
             : ([] as ReadonlyArray<BotMessageRow>);
+
+      // Hydrate specific referenced message IDs (e.g. older Agent Trace send_bot_message bubbles)
+      // strictly scoped to the requested bot or channel.
+      const extraIds = input.includeMessageIds ?? [];
+      if (extraIds.length > 0 && (input.botId !== undefined || input.roomId !== undefined)) {
+        const existingIds = new Set(rows.map((r) => r.message_id));
+        const missingIds = extraIds.filter((id) => !existingIds.has(id));
+        if (missingIds.length > 0) {
+          const hydrated =
+            input.botId !== undefined
+              ? yield* sql<BotMessageRow>`
+                  SELECT message_id, bot_id, room_id, role, visibility, kind, text, run_id, thread_id, action_ref_json, created_at
+                  FROM bot_messages
+                  WHERE bot_id = ${input.botId} AND ${sql.in("message_id", missingIds)}
+                  ORDER BY created_at ASC, rowid ASC
+                `.pipe(
+                  Effect.mapError(
+                    mapUnknownBotError("Could not hydrate bot trace messages.", input.botId),
+                  ),
+                )
+              : yield* sql<BotMessageRow>`
+                  SELECT message_id, bot_id, room_id, role, visibility, kind, text, run_id, thread_id, action_ref_json, created_at
+                  FROM bot_messages
+                  WHERE room_id = ${input.roomId!} AND ${sql.in("message_id", missingIds)}
+                  ORDER BY created_at ASC, rowid ASC
+                `.pipe(
+                  Effect.mapError(mapUnknownBotError("Could not hydrate channel trace messages.")),
+                );
+          if (hydrated.length > 0) {
+            rows = [...hydrated, ...rows].sort((a, b) =>
+              a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0,
+            );
+          }
+        }
+      }
 
       return {
         botId: input.botId ?? null,
@@ -3194,6 +3229,7 @@ export const layer = Layer.effect(
       if (!source.enabled) {
         return { delivered: false, botId };
       }
+      yield* seedBotOwnedThreadListenerOnce(botId);
       const emitted = yield* eventBus
         .emit({
           sourceId: source.id,
@@ -3769,6 +3805,7 @@ export const layer = Layer.effect(
           })
           .pipe(Effect.orElseSucceed(() => null));
         if (source === null || !source.enabled) return;
+        yield* seedBotOwnedThreadListenerOnce(input.botId);
         yield* eventBus
           .emit({
             sourceId: source.id,
@@ -4331,10 +4368,22 @@ export const layer = Layer.effect(
             .getThreadShell(action.threadId)
             .pipe(Effect.orElseSucceed(() => null));
           if (shell === null || shell.deletedAt !== null) return "ignored" as const;
+          const urgency = event.urgency ?? "when_idle";
+          if (urgency === "silent") {
+            return "ignored" as const;
+          }
           const payloadPreview = safeJsonPreview(event.payload, 2_000);
           const text = action.promptTemplate
             ? `${action.promptTemplate}\n\n<event type="${event.eventType}" title="${event.title}">\n${payloadPreview}\n</event>`
             : `<event type="${event.eventType}" title="${event.title}">\n${payloadPreview}\n</event>`;
+          const primaryMode =
+            urgency === "interrupt"
+              ? shell.activeRunId !== null
+                ? "steer"
+                : "auto"
+              : shell.activeRunId !== null
+                ? "queue"
+                : "auto";
           const sent = yield* threadManagement
             .sendToThread({
               projectId: shell.projectId,
@@ -4343,12 +4392,29 @@ export const layer = Layer.effect(
               messageId: MessageId.make(`evt-wake-msg:${event.id}:${listener.id}`),
               text,
               attachments: [],
-              mode: "auto",
+              mode: primaryMode,
               createdBy: "system",
               creationSource: "server",
             })
             .pipe(Effect.result);
-          return sent._tag === "Success" ? ("handled" as const) : ("retry" as const);
+          if (sent._tag === "Success") return "handled" as const;
+          if (primaryMode === "steer") {
+            const fallback = yield* threadManagement
+              .sendToThread({
+                projectId: shell.projectId,
+                commandId: CommandId.make(`evt-wake-fallback:${event.id}:${listener.id}`),
+                threadId: action.threadId,
+                messageId: MessageId.make(`evt-wake-msg:${event.id}:${listener.id}`),
+                text,
+                attachments: [],
+                mode: "auto",
+                createdBy: "system",
+                creationSource: "server",
+              })
+              .pipe(Effect.result);
+            return fallback._tag === "Success" ? ("handled" as const) : ("retry" as const);
+          }
+          return "retry" as const;
         }
 
         // action.kind === "thread_interrupt" (including thread.lifetime_expired!).
@@ -4394,16 +4460,15 @@ export const layer = Layer.effect(
             }
           }
           yield* notifyListChanged;
-          yield* pushEvent({
-            botId: BotId.make(assignment.bot_id),
-            roomId: assignment.origin_room_id ? BotRoomId.make(assignment.origin_room_id) : null,
-            source: "thread_lifecycle",
-            urgency: "when_idle",
+          yield* emitOwnedThreadLifecycleEvent({
             threadId: action.threadId,
-            projectId: shell.projectId,
+            botId: BotId.make(assignment.bot_id),
+            threadTitle: shell.title,
+            eventType: "thread.lifetime_expired",
+            urgency: "when_idle",
             title: `Lifetime expired (${assignment.lifetime_minutes ?? "?"}m): "${shell.title}"`,
             body: `This thread hit its real-world time limit (${assignment.lifetime_minutes ?? "?"}m) while still unsettled and was stopped. Inspect with t3_thread_read and decide whether to extend (bot_extend_thread_lifetime), spawn a stronger model to continue, or settle it.`,
-          }).pipe(Effect.ignore);
+          });
           return "handled" as const;
         }
 
@@ -4424,6 +4489,41 @@ export const layer = Layer.effect(
         return "handled" as const;
       }),
     );
+
+    // Backfill default owned-worker thread listeners and active worker thread sources for
+    // pre-existing bots in upgraded databases without overwriting user pauses or deletions.
+    const unseededBots = yield* sql<{ readonly bot_id: string }>`
+      SELECT bot_id FROM bots WHERE archived = 0 AND thread_listener_seeded = 0
+    `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly bot_id: string }>));
+    for (const row of unseededBots) {
+      yield* seedBotOwnedThreadListenerOnce(BotId.make(row.bot_id));
+    }
+    const existingAssignments = yield* sql<{
+      readonly thread_id: string;
+      readonly bot_id: string;
+    }>`
+      SELECT a.thread_id, a.bot_id
+      FROM bot_thread_assignments a
+      INNER JOIN bots b ON b.bot_id = a.bot_id
+      WHERE b.archived = 0 AND a.settled_at IS NULL
+    `.pipe(
+      Effect.orElseSucceed(
+        () => [] as ReadonlyArray<{ readonly thread_id: string; readonly bot_id: string }>,
+      ),
+    );
+    for (const row of existingAssignments) {
+      const threadId = ThreadId.make(row.thread_id);
+      const shell = yield* threadManagement
+        .getThreadShell(threadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      yield* eventBus
+        .ensureThreadSource({
+          threadId,
+          botId: BotId.make(row.bot_id),
+          title: shell?.title ?? "Worker thread",
+        })
+        .pipe(Effect.ignore);
+    }
 
     if (eventSink._tag === "Some") {
       const latestSeq = yield* eventSink.value.latestSequence().pipe(Effect.orElseSucceed(() => 0));
