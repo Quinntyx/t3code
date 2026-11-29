@@ -814,6 +814,68 @@ it.effect(
         .slice(idleSendsBefore);
       expect(idleSendsAfter.map((d) => d.mode)).toEqual(["queue"]);
 
+      // Recurring (once: false) thread_wake listener releases its wait on a silent event.
+      const recurringSilentLis = (yield* bus.upsertListener({
+        name: "Recurring silent wake",
+        owner: { kind: "thread", threadId: idleWakeThread },
+        scope: { kind: "global" },
+        eventTypePattern: "recurring_silent.*",
+        once: false,
+        action: { kind: "thread_wake", threadId: idleWakeThread, urgency: "silent" },
+      })).listener;
+      yield* bus.awaitListeners({
+        threadId: idleWakeThread,
+        listenerIds: [recurringSilentLis.id],
+        awaited: true,
+      });
+      expect(awaitedByThread.get(idleWakeThread)?.has(recurringSilentLis.id)).toBe(true);
+      yield* bus.emit({
+        eventType: "recurring_silent.tick",
+        scope: { kind: "global" },
+        title: "Silent recurring event",
+      });
+      expect(awaitedByThread.get(idleWakeThread)?.has(recurringSilentLis.id)).toBe(false);
+
+      // Adding an explicit worker-thread listener overrides the seeded catch-all thread.* listener
+      // so the bot receives one inbox delivery instead of two.
+      const explicitWorkerLis = (yield* bus.upsertListener({
+        name: "Explicit worker listener",
+        owner: { kind: "bot", botId: ops.id },
+        scope: { kind: "bot", botId: ops.id },
+        sourceId: threadSourceId,
+        eventTypePattern: "thread.*",
+        action: { kind: "bot_inbox", botId: ops.id, urgency: "silent" },
+      })).listener;
+      const inboxCountBeforeExplicit = (yield* bots.listInbox({ botId: ops.id })).events.length;
+      yield* bots.notifyBotFromThread({
+        threadId: ownedThread,
+        urgency: "silent",
+        title: "Single delivery override check",
+        message: "Should deliver exactly once.",
+      });
+      const inboxAfterExplicit = (yield* bots.listInbox({ botId: ops.id })).events;
+      expect(inboxAfterExplicit.length).toBe(inboxCountBeforeExplicit + 1);
+      yield* bus.deleteListener({ listenerId: explicitWorkerLis.id });
+
+      // Bot inbox when_idle wakes use mode: "queue" (never "auto") so concurrent wakes cannot steer.
+      const opsFresh = yield* bots.get(ops.id);
+      if (opsFresh?.dmThreadId) {
+        const dmSendsBefore = (yield* Ref.get(dispatchedRef)).filter(
+          (d) => d.kind === "send" && d.threadId === opsFresh.dmThreadId,
+        ).length;
+        yield* bots.pushEvent({
+          botId: ops.id,
+          source: "timer",
+          urgency: "when_idle",
+          title: "Queue-mode idle check",
+          body: "Must never send auto.",
+        });
+        const dmSendsAfter = (yield* Ref.get(dispatchedRef))
+          .filter((d) => d.kind === "send" && d.threadId === opsFresh.dmThreadId)
+          .slice(dmSendsBefore);
+        expect(dmSendsAfter.every((d) => d.mode === "queue")).toBe(true);
+      }
+
       // Worker thread notifications increment thread source fireCount/lastFiredAt,
       // and reassigning a worker thread disables & releases thread waits bound to the previous bot's sources.
       const beforeWorkerFire = (yield* bus.getSource(threadSourceId))?.fireCount ?? 0;

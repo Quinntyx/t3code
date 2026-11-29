@@ -10,6 +10,7 @@ import {
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2ThreadProjection,
   type ScopedThreadRef,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { useRef, useState, type ReactNode } from "react";
 
@@ -53,6 +54,9 @@ export function ReadOnlyThreadTimeline(props: {
   ) => ReadonlyMap<string, string>;
   readonly onImageExpand: (preview: ExpandedImagePreview) => void;
   readonly onFileOpen: (file: ChatFileAttachment) => void;
+  readonly onOpenThread?: ((threadId: ThreadId) => void) | undefined;
+  readonly environmentId?: EnvironmentId | undefined;
+  readonly markdownCwd?: string | undefined;
   readonly renderHtmlRender: (row: Extract<TimelineRow, { kind: "html-render" }>) => ReactNode;
   readonly renderSentMessage?: (row: Extract<TimelineRow, { kind: "sent-message" }>) => ReactNode;
   readonly renderFooter?: (items: ReadonlyArray<OrchestrationV2ProjectedTurnItem>) => ReactNode;
@@ -110,7 +114,7 @@ export function ReadOnlyThreadTimeline(props: {
             runs={projection.runs}
             routeThreadKey={threadKey}
             deferredWorkThreadRef={props.deferredWorkThreadRef}
-            onOpenThread={ignore}
+            onOpenThread={props.onOpenThread ?? ignore}
             supportsConversationRollback={false}
             onRevertToTurnCount={ignore}
             isRevertingCheckpoint={false}
@@ -121,8 +125,8 @@ export function ReadOnlyThreadTimeline(props: {
             renderSentMessage={props.renderSentMessage}
             turnItemSource={props.turnItemSource}
             historyControls={props.historyControls}
-            activeThreadEnvironmentId={NO_ENVIRONMENT_ID}
-            markdownCwd={undefined}
+            activeThreadEnvironmentId={props.environmentId ?? NO_ENVIRONMENT_ID}
+            markdownCwd={props.markdownCwd}
             resolvedTheme={resolvedTheme}
             timestampFormat="locale"
             workspaceRoot={undefined}

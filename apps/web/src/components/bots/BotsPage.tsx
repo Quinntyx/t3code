@@ -153,7 +153,7 @@ export function BotsPage(props: {
   };
 
   return (
-    <div className="flex h-full min-h-0 w-full flex-1 overflow-hidden">
+    <div className="relative flex h-full min-h-0 w-full flex-1 overflow-hidden">
       <BotsSidebar
         environmentId={environmentId}
         categories={categories}
@@ -202,6 +202,7 @@ export function BotsPage(props: {
           onEditRoom={(room) => openChannelModal(room, "edit")}
           onAddBotsToRoom={(room) => openChannelModal(room, "add_bots")}
           onOpenChannelListeners={(room) => openChannelModal(room, "listeners")}
+          onClose={() => setInspectorOpen(false)}
         />
       ) : null}
 
@@ -242,7 +243,7 @@ export function BotsPage(props: {
         />
       ) : null}
 
-      {channelModalState && channelModalState.kind === "edit" ? (
+      {channelModalState && channelModalRoom && channelModalState.kind === "edit" ? (
         <EditChannelModal
           environmentId={environmentId}
           room={channelModalRoom}
@@ -255,7 +256,7 @@ export function BotsPage(props: {
         />
       ) : null}
 
-      {channelModalState && channelModalState.kind === "add_bots" ? (
+      {channelModalState && channelModalRoom && channelModalState.kind === "add_bots" ? (
         <AddBotsToChannelModal
           environmentId={environmentId}
           room={channelModalRoom}
@@ -267,7 +268,7 @@ export function BotsPage(props: {
         />
       ) : null}
 
-      {channelModalState && channelModalState.kind === "listeners" ? (
+      {channelModalState && channelModalRoom && channelModalState.kind === "listeners" ? (
         <ChannelListenersModal
           environmentId={environmentId}
           room={channelModalRoom}

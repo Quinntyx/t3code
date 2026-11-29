@@ -619,6 +619,7 @@ export function BotChatPane({
           activeRoom={activeRoom}
           allBots={allBots}
           messages={rawMessages}
+          cwd={roomProject?.workspaceRoot}
           onOpenBotProfile={onOpenBotProfile}
         />
       )}

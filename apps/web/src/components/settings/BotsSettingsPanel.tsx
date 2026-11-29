@@ -610,7 +610,10 @@ export function BotsSettingsPanel(target: {
               size="xs"
               variant="ghost-muted"
               onClick={() => {
-                void navigate({ to: "/bots" });
+                void navigate({
+                  to: "/bots",
+                  search: activeEnvironmentId ? { environmentId: activeEnvironmentId } : {},
+                });
               }}
             >
               <ExternalLinkIcon className="mr-1 size-3" />
@@ -727,7 +730,10 @@ export function BotsSettingsPanel(target: {
                 size="xs"
                 variant="outline"
                 onClick={() => {
-                  void navigate({ to: "/bots" });
+                  void navigate({
+                    to: "/bots",
+                    search: activeEnvironmentId ? { environmentId: activeEnvironmentId } : {},
+                  });
                 }}
               >
                 <T>Open channels</T>

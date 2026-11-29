@@ -19,7 +19,6 @@ import {
   FolderPlusIcon,
   HashIcon,
   LockIcon,
-  MessageSquareIcon,
   MoreHorizontalIcon,
   PencilIcon,
   PlusIcon,
@@ -305,7 +304,7 @@ export function BotsSidebar({
             <MenuSeparator />
             <MenuItem
               onClick={() => {
-                void navigate({ to: "/settings/bots" });
+                void navigate({ to: "/settings/bots", search: { machine: environmentId } });
               }}
             >
               <SettingsIcon className="mr-2 size-3.5" />
@@ -607,7 +606,7 @@ export function BotsSidebar({
                     <T>Edit profile</T>
                   </ContextMenuButton>
                   <ContextMenuButton
-                    icon={<MessageSquareIcon />}
+                    icon={<BellIcon />}
                     onClick={() => runAction(() => onEditBotProfile(botTarget.bot.id, "listeners"))}
                   >
                     <T>Event listeners</T>

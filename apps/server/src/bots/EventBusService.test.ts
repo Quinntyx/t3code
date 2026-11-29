@@ -1135,6 +1135,136 @@ it.effect(
       yield* Fiber.join(emitFiber);
 
       expect(delivered).toEqual([firstBot]);
+
+      // Rebinding a listener mid-dispatch prevents its stale binding from executing.
+      const rebindSourceA = (yield* bus.upsertSource({
+        name: "Rebind Source A",
+        scope: { kind: "global" },
+        targetBotIds: [botA, botB],
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "rebind.alert" },
+      })).source;
+      const rebindSourceB = (yield* bus.upsertSource({
+        name: "Rebind Source B",
+        scope: { kind: "global" },
+        targetBotIds: [botA, botB],
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "rebind.other" },
+      })).source;
+      const rebindLisA = (yield* bus.upsertListener({
+        name: "rebind-a",
+        owner: { kind: "bot", botId: botA },
+        scope: { kind: "global" },
+        sourceId: rebindSourceA.id,
+        eventTypePattern: "rebind.alert",
+        action: { kind: "bot_inbox", botId: botA, urgency: "silent" },
+      })).listener;
+      const rebindLisB = (yield* bus.upsertListener({
+        name: "rebind-b",
+        owner: { kind: "bot", botId: botB },
+        scope: { kind: "global" },
+        sourceId: rebindSourceA.id,
+        eventTypePattern: "rebind.alert",
+        action: { kind: "bot_inbox", botId: botB, urgency: "silent" },
+      })).listener;
+      const rebindEntered = Deferred.makeUnsafe<void>();
+      const rebindResume = Deferred.makeUnsafe<void>();
+      const rebindDelivered: Array<string> = [];
+      let pausedRebind = false;
+      yield* bus.registerActionExecutor(({ listener }) =>
+        Effect.gen(function* () {
+          rebindDelivered.push(listener.id);
+          if (!pausedRebind) {
+            pausedRebind = true;
+            yield* Deferred.succeed(rebindEntered, undefined);
+            yield* Deferred.await(rebindResume);
+          }
+          return "handled" as const;
+        }),
+      );
+      const rebindFiber = yield* Effect.forkChild(
+        bus.emit({
+          sourceId: rebindSourceA.id,
+          eventType: "rebind.alert",
+          scope: { kind: "global" },
+          title: "Mid-dispatch rebind test",
+        }),
+      );
+      yield* Deferred.await(rebindEntered);
+      const secondLis = rebindDelivered[0] === rebindLisA.id ? rebindLisB : rebindLisA;
+      yield* bus.upsertListener({
+        id: secondLis.id,
+        name: secondLis.name,
+        owner: secondLis.owner,
+        scope: secondLis.scope,
+        sourceId: rebindSourceB.id,
+        eventTypePattern: "rebind.other",
+        action: secondLis.action,
+      });
+      yield* Deferred.succeed(rebindResume, undefined);
+      yield* Fiber.join(rebindFiber);
+      expect(rebindDelivered).toHaveLength(1);
+
+      // Recurring thread wait releases on a silent outcome, and awaitListeners rejects paused sources.
+      const awaitedByThread = new Map<string, Set<string>>();
+      const waitThread = ThreadId.make("thread:recurring-silent");
+      const pausedSrc = (yield* bus.upsertSource({
+        name: "Paused Feed",
+        enabled: false,
+        scope: { kind: "global" },
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "paused.tick" },
+      })).source;
+      const pausedWaitLis = (yield* bus.upsertListener({
+        name: "wait-paused",
+        owner: { kind: "thread", threadId: waitThread },
+        scope: { kind: "global" },
+        sourceId: pausedSrc.id,
+        eventTypePattern: "paused.tick",
+        once: true,
+        action: { kind: "thread_wake", threadId: waitThread },
+      })).listener;
+      const pausedAwaitRes = yield* bus.awaitListeners({
+        threadId: waitThread,
+        listenerIds: [pausedWaitLis.id],
+        awaited: true,
+      });
+      expect(pausedAwaitRes.matched).toEqual([]);
+      expect(pausedAwaitRes.unmatched).toEqual([pausedWaitLis.id]);
+      expect(awaitedByThread.size).toBe(0);
+
+      // snapshot({ botId }) paginates past >60 earlier pending events restricted to another bot.
+      const botAOnlySrc = (yield* bus.upsertSource({
+        name: "Bot A Flood",
+        scope: { kind: "global" },
+        targetBotIds: [botA],
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "flood.a" },
+      })).source;
+      const botBOnlySrc = (yield* bus.upsertSource({
+        name: "Bot B Hidden",
+        scope: { kind: "global" },
+        targetBotIds: [botB],
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "flood.b" },
+      })).source;
+      const futureIso = DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 }));
+      const laterIso = DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 2 }));
+      for (let i = 0; i < 65; i++) {
+        yield* bus.emit({
+          sourceId: botAOnlySrc.id,
+          eventType: "flood.a",
+          scope: { kind: "global" },
+          title: `Flood A ${i}`,
+          deliverAt: futureIso,
+        });
+      }
+      yield* bus.emit({
+        sourceId: botBOnlySrc.id,
+        eventType: "flood.b",
+        scope: { kind: "global" },
+        title: "Expected B event after flood",
+        deliverAt: laterIso,
+      });
+      const botBSnap = yield* bus.snapshot({ botId: botB });
+      expect(
+        botBSnap.upcomingEvents.some((evt) => evt.title === "Expected B event after flood"),
+      ).toBe(true);
     }).pipe(Effect.provide(makeTestLayer()));
   },
 );

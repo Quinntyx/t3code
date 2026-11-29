@@ -176,10 +176,10 @@ function BotProfileEditor(
     serverEnvironment.extendBotThreadLifetime.permissionAtom(environmentId),
   );
 
-  const threadTitles = new Map(
+  const threadShellsById = new Map(
     useThreadShells()
       .filter((shell) => shell.environmentId === environmentId)
-      .map((shell) => [shell.id, shell.title]),
+      .map((shell) => [shell.id, shell]),
   );
 
   const accent = botAccentClasses(accentColor);
@@ -247,7 +247,9 @@ function BotProfileEditor(
     setSaving(true);
     const result = await upsertBot({ environmentId, input });
     setSaving(false);
-    if (unwrapBotCommandResult(result, gt("Could not save bot"), m) !== null) {
+    const saved = unwrapBotCommandResult(result, gt("Could not save bot"), m);
+    if (saved !== null) {
+      setHandle(saved.bot.handle);
       toastManager.add(stackedThreadToast({ type: "success", title: gt("Bot profile saved") }));
     }
   };
@@ -752,6 +754,14 @@ function BotProfileEditor(
               ) : (
                 ownedThreads.map(({ threadId, lifetime }) => {
                   const display = formatBotLifetimeDisplay(lifetime, nowMs, m);
+                  const shell = threadShellsById.get(threadId);
+                  const status = shell?.runtime?.status;
+                  const isRunning =
+                    status === "preparing" ||
+                    status === "queued" ||
+                    status === "starting" ||
+                    status === "running";
+                  const isWaiting = status === "waiting" || shell?.blockedOnThreadWait === true;
                   return (
                     <div
                       key={threadId}
@@ -763,9 +773,26 @@ function BotProfileEditor(
                           onClick={() => openThread(threadId)}
                           className="flex min-w-0 flex-1 items-center gap-1 truncate text-left font-medium text-foreground hover:underline"
                         >
-                          <span className="truncate">{threadTitles.get(threadId) ?? threadId}</span>
+                          <span className="truncate">{shell?.title ?? threadId}</span>
                           <ExternalLinkIcon className="size-3 shrink-0 text-muted-foreground" />
                         </button>
+                        {isRunning ? (
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded border border-success/40 bg-success/10 px-1.5 text-3xs font-medium text-success">
+                            <span
+                              aria-hidden="true"
+                              className="size-1.5 animate-pulse rounded-full bg-success"
+                            />
+                            <T>Running</T>
+                          </span>
+                        ) : isWaiting ? (
+                          <span className="shrink-0 rounded border border-warning/40 bg-warning/10 px-1.5 text-3xs text-warning">
+                            <T>Waiting</T>
+                          </span>
+                        ) : (
+                          <span className="shrink-0 rounded border border-border px-1.5 text-3xs text-muted-foreground">
+                            <T>Idle</T>
+                          </span>
+                        )}
                         {display ? (
                           <span
                             className={cn(
@@ -1091,7 +1118,7 @@ function ListenersTab(props: {
             variant="ghost"
             size="xs"
             onClick={() => {
-              void navigate({ to: "/settings/bots" });
+              void navigate({ to: "/settings/bots", search: { machine: props.environmentId } });
             }}
           >
             <T>Manage event sources in Settings</T>
@@ -1302,7 +1329,14 @@ function ListenersTab(props: {
             >
               <BellIcon className="size-3.5 shrink-0 text-muted-foreground" />
               <div className="min-w-0 flex-1">
-                <p className="truncate font-medium text-foreground">{listener.name}</p>
+                <div className="flex items-center gap-1.5">
+                  <p className="truncate font-medium text-foreground">{listener.name}</p>
+                  {!listener.enabled ? (
+                    <span className="shrink-0 rounded border border-border px-1 text-3xs text-muted-foreground">
+                      <T>Paused</T>
+                    </span>
+                  ) : null}
+                </div>
                 <p className="truncate text-2xs text-muted-foreground">
                   {listener.sourceId === null
                     ? listener.eventTypePattern

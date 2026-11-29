@@ -269,7 +269,9 @@ describe("bots.logic", () => {
       );
 
     expect(mentionHrefs("hey @ops can you look")).toEqual(["t3-context://v1/bot-mention/Ops"]);
-    expect(mentionHrefs("please **@ops** and *@review* check")).toEqual([
+    expect(mentionHrefs("please **@ops**, *@review*, _@ops_, and ~~@review~~ check")).toEqual([
+      "t3-context://v1/bot-mention/Ops",
+      "t3-context://v1/bot-mention/review",
       "t3-context://v1/bot-mention/Ops",
       "t3-context://v1/bot-mention/review",
     ]);

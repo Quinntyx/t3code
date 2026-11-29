@@ -8,6 +8,7 @@ import {
   type EnvironmentId,
   type ThreadId,
 } from "@t3tools/contracts";
+import { useNavigate } from "@tanstack/react-router";
 import { T, useGT, Var } from "gt-react";
 import {
   ActivityIcon,
@@ -47,6 +48,7 @@ export interface BotThreadTraceViewProps {
   readonly allBots: ReadonlyArray<Bot>;
   /** Every recorded message for the open DM or channel, in chronological order. */
   readonly messages: ReadonlyArray<BotChatMessage>;
+  readonly cwd?: string | undefined;
   readonly onOpenBotProfile?: ((botId: BotId) => void) | undefined;
 }
 
@@ -56,7 +58,7 @@ function roomMemberBots(activeRoom: BotRoom, allBots: ReadonlyArray<Bot>): Reado
   return allBots.filter((bot) => memberIds.has(bot.id));
 }
 
-/** The bot whose live provider session this channel's trace shows, or the lead as a default. */
+/** The bot whose live provider session this channel's trace shows, preferring bots with a live session. */
 function resolveTraceBot(
   activeBot: Bot | null,
   activeRoom: BotRoom | null,
@@ -69,16 +71,21 @@ function resolveTraceBot(
   const selected = selectedBotId ? members.find((bot) => bot.id === selectedBotId) : undefined;
   if (selected) return selected;
   return (
-    members.find((bot) => bot.id === activeRoom.leadBotId) ??
+    members.find(
+      (bot) =>
+        bot.id === activeRoom.leadBotId && activeRoom.roomSessionThreadIds?.[bot.id] !== undefined,
+    ) ??
     members.find((bot) => activeRoom.roomSessionThreadIds?.[bot.id] !== undefined) ??
+    members.find((bot) => bot.id === activeRoom.leadBotId) ??
     members[0] ??
     null
   );
 }
 
 export function BotThreadTraceView(props: BotThreadTraceViewProps) {
-  const { activeBot, activeRoom, allBots, environmentId, messages } = props;
+  const { activeBot, activeRoom, allBots, cwd, environmentId, messages } = props;
   const gt = useGT();
+  const navigate = useNavigate();
   const [selectedBotId, setSelectedBotId] = useState<BotId | null>(null);
   const traceBot = resolveTraceBot(activeBot, activeRoom, allBots, selectedBotId);
 
@@ -253,7 +260,7 @@ export function BotThreadTraceView(props: BotThreadTraceViewProps) {
             </div>
             <ChatMarkdown
               text={bubbleText}
-              cwd={undefined}
+              cwd={cwd}
               environmentId={environmentId}
               extensions={mentionExtensions}
               renderContextReference={renderBotMention}
@@ -283,9 +290,26 @@ export function BotThreadTraceView(props: BotThreadTraceViewProps) {
     );
   };
 
+  const openThread = (threadId: ThreadId) => {
+    void navigate({
+      to: "/$environmentId/$threadId",
+      params: { environmentId, threadId },
+    });
+  };
+
   const renderHtmlRender = () => (
     <p className="chat-content-lane text-xs text-muted-foreground">
-      <T>Open the bot's thread to see this visual.</T>
+      {providerThreadId ? (
+        <button
+          type="button"
+          onClick={() => openThread(providerThreadId)}
+          className="underline hover:text-foreground"
+        >
+          <T>Open the bot's thread to see this visual.</T>
+        </button>
+      ) : (
+        <T>Visual preview is not rendered in Agent trace.</T>
+      )}
     </p>
   );
 
@@ -347,7 +371,7 @@ export function BotThreadTraceView(props: BotThreadTraceViewProps) {
                     >
                       <ChatMarkdown
                         text={notice.text}
-                        cwd={undefined}
+                        cwd={cwd}
                         environmentId={environmentId}
                         extensions={mentionExtensions}
                         renderContextReference={renderBotMention}
@@ -382,6 +406,9 @@ export function BotThreadTraceView(props: BotThreadTraceViewProps) {
           attachmentUrls={NO_ATTACHMENT_URLS}
           onImageExpand={ignore}
           onFileOpen={ignore}
+          onOpenThread={openThread}
+          environmentId={environmentId}
+          markdownCwd={cwd}
           renderSentMessage={renderSentMessage}
           renderHtmlRender={renderHtmlRender}
         >
@@ -393,6 +420,7 @@ export function BotThreadTraceView(props: BotThreadTraceViewProps) {
           traceBot={traceBot}
           messages={messages}
           allBots={allBots}
+          cwd={cwd}
           loading={providerThreadId !== null && thread === null}
           onOpenBotProfile={props.onOpenBotProfile}
         />
@@ -406,6 +434,7 @@ function RecordedTraceFallback(props: {
   readonly traceBot: Bot;
   readonly messages: ReadonlyArray<BotChatMessage>;
   readonly allBots: ReadonlyArray<Bot>;
+  readonly cwd?: string | undefined;
   readonly loading: boolean;
   readonly onOpenBotProfile?: ((botId: BotId) => void) | undefined;
 }) {
@@ -489,7 +518,7 @@ function RecordedTraceFallback(props: {
                     </div>
                     <ChatMarkdown
                       text={message.text}
-                      cwd={undefined}
+                      cwd={props.cwd}
                       environmentId={props.environmentId}
                       className="text-muted-foreground"
                       extensions={mentionExtensions}
@@ -519,7 +548,7 @@ function RecordedTraceFallback(props: {
                   </div>
                   <ChatMarkdown
                     text={message.text}
-                    cwd={undefined}
+                    cwd={props.cwd}
                     environmentId={props.environmentId}
                     extensions={mentionExtensions}
                     renderContextReference={renderBotMention}

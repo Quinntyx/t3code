@@ -2370,6 +2370,7 @@ export const layer = Layer.effect(
       readonly promptPrefix?: string;
       readonly modelOverride?: ModelSelection | null;
       readonly mode: "auto" | "steer" | "queue";
+      readonly onlyIfIdle?: boolean;
     }) {
       const bot = yield* get(input.botId);
       if (bot === null || bot.archived) {
@@ -2388,6 +2389,22 @@ export const layer = Layer.effect(
           return yield* botError("Bot is no longer a member of the target channel.", {
             botId: input.botId,
           });
+        }
+      }
+
+      if (input.onlyIfIdle === true) {
+        const existingSessionThreadId =
+          input.roomId === null
+            ? bot.dmThreadId
+            : yield* sql<{ readonly provider_thread_id: string }>`
+                SELECT provider_thread_id FROM bot_room_sessions
+                WHERE bot_id = ${bot.id} AND room_id = ${input.roomId}
+              `.pipe(
+                Effect.map((rs) => (rs[0] ? ThreadId.make(rs[0].provider_thread_id) : null)),
+                Effect.orElseSucceed(() => null),
+              );
+        if (yield* isBotSessionBusy(existingSessionThreadId)) {
+          return { botThreadId: existingSessionThreadId, runId: null, skippedBusy: true as const };
         }
       }
 
@@ -2611,7 +2628,11 @@ export const layer = Layer.effect(
       }
       yield* notifyListChanged;
 
-      return { botThreadId: session.threadId, runId: sendResult.run.id };
+      return {
+        botThreadId: session.threadId,
+        runId: sendResult.run.id,
+        skippedBusy: false as const,
+      };
     }, dispatchTurnPermit.withPermits(1));
 
     const sendMessage: BotService["Service"]["sendMessage"] = Effect.fn("BotService.sendMessage")(
@@ -3192,16 +3213,20 @@ export const layer = Layer.effect(
             wokeBot = fallback._tag === "Success";
           }
           if (!wokeBot) wakeAttemptedFailed = true;
-        } else if (!busy) {
+        } else {
           const wake = yield* dispatchBotTurn({
             botId: input.botId,
             roomId,
             trigger,
             ...(input.modelOverride === undefined ? {} : { modelOverride: input.modelOverride }),
-            mode: "auto",
+            mode: "queue",
+            onlyIfIdle: true,
           }).pipe(Effect.result);
-          wokeBot = wake._tag === "Success";
-          if (!wokeBot) wakeAttemptedFailed = true;
+          if (wake._tag === "Success") {
+            wokeBot = !wake.success.skippedBusy;
+          } else {
+            wakeAttemptedFailed = true;
+          }
         }
       }
 

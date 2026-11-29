@@ -16,6 +16,7 @@ import {
   ExternalLinkIcon,
   MessageSquareIcon,
   PlusIcon,
+  XIcon,
 } from "lucide-react";
 
 import { useNowMinute } from "../../hooks/useNowMinute";
@@ -107,6 +108,7 @@ export interface BotRightPanelProps {
   readonly onEditRoom: (room: BotRoom) => void;
   readonly onAddBotsToRoom: (room: BotRoom) => void;
   readonly onOpenChannelListeners: (room: BotRoom) => void;
+  readonly onClose?: (() => void) | undefined;
 }
 
 export function BotRightPanel({
@@ -121,6 +123,7 @@ export function BotRightPanel({
   onEditRoom,
   onAddBotsToRoom,
   onOpenChannelListeners,
+  onClose,
 }: BotRightPanelProps) {
   if (activeRoom) {
     return (
@@ -134,6 +137,7 @@ export function BotRightPanel({
         onAddBotsToRoom={onAddBotsToRoom}
         onOpenChannelListeners={onOpenChannelListeners}
         onEditRoom={onEditRoom}
+        onClose={onClose}
       />
     );
   }
@@ -145,6 +149,7 @@ export function BotRightPanel({
         threadBotMap={threadBotMap}
         threadLifetimes={threadLifetimes}
         onEditBotProfile={onEditBotProfile}
+        onClose={onClose}
       />
     );
   }
@@ -161,6 +166,7 @@ function ChannelPanel(props: {
   readonly onAddBotsToRoom: (room: BotRoom) => void;
   readonly onOpenChannelListeners: (room: BotRoom) => void;
   readonly onEditRoom: (room: BotRoom) => void;
+  readonly onClose?: (() => void) | undefined;
 }) {
   const { environmentId, room, bots, threadBotMap, threadLifetimes } = props;
   const gt = useGT();
@@ -212,23 +218,37 @@ function ChannelPanel(props: {
   );
 
   return (
-    <aside className="flex h-full w-72 shrink-0 flex-col overflow-y-auto border-l border-border/70 bg-sidebar/40">
+    <aside className="flex h-full w-72 max-w-[85vw] shrink-0 flex-col overflow-y-auto border-l border-border/70 bg-sidebar/40 max-lg:absolute max-lg:inset-y-0 max-lg:end-0 max-lg:z-30 max-lg:bg-background max-lg:shadow-lg">
       <section className="space-y-1 border-b border-border/70 p-3">
         <div className="flex items-center justify-between gap-2">
           <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase">
             <T>Members</T>
             <span className="text-2xs text-muted-foreground/80">{members.length}</span>
           </h2>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            aria-label={gt("Add bots to channel")}
-            disabled={!canEditRoom}
-            onClick={() => props.onAddBotsToRoom(room)}
-          >
-            <PlusIcon className="size-3.5" />
-          </Button>
+          <div className="flex items-center gap-0.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              aria-label={gt("Add bots to channel")}
+              disabled={!canEditRoom}
+              onClick={() => props.onAddBotsToRoom(room)}
+            >
+              <PlusIcon className="size-3.5" />
+            </Button>
+            {props.onClose ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                className="lg:hidden"
+                aria-label={gt("Close inspector")}
+                onClick={props.onClose}
+              >
+                <XIcon className="size-3.5" />
+              </Button>
+            ) : null}
+          </div>
         </div>
         {members.length === 0 ? (
           <p className="px-0.5 py-2 text-xs text-muted-foreground">
@@ -341,6 +361,7 @@ function DmPanel(props: {
   readonly threadBotMap: Readonly<Record<string, BotId>>;
   readonly threadLifetimes: Readonly<Record<string, BotThreadLifetime>>;
   readonly onEditBotProfile: (botId: BotId, initialTab?: BotProfileTab) => void;
+  readonly onClose?: (() => void) | undefined;
 }) {
   const { environmentId, bot, threadBotMap, threadLifetimes } = props;
   const gt = useGT();
@@ -385,8 +406,21 @@ function DmPanel(props: {
   };
 
   return (
-    <aside className="flex h-full w-72 shrink-0 flex-col overflow-y-auto border-l border-border/70 bg-sidebar/40">
-      <div className={cn("h-16 shrink-0", accent.banner)} />
+    <aside className="flex h-full w-72 max-w-[85vw] shrink-0 flex-col overflow-y-auto border-l border-border/70 bg-sidebar/40 max-lg:absolute max-lg:inset-y-0 max-lg:end-0 max-lg:z-30 max-lg:bg-background max-lg:shadow-lg">
+      <div className={cn("relative h-16 shrink-0", accent.banner)}>
+        {props.onClose ? (
+          <Button
+            type="button"
+            variant="overlay"
+            size="icon-xs"
+            className="absolute top-2 end-2 lg:hidden"
+            aria-label={gt("Close inspector")}
+            onClick={props.onClose}
+          >
+            <XIcon className="size-3.5" />
+          </Button>
+        ) : null}
+      </div>
 
       <div className="space-y-2 px-3 pt-0">
         <div className="-mt-7 flex items-end justify-between gap-2">
@@ -509,7 +543,12 @@ function DmPanel(props: {
                 className="flex items-center gap-1.5 rounded-lg px-1.5 py-1 text-xs"
               >
                 <MessageSquareIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                <span className="truncate">{listener.name}</span>
+                <span className="min-w-0 flex-1 truncate">{listener.name}</span>
+                {!listener.enabled ? (
+                  <span className="shrink-0 rounded border border-border px-1 text-3xs text-muted-foreground">
+                    <T>Paused</T>
+                  </span>
+                ) : null}
               </li>
             ))}
           </ul>

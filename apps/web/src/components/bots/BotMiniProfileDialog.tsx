@@ -70,10 +70,10 @@ export function BotMiniProfileDialog({
 
   const { listeners } = useEnvironmentEvents(environmentId);
   const inbox = useBotInbox(environmentId, bot?.id ?? null);
-  const threadTitles = new Map(
+  const threadShellsById = new Map(
     useThreadShells()
       .filter((shell) => shell.environmentId === environmentId)
-      .map((shell) => [shell.id, shell.title]),
+      .map((shell) => [shell.id, shell]),
   );
 
   if (!bot) return null;
@@ -166,6 +166,14 @@ export function BotMiniProfileDialog({
                 <ul className="space-y-1">
                   {ownedThreads.map(({ threadId, lifetime }) => {
                     const display = formatBotLifetimeDisplay(lifetime, nowMs, m);
+                    const shell = threadShellsById.get(threadId);
+                    const status = shell?.runtime?.status;
+                    const isRunning =
+                      status === "preparing" ||
+                      status === "queued" ||
+                      status === "starting" ||
+                      status === "running";
+                    const isWaiting = status === "waiting" || shell?.blockedOnThreadWait === true;
                     return (
                       <li
                         key={threadId}
@@ -177,7 +185,7 @@ export function BotMiniProfileDialog({
                             onClick={() => openThread(threadId)}
                             className="min-w-0 flex-1 truncate text-left text-xs font-medium text-foreground hover:underline"
                           >
-                            {threadTitles.get(threadId) ?? threadId}
+                            {shell?.title ?? threadId}
                           </button>
                           <Button
                             type="button"
@@ -189,8 +197,25 @@ export function BotMiniProfileDialog({
                             <ExternalLinkIcon className="size-3" />
                           </Button>
                         </div>
-                        {display ? (
-                          <div>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {isRunning ? (
+                            <span className="inline-flex items-center gap-1 rounded border border-success/40 bg-success/10 px-1 text-3xs font-medium text-success">
+                              <span
+                                aria-hidden="true"
+                                className="size-1.5 animate-pulse rounded-full bg-success"
+                              />
+                              <T>Running</T>
+                            </span>
+                          ) : isWaiting ? (
+                            <span className="rounded border border-warning/40 bg-warning/10 px-1 text-3xs text-warning">
+                              <T>Waiting</T>
+                            </span>
+                          ) : (
+                            <span className="rounded border border-border px-1 text-3xs text-muted-foreground">
+                              <T>Idle</T>
+                            </span>
+                          )}
+                          {display ? (
                             <span
                               className={cn(
                                 "rounded border px-1 text-3xs",
@@ -203,8 +228,8 @@ export function BotMiniProfileDialog({
                             >
                               {display.label}
                             </span>
-                          </div>
-                        ) : null}
+                          ) : null}
+                        </div>
                       </li>
                     );
                   })}

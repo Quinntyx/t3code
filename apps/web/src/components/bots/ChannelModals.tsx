@@ -119,7 +119,7 @@ export function AddBotsToChannelModal({
             <T>Add bots to channel</T>
           </DialogTitle>
           <DialogDescription>
-            {room ? gt("Pick who participates in #{channel}.", { channel: room.name }) : null}
+            {room ? gt("Pick who participates in #{channel}.", { channel: room.slug }) : null}
           </DialogDescription>
         </DialogHeader>
         {room ? (
@@ -411,7 +411,7 @@ function ChannelListenersEditor(props: {
         ]
       : [];
     const input: EventListenerUpsertInput = {
-      name: formatAutoListenerName(selectedSource.name, `#${room.name}`),
+      name: formatAutoListenerName(selectedSource.name, `#${room.slug}`),
       owner: { kind: "room", roomId: room.id },
       scope: selectedSource.scope,
       sourceId: selectedSource.id,
@@ -566,7 +566,14 @@ function ChannelListenersEditor(props: {
             >
               <BellIcon className="size-3.5 shrink-0 text-muted-foreground" />
               <div className="min-w-0 flex-1">
-                <p className="truncate text-xs font-medium text-foreground">{listener.name}</p>
+                <div className="flex items-center gap-1.5">
+                  <p className="truncate text-xs font-medium text-foreground">{listener.name}</p>
+                  {!listener.enabled ? (
+                    <span className="shrink-0 rounded border border-border px-1 text-3xs text-muted-foreground">
+                      <T>Paused</T>
+                    </span>
+                  ) : null}
+                </div>
                 <p className="truncate text-2xs text-muted-foreground">
                   {sourceName(listener)} · {listener.eventTypePattern}
                   {listener.lastTriggeredAt ? (
@@ -632,7 +639,7 @@ function ChannelListenersEditor(props: {
         size="xs"
         className="w-full"
         onClick={() => {
-          void navigate({ to: "/settings/bots" });
+          void navigate({ to: "/settings/bots", search: { machine: environmentId } });
         }}
       >
         <T>Manage event sources in Settings</T>

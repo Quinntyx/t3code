@@ -128,9 +128,14 @@ export function parseBotMentions(
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/~~~[\s\S]*?~~~/g, " ")
     .replace(/`[^`]*`/g, " ")
+    .replace(/^\s*\[[^\]]+\]:[^\n]*$/gm, " ")
+    .replace(/\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[[^\]]*\]\[[^\]]*\]/g, " ")
+    .replace(/<https?:\/\/[^>\s]+>/g, " ")
     .replace(/https?:\/\/[^\s<>()]+/g, " ");
   const matches = new Set<string>();
-  const regex = /(^|[\s([{"'“‘:,;!>—–])@([a-z0-9][a-z0-9-_]{0,31})\b/gi;
+  const regex =
+    /(^|[\s([{"'“‘:,;!>—–*~]|(?:^|[\s([{"'“‘:,;!>—–*~])_)@([a-z0-9][a-z0-9-_]{0,31})\b/gi;
   let match: RegExpExecArray | null = null;
   while ((match = regex.exec(stripped)) !== null) {
     const candidate = match[2]?.toLowerCase();

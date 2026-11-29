@@ -14,14 +14,22 @@ import {
 } from "./BotPrompts.ts";
 
 describe("BotPrompts", () => {
-  it("parses @handle mentions case-insensitively without duplicates, URLs, fences, or email addresses", () => {
+  it("parses @handle mentions case-insensitively with Markdown emphasis parity and without links, URLs, fences, or email addresses", () => {
     const known = new Set(["ops", "reviewer"]);
     const matched = parseBotMentions(
-      "Hey @Ops and FYI:@REVIEWER, cc alice@ops.example.com, https://example.com/?@ops, ~~~\n@ops\n~~~ and @ops again",
+      "Hey @Ops, **@ops**, _@ops_, ~~@reviewer~~, and FYI:@REVIEWER, cc alice@ops.example.com, https://example.com/?@ops, ~~~\n@ops\n~~~",
       known,
     );
     expect(matched).toEqual(["ops", "reviewer"]);
-    expect(parseBotMentions("https://example.com/?@ops\n~~~\n@reviewer\n~~~", known)).toEqual([]);
+    expect(
+      parseBotMentions("**@ops** and *@reviewer* and _@ops_ and ~~@reviewer~~", known),
+    ).toEqual(["ops", "reviewer"]);
+    expect(
+      parseBotMentions(
+        "[@ops](https://example.com)\n[@reviewer][ref]\n[ref]: https://example.com/@ops\n<https://example.com/@ops>\nfoo_@ops\nhttps://example.com/?@ops\n~~~\n@reviewer\n~~~",
+        known,
+      ),
+    ).toEqual([]);
   });
 
   it("slugifies bot handles and room slugs safely", () => {

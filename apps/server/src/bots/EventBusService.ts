@@ -966,7 +966,8 @@ export const layer = Layer.effect(
         `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly event_id: string }>));
         if (alreadyDelivered.length > 0) continue;
 
-        if (listener.once) {
+        const reservedOnce = listener.once;
+        if (reservedOnce) {
           if (inFlightOnceListeners.has(listener.id)) {
             shouldRetryLater = true;
             continue;
@@ -976,13 +977,52 @@ export const layer = Layer.effect(
         let sourceCancelledMidDispatch = false;
         const retryNeeded = yield* Effect.ensuring(
           Effect.gen(function* () {
-            // Re-read live listener enabled state and live source audience right before executing
-            // so revocations or pauses during an earlier listener take effect immediately.
-            const liveListener = yield* sql<{ readonly enabled: number }>`
-              SELECT enabled FROM event_listeners WHERE listener_id = ${listener.id}
-            `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly enabled: number }>));
-            if (!liveListener[0] || liveListener[0].enabled !== 1) {
+            // Re-read full live listener config and live source audience right before executing
+            // so concurrent rebinds, edits, pauses, or audience narrowing take effect immediately.
+            const liveListenerRows = yield* sql<EventListenerRow>`
+              SELECT * FROM event_listeners WHERE listener_id = ${listener.id}
+            `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<EventListenerRow>));
+            const liveListenerRow = liveListenerRows[0];
+            if (!liveListenerRow || liveListenerRow.enabled !== 1) {
               return false;
+            }
+            const liveListener = yield* decodeListenerRow(liveListenerRow).pipe(
+              Effect.orElseSucceed(() => null),
+            );
+            if (liveListener === null || !liveListener.enabled) {
+              return false;
+            }
+            if (liveListener.sourceId !== null && liveListener.sourceId !== event.sourceId) {
+              return false;
+            }
+            if (!matchesEventPattern(liveListener.eventTypePattern, event.eventType)) {
+              return false;
+            }
+            if (!matchesEventFilters(event.payload, liveListener.filters)) {
+              return false;
+            }
+            // If an explicit worker-thread listener is enabled for this bot & source, let it
+            // override the seeded catch-all `evtlis:threads:<botId>` listener to avoid duplicate wakes.
+            if (
+              liveListener.owner.kind === "bot" &&
+              liveListener.sourceId === null &&
+              event.sourceId !== null &&
+              liveListener.id === `evtlis:threads:${liveListener.owner.botId}`
+            ) {
+              const explicitBindings = yield* sql<{ readonly listener_id: string }>`
+                SELECT listener_id FROM event_listeners
+                WHERE owner_kind = 'bot'
+                  AND owner_id = ${liveListener.owner.botId}
+                  AND source_id = ${event.sourceId}
+                  AND enabled = 1
+                  AND listener_id <> ${liveListener.id}
+                LIMIT 1
+              `.pipe(
+                Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly listener_id: string }>),
+              );
+              if (explicitBindings.length > 0) {
+                return false;
+              }
             }
             const liveSource = yield* loadLiveSourceState();
             if (liveSource.cancelled) {
@@ -990,54 +1030,67 @@ export const layer = Layer.effect(
               return false;
             }
             const dispatchAllowed = yield* assertListenerScopeAllowed(
-              listener.owner,
+              liveListener.owner,
               event.scope,
-              listener.action,
+              liveListener.action,
             ).pipe(
-              Effect.andThen(assertSourceAudienceAllowed(snapshottedTargetBotIds, listener.owner)),
               Effect.andThen(
-                assertSourceAudienceAllowed(liveSource.liveSourceTargetBotIds, listener.owner),
+                assertSourceAudienceAllowed(snapshottedTargetBotIds, liveListener.owner),
               ),
               Effect.andThen(
-                validateActionAndCeilings(listener.action, listener.runtimeModeCeiling, true),
+                assertSourceAudienceAllowed(liveSource.liveSourceTargetBotIds, liveListener.owner),
+              ),
+              Effect.andThen(
+                validateActionAndCeilings(
+                  liveListener.action,
+                  liveListener.runtimeModeCeiling,
+                  true,
+                ),
               ),
               Effect.result,
             );
             if (dispatchAllowed._tag === "Failure") {
               yield* Effect.logWarning("Skipping event listener blocked at dispatch time", {
-                listenerId: listener.id,
+                listenerId: liveListener.id,
                 eventId: event.id,
                 reason: dispatchAllowed.failure.message,
               });
               return false;
             }
 
-            const outcome = yield* executor({ event, listener });
+            const outcome = yield* executor({ event, listener: liveListener });
             if (outcome === "retry") {
               return true;
             }
             yield* sql`
               INSERT OR IGNORE INTO event_deliveries (event_id, listener_id, outcome, delivered_at)
-              VALUES (${event.id}, ${listener.id}, ${outcome}, ${now})
+              VALUES (${event.id}, ${liveListener.id}, ${outcome}, ${now})
             `.pipe(Effect.ignore);
 
             if (outcome === "handled" || outcome === "silent") {
               yield* sql`
                 UPDATE event_listeners
-                SET last_triggered_at = ${outcome === "handled" ? now : listener.lastTriggeredAt},
+                SET last_triggered_at = ${outcome === "handled" ? now : liveListener.lastTriggeredAt},
                     trigger_count = trigger_count + ${outcome === "handled" ? 1 : 0},
-                    enabled = CASE WHEN once = 1 THEN 0 ELSE enabled END,
+                    enabled = ${liveListener.once ? 0 : 1},
                     updated_at = ${now}
-                WHERE listener_id = ${listener.id}
+                WHERE listener_id = ${liveListener.id}
               `.pipe(Effect.ignore);
-              if (listener.once && listener.owner.kind === "thread") {
-                yield* updateThreadListenerAwait(listener.owner.threadId, [listener.id], false);
+              if (
+                liveListener.owner.kind === "thread" &&
+                (liveListener.once || outcome === "silent")
+              ) {
+                yield* updateThreadListenerAwait(
+                  liveListener.owner.threadId,
+                  [liveListener.id],
+                  false,
+                );
               }
             }
             return false;
           }),
           Effect.sync(() => {
-            if (listener.once) inFlightOnceListeners.delete(listener.id);
+            if (reservedOnce) inFlightOnceListeners.delete(listener.id);
           }),
         );
         if (sourceCancelledMidDispatch) {
@@ -1171,45 +1224,17 @@ export const layer = Layer.effect(
                 `.pipe(Effect.mapError(mapUnknownEventError("Could not list event listeners.")));
         const listeners = yield* Effect.forEach(listenerRows, decodeListenerRow);
 
-        const upcomingRows =
-          input?.threadId !== undefined
-            ? yield* sql<StreamEventRow>`
-                SELECT * FROM event_stream
-                WHERE status = 'pending'
-                  AND ((scope_kind = 'thread' AND scope_id = ${input.threadId}) OR scope_kind = 'global')
-                ORDER BY deliver_at ASC
-                LIMIT 60
-              `.pipe(Effect.mapError(mapUnknownEventError("Could not list upcoming events.")))
-            : input?.botId !== undefined
-              ? yield* sql<StreamEventRow>`
-                  SELECT * FROM event_stream
-                  WHERE status = 'pending'
-                    AND (
-                      (scope_kind = 'bot' AND scope_id = ${input.botId})
-                      OR scope_kind = 'global'
-                      OR (
-                        scope_kind = 'channel'
-                        AND scope_id IN (
-                          SELECT room_id FROM bot_rooms WHERE archived = 0 AND lead_bot_id = ${input.botId}
-                          UNION
-                          SELECT m.room_id FROM bot_room_members m
-                          INNER JOIN bot_rooms r ON r.room_id = m.room_id
-                          WHERE m.bot_id = ${input.botId} AND r.archived = 0
-                        )
-                      )
-                    )
-                  ORDER BY deliver_at ASC
-                  LIMIT 60
-                `.pipe(Effect.mapError(mapUnknownEventError("Could not list upcoming events.")))
-              : yield* sql<StreamEventRow>`
-                  SELECT * FROM event_stream
-                  WHERE status = 'pending'
-                  ORDER BY deliver_at ASC
-                  LIMIT 100
-                `.pipe(Effect.mapError(mapUnknownEventError("Could not list upcoming events.")));
-
-        let visibleUpcomingRows = upcomingRows;
-        if (enforceAudienceFilter && upcomingRows.length > 0) {
+        let visibleUpcomingRows: Array<StreamEventRow> = [];
+        if (!enforceAudienceFilter) {
+          visibleUpcomingRows = [
+            ...(yield* sql<StreamEventRow>`
+              SELECT * FROM event_stream
+              WHERE status = 'pending'
+              ORDER BY deliver_at ASC
+              LIMIT 100
+            `.pipe(Effect.mapError(mapUnknownEventError("Could not list upcoming events.")))),
+          ];
+        } else {
           const liveAudienceBySource = new Map<
             string,
             { readonly enabled: boolean; readonly targetBotIds: ReadonlyArray<BotId> | null }
@@ -1220,16 +1245,53 @@ export const layer = Layer.effect(
               targetBotIds: parseTargetBotIdsJson(row.target_bot_ids_json),
             });
           }
-          visibleUpcomingRows = upcomingRows.filter((row) => {
-            if (row.source_id !== null) {
-              const live = liveAudienceBySource.get(row.source_id);
-              if (!live || !live.enabled) return false;
-              if (!audienceAllows(live.targetBotIds)) return false;
+          const pageSize = 100;
+          const targetCount = 60;
+          let offset = 0;
+          while (visibleUpcomingRows.length < targetCount) {
+            const page =
+              input?.threadId !== undefined
+                ? yield* sql<StreamEventRow>`
+                    SELECT * FROM event_stream
+                    WHERE status = 'pending'
+                      AND ((scope_kind = 'thread' AND scope_id = ${input.threadId}) OR scope_kind = 'global')
+                    ORDER BY deliver_at ASC, event_id ASC
+                    LIMIT ${pageSize} OFFSET ${offset}
+                  `.pipe(Effect.mapError(mapUnknownEventError("Could not list upcoming events.")))
+                : yield* sql<StreamEventRow>`
+                    SELECT * FROM event_stream
+                    WHERE status = 'pending'
+                      AND (
+                        (scope_kind = 'bot' AND scope_id = ${input!.botId!})
+                        OR scope_kind = 'global'
+                        OR (
+                          scope_kind = 'channel'
+                          AND scope_id IN (
+                            SELECT room_id FROM bot_rooms WHERE archived = 0 AND lead_bot_id = ${input!.botId!}
+                            UNION
+                            SELECT m.room_id FROM bot_room_members m
+                            INNER JOIN bot_rooms r ON r.room_id = m.room_id
+                            WHERE m.bot_id = ${input!.botId!} AND r.archived = 0
+                          )
+                        )
+                      )
+                    ORDER BY deliver_at ASC, event_id ASC
+                    LIMIT ${pageSize} OFFSET ${offset}
+                  `.pipe(Effect.mapError(mapUnknownEventError("Could not list upcoming events.")));
+            for (const row of page) {
+              if (row.source_id !== null) {
+                const live = liveAudienceBySource.get(row.source_id);
+                if (!live || !live.enabled) continue;
+                if (!audienceAllows(live.targetBotIds)) continue;
+              }
+              const snapshotted = parseTargetBotIdsJson(row.target_bot_ids_json);
+              if (!audienceAllows(snapshotted)) continue;
+              visibleUpcomingRows.push(row);
+              if (visibleUpcomingRows.length >= targetCount) break;
             }
-            const snapshotted = parseTargetBotIdsJson(row.target_bot_ids_json);
-            if (!audienceAllows(snapshotted)) return false;
-            return true;
-          });
+            if (page.length < pageSize) break;
+            offset += pageSize;
+          }
         }
 
         return {
@@ -1348,10 +1410,8 @@ export const layer = Layer.effect(
             ),
           );
           const roomMemberSet = new Set(roomMembers.map((m) => m.bot_id));
-          if (!normalizedTargetBotIds.some((id) => roomMemberSet.has(id))) {
-            return yield* eventBusError(
-              "At least one target bot must belong to the selected channel.",
-            );
+          if (!normalizedTargetBotIds.every((id) => roomMemberSet.has(id))) {
+            return yield* eventBusError("All target bots must belong to the selected channel.");
           }
         }
       }
@@ -1818,16 +1878,17 @@ export const layer = Layer.effect(
         if (scopeCheck._tag === "Failure") continue;
         if (decoded.sourceId !== null) {
           const sourceRows = yield* sql<{
+            readonly enabled: number;
             readonly scope_kind: string;
             readonly scope_id: string | null;
             readonly target_bot_ids_json: string | null;
           }>`
-            SELECT scope_kind, scope_id, target_bot_ids_json
+            SELECT enabled, scope_kind, scope_id, target_bot_ids_json
             FROM event_sources
             WHERE source_id = ${decoded.sourceId}
           `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<never>));
           const sourceRow = sourceRows[0];
-          if (!sourceRow) continue;
+          if (!sourceRow || sourceRow.enabled !== 1) continue;
           const scopeCols = encodeScopeColumns(decoded.scope);
           if (
             sourceRow.scope_kind !== scopeCols.scopeKind ||
@@ -2956,7 +3017,10 @@ export const layer = Layer.effect(
           .withPermits(1)(
             sql.withTransaction(
               Effect.gen(function* () {
-                const claimed = yield* sql<{ readonly source_id: string }>`
+                const claimed = yield* sql<{
+                  readonly source_id: string;
+                  readonly target_bot_ids_json: string | null;
+                }>`
                   UPDATE event_sources
                   SET next_fire_at = ${nextFireAt},
                       last_fired_at = ${now},
@@ -2966,9 +3030,10 @@ export const layer = Layer.effect(
                     AND enabled = 1
                     AND next_fire_at IS NOT NULL
                     AND next_fire_at <= ${now}
-                  RETURNING source_id
+                  RETURNING source_id, target_bot_ids_json
                 `;
-                if (claimed.length === 0) return null;
+                const claimedRow = claimed[0];
+                if (!claimedRow) return null;
                 yield* sql`
                   INSERT INTO event_stream (
                     event_id, source_id, event_type, scope_kind, scope_id,
@@ -2976,7 +3041,7 @@ export const layer = Layer.effect(
                   ) VALUES (
                     ${eventId}, ${row.source_id}, ${eventType},
                     ${scopeCols.scopeKind}, ${scopeCols.scopeId},
-                    ${""}, ${row.target_bot_ids_json}, ${row.name}, ${payloadJson}, ${now}, 'pending', ${now}, NULL
+                    ${""}, ${claimedRow.target_bot_ids_json}, ${row.name}, ${payloadJson}, ${now}, 'pending', ${now}, NULL
                   )
                 `;
                 return {
