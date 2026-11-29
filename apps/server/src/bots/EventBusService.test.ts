@@ -278,6 +278,7 @@ it.effect(
 
       const rotated = yield* bus.rotateWebhookToken({ sourceId: created.source.id });
       const rotatedToken = tokenFromWebhookUrl(rotated.webhookUrl);
+      expect(rotated.webhookUrl).toMatch(/^\/api\/hooks\/evtsrc%3A/);
       const oldTokenResp = yield* bus.handleWebhook({
         sourceId: created.source.id,
         token: initialToken,

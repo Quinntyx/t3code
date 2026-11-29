@@ -476,6 +476,8 @@ export function BotChatPane({
                   aria-selected={idx === mentionIndex}
                   onMouseDown={(e) => {
                     e.preventDefault();
+                  }}
+                  onClick={() => {
                     applyMention(bot);
                   }}
                   className={cn(

@@ -110,7 +110,11 @@ export const layer = HttpApiBuilder.group(
           headers,
         });
         return outcome.ok
-          ? json(202, { status: "accepted", eventId: outcome.eventId }, "accepted")
+          ? json(
+              202,
+              { deliveryId: outcome.eventId, status: "accepted", eventId: outcome.eventId },
+              "accepted",
+            )
           : json(outcome.status, { error: outcome.error }, "rejected");
       }
       if (params.hookId.startsWith(Workflows.HOOK_PREFIX)) {

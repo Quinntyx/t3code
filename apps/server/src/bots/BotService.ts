@@ -3413,6 +3413,14 @@ export const layer = Layer.effect(
       );
     }
 
+    // Re-publish bot snapshots whenever event sources or listeners change so presence and heartbeat badges stay live.
+    yield* eventBus.subscribe({ includeRecentEvents: false }).pipe(
+      Stream.drop(1),
+      Stream.runForEach(() => notifyListChanged),
+      Effect.catch(() => Effect.void),
+      Effect.forkScoped,
+    );
+
     return BotService.of({
       list,
       subscribeList,

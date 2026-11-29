@@ -358,7 +358,7 @@ export const layer = Layer.effect(
       const base = origin?.relayHookBaseUrl ?? null;
       return base !== null
         ? `${base}/${encodeURIComponent(sourceId)}/${encodeURIComponent(plaintextToken)}`
-        : `/hooks/${encodeURIComponent(sourceId)}/${encodeURIComponent(plaintextToken)}`;
+        : `/api/hooks/${encodeURIComponent(sourceId)}/${encodeURIComponent(plaintextToken)}`;
     });
 
     const decodeSourceRow = Effect.fn("EventBusService.decodeSourceRow")(function* (

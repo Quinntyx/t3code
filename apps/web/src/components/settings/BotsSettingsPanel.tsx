@@ -66,6 +66,9 @@ export function BotsSettingsPanel(target: {
   const [editingBot, setEditingBot] = useState<{ readonly bot: Bot | null } | null>(null);
   const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
   const [listenerDialogOpen, setListenerDialogOpen] = useState(false);
+  const [revealedWebhookUrls, setRevealedWebhookUrls] = useState<Readonly<Record<string, string>>>(
+    {},
+  );
   const [busy, setBusy] = useState(false);
 
   // New Event Source form state
@@ -152,7 +155,9 @@ export function BotsSettingsPanel(target: {
         }),
       (created) => {
         if (created.webhookUrl) {
-          void navigator.clipboard?.writeText(created.webhookUrl);
+          const url = created.webhookUrl;
+          setRevealedWebhookUrls((prev) => ({ ...prev, [created.source.id]: url }));
+          void navigator.clipboard?.writeText(url);
           toastManager.add(
             stackedThreadToast({
               type: "success",
@@ -334,27 +339,28 @@ export function BotsSettingsPanel(target: {
             )}
           />
         ) : (
-          sources.map((source) => (
-            <SettingsRow
-              key={source.id}
-              title={
-                <span className="flex items-center gap-1.5">
-                  {source.config.kind === "webhook" ? <WebhookIcon className="size-3.5" /> : null}
-                  <span>{source.name}</span>
-                </span>
-              }
-              description={`${source.config.kind} · ${source.scope.kind}${
-                source.nextFireAt ? ` · next ${source.nextFireAt}` : ""
-              }`}
-            >
-              <div className="flex items-center gap-1">
-                {source.webhookUrl ? (
-                  <>
+          sources.map((source) => {
+            const copyableWebhookUrl = source.webhookUrl ?? revealedWebhookUrls[source.id] ?? null;
+            return (
+              <SettingsRow
+                key={source.id}
+                title={
+                  <span className="flex items-center gap-1.5">
+                    {source.config.kind === "webhook" ? <WebhookIcon className="size-3.5" /> : null}
+                    <span>{source.name}</span>
+                  </span>
+                }
+                description={`${source.config.kind} · ${source.scope.kind}${
+                  source.nextFireAt ? ` · next ${source.nextFireAt}` : ""
+                }`}
+              >
+                <div className="flex items-center gap-1">
+                  {copyableWebhookUrl ? (
                     <Button
                       size="xs"
                       variant="outline"
                       onClick={() => {
-                        void navigator.clipboard?.writeText(source.webhookUrl!);
+                        void navigator.clipboard?.writeText(copyableWebhookUrl);
                         toastManager.add(
                           stackedThreadToast({
                             type: "success",
@@ -366,6 +372,8 @@ export function BotsSettingsPanel(target: {
                       <CopyIcon className="mr-1 size-3" />
                       <T>Copy URL</T>
                     </Button>
+                  ) : null}
+                  {source.config.kind === "webhook" ? (
                     <Button
                       size="icon-xs"
                       variant="ghost"
@@ -382,7 +390,12 @@ export function BotsSettingsPanel(target: {
                             }),
                           (res) => {
                             if (res.webhookUrl) {
-                              void navigator.clipboard?.writeText(res.webhookUrl);
+                              const url = res.webhookUrl;
+                              setRevealedWebhookUrls((prev) => ({
+                                ...prev,
+                                [res.source.id]: url,
+                              }));
+                              void navigator.clipboard?.writeText(url);
                             }
                             toastManager.add(
                               stackedThreadToast({
@@ -396,49 +409,49 @@ export function BotsSettingsPanel(target: {
                     >
                       <RefreshCwIcon className="size-3" />
                     </Button>
-                  </>
-                ) : null}
-                <Button
-                  size="icon-xs"
-                  variant="ghost"
-                  disabled={busy || !activeEnvironmentId}
-                  aria-label={source.enabled ? gt("Pause source") : gt("Resume source")}
-                  onClick={() =>
-                    activeEnvironmentId &&
-                    void runAction(gt("Could not toggle source"), () =>
-                      setSourceEnabled({
-                        environmentId: activeEnvironmentId,
-                        input: { sourceId: source.id, enabled: !source.enabled },
-                      }),
-                    )
-                  }
-                >
-                  {source.enabled ? (
-                    <PauseIcon className="size-3" />
-                  ) : (
-                    <PlayIcon className="size-3" />
-                  )}
-                </Button>
-                <Button
-                  size="icon-xs"
-                  variant="ghost"
-                  disabled={busy || !activeEnvironmentId}
-                  aria-label={gt("Delete source")}
-                  onClick={() =>
-                    activeEnvironmentId &&
-                    void runAction(gt("Could not delete source"), () =>
-                      deleteSource({
-                        environmentId: activeEnvironmentId,
-                        input: { sourceId: source.id },
-                      }),
-                    )
-                  }
-                >
-                  <Trash2Icon className="size-3" />
-                </Button>
-              </div>
-            </SettingsRow>
-          ))
+                  ) : null}
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    disabled={busy || !activeEnvironmentId}
+                    aria-label={source.enabled ? gt("Pause source") : gt("Resume source")}
+                    onClick={() =>
+                      activeEnvironmentId &&
+                      void runAction(gt("Could not toggle source"), () =>
+                        setSourceEnabled({
+                          environmentId: activeEnvironmentId,
+                          input: { sourceId: source.id, enabled: !source.enabled },
+                        }),
+                      )
+                    }
+                  >
+                    {source.enabled ? (
+                      <PauseIcon className="size-3" />
+                    ) : (
+                      <PlayIcon className="size-3" />
+                    )}
+                  </Button>
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    disabled={busy || !activeEnvironmentId}
+                    aria-label={gt("Delete source")}
+                    onClick={() =>
+                      activeEnvironmentId &&
+                      void runAction(gt("Could not delete source"), () =>
+                        deleteSource({
+                          environmentId: activeEnvironmentId,
+                          input: { sourceId: source.id },
+                        }),
+                      )
+                    }
+                  >
+                    <Trash2Icon className="size-3" />
+                  </Button>
+                </div>
+              </SettingsRow>
+            );
+          })
         )}
       </SettingsSection>
 
