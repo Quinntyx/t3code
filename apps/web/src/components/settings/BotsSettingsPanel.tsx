@@ -31,6 +31,7 @@ import { useState } from "react";
 
 import { cn } from "../../lib/utils";
 import { useEnvironmentBots, useEnvironmentEvents } from "../../state/bots";
+import { useEnvironmentHttpBaseUrl } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { BotForm } from "../bots/BotForm";
@@ -64,8 +65,12 @@ const DEFAULT_SOURCE_EVENT_TYPES: Readonly<Record<NewSourceKind, string>> = {
 
 const BUILTIN_DEFAULT_EVENT_TYPES = new Set<string>(Object.values(DEFAULT_SOURCE_EVENT_TYPES));
 
-function resolveAbsoluteWebhookUrl(url: string): string {
-  if (url.startsWith("/") && typeof window !== "undefined" && window.location?.origin) {
+function resolveAbsoluteWebhookUrl(url: string, environmentHttpBaseUrl: string | null): string {
+  if (!url.startsWith("/")) return url;
+  if (environmentHttpBaseUrl) {
+    return `${environmentHttpBaseUrl.replace(/\/+$/, "")}${url}`;
+  }
+  if (typeof window !== "undefined" && window.location?.origin) {
     return `${window.location.origin}${url}`;
   }
   return url;
@@ -82,6 +87,7 @@ export function BotsSettingsPanel(target: {
   const { environment, connectedEnvironments } = useSettingsScope();
   const activeEnvironment = environment ?? connectedEnvironments[0] ?? null;
   const activeEnvironmentId = target.environmentId ?? activeEnvironment?.environmentId ?? null;
+  const environmentHttpBaseUrl = useEnvironmentHttpBaseUrl(activeEnvironmentId);
   const { bots, categories, rooms } = useEnvironmentBots(activeEnvironmentId);
   const { sources, listeners, upcomingEvents } = useEnvironmentEvents(activeEnvironmentId);
 
@@ -211,7 +217,7 @@ export function BotsSettingsPanel(target: {
         }),
       (created) => {
         if (created.webhookUrl) {
-          const url = resolveAbsoluteWebhookUrl(created.webhookUrl);
+          const url = resolveAbsoluteWebhookUrl(created.webhookUrl, environmentHttpBaseUrl);
           setRevealedWebhookUrls((prev) => ({ ...prev, [created.source.id]: url }));
           void navigator.clipboard?.writeText(url);
           toastManager.add(
@@ -439,7 +445,7 @@ export function BotsSettingsPanel(target: {
                       variant="outline"
                       onClick={() => {
                         void navigator.clipboard?.writeText(
-                          resolveAbsoluteWebhookUrl(copyableWebhookUrl),
+                          resolveAbsoluteWebhookUrl(copyableWebhookUrl, environmentHttpBaseUrl),
                         );
                         toastManager.add(
                           stackedThreadToast({
@@ -470,7 +476,10 @@ export function BotsSettingsPanel(target: {
                             }),
                           (res) => {
                             if (res.webhookUrl) {
-                              const url = resolveAbsoluteWebhookUrl(res.webhookUrl);
+                              const url = resolveAbsoluteWebhookUrl(
+                                res.webhookUrl,
+                                environmentHttpBaseUrl,
+                              );
                               setRevealedWebhookUrls((prev) => ({
                                 ...prev,
                                 [res.source.id]: url,
@@ -863,7 +872,11 @@ export function BotsSettingsPanel(target: {
                 >
                   <T>Cancel</T>
                 </Button>
-                <Button type="submit" size="sm" disabled={busy || !sourceName.trim()}>
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={busy || !canManageEvents || !sourceName.trim()}
+                >
                   <T>Create source</T>
                 </Button>
               </div>
@@ -1147,7 +1160,11 @@ export function BotsSettingsPanel(target: {
                 >
                   <T>Cancel</T>
                 </Button>
-                <Button type="submit" size="sm" disabled={busy || !listenerName.trim()}>
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={busy || !canManageEvents || !listenerName.trim()}
+                >
                   <T>Create listener</T>
                 </Button>
               </div>

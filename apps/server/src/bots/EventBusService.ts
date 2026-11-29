@@ -861,10 +861,6 @@ export const layer = Layer.effect(
                           WHERE m.bot_id = ${input.botId} AND r.archived = 0
                         )
                       )
-                      OR (
-                        scope_kind = 'thread'
-                        AND scope_id IN (SELECT thread_id FROM bot_thread_assignments WHERE bot_id = ${input.botId})
-                      )
                     )
                   ORDER BY deliver_at ASC
                   LIMIT 60
@@ -913,14 +909,13 @@ export const layer = Layer.effect(
       `.pipe(Effect.mapError(mapUnknownEventError("Could not load event source.")));
       const existing = existingRows[0] ?? null;
 
+      const enabled = input.enabled ?? (existing ? existing.enabled === 1 : true);
       if (input.config.kind === "webhook" && managedPolicyOption._tag === "Some") {
         const deniedOrg = ManagedPolicy.deniedBy(managedPolicyOption.value, "webhookTasks");
-        if (deniedOrg !== undefined && (input.enabled ?? true)) {
+        if (deniedOrg !== undefined && enabled) {
           return yield* eventBusError(`Webhook event sources are blocked by ${deniedOrg} policy.`);
         }
       }
-
-      const enabled = input.enabled ?? (existing ? existing.enabled === 1 : true);
       const scopeCols = encodeScopeColumns(input.scope);
 
       // Verify bot/channel scope targets exist and are unarchived, and block scope changes when listeners bind this source.
@@ -1212,6 +1207,7 @@ export const layer = Layer.effect(
       if (!existing) return yield* eventBusError("Event listener not found.");
       const decoded = yield* decodeListenerRow(existing);
       if (input.enabled) {
+        yield* assertListenerScopeAllowed(decoded.owner, decoded.scope, decoded.action);
         yield* validateActionAndCeilings(decoded.action, decoded.runtimeModeCeiling, true);
       }
       yield* sql`

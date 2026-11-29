@@ -172,7 +172,7 @@ function buildActiveShellSnapshot(input: {
     schemaVersion: input.threads.schemaVersion,
     snapshotSequence: input.snapshotSequence,
     projects: input.projects,
-    threads: input.threads.threads.filter((thread) => thread.lineage.botSession !== true),
+    threads: input.threads.threads.filter((thread) => thread.lineage?.botSession !== true),
     archivedThreads: [],
   };
 }
@@ -799,7 +799,7 @@ export function shellStreamItemFromThreadShell(input: {
   { readonly kind: "thread.updated" | "thread.removed" }
 > {
   if (input.shell !== null) {
-    if (input.shell.archivedAt !== null || input.shell.lineage.botSession === true) {
+    if (input.shell.archivedAt !== null || input.shell.lineage?.botSession === true) {
       return {
         kind: "thread.removed",
         sequence: input.stored.sequence,

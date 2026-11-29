@@ -522,7 +522,15 @@ it.effect("shell groups read distinct threads once and keep each event's own seq
       ) RETURNING sequence
     `.pipe(Effect.map(([row]) => row!.sequence));
     const shell = (id: string, archivedAt: string | null = null) =>
-      ({ id: ThreadId.make(id), archivedAt }) as unknown as OrchestrationV2ThreadShell;
+      ({
+        id: ThreadId.make(id),
+        archivedAt,
+        lineage: {
+          rootThreadId: ThreadId.make(id),
+          parentThreadId: null,
+          relationshipToParent: null,
+        },
+      }) as unknown as OrchestrationV2ThreadShell;
     const project = {
       id: ProjectId.make("project:group"),
     } as unknown as OrchestrationProjectShell;

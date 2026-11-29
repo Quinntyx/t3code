@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { Bot, EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
-import { T, useGT } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import { BotIcon, CheckIcon, ChevronDownIcon } from "lucide-react";
 import { memo } from "react";
 
@@ -10,7 +10,7 @@ import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
-import { botAccentClasses } from "./bots.logic";
+import { botAccentClasses, unwrapBotCommandResult } from "./bots.logic";
 
 export const ComposerBotPicker = memo(function ComposerBotPicker(props: {
   readonly environmentId: EnvironmentId;
@@ -21,6 +21,7 @@ export const ComposerBotPicker = memo(function ComposerBotPicker(props: {
 }) {
   const { environmentId, threadId, disabled, compact, onApplyBotModel } = props;
   const gt = useGT();
+  const m = useMessages();
   const { bots } = useEnvironmentBots(environmentId);
   const { bot: assignedBot } = useBotForThread(environmentId, threadId);
   const assignBotThread = useAtomCommand(serverEnvironment.assignBotThread);
@@ -30,8 +31,8 @@ export const ComposerBotPicker = memo(function ComposerBotPicker(props: {
 
   const activeBot = assignedBot;
 
-  const handleSelectBot = (bot: Bot | null) => {
-    void assignBotThread({
+  const handleSelectBot = async (bot: Bot | null) => {
+    const result = await assignBotThread({
       environmentId,
       input: {
         threadId,
@@ -41,7 +42,8 @@ export const ComposerBotPicker = memo(function ComposerBotPicker(props: {
           : {}),
       },
     });
-    if (bot !== null) {
+    const assigned = unwrapBotCommandResult(result, gt("Could not save bot"), m);
+    if (assigned !== null && bot !== null) {
       onApplyBotModel(bot.modelSelection.instanceId, bot.modelSelection.model);
     }
   };
@@ -77,7 +79,7 @@ export const ComposerBotPicker = memo(function ComposerBotPicker(props: {
         <ChevronDownIcon className="size-3 opacity-60" />
       </MenuTrigger>
       <MenuPopup align="start" className="min-w-48">
-        <MenuItem onClick={() => handleSelectBot(null)}>
+        <MenuItem onClick={() => void handleSelectBot(null)}>
           <span className="flex flex-1 items-center justify-between gap-2 text-xs">
             <T>No bot (top-level thread)</T>
             {activeBot === null ? <CheckIcon className="size-3.5" /> : null}
@@ -88,7 +90,7 @@ export const ComposerBotPicker = memo(function ComposerBotPicker(props: {
           const botAccent = botAccentClasses(bot.accentColor);
           const isSelected = activeBot?.id === bot.id;
           return (
-            <MenuItem key={bot.id} onClick={() => handleSelectBot(bot)}>
+            <MenuItem key={bot.id} onClick={() => void handleSelectBot(bot)}>
               <span className="flex flex-1 items-center justify-between gap-2 text-xs">
                 <span className="flex min-w-0 items-center gap-1.5">
                   <span className={cn("size-1.5 shrink-0 rounded-full", botAccent.dot)} />
