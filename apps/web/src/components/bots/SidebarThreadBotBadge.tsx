@@ -4,7 +4,7 @@ import { memo } from "react";
 
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { cn } from "../../lib/utils";
-import { useBotForThread } from "../../state/bots";
+import { useBotForThread, useThreadBotId } from "../../state/bots";
 import { botAccentClasses, formatBotLifetimeDisplay } from "./bots.logic";
 
 const ThreadLifetimeBadge = memo(function ThreadLifetimeBadge(props: {
@@ -31,7 +31,7 @@ const ThreadLifetimeBadge = memo(function ThreadLifetimeBadge(props: {
   );
 });
 
-export const SidebarThreadBotBadge = memo(function SidebarThreadBotBadge(props: {
+const AssignedThreadBotBadge = memo(function AssignedThreadBotBadge(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
 }) {
@@ -59,4 +59,13 @@ export const SidebarThreadBotBadge = memo(function SidebarThreadBotBadge(props: 
       {showLifetime ? <ThreadLifetimeBadge lifetime={lifetime} /> : null}
     </span>
   );
+});
+
+export const SidebarThreadBotBadge = memo(function SidebarThreadBotBadge(props: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+}) {
+  const botId = useThreadBotId(props.environmentId, props.threadId);
+  if (botId === null) return null;
+  return <AssignedThreadBotBadge environmentId={props.environmentId} threadId={props.threadId} />;
 });

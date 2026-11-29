@@ -108,7 +108,7 @@ export const EventSource = Schema.Struct({
 });
 export type EventSource = typeof EventSource.Type;
 
-export const StreamEventStatus = Schema.Literals(["pending", "delivered", "cancelled"]);
+export const StreamEventStatus = Schema.Literals(["pending", "delivered", "cancelled", "failed"]);
 export type StreamEventStatus = typeof StreamEventStatus.Type;
 
 export const StreamEvent = Schema.Struct({

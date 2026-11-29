@@ -35,15 +35,11 @@ export function BotBubbledActionCard(props: {
   };
 
   if (actionRef.kind === "secret_request") {
-    const item =
-      (actionRef.itemId
-        ? turnItems.find(
-            (candidate) => candidate.type === "secret_request" && candidate.id === actionRef.itemId,
-          )
-        : undefined) ??
-      turnItems.find(
-        (candidate) => candidate.type === "secret_request" && candidate.secretStatus === "pending",
-      );
+    const item = actionRef.itemId
+      ? turnItems.find(
+          (candidate) => candidate.type === "secret_request" && candidate.id === actionRef.itemId,
+        )
+      : undefined;
 
     if (item && item.type === "secret_request") {
       return (
@@ -68,15 +64,11 @@ export function BotBubbledActionCard(props: {
   }
 
   if (actionRef.kind === "email_request") {
-    const item =
-      (actionRef.itemId
-        ? turnItems.find(
-            (candidate) => candidate.type === "email_request" && candidate.id === actionRef.itemId,
-          )
-        : undefined) ??
-      turnItems.find(
-        (candidate) => candidate.type === "email_request" && candidate.emailStatus === "pending",
-      );
+    const item = actionRef.itemId
+      ? turnItems.find(
+          (candidate) => candidate.type === "email_request" && candidate.id === actionRef.itemId,
+        )
+      : undefined;
 
     if (item && item.type === "email_request") {
       return (
@@ -100,9 +92,13 @@ export function BotBubbledActionCard(props: {
     );
   }
 
-  const runtimeRequest =
-    (actionRef.itemId ? runtimeRequests.find((req) => req.id === actionRef.itemId) : undefined) ??
-    runtimeRequests.find((req) => req.status === "pending");
+  const runtimeRequest = actionRef.itemId
+    ? runtimeRequests.find(
+        (req) =>
+          req.id === actionRef.itemId &&
+          (actionRef.kind === "question" ? req.kind === "user_input" : req.kind !== "user_input"),
+      )
+    : undefined;
   const isPending = runtimeRequest?.status === "pending";
   const Icon = actionRef.kind === "question" ? HelpCircleIcon : ShieldAlertIcon;
 

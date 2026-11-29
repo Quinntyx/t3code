@@ -72,6 +72,7 @@ import {
   FileSearchIcon,
   FolderGit2Icon,
   FolderIcon,
+  BotIcon,
   FolderPlusIcon,
   GitBranchIcon,
   MessageSquareDashedIcon,
@@ -1704,6 +1705,16 @@ function OpenCommandPaletteDialog(props: {
   actionItems.push(themeEditorItem);
 
   if (environments.some((environment) => environment.serverConfig !== null)) {
+    actionItems.push({
+      kind: "action",
+      value: "action:bots",
+      searchTerms: ["bots", "channels", "rooms", "events", "automation"],
+      title: gt("Open Bots"),
+      icon: <BotIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        await navigate({ to: "/bots" });
+      },
+    });
     actionItems.push({
       kind: "action",
       value: "action:pull-requests",

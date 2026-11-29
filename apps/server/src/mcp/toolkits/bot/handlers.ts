@@ -300,17 +300,38 @@ const handlers = {
         .pipe(Effect.orElseSucceed(() => null));
 
       if (botSession !== null) {
-        const listenerScope: EventScope =
-          input.scopeKind === "global"
-            ? { kind: "global" }
-            : input.scopeKind === "channel"
-              ? (() => {
-                  const rid = input.roomId ?? botSession.roomId;
-                  return rid
-                    ? { kind: "channel", roomId: rid }
-                    : { kind: "bot", botId: botSession.bot.id };
-                })()
-              : { kind: "bot", botId: botSession.bot.id };
+        let listenerScope: EventScope;
+        let actionRoomId: typeof botSession.roomId = input.roomId ?? botSession.roomId;
+        if (input.scopeKind === "global") {
+          listenerScope = { kind: "global" };
+        } else if (input.scopeKind === "channel") {
+          const roomId = input.roomId ?? botSession.roomId ?? null;
+          if (roomId === null) {
+            return yield* mcpError(
+              "invalid_request",
+              "roomId is required for channel-scoped listeners.",
+            );
+          }
+          const room = yield* bots
+            .getRoom(roomId)
+            .pipe(Effect.mapError((error) => mcpError("orchestration_error", error.message)));
+          if (room === null || room.archived) {
+            return yield* mcpError("invalid_request", "Target channel not found.");
+          }
+          if (
+            room.leadBotId !== botSession.bot.id &&
+            !room.memberBotIds.includes(botSession.bot.id)
+          ) {
+            return yield* mcpError(
+              "invalid_request",
+              "This bot is not a member of the target channel.",
+            );
+          }
+          listenerScope = { kind: "channel", roomId };
+          actionRoomId = roomId;
+        } else {
+          listenerScope = { kind: "bot", botId: botSession.bot.id };
+        }
         const result = yield* eventBus
           .upsertListener({
             name: input.name,
@@ -325,7 +346,7 @@ const handlers = {
               kind: "bot_inbox",
               botId: botSession.bot.id,
               urgency: input.urgency ?? "when_idle",
-              roomId: input.roomId ?? botSession.roomId,
+              roomId: actionRoomId,
               ...(input.promptTemplate === undefined ? {} : { promptPrefix: input.promptTemplate }),
             },
             runtimeModeCeiling: botSession.bot.runtimeMode,
@@ -344,6 +365,10 @@ const handlers = {
                 "invalid_request",
                 "Threads may only listen to their own thread-local scope ('self') or 'global' events.",
               );
+      const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+      const callerThread = yield* threadManagement
+        .getThreadRecords(threadScope.thread.threadId, [])
+        .pipe(Effect.mapError((error) => mcpError("orchestration_error", error.message)));
       return yield* eventBus
         .upsertListener({
           name: input.name,
@@ -359,7 +384,7 @@ const handlers = {
             threadId: threadScope.thread.threadId,
             ...(input.promptTemplate === undefined ? {} : { promptTemplate: input.promptTemplate }),
           },
-          runtimeModeCeiling: "full-access",
+          runtimeModeCeiling: callerThread.thread.runtimeMode,
         })
         .pipe(Effect.mapError((error) => mcpError("invalid_request", error.message)));
     }),

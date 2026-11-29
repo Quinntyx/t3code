@@ -58,6 +58,7 @@ import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 
 import type { ExternalMcpPushNotification } from "../mcp/ExternalMcpServers.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { nextScheduledRunAt } from "../scheduledTasks/Schedule.ts";
 import { ScheduledTaskWebhookOrigin } from "../scheduledTasks/ScheduledTaskService.ts";
@@ -73,14 +74,19 @@ export interface EventBusActionExecution {
   readonly listener: EventListener;
 }
 
+export type EventBusActionOutcome = "handled" | "ignored" | "retry";
+
 /**
  * Callback implemented by BotService / ThreadManagement bridge to execute matched listener actions.
- * Returns `true` when executed cleanly or `false` when a retryable action (such as `thread_interrupt`
- * on lifetime expiry) failed and should remain pending for the next sweep.
+ * - `"handled"`: executed cleanly (records delivery and consumes `once` listeners).
+ * - `"ignored"`: not applicable (e.g. stale/spoofed expiry); skips re-evaluation for this event without consuming `once`.
+ * - `"retry"`: transient failure; schedules bounded exponential backoff retry.
  */
 export type EventBusActionExecutor = (
   execution: EventBusActionExecution,
-) => Effect.Effect<boolean, never>;
+) => Effect.Effect<EventBusActionOutcome, never>;
+
+const MAX_EVENT_DELIVERY_ATTEMPTS = 5;
 
 export interface EventBusWebhookRequest {
   readonly sourceId: EventSourceId;
@@ -88,6 +94,7 @@ export interface EventBusWebhookRequest {
   readonly method: string;
   readonly rawBody: Uint8Array;
   readonly headers: Readonly<Record<string, string | undefined>>;
+  readonly relayDeliveryId?: string;
   readonly relayReceivedAt?: string;
 }
 
@@ -104,7 +111,7 @@ interface EventSourceRow {
   readonly scope_id: string | null;
   readonly config_json: string;
   readonly webhook_token_hash: string | null;
-  readonly webhook_secret_ciphertext: string | null;
+  readonly webhook_secret: string | null;
   readonly next_fire_at: string | null;
   readonly last_fired_at: string | null;
   readonly fire_count: number;
@@ -122,6 +129,8 @@ interface StreamEventRow {
   readonly payload_json: string;
   readonly deliver_at: string;
   readonly status: string;
+  readonly attempts: number;
+  readonly next_retry_at: string | null;
   readonly created_at: string;
   readonly delivered_at: string | null;
 }
@@ -334,6 +343,9 @@ export const layer = Layer.effect(
     const mac = yield* Mac.Mac;
     const managedPolicyOption = yield* Effect.serviceOption(ManagedPolicy.ManagedPolicy);
     const webhookOriginOption = yield* Effect.serviceOption(ScheduledTaskWebhookOrigin);
+    const threadManagementOption = yield* Effect.serviceOption(
+      ThreadManagementService.ThreadManagementService,
+    );
     const mutationPermit = yield* Semaphore.make(1);
     const dispatchPermit = yield* Semaphore.make(1);
     const changes = yield* PubSub.sliding<void>(1);
@@ -471,6 +483,32 @@ export const layer = Layer.effect(
             "A bot listener cannot subscribe to another bot's private scope.",
           );
         }
+        if (scope.kind === "channel") {
+          const roomRows = yield* sql<{
+            readonly lead_bot_id: string | null;
+            readonly archived: number;
+            readonly is_member: number;
+          }>`
+            SELECT
+              r.lead_bot_id,
+              r.archived,
+              EXISTS (
+                SELECT 1 FROM bot_room_members m
+                WHERE m.room_id = r.room_id AND m.bot_id = ${owner.botId}
+              ) AS is_member
+            FROM bot_rooms r
+            WHERE r.room_id = ${scope.roomId}
+          `.pipe(Effect.mapError(mapUnknownEventError("Could not check channel membership.")));
+          const room = roomRows[0];
+          if (!room || room.archived === 1) {
+            return yield* eventBusError("Channel scope target room not found or archived.");
+          }
+          if (room.lead_bot_id !== owner.botId && room.is_member !== 1) {
+            return yield* eventBusError(
+              "A bot listener may only subscribe to channels the bot belongs to.",
+            );
+          }
+        }
         if (scope.kind === "thread") {
           const rows = yield* sql<{ readonly bot_id: string }>`
             SELECT bot_id FROM bot_thread_assignments WHERE thread_id = ${scope.threadId}
@@ -511,43 +549,70 @@ export const layer = Layer.effect(
       function* (action: EventListenerAction, ceiling: RuntimeMode, enabled: boolean) {
         const policySummary =
           managedPolicyOption._tag === "Some" ? managedPolicyOption.value.summary : undefined;
-        if (
-          action.kind === "bot_inbox" ||
-          action.kind === "bot_spawn_thread" ||
-          action.kind === "bot_dream"
-        ) {
-          const botRows = yield* sql<{
-            readonly bot_id: string;
-            readonly name: string;
-            readonly runtime_mode: string;
-            readonly archived: number;
-          }>`
-            SELECT bot_id, name, runtime_mode, archived FROM bots WHERE bot_id = ${action.botId}
-          `.pipe(Effect.mapError(mapUnknownEventError("Could not validate listener target bot.")));
-          const targetBot = botRows[0];
-          if (!targetBot || targetBot.archived === 1) {
-            return yield* eventBusError("Listener target bot not found or archived.");
-          }
-          if (enabled && action.kind === "bot_inbox") {
-            const decodedBotMode = decodeRuntimeMode(targetBot.runtime_mode);
-            const botMode: RuntimeMode =
-              decodedBotMode._tag === "Some" ? decodedBotMode.value : "full-access";
-            if (isRuntimeModeAbove(botMode, ceiling)) {
-              return yield* eventBusError(
-                `Bot "${targetBot.name}" runs in ${botMode} mode, above this listener's ${ceiling} ceiling.`,
-              );
+        switch (action.kind) {
+          case "bot_inbox":
+          case "bot_spawn_thread":
+          case "bot_dream": {
+            const botRows = yield* sql<{
+              readonly bot_id: string;
+              readonly name: string;
+              readonly runtime_mode: string;
+              readonly archived: number;
+            }>`
+              SELECT bot_id, name, runtime_mode, archived FROM bots WHERE bot_id = ${action.botId}
+            `.pipe(
+              Effect.mapError(mapUnknownEventError("Could not validate listener target bot.")),
+            );
+            const targetBot = botRows[0];
+            if (!targetBot || targetBot.archived === 1) {
+              return yield* eventBusError("Listener target bot not found or archived.");
             }
-            const denied = managedRuntimeModeDenial(policySummary, botMode);
-            if (denied !== undefined) return yield* eventBusError(denied);
-          }
-          if (enabled && action.kind === "bot_spawn_thread") {
-            if (isRuntimeModeAbove(action.runtimeMode, ceiling)) {
-              return yield* eventBusError(
-                `Spawn runtime mode ${action.runtimeMode} exceeds listener ceiling ${ceiling}.`,
-              );
+            if (enabled && action.kind === "bot_inbox") {
+              const decodedBotMode = decodeRuntimeMode(targetBot.runtime_mode);
+              const botMode: RuntimeMode =
+                decodedBotMode._tag === "Some" ? decodedBotMode.value : "full-access";
+              if (isRuntimeModeAbove(botMode, ceiling)) {
+                return yield* eventBusError(
+                  `Bot "${targetBot.name}" runs in ${botMode} mode, above this listener's ${ceiling} ceiling.`,
+                );
+              }
+              const denied = managedRuntimeModeDenial(policySummary, botMode);
+              if (denied !== undefined) return yield* eventBusError(denied);
             }
-            const denied = managedRuntimeModeDenial(policySummary, action.runtimeMode);
-            if (denied !== undefined) return yield* eventBusError(denied);
+            if (enabled && action.kind === "bot_spawn_thread") {
+              if (isRuntimeModeAbove(action.runtimeMode, ceiling)) {
+                return yield* eventBusError(
+                  `Spawn runtime mode ${action.runtimeMode} exceeds listener ceiling ${ceiling}.`,
+                );
+              }
+              const denied = managedRuntimeModeDenial(policySummary, action.runtimeMode);
+              if (denied !== undefined) return yield* eventBusError(denied);
+            }
+            return;
+          }
+          case "thread_wake": {
+            if (enabled && threadManagementOption._tag === "Some") {
+              const records = yield* threadManagementOption.value
+                .getThreadRecords(action.threadId, [])
+                .pipe(Effect.orElseSucceed(() => null));
+              if (records !== null) {
+                const threadMode = records.thread.runtimeMode;
+                if (isRuntimeModeAbove(threadMode, ceiling)) {
+                  return yield* eventBusError(
+                    `Thread ${action.threadId} runs in ${threadMode} mode, above this listener's ${ceiling} ceiling.`,
+                  );
+                }
+                const denied = managedRuntimeModeDenial(policySummary, threadMode);
+                if (denied !== undefined) return yield* eventBusError(denied);
+              }
+            }
+            return;
+          }
+          case "thread_interrupt":
+            return;
+          default: {
+            const _exhaustive: never = action;
+            return _exhaustive;
           }
         }
       },
@@ -562,10 +627,15 @@ export const layer = Layer.effect(
         return;
       }
 
-      const statusRows = yield* sql<{ readonly status: string }>`
-        SELECT status FROM event_stream WHERE event_id = ${event.id}
-      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly status: string }>));
-      if (statusRows[0]?.status !== "pending") {
+      const statusRows = yield* sql<{ readonly status: string; readonly attempts: number }>`
+        SELECT status, attempts FROM event_stream WHERE event_id = ${event.id}
+      `.pipe(
+        Effect.orElseSucceed(
+          () => [] as ReadonlyArray<{ readonly status: string; readonly attempts: number }>,
+        ),
+      );
+      const currentRow = statusRows[0];
+      if (!currentRow || currentRow.status !== "pending") {
         return;
       }
 
@@ -583,7 +653,8 @@ export const layer = Layer.effect(
               WHERE enabled = 1 AND scope_kind = ${scopeCols.scopeKind} AND scope_id = ${scopeCols.scopeId}
             `.pipe(Effect.mapError(mapUnknownEventError("Could not query event listeners.")));
 
-      const now = yield* nowIso;
+      const nowDt = yield* nowDateTime;
+      const now = DateTime.formatIso(nowDt);
       let shouldRetryLater = false;
 
       for (const row of candidateRows) {
@@ -619,8 +690,8 @@ export const layer = Layer.effect(
           continue;
         }
 
-        const succeeded = yield* executor({ event, listener });
-        if (!succeeded) {
+        const outcome = yield* executor({ event, listener });
+        if (outcome === "retry") {
           shouldRetryLater = true;
           continue;
         }
@@ -630,32 +701,86 @@ export const layer = Layer.effect(
           VALUES (${event.id}, ${listener.id}, ${now})
         `.pipe(Effect.ignore);
 
-        yield* sql`
-          UPDATE event_listeners
-          SET last_triggered_at = ${now},
-              trigger_count = trigger_count + 1,
-              enabled = CASE WHEN once = 1 THEN 0 ELSE enabled END,
-              updated_at = ${now}
-          WHERE listener_id = ${listener.id}
-        `.pipe(Effect.ignore);
+        if (outcome === "handled") {
+          yield* sql`
+            UPDATE event_listeners
+            SET last_triggered_at = ${now},
+                trigger_count = trigger_count + 1,
+                enabled = CASE WHEN once = 1 THEN 0 ELSE enabled END,
+                updated_at = ${now}
+            WHERE listener_id = ${listener.id}
+          `.pipe(Effect.ignore);
+        }
       }
 
       if (!shouldRetryLater) {
         yield* sql`
           UPDATE event_stream
           SET status = 'delivered',
-              delivered_at = ${now}
+              delivered_at = ${now},
+              next_retry_at = NULL
           WHERE event_id = ${event.id} AND status = 'pending'
         `.pipe(Effect.ignore);
+      } else {
+        const nextAttempts = currentRow.attempts + 1;
+        if (nextAttempts >= MAX_EVENT_DELIVERY_ATTEMPTS) {
+          yield* Effect.logWarning("Event delivery exceeded max retries; marking failed", {
+            eventId: event.id,
+            eventType: event.eventType,
+            attempts: nextAttempts,
+          });
+          yield* sql`
+            UPDATE event_stream
+            SET status = 'failed',
+                attempts = ${nextAttempts},
+                next_retry_at = NULL
+            WHERE event_id = ${event.id} AND status = 'pending'
+          `.pipe(Effect.ignore);
+        } else {
+          const backoffSeconds = 30 * 2 ** (nextAttempts - 1);
+          const nextRetryAt = DateTime.formatIso(
+            DateTime.addDuration(nowDt, Duration.seconds(backoffSeconds)),
+          );
+          yield* sql`
+            UPDATE event_stream
+            SET attempts = ${nextAttempts},
+                next_retry_at = ${nextRetryAt}
+            WHERE event_id = ${event.id} AND status = 'pending'
+          `.pipe(Effect.ignore);
+        }
       }
       yield* notifyChanged;
     }, dispatchPermit.withPermits(1));
 
     const snapshot: EventBusService["Service"]["snapshot"] = Effect.fn("EventBusService.snapshot")(
       function* (input) {
-        const sourceRows = yield* sql<EventSourceRow>`
-          SELECT * FROM event_sources ORDER BY created_at ASC
-        `.pipe(Effect.mapError(mapUnknownEventError("Could not list event sources.")));
+        const sourceRows =
+          input?.botId !== undefined
+            ? yield* sql<EventSourceRow>`
+                SELECT * FROM event_sources
+                WHERE scope_kind = 'global'
+                   OR (scope_kind = 'bot' AND scope_id = ${input.botId})
+                   OR (
+                     scope_kind = 'channel'
+                     AND scope_id IN (
+                       SELECT room_id FROM bot_rooms WHERE lead_bot_id = ${input.botId}
+                       UNION
+                       SELECT room_id FROM bot_room_members WHERE bot_id = ${input.botId}
+                     )
+                   )
+                ORDER BY created_at ASC
+              `.pipe(Effect.mapError(mapUnknownEventError("Could not list bot event sources.")))
+            : input?.threadId !== undefined
+              ? yield* sql<EventSourceRow>`
+                  SELECT * FROM event_sources
+                  WHERE scope_kind = 'global'
+                  ORDER BY created_at ASC
+                `.pipe(
+                  Effect.mapError(mapUnknownEventError("Could not list thread event sources.")),
+                )
+              : yield* sql<EventSourceRow>`
+                  SELECT * FROM event_sources ORDER BY created_at ASC
+                `.pipe(Effect.mapError(mapUnknownEventError("Could not list event sources.")));
         const sources = yield* Effect.forEach(sourceRows, decodeSourceRow);
 
         const listenerRows =
@@ -733,6 +858,9 @@ export const layer = Layer.effect(
       const nowDt = yield* nowDateTime;
       const now = DateTime.formatIso(nowDt);
       const sourceId = input.id ?? EventSourceId.make(yield* makeId("evtsrc"));
+      if (input.config.kind === "webhook" && !sourceId.startsWith("evtsrc:")) {
+        return yield* eventBusError("Webhook event source IDs must start with 'evtsrc:'.");
+      }
       const existingRows = yield* sql<EventSourceRow>`
         SELECT * FROM event_sources WHERE source_id = ${sourceId}
       `.pipe(Effect.mapError(mapUnknownEventError("Could not load event source.")));
@@ -753,7 +881,7 @@ export const layer = Layer.effect(
       const nextFireAt = enabled ? computeNextFireAt(input.config, nowDt) : null;
 
       let webhookTokenHash = existing?.webhook_token_hash ?? null;
-      let webhookSecret = existing?.webhook_secret_ciphertext ?? null;
+      let webhookSecret = existing?.webhook_secret ?? null;
       let mintedWebhookUrl: string | undefined = undefined;
       let returnedSigningSecret: string | undefined = undefined;
 
@@ -777,7 +905,7 @@ export const layer = Layer.effect(
         yield* sql`
           INSERT INTO event_sources (
             source_id, kind, name, enabled, scope_kind, scope_id, config_json,
-            webhook_token_hash, webhook_secret_ciphertext, next_fire_at,
+            webhook_token_hash, webhook_secret, next_fire_at,
             last_fired_at, fire_count, created_at, updated_at
           ) VALUES (
             ${sourceId}, ${input.config.kind}, ${input.name}, ${enabled ? 1 : 0},
@@ -796,7 +924,7 @@ export const layer = Layer.effect(
               scope_id = ${scopeCols.scopeId},
               config_json = ${configJson},
               webhook_token_hash = ${webhookTokenHash},
-              webhook_secret_ciphertext = ${webhookSecret},
+              webhook_secret = ${webhookSecret},
               next_fire_at = ${nextFireAt},
               updated_at = ${now}
           WHERE source_id = ${sourceId}
@@ -909,7 +1037,12 @@ export const layer = Layer.effect(
 
       const enabled = input.enabled ?? (existing ? existing.enabled === 1 : true);
       const once = input.once ?? (existing ? existing.once === 1 : false);
-      const ceiling: RuntimeMode = input.runtimeModeCeiling ?? "full-access";
+      const existingCeilingOpt = existing ? decodeRuntimeMode(existing.runtime_mode_ceiling) : null;
+      const ceiling: RuntimeMode =
+        input.runtimeModeCeiling ??
+        (existingCeilingOpt !== null && existingCeilingOpt._tag === "Some"
+          ? existingCeilingOpt.value
+          : "full-access");
 
       // Strictly enforce structural scope isolation & runtime mode ceilings.
       yield* assertListenerScopeAllowed(input.owner, input.scope, input.action);
@@ -1225,7 +1358,7 @@ export const layer = Layer.effect(
       }
 
       if (config.signature != null) {
-        if (row.webhook_secret_ciphertext === null) {
+        if (row.webhook_secret === null) {
           return { ok: false as const, status: 401, error: "Webhook signing secret missing." };
         }
         const normalizedHeaders: Record<string, string> = {};
@@ -1240,7 +1373,7 @@ export const layer = Layer.effect(
             prefix: config.signature.prefix ?? "",
             encoding: config.signature.encoding,
           },
-          secret: row.webhook_secret_ciphertext,
+          secret: row.webhook_secret,
           headers: normalizedHeaders,
           body: request.rawBody,
         }).pipe(
@@ -1260,6 +1393,17 @@ export const layer = Layer.effect(
           if (ageMs > config.maxDeliveryAgeMinutes * 60_000) {
             return { ok: false as const, status: 410, error: "Webhook delivery expired." };
           }
+        }
+      }
+
+      // Deduplicate retried relay deliveries by (sourceId, relayDeliveryId).
+      if (request.relayDeliveryId !== undefined) {
+        const seen = yield* sql<{ readonly event_id: string }>`
+          SELECT event_id FROM webhook_deliveries
+          WHERE source_id = ${request.sourceId} AND relay_delivery_id = ${request.relayDeliveryId}
+        `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly event_id: string }>));
+        if (seen[0] !== undefined) {
+          return { ok: true as const, eventId: StreamEventId.make(seen[0].event_id) };
         }
       }
 
@@ -1287,6 +1431,12 @@ export const layer = Layer.effect(
 
       if (emitted._tag === "Failure") {
         return { ok: false as const, status: 500, error: emitted.failure.message };
+      }
+      if (request.relayDeliveryId !== undefined) {
+        yield* sql`
+          INSERT OR IGNORE INTO webhook_deliveries (source_id, relay_delivery_id, event_id, received_at)
+          VALUES (${request.sourceId}, ${request.relayDeliveryId}, ${emitted.success.event.id}, ${now})
+        `.pipe(Effect.ignore);
       }
       return { ok: true as const, eventId: emitted.success.event.id };
     });
@@ -1395,7 +1545,7 @@ export const layer = Layer.effect(
       const nowDt = yield* nowDateTime;
       const now = DateTime.formatIso(nowDt);
 
-      // Step 1: Fire due recurring timer sources.
+      // Step 1: Fire due recurring timer sources atomically (advance next_fire_at + insert event_stream in one transaction).
       const dueSources = yield* sql<EventSourceRow>`
         SELECT * FROM event_sources
         WHERE enabled = 1
@@ -1404,53 +1554,88 @@ export const layer = Layer.effect(
         ORDER BY next_fire_at ASC
       `.pipe(Effect.mapError(mapUnknownEventError("Could not scan due event sources.")));
 
+      const step1EventIds = new Set<string>();
       for (const row of dueSources) {
         const config = yield* decodeSourceConfig(row.config_json).pipe(
           Effect.orElseSucceed(() => null),
         );
         if (config === null) continue;
         const nextFireAt = computeNextFireAt(config, nowDt);
-        // Atomically advance next_fire_at inside mutationPermit before emitting so restarts/concurrent ticks never double-fire.
-        const claimed = yield* mutationPermit.withPermits(1)(
-          sql<{ readonly source_id: string }>`
-            UPDATE event_sources
-            SET next_fire_at = ${nextFireAt},
-                last_fired_at = ${now},
-                fire_count = fire_count + 1,
-                updated_at = ${now}
-            WHERE source_id = ${row.source_id}
-              AND enabled = 1
-              AND next_fire_at IS NOT NULL
-              AND next_fire_at <= ${now}
-            RETURNING source_id
-          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly source_id: string }>)),
-        );
-        if (claimed.length === 0) continue;
-
         const defaultEventType =
           config.kind === "timer_interval"
             ? "timer.interval"
             : config.kind === "timer_fixed_time"
               ? "timer.fixed_time"
               : "timer.tick";
-        yield* emit({
-          sourceId: EventSourceId.make(row.source_id),
-          eventType: config.eventType ?? defaultEventType,
-          scope: decodeSourceScopeColumns(row.scope_kind, row.scope_id),
-          title: row.name,
-          payload: { sourceId: row.source_id, sourceKind: config.kind, firedAt: now },
-        }).pipe(Effect.ignore);
+        const eventType = config.eventType ?? defaultEventType;
+        const scope = decodeSourceScopeColumns(row.scope_kind, row.scope_id);
+        const scopeCols = encodeScopeColumns(scope);
+        const payload = { sourceId: row.source_id, sourceKind: config.kind, firedAt: now };
+        const payloadJson = encodePayloadJsonSafe(payload);
+        const eventId = StreamEventId.make(yield* makeId("evt"));
+
+        const createdEvent = yield* mutationPermit
+          .withPermits(1)(
+            sql.withTransaction(
+              Effect.gen(function* () {
+                const claimed = yield* sql<{ readonly source_id: string }>`
+                  UPDATE event_sources
+                  SET next_fire_at = ${nextFireAt},
+                      last_fired_at = ${now},
+                      fire_count = fire_count + 1,
+                      updated_at = ${now}
+                  WHERE source_id = ${row.source_id}
+                    AND enabled = 1
+                    AND next_fire_at IS NOT NULL
+                    AND next_fire_at <= ${now}
+                  RETURNING source_id
+                `;
+                if (claimed.length === 0) return null;
+                yield* sql`
+                  INSERT INTO event_stream (
+                    event_id, source_id, event_type, scope_kind, scope_id,
+                    title, payload_json, deliver_at, status, created_at, delivered_at
+                  ) VALUES (
+                    ${eventId}, ${row.source_id}, ${eventType},
+                    ${scopeCols.scopeKind}, ${scopeCols.scopeId},
+                    ${row.name}, ${payloadJson}, ${now}, 'pending', ${now}, NULL
+                  )
+                `;
+                return {
+                  id: eventId,
+                  sourceId: EventSourceId.make(row.source_id),
+                  eventType,
+                  scope,
+                  title: row.name,
+                  payload,
+                  deliverAt: now,
+                  status: "pending",
+                  createdAt: now,
+                  deliveredAt: null,
+                } satisfies StreamEvent;
+              }),
+            ),
+          )
+          .pipe(Effect.orElseSucceed(() => null));
+
+        if (createdEvent !== null) {
+          step1EventIds.add(createdEvent.id);
+          yield* dispatchSingleEvent(createdEvent).pipe(Effect.ignore);
+        }
       }
 
-      // Step 2: Deliver due pending events in the stream (including one-shot future timers).
+      // Step 2: Deliver due pending events in the stream (including one-shot future timers and due retries).
       const dueEvents = yield* sql<StreamEventRow>`
         SELECT * FROM event_stream
-        WHERE status = 'pending' AND deliver_at <= ${now}
-        ORDER BY deliver_at ASC
+        WHERE status = 'pending'
+          AND deliver_at <= ${now}
+          AND (next_retry_at IS NULL OR next_retry_at <= ${now})
+        ORDER BY COALESCE(next_retry_at, deliver_at) ASC
         LIMIT 100
       `.pipe(Effect.mapError(mapUnknownEventError("Could not scan due stream events.")));
 
       for (const row of dueEvents) {
+        if (step1EventIds.has(row.event_id)) continue;
         yield* dispatchSingleEvent(decodeEventRow(row)).pipe(Effect.ignore);
       }
     });

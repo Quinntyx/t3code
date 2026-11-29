@@ -164,6 +164,8 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
       title TEXT NOT NULL,
       body TEXT NOT NULL DEFAULT '',
       event_stream_id TEXT,
+      model_override_json TEXT,
+      dedupe_key TEXT,
       created_at TEXT NOT NULL,
       delivered_at TEXT,
       digested_at TEXT
@@ -172,6 +174,10 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
   yield* sql`
     CREATE INDEX IF NOT EXISTS idx_bot_inbox_bot_undigested
     ON bot_inbox_events(bot_id, created_at) WHERE digested_at IS NULL
+  `;
+  yield* sql`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_inbox_dedupe
+    ON bot_inbox_events(bot_id, dedupe_key) WHERE dedupe_key IS NOT NULL AND digested_at IS NULL
   `;
 
   yield* sql`
@@ -206,7 +212,7 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
       scope_id TEXT,
       config_json TEXT NOT NULL,
       webhook_token_hash TEXT,
-      webhook_secret_ciphertext TEXT,
+      webhook_secret TEXT,
       next_fire_at TEXT,
       last_fired_at TEXT,
       fire_count INTEGER NOT NULL DEFAULT 0,
@@ -230,6 +236,8 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
       payload_json TEXT NOT NULL DEFAULT '{}',
       deliver_at TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_retry_at TEXT,
       created_at TEXT NOT NULL,
       delivered_at TEXT
     )
@@ -280,6 +288,26 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
       listener_id TEXT NOT NULL REFERENCES event_listeners(listener_id) ON DELETE CASCADE,
       delivered_at TEXT NOT NULL,
       PRIMARY KEY (event_id, listener_id)
+    )
+  `;
+
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS event_spawn_claims (
+      event_id TEXT NOT NULL REFERENCES event_stream(event_id) ON DELETE CASCADE,
+      listener_id TEXT NOT NULL REFERENCES event_listeners(listener_id) ON DELETE CASCADE,
+      thread_id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (event_id, listener_id)
+    )
+  `;
+
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS webhook_deliveries (
+      source_id TEXT NOT NULL REFERENCES event_sources(source_id) ON DELETE CASCADE,
+      relay_delivery_id TEXT NOT NULL,
+      event_id TEXT NOT NULL,
+      received_at TEXT NOT NULL,
+      PRIMARY KEY (source_id, relay_delivery_id)
     )
   `;
 

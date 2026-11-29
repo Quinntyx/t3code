@@ -8,9 +8,11 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as TestClock from "effect/testing/TestClock";
 
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import { ProjectService } from "../project/ProjectService.ts";
@@ -387,14 +389,45 @@ it.effect(
       yield* bus.attachHeartbeatPreset({ botId: ops.id, everyMinutes: 15 });
       expect((yield* bots.get(ops.id))?.hasActiveHeartbeat).toBe(true);
 
-      // Spoofed thread.lifetime_expired event (mismatched event id) must NOT mark thread expired!
+      // Non-member bot MUST be blocked from posting or listening in a channel it does not belong to!
+      const outsider = (yield* bots.upsert({
+        name: "Outsider Bot",
+        handle: "outsider",
+        modelSelection: makeModelSelection(),
+      })).bot;
+      const outsiderPostErr = yield* bots
+        .recordBotMessage({
+          botId: outsider.id,
+          roomId: room.id,
+          text: "Unauthorized channel post",
+        })
+        .pipe(Effect.flip);
+      expect(outsiderPostErr.message).toContain("not a member");
+      const outsiderListenErr = yield* bus
+        .upsertListener({
+          name: "outsider-listen",
+          owner: { kind: "bot", botId: outsider.id },
+          scope: { kind: "channel", roomId: room.id },
+          eventTypePattern: "*",
+          action: { kind: "bot_inbox", botId: outsider.id, urgency: "silent" },
+        })
+        .pipe(Effect.flip);
+      expect(outsiderListenErr.message).toContain("belongs to");
+
+      // Spoofed thread.lifetime_expired event MUST NOT mark expired OR burn the real once:true deadline listener!
       yield* bus.emit({
         eventType: "thread.lifetime_expired",
         scope: { kind: "thread", threadId: ownedThread },
         title: "Spoofed expiry",
       });
-      const listBeforeDelete = yield* bots.list();
-      expect(listBeforeDelete.threadLifetimes[ownedThread]?.expiredAt).toBeNull();
+      const listAfterSpoof = yield* bots.list();
+      expect(listAfterSpoof.threadLifetimes[ownedThread]?.expiredAt).toBeNull();
+
+      // When the real 45m deadline arrives, the real once-listener STILL fires and marks expiredAt!
+      yield* TestClock.adjust(Duration.minutes(46));
+      yield* bus.runDueWork();
+      const listAfterRealExpiry = yield* bots.list();
+      expect(listAfterRealExpiry.threadLifetimes[ownedThread]?.expiredAt).not.toBeNull();
 
       // Deleting the bot cleans up its scoped sources, listeners, and pending events via EventBusService.
       yield* bots.delete({ botId: ops.id });

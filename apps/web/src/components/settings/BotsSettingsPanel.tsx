@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import type {
   Bot,
   BotId,
@@ -12,6 +13,7 @@ import type {
 } from "@t3tools/contracts";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { useNavigate } from "@tanstack/react-router";
+import { Atom } from "effect/reactivity";
 import { T, useGT } from "gt-react";
 import {
   BotIcon,
@@ -52,6 +54,7 @@ import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsL
 import { useSearchableSetting } from "./settingsSearch";
 
 type NewSourceKind = "timer_interval" | "timer_fixed_time" | "webhook" | "mcp_push";
+const FALSE_PERMISSION_ATOM = Atom.make(false);
 
 export function BotsSettingsPanel(target: {
   readonly environmentId?: EnvironmentId;
@@ -105,6 +108,16 @@ export function BotsSettingsPanel(target: {
   const upsertListener = useAtomCommand(serverEnvironment.upsertEventListener);
   const setListenerEnabled = useAtomCommand(serverEnvironment.setEventListenerEnabled);
   const deleteListener = useAtomCommand(serverEnvironment.deleteEventListener);
+  const canManageBots = useAtomValue(
+    activeEnvironmentId
+      ? serverEnvironment.upsertBot.permissionAtom(activeEnvironmentId)
+      : FALSE_PERMISSION_ATOM,
+  );
+  const canManageEvents = useAtomValue(
+    activeEnvironmentId
+      ? serverEnvironment.upsertEventSource.permissionAtom(activeEnvironmentId)
+      : FALSE_PERMISSION_ATOM,
+  );
 
   const runAction = async <A, E>(
     label: string,
@@ -267,7 +280,7 @@ export function BotsSettingsPanel(target: {
             <Button
               size="xs"
               variant="ghost-muted"
-              disabled={!activeEnvironmentId}
+              disabled={!activeEnvironmentId || !canManageBots}
               onClick={() => setEditingBot({ bot: null })}
             >
               <PlusIcon className="size-3" />
@@ -285,7 +298,7 @@ export function BotsSettingsPanel(target: {
           >
             <Button
               size="xs"
-              disabled={!activeEnvironmentId}
+              disabled={!activeEnvironmentId || !canManageBots}
               onClick={() => setEditingBot({ bot: null })}
             >
               <BotIcon className="mr-1.5 size-3.5" />
@@ -332,6 +345,7 @@ export function BotsSettingsPanel(target: {
                   <Button
                     size="xs"
                     variant="outline"
+                    disabled={!canManageBots}
                     onClick={() => setEditingBot({ bot })}
                     aria-label={gt("Edit {name}", { name: bot.name })}
                   >
@@ -371,7 +385,7 @@ export function BotsSettingsPanel(target: {
           <Button
             size="xs"
             variant="ghost-muted"
-            disabled={!activeEnvironmentId}
+            disabled={!activeEnvironmentId || !canManageEvents}
             onClick={() => setSourceDialogOpen(true)}
           >
             <PlusIcon className="size-3" />
@@ -425,7 +439,7 @@ export function BotsSettingsPanel(target: {
                     <Button
                       size="icon-xs"
                       variant="ghost"
-                      disabled={busy || !activeEnvironmentId}
+                      disabled={busy || !activeEnvironmentId || !canManageEvents}
                       aria-label={gt("Rotate webhook token")}
                       onClick={() =>
                         activeEnvironmentId &&
@@ -461,7 +475,7 @@ export function BotsSettingsPanel(target: {
                   <Button
                     size="icon-xs"
                     variant="ghost"
-                    disabled={busy || !activeEnvironmentId}
+                    disabled={busy || !activeEnvironmentId || !canManageEvents}
                     aria-label={source.enabled ? gt("Pause source") : gt("Resume source")}
                     onClick={() =>
                       activeEnvironmentId &&
@@ -482,7 +496,7 @@ export function BotsSettingsPanel(target: {
                   <Button
                     size="icon-xs"
                     variant="ghost"
-                    disabled={busy || !activeEnvironmentId}
+                    disabled={busy || !activeEnvironmentId || !canManageEvents}
                     aria-label={gt("Delete source")}
                     onClick={() =>
                       activeEnvironmentId &&
@@ -511,7 +525,7 @@ export function BotsSettingsPanel(target: {
           <Button
             size="xs"
             variant="ghost-muted"
-            disabled={!activeEnvironmentId || bots.length === 0}
+            disabled={!activeEnvironmentId || !canManageEvents || bots.length === 0}
             onClick={() => {
               setListenerBotId(bots[0]?.id ?? "");
               setListenerDialogOpen(true);
@@ -540,7 +554,7 @@ export function BotsSettingsPanel(target: {
                 <Button
                   size="icon-xs"
                   variant="ghost"
-                  disabled={busy || !activeEnvironmentId}
+                  disabled={busy || !activeEnvironmentId || !canManageEvents}
                   aria-label={listener.enabled ? gt("Pause listener") : gt("Resume listener")}
                   onClick={() =>
                     activeEnvironmentId &&
@@ -561,7 +575,7 @@ export function BotsSettingsPanel(target: {
                 <Button
                   size="icon-xs"
                   variant="ghost"
-                  disabled={busy || !activeEnvironmentId}
+                  disabled={busy || !activeEnvironmentId || !canManageEvents}
                   aria-label={gt("Delete listener")}
                   onClick={() =>
                     activeEnvironmentId &&

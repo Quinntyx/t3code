@@ -2521,7 +2521,7 @@ const make = Effect.gen(function* () {
     ),
     requestSecret: Effect.fn("OrchestratorMcpService.requestSecret")(function* (scope, input) {
       const { scope: threadScope, parent } = yield* loadThreadCaller(scope, "request_secret");
-      if (threadScope.thread.botSession === true || parent.thread.lineage.botSession === true) {
+      if (threadScope.thread.botSession === true || parent.thread.lineage?.botSession === true) {
         return yield* failure(
           "invalid_request",
           "Persistent bot sessions cannot request or handle secrets directly. Spawn an isolated worker thread or bubble the worker's pending secret card via send_bot_message.",
@@ -3297,6 +3297,28 @@ const make = Effect.gen(function* () {
               const resolvedModelSelection = (yield* threadManagement
                 .getThreadRecords(threadId, [])
                 .pipe(Effect.mapError(threadManagementFailure))).thread.modelSelection;
+              // Assign bot ownership BEFORE starting turn 1 so ProviderSessionManager injects <bot_worker_context> on turn 1!
+              if (Option.isSome(botServiceOption)) {
+                const callerBotSession = yield* botServiceOption.value
+                  .getSessionByProviderThreadId(scope.thread.threadId)
+                  .pipe(Effect.orElseSucceed(() => null));
+                if (callerBotSession !== null) {
+                  yield* botServiceOption.value
+                    .assignThread({
+                      threadId,
+                      botId: callerBotSession.bot.id,
+                      originRoomId: callerBotSession.roomId,
+                    })
+                    .pipe(
+                      Effect.mapError((error) =>
+                        failure(
+                          "orchestration_error",
+                          `Unable to assign worker thread ${index + 1} to bot: ${error.message}`,
+                        ),
+                      ),
+                    );
+                }
+              }
               // A replayed creation that carried no prompt has no run yet.
               if (
                 initialMessage !== undefined &&
@@ -3351,20 +3373,6 @@ const make = Effect.gen(function* () {
                   );
               }
               const projection = yield* loadThreadRecords(threadId, ["runs"]);
-              if (Option.isSome(botServiceOption)) {
-                const callerBotSession = yield* botServiceOption.value
-                  .getSessionByProviderThreadId(scope.thread.threadId)
-                  .pipe(Effect.orElseSucceed(() => null));
-                if (callerBotSession !== null) {
-                  yield* botServiceOption.value
-                    .assignThread({
-                      threadId,
-                      botId: callerBotSession.bot.id,
-                      originRoomId: callerBotSession.roomId,
-                    })
-                    .pipe(Effect.ignore);
-                }
-              }
               const run = projection.runs.at(-1);
               yield* threadManagement
                 .dispatch({

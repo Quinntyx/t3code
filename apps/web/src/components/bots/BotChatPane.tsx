@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import type {
   Bot,
   BotChatMessage,
@@ -87,6 +88,13 @@ export function BotChatPane({
   const sendBotMessage = useAtomCommand(serverEnvironment.sendBotMessage);
   const markBotRead = useAtomCommand(serverEnvironment.markBotRead);
   const resetBotContext = useAtomCommand(serverEnvironment.resetBotContext);
+  const canSendMessage = useAtomValue(
+    serverEnvironment.sendBotMessage.permissionAtom(environmentId),
+  );
+  const canMarkRead = useAtomValue(serverEnvironment.markBotRead.permissionAtom(environmentId));
+  const canResetContext = useAtomValue(
+    serverEnvironment.resetBotContext.permissionAtom(environmentId),
+  );
 
   const botById = new Map<BotId, Bot>(allBots.map((b) => [b.id, b]));
   const roomProject = activeRoom?.projectId
@@ -112,6 +120,7 @@ export function BotChatPane({
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs read cursor to server when viewing unread bot DM or room
   useEffect(() => {
+    if (!canMarkRead) return;
     if (activeRoom) {
       if (activeRoom.unreadCount > 0) {
         void markBotRead({ environmentId, input: { roomId: activeRoom.id } });
@@ -119,7 +128,7 @@ export function BotChatPane({
     } else if (activeBot && activeBot.unreadCount > 0) {
       void markBotRead({ environmentId, input: { botId: activeBot.id } });
     }
-  }, [activeBot, activeRoom, environmentId, markBotRead]);
+  }, [activeBot, activeRoom, canMarkRead, environmentId, markBotRead]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls DOM sentinel into view when new visible messages arrive
   useEffect(() => {
@@ -155,7 +164,7 @@ export function BotChatPane({
 
   const handleSend = async () => {
     const text = draft.trim();
-    if (!text || (!activeBot && !activeRoom) || sending) return;
+    if (!canSendMessage || !text || (!activeBot && !activeRoom) || sending) return;
     setSending(true);
     setDraft("");
     setMentionQuery(null);
@@ -290,6 +299,7 @@ export function BotChatPane({
               type="button"
               variant="ghost"
               size="xs"
+              disabled={!canResetContext}
               onClick={() => void handleResetContext()}
               aria-label={gt("Reset provider context for next turn")}
             >
@@ -561,7 +571,7 @@ export function BotChatPane({
             <Button
               type="button"
               size="sm"
-              disabled={sending || !draft.trim()}
+              disabled={!canSendMessage || sending || !draft.trim()}
               onClick={() => void handleSend()}
               aria-label={gt("Send message")}
             >

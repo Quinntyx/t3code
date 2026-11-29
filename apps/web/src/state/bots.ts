@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import {
   type Bot,
   type BotId,
@@ -8,9 +9,42 @@ import {
   type EventBusSnapshot,
   type ThreadId,
 } from "@t3tools/contracts";
+import { AsyncResult, Atom } from "effect/reactivity";
 
 import { useEnvironmentQuery } from "./query";
 import { serverEnvironment } from "./server";
+
+const EMPTY_BOT_ID_ATOM = Atom.make<BotId | null>(null);
+const threadBotIdAtoms = new Map<string, Atom.Atom<BotId | null>>();
+
+function getThreadBotIdAtom(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+): Atom.Atom<BotId | null> {
+  const key = `${environmentId}\0${threadId}`;
+  let atom = threadBotIdAtoms.get(key);
+  if (atom === undefined) {
+    const listAtom = serverEnvironment.botsLive({ environmentId, input: {} });
+    atom = Atom.make((get) => {
+      const data = AsyncResult.getOrElse(get(listAtom), () => null);
+      return data?.threadBotMap[threadId] ?? null;
+    });
+    threadBotIdAtoms.set(key, atom);
+  }
+  return atom;
+}
+
+/** Subscribes ONLY to whether a specific thread is assigned to a bot, keeping unassigned sidebar rows stable. */
+export function useThreadBotId(
+  environmentId: EnvironmentId | null,
+  threadId: ThreadId | null,
+): BotId | null {
+  return useAtomValue(
+    environmentId !== null && threadId !== null
+      ? getThreadBotIdAtom(environmentId, threadId)
+      : EMPTY_BOT_ID_ATOM,
+  );
+}
 
 const EMPTY_BOT_LIST: BotListResult = {
   bots: [],

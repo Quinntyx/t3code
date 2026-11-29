@@ -34,10 +34,7 @@ const RIGHT_PANEL_KINDS = [
   "thread",
   "linked-thread",
 ] as const;
-/**
- * Per-thread panel surfaces. Voice is not one: it is a single app-wide surface pinned into every
- * thread's panel while it is open, so it never lives in `byThreadKey`.
- */
+/** Per-thread panel surfaces persisted in `byThreadKey`. */
 export type RightPanelKind = (typeof RIGHT_PANEL_KINDS)[number];
 
 export type PullRequestDetailTab = "summary" | "guide" | "timeline" | "code";
@@ -660,7 +657,7 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                 ? validThreadState.surfaces.flatMap<ThreadRightPanelSurface>((surface) => {
                     if (!surface || typeof surface !== "object") return [];
                     const kind = (surface as { kind?: string }).kind;
-                    // Voice is app-wide state now, not a thread's surface.
+                    // Drop removed legacy right-panel surface kinds from stored state.
                     if (kind === "plan" || kind === "agents" || kind === "voice") return [];
                     if (kind === "thread" || kind === "side-chat") {
                       const decoded = decodeThreadSurface(surface);

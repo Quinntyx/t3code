@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import type { Bot, EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
 import { BotIcon, CheckIcon, ChevronDownIcon } from "lucide-react";
@@ -23,6 +24,7 @@ export const ComposerBotPicker = memo(function ComposerBotPicker(props: {
   const { bots } = useEnvironmentBots(environmentId);
   const { bot: assignedBot } = useBotForThread(environmentId, threadId);
   const assignBotThread = useAtomCommand(serverEnvironment.assignBotThread);
+  const canAssign = useAtomValue(serverEnvironment.assignBotThread.permissionAtom(environmentId));
 
   if (threadId === null || bots.length === 0) return null;
 
@@ -49,7 +51,7 @@ export const ComposerBotPicker = memo(function ComposerBotPicker(props: {
   return (
     <Menu>
       <MenuTrigger
-        disabled={disabled}
+        disabled={disabled || !canAssign}
         render={
           <Button
             type="button"

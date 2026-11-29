@@ -60,7 +60,7 @@ it.effect(
       yield* bus.registerActionExecutor(({ event, listener }) =>
         Effect.sync(() => {
           deliveries.push({ eventType: event.eventType, listenerName: listener.name });
-          return true;
+          return "handled" as const;
         }),
       );
 
@@ -109,7 +109,7 @@ it.effect(
       yield* bus.registerActionExecutor(({ event }) =>
         Effect.sync(() => {
           fired.push(event.title);
-          return true;
+          return "handled" as const;
         }),
       );
 
@@ -167,7 +167,7 @@ it.effect(
       yield* bus.registerActionExecutor(() =>
         Effect.sync(() => {
           attempts += 1;
-          return attempts >= 2;
+          return attempts >= 2 ? ("handled" as const) : ("retry" as const);
         }),
       );
 
@@ -190,13 +190,14 @@ it.effect(
       });
 
       yield* TestClock.setTime(DateTime.toEpochMillis(dueIn5m) + 1_000);
-      // Background sweep ran attempt 1 and left the event pending because executor returned false!
+      // Background sweep ran attempt 1 and left the event pending with backoff because executor returned "retry"!
       expect(attempts).toBe(1);
 
       const stillPending = yield* bus.listUpcomingForScope({ kind: "thread", threadId });
       expect(stillPending).toHaveLength(1);
 
-      // Next sweep retries and marks delivered once executor returns true.
+      // Advance past the 30s retry backoff -> retry succeeds and marks delivered.
+      yield* TestClock.adjust(Duration.seconds(35));
       yield* bus.runDueWork();
       expect(attempts).toBe(2);
       const remaining = yield* bus.listUpcomingForScope({ kind: "thread", threadId });
@@ -224,7 +225,7 @@ it.effect(
       yield* bus.registerActionExecutor(({ event }) =>
         Effect.sync(() => {
           deliveredTitles.push(`${event.eventType}:${event.title}`);
-          return true;
+          return "handled" as const;
         }),
       );
 
@@ -423,16 +424,28 @@ it.effect(
           calls.push(listener.id);
           if (listener.id === l2.id) {
             flakyAttempts += 1;
-            return flakyAttempts >= 2;
+            return flakyAttempts >= 2 ? ("handled" as const) : ("retry" as const);
           }
-          return true;
+          return "handled" as const;
         }),
       );
 
-      // Concurrent sweeps retry ONLY l2 (never re-firing l1) and deliver l2 strictly once!
+      // Advance past initial 30s retry backoff, then concurrent sweeps retry ONLY l2 (never re-firing l1) strictly once!
+      yield* TestClock.adjust(Duration.seconds(35));
       yield* Effect.all([bus.runDueWork(), bus.runDueWork()], { concurrency: "unbounded" });
       expect(calls).toEqual([l1.id, l2.id, l2.id]);
       expect(yield* bus.listUpcomingForScope({ kind: "bot", botId: botA })).toHaveLength(0);
+
+      // Updating l1 without re-sending runtimeModeCeiling MUST preserve 'approval-required' (no silent escalation)!
+      const updatedL1 = (yield* bus.upsertListener({
+        id: l1.id,
+        name: "listener-ok-renamed",
+        owner: { kind: "bot", botId: botA },
+        scope: { kind: "bot", botId: botA },
+        eventTypePattern: "startup.*",
+        action: { kind: "bot_inbox", botId: botA, urgency: "when_idle" },
+      })).listener;
+      expect(updatedL1.runtimeModeCeiling).toBe("approval-required");
 
       // Raise botA runtime_mode above l1's ceiling ('approval-required') -> dispatch MUST block execution!
       yield* sql`UPDATE bots SET runtime_mode = 'full-access' WHERE bot_id = ${botA}`;
@@ -444,7 +457,18 @@ it.effect(
       });
       expect(calls.length).toBe(callsBeforeEscalation);
 
-      // Signed webhook + maxDeliveryAgeMinutes + payload method/body preservation.
+      // Non-evtsrc: webhook source IDs MUST be rejected!
+      const badWebhookId = yield* bus
+        .upsertSource({
+          id: EventSourceId.make("custom:hook"),
+          name: "Bad Hook",
+          scope: { kind: "bot", botId: botB },
+          config: { kind: "webhook", eventType: "webhook.bad" },
+        })
+        .pipe(Effect.flip);
+      expect(badWebhookId.message).toContain("evtsrc:");
+
+      // Signed webhook + maxDeliveryAgeMinutes + relayDeliveryId dedup + payload method/body preservation.
       const signed = yield* bus.upsertSource({
         name: "Signed Hook",
         scope: { kind: "bot", botId: botB },
@@ -488,7 +512,7 @@ it.effect(
       expect(stale.ok).toBe(false);
       if (!stale.ok) expect(stale.status).toBe(410);
 
-      // Fresh valid signature -> 202 and payload preserves real method + body!
+      // Fresh valid signature -> 202, preserves real method + body, and deduplicates retried relayDeliveryId!
       const capturedPayloads: Array<Record<string, unknown>> = [];
       yield* bus.upsertListener({
         name: "signed-listener",
@@ -501,7 +525,7 @@ it.effect(
       yield* bus.registerActionExecutor(({ event }) =>
         Effect.sync(() => {
           capturedPayloads.push(event.payload);
-          return true;
+          return "handled" as const;
         }),
       );
       const fresh = yield* bus.handleWebhook({
@@ -510,10 +534,83 @@ it.effect(
         method: "POST",
         headers: { "x-hub-signature-256": validSig },
         rawBody,
+        relayDeliveryId: "relay-dup-1",
+        relayReceivedAt: DateTime.formatIso(yield* DateTime.now),
+      });
+      const dup = yield* bus.handleWebhook({
+        sourceId: signed.source.id,
+        token,
+        method: "POST",
+        headers: { "x-hub-signature-256": validSig },
+        rawBody,
+        relayDeliveryId: "relay-dup-1",
         relayReceivedAt: DateTime.formatIso(yield* DateTime.now),
       });
       expect(fresh.ok).toBe(true);
+      expect(dup.ok).toBe(true);
+      expect(capturedPayloads).toHaveLength(1);
       expect(capturedPayloads[0]?.method).toBe("POST");
       expect(capturedPayloads[0]?.body).toEqual({ method: "SPOOF", body: "SPOOF", ok: true });
+
+      // "ignored" outcome does NOT disable a once:true listener, and permanently failing events cap at 5 attempts ('failed')!
+      let ignoredCalls = 0;
+      let handledCalls = 0;
+      yield* bus.upsertListener({
+        name: "once-with-ignore",
+        owner: { kind: "bot", botId: botB },
+        scope: { kind: "bot", botId: botB },
+        eventTypePattern: "ignore.test",
+        once: true,
+        action: { kind: "bot_inbox", botId: botB, urgency: "silent" },
+      });
+      yield* bus.registerActionExecutor(({ event }) =>
+        Effect.sync(() => {
+          if (event.title === "spoof") {
+            ignoredCalls += 1;
+            return "ignored" as const;
+          }
+          if (event.title === "always-fail") {
+            return "retry" as const;
+          }
+          handledCalls += 1;
+          return "handled" as const;
+        }),
+      );
+      yield* bus.emit({
+        eventType: "ignore.test",
+        scope: { kind: "bot", botId: botB },
+        title: "spoof",
+      });
+      yield* bus.emit({
+        eventType: "ignore.test",
+        scope: { kind: "bot", botId: botB },
+        title: "real",
+      });
+      expect(ignoredCalls).toBe(1);
+      expect(handledCalls).toBe(1);
+
+      // Permanent failure transitions to 'failed' after bounded attempts instead of starving queue.
+      yield* bus.upsertListener({
+        name: "fail-forever",
+        owner: { kind: "bot", botId: botB },
+        scope: { kind: "bot", botId: botB },
+        eventTypePattern: "fail.test",
+        once: false,
+        action: { kind: "bot_inbox", botId: botB, urgency: "silent" },
+      });
+      const failingEvt = (yield* bus.emit({
+        eventType: "fail.test",
+        scope: { kind: "bot", botId: botB },
+        title: "always-fail",
+      })).event;
+      expect(failingEvt.status).toBe("pending");
+      for (const waitMinutes of [1, 2, 4, 8]) {
+        yield* TestClock.adjust(Duration.minutes(waitMinutes));
+        yield* bus.runDueWork();
+      }
+      const statusRow = yield* sql<{ readonly status: string }>`
+        SELECT status FROM event_stream WHERE event_id = ${failingEvt.id}
+      `;
+      expect(statusRow[0]?.status).toBe("failed");
     }).pipe(Effect.provide(makeTestLayer())),
 );
