@@ -63,6 +63,13 @@ const DEFAULT_SOURCE_EVENT_TYPES: Readonly<Record<NewSourceKind, string>> = {
 };
 
 const BUILTIN_DEFAULT_EVENT_TYPES = new Set<string>(Object.values(DEFAULT_SOURCE_EVENT_TYPES));
+
+function resolveAbsoluteWebhookUrl(url: string): string {
+  if (url.startsWith("/") && typeof window !== "undefined" && window.location?.origin) {
+    return `${window.location.origin}${url}`;
+  }
+  return url;
+}
 const FALSE_PERMISSION_ATOM = Atom.make(false);
 
 export function BotsSettingsPanel(target: {
@@ -204,7 +211,7 @@ export function BotsSettingsPanel(target: {
         }),
       (created) => {
         if (created.webhookUrl) {
-          const url = created.webhookUrl;
+          const url = resolveAbsoluteWebhookUrl(created.webhookUrl);
           setRevealedWebhookUrls((prev) => ({ ...prev, [created.source.id]: url }));
           void navigator.clipboard?.writeText(url);
           toastManager.add(
@@ -431,7 +438,9 @@ export function BotsSettingsPanel(target: {
                       size="xs"
                       variant="outline"
                       onClick={() => {
-                        void navigator.clipboard?.writeText(copyableWebhookUrl);
+                        void navigator.clipboard?.writeText(
+                          resolveAbsoluteWebhookUrl(copyableWebhookUrl),
+                        );
                         toastManager.add(
                           stackedThreadToast({
                             type: "success",
@@ -461,7 +470,7 @@ export function BotsSettingsPanel(target: {
                             }),
                           (res) => {
                             if (res.webhookUrl) {
-                              const url = res.webhookUrl;
+                              const url = resolveAbsoluteWebhookUrl(res.webhookUrl);
                               setRevealedWebhookUrls((prev) => ({
                                 ...prev,
                                 [res.source.id]: url,
@@ -691,7 +700,17 @@ export function BotsSettingsPanel(target: {
                     }}
                   >
                     <SelectTrigger>
-                      <SelectValue />
+                      <SelectValue>
+                        {sourceKind === "timer_interval" ? (
+                          <T>Interval timer</T>
+                        ) : sourceKind === "timer_fixed_time" ? (
+                          <T>Daily fixed time</T>
+                        ) : sourceKind === "webhook" ? (
+                          <T>Webhook</T>
+                        ) : (
+                          <T>External MCP push</T>
+                        )}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectPopup>
                       <SelectItem value="timer_interval">
@@ -721,7 +740,18 @@ export function BotsSettingsPanel(target: {
                     }}
                   >
                     <SelectTrigger>
-                      <SelectValue />
+                      <SelectValue>
+                        {sourceScopeValue === "__global__" ? (
+                          <T>Global</T>
+                        ) : sourceScopeValue.startsWith("room:") ? (
+                          `#${rooms.find((r) => r.id === sourceScopeValue.slice("room:".length))?.slug ?? ""}`
+                        ) : (
+                          (() => {
+                            const b = bots.find((bot) => bot.id === sourceScopeValue);
+                            return b ? `${b.avatarEmoji ?? "🤖"} ${b.name}` : "";
+                          })()
+                        )}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectPopup>
                       <SelectItem value="__global__">
@@ -885,7 +915,16 @@ export function BotsSettingsPanel(target: {
                     }}
                   >
                     <SelectTrigger>
-                      <SelectValue />
+                      <SelectValue>
+                        {(() => {
+                          const targetBot = bots.find(
+                            (b) => b.id === (listenerBotId || bots[0]?.id),
+                          );
+                          return targetBot
+                            ? `${targetBot.avatarEmoji ?? "🤖"} ${targetBot.name}`
+                            : "";
+                        })()}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectPopup>
                       {bots.map((b) => (
@@ -925,7 +964,15 @@ export function BotsSettingsPanel(target: {
                     }}
                   >
                     <SelectTrigger>
-                      <SelectValue />
+                      <SelectValue>
+                        {listenerScopeValue === "__global__" ? (
+                          <T>Global</T>
+                        ) : listenerScopeValue === "__bot__" ? (
+                          <T>Target bot scope</T>
+                        ) : (
+                          `#${rooms.find((r) => r.id === listenerScopeValue.slice("room:".length))?.slug ?? ""}`
+                        )}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectPopup>
                       <SelectItem value="__global__">
@@ -954,7 +1001,15 @@ export function BotsSettingsPanel(target: {
                     }}
                   >
                     <SelectTrigger>
-                      <SelectValue />
+                      <SelectValue>
+                        {listenerSourceId === "__any__" ? (
+                          <T>Any source</T>
+                        ) : (
+                          (sources.find((s) => s.id === listenerSourceId)?.name ?? (
+                            <T>Any source</T>
+                          ))
+                        )}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectPopup>
                       <SelectItem value="__any__">
@@ -1026,7 +1081,13 @@ export function BotsSettingsPanel(target: {
                     }}
                   >
                     <SelectTrigger>
-                      <SelectValue />
+                      <SelectValue>
+                        {listenerActionKind === "bot_inbox" ? (
+                          <T>Deliver to bot inbox</T>
+                        ) : (
+                          <T>Run memory dreaming</T>
+                        )}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectPopup>
                       <SelectItem value="bot_inbox">
@@ -1051,7 +1112,15 @@ export function BotsSettingsPanel(target: {
                       }}
                     >
                       <SelectTrigger>
-                        <SelectValue />
+                        <SelectValue>
+                          {listenerUrgency === "silent" ? (
+                            <T>Silent (queue)</T>
+                          ) : listenerUrgency === "when_idle" ? (
+                            <T>Wake when idle</T>
+                          ) : (
+                            <T>Interrupt now</T>
+                          )}
+                        </SelectValue>
                       </SelectTrigger>
                       <SelectPopup>
                         <SelectItem value="silent">

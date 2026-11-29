@@ -29,6 +29,7 @@ import { useState } from "react";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { cn } from "../../lib/utils";
 import { useBotInbox, useEnvironmentEvents } from "../../state/bots";
+import { useThreadShells } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
@@ -172,6 +173,11 @@ export function BotInspector({
   const [busy, setBusy] = useState(false);
 
   const { sources, listeners, upcomingEvents } = useEnvironmentEvents(environmentId);
+  const threadTitles = new Map(
+    useThreadShells()
+      .filter((shell) => shell.environmentId === environmentId)
+      .map((shell) => [shell.id, shell.title]),
+  );
   const inboxQuery = useBotInbox(environmentId, activeBot?.id ?? null);
   const inboxEvents = inboxQuery.data?.events ?? [];
 
@@ -612,7 +618,7 @@ export function BotInspector({
                         }}
                         className="flex min-w-0 items-center gap-1 truncate font-medium text-foreground hover:underline"
                       >
-                        <span className="truncate">{threadId}</span>
+                        <span className="truncate">{threadTitles.get(threadId) ?? threadId}</span>
                         <ExternalLinkIcon className="size-3 shrink-0 text-muted-foreground" />
                       </button>
                       {display ? (

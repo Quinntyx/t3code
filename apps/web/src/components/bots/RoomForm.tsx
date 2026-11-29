@@ -171,7 +171,9 @@ export function RoomForm({
             }}
           >
             <SelectTrigger>
-              <SelectValue />
+              <SelectValue>
+                {categories.find((cat) => cat.id === categoryId)?.name ?? ""}
+              </SelectValue>
             </SelectTrigger>
             <SelectPopup>
               {categories.map((cat) => (
@@ -194,7 +196,13 @@ export function RoomForm({
             }}
           >
             <SelectTrigger>
-              <SelectValue />
+              <SelectValue>
+                {projectId === UNSET_VALUE ? (
+                  <T>Any project (unbound)</T>
+                ) : (
+                  (projects.find((project) => project.id === projectId)?.title ?? "")
+                )}
+              </SelectValue>
             </SelectTrigger>
             <SelectPopup>
               <SelectItem value={UNSET_VALUE}>
@@ -221,7 +229,16 @@ export function RoomForm({
           }}
         >
           <SelectTrigger>
-            <SelectValue />
+            <SelectValue>
+              {leadBotId === UNSET_VALUE ? (
+                <T>None (wake only @mentioned bots)</T>
+              ) : (
+                (() => {
+                  const lead = bots.find((b) => b.id === leadBotId);
+                  return lead ? `${lead.avatarEmoji ?? "🤖"} ${lead.name} (@${lead.handle})` : "";
+                })()
+              )}
+            </SelectValue>
           </SelectTrigger>
           <SelectPopup>
             <SelectItem value={UNSET_VALUE}>

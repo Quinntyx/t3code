@@ -187,6 +187,7 @@ export function BotsSidebar({
               <div className="group flex items-center justify-between px-1.5 py-1">
                 <button
                   type="button"
+                  aria-expanded={!isCollapsed}
                   onClick={() => toggleCategoryCollapse(category)}
                   className="flex min-w-0 flex-1 items-center gap-1 text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
                 >
@@ -345,7 +346,7 @@ export function BotsSidebar({
             <p className="mb-2">
               <T>Create your first reactive bot or channel to get started.</T>
             </p>
-            <Button type="button" size="xs" onClick={() => onCreateBot()}>
+            <Button type="button" size="xs" disabled={!canCreateBot} onClick={() => onCreateBot()}>
               <PlusIcon className="mr-1 size-3" />
               <T>New bot</T>
             </Button>

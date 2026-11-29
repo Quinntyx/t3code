@@ -513,6 +513,7 @@ export function BotChatPane({
               <Textarea
                 ref={textareaRef}
                 rows={2}
+                disabled={!canSendMessage}
                 value={draft}
                 onChange={(e) =>
                   handleDraftChange(
@@ -521,6 +522,9 @@ export function BotChatPane({
                   )
                 }
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                    return;
+                  }
                   if (mentionCandidates.length > 0 && mentionQuery) {
                     if (e.key === "ArrowDown") {
                       e.preventDefault();

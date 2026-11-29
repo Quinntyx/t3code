@@ -15,6 +15,7 @@ import { useEnvironmentQuery } from "./query";
 import { serverEnvironment } from "./server";
 
 const EMPTY_BOT_ID_ATOM = Atom.make<BotId | null>(null);
+const MAX_CACHED_THREAD_BOT_ATOMS = 500;
 const threadBotIdAtoms = new Map<string, Atom.Atom<BotId | null>>();
 
 function getThreadBotIdAtom(
@@ -23,14 +24,22 @@ function getThreadBotIdAtom(
 ): Atom.Atom<BotId | null> {
   const key = `${environmentId}\0${threadId}`;
   let atom = threadBotIdAtoms.get(key);
-  if (atom === undefined) {
-    const listAtom = serverEnvironment.botsLive({ environmentId, input: {} });
-    atom = Atom.make((get) => {
-      const data = AsyncResult.getOrElse(get(listAtom), () => null);
-      return data?.threadBotMap[threadId] ?? null;
-    });
+  if (atom !== undefined) {
+    // Refresh insertion order for simple LRU eviction.
+    threadBotIdAtoms.delete(key);
     threadBotIdAtoms.set(key, atom);
+    return atom;
   }
+  const listAtom = serverEnvironment.botsLive({ environmentId, input: {} });
+  atom = Atom.make((get) => {
+    const data = AsyncResult.getOrElse(get(listAtom), () => null);
+    return data?.threadBotMap[threadId] ?? null;
+  });
+  if (threadBotIdAtoms.size >= MAX_CACHED_THREAD_BOT_ATOMS) {
+    const oldestKey = threadBotIdAtoms.keys().next().value;
+    if (oldestKey !== undefined) threadBotIdAtoms.delete(oldestKey);
+  }
+  threadBotIdAtoms.set(key, atom);
   return atom;
 }
 

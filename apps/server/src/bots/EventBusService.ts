@@ -305,10 +305,16 @@ export class EventBusService extends Context.Service<
     readonly deleteListener: (
       input: EventListenerDeleteInput,
     ) => Effect.Effect<EventListenerDeleteResult, EventBusError>;
-    readonly emit: (input: EventEmitInput) => Effect.Effect<EventEmitResult, EventBusError>;
+    readonly emit: (
+      input: EventEmitInput & { readonly createdByBotId?: BotId | null },
+    ) => Effect.Effect<EventEmitResult, EventBusError>;
     readonly cancelEvent: (
       input: EventCancelInput,
     ) => Effect.Effect<EventCancelResult, EventBusError>;
+    readonly cancelCallerOwnedEvent: (input: {
+      readonly eventId: StreamEventId;
+      readonly owner: EventListenerOwner;
+    }) => Effect.Effect<EventCancelResult, EventBusError>;
     readonly listUpcomingForScope: (
       scope: EventScope,
       limit?: number,
@@ -588,10 +594,10 @@ export const layer = Layer.effect(
             if (!targetBot || targetBot.archived === 1) {
               return yield* eventBusError("Listener target bot not found or archived.");
             }
+            const decodedBotMode = decodeRuntimeMode(targetBot.runtime_mode);
+            const botMode: RuntimeMode =
+              decodedBotMode._tag === "Some" ? decodedBotMode.value : "full-access";
             if (enabled && (action.kind === "bot_inbox" || action.kind === "bot_dream")) {
-              const decodedBotMode = decodeRuntimeMode(targetBot.runtime_mode);
-              const botMode: RuntimeMode =
-                decodedBotMode._tag === "Some" ? decodedBotMode.value : "full-access";
               if (isRuntimeModeAbove(botMode, ceiling)) {
                 return yield* eventBusError(
                   `Bot "${targetBot.name}" runs in ${botMode} mode, above this listener's ${ceiling} ceiling.`,
@@ -601,6 +607,11 @@ export const layer = Layer.effect(
               if (denied !== undefined) return yield* eventBusError(denied);
             }
             if (enabled && action.kind === "bot_spawn_thread") {
+              if (isRuntimeModeAbove(action.runtimeMode, botMode)) {
+                return yield* eventBusError(
+                  `Spawn runtime mode ${action.runtimeMode} exceeds bot "${targetBot.name}" runtime mode ${botMode}.`,
+                );
+              }
               if (isRuntimeModeAbove(action.runtimeMode, ceiling)) {
                 return yield* eventBusError(
                   `Spawn runtime mode ${action.runtimeMode} exceeds listener ceiling ${ceiling}.`,
@@ -784,9 +795,11 @@ export const layer = Layer.effect(
                    OR (
                      scope_kind = 'channel'
                      AND scope_id IN (
-                       SELECT room_id FROM bot_rooms WHERE lead_bot_id = ${input.botId}
+                       SELECT room_id FROM bot_rooms WHERE archived = 0 AND lead_bot_id = ${input.botId}
                        UNION
-                       SELECT room_id FROM bot_room_members WHERE bot_id = ${input.botId}
+                       SELECT m.room_id FROM bot_room_members m
+                       INNER JOIN bot_rooms r ON r.room_id = m.room_id
+                       WHERE m.bot_id = ${input.botId} AND r.archived = 0
                      )
                    )
                 ORDER BY created_at ASC
@@ -841,9 +854,11 @@ export const layer = Layer.effect(
                       OR (
                         scope_kind = 'channel'
                         AND scope_id IN (
-                          SELECT room_id FROM bot_rooms WHERE lead_bot_id = ${input.botId}
+                          SELECT room_id FROM bot_rooms WHERE archived = 0 AND lead_bot_id = ${input.botId}
                           UNION
-                          SELECT room_id FROM bot_room_members WHERE bot_id = ${input.botId}
+                          SELECT m.room_id FROM bot_room_members m
+                          INNER JOIN bot_rooms r ON r.room_id = m.room_id
+                          WHERE m.bot_id = ${input.botId} AND r.archived = 0
                         )
                       )
                       OR (
@@ -907,6 +922,38 @@ export const layer = Layer.effect(
 
       const enabled = input.enabled ?? (existing ? existing.enabled === 1 : true);
       const scopeCols = encodeScopeColumns(input.scope);
+
+      // Verify bot/channel scope targets exist and are unarchived, and block scope changes when listeners bind this source.
+      if (input.scope.kind === "bot") {
+        const botRows = yield* sql<{ readonly archived: number }>`
+          SELECT archived FROM bots WHERE bot_id = ${input.scope.botId}
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not validate event source bot scope.")));
+        if (!botRows[0] || botRows[0].archived === 1) {
+          return yield* eventBusError("Event source target bot not found or archived.");
+        }
+      } else if (input.scope.kind === "channel") {
+        const roomRows = yield* sql<{ readonly archived: number }>`
+          SELECT archived FROM bot_rooms WHERE room_id = ${input.scope.roomId}
+        `.pipe(
+          Effect.mapError(mapUnknownEventError("Could not validate event source channel scope.")),
+        );
+        if (!roomRows[0] || roomRows[0].archived === 1) {
+          return yield* eventBusError("Event source target channel not found or archived.");
+        }
+      }
+      if (
+        existing !== null &&
+        (existing.scope_kind !== scopeCols.scopeKind || existing.scope_id !== scopeCols.scopeId)
+      ) {
+        const boundListeners = yield* sql<{ readonly listener_id: string }>`
+          SELECT listener_id FROM event_listeners WHERE source_id = ${sourceId} LIMIT 1
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not check listeners bound to source.")));
+        if (boundListeners.length > 0) {
+          return yield* eventBusError(
+            "Cannot change event source scope while listeners are bound to it.",
+          );
+        }
+      }
       const configJson = yield* encodeSourceConfig(input.config).pipe(
         Effect.mapError(mapUnknownEventError("Could not encode event source config.")),
       );
@@ -1207,10 +1254,10 @@ export const layer = Layer.effect(
 
         yield* sql`
         INSERT INTO event_stream (
-          event_id, source_id, event_type, scope_kind, scope_id,
+          event_id, source_id, created_by_bot_id, event_type, scope_kind, scope_id,
           title, payload_json, deliver_at, status, created_at, delivered_at
         ) VALUES (
-          ${eventId}, ${input.sourceId ?? null}, ${input.eventType},
+          ${eventId}, ${input.sourceId ?? null}, ${input.createdByBotId ?? null}, ${input.eventType},
           ${scopeCols.scopeKind}, ${scopeCols.scopeId},
           ${input.title}, ${payloadJson}, ${deliverAt}, 'pending', ${now}, NULL
         )
@@ -1253,6 +1300,45 @@ export const layer = Layer.effect(
         RETURNING event_id
       `.pipe(Effect.mapError(mapUnknownEventError("Could not cancel pending event.")));
       yield* notifyChanged;
+      return { eventId: input.eventId, cancelled: rows.length > 0 };
+    });
+
+    const cancelCallerOwnedEvent: EventBusService["Service"]["cancelCallerOwnedEvent"] = Effect.fn(
+      "EventBusService.cancelCallerOwnedEvent",
+    )(function* (input) {
+      const rows =
+        input.owner.kind === "bot"
+          ? yield* sql<{ readonly event_id: string }>`
+              UPDATE event_stream
+              SET status = 'cancelled'
+              WHERE event_id = ${input.eventId}
+                AND status = 'pending'
+                AND source_id IS NULL
+                AND event_type != 'thread.lifetime_expired'
+                AND (
+                  (scope_kind = 'bot' AND scope_id = ${input.owner.botId})
+                  OR (scope_kind = 'channel' AND created_by_bot_id = ${input.owner.botId})
+                )
+              RETURNING event_id
+            `.pipe(
+              Effect.mapError(mapUnknownEventError("Could not cancel caller-owned bot event.")),
+            )
+          : yield* sql<{ readonly event_id: string }>`
+              UPDATE event_stream
+              SET status = 'cancelled'
+              WHERE event_id = ${input.eventId}
+                AND status = 'pending'
+                AND source_id IS NULL
+                AND event_type != 'thread.lifetime_expired'
+                AND scope_kind = 'thread'
+                AND scope_id = ${input.owner.threadId}
+              RETURNING event_id
+            `.pipe(
+              Effect.mapError(mapUnknownEventError("Could not cancel caller-owned thread event.")),
+            );
+      if (rows.length > 0) {
+        yield* notifyChanged;
+      }
       return { eventId: input.eventId, cancelled: rows.length > 0 };
     });
 
@@ -1773,6 +1859,7 @@ export const layer = Layer.effect(
       deleteListener,
       emit,
       cancelEvent,
+      cancelCallerOwnedEvent,
       listUpcomingForScope,
       listListenersForOwner,
       attachHeartbeatPreset,

@@ -480,6 +480,46 @@ it.effect(
       const listAfterRealExpiry = yield* bots.list();
       expect(listAfterRealExpiry.threadLifetimes[ownedThread]?.expiredAt).not.toBeNull();
 
+      // Deleting a room cascades its room inbox rows instead of moving them to DM inbox!
+      const tempRoom = (yield* bots.upsertRoom({
+        name: "Temp Channel",
+        slug: "temp-channel",
+        leadBotId: ops.id,
+        memberBotIds: [ops.id, outsider.id],
+      })).room;
+      yield* bots.pushEvent({
+        botId: ops.id,
+        roomId: tempRoom.id,
+        source: "manual",
+        urgency: "silent",
+        title: "Temp room alert",
+        body: "Should disappear on room delete",
+      });
+      yield* bots.pushEvent({
+        botId: outsider.id,
+        roomId: tempRoom.id,
+        source: "manual",
+        urgency: "silent",
+        title: "Outsider room alert",
+        body: "Should disappear when removed from room",
+      });
+      // Removing outsider from tempRoom immediately revokes its room inbox items!
+      yield* bots.upsertRoom({
+        id: tempRoom.id,
+        name: "Temp Channel",
+        slug: "temp-channel",
+        leadBotId: ops.id,
+        memberBotIds: [ops.id],
+      });
+      const outsiderInboxAfterRemoval = yield* bots.listInbox({ botId: outsider.id });
+      expect(outsiderInboxAfterRemoval.events.some((e) => e.title === "Outsider room alert")).toBe(
+        false,
+      );
+      // Deleting tempRoom deletes its room inbox rows (never turns them into roomId=null DM rows)!
+      yield* bots.deleteRoom({ roomId: tempRoom.id });
+      const opsInboxAfterRoomDelete = yield* bots.listInbox({ botId: ops.id });
+      expect(opsInboxAfterRoomDelete.events.some((e) => e.title === "Temp room alert")).toBe(false);
+
       // Deleting the bot cleans up its scoped sources, listeners, and pending events via EventBusService.
       yield* bots.delete({ botId: ops.id });
       const busSnapAfterDelete = yield* bus.snapshot({ botId: ops.id });

@@ -232,7 +232,9 @@ export function BotForm({
             }}
           >
             <SelectTrigger>
-              <SelectValue />
+              <SelectValue>
+                {categories.find((cat) => cat.id === categoryId)?.name ?? ""}
+              </SelectValue>
             </SelectTrigger>
             <SelectPopup>
               {categories.map((cat) => (
@@ -431,7 +433,17 @@ export function BotForm({
             }}
           >
             <SelectTrigger>
-              <SelectValue />
+              <SelectValue>
+                {runtimeMode === "full-access" ? (
+                  <T>Full access</T>
+                ) : runtimeMode === "auto" ? (
+                  <T>Auto</T>
+                ) : runtimeMode === "auto-accept-edits" ? (
+                  <T>Auto-accept edits</T>
+                ) : (
+                  <T>Approval required</T>
+                )}
+              </SelectValue>
             </SelectTrigger>
             <SelectPopup>
               <SelectItem value="full-access">

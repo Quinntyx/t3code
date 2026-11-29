@@ -156,7 +156,7 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
     CREATE TABLE IF NOT EXISTS bot_inbox_events (
       event_id TEXT PRIMARY KEY,
       bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
-      room_id TEXT REFERENCES bot_rooms(room_id) ON DELETE SET NULL,
+      room_id TEXT REFERENCES bot_rooms(room_id) ON DELETE CASCADE,
       source TEXT NOT NULL,
       urgency TEXT NOT NULL DEFAULT 'silent',
       thread_id TEXT,
@@ -166,6 +166,7 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
       event_stream_id TEXT,
       model_override_json TEXT,
       dedupe_key TEXT,
+      is_heartbeat INTEGER NOT NULL DEFAULT 0,
       delivery_attempts INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       delivered_at TEXT,
@@ -230,6 +231,7 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
     CREATE TABLE IF NOT EXISTS event_stream (
       event_id TEXT PRIMARY KEY,
       source_id TEXT REFERENCES event_sources(source_id) ON DELETE SET NULL,
+      created_by_bot_id TEXT,
       event_type TEXT NOT NULL,
       scope_kind TEXT NOT NULL,
       scope_id TEXT,

@@ -243,11 +243,14 @@ export const hiddenWhileLinksOff = (): boolean => {
   return scope?.linkedEnvironments !== false;
 };
 
-/** `hiddenFromOutsideClients`, and hidden while agent email is off. */
+/** `hiddenFromOutsideClients`, and hidden while agent email is off or in persistent bot sessions. */
 export const hiddenWhileEmailOff = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
-  return scope === undefined || (scope.thread !== undefined && scope.email !== false);
+  return (
+    scope === undefined ||
+    (scope.thread !== undefined && scope.thread.botSession !== true && scope.email !== false)
+  );
 };
 
 export const hiddenWhileInboxOff = (): boolean => {

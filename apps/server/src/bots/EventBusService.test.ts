@@ -1,6 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
-import { BotId, EventSourceId, ThreadId } from "@t3tools/contracts";
+import { BotId, BotRoomId, EventSourceId, ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -646,5 +646,38 @@ it.effect(
         SELECT status FROM event_stream WHERE event_id = ${failingEvt.id}
       `;
       expect(statusRow[0]?.status).toBe("failed");
+
+      // Source scope change while bound by listeners MUST fail, and non-existent target bot MUST fail.
+      const scopeChangeErr = yield* bus
+        .upsertSource({
+          id: signed.source.id,
+          name: "Signed Hook Moved",
+          scope: { kind: "global" },
+          config: { kind: "webhook", eventType: "webhook.signed" },
+        })
+        .pipe(Effect.flip);
+      expect(scopeChangeErr.message).toContain("listeners are bound");
+
+      // Ownership-checked cancellation: botB cannot cancel botA's channel timer, and cannot cancel source-backed events.
+      const futureAt = DateTime.formatIso(
+        DateTime.addDuration(yield* DateTime.now, Duration.hours(1)),
+      );
+      const roomTimer = (yield* bus.emit({
+        eventType: "timer.channel_check",
+        scope: { kind: "channel", roomId: BotRoomId.make("room:shared") },
+        title: "Bot A reminder",
+        deliverAt: futureAt,
+        createdByBotId: botA,
+      })).event;
+      const otherCancel = yield* bus.cancelCallerOwnedEvent({
+        eventId: roomTimer.id,
+        owner: { kind: "bot", botId: botB },
+      });
+      expect(otherCancel.cancelled).toBe(false);
+      const ownCancel = yield* bus.cancelCallerOwnedEvent({
+        eventId: roomTimer.id,
+        owner: { kind: "bot", botId: botA },
+      });
+      expect(ownCancel.cancelled).toBe(true);
     }).pipe(Effect.provide(makeTestLayer())),
 );

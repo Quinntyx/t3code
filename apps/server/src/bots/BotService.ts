@@ -59,6 +59,7 @@ import {
   type BotUpsertInput,
   CommandId,
   EventListenerId,
+  managedRuntimeModeDenial,
   MessageId,
   ModelSelection,
   type OrchestrationV2DomainEvent,
@@ -86,6 +87,7 @@ import * as EmailRequests from "../email/EmailRequests.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
@@ -443,6 +445,7 @@ export const layer = Layer.effect(
     const eventBus = yield* EventBusService;
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const threadLaunchOption = yield* Effect.serviceOption(ThreadLaunchService.ThreadLaunchService);
+    const managedPolicyOption = yield* Effect.serviceOption(ManagedPolicy.ManagedPolicy);
     const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
     const projectService = yield* ProjectService.ProjectService;
     const random = yield* SecureRandom.SecureRandom;
@@ -450,6 +453,7 @@ export const layer = Layer.effect(
     const eventSink = yield* Effect.serviceOption(EventSink.EventSinkV2);
     const secretRequests = yield* Effect.serviceOption(SecretRequests.SecretRequests);
     const emailRequests = yield* Effect.serviceOption(EmailRequests.EmailRequests);
+    const serviceScope = yield* Effect.scope;
 
     const mutationPermit = yield* Semaphore.make(1);
     const dispatchTurnPermit = yield* Semaphore.make(1);
@@ -462,6 +466,7 @@ export const layer = Layer.effect(
     const pendingSessionDispatches = yield* Ref.make<ReadonlyMap<ThreadId, ActiveBotRunMeta>>(
       new Map(),
     );
+    const activeReflections = yield* Ref.make<ReadonlySet<string>>(new Set());
 
     const nowDateTime = DateTime.now;
     const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
@@ -965,6 +970,12 @@ export const layer = Layer.effect(
       const existingRuntimeMode: RuntimeMode =
         existingModeOpt && existingModeOpt._tag === "Some" ? existingModeOpt.value : "full-access";
       const runtimeMode: RuntimeMode = input.runtimeMode ?? existingRuntimeMode;
+      if (managedPolicyOption._tag === "Some") {
+        const denied = managedRuntimeModeDenial(managedPolicyOption.value.summary, runtimeMode);
+        if (denied !== undefined) {
+          return yield* botError(denied, { botId });
+        }
+      }
       const defaultThreadLifetimeMinutes =
         input.defaultThreadLifetimeMinutes !== undefined
           ? input.defaultThreadLifetimeMinutes
@@ -1231,6 +1242,95 @@ export const layer = Layer.effect(
             }),
           )
           .pipe(Effect.mapError(mapUnknownBotError("Could not save bot room.")));
+
+        // Revoke room sessions and pending room inbox items for any bot that is no longer a member or lead.
+        if (
+          existing !== null &&
+          (input.memberBotIds !== undefined || input.leadBotId !== undefined)
+        ) {
+          const currentMembers = yield* sql<{ readonly bot_id: string }>`
+            SELECT bot_id FROM bot_room_members WHERE room_id = ${roomId}
+          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly bot_id: string }>));
+          const allowedBots = new Set<string>(currentMembers.map((m) => m.bot_id));
+          if (leadBotId !== null) allowedBots.add(leadBotId);
+
+          const staleSessions = yield* sql<{
+            readonly bot_id: string;
+            readonly provider_thread_id: string;
+          }>`
+            SELECT bot_id, provider_thread_id FROM bot_room_sessions WHERE room_id = ${roomId}
+          `.pipe(
+            Effect.orElseSucceed(
+              () =>
+                [] as ReadonlyArray<{
+                  readonly bot_id: string;
+                  readonly provider_thread_id: string;
+                }>,
+            ),
+          );
+          const removedThreadIds = new Set<string>();
+          for (const stale of staleSessions) {
+            if (allowedBots.has(stale.bot_id)) continue;
+            const sessionThreadId = ThreadId.make(stale.provider_thread_id);
+            removedThreadIds.add(sessionThreadId);
+            const shell = yield* threadManagement
+              .getThreadShell(sessionThreadId)
+              .pipe(Effect.orElseSucceed(() => null));
+            if (shell !== null && shell.deletedAt === null) {
+              if (shell.activeRunId !== null) {
+                yield* threadManagement
+                  .dispatch({
+                    type: "run.interrupt",
+                    commandId: CommandId.make(yield* makeId("room-revoke-interrupt")),
+                    threadId: sessionThreadId,
+                    runId: shell.activeRunId,
+                    reason: "Bot removed from room",
+                  })
+                  .pipe(Effect.ignore);
+              }
+              yield* threadManagement
+                .dispatch({
+                  type: "thread.delete",
+                  commandId: CommandId.make(yield* makeId("room-revoke-session")),
+                  threadId: sessionThreadId,
+                })
+                .pipe(Effect.ignore);
+            }
+            yield* sql`
+              DELETE FROM bot_room_sessions WHERE room_id = ${roomId} AND bot_id = ${stale.bot_id}
+            `.pipe(Effect.ignore);
+          }
+
+          if (removedThreadIds.size > 0) {
+            yield* Ref.update(activeRuns, (map) => {
+              const next = new Map(map);
+              for (const [runId, meta] of next) {
+                if (removedThreadIds.has(meta.botThreadId)) next.delete(runId);
+              }
+              return next;
+            });
+            yield* Ref.update(pendingSessionDispatches, (map) => {
+              const next = new Map(map);
+              for (const [threadId] of next) {
+                if (removedThreadIds.has(threadId)) next.delete(threadId);
+              }
+              return next;
+            });
+          }
+
+          // Delete room-scoped inbox items belonging to bots no longer in this room.
+          const allowedList = [...allowedBots];
+          if (allowedList.length === 0) {
+            yield* sql`
+              DELETE FROM bot_inbox_events WHERE room_id = ${roomId}
+            `.pipe(Effect.ignore);
+          } else {
+            yield* sql`
+              DELETE FROM bot_inbox_events
+              WHERE room_id = ${roomId} AND NOT ${sql.in("bot_id", allowedList)}
+            `.pipe(Effect.ignore);
+          }
+        }
 
         yield* notifyListChanged;
         const room = yield* getRoom(roomId);
@@ -1972,11 +2072,67 @@ export const layer = Layer.effect(
       botId: BotId,
       roomScope: "all" | "dm" | BotRoomId,
     ) {
+      if (roomScope === "all") {
+        // Only include DM events and events from unarchived rooms the bot still belongs to,
+        // selecting fairly round-robin across rooms so one noisy channel cannot starve others.
+        const candidateRows = yield* sql<BotInboxRow>`
+          SELECT * FROM bot_inbox_events
+          WHERE bot_id = ${botId}
+            AND digested_at IS NULL
+            AND (
+              room_id IS NULL
+              OR room_id IN (
+                SELECT room_id FROM bot_rooms WHERE archived = 0 AND lead_bot_id = ${botId}
+                UNION
+                SELECT m.room_id FROM bot_room_members m
+                INNER JOIN bot_rooms r ON r.room_id = m.room_id
+                WHERE m.bot_id = ${botId} AND r.archived = 0
+              )
+            )
+          ORDER BY
+            CASE urgency
+              WHEN 'interrupt' THEN 0
+              WHEN 'when_idle' THEN 1
+              ELSE 2
+            END ASC,
+            created_at ASC
+          LIMIT 64
+        `.pipe(Effect.mapError(mapUnknownBotError("Could not read bot inbox.", botId)));
+
+        const buckets = new Map<string, Array<BotInboxRow>>();
+        for (const row of candidateRows) {
+          const key = row.room_id ?? "__dm__";
+          const bucket = buckets.get(key);
+          if (bucket === undefined) {
+            buckets.set(key, [row]);
+          } else {
+            bucket.push(row);
+          }
+        }
+        const selected: Array<BotInboxRow> = [];
+        const bucketList = [...buckets.values()];
+        let round = 0;
+        while (selected.length < BOT_PROMPT_MAX_PENDING_EVENTS) {
+          let added = false;
+          for (const bucket of bucketList) {
+            const row = bucket[round];
+            if (row !== undefined) {
+              selected.push(row);
+              added = true;
+              if (selected.length >= BOT_PROMPT_MAX_PENDING_EVENTS) break;
+            }
+          }
+          if (!added) break;
+          round += 1;
+        }
+        return selected.map(decodeInboxRow);
+      }
+
       const rows =
-        roomScope === "all"
+        roomScope === "dm"
           ? yield* sql<BotInboxRow>`
               SELECT * FROM bot_inbox_events
-              WHERE bot_id = ${botId} AND digested_at IS NULL
+              WHERE bot_id = ${botId} AND digested_at IS NULL AND room_id IS NULL
               ORDER BY
                 CASE urgency
                   WHEN 'interrupt' THEN 0
@@ -1985,52 +2141,40 @@ export const layer = Layer.effect(
                 END ASC,
                 created_at ASC
               LIMIT ${BOT_PROMPT_MAX_PENDING_EVENTS}
-            `.pipe(Effect.mapError(mapUnknownBotError("Could not read bot inbox.", botId)))
-          : roomScope === "dm"
-            ? yield* sql<BotInboxRow>`
-                SELECT * FROM bot_inbox_events
-                WHERE bot_id = ${botId} AND digested_at IS NULL AND room_id IS NULL
-                ORDER BY
-                  CASE urgency
-                    WHEN 'interrupt' THEN 0
-                    WHEN 'when_idle' THEN 1
-                    ELSE 2
-                  END ASC,
-                  created_at ASC
-                LIMIT ${BOT_PROMPT_MAX_PENDING_EVENTS}
-              `.pipe(Effect.mapError(mapUnknownBotError("Could not read bot DM inbox.", botId)))
-            : yield* sql<BotInboxRow>`
-                SELECT * FROM bot_inbox_events
-                WHERE bot_id = ${botId} AND digested_at IS NULL AND room_id = ${roomScope}
-                ORDER BY
-                  CASE urgency
-                    WHEN 'interrupt' THEN 0
-                    WHEN 'when_idle' THEN 1
-                    ELSE 2
-                  END ASC,
-                  created_at ASC
-                LIMIT ${BOT_PROMPT_MAX_PENDING_EVENTS}
-              `.pipe(Effect.mapError(mapUnknownBotError("Could not read bot room inbox.", botId)));
+            `.pipe(Effect.mapError(mapUnknownBotError("Could not read bot DM inbox.", botId)))
+          : yield* sql<BotInboxRow>`
+              SELECT * FROM bot_inbox_events
+              WHERE bot_id = ${botId} AND digested_at IS NULL AND room_id = ${roomScope}
+              ORDER BY
+                CASE urgency
+                  WHEN 'interrupt' THEN 0
+                  WHEN 'when_idle' THEN 1
+                  ELSE 2
+                END ASC,
+                created_at ASC
+              LIMIT ${BOT_PROMPT_MAX_PENDING_EVENTS}
+            `.pipe(Effect.mapError(mapUnknownBotError("Could not read bot room inbox.", botId)));
       return rows.map(decodeInboxRow);
     });
 
-    const loadChannelsForBot = Effect.fn("BotService.loadChannelsForBot")(function* (
-      botId: BotId,
-      pendingEvents: ReadonlyArray<BotInboxEvent>,
-    ) {
-      const [rooms, projects] = yield* Effect.all([
+    const loadChannelsForBot = Effect.fn("BotService.loadChannelsForBot")(function* (botId: BotId) {
+      const [rooms, projects, pendingCounts] = yield* Effect.all([
         loadRooms(false).pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotRoom>)),
         projectService.snapshot.pipe(
           Effect.map((snap) => new Map(snap.projects.map((p) => [p.id, p.title]))),
           Effect.orElseSucceed(() => new Map<ProjectId, string>()),
         ),
+        sql<{ readonly room_id: string; readonly cnt: number }>`
+          SELECT room_id, COUNT(*) AS cnt FROM bot_inbox_events
+          WHERE bot_id = ${botId} AND digested_at IS NULL AND room_id IS NOT NULL
+          GROUP BY room_id
+        `.pipe(
+          Effect.orElseSucceed(
+            () => [] as ReadonlyArray<{ readonly room_id: string; readonly cnt: number }>,
+          ),
+        ),
       ]);
-      const pendingByRoom = new Map<string, number>();
-      for (const evt of pendingEvents) {
-        if (evt.roomId !== null) {
-          pendingByRoom.set(evt.roomId, (pendingByRoom.get(evt.roomId) ?? 0) + 1);
-        }
-      }
+      const pendingByRoom = new Map(pendingCounts.map((row) => [row.room_id, Number(row.cnt)]));
       return rooms
         .filter((room) => room.memberBotIds.includes(botId) || room.leadBotId === botId)
         .map((room): BotChannelDigest => ({
@@ -2110,17 +2254,26 @@ export const layer = Layer.effect(
       const now = DateTime.formatIso(nowDt);
       const nowMs = DateTime.toEpochMillis(nowDt);
 
+      const activeRoom = input.roomId !== null ? yield* getRoom(input.roomId) : null;
+      if (input.roomId !== null) {
+        if (activeRoom === null || activeRoom.archived) {
+          return yield* botError("Target channel not found or archived.", { botId: input.botId });
+        }
+        if (activeRoom.leadBotId !== bot.id && !activeRoom.memberBotIds.includes(bot.id)) {
+          return yield* botError("Bot is no longer a member of the target channel.", {
+            botId: input.botId,
+          });
+        }
+      }
+
       // Only bot-wide heartbeats inspect and consume inbox events across all channels equally.
       // DM turns consume DM inbox only; room turns consume only that room's inbox.
       const inboxScope: "all" | "dm" | BotRoomId =
         input.trigger === "heartbeat" ? "all" : input.roomId === null ? "dm" : input.roomId;
-      const pendingEvents = yield* loadPendingInbox(bot.id, inboxScope);
-      const allPendingForDigest =
-        inboxScope === "all" ? pendingEvents : yield* loadPendingInbox(bot.id, "all");
-      const [channels, ownedThreads, activeRoom] = yield* Effect.all([
-        loadChannelsForBot(bot.id, allPendingForDigest),
+      const [pendingEvents, channels, ownedThreads] = yield* Effect.all([
+        loadPendingInbox(bot.id, inboxScope),
+        loadChannelsForBot(bot.id),
         listOwnedThreads(bot.id),
-        input.roomId !== null ? getRoom(input.roomId) : Effect.succeed(null),
       ]);
 
       let recentRoomMessages: ReadonlyArray<BotRoomRecentMessage> | undefined = undefined;
@@ -2788,6 +2941,7 @@ export const layer = Layer.effect(
       input: BotPushEventInput & {
         readonly dedupeKey?: string;
         readonly retryWakeOnDuplicate?: boolean;
+        readonly isHeartbeat?: boolean;
       },
     ) {
       const botRow = yield* getBotRow(input.botId);
@@ -2798,6 +2952,7 @@ export const layer = Layer.effect(
       const urgency = input.urgency ?? "silent";
       const roomId = input.roomId ?? null;
       const dedupeKey = input.dedupeKey ?? null;
+      const isHeartbeat = input.isHeartbeat === true && roomId === null;
 
       let event: BotInboxEvent | null = null;
       if (dedupeKey !== null) {
@@ -2831,13 +2986,13 @@ export const layer = Layer.effect(
         yield* sql`
           INSERT INTO bot_inbox_events (
             event_id, bot_id, room_id, source, urgency, thread_id, project_id,
-            title, body, event_stream_id, model_override_json, dedupe_key,
+            title, body, event_stream_id, model_override_json, dedupe_key, is_heartbeat,
             created_at, delivered_at, digested_at
           ) VALUES (
             ${eventId}, ${input.botId}, ${roomId}, ${source}, ${urgency},
             ${input.threadId ?? null}, ${input.projectId ?? null},
             ${input.title}, ${input.body}, ${input.eventStreamId ?? null},
-            ${modelOverrideJson}, ${dedupeKey},
+            ${modelOverrideJson}, ${dedupeKey}, ${isHeartbeat ? 1 : 0},
             ${createdAt}, NULL, NULL
           )
         `.pipe(
@@ -2878,7 +3033,7 @@ export const layer = Layer.effect(
                 Effect.orElseSucceed(() => null),
               );
         const busy = yield* isBotSessionBusy(targetSessionThreadId);
-        const trigger = source === "timer" && roomId === null ? "heartbeat" : "urgent_event";
+        const trigger = isHeartbeat ? "heartbeat" : "urgent_event";
 
         if (urgency === "interrupt") {
           const primaryMode = busy ? "steer" : "auto";
@@ -3092,41 +3247,62 @@ export const layer = Layer.effect(
           });
         }
 
-        // Exclude brainstorming chat prior to the latest thread_dispatch with context release!
-        const dispatchWatermarkRows = yield* sql<{ readonly created_at: string }>`
-          SELECT created_at FROM bot_messages
-          WHERE bot_id = ${bot.id}
-            AND kind = 'thread_dispatch'
-            AND (text LIKE '%context releases%' OR text LIKE '%released project context%')
-          ORDER BY created_at DESC, rowid DESC
-          LIMIT 1
-        `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly created_at: string }>));
-        const latestReleaseIso = dispatchWatermarkRows[0]?.created_at ?? null;
+        // Exclude brainstorming chat prior to each channel's explicit last_released_at watermark (no text matching).
+        const botRowForCutoff = yield* getBotRow(bot.id).pipe(Effect.orElseSucceed(() => null));
+        const dmLastReleasedAt = botRowForCutoff?.dm_last_released_at ?? null;
         const lastReflIso = bot.lastReflectionAt ?? "1970-01-01T00:00:00.000Z";
-        const sinceChatIso =
-          latestReleaseIso !== null && latestReleaseIso > lastReflIso
-            ? latestReleaseIso
+        const dmCutoffIso =
+          dmLastReleasedAt !== null && dmLastReleasedAt > lastReflIso
+            ? dmLastReleasedAt
             : lastReflIso;
+        const roomReleaseRows = yield* sql<{
+          readonly room_id: string;
+          readonly last_released_at: string | null;
+        }>`
+          SELECT room_id, last_released_at FROM bot_room_sessions WHERE bot_id = ${bot.id}
+        `.pipe(
+          Effect.orElseSucceed(
+            () =>
+              [] as ReadonlyArray<{
+                readonly room_id: string;
+                readonly last_released_at: string | null;
+              }>,
+          ),
+        );
+        const roomCutoffById = new Map<string, string>();
+        for (const r of roomReleaseRows) {
+          if (r.last_released_at !== null && r.last_released_at > lastReflIso) {
+            roomCutoffById.set(r.room_id, r.last_released_at);
+          }
+        }
 
-        const recentChatRows = yield* sql<BotMessageRow>`
+        const recentChatCandidates = yield* sql<BotMessageRow>`
           SELECT * FROM bot_messages
           WHERE (
-              bot_id = ${bot.id}
+              (bot_id = ${bot.id} AND room_id IS NULL)
               OR (
-                role = 'user'
-                AND room_id IN (
-                  SELECT room_id FROM bot_rooms WHERE lead_bot_id = ${bot.id}
+                room_id IN (
+                  SELECT room_id FROM bot_rooms WHERE archived = 0 AND lead_bot_id = ${bot.id}
                   UNION
-                  SELECT room_id FROM bot_room_members WHERE bot_id = ${bot.id}
+                  SELECT m.room_id FROM bot_room_members m
+                  INNER JOIN bot_rooms r ON r.room_id = m.room_id
+                  WHERE m.bot_id = ${bot.id} AND r.archived = 0
                 )
               )
             )
             AND visibility = 'visible'
             AND kind IN ('user_message', 'bot_message')
-            AND created_at > ${sinceChatIso}
+            AND created_at > ${lastReflIso}
           ORDER BY created_at DESC
-          LIMIT 20
+          LIMIT 60
         `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotMessageRow>));
+        const recentChatRows = recentChatCandidates
+          .filter((msg) => {
+            const cutoff =
+              msg.room_id === null ? dmCutoffIso : (roomCutoffById.get(msg.room_id) ?? lastReflIso);
+            return msg.created_at > cutoff;
+          })
+          .slice(0, 20);
         const recentChatExcerpt = [...recentChatRows]
           .reverse()
           .map((row) => `${row.role === "user" ? "USER" : bot.name}: ${row.text.slice(0, 400)}`)
@@ -3359,15 +3535,16 @@ export const layer = Layer.effect(
       }
 
       // Drain undelivered when_idle / interrupt events across all idle rooms so one busy room
-      // cannot starve another idle room, and transient failed turns get one bounded retry.
+      // cannot starve another idle room, deliberate stops (interrupted/cancelled) never auto-restart,
+      // and transient failed turns get one bounded retry.
       const urgentRows = yield* sql<{
         readonly event_id: string;
         readonly room_id: string | null;
-        readonly source: string;
+        readonly is_heartbeat: number;
         readonly model_override_json: string | null;
         readonly delivery_attempts: number;
       }>`
-        SELECT event_id, room_id, source, model_override_json, delivery_attempts FROM bot_inbox_events
+        SELECT event_id, room_id, is_heartbeat, model_override_json, delivery_attempts FROM bot_inbox_events
         WHERE bot_id = ${meta.botId}
           AND delivered_at IS NULL
           AND digested_at IS NULL
@@ -3379,33 +3556,34 @@ export const layer = Layer.effect(
             [] as ReadonlyArray<{
               readonly event_id: string;
               readonly room_id: string | null;
-              readonly source: string;
+              readonly is_heartbeat: number;
               readonly model_override_json: string | null;
               readonly delivery_attempts: number;
             }>,
         ),
       );
       const releasedIdSet = new Set<string>(meta.deliveredEventIds);
+      const wasDeliberatelyStopped = status === "cancelled" || status === "interrupted";
       const pendingByRoomKey = new Map<
         string,
         {
           readonly roomId: BotRoomId | null;
-          readonly source: string;
+          readonly isHeartbeat: boolean;
           readonly modelOverrideJson: string | null;
         }
       >();
       for (const row of urgentRows) {
-        if (status === "failed" && releasedIdSet.has(row.event_id) && row.delivery_attempts >= 2) {
+        if (wasDeliberatelyStopped && releasedIdSet.has(row.event_id)) {
           continue;
         }
-        if (status === "cancelled" && releasedIdSet.has(row.event_id)) {
+        if (row.delivery_attempts >= 2) {
           continue;
         }
         const roomKey = row.room_id ?? "__dm__";
         if (!pendingByRoomKey.has(roomKey)) {
           pendingByRoomKey.set(roomKey, {
             roomId: row.room_id ? BotRoomId.make(row.room_id) : null,
-            source: row.source,
+            isHeartbeat: row.is_heartbeat === 1 && row.room_id === null,
             modelOverrideJson: row.model_override_json,
           });
         }
@@ -3443,8 +3621,7 @@ export const layer = Layer.effect(
           yield* dispatchBotTurn({
             botId: meta.botId,
             roomId: nextRoomId,
-            trigger:
-              nextRow.source === "timer" && nextRoomId === null ? "heartbeat" : "urgent_event",
+            trigger: nextRow.isHeartbeat ? "heartbeat" : "urgent_event",
             ...(decodedOverride !== null ? { modelOverride: decodedOverride } : {}),
             mode: "auto",
           }).pipe(Effect.ignore);
@@ -3468,33 +3645,69 @@ export const layer = Layer.effect(
 
         if (event.payload.settledAt === null) {
           if (assignment.settled_at !== null) {
-            // Reopen: clear settled_at and restore lifetime expiry event if unexpired!
-            const nowMs = DateTime.toEpochMillis(yield* nowDateTime);
+            // Reopen: clear settled_at and restore lifetime expiry event if unexpired,
+            // OR immediately enforce expiration if the deadline already elapsed!
+            const nowDt = yield* nowDateTime;
+            const nowMs = DateTime.toEpochMillis(nowDt);
+            const nowIsoStr = DateTime.formatIso(nowDt);
             const expiresMs = assignment.expires_at
               ? Date.parse(assignment.expires_at)
               : Number.NaN;
             let restoredEventId = assignment.lifetime_event_id;
+            let expiredOnReopen = false;
             if (
               assignment.lifetime_minutes !== null &&
               assignment.expires_at !== null &&
               assignment.expired_at === null &&
-              Number.isFinite(expiresMs) &&
-              expiresMs > nowMs
+              Number.isFinite(expiresMs)
             ) {
-              restoredEventId = yield* scheduleThreadLifetimeEvent({
-                threadId: event.threadId,
-                botId,
-                lifetimeMinutes: assignment.lifetime_minutes,
-                expiresAt: assignment.expires_at,
-                previousEventId: null,
-              });
+              if (expiresMs > nowMs) {
+                restoredEventId = yield* scheduleThreadLifetimeEvent({
+                  threadId: event.threadId,
+                  botId,
+                  lifetimeMinutes: assignment.lifetime_minutes,
+                  expiresAt: assignment.expires_at,
+                  previousEventId: null,
+                });
+              } else {
+                expiredOnReopen = true;
+                restoredEventId = null;
+              }
             }
             yield* sql`
               UPDATE bot_thread_assignments
-              SET settled_at = NULL, lifetime_event_id = ${restoredEventId}
+              SET settled_at = NULL,
+                  lifetime_event_id = ${restoredEventId},
+                  expired_at = ${expiredOnReopen ? nowIsoStr : assignment.expired_at}
               WHERE thread_id = ${event.threadId}
             `.pipe(Effect.ignore);
             yield* notifyListChanged;
+            if (expiredOnReopen) {
+              const shell = yield* threadManagement
+                .getThreadShell(event.threadId)
+                .pipe(Effect.orElseSucceed(() => null));
+              if (shell !== null && shell.activeRunId !== null) {
+                yield* threadManagement
+                  .dispatch({
+                    type: "run.interrupt",
+                    commandId: CommandId.make(yield* makeId("reopen-expired-interrupt")),
+                    threadId: event.threadId,
+                    runId: shell.activeRunId,
+                    reason: "Thread lifetime already expired before reopen",
+                  })
+                  .pipe(Effect.ignore);
+              }
+              yield* pushEvent({
+                botId,
+                roomId: originRoomId,
+                source: "thread_lifecycle",
+                urgency: "when_idle",
+                threadId: event.threadId,
+                projectId: shell?.projectId ?? null,
+                title: `Lifetime expired (${assignment.lifetime_minutes ?? "?"}m): "${shell?.title ?? event.threadId}"`,
+                body: `This thread was reopened after its real-world time limit (${assignment.lifetime_minutes ?? "?"}m) had already elapsed. Extend its lifetime with bot_extend_thread_lifetime or settle it.`,
+              }).pipe(Effect.ignore);
+            }
           }
           return;
         }
@@ -3742,6 +3955,7 @@ export const layer = Layer.effect(
             eventStreamId: event.id,
             dedupeKey: `evt:${event.id}:${listener.id}`,
             retryWakeOnDuplicate: true,
+            isHeartbeat: event.eventType === "timer.heartbeat" && resolvedRoomId === null,
             ...(action.modelOverride === undefined ? {} : { modelOverride: action.modelOverride }),
           }).pipe(Effect.result);
           if (pushed._tag === "Failure") return "retry" as const;
@@ -3750,8 +3964,32 @@ export const layer = Layer.effect(
         }
 
         if (action.kind === "bot_dream") {
-          const reflected = yield* reflectNow({ botId: action.botId }).pipe(Effect.result);
-          return reflected._tag === "Success" ? ("handled" as const) : ("retry" as const);
+          // Run LLM memory dreaming asynchronously in serviceScope so EventBus dispatchPermit
+          // is never blocked across model generation calls.
+          const claimed = yield* Ref.modify(activeReflections, (set) => {
+            if (set.has(action.botId)) return [false, set] as const;
+            const next = new Set(set);
+            next.add(action.botId);
+            return [true, next] as const;
+          });
+          if (!claimed) return "handled" as const;
+          yield* reflectNow({ botId: action.botId }).pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("Bot dreaming reflection failed", {
+                botId: action.botId,
+                message: error.message,
+              }),
+            ),
+            Effect.ensuring(
+              Ref.update(activeReflections, (set) => {
+                const next = new Set(set);
+                next.delete(action.botId);
+                return next;
+              }),
+            ),
+            Effect.forkIn(serviceScope),
+          );
+          return "handled" as const;
         }
 
         if (action.kind === "bot_spawn_thread") {
@@ -3948,6 +4186,106 @@ export const layer = Layer.effect(
         ),
         Effect.forkScoped,
       );
+    }
+
+    // Reconcile any delivered-but-undigested inbox work left over from a prior server process/restart.
+    const strandedRows = yield* sql<{
+      readonly event_id: string;
+      readonly bot_id: string;
+      readonly room_id: string | null;
+      readonly urgency: string;
+      readonly is_heartbeat: number;
+      readonly model_override_json: string | null;
+      readonly delivery_attempts: number;
+    }>`
+      SELECT event_id, bot_id, room_id, urgency, is_heartbeat, model_override_json, delivery_attempts
+      FROM bot_inbox_events
+      WHERE delivered_at IS NOT NULL AND digested_at IS NULL
+      ORDER BY created_at ASC
+    `.pipe(
+      Effect.orElseSucceed(
+        () =>
+          [] as ReadonlyArray<{
+            readonly event_id: string;
+            readonly bot_id: string;
+            readonly room_id: string | null;
+            readonly urgency: string;
+            readonly is_heartbeat: number;
+            readonly model_override_json: string | null;
+            readonly delivery_attempts: number;
+          }>,
+      ),
+    );
+    if (strandedRows.length > 0) {
+      const recoveryTargets = new Map<
+        string,
+        {
+          readonly botId: BotId;
+          readonly roomId: BotRoomId | null;
+          readonly isHeartbeat: boolean;
+          readonly modelOverrideJson: string | null;
+          readonly eventIds: Array<string>;
+          readonly shouldWake: boolean;
+        }
+      >();
+      for (const row of strandedRows) {
+        const botId = BotId.make(row.bot_id);
+        const roomId = row.room_id ? BotRoomId.make(row.room_id) : null;
+        const key = `${botId}\0${roomId ?? "__dm__"}`;
+        const canWake =
+          (row.urgency === "when_idle" || row.urgency === "interrupt") && row.delivery_attempts < 2;
+        const existingTarget = recoveryTargets.get(key);
+        if (existingTarget === undefined) {
+          recoveryTargets.set(key, {
+            botId,
+            roomId,
+            isHeartbeat: row.is_heartbeat === 1 && roomId === null,
+            modelOverrideJson: row.model_override_json,
+            eventIds: [row.event_id],
+            shouldWake: canWake,
+          });
+        } else {
+          existingTarget.eventIds.push(row.event_id);
+        }
+      }
+      for (const target of recoveryTargets.values()) {
+        const sessionThreadId =
+          target.roomId === null
+            ? yield* getBotRow(target.botId).pipe(
+                Effect.map((row) => (row?.dm_thread_id ? ThreadId.make(row.dm_thread_id) : null)),
+                Effect.orElseSucceed(() => null),
+              )
+            : yield* sql<{ readonly provider_thread_id: string }>`
+                SELECT provider_thread_id FROM bot_room_sessions
+                WHERE bot_id = ${target.botId} AND room_id = ${target.roomId}
+              `.pipe(
+                Effect.map((rs) => (rs[0] ? ThreadId.make(rs[0].provider_thread_id) : null)),
+                Effect.orElseSucceed(() => null),
+              );
+        const busy = yield* isBotSessionBusy(sessionThreadId);
+        if (!busy) {
+          yield* sql`
+            UPDATE bot_inbox_events
+            SET delivered_at = NULL
+            WHERE digested_at IS NULL AND ${sql.in("event_id", target.eventIds)}
+          `.pipe(Effect.ignore);
+          if (target.shouldWake) {
+            const decodedOverride =
+              target.modelOverrideJson !== null
+                ? yield* decodeModelSelectionJson(target.modelOverrideJson).pipe(
+                    Effect.orElseSucceed(() => null),
+                  )
+                : null;
+            yield* dispatchBotTurn({
+              botId: target.botId,
+              roomId: target.roomId,
+              trigger: target.isHeartbeat ? "heartbeat" : "urgent_event",
+              ...(decodedOverride !== null ? { modelOverride: decodedOverride } : {}),
+              mode: "auto",
+            }).pipe(Effect.ignore);
+          }
+        }
+      }
     }
 
     // Re-publish bot snapshots whenever event sources or listeners change so presence and heartbeat badges stay live.

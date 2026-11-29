@@ -287,6 +287,7 @@ const handlers = {
           eventType: input.eventType,
           scope: eventScope,
           title: input.title,
+          createdByBotId: botSession?.bot.id ?? null,
           ...(input.payload === undefined ? {} : { payload: input.payload }),
           ...(input.deliverAt === undefined ? {} : { deliverAt: input.deliverAt }),
         })
@@ -477,39 +478,20 @@ const handlers = {
         cancelled = true;
       }
       if (input.eventId !== undefined) {
-        const upcoming =
+        const owner =
           botSession !== null
-            ? yield* eventBus.snapshot({ botId: botSession.bot.id }).pipe(
-                Effect.map((snap) =>
-                  snap.upcomingEvents.filter(
-                    (e) => e.scope.kind === "bot" || e.scope.kind === "channel",
-                  ),
-                ),
-                Effect.mapError((error) => mcpError("orchestration_error", error.message)),
-              )
-            : yield* eventBus
-                .listUpcomingForScope(
-                  { kind: "thread", threadId: threadScope.thread.threadId },
-                  100,
-                )
-                .pipe(Effect.mapError((error) => mcpError("orchestration_error", error.message)));
-        const targetEvent = upcoming.find((e) => e.id === input.eventId);
-        if (!targetEvent) {
-          return yield* mcpError(
-            "invalid_request",
-            "Caller does not own that pending event (or it is not pending).",
-          );
-        }
-        if (targetEvent.eventType === "thread.lifetime_expired") {
-          return yield* mcpError(
-            "invalid_request",
-            "Thread lifetime deadline events cannot be cancelled directly; use bot_extend_thread_lifetime.",
-          );
-        }
+            ? ({ kind: "bot", botId: botSession.bot.id } as const)
+            : ({ kind: "thread", threadId: threadScope.thread.threadId } as const);
         const res = yield* eventBus
-          .cancelEvent({ eventId: input.eventId })
+          .cancelCallerOwnedEvent({ eventId: input.eventId, owner })
           .pipe(Effect.mapError((error) => mcpError("orchestration_error", error.message)));
-        cancelled = cancelled || res.cancelled;
+        if (!res.cancelled) {
+          return yield* mcpError(
+            "invalid_request",
+            "Caller does not own that pending manual event (or it is source-backed, protected, or no longer pending).",
+          );
+        }
+        cancelled = true;
       }
       return { cancelled };
     }),
