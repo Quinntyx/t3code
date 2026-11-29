@@ -385,7 +385,7 @@ function ChannelListenersEditor(props: {
     if (source.scope.kind === "bot") return false;
     if (source.scope.kind === "channel" && source.scope.roomId !== room.id) return false;
     const targets = source.targetBotIds;
-    return !targets || targets.length === 0;
+    return targets === undefined || targets === null;
   });
   const selectedSource = eligibleSources.find((source) => source.id === sourceId) ?? null;
   const defaultPattern = defaultEventPatternForSource(selectedSource);

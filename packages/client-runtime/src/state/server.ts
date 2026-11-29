@@ -1676,6 +1676,10 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:bots:live",
       tag: WS_METHODS.botsSubscribe,
     }),
+    botMessagesList: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:bots:messages:list",
+      tag: WS_METHODS.botsMessagesList,
+    }),
     botMessagesLive: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:server:bots:messages:live",
       tag: WS_METHODS.botsMessagesSubscribe,

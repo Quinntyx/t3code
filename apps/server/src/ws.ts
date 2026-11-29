@@ -2369,6 +2369,7 @@ export const layerWsRpc = (
         [WS_METHODS.botsCategoriesDelete]: (input) => bots.deleteCategory(input),
         [WS_METHODS.botsRoomsUpsert]: (input) => bots.upsertRoom(input),
         [WS_METHODS.botsRoomsDelete]: (input) => bots.deleteRoom(input),
+        [WS_METHODS.botsMessagesList]: (input) => bots.listMessages(input),
         [WS_METHODS.botsMessagesSubscribe]: (input) => bots.subscribeMessages(input),
         [WS_METHODS.botsSendMessage]: (input) => bots.sendMessage(input),
         [WS_METHODS.botsMarkRead]: (input) => bots.markRead(input),

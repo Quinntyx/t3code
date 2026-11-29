@@ -107,7 +107,7 @@ export const EventSource = Schema.Struct({
   enabled: Schema.Boolean,
   scope: EventSourceScope,
   config: EventSourceConfig,
-  /** When non-empty, only these bots (and rooms containing them) may subscribe to or receive events from this source. */
+  /** When non-empty, only these bots (and their assigned worker threads) may subscribe to or receive events from this source. An empty array marks a paused restricted source whose sole target bot was deleted. */
   targetBotIds: Schema.optional(Schema.NullOr(Schema.Array(BotId))),
   webhookUrl: Schema.optional(Schema.NullOr(Schema.String)),
   nextFireAt: Schema.NullOr(IsoDateTime),
@@ -182,6 +182,7 @@ export const EventListenerAction = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("thread_wake"),
     threadId: ThreadId,
+    urgency: Schema.optional(BotNotificationUrgency),
     promptTemplate: Schema.optional(Schema.String.check(Schema.isMaxLength(4_000))),
   }),
   Schema.Struct({

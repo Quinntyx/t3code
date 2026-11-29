@@ -1,16 +1,13 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { shouldShowLoadEarlierControl } from "@t3tools/client-runtime/state/threads";
 import {
-  BotMessageId,
   type Bot,
   type BotChatMessage,
   type BotId,
   type BotRoom,
   type EnvironmentId,
-  type OrchestrationV2TurnItem,
   type ThreadId,
 } from "@t3tools/contracts";
-import { botSentMessageFromToolItem } from "@t3tools/shared/toolOutput";
 import { T, useGT, Var } from "gt-react";
 import {
   ActivityIcon,
@@ -21,7 +18,6 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 
-import { useStableCallback } from "../../hooks/useStableCallback";
 import { cn } from "../../lib/utils";
 import { useHydratedBotMessages } from "../../state/bots";
 import { useThreadHistory, useThreadProjection } from "../../state/entities";
@@ -34,7 +30,11 @@ import { ReadOnlyThreadTimeline } from "../chat/ReadOnlyThreadTimeline";
 import type { TimelineRow, TurnItemSource } from "../chat/timelineRowContext";
 import { Spinner } from "../ui/spinner";
 import { BotBubbledActionCard } from "./BotBubbledActionCard";
-import { botAccentClasses, injectBotMentionLinks } from "./bots.logic";
+import {
+  botAccentClasses,
+  botMentionMarkdownExtensions,
+  selectNextMissingTraceMessageIds,
+} from "./bots.logic";
 
 const NO_ATTACHMENT_URLS = () => new Map<string, string>();
 const ignore = () => {};
@@ -47,26 +47,6 @@ export interface BotThreadTraceViewProps {
   /** Every recorded message for the open DM or channel, in chronological order. */
   readonly messages: ReadonlyArray<BotChatMessage>;
   readonly onOpenBotProfile?: ((botId: BotId) => void) | undefined;
-}
-
-function collectMissingTraceMessageIds(
-  turnItems: ReadonlyArray<OrchestrationV2TurnItem> | undefined,
-  messages: ReadonlyArray<BotChatMessage>,
-): ReadonlyArray<BotMessageId> {
-  if (!turnItems || turnItems.length === 0) return [];
-  const knownIds = new Set<string>(messages.map((msg) => msg.id));
-  const missing = new Set<string>();
-  for (const item of turnItems) {
-    if (item.type !== "dynamic_tool" || item.status !== "completed") continue;
-    const ref = botSentMessageFromToolItem(item);
-    if (ref && !knownIds.has(ref.messageId)) {
-      missing.add(ref.messageId);
-    }
-  }
-  return [...missing]
-    .sort()
-    .slice(0, 200)
-    .map((id) => BotMessageId.make(id));
 }
 
 function roomMemberBots(activeRoom: BotRoom, allBots: ReadonlyArray<Bot>): ReadonlyArray<Bot> {
@@ -144,16 +124,74 @@ export function BotThreadTraceView(props: BotThreadTraceViewProps) {
   const activeRoomId = activeRoom?.id ?? null;
   const botsById = new Map(allBots.map((bot) => [bot.id, bot]));
   const botsByHandle = new Map(allBots.map((bot) => [bot.handle.toLowerCase(), bot]));
+  const mentionExtensions = botMentionMarkdownExtensions(allBots);
 
-  const missingMessageIds = collectMissingTraceMessageIds(thread?.projection.turnItems, messages);
+  const traceBotId = traceBot?.id ?? null;
+  const [hydrationCache, setHydrationCache] = useState<{
+    readonly botId: BotId | null;
+    readonly loaded: ReadonlyMap<string, BotChatMessage>;
+    readonly attempted: ReadonlySet<string>;
+    readonly lastBatchKey: string;
+    readonly lastData: ReadonlyArray<BotChatMessage> | undefined;
+  }>(() => ({
+    botId: null,
+    loaded: new Map(),
+    attempted: new Set(),
+    lastBatchKey: "",
+    lastData: undefined,
+  }));
 
-  const hydratedQuery = useHydratedBotMessages(
-    environmentId,
-    traceBot?.id ?? null,
-    missingMessageIds,
+  const activeLoaded =
+    hydrationCache.botId === traceBotId ? hydrationCache.loaded : new Map<string, BotChatMessage>();
+  const activeAttempted =
+    hydrationCache.botId === traceBotId ? hydrationCache.attempted : new Set<string>();
+
+  const knownMessageIds = new Set<string>();
+  for (const msg of messages) knownMessageIds.add(msg.id);
+  for (const id of activeLoaded.keys()) knownMessageIds.add(id);
+
+  const missingBatchIds = selectNextMissingTraceMessageIds(
+    thread?.projection.turnItems,
+    knownMessageIds,
+    activeAttempted,
+    200,
   );
+  const missingBatchKey = missingBatchIds.join(",");
+
+  const hydratedQuery = useHydratedBotMessages(environmentId, traceBotId, missingBatchIds);
+  const hydratedBatchMessages = hydratedQuery.data?.messages;
+
+  if (
+    traceBotId !== null &&
+    missingBatchIds.length > 0 &&
+    hydratedBatchMessages !== undefined &&
+    (hydrationCache.botId !== traceBotId ||
+      hydrationCache.lastBatchKey !== missingBatchKey ||
+      hydrationCache.lastData !== hydratedBatchMessages)
+  ) {
+    const sameBot = hydrationCache.botId === traceBotId;
+    const nextLoaded = new Map(sameBot ? hydrationCache.loaded : undefined);
+    const nextAttempted = new Set(sameBot ? hydrationCache.attempted : undefined);
+    for (const msg of hydratedBatchMessages) {
+      nextLoaded.set(msg.id, msg);
+    }
+    for (const id of missingBatchIds) {
+      nextAttempted.add(id);
+    }
+    setHydrationCache({
+      botId: traceBotId,
+      loaded: nextLoaded,
+      attempted: nextAttempted,
+      lastBatchKey: missingBatchKey,
+      lastData: hydratedBatchMessages,
+    });
+  }
+
   const messagesById = new Map<string, BotChatMessage>();
-  for (const msg of hydratedQuery.data?.messages ?? []) {
+  for (const [id, msg] of activeLoaded) {
+    messagesById.set(id, msg);
+  }
+  for (const msg of hydratedBatchMessages ?? []) {
     messagesById.set(msg.id, msg);
   }
   for (const msg of messages) {
@@ -178,96 +216,92 @@ export function BotThreadTraceView(props: BotThreadTraceViewProps) {
     );
   };
 
-  const renderSentMessage = useStableCallback(
-    (row: Extract<TimelineRow, { kind: "sent-message" }>) => {
-      const ref = row.botMessage;
-      if (!ref) return null;
-      const persisted = messagesById.get(ref.messageId);
-      const effectiveRoomId = persisted ? persisted.roomId : ref.roomId;
-      const isOtherConversation = effectiveRoomId !== undefined && effectiveRoomId !== activeRoomId;
-      const bubbleText = persisted?.text ?? (row.text.trim().length > 0 ? row.text : null);
-      if (bubbleText !== null) {
-        const senderBot =
-          (persisted?.botId ? botsById.get(persisted.botId) : undefined) ??
-          (ref.botId ? botsById.get(ref.botId as BotId) : undefined) ??
-          traceBot;
-        const accent = senderBot ? botAccentClasses(senderBot.accentColor) : null;
-        return (
-          <div className="flex justify-start gap-2.5 py-0.5">
-            {senderBot ? (
-              <button
-                type="button"
-                aria-label={gt("Open {name}'s profile", { name: senderBot.name })}
-                onClick={() => props.onOpenBotProfile?.(senderBot.id)}
-                className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
-              >
-                {senderBot.avatarEmoji ?? "🤖"}
-              </button>
-            ) : null}
-            <div className="min-w-0 max-w-[85%] rounded-xl border border-border/70 bg-card px-3.5 py-2.5 text-sm text-foreground">
-              <div className="mb-1 flex items-center gap-1.5 text-xs">
-                {senderBot ? (
-                  <button
-                    type="button"
-                    onClick={() => props.onOpenBotProfile?.(senderBot.id)}
-                    className={cn("font-semibold hover:underline", accent?.text)}
-                  >
-                    {senderBot.name}
-                  </button>
-                ) : null}
-                <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0 text-3xs text-muted-foreground">
-                  <SendHorizontalIcon aria-hidden className="size-2.5" />
-                  {isOtherConversation ? (
-                    effectiveRoomId === null ? (
-                      <T>Sent message to DM</T>
-                    ) : (
-                      <T>Sent message to another channel</T>
-                    )
-                  ) : (
-                    <T>Sent to chat</T>
-                  )}
-                </span>
-              </div>
-              <ChatMarkdown
-                text={injectBotMentionLinks(bubbleText, botsByHandle)}
-                cwd={undefined}
-                environmentId={environmentId}
-                renderContextReference={renderBotMention}
-                lineBreaks
-              />
-              {persisted?.actionRef ? (
-                <BotBubbledActionCard
-                  environmentId={environmentId}
-                  actionRef={persisted.actionRef}
-                />
-              ) : null}
-            </div>
-          </div>
-        );
-      }
-
+  const renderSentMessage = (row: Extract<TimelineRow, { kind: "sent-message" }>) => {
+    const ref = row.botMessage;
+    if (!ref) return null;
+    const persisted = messagesById.get(ref.messageId);
+    const effectiveRoomId = persisted ? persisted.roomId : ref.roomId;
+    const isOtherConversation = effectiveRoomId !== undefined && effectiveRoomId !== activeRoomId;
+    const bubbleText = persisted?.text ?? (row.text.trim().length > 0 ? row.text : null);
+    if (bubbleText !== null) {
+      const senderBot =
+        (persisted?.botId ? botsById.get(persisted.botId) : undefined) ??
+        (ref.botId ? botsById.get(ref.botId as BotId) : undefined) ??
+        traceBot;
+      const accent = senderBot ? botAccentClasses(senderBot.accentColor) : null;
       return (
-        <div className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 bg-muted/30 px-2.5 py-1 text-xs text-muted-foreground">
-          <SendHorizontalIcon aria-hidden className="size-3 shrink-0" />
-          {isOtherConversation ? (
-            effectiveRoomId === null ? (
-              <T>Sent message to DM</T>
-            ) : (
-              <T>Sent message to another channel</T>
-            )
-          ) : (
-            <T>Sent to chat</T>
-          )}
+        <div className="flex justify-start gap-2.5 py-0.5">
+          {senderBot ? (
+            <button
+              type="button"
+              aria-label={gt("Open {name}'s profile", { name: senderBot.name })}
+              onClick={() => props.onOpenBotProfile?.(senderBot.id)}
+              className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+            >
+              {senderBot.avatarEmoji ?? "🤖"}
+            </button>
+          ) : null}
+          <div className="min-w-0 max-w-[85%] rounded-xl border border-border/70 bg-card px-3.5 py-2.5 text-sm text-foreground">
+            <div className="mb-1 flex items-center gap-1.5 text-xs">
+              {senderBot ? (
+                <button
+                  type="button"
+                  onClick={() => props.onOpenBotProfile?.(senderBot.id)}
+                  className={cn("font-semibold hover:underline", accent?.text)}
+                >
+                  {senderBot.name}
+                </button>
+              ) : null}
+              <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0 text-3xs text-muted-foreground">
+                <SendHorizontalIcon aria-hidden className="size-2.5" />
+                {isOtherConversation ? (
+                  effectiveRoomId === null ? (
+                    <T>Sent message to DM</T>
+                  ) : (
+                    <T>Sent message to another channel</T>
+                  )
+                ) : (
+                  <T>Sent to chat</T>
+                )}
+              </span>
+            </div>
+            <ChatMarkdown
+              text={bubbleText}
+              cwd={undefined}
+              environmentId={environmentId}
+              extensions={mentionExtensions}
+              renderContextReference={renderBotMention}
+              lineBreaks
+            />
+            {persisted?.actionRef ? (
+              <BotBubbledActionCard environmentId={environmentId} actionRef={persisted.actionRef} />
+            ) : null}
+          </div>
         </div>
       );
-    },
-  );
+    }
 
-  const renderHtmlRender = useStableCallback(() => (
+    return (
+      <div className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 bg-muted/30 px-2.5 py-1 text-xs text-muted-foreground">
+        <SendHorizontalIcon aria-hidden className="size-3 shrink-0" />
+        {isOtherConversation ? (
+          effectiveRoomId === null ? (
+            <T>Sent message to DM</T>
+          ) : (
+            <T>Sent message to another channel</T>
+          )
+        ) : (
+          <T>Sent to chat</T>
+        )}
+      </div>
+    );
+  };
+
+  const renderHtmlRender = () => (
     <p className="chat-content-lane text-xs text-muted-foreground">
       <T>Open the bot's thread to see this visual.</T>
     </p>
-  ));
+  );
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -357,6 +391,7 @@ function RecordedTraceFallback(props: {
   const { traceBot, messages, allBots } = props;
   const gt = useGT();
   const botsByHandle = new Map(allBots.map((bot) => [bot.handle.toLowerCase(), bot]));
+  const mentionExtensions = botMentionMarkdownExtensions(allBots);
   const accent = botAccentClasses(traceBot.accentColor);
   const renderBotMention = (ref: ChatMarkdownContextReference) => {
     if (ref.kind !== "bot-mention") return <span>{ref.label}</span>;
@@ -447,10 +482,11 @@ function RecordedTraceFallback(props: {
                       </span>
                     </div>
                     <ChatMarkdown
-                      text={injectBotMentionLinks(message.text, botsByHandle)}
+                      text={message.text}
                       cwd={undefined}
                       environmentId={props.environmentId}
                       className="text-muted-foreground"
+                      extensions={mentionExtensions}
                       renderContextReference={renderBotMention}
                       lineBreaks
                     />
@@ -476,9 +512,10 @@ function RecordedTraceFallback(props: {
                     </span>
                   </div>
                   <ChatMarkdown
-                    text={injectBotMentionLinks(message.text, botsByHandle)}
+                    text={message.text}
                     cwd={undefined}
                     environmentId={props.environmentId}
+                    extensions={mentionExtensions}
                     renderContextReference={renderBotMention}
                     lineBreaks
                   />

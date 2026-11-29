@@ -1875,24 +1875,24 @@ export const layer = Layer.effect(
         const missingIds = extraIds.filter((id) => !existingIds.has(id));
         if (missingIds.length > 0) {
           const hydrated =
-            input.botId !== undefined
+            input.roomId !== undefined
               ? yield* sql<BotMessageRow>`
                   SELECT message_id, bot_id, room_id, role, visibility, kind, text, run_id, thread_id, action_ref_json, created_at
                   FROM bot_messages
-                  WHERE bot_id = ${input.botId} AND ${sql.in("message_id", missingIds)}
+                  WHERE room_id = ${input.roomId} AND ${sql.in("message_id", missingIds)}
+                  ORDER BY created_at ASC, rowid ASC
+                `.pipe(
+                  Effect.mapError(mapUnknownBotError("Could not hydrate channel trace messages.")),
+                )
+              : yield* sql<BotMessageRow>`
+                  SELECT message_id, bot_id, room_id, role, visibility, kind, text, run_id, thread_id, action_ref_json, created_at
+                  FROM bot_messages
+                  WHERE bot_id = ${input.botId!} AND ${sql.in("message_id", missingIds)}
                   ORDER BY created_at ASC, rowid ASC
                 `.pipe(
                   Effect.mapError(
                     mapUnknownBotError("Could not hydrate bot trace messages.", input.botId),
                   ),
-                )
-              : yield* sql<BotMessageRow>`
-                  SELECT message_id, bot_id, room_id, role, visibility, kind, text, run_id, thread_id, action_ref_json, created_at
-                  FROM bot_messages
-                  WHERE room_id = ${input.roomId!} AND ${sql.in("message_id", missingIds)}
-                  ORDER BY created_at ASC, rowid ASC
-                `.pipe(
-                  Effect.mapError(mapUnknownBotError("Could not hydrate channel trace messages.")),
                 );
           if (hydrated.length > 0) {
             rows = [...hydrated, ...rows].sort((a, b) =>
@@ -4368,7 +4368,7 @@ export const layer = Layer.effect(
             .getThreadShell(action.threadId)
             .pipe(Effect.orElseSucceed(() => null));
           if (shell === null || shell.deletedAt !== null) return "ignored" as const;
-          const urgency = event.urgency ?? "when_idle";
+          const urgency = event.urgency ?? action.urgency ?? "when_idle";
           if (urgency === "silent") {
             return "ignored" as const;
           }

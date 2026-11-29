@@ -780,6 +780,7 @@ export const WS_METHODS = {
   botsCategoriesDelete: "bots.categories.delete",
   botsRoomsUpsert: "bots.rooms.upsert",
   botsRoomsDelete: "bots.rooms.delete",
+  botsMessagesList: "bots.messages.list",
   botsMessagesSubscribe: "bots.messages.subscribe",
   botsSendMessage: "bots.sendMessage",
   botsMarkRead: "bots.markRead",
@@ -2762,6 +2763,12 @@ const WsBotsRoomsDeleteRpc = Rpc.make(WS_METHODS.botsRoomsDelete, {
   error: Schema.Union([BotError, EnvironmentAuthorizationError]),
 });
 
+const WsBotsMessagesListRpc = Rpc.make(WS_METHODS.botsMessagesList, {
+  payload: BotMessagesSubscribeInput,
+  success: BotMessagesResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
 const WsBotsMessagesSubscribeRpc = Rpc.make(WS_METHODS.botsMessagesSubscribe, {
   payload: BotMessagesSubscribeInput,
   success: BotMessagesResult,
@@ -3032,6 +3039,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsBotsCategoriesDeleteRpc,
   WsBotsRoomsUpsertRpc,
   WsBotsRoomsDeleteRpc,
+  WsBotsMessagesListRpc,
   WsBotsMessagesSubscribeRpc,
   WsBotsSendMessageRpc,
   WsBotsMarkReadRpc,

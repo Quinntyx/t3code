@@ -367,6 +367,7 @@ const handlers = {
           action: {
             kind: "thread_wake",
             threadId: threadScope.thread.threadId,
+            ...(input.urgency === undefined ? {} : { urgency: input.urgency }),
             ...(input.promptTemplate === undefined ? {} : { promptTemplate: input.promptTemplate }),
           },
           runtimeModeCeiling: callerThread.thread.runtimeMode,

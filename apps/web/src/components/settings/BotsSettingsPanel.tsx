@@ -21,6 +21,7 @@ import {
   CheckIcon,
   CopyIcon,
   ExternalLinkIcon,
+  GitBranchIcon,
   InfoIcon,
   PauseIcon,
   PencilIcon,
@@ -75,12 +76,19 @@ const DEFAULT_SOURCE_EVENT_TYPES: Readonly<Record<NewSourceKind, string>> = {
 
 const BUILTIN_DEFAULT_EVENT_TYPES = new Set<string>(Object.values(DEFAULT_SOURCE_EVENT_TYPES));
 
-const SOURCE_TILE_CLASSNAME: Readonly<Record<NewSourceKind, string>> = {
+const SOURCE_TILE_CLASSNAME: Readonly<Record<EventSourceConfig["kind"], string>> = {
   timer_interval: "border-sky-500/25 bg-sky-500/12 text-sky-600 dark:text-sky-300",
   timer_fixed_time: "border-violet-500/25 bg-violet-500/12 text-violet-600 dark:text-violet-300",
   webhook: "border-emerald-500/25 bg-emerald-500/12 text-emerald-600 dark:text-emerald-300",
   mcp_push: "border-amber-500/25 bg-amber-500/12 text-amber-600 dark:text-amber-300",
+  thread: "border-teal-500/25 bg-teal-500/12 text-teal-600 dark:text-teal-300",
 };
+
+const WEEKDAY_FORMATTER = new Intl.DateTimeFormat(undefined, { weekday: "short", timeZone: "UTC" });
+const WEEKDAY_LABELS: ReadonlyArray<string> = Array.from({ length: 7 }, (_, day) =>
+  // 2023-01-01 is a Sunday (day 0).
+  WEEKDAY_FORMATTER.format(new Date(Date.UTC(2023, 0, 1 + day))),
+);
 
 const DATE_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
@@ -131,7 +139,7 @@ function BotAvatar({ bot }: { readonly bot: Bot }) {
   );
 }
 
-function SourceKindTile({ kind }: { readonly kind: NewSourceKind }) {
+function SourceKindTile({ kind }: { readonly kind: EventSourceConfig["kind"] }) {
   const Icon =
     kind === "timer_interval"
       ? TimerIcon
@@ -139,7 +147,9 @@ function SourceKindTile({ kind }: { readonly kind: NewSourceKind }) {
         ? CalendarClockIcon
         : kind === "webhook"
           ? WebhookIcon
-          : PlugIcon;
+          : kind === "thread"
+            ? GitBranchIcon
+            : PlugIcon;
   return (
     <span
       aria-hidden
@@ -153,7 +163,7 @@ function SourceKindTile({ kind }: { readonly kind: NewSourceKind }) {
   );
 }
 
-function SourceSchedulePill({ source }: { readonly source: ConfigurableSource }) {
+function SourceSchedulePill({ source }: { readonly source: EventSource }) {
   const gt = useGT();
   const { config } = source;
   if (config.kind === "timer_interval") {
@@ -179,13 +189,22 @@ function SourceSchedulePill({ source }: { readonly source: ConfigurableSource })
     );
   }
   if (config.kind === "timer_fixed_time") {
-    const weekdays = config.weekdays ?? [];
+    const weekdays = [...new Set(config.weekdays ?? [])]
+      .filter((day) => day >= 0 && day <= 6)
+      .sort();
     const businessWeek = weekdays.length === 5 && weekdays.every((day) => day >= 1 && day <= 5);
+    const label =
+      weekdays.length === 0 || weekdays.length === 7
+        ? gt("Daily at {time}", { time: config.timeOfDay })
+        : businessWeek
+          ? gt("Weekdays at {time}", { time: config.timeOfDay })
+          : gt("{days} at {time}", {
+              days: weekdays.map((day) => WEEKDAY_LABELS[day] ?? String(day)).join(", "),
+              time: config.timeOfDay,
+            });
     return (
       <Badge size="sm" variant="outline">
-        {businessWeek
-          ? gt("Weekdays at {time}", { time: config.timeOfDay })
-          : gt("Daily at {time}", { time: config.timeOfDay })}
+        {label}
       </Badge>
     );
   }
@@ -193,6 +212,13 @@ function SourceSchedulePill({ source }: { readonly source: ConfigurableSource })
     return (
       <Badge size="sm" variant="outline">
         <T>Webhook</T>
+      </Badge>
+    );
+  }
+  if (config.kind === "thread") {
+    return (
+      <Badge size="sm" variant="outline">
+        <T>Worker thread</T>
       </Badge>
     );
   }
@@ -208,13 +234,20 @@ function SourceAudiencePill({
   bots,
   rooms,
 }: {
-  readonly source: ConfigurableSource;
+  readonly source: EventSource;
   readonly bots: readonly Bot[];
   readonly rooms: readonly BotRoom[];
 }) {
-  const targetBotIds = source.targetBotIds ?? [];
+  const targetBotIds = source.targetBotIds;
   const scope = source.scope;
-  if (targetBotIds.length === 0) {
+  if (Array.isArray(targetBotIds) && targetBotIds.length === 0) {
+    return (
+      <Badge size="sm" variant="warning">
+        <T>No recipients</T>
+      </Badge>
+    );
+  }
+  if (!targetBotIds || targetBotIds.length === 0) {
     if (scope.kind === "bot") {
       const bot = bots.find((candidate) => candidate.id === scope.botId);
       return (
@@ -262,7 +295,7 @@ function SourceDetailsTooltip({
   bots,
   rooms,
 }: {
-  readonly source: ConfigurableSource;
+  readonly source: EventSource;
   readonly bots: readonly Bot[];
   readonly rooms: ReadonlyArray<{ readonly id: BotRoomId; readonly slug: string }>;
 }) {
@@ -277,7 +310,9 @@ function SourceDetailsTooltip({
   const eventType =
     config.kind === "mcp_push"
       ? (config.eventType ?? config.methodPattern)
-      : (config.eventType ?? gt("Built-in default"));
+      : config.kind === "thread"
+        ? "thread.*"
+        : (config.eventType ?? gt("Built-in default"));
   return (
     <Tooltip>
       <TooltipTrigger
@@ -361,6 +396,7 @@ export function BotsSettingsPanel(target: {
   const visibleSources = sources.filter(
     (source): source is ConfigurableSource => source.config.kind !== "thread",
   );
+  const threadSources = sources.filter((source) => source.config.kind === "thread");
   const editingSource = editingSourceId
     ? (visibleSources.find((source) => source.id === editingSourceId) ?? null)
     : null;
@@ -416,7 +452,7 @@ export function BotsSettingsPanel(target: {
     setSourceMcpMethod(config.kind === "mcp_push" ? config.methodPattern : "notifications/*");
     setSourceScopeValue(scopeToValue(source.scope));
     setSourceTargetBotIds(source.targetBotIds ?? []);
-    setSourceAudienceMode((source.targetBotIds ?? []).length > 0 ? "specific" : "all");
+    setSourceAudienceMode(Array.isArray(source.targetBotIds) ? "specific" : "all");
     setSourceDialogOpen(true);
   };
 
@@ -622,7 +658,7 @@ export function BotsSettingsPanel(target: {
               title={
                 <span className="flex min-w-0 items-center gap-2.5">
                   <BotAvatar bot={bot} />
-                  <span className="truncate font-semibold">{bot.name}</span>
+                  <span className="truncate">{bot.name}</span>
                   <span className="shrink-0 rounded-full bg-muted/60 px-1.5 py-0.5 text-2xs leading-none font-normal text-muted-foreground">
                     @{bot.handle}
                   </span>
@@ -722,7 +758,7 @@ export function BotsSettingsPanel(target: {
           </T>
         </p>
 
-        {visibleSources.length === 0 ? (
+        {visibleSources.length === 0 && threadSources.length === 0 ? (
           <SettingsRow
             title={gt("No event sources configured")}
             description={gt(
@@ -730,148 +766,226 @@ export function BotsSettingsPanel(target: {
             )}
           />
         ) : (
-          visibleSources.map((source) => {
-            const copyableWebhookUrl = source.webhookUrl ?? revealedWebhookUrls[source.id] ?? null;
-            return (
-              <SettingsRow
-                key={source.id}
-                title={
-                  <span className="flex min-w-0 items-center gap-2.5">
-                    <SourceKindTile kind={source.config.kind} />
-                    <span className="truncate font-semibold">{source.name}</span>
-                    {source.enabled ? null : (
-                      <Badge size="sm" variant="warning">
-                        <T>Paused</T>
-                      </Badge>
-                    )}
-                  </span>
-                }
-                description={
-                  <span className="flex flex-wrap items-center gap-1.5">
-                    <SourceSchedulePill source={source} />
-                    <SourceAudiencePill source={source} bots={bots} rooms={rooms} />
-                  </span>
-                }
-                control={
-                  <div className="flex items-center gap-1">
-                    {copyableWebhookUrl ? (
+          <>
+            {visibleSources.map((source) => {
+              const copyableWebhookUrl =
+                source.webhookUrl ?? revealedWebhookUrls[source.id] ?? null;
+              const isOrphanedAudience =
+                Array.isArray(source.targetBotIds) && source.targetBotIds.length === 0;
+              return (
+                <SettingsRow
+                  key={source.id}
+                  title={
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <SourceKindTile kind={source.config.kind} />
+                      <span className="truncate">{source.name}</span>
+                      {source.enabled ? null : (
+                        <Badge size="sm" variant="warning">
+                          <T>Paused</T>
+                        </Badge>
+                      )}
+                    </span>
+                  }
+                  description={
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      <SourceSchedulePill source={source} />
+                      <SourceAudiencePill source={source} bots={bots} rooms={rooms} />
+                    </span>
+                  }
+                  control={
+                    <div className="flex items-center gap-1">
+                      {copyableWebhookUrl ? (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(
+                              resolveAbsoluteWebhookUrl(copyableWebhookUrl, environmentHttpBaseUrl),
+                            );
+                            toastManager.add(
+                              stackedThreadToast({
+                                type: "success",
+                                title: gt("Webhook URL copied"),
+                              }),
+                            );
+                          }}
+                        >
+                          <CopyIcon className="mr-1 size-3" />
+                          <T>Copy URL</T>
+                        </Button>
+                      ) : null}
+                      {source.config.kind === "webhook" ? (
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          disabled={busy || !activeEnvironmentId || !canManageEvents}
+                          aria-label={gt("Rotate webhook token")}
+                          onClick={() =>
+                            activeEnvironmentId &&
+                            void runAction(
+                              gt("Could not rotate token"),
+                              () =>
+                                rotateWebhook({
+                                  environmentId: activeEnvironmentId,
+                                  input: { sourceId: source.id },
+                                }),
+                              (res) => {
+                                if (res.webhookUrl) {
+                                  const url = resolveAbsoluteWebhookUrl(
+                                    res.webhookUrl,
+                                    environmentHttpBaseUrl,
+                                  );
+                                  setRevealedWebhookUrls((prev) => ({
+                                    ...prev,
+                                    [res.source.id]: url,
+                                  }));
+                                  void navigator.clipboard?.writeText(url);
+                                }
+                                toastManager.add(
+                                  stackedThreadToast({
+                                    type: "success",
+                                    title: gt("Webhook token rotated and copied"),
+                                  }),
+                                );
+                              },
+                            )
+                          }
+                        >
+                          <RefreshCwIcon className="size-3" />
+                        </Button>
+                      ) : null}
                       <Button
                         type="button"
-                        size="xs"
-                        variant="outline"
-                        onClick={() => {
-                          void navigator.clipboard?.writeText(
-                            resolveAbsoluteWebhookUrl(copyableWebhookUrl, environmentHttpBaseUrl),
-                          );
-                          toastManager.add(
-                            stackedThreadToast({
-                              type: "success",
-                              title: gt("Webhook URL copied"),
+                        size="icon-xs"
+                        variant="ghost"
+                        disabled={
+                          busy ||
+                          !activeEnvironmentId ||
+                          !canManageEvents ||
+                          (!source.enabled && isOrphanedAudience)
+                        }
+                        aria-label={source.enabled ? gt("Pause source") : gt("Resume source")}
+                        onClick={() =>
+                          activeEnvironmentId &&
+                          void runAction(gt("Could not toggle source"), () =>
+                            setSourceEnabled({
+                              environmentId: activeEnvironmentId,
+                              input: { sourceId: source.id, enabled: !source.enabled },
                             }),
-                          );
-                        }}
+                          )
+                        }
                       >
-                        <CopyIcon className="mr-1 size-3" />
-                        <T>Copy URL</T>
+                        {source.enabled ? (
+                          <PauseIcon className="size-3" />
+                        ) : (
+                          <PlayIcon className="size-3" />
+                        )}
                       </Button>
-                    ) : null}
-                    {source.config.kind === "webhook" ? (
+                      <SourceDetailsTooltip source={source} bots={bots} rooms={rooms} />
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="ghost"
+                        disabled={!activeEnvironmentId || !canManageEvents}
+                        aria-label={gt("Edit {name}", { name: source.name })}
+                        onClick={() => openSourceDialog(source)}
+                      >
+                        <PencilIcon className="size-3" />
+                      </Button>
                       <Button
                         type="button"
                         size="icon-xs"
                         variant="ghost"
                         disabled={busy || !activeEnvironmentId || !canManageEvents}
-                        aria-label={gt("Rotate webhook token")}
+                        aria-label={gt("Delete source")}
                         onClick={() =>
                           activeEnvironmentId &&
-                          void runAction(
-                            gt("Could not rotate token"),
-                            () =>
-                              rotateWebhook({
-                                environmentId: activeEnvironmentId,
-                                input: { sourceId: source.id },
-                              }),
-                            (res) => {
-                              if (res.webhookUrl) {
-                                const url = resolveAbsoluteWebhookUrl(
-                                  res.webhookUrl,
-                                  environmentHttpBaseUrl,
-                                );
-                                setRevealedWebhookUrls((prev) => ({
-                                  ...prev,
-                                  [res.source.id]: url,
-                                }));
-                                void navigator.clipboard?.writeText(url);
-                              }
-                              toastManager.add(
-                                stackedThreadToast({
-                                  type: "success",
-                                  title: gt("Webhook token rotated and copied"),
-                                }),
-                              );
-                            },
+                          void runAction(gt("Could not delete source"), () =>
+                            deleteSource({
+                              environmentId: activeEnvironmentId,
+                              input: { sourceId: source.id },
+                            }),
                           )
                         }
                       >
-                        <RefreshCwIcon className="size-3" />
+                        <Trash2Icon className="size-3" />
                       </Button>
-                    ) : null}
-                    <Button
-                      type="button"
-                      size="icon-xs"
-                      variant="ghost"
-                      disabled={busy || !activeEnvironmentId || !canManageEvents}
-                      aria-label={source.enabled ? gt("Pause source") : gt("Resume source")}
-                      onClick={() =>
-                        activeEnvironmentId &&
-                        void runAction(gt("Could not toggle source"), () =>
-                          setSourceEnabled({
-                            environmentId: activeEnvironmentId,
-                            input: { sourceId: source.id, enabled: !source.enabled },
-                          }),
-                        )
-                      }
-                    >
-                      {source.enabled ? (
-                        <PauseIcon className="size-3" />
-                      ) : (
-                        <PlayIcon className="size-3" />
+                    </div>
+                  }
+                />
+              );
+            })}
+            {threadSources.map((source) => {
+              const threadId = source.config.kind === "thread" ? source.config.threadId : null;
+              return (
+                <SettingsRow
+                  key={source.id}
+                  title={
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <SourceKindTile kind={source.config.kind} />
+                      <span className="truncate">{source.name}</span>
+                      {source.enabled ? null : (
+                        <Badge size="sm" variant="warning">
+                          <T>Paused</T>
+                        </Badge>
                       )}
-                    </Button>
-                    <SourceDetailsTooltip source={source} bots={bots} rooms={rooms} />
-                    <Button
-                      type="button"
-                      size="icon-xs"
-                      variant="ghost"
-                      disabled={!activeEnvironmentId || !canManageEvents}
-                      aria-label={gt("Edit {name}", { name: source.name })}
-                      onClick={() => openSourceDialog(source)}
-                    >
-                      <PencilIcon className="size-3" />
-                    </Button>
-                    <Button
-                      type="button"
-                      size="icon-xs"
-                      variant="ghost"
-                      disabled={busy || !activeEnvironmentId || !canManageEvents}
-                      aria-label={gt("Delete source")}
-                      onClick={() =>
-                        activeEnvironmentId &&
-                        void runAction(gt("Could not delete source"), () =>
-                          deleteSource({
-                            environmentId: activeEnvironmentId,
-                            input: { sourceId: source.id },
-                          }),
-                        )
-                      }
-                    >
-                      <Trash2Icon className="size-3" />
-                    </Button>
-                  </div>
-                }
-              />
-            );
-          })
+                    </span>
+                  }
+                  description={
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      <SourceSchedulePill source={source} />
+                      <SourceAudiencePill source={source} bots={bots} rooms={rooms} />
+                    </span>
+                  }
+                  control={
+                    <div className="flex items-center gap-1">
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="ghost"
+                        disabled={busy || !activeEnvironmentId || !canManageEvents}
+                        aria-label={source.enabled ? gt("Pause source") : gt("Resume source")}
+                        onClick={() =>
+                          activeEnvironmentId &&
+                          void runAction(gt("Could not toggle source"), () =>
+                            setSourceEnabled({
+                              environmentId: activeEnvironmentId,
+                              input: { sourceId: source.id, enabled: !source.enabled },
+                            }),
+                          )
+                        }
+                      >
+                        {source.enabled ? (
+                          <PauseIcon className="size-3" />
+                        ) : (
+                          <PlayIcon className="size-3" />
+                        )}
+                      </Button>
+                      <SourceDetailsTooltip source={source} bots={bots} rooms={rooms} />
+                      {threadId && activeEnvironmentId ? (
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label={gt("Open worker thread")}
+                          onClick={() => {
+                            void navigate({
+                              to: "/$environmentId/$threadId",
+                              params: { environmentId: activeEnvironmentId, threadId },
+                            });
+                          }}
+                        >
+                          <ExternalLinkIcon className="size-3" />
+                        </Button>
+                      ) : null}
+                    </div>
+                  }
+                />
+              );
+            })}
+          </>
         )}
       </SettingsSection>
 

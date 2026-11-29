@@ -311,7 +311,7 @@ const EventEmitTool = Tool.make("event_emit", {
 
 const EventListenTool = Tool.make("event_listen", {
   description:
-    "Register a filter-based listener for this thread or bot. Threads can only listen to their own thread-local scope or global events (structurally isolated from other threads). Defaults `once: true` for threads.",
+    "Register a filter-based event listener for this thread or bot. Threads may listen to self or global scopes (`once: true` by default).",
   parameters: Schema.Struct({
     name: TrimmedNonEmptyString.check(Schema.isMaxLength(100)),
     scopeKind: Schema.Literals(["self", "global", "channel"]),

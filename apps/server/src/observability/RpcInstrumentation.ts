@@ -137,6 +137,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.botsCategoriesDelete]: "bots",
   [WS_METHODS.botsRoomsUpsert]: "bots",
   [WS_METHODS.botsRoomsDelete]: "bots",
+  [WS_METHODS.botsMessagesList]: "bots",
   [WS_METHODS.botsMessagesSubscribe]: "bots",
   [WS_METHODS.botsSendMessage]: "bots",
   [WS_METHODS.botsMarkRead]: "bots",

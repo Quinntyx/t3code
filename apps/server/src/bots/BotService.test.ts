@@ -691,6 +691,41 @@ it.effect(
       );
       expect(wakeSends.slice(sendsBeforeSignal).map((d) => d.mode)).toEqual(["queue", "steer"]);
 
+      // thread_wake listener-level default urgency applies when event omits urgency (silent stays quiet, interrupt steers).
+      yield* bus.upsertListener({
+        name: "Silent default thread listener",
+        owner: { kind: "thread", threadId: wakeThread },
+        scope: { kind: "global" },
+        eventTypePattern: "default_silent.*",
+        once: false,
+        action: { kind: "thread_wake", threadId: wakeThread, urgency: "silent" },
+      });
+      yield* bus.upsertListener({
+        name: "Interrupt default thread listener",
+        owner: { kind: "thread", threadId: wakeThread },
+        scope: { kind: "global" },
+        eventTypePattern: "default_interrupt.*",
+        once: false,
+        action: { kind: "thread_wake", threadId: wakeThread, urgency: "interrupt" },
+      });
+      const sendsBeforeDefaults = (yield* Ref.get(dispatchedRef)).filter(
+        (d) => d.kind === "send" && d.threadId === wakeThread,
+      ).length;
+      yield* bus.emit({
+        eventType: "default_silent.ping",
+        scope: { kind: "global" },
+        title: "No urgency -> uses listener silent default",
+      });
+      yield* bus.emit({
+        eventType: "default_interrupt.ping",
+        scope: { kind: "global" },
+        title: "No urgency -> uses listener interrupt default",
+      });
+      const defaultSends = (yield* Ref.get(dispatchedRef))
+        .filter((d) => d.kind === "send" && d.threadId === wakeThread)
+        .slice(sendsBeforeDefaults);
+      expect(defaultSends.map((d) => d.mode)).toEqual(["steer"]);
+
       // Pre-upgrade bot with thread_listener_seeded=0 gets seeded on first worker notify without needing assignThread.
       const legacyBotId = BotId.make("bot:legacy-upgrade");
       const legacyThreadId = ThreadId.make("thread:legacy-worker");

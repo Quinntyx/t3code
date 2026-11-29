@@ -7,12 +7,16 @@ import {
   type BotCategory,
   type BotChatMessage,
   type BotRoom,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
+import type { Element, Root } from "hast";
 import { describe, expect, it } from "vite-plus/test";
 
 import { m } from "../../i18n/messages";
+import { wordsHast } from "../../markdown/wordsHast";
 import {
   botAccentClasses,
+  botMentionMarkdownExtensions,
   defaultEventPatternForSource,
   deriveBotInlineStatus,
   detectActiveMentionQuery,
@@ -20,10 +24,10 @@ import {
   formatBotLifetimeDisplay,
   formatContextReleaseCountdown,
   groupBotsAndRoomsByCategory,
-  injectBotMentionLinks,
   insertMentionHandle,
   parseNowMinuteMs,
   resolveBotPresenceStatus,
+  selectNextMissingTraceMessageIds,
 } from "./bots.logic";
 
 const makeBot = (overrides: Partial<Bot> = {}): Bot => ({
@@ -239,40 +243,81 @@ describe("bots.logic", () => {
     }
   });
 
-  it("links known @handles and leaves code, links, and emails alone", () => {
-    const botsByHandle = new Map([
-      ["ops", { handle: "Ops" }],
-      ["review", { handle: "review" }],
-    ]);
-    const inject = (text: string) => injectBotMentionLinks(text, botsByHandle);
+  it("autolinks known @handles in parsed Markdown text nodes without touching code, URLs, or links", () => {
+    const collectLinkHrefs = (node: Root | Element): string[] => {
+      const hrefs: string[] = [];
+      for (const child of node.children) {
+        if (child.type !== "element") continue;
+        if (child.tagName === "a" && typeof child.properties.href === "string") {
+          hrefs.push(child.properties.href);
+        }
+        hrefs.push(...collectLinkHrefs(child));
+      }
+      return hrefs;
+    };
+    const extensions = botMentionMarkdownExtensions([{ handle: "Ops" }, { handle: "review" }]);
+    const mentionHrefs = (md: string) =>
+      collectLinkHrefs(
+        wordsHast(md, {
+          math: false,
+          breaks: true,
+          escapeHtml: false,
+          insights: false,
+          extensions,
+        }),
+      );
 
-    expect(inject("hey @ops can you look")).toBe(
-      "hey [@Ops](t3-context://v1/bot-mention/Ops) can you look",
-    );
-    expect(inject("please **@ops** and *@review* check")).toBe(
-      "please **[@Ops](t3-context://v1/bot-mention/Ops)** and *[@review](t3-context://v1/bot-mention/review)* check",
-    );
-    expect(inject("@ops, ping (@review)!")).toBe(
-      "[@Ops](t3-context://v1/bot-mention/Ops), ping ([@review](t3-context://v1/bot-mention/review))!",
-    );
-    expect(inject("mail me at dev@ops.co")).toBe("mail me at dev@ops.co");
-    expect(inject("ping @unknown")).toBe("ping @unknown");
-    expect(inject("```\n@ops\n```")).toBe("```\n@ops\n```");
-    expect(inject("~~~\n@ops\n~~~")).toBe("~~~\n@ops\n~~~");
-    expect(inject("intro\n\n    @ops\n    const x = 1;")).toBe(
-      "intro\n\n    @ops\n    const x = 1;",
-    );
-    expect(inject("run `@ops` now")).toBe("run `@ops` now");
-    expect(inject("run ``use `@ops` here`` now")).toBe("run ``use `@ops` here`` now");
-    expect(inject("run `line 1\n@ops\nline 2` now")).toBe("run `line 1\n@ops\nline 2` now");
-    expect(inject("[docs](https://example.com/@ops)")).toBe("[docs](https://example.com/@ops)");
-    expect(inject("[see @ops status](https://example.com)")).toBe(
-      "[see @ops status](https://example.com)",
-    );
-    expect(inject("[@Ops](t3-context://v1/bot-mention/Ops) hi")).toBe(
-      "[@Ops](t3-context://v1/bot-mention/Ops) hi",
-    );
-    expect(injectBotMentionLinks("@ops", new Map())).toBe("@ops");
+    expect(mentionHrefs("hey @ops can you look")).toEqual(["t3-context://v1/bot-mention/Ops"]);
+    expect(mentionHrefs("please **@ops** and *@review* check")).toEqual([
+      "t3-context://v1/bot-mention/Ops",
+      "t3-context://v1/bot-mention/review",
+    ]);
+    expect(mentionHrefs("@ops, ping (@review)!")).toEqual([
+      "t3-context://v1/bot-mention/Ops",
+      "t3-context://v1/bot-mention/review",
+    ]);
+    expect(mentionHrefs("mail me at dev@ops.co and ping @unknown")).toEqual(["mailto:dev@ops.co"]);
+    expect(mentionHrefs("```\n@ops\n```")).toEqual([]);
+    expect(mentionHrefs("~~~\n@ops\n~~~")).toEqual([]);
+    expect(mentionHrefs("> ~~~\n> @ops\n> ~~~")).toEqual([]);
+    expect(mentionHrefs("- ~~~\n  @ops\n  ~~~")).toEqual([]);
+    expect(mentionHrefs("intro\n\n    @ops\n    const x = 1;")).toEqual([]);
+    expect(mentionHrefs("run `@ops` and ``use `@ops` here`` now")).toEqual([]);
+    expect(mentionHrefs("[docs](https://example.com/@ops)")).toEqual(["https://example.com/@ops"]);
+    expect(mentionHrefs("[see @ops status](https://example.com)")).toEqual(["https://example.com"]);
+    expect(mentionHrefs("[@ops][profile]\n\n[profile]: https://example.com/profile")).toEqual([
+      "https://example.com/profile",
+    ]);
+    expect(mentionHrefs("https://example.com/?@ops")).toEqual(["https://example.com/?@ops"]);
+    expect(botMentionMarkdownExtensions([])).toEqual({});
+  });
+
+  it("advances missing trace message hydration across bounded batches past 200 items", () => {
+    const turnItems: OrchestrationV2TurnItem[] = Array.from({ length: 205 }, (_, i) => ({
+      itemId: `item:${i}` as never,
+      runId: "run:1" as never,
+      type: "dynamic_tool",
+      status: "completed",
+      toolName: "t3-code/send_bot_message",
+      input: { message: `msg ${i}` },
+      output: { messageId: `bmsg:${String(i).padStart(3, "0")}` },
+      createdAt: "2026-11-29T00:00:00.000Z",
+      updatedAt: "2026-11-29T00:00:00.000Z",
+    })) as unknown as OrchestrationV2TurnItem[];
+
+    const known = new Set<string>(["bmsg:000"]);
+    const attempted = new Set<string>();
+    const batch1 = selectNextMissingTraceMessageIds(turnItems, known, attempted, 200);
+    expect(batch1).toHaveLength(200);
+    expect(batch1[0]).toBe("bmsg:001");
+    expect(batch1[199]).toBe("bmsg:200");
+
+    for (const id of batch1) attempted.add(id);
+    const batch2 = selectNextMissingTraceMessageIds(turnItems, known, attempted, 200);
+    expect(batch2).toEqual(["bmsg:201", "bmsg:202", "bmsg:203", "bmsg:204"]);
+
+    for (const id of batch2) attempted.add(id);
+    expect(selectNextMissingTraceMessageIds(turnItems, known, attempted, 200)).toEqual([]);
   });
 
   it("derives default listener event patterns that match what each event source emits", () => {
@@ -344,12 +389,12 @@ describe("bots.logic", () => {
       tone: "attention",
     });
     expect(derive({ presence: "working", activeThreadCount: 2 })).toEqual({
-      label: "Working · 2 active",
+      label: "Working · 2 open",
       tone: "working",
     });
     expect(derive({ presence: "working" })).toEqual({ label: "Working", tone: "working" });
     expect(derive({ activeThreadCount: 1 })).toEqual({
-      label: "1 active thread",
+      label: "1 open thread",
       tone: "active",
     });
     expect(derive({ pendingSilentCount: 3 })).toEqual({

@@ -117,7 +117,7 @@ export function useBotMessages(
   );
 }
 
-/** Hydrates specific bot messages by ID (e.g. older Agent Trace bubbles beyond the latest chat page). */
+/** One-shot hydration for specific bot messages by ID (e.g. older Agent Trace bubbles beyond the latest chat page). */
 export function useHydratedBotMessages(
   environmentId: EnvironmentId | null,
   botId: BotId | null,
@@ -125,7 +125,7 @@ export function useHydratedBotMessages(
 ) {
   return useEnvironmentQuery(
     environmentId && botId && includeMessageIds.length > 0
-      ? serverEnvironment.botMessagesLive({
+      ? serverEnvironment.botMessagesList({
           environmentId,
           input: { botId, limit: 1, includeMessageIds },
         })

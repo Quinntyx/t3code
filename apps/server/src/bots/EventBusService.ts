@@ -181,9 +181,10 @@ const decodeTargetBotIdsOption = Schema.decodeUnknownOption(
 const encodeTargetBotIds = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Array(BotId)));
 
 function parseTargetBotIdsJson(raw: string | null | undefined): ReadonlyArray<BotId> | null {
-  if (!raw) return null;
+  if (raw === null || raw === undefined || raw.trim() === "") return null;
   const decoded = decodeTargetBotIdsOption(raw);
-  if (decoded._tag === "None" || decoded.value.length === 0) return null;
+  // Fail closed on corrupt/unparseable allow-lists instead of silently widening to unrestricted.
+  if (decoded._tag === "None") return [];
   return decoded.value;
 }
 
@@ -594,7 +595,12 @@ export const layer = Layer.effect(
 
     const assertSourceAudienceAllowed = Effect.fn("EventBusService.assertSourceAudienceAllowed")(
       function* (targetBotIds: ReadonlyArray<BotId> | null, owner: EventListenerOwner) {
-        if (targetBotIds === null || targetBotIds.length === 0) return;
+        if (targetBotIds === null) return;
+        if (targetBotIds.length === 0) {
+          return yield* eventBusError(
+            "This event source has no active target bots. Edit its audience before subscribing or enabling.",
+          );
+        }
         const allowed = new Set<string>(targetBotIds);
         if (owner.kind === "bot") {
           if (!allowed.has(owner.botId)) {
@@ -898,15 +904,14 @@ export const layer = Layer.effect(
       const now = DateTime.formatIso(nowDt);
       let shouldRetryLater = false;
 
-      // Enforce source audience fail-closed: missing or disabled source cancels delivery instead of
-      // falling back to unrestricted, and snapshotted target_bot_ids_json preserves restrictions even
-      // if source_id was cleared.
+      // Enforce both the event's snapshotted audience and the source's live audience fail-closed:
+      // a missing or disabled source cancels delivery, and retargeting a source after enqueue
+      // cannot expose an older payload to newly added bots.
       const effectiveSourceId = currentRow.source_id
         ? EventSourceId.make(currentRow.source_id)
         : event.sourceId;
-      let sourceTargetBotIds: ReadonlyArray<BotId> | null = parseTargetBotIdsJson(
-        currentRow.target_bot_ids_json,
-      );
+      const snapshottedTargetBotIds = parseTargetBotIdsJson(currentRow.target_bot_ids_json);
+      let liveSourceTargetBotIds: ReadonlyArray<BotId> | null = null;
       if (effectiveSourceId !== null) {
         const sourceRows = yield* sql<{
           readonly enabled: number;
@@ -924,7 +929,7 @@ export const layer = Layer.effect(
           yield* notifyChanged;
           return;
         }
-        sourceTargetBotIds = parseTargetBotIdsJson(sourceRow.target_bot_ids_json);
+        liveSourceTargetBotIds = parseTargetBotIdsJson(sourceRow.target_bot_ids_json);
       }
 
       for (const row of candidateRows) {
@@ -946,7 +951,8 @@ export const layer = Layer.effect(
           event.scope,
           listener.action,
         ).pipe(
-          Effect.andThen(assertSourceAudienceAllowed(sourceTargetBotIds, listener.owner)),
+          Effect.andThen(assertSourceAudienceAllowed(snapshottedTargetBotIds, listener.owner)),
+          Effect.andThen(assertSourceAudienceAllowed(liveSourceTargetBotIds, listener.owner)),
           Effect.andThen(
             validateActionAndCeilings(listener.action, listener.runtimeModeCeiling, true),
           ),
@@ -1107,7 +1113,8 @@ export const layer = Layer.effect(
               : null;
         const enforceAudienceFilter = input?.botId !== undefined || input?.threadId !== undefined;
         const audienceAllows = (targetBotIds: ReadonlyArray<BotId> | null | undefined): boolean => {
-          if (!targetBotIds || targetBotIds.length === 0) return true;
+          if (targetBotIds === null || targetBotIds === undefined) return true;
+          if (targetBotIds.length === 0) return false;
           return audienceBotId !== null && targetBotIds.includes(audienceBotId);
         };
         const decodedSources = yield* Effect.forEach(sourceRows, decodeSourceRow);
@@ -1280,6 +1287,11 @@ export const layer = Layer.effect(
           : input.targetBotIds && input.targetBotIds.length > 0
             ? [...new Set(input.targetBotIds)]
             : null;
+      if (enabled && normalizedTargetBotIds !== null && normalizedTargetBotIds.length === 0) {
+        return yield* eventBusError(
+          "This event source has no active target bots. Choose recipients or publish to all bots before enabling.",
+        );
+      }
       if (normalizedTargetBotIds !== null && normalizedTargetBotIds.length > 0) {
         const validBots = yield* sql<{ readonly bot_id: string }>`
           SELECT bot_id FROM bots WHERE archived = 0 AND ${sql.in("bot_id", normalizedTargetBotIds)}
@@ -1313,7 +1325,7 @@ export const layer = Layer.effect(
         }
       }
       const targetBotIdsJson =
-        normalizedTargetBotIds && normalizedTargetBotIds.length > 0
+        normalizedTargetBotIds !== null
           ? yield* encodeTargetBotIds(normalizedTargetBotIds).pipe(
               Effect.mapError(mapUnknownEventError("Could not encode target bot IDs.")),
             )
@@ -1372,6 +1384,53 @@ export const layer = Layer.effect(
               updated_at = ${now}
           WHERE source_id = ${sourceId}
         `.pipe(Effect.mapError(mapUnknownEventError("Could not update event source.")));
+
+        // When a source's audience is narrowed, disable any bound listeners that are no longer
+        // eligible and release any stranded thread waits immediately.
+        if (normalizedTargetBotIds !== null) {
+          const boundRows = yield* sql<EventListenerRow>`
+            SELECT * FROM event_listeners
+            WHERE source_id = ${sourceId} AND enabled = 1
+          `.pipe(Effect.mapError(mapUnknownEventError("Could not inspect bound event listeners.")));
+          const disallowedThreadListeners: Array<{
+            readonly owner_kind: string;
+            readonly owner_id: string;
+            readonly listener_id: string;
+          }> = [];
+          const disallowedIds: Array<string> = [];
+          for (const boundRow of boundRows) {
+            const decoded = yield* decodeListenerRow(boundRow).pipe(
+              Effect.orElseSucceed(() => null),
+            );
+            if (!decoded) continue;
+            const check = yield* assertSourceAudienceAllowed(
+              normalizedTargetBotIds,
+              decoded.owner,
+            ).pipe(Effect.result);
+            if (check._tag === "Failure") {
+              disallowedIds.push(boundRow.listener_id);
+              if (boundRow.owner_kind === "thread") {
+                disallowedThreadListeners.push({
+                  owner_kind: boundRow.owner_kind,
+                  owner_id: boundRow.owner_id,
+                  listener_id: boundRow.listener_id,
+                });
+              }
+            }
+          }
+          if (disallowedIds.length > 0) {
+            yield* sql`
+              UPDATE event_listeners
+              SET enabled = 0, updated_at = ${now}
+              WHERE ${sql.in("listener_id", disallowedIds)}
+            `.pipe(
+              Effect.mapError(mapUnknownEventError("Could not disable incompatible listeners.")),
+            );
+          }
+          if (disallowedThreadListeners.length > 0) {
+            yield* releaseThreadWaitsForListeners(disallowedThreadListeners);
+          }
+        }
       }
 
       yield* notifyChanged;
@@ -1409,6 +1468,14 @@ export const layer = Layer.effect(
       const config = yield* decodeSourceConfig(existing.config_json).pipe(
         Effect.mapError(mapUnknownEventError("Could not decode event source config.")),
       );
+      if (input.enabled) {
+        const currentTargets = parseTargetBotIdsJson(existing.target_bot_ids_json);
+        if (currentTargets !== null && currentTargets.length === 0) {
+          return yield* eventBusError(
+            "This event source has no active target bots. Edit its audience before enabling.",
+          );
+        }
+      }
       if (input.enabled && config.kind === "webhook" && managedPolicyOption._tag === "Some") {
         const deniedOrg = ManagedPolicy.deniedBy(managedPolicyOption.value, "webhookTasks");
         if (deniedOrg !== undefined) {
@@ -2384,15 +2451,41 @@ export const layer = Layer.effect(
               Effect.mapError(mapUnknownEventError("Could not prune deleted bot from source.")),
             );
           } else {
+            const orphanedBoundThreadListeners = yield* sql<{
+              readonly owner_kind: string;
+              readonly owner_id: string;
+              readonly listener_id: string;
+            }>`
+              SELECT owner_kind, owner_id, listener_id FROM event_listeners
+              WHERE source_id = ${row.source_id} AND enabled = 1 AND owner_kind = 'thread'
+            `.pipe(
+              Effect.mapError(
+                mapUnknownEventError(
+                  "Could not inspect bound thread listeners for orphaned source.",
+                ),
+              ),
+            );
             yield* sql`
               UPDATE event_sources
-              SET enabled = 0, next_fire_at = NULL, target_bot_ids_json = NULL, updated_at = ${now}
+              SET enabled = 0, next_fire_at = NULL, target_bot_ids_json = '[]', updated_at = ${now}
               WHERE source_id = ${row.source_id}
             `.pipe(
               Effect.mapError(
                 mapUnknownEventError("Could not disable orphaned single-bot event source."),
               ),
             );
+            yield* sql`
+              UPDATE event_listeners
+              SET enabled = 0, updated_at = ${now}
+              WHERE source_id = ${row.source_id} AND enabled = 1
+            `.pipe(
+              Effect.mapError(
+                mapUnknownEventError("Could not disable listeners bound to orphaned source."),
+              ),
+            );
+            if (orphanedBoundThreadListeners.length > 0) {
+              yield* releaseThreadWaitsForListeners(orphanedBoundThreadListeners);
+            }
             yield* sql`
               UPDATE event_stream
               SET status = 'cancelled', next_retry_at = NULL

@@ -39,11 +39,11 @@ import { BotThreadTraceView } from "./BotThreadTraceView";
 import {
   type ActiveMentionQuery,
   botAccentClasses,
+  botMentionMarkdownExtensions,
   deriveBotInlineStatus,
   detectActiveMentionQuery,
   filterVisibleBotMessages,
   formatContextReleaseCountdown,
-  injectBotMentionLinks,
   insertMentionHandle,
   parseNowMinuteMs,
   resolveBotPresenceStatus,
@@ -526,11 +526,12 @@ export function BotChatPane({
                     >
                       <div className="min-w-0 flex-1">
                         <ChatMarkdown
-                          text={injectBotMentionLinks(msg.text, botsByHandle)}
+                          text={msg.text}
                           cwd={roomProject?.workspaceRoot}
                           environmentId={environmentId}
                           className="text-xs text-foreground/90"
                           lineBreaks
+                          extensions={botMentionMarkdownExtensions(allBots)}
                           renderContextReference={renderBotMention}
                         />
                       </div>
@@ -601,11 +602,12 @@ export function BotChatPane({
                       ) : null}
 
                       <ChatMarkdown
-                        text={injectBotMentionLinks(msg.text, botsByHandle)}
+                        text={msg.text}
                         cwd={roomProject?.workspaceRoot}
                         environmentId={environmentId}
                         className="text-foreground"
                         lineBreaks
+                        extensions={botMentionMarkdownExtensions(allBots)}
                         renderContextReference={renderBotMention}
                       />
 
@@ -625,6 +627,7 @@ export function BotChatPane({
         </div>
       ) : (
         <BotThreadTraceView
+          key={activeRoom?.id ?? activeBot?.id ?? "none"}
           environmentId={environmentId}
           activeBot={activeBot}
           activeRoom={activeRoom}

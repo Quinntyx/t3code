@@ -121,16 +121,41 @@ export function BotsSidebar({
     searchQuery,
   });
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- document-level listeners dismiss the cursor menu
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- document-level listeners and focus management for the cursor context menu
   useEffect(() => {
     if (!contextMenu) return;
+    const getItems = () =>
+      Array.from(
+        menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ??
+          [],
+      );
+    getItems()[0]?.focus();
     const close = () => setContextMenu(null);
     const onPointerDown = (event: PointerEvent) => {
       if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
       close();
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") close();
+      if (event.key === "Escape") {
+        close();
+        return;
+      }
+      const items = getItems();
+      if (items.length === 0) return;
+      const currentIndex = items.findIndex((el) => el === document.activeElement);
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        items[(currentIndex + 1 + items.length) % items.length]?.focus();
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        items[(currentIndex - 1 + items.length) % items.length]?.focus();
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        items[0]?.focus();
+      } else if (event.key === "End") {
+        event.preventDefault();
+        items[items.length - 1]?.focus();
+      }
     };
     window.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);

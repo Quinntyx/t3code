@@ -214,7 +214,8 @@ function BotProfileEditor(
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9_-]+/g, "-")
-      .replace(/^-+|-+$/g, "");
+      .replace(/^[^a-z0-9]+|[-_]+$/g, "")
+      .slice(0, 32);
 
     const input: BotUpsertInput = {
       id: bot.id,
@@ -1037,8 +1038,7 @@ function ListenersTab(props: {
   );
   const eligibleSources = sources.filter(
     (source) =>
-      source.config.kind !== "thread" &&
-      (!source.targetBotIds || source.targetBotIds.length === 0
+      (source.targetBotIds === undefined || source.targetBotIds === null
         ? true
         : source.targetBotIds.includes(bot.id)) &&
       (source.scope.kind === "global" ||

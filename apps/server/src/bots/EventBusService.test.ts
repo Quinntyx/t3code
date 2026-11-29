@@ -813,7 +813,7 @@ it.effect(
       expect(prunedShared?.enabled).toBe(true);
       const disabledSingle = yield* bus.getSource(singleBotSource.id);
       expect(disabledSingle?.enabled).toBe(false);
-      expect(disabledSingle?.targetBotIds).toBeUndefined();
+      expect(disabledSingle?.targetBotIds).toEqual([]);
 
       // Thread event listener awaiting persists scheduledTaskWait and releases it on fire, disable-via-upsert, and cascading source delete.
       const waitThread = ThreadId.make("thread:wait-owner");
@@ -871,6 +871,108 @@ it.effect(
       expect(awaitedByThread.get(waitThread)?.has(threadLis.id)).toBe(true);
       yield* bus.deleteSource({ sourceId: waitSource.id });
       expect(awaitedByThread.get(waitThread)?.has(threadLis.id)).toBe(false);
+
+      // Retargeting a source after enqueue MUST NOT expose the older pending event to newly added bots,
+      // and narrowing a source's audience disables incompatible listeners and releases stranded waits.
+      const retargetSource = (yield* bus.upsertSource({
+        name: "Retarget Source",
+        scope: { kind: "global" },
+        targetBotIds: [botA],
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "retarget.alert" },
+      })).source;
+      const deliveredToBots: Array<string> = [];
+      let failBotAOnce = true;
+      yield* bus.registerActionExecutor(({ listener }) =>
+        Effect.sync(() => {
+          if (listener.owner.kind === "bot" && listener.owner.botId === botA && failBotAOnce) {
+            failBotAOnce = false;
+            return "retry" as const;
+          }
+          if (listener.owner.kind === "bot") {
+            deliveredToBots.push(listener.owner.botId);
+          }
+          return "handled" as const;
+        }),
+      );
+      yield* bus.upsertListener({
+        name: "botA-retarget",
+        owner: { kind: "bot", botId: botA },
+        scope: { kind: "global" },
+        sourceId: retargetSource.id,
+        eventTypePattern: "retarget.*",
+        action: { kind: "bot_inbox", botId: botA, urgency: "silent" },
+      });
+      yield* bus.emit({
+        sourceId: retargetSource.id,
+        eventType: "retarget.alert",
+        scope: { kind: "global" },
+        title: "Private to botA at emit time",
+      });
+      // Retarget source from botA -> botB before the retry sweep, and subscribe botB.
+      yield* bus.upsertSource({
+        id: retargetSource.id,
+        name: retargetSource.name,
+        scope: { kind: "global" },
+        targetBotIds: [botB],
+        config: retargetSource.config,
+      });
+      yield* bus.upsertListener({
+        name: "botB-retarget",
+        owner: { kind: "bot", botId: botB },
+        scope: { kind: "global" },
+        sourceId: retargetSource.id,
+        eventTypePattern: "retarget.*",
+        action: { kind: "bot_inbox", botId: botB, urgency: "silent" },
+      });
+      yield* TestClock.adjust(Duration.seconds(35));
+      yield* bus.runDueWork();
+      expect(deliveredToBots).toEqual([]);
+
+      // Narrowing an unrestricted source to [botA] releases a waiting unassigned thread listener.
+      const narrowSource = (yield* bus.upsertSource({
+        name: "Narrow Source",
+        scope: { kind: "global" },
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "narrow.tick" },
+      })).source;
+      const narrowThreadLis = (yield* bus.upsertListener({
+        name: "wait-narrow",
+        owner: { kind: "thread", threadId: waitThread },
+        scope: { kind: "global" },
+        sourceId: narrowSource.id,
+        eventTypePattern: "narrow.tick",
+        once: true,
+        action: { kind: "thread_wake", threadId: waitThread },
+      })).listener;
+      yield* bus.awaitListeners({
+        threadId: waitThread,
+        listenerIds: [narrowThreadLis.id],
+        awaited: true,
+      });
+      expect(awaitedByThread.get(waitThread)?.has(narrowThreadLis.id)).toBe(true);
+      yield* bus.upsertSource({
+        id: narrowSource.id,
+        name: narrowSource.name,
+        scope: { kind: "global" },
+        targetBotIds: [botA],
+        config: narrowSource.config,
+      });
+      expect(awaitedByThread.get(waitThread)?.has(narrowThreadLis.id)).toBe(false);
+
+      // Deleting the sole target bot leaves targetBotIds=[] (orphaned) and blocks blind re-enable.
+      const orphanSource = (yield* bus.upsertSource({
+        name: "Single Bot Only",
+        scope: { kind: "global" },
+        targetBotIds: [botB],
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "orphan.tick" },
+      })).source;
+      yield* bus.cleanupScope({ kind: "bot", botId: botB });
+      const orphanedAfterDelete = yield* bus.getSource(orphanSource.id);
+      expect(orphanedAfterDelete?.enabled).toBe(false);
+      expect(orphanedAfterDelete?.targetBotIds).toEqual([]);
+      const reenableErr = yield* bus
+        .setSourceEnabled({ sourceId: orphanSource.id, enabled: true })
+        .pipe(Effect.flip);
+      expect(reenableErr.message).toContain("no active target bots");
     }).pipe(Effect.provide(makeTestLayer({ awaitedByThread })));
   },
 );
