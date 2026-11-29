@@ -948,7 +948,9 @@ const make = Effect.gen(function* () {
         threads
           .filter((thread) =>
             input.includeSubagents
-              ? thread.lineage.sideChat !== true
+              ? thread.lineage.sideChat !== true &&
+                thread.lineage.workflowStep !== true &&
+                thread.lineage.botSession !== true
               : isListedThreadLineage(thread.lineage) && !isDelegatedAppThread(thread),
           )
           .toSorted(

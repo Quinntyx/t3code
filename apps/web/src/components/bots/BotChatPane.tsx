@@ -224,7 +224,7 @@ export function BotChatPane({
 
   const dmPresence = activeBot ? resolveBotPresenceStatus(activeBot) : null;
   const dmReleaseLabel = activeBot
-    ? formatContextReleaseCountdown(activeBot.dmContextReleaseAfter, nowMs)
+    ? formatContextReleaseCountdown(activeBot.dmContextReleaseAfter, nowMs, m)
     : null;
 
   return (
@@ -264,9 +264,11 @@ export function BotChatPane({
                     "absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-background",
                     dmPresence === "working"
                       ? "bg-warning"
-                      : dmPresence === "active"
-                        ? "bg-success"
-                        : "border-2 border-muted-foreground/70 bg-background",
+                      : dmPresence === "attention"
+                        ? "bg-destructive"
+                        : dmPresence === "active"
+                          ? "bg-success"
+                          : "border-2 border-muted-foreground/70 bg-background",
                   )}
                 />
               </span>

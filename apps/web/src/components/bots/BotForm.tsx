@@ -54,6 +54,8 @@ export function BotForm({
   const m = useMessages();
   const providers =
     useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? EMPTY_SERVER_PROVIDERS;
+  const canSaveBot = useAtomValue(serverEnvironment.upsertBot.permissionAtom(environmentId));
+  const canDeleteBot = useAtomValue(serverEnvironment.deleteBot.permissionAtom(environmentId));
   const settings = useEnvironmentSettings(environmentId);
   const instanceEntries = providerInstanceEntriesFor(providers, settings, null);
   const defaultInstance = instanceEntries.find((entry) => entry.enabled) ?? instanceEntries[0];
@@ -107,13 +109,18 @@ export function BotForm({
       ? Math.max(1, Math.min(1_440, Math.round(Number(defaultLifetimeMinutes))))
       : null;
     const parsedGrace = graceMinutes.trim()
-      ? Math.max(0, Math.min(240, Math.round(Number(graceMinutes))))
+      ? Math.max(0, Math.min(1_440, Math.round(Number(graceMinutes))))
       : BOT_DEFAULT_CONTEXT_RELEASE_GRACE_MINUTES;
+    const normalizedHandle = handle
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
 
     const input: BotUpsertInput = {
       ...(bot ? { id: bot.id } : {}),
       name: trimmedName,
-      ...(handle.trim() ? { handle: handle.trim().toLowerCase() } : {}),
+      ...(normalizedHandle ? { handle: normalizedHandle } : {}),
       description: description.trim(),
       avatarEmoji: avatarEmoji.trim() || null,
       accentColor,
@@ -466,7 +473,7 @@ export function BotForm({
             id="bot-grace-minutes"
             type="number"
             min={0}
-            max={240}
+            max={1440}
             value={graceMinutes}
             onChange={(e) => setGraceMinutes(e.target.value)}
           />
@@ -504,7 +511,7 @@ export function BotForm({
                   type="button"
                   variant="destructive"
                   size="sm"
-                  disabled={saving}
+                  disabled={saving || !canDeleteBot}
                   onClick={() => void handleDelete()}
                 >
                   <T>Confirm delete</T>
@@ -523,6 +530,7 @@ export function BotForm({
                 type="button"
                 variant="ghost"
                 size="sm"
+                disabled={!canDeleteBot}
                 onClick={() => setConfirmDelete(true)}
               >
                 <Trash2Icon className="mr-1.5 size-3.5" />
@@ -537,7 +545,7 @@ export function BotForm({
               <T>Cancel</T>
             </Button>
           ) : null}
-          <Button type="submit" size="sm" disabled={saving || !name.trim()}>
+          <Button type="submit" size="sm" disabled={saving || !canSaveBot || !name.trim()}>
             {bot ? <T>Save bot</T> : <T>Create bot</T>}
           </Button>
         </div>

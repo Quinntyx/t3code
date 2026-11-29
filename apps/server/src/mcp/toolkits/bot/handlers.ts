@@ -237,11 +237,16 @@ const handlers = {
         .getSessionByProviderThreadId(threadScope.thread.threadId)
         .pipe(Effect.orElseSucceed(() => null));
 
+      if (input.eventType === "thread.lifetime_expired") {
+        return yield* mcpError(
+          "invalid_request",
+          "thread.lifetime_expired is reserved for system lifetime deadlines.",
+        );
+      }
+
       const kind = input.scopeKind ?? "self";
       let eventScope: EventScope;
-      if (kind === "global") {
-        eventScope = { kind: "global" };
-      } else if (kind === "channel") {
+      if (kind === "channel") {
         if (botSession === null) {
           return yield* mcpError(
             "invalid_request",
@@ -300,18 +305,10 @@ const handlers = {
         .pipe(Effect.orElseSucceed(() => null));
 
       if (botSession !== null) {
-        let listenerScope: EventScope;
-        let actionRoomId: typeof botSession.roomId = input.roomId ?? botSession.roomId;
-        if (input.scopeKind === "global") {
-          listenerScope = { kind: "global" };
-        } else if (input.scopeKind === "channel") {
-          const roomId = input.roomId ?? botSession.roomId ?? null;
-          if (roomId === null) {
-            return yield* mcpError(
-              "invalid_request",
-              "roomId is required for channel-scoped listeners.",
-            );
-          }
+        const assertBotMemberOfRoom = Effect.fn("botMcp.assertBotMemberOfRoom")(function* (
+          roomId: typeof botSession.roomId,
+        ) {
+          if (roomId === null) return;
           const room = yield* bots
             .getRoom(roomId)
             .pipe(Effect.mapError((error) => mcpError("orchestration_error", error.message)));
@@ -327,11 +324,27 @@ const handlers = {
               "This bot is not a member of the target channel.",
             );
           }
+        });
+
+        let listenerScope: EventScope;
+        let actionRoomId: typeof botSession.roomId = input.roomId ?? botSession.roomId;
+        if (input.scopeKind === "global") {
+          listenerScope = { kind: "global" };
+        } else if (input.scopeKind === "channel") {
+          const roomId = input.roomId ?? botSession.roomId ?? null;
+          if (roomId === null) {
+            return yield* mcpError(
+              "invalid_request",
+              "roomId is required for channel-scoped listeners.",
+            );
+          }
+          yield* assertBotMemberOfRoom(roomId);
           listenerScope = { kind: "channel", roomId };
           actionRoomId = roomId;
         } else {
           listenerScope = { kind: "bot", botId: botSession.bot.id };
         }
+        yield* assertBotMemberOfRoom(actionRoomId);
         const result = yield* eventBus
           .upsertListener({
             name: input.name,
@@ -405,15 +418,13 @@ const handlers = {
 
       if (botSession !== null) {
         const botScope: EventScope = { kind: "bot", botId: botSession.bot.id };
-        const [botEvents, globalEvents, listeners] = yield* Effect.all([
-          eventBus.listUpcomingForScope(botScope, 50),
-          eventBus.listUpcomingForScope({ kind: "global" }, 25),
-          eventBus.listListenersForOwner({ kind: "bot", botId: botSession.bot.id }),
-        ]).pipe(Effect.mapError((error) => mcpError("orchestration_error", error.message)));
+        const snap = yield* eventBus
+          .snapshot({ botId: botSession.bot.id })
+          .pipe(Effect.mapError((error) => mcpError("orchestration_error", error.message)));
         return {
           scope: botScope,
-          upcomingEvents: [...botEvents, ...globalEvents],
-          listeners,
+          upcomingEvents: snap.upcomingEvents,
+          listeners: snap.listeners,
         };
       }
 
@@ -466,13 +477,22 @@ const handlers = {
         cancelled = true;
       }
       if (input.eventId !== undefined) {
-        const callerScope: EventScope =
+        const upcoming =
           botSession !== null
-            ? { kind: "bot", botId: botSession.bot.id }
-            : { kind: "thread", threadId: threadScope.thread.threadId };
-        const upcoming = yield* eventBus
-          .listUpcomingForScope(callerScope, 100)
-          .pipe(Effect.mapError((error) => mcpError("orchestration_error", error.message)));
+            ? yield* eventBus.snapshot({ botId: botSession.bot.id }).pipe(
+                Effect.map((snap) =>
+                  snap.upcomingEvents.filter(
+                    (e) => e.scope.kind === "bot" || e.scope.kind === "channel",
+                  ),
+                ),
+                Effect.mapError((error) => mcpError("orchestration_error", error.message)),
+              )
+            : yield* eventBus
+                .listUpcomingForScope(
+                  { kind: "thread", threadId: threadScope.thread.threadId },
+                  100,
+                )
+                .pipe(Effect.mapError((error) => mcpError("orchestration_error", error.message)));
         const targetEvent = upcoming.find((e) => e.id === input.eventId);
         if (!targetEvent) {
           return yield* mcpError(

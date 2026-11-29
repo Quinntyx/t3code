@@ -414,6 +414,57 @@ it.effect(
         .pipe(Effect.flip);
       expect(outsiderListenErr.message).toContain("belongs to");
 
+      // Non-member bot CANNOT route a self/global listener action into a foreign room OR reset its context OR view its upcoming channel events!
+      const outsiderActionRoomErr = yield* bus
+        .upsertListener({
+          name: "outsider-self-to-foreign-room",
+          owner: { kind: "bot", botId: outsider.id },
+          scope: { kind: "bot", botId: outsider.id },
+          eventTypePattern: "*",
+          action: { kind: "bot_inbox", botId: outsider.id, roomId: room.id, urgency: "silent" },
+        })
+        .pipe(Effect.flip);
+      expect(outsiderActionRoomErr.message).toContain("belongs to");
+
+      const outsiderResetErr = yield* bots
+        .resetContext({ botId: outsider.id, roomId: room.id })
+        .pipe(Effect.flip);
+      expect(outsiderResetErr.message).toContain("not a member");
+
+      const futureRoomEvent = (yield* bus.emit({
+        eventType: "channel.reminder",
+        scope: { kind: "channel", roomId: room.id },
+        title: "Secret room reminder",
+        deliverAt: DateTime.formatIso(DateTime.addDuration(yield* DateTime.now, Duration.hours(2))),
+      })).event;
+      const outsiderBusSnap = yield* bus.snapshot({ botId: outsider.id });
+      expect(outsiderBusSnap.upcomingEvents.some((e) => e.id === futureRoomEvent.id)).toBe(false);
+      const opsBusSnap = yield* bus.snapshot({ botId: ops.id });
+      expect(opsBusSnap.upcomingEvents.some((e) => e.id === futureRoomEvent.id)).toBe(true);
+
+      // Hidden monologue rows MUST NOT crowd visible messages out of listMessages!
+      yield* bots.recordBotMessage({
+        botId: ops.id,
+        roomId: room.id,
+        text: "Visible room update",
+      });
+      const sql = yield* BotDatabase.BotDatabase;
+      const monoTs = DateTime.formatIso(
+        DateTime.addDuration(yield* DateTime.now, Duration.seconds(1)),
+      );
+      for (let i = 0; i < 6; i += 1) {
+        yield* sql`
+          INSERT INTO bot_messages (message_id, bot_id, room_id, role, visibility, kind, text, created_at)
+          VALUES (${`botmsg:mono:${i}`}, ${ops.id}, ${room.id}, 'bot', 'monologue', 'heartbeat_noop', 'silent', ${monoTs})
+        `;
+      }
+      const limitedMsgs = yield* bots.listMessages({ roomId: room.id, limit: 2 });
+      expect(
+        limitedMsgs.messages.some(
+          (m) => m.visibility === "visible" && m.text === "Visible room update",
+        ),
+      ).toBe(true);
+
       // Spoofed thread.lifetime_expired event MUST NOT mark expired OR burn the real once:true deadline listener!
       yield* bus.emit({
         eventType: "thread.lifetime_expired",

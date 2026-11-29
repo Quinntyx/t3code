@@ -283,6 +283,7 @@ export class EventBusService extends Context.Service<
     readonly subscribe: (
       input?: EventBusSubscribeInput,
     ) => Stream.Stream<EventBusSnapshot, EventBusError>;
+    readonly onChange: Stream.Stream<void>;
     readonly upsertSource: (
       input: EventSourceUpsertInput,
     ) => Effect.Effect<EventSourceMutationResult, EventBusError>;
@@ -348,6 +349,7 @@ export const layer = Layer.effect(
     );
     const mutationPermit = yield* Semaphore.make(1);
     const dispatchPermit = yield* Semaphore.make(1);
+    const webhookClaimPermit = yield* Semaphore.make(1);
     const changes = yield* PubSub.sliding<void>(1);
     const executorRef = yield* Ref.make<EventBusActionExecutor | null>(null);
     const executorReady = yield* Deferred.make<void>();
@@ -478,36 +480,43 @@ export const layer = Layer.effect(
         }
 
         // owner.kind === "bot"
+        const assertBotRoomMembership = Effect.fn("EventBusService.assertBotRoomMembership")(
+          function* (roomId: BotRoomId, message: string) {
+            const roomRows = yield* sql<{
+              readonly lead_bot_id: string | null;
+              readonly archived: number;
+              readonly is_member: number;
+            }>`
+              SELECT
+                r.lead_bot_id,
+                r.archived,
+                EXISTS (
+                  SELECT 1 FROM bot_room_members m
+                  WHERE m.room_id = r.room_id AND m.bot_id = ${owner.botId}
+                ) AS is_member
+              FROM bot_rooms r
+              WHERE r.room_id = ${roomId}
+            `.pipe(Effect.mapError(mapUnknownEventError("Could not check channel membership.")));
+            const room = roomRows[0];
+            if (!room || room.archived === 1) {
+              return yield* eventBusError("Channel target room not found or archived.");
+            }
+            if (room.lead_bot_id !== owner.botId && room.is_member !== 1) {
+              return yield* eventBusError(message);
+            }
+          },
+        );
+
         if (scope.kind === "bot" && scope.botId !== owner.botId) {
           return yield* eventBusError(
             "A bot listener cannot subscribe to another bot's private scope.",
           );
         }
         if (scope.kind === "channel") {
-          const roomRows = yield* sql<{
-            readonly lead_bot_id: string | null;
-            readonly archived: number;
-            readonly is_member: number;
-          }>`
-            SELECT
-              r.lead_bot_id,
-              r.archived,
-              EXISTS (
-                SELECT 1 FROM bot_room_members m
-                WHERE m.room_id = r.room_id AND m.bot_id = ${owner.botId}
-              ) AS is_member
-            FROM bot_rooms r
-            WHERE r.room_id = ${scope.roomId}
-          `.pipe(Effect.mapError(mapUnknownEventError("Could not check channel membership.")));
-          const room = roomRows[0];
-          if (!room || room.archived === 1) {
-            return yield* eventBusError("Channel scope target room not found or archived.");
-          }
-          if (room.lead_bot_id !== owner.botId && room.is_member !== 1) {
-            return yield* eventBusError(
-              "A bot listener may only subscribe to channels the bot belongs to.",
-            );
-          }
+          yield* assertBotRoomMembership(
+            scope.roomId,
+            "A bot listener may only subscribe to channels the bot belongs to.",
+          );
         }
         if (scope.kind === "thread") {
           const rows = yield* sql<{ readonly bot_id: string }>`
@@ -526,6 +535,18 @@ export const layer = Layer.effect(
           action.botId !== owner.botId
         ) {
           return yield* eventBusError("A bot listener must target its owning bot.");
+        }
+        if (action.kind === "bot_inbox" && action.roomId != null) {
+          yield* assertBotRoomMembership(
+            action.roomId,
+            "A bot listener action may only route into channels the bot belongs to.",
+          );
+        }
+        if (action.kind === "bot_spawn_thread" && action.originRoomId != null) {
+          yield* assertBotRoomMembership(
+            action.originRoomId,
+            "A bot listener may only spawn threads from channels the bot belongs to.",
+          );
         }
         if (action.kind === "thread_wake" || action.kind === "thread_interrupt") {
           const targetRows = yield* sql<{ readonly bot_id: string }>`
@@ -567,7 +588,7 @@ export const layer = Layer.effect(
             if (!targetBot || targetBot.archived === 1) {
               return yield* eventBusError("Listener target bot not found or archived.");
             }
-            if (enabled && action.kind === "bot_inbox") {
+            if (enabled && (action.kind === "bot_inbox" || action.kind === "bot_dream")) {
               const decodedBotMode = decodeRuntimeMode(targetBot.runtime_mode);
               const botMode: RuntimeMode =
                 decodedBotMode._tag === "Some" ? decodedBotMode.value : "full-access";
@@ -817,7 +838,14 @@ export const layer = Layer.effect(
                     AND (
                       (scope_kind = 'bot' AND scope_id = ${input.botId})
                       OR scope_kind = 'global'
-                      OR scope_kind = 'channel'
+                      OR (
+                        scope_kind = 'channel'
+                        AND scope_id IN (
+                          SELECT room_id FROM bot_rooms WHERE lead_bot_id = ${input.botId}
+                          UNION
+                          SELECT room_id FROM bot_room_members WHERE bot_id = ${input.botId}
+                        )
+                      )
                       OR (
                         scope_kind = 'thread'
                         AND scope_id IN (SELECT thread_id FROM bot_thread_assignments WHERE bot_id = ${input.botId})
@@ -839,6 +867,10 @@ export const layer = Layer.effect(
           upcomingEvents: upcomingRows.map(decodeEventRow),
         } satisfies EventBusSnapshot;
       },
+    );
+
+    const onChange: EventBusService["Service"]["onChange"] = Stream.unwrap(
+      Effect.map(PubSub.subscribe(changes), Stream.fromSubscription),
     );
 
     const subscribe: EventBusService["Service"]["subscribe"] = (input) =>
@@ -880,8 +912,10 @@ export const layer = Layer.effect(
       );
       const nextFireAt = enabled ? computeNextFireAt(input.config, nowDt) : null;
 
-      let webhookTokenHash = existing?.webhook_token_hash ?? null;
-      let webhookSecret = existing?.webhook_secret ?? null;
+      let webhookTokenHash =
+        input.config.kind === "webhook" ? (existing?.webhook_token_hash ?? null) : null;
+      let webhookSecret =
+        input.config.kind === "webhook" ? (existing?.webhook_secret ?? null) : null;
       let mintedWebhookUrl: string | undefined = undefined;
       let returnedSigningSecret: string | undefined = undefined;
 
@@ -1049,6 +1083,26 @@ export const layer = Layer.effect(
       yield* validateActionAndCeilings(input.action, ceiling, enabled);
 
       const scopeCols = encodeScopeColumns(input.scope);
+      if (input.sourceId !== null && input.sourceId !== undefined) {
+        const sourceRows = yield* sql<{
+          readonly scope_kind: string;
+          readonly scope_id: string | null;
+        }>`
+          SELECT scope_kind, scope_id FROM event_sources WHERE source_id = ${input.sourceId}
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not validate event listener source.")));
+        const sourceRow = sourceRows[0];
+        if (!sourceRow) {
+          return yield* eventBusError("Selected event source not found.");
+        }
+        if (
+          sourceRow.scope_kind !== scopeCols.scopeKind ||
+          sourceRow.scope_id !== scopeCols.scopeId
+        ) {
+          return yield* eventBusError(
+            "Event listener scope must match the selected event source scope.",
+          );
+        }
+      }
       const filterJson = yield* encodeFilters(input.filters ?? []).pipe(
         Effect.mapError(mapUnknownEventError("Could not encode listener filters.")),
       );
@@ -1244,6 +1298,10 @@ export const layer = Layer.effect(
     )(function* (input) {
       const sourceId = EventSourceId.make(`evtsrc:heartbeat:${input.botId}`);
       const listenerId = EventListenerId.make(`evtlis:heartbeat:${input.botId}`);
+      const existedRows = yield* sql<{ readonly source_id: string }>`
+        SELECT source_id FROM event_sources WHERE source_id = ${sourceId}
+      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly source_id: string }>));
+      const existed = existedRows.length > 0;
       const { source } = yield* upsertSource({
         id: sourceId,
         name: `Heartbeat (every ${input.everyMinutes}m)`,
@@ -1272,7 +1330,11 @@ export const layer = Layer.effect(
           ...(input.modelOverride === undefined ? {} : { modelOverride: input.modelOverride }),
         },
         runtimeModeCeiling: "full-access",
-      });
+      }).pipe(
+        Effect.onError(() =>
+          existed ? Effect.void : deleteSource({ sourceId }).pipe(Effect.ignore),
+        ),
+      );
       return { source, listener };
     });
 
@@ -1281,6 +1343,10 @@ export const layer = Layer.effect(
     )(function* (input) {
       const sourceId = EventSourceId.make(`evtsrc:dream:${input.botId}`);
       const listenerId = EventListenerId.make(`evtlis:dream:${input.botId}`);
+      const existedRows = yield* sql<{ readonly source_id: string }>`
+        SELECT source_id FROM event_sources WHERE source_id = ${sourceId}
+      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly source_id: string }>));
+      const existed = existedRows.length > 0;
       const { source } = yield* upsertSource({
         id: sourceId,
         name: `Daily Dreaming (${input.timeOfDay})`,
@@ -1307,7 +1373,11 @@ export const layer = Layer.effect(
           botId: input.botId,
         },
         runtimeModeCeiling: "full-access",
-      });
+      }).pipe(
+        Effect.onError(() =>
+          existed ? Effect.void : deleteSource({ sourceId }).pipe(Effect.ignore),
+        ),
+      );
       return { source, listener };
     });
 
@@ -1396,49 +1466,86 @@ export const layer = Layer.effect(
         }
       }
 
-      // Deduplicate retried relay deliveries by (sourceId, relayDeliveryId).
-      if (request.relayDeliveryId !== undefined) {
-        const seen = yield* sql<{ readonly event_id: string }>`
-          SELECT event_id FROM webhook_deliveries
-          WHERE source_id = ${request.sourceId} AND relay_delivery_id = ${request.relayDeliveryId}
-        `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly event_id: string }>));
-        if (seen[0] !== undefined) {
-          return { ok: true as const, eventId: StreamEventId.make(seen[0].event_id) };
-        }
-      }
-
       const bodyText = new TextDecoder().decode(request.rawBody);
       const parsedBody = parseWebhookJsonBody(bodyText);
-
       const now = DateTime.formatIso(nowDt);
-      yield* sql`
-        UPDATE event_sources
-        SET last_fired_at = ${now}, fire_count = fire_count + 1, updated_at = ${now}
-        WHERE source_id = ${request.sourceId}
-      `.pipe(Effect.ignore);
+      const eventType = config.eventType ?? "webhook.received";
+      const scope = decodeSourceScopeColumns(row.scope_kind, row.scope_id);
+      const scopeCols = encodeScopeColumns(scope);
+      const title = `Webhook: ${row.name}`;
+      const payload = {
+        ...parsedBody,
+        method: request.method,
+        body: parsedBody,
+      };
+      const payloadJson = encodePayloadJsonSafe(payload);
+      const candidateEventId = StreamEventId.make(yield* makeId("evt"));
 
-      const emitted = yield* emit({
-        sourceId: request.sourceId,
-        eventType: config.eventType ?? "webhook.received",
-        scope: decodeSourceScopeColumns(row.scope_kind, row.scope_id),
-        title: `Webhook: ${row.name}`,
-        payload: {
-          ...parsedBody,
-          method: request.method,
-          body: parsedBody,
-        },
-      }).pipe(Effect.result);
+      // Atomically claim the relayDeliveryId (if present), increment source stats, and persist the pending event
+      // before dispatching so concurrent webhook retries can never execute twice.
+      const claimed = yield* webhookClaimPermit
+        .withPermits(1)(
+          sql.withTransaction(
+            Effect.gen(function* () {
+              if (request.relayDeliveryId !== undefined) {
+                yield* sql`
+                  INSERT OR IGNORE INTO webhook_deliveries (source_id, relay_delivery_id, event_id, received_at)
+                  VALUES (${request.sourceId}, ${request.relayDeliveryId}, ${candidateEventId}, ${now})
+                `;
+                const existingClaim = yield* sql<{ readonly event_id: string }>`
+                  SELECT event_id FROM webhook_deliveries
+                  WHERE source_id = ${request.sourceId} AND relay_delivery_id = ${request.relayDeliveryId}
+                `;
+                const claimedId = existingClaim[0]?.event_id;
+                if (claimedId !== undefined && claimedId !== candidateEventId) {
+                  return { duplicate: true as const, eventId: StreamEventId.make(claimedId) };
+                }
+              }
 
-      if (emitted._tag === "Failure") {
-        return { ok: false as const, status: 500, error: emitted.failure.message };
+              yield* sql`
+                UPDATE event_sources
+                SET last_fired_at = ${now}, fire_count = fire_count + 1, updated_at = ${now}
+                WHERE source_id = ${request.sourceId}
+              `;
+
+              yield* sql`
+                INSERT INTO event_stream (
+                  event_id, source_id, event_type, scope_kind, scope_id,
+                  title, payload_json, deliver_at, status, created_at, delivered_at
+                ) VALUES (
+                  ${candidateEventId}, ${request.sourceId}, ${eventType},
+                  ${scopeCols.scopeKind}, ${scopeCols.scopeId},
+                  ${title}, ${payloadJson}, ${now}, 'pending', ${now}, NULL
+                )
+              `;
+
+              const event: StreamEvent = {
+                id: candidateEventId,
+                sourceId: request.sourceId,
+                eventType,
+                scope,
+                title,
+                payload,
+                deliverAt: now,
+                status: "pending",
+                createdAt: now,
+                deliveredAt: null,
+              };
+              return { duplicate: false as const, event };
+            }),
+          ),
+        )
+        .pipe(Effect.result);
+
+      if (claimed._tag === "Failure") {
+        return { ok: false as const, status: 500, error: "Could not persist webhook event." };
       }
-      if (request.relayDeliveryId !== undefined) {
-        yield* sql`
-          INSERT OR IGNORE INTO webhook_deliveries (source_id, relay_delivery_id, event_id, received_at)
-          VALUES (${request.sourceId}, ${request.relayDeliveryId}, ${emitted.success.event.id}, ${now})
-        `.pipe(Effect.ignore);
+      if (claimed.success.duplicate) {
+        return { ok: true as const, eventId: claimed.success.eventId };
       }
-      return { ok: true as const, eventId: emitted.success.event.id };
+
+      yield* dispatchSingleEvent(claimed.success.event).pipe(Effect.ignore);
+      return { ok: true as const, eventId: claimed.success.event.id };
     });
 
     const handleMcpPushNotification: EventBusService["Service"]["handleMcpPushNotification"] =
@@ -1656,6 +1763,7 @@ export const layer = Layer.effect(
     return EventBusService.of({
       snapshot,
       subscribe,
+      onChange,
       upsertSource,
       setSourceEnabled,
       deleteSource,

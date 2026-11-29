@@ -166,6 +166,7 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
       event_stream_id TEXT,
       model_override_json TEXT,
       dedupe_key TEXT,
+      delivery_attempts INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       delivered_at TEXT,
       digested_at TEXT

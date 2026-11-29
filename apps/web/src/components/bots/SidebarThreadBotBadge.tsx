@@ -1,4 +1,5 @@
 import type { BotThreadLifetime, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { useMessages } from "gt-react";
 import { ClockIcon } from "lucide-react";
 import { memo } from "react";
 
@@ -10,8 +11,9 @@ import { botAccentClasses, formatBotLifetimeDisplay } from "./bots.logic";
 const ThreadLifetimeBadge = memo(function ThreadLifetimeBadge(props: {
   readonly lifetime: BotThreadLifetime;
 }) {
+  const m = useMessages();
   const nowMs = Date.parse(useNowMinute());
-  const lifetimeDisplay = formatBotLifetimeDisplay(props.lifetime, nowMs);
+  const lifetimeDisplay = formatBotLifetimeDisplay(props.lifetime, nowMs, m);
   if (!lifetimeDisplay) return null;
 
   return (

@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import type {
   Bot,
   BotCategory,
@@ -64,7 +65,13 @@ export function BotsSidebar({
   const gt = useGT();
   const navigate = useNavigate();
   const [searchQuery, setSearchQuery] = useState("");
+  const [localCollapsed, setLocalCollapsed] = useState<Readonly<Record<string, boolean>>>({});
   const upsertCategory = useAtomCommand(serverEnvironment.upsertBotCategory);
+  const canCreateBot = useAtomValue(serverEnvironment.upsertBot.permissionAtom(environmentId));
+  const canCreateRoom = useAtomValue(serverEnvironment.upsertBotRoom.permissionAtom(environmentId));
+  const canManageCategories = useAtomValue(
+    serverEnvironment.upsertBotCategory.permissionAtom(environmentId),
+  );
 
   const groups = groupBotsAndRoomsByCategory({
     categories,
@@ -74,6 +81,11 @@ export function BotsSidebar({
   });
 
   const toggleCategoryCollapse = (category: BotCategory) => {
+    const currentCollapsed = localCollapsed[category.id] ?? category.collapsed;
+    if (!canManageCategories) {
+      setLocalCollapsed((prev) => ({ ...prev, [category.id]: !currentCollapsed }));
+      return;
+    }
     void upsertCategory({
       environmentId,
       input: {
@@ -120,15 +132,15 @@ export function BotsSidebar({
             <PlusIcon className="size-4" />
           </MenuTrigger>
           <MenuPopup align="end" className="min-w-44">
-            <MenuItem onClick={() => onCreateBot()}>
+            <MenuItem disabled={!canCreateBot} onClick={() => onCreateBot()}>
               <BotIcon className="mr-2 size-3.5" />
               <T>New bot</T>
             </MenuItem>
-            <MenuItem onClick={() => onCreateRoom()}>
+            <MenuItem disabled={!canCreateRoom} onClick={() => onCreateRoom()}>
               <HashIcon className="mr-2 size-3.5" />
               <T>New channel</T>
             </MenuItem>
-            <MenuItem onClick={onCreateCategory}>
+            <MenuItem disabled={!canManageCategories} onClick={onCreateCategory}>
               <FolderPlusIcon className="mr-2 size-3.5" />
               <T>New category</T>
             </MenuItem>
@@ -163,8 +175,13 @@ export function BotsSidebar({
       {/* Collapsible categories: DMs, Channels, and custom categories */}
       <nav className="flex-1 overflow-y-auto px-2 pb-4" aria-label={gt("Bots and channels")}>
         {groups.map(({ category, bots: catBots, rooms: catRooms }) => {
-          const isCollapsed = category.collapsed && searchQuery.trim().length === 0;
+          const isCollapsed =
+            (canManageCategories
+              ? category.collapsed
+              : (localCollapsed[category.id] ?? category.collapsed)) &&
+            searchQuery.trim().length === 0;
           const isChannelsDefault = category.id === "cat:channels";
+          const canAddToCategory = isChannelsDefault ? canCreateRoom : canCreateBot;
           return (
             <section key={category.id} className="mb-3">
               <div className="group flex items-center justify-between px-1.5 py-1">
@@ -180,20 +197,22 @@ export function BotsSidebar({
                   )}
                   <span className="truncate">{category.name}</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    isChannelsDefault ? onCreateRoom(category.id) : onCreateBot(category.id)
-                  }
-                  aria-label={
-                    isChannelsDefault
-                      ? gt("Add channel to {category}", { category: category.name })
-                      : gt("Add bot to {category}", { category: category.name })
-                  }
-                  className="rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100 focus:opacity-100"
-                >
-                  <PlusIcon className="size-3.5" />
-                </button>
+                {canAddToCategory ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      isChannelsDefault ? onCreateRoom(category.id) : onCreateBot(category.id)
+                    }
+                    aria-label={
+                      isChannelsDefault
+                        ? gt("Add channel to {category}", { category: category.name })
+                        : gt("Add bot to {category}", { category: category.name })
+                    }
+                    className="rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100 focus:opacity-100"
+                  >
+                    <PlusIcon className="size-3.5" />
+                  </button>
+                ) : null}
               </div>
 
               {!isCollapsed ? (

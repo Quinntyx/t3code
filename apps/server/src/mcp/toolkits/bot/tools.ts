@@ -282,10 +282,10 @@ const NotifyBotTool = Tool.make("notify_bot", {
 
 const EventEmitTool = Tool.make("event_emit", {
   description:
-    "Emit an immutable event into the scoped Event Stream. Pass a future ISO `deliverAt` timestamp to schedule a one-shot timer event (fires once, never self-spawns). Threads may emit into their own thread-local scope or global scope.",
+    "Emit an immutable event into the scoped Event Stream. Pass a future ISO `deliverAt` timestamp to schedule a one-shot timer event (fires once, never self-spawns). Threads emit only into their own thread-local scope; bots emit into their own bot scope or member channels.",
   parameters: Schema.Struct({
     eventType: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
-    scopeKind: Schema.optional(Schema.Literals(["self", "global", "channel"])),
+    scopeKind: Schema.optional(Schema.Literals(["self", "channel"])),
     roomId: Schema.optional(BotRoomId),
     title: TrimmedNonEmptyString.check(Schema.isMaxLength(240)),
     payload: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),

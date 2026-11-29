@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import type {
   Bot,
   BotCategory,
@@ -9,7 +10,7 @@ import type {
 } from "@t3tools/contracts";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { useNavigate } from "@tanstack/react-router";
-import { T, useGT, Var } from "gt-react";
+import { T, useGT, useMessages, Var } from "gt-react";
 import {
   BellIcon,
   BrainIcon,
@@ -57,6 +58,7 @@ export interface BotInspectorProps {
 function BotMemoryEditor(props: {
   readonly bot: Bot;
   readonly busy: boolean;
+  readonly canEdit: boolean;
   readonly onDreamNow: () => void;
   readonly onSave: (patch: {
     readonly coreMemory: string;
@@ -65,7 +67,7 @@ function BotMemoryEditor(props: {
     readonly threadIndex: string;
   }) => void;
 }) {
-  const { bot, busy, onDreamNow, onSave } = props;
+  const { bot, busy, canEdit, onDreamNow, onSave } = props;
   const [coreMemory, setCoreMemory] = useState(bot.memory.coreMemory);
   const [openItches, setOpenItches] = useState(bot.memory.openItches);
   const [recentJournal, setRecentJournal] = useState(bot.memory.recentJournal);
@@ -77,7 +79,13 @@ function BotMemoryEditor(props: {
         <h3 className="text-xs font-semibold text-foreground">
           <T>4-layer memory</T>
         </h3>
-        <Button type="button" variant="outline" size="xs" disabled={busy} onClick={onDreamNow}>
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          disabled={busy || !canEdit}
+          onClick={onDreamNow}
+        >
           <MoonIcon className="mr-1 size-3" />
           <T>Dream now</T>
         </Button>
@@ -131,7 +139,7 @@ function BotMemoryEditor(props: {
       <Button
         type="button"
         size="sm"
-        disabled={busy}
+        disabled={busy || !canEdit}
         onClick={() => onSave({ coreMemory, openItches, recentJournal, threadIndex })}
       >
         <T>Save memory</T>
@@ -152,6 +160,7 @@ export function BotInspector({
   onRoomDeleted,
 }: BotInspectorProps) {
   const gt = useGT();
+  const m = useMessages();
   const navigate = useNavigate();
   const nowMs = Date.parse(useNowMinute());
 
@@ -175,6 +184,15 @@ export function BotInspector({
   const deleteSource = useAtomCommand(serverEnvironment.deleteEventSource);
   const setListenerEnabled = useAtomCommand(serverEnvironment.setEventListenerEnabled);
   const deleteListener = useAtomCommand(serverEnvironment.deleteEventListener);
+  const canManageEvents = useAtomValue(
+    serverEnvironment.attachBotHeartbeatPreset.permissionAtom(environmentId),
+  );
+  const canManageMemory = useAtomValue(
+    serverEnvironment.updateBotMemory.permissionAtom(environmentId),
+  );
+  const canExtendLifetime = useAtomValue(
+    serverEnvironment.extendBotThreadLifetime.permissionAtom(environmentId),
+  );
 
   const ownedThreadEntries = activeBot
     ? Object.entries(threadBotMap)
@@ -314,7 +332,7 @@ export function BotInspector({
                   type="button"
                   size="xs"
                   variant="outline"
-                  disabled={busy}
+                  disabled={busy || !canManageEvents}
                   onClick={() => {
                     const mins = Math.max(
                       1,
@@ -354,7 +372,7 @@ export function BotInspector({
                   type="button"
                   size="xs"
                   variant="outline"
-                  disabled={busy}
+                  disabled={busy || !canManageEvents}
                   onClick={() =>
                     void runAction(
                       gt("Could not attach daily dreaming"),
@@ -420,6 +438,7 @@ export function BotInspector({
                         type="button"
                         variant="ghost"
                         size="icon-xs"
+                        disabled={busy || !canManageEvents}
                         aria-label={source.enabled ? gt("Pause source") : gt("Resume source")}
                         onClick={() =>
                           void runAction(gt("Could not update source"), () =>
@@ -440,6 +459,7 @@ export function BotInspector({
                         type="button"
                         variant="ghost"
                         size="icon-xs"
+                        disabled={busy || !canManageEvents}
                         aria-label={gt("Delete source")}
                         onClick={() =>
                           void runAction(gt("Could not delete source"), () =>
@@ -481,6 +501,7 @@ export function BotInspector({
                         type="button"
                         variant="ghost"
                         size="icon-xs"
+                        disabled={busy || !canManageEvents}
                         aria-label={listener.enabled ? gt("Pause listener") : gt("Resume listener")}
                         onClick={() =>
                           void runAction(gt("Could not update listener"), () =>
@@ -501,6 +522,7 @@ export function BotInspector({
                         type="button"
                         variant="ghost"
                         size="icon-xs"
+                        disabled={busy || !canManageEvents}
                         aria-label={gt("Delete listener")}
                         onClick={() =>
                           void runAction(gt("Could not delete listener"), () =>
@@ -573,7 +595,7 @@ export function BotInspector({
               </p>
             ) : (
               ownedThreadEntries.map(({ threadId, lifetime }) => {
-                const display = formatBotLifetimeDisplay(lifetime, nowMs);
+                const display = formatBotLifetimeDisplay(lifetime, nowMs, m);
                 return (
                   <div
                     key={threadId}
@@ -614,7 +636,7 @@ export function BotInspector({
                           type="button"
                           variant="outline"
                           size="xs"
-                          disabled={busy}
+                          disabled={busy || !canExtendLifetime}
                           onClick={() =>
                             void runAction(gt("Could not extend lifetime"), () =>
                               extendLifetime({
@@ -641,6 +663,7 @@ export function BotInspector({
             key={`${activeBot.id}:${activeBot.memory.updatedAt ?? "init"}`}
             bot={activeBot}
             busy={busy}
+            canEdit={canManageMemory}
             onDreamNow={() =>
               void runAction(
                 gt("Could not run memory dreaming"),

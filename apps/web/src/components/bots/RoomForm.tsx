@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import {
   type Bot,
   type BotCategory,
@@ -67,6 +68,8 @@ export function RoomForm({
 
   const upsertRoom = useAtomCommand(serverEnvironment.upsertBotRoom);
   const deleteRoom = useAtomCommand(serverEnvironment.deleteBotRoom);
+  const canSaveRoom = useAtomValue(serverEnvironment.upsertBotRoom.permissionAtom(environmentId));
+  const canDeleteRoom = useAtomValue(serverEnvironment.deleteBotRoom.permissionAtom(environmentId));
 
   const toggleMember = (botId: BotId) => {
     setMemberBotIds((prev) =>
@@ -79,13 +82,19 @@ export function RoomForm({
     const trimmedName = name.trim();
     if (!trimmedName) return;
 
+    const normalizedSlug = slug
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+
     setSaving(true);
     const result = await upsertRoom({
       environmentId,
       input: {
         ...(room ? { id: room.id } : {}),
         name: trimmedName,
-        ...(slug.trim() ? { slug: slug.trim().toLowerCase() } : {}),
+        ...(normalizedSlug ? { slug: normalizedSlug } : {}),
         description: description.trim(),
         categoryId: categoryId ? (categoryId as BotCategoryId) : null,
         projectId: projectId === UNSET_VALUE ? null : (projectId as ProjectId),
@@ -260,7 +269,7 @@ export function RoomForm({
                   type="button"
                   variant="destructive"
                   size="sm"
-                  disabled={saving}
+                  disabled={saving || !canDeleteRoom}
                   onClick={() => void handleDelete()}
                 >
                   <T>Confirm delete</T>
@@ -279,6 +288,7 @@ export function RoomForm({
                 type="button"
                 variant="ghost"
                 size="sm"
+                disabled={!canDeleteRoom}
                 onClick={() => setConfirmDelete(true)}
               >
                 <Trash2Icon className="mr-1.5 size-3.5" />
@@ -293,7 +303,7 @@ export function RoomForm({
               <T>Cancel</T>
             </Button>
           ) : null}
-          <Button type="submit" size="sm" disabled={saving || !name.trim()}>
+          <Button type="submit" size="sm" disabled={saving || !canSaveRoom || !name.trim()}>
             {room ? <T>Save channel</T> : <T>Create channel</T>}
           </Button>
         </div>

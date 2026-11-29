@@ -54,6 +54,15 @@ import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsL
 import { useSearchableSetting } from "./settingsSearch";
 
 type NewSourceKind = "timer_interval" | "timer_fixed_time" | "webhook" | "mcp_push";
+
+const DEFAULT_SOURCE_EVENT_TYPES: Readonly<Record<NewSourceKind, string>> = {
+  timer_interval: "timer.heartbeat",
+  timer_fixed_time: "timer.daily",
+  webhook: "webhook.received",
+  mcp_push: "",
+};
+
+const BUILTIN_DEFAULT_EVENT_TYPES = new Set<string>(Object.values(DEFAULT_SOURCE_EVENT_TYPES));
 const FALSE_PERMISSION_ATOM = Atom.make(false);
 
 export function BotsSettingsPanel(target: {
@@ -670,7 +679,15 @@ export function BotsSettingsPanel(target: {
                   <Select
                     value={sourceKind}
                     onValueChange={(v) => {
-                      if (v !== null) setSourceKind(v as NewSourceKind);
+                      if (v !== null) {
+                        const nextKind = v as NewSourceKind;
+                        setSourceKind(nextKind);
+                        setSourceEventType((current) =>
+                          current.trim() === "" || BUILTIN_DEFAULT_EVENT_TYPES.has(current.trim())
+                            ? DEFAULT_SOURCE_EVENT_TYPES[nextKind]
+                            : current,
+                        );
+                      }
                     }}
                   >
                     <SelectTrigger>
@@ -859,7 +876,12 @@ export function BotsSettingsPanel(target: {
                   <Select
                     value={listenerBotId}
                     onValueChange={(v) => {
-                      if (v !== null) setListenerBotId(v);
+                      if (v !== null) {
+                        setListenerBotId(v);
+                        if (listenerScopeValue === "__bot__") {
+                          setListenerSourceId("__any__");
+                        }
+                      }
                     }}
                   >
                     <SelectTrigger>
@@ -896,7 +918,10 @@ export function BotsSettingsPanel(target: {
                   <Select
                     value={listenerScopeValue}
                     onValueChange={(v) => {
-                      if (v !== null) setListenerScopeValue(v);
+                      if (v !== null) {
+                        setListenerScopeValue(v);
+                        setListenerSourceId("__any__");
+                      }
                     }}
                   >
                     <SelectTrigger>
@@ -935,11 +960,30 @@ export function BotsSettingsPanel(target: {
                       <SelectItem value="__any__">
                         <T>Any source</T>
                       </SelectItem>
-                      {sources.map((src) => (
-                        <SelectItem key={src.id} value={src.id}>
-                          {src.name}
-                        </SelectItem>
-                      ))}
+                      {sources
+                        .filter((src) => {
+                          if (listenerScopeValue === "__global__") {
+                            return src.scope.kind === "global";
+                          }
+                          if (listenerScopeValue === "__bot__") {
+                            const effectiveBotId = listenerBotId || bots[0]?.id || "";
+                            return (
+                              src.scope.kind === "bot" &&
+                              effectiveBotId !== "" &&
+                              src.scope.botId === effectiveBotId
+                            );
+                          }
+                          if (listenerScopeValue.startsWith("room:")) {
+                            const roomId = listenerScopeValue.slice("room:".length);
+                            return src.scope.kind === "channel" && src.scope.roomId === roomId;
+                          }
+                          return false;
+                        })
+                        .map((src) => (
+                          <SelectItem key={src.id} value={src.id}>
+                            {src.name}
+                          </SelectItem>
+                        ))}
                     </SelectPopup>
                   </Select>
                 </div>

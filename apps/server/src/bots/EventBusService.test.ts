@@ -528,29 +528,63 @@ it.effect(
           return "handled" as const;
         }),
       );
-      const fresh = yield* bus.handleWebhook({
-        sourceId: signed.source.id,
-        token,
-        method: "POST",
-        headers: { "x-hub-signature-256": validSig },
-        rawBody,
-        relayDeliveryId: "relay-dup-1",
-        relayReceivedAt: DateTime.formatIso(yield* DateTime.now),
-      });
-      const dup = yield* bus.handleWebhook({
-        sourceId: signed.source.id,
-        token,
-        method: "POST",
-        headers: { "x-hub-signature-256": validSig },
-        rawBody,
-        relayDeliveryId: "relay-dup-1",
-        relayReceivedAt: DateTime.formatIso(yield* DateTime.now),
-      });
+      const [fresh, dup] = yield* Effect.all(
+        [
+          bus.handleWebhook({
+            sourceId: signed.source.id,
+            token,
+            method: "POST",
+            headers: { "x-hub-signature-256": validSig },
+            rawBody,
+            relayDeliveryId: "relay-dup-1",
+            relayReceivedAt: DateTime.formatIso(yield* DateTime.now),
+          }),
+          bus.handleWebhook({
+            sourceId: signed.source.id,
+            token,
+            method: "POST",
+            headers: { "x-hub-signature-256": validSig },
+            rawBody,
+            relayDeliveryId: "relay-dup-1",
+            relayReceivedAt: DateTime.formatIso(yield* DateTime.now),
+          }),
+        ],
+        { concurrency: "unbounded" },
+      );
       expect(fresh.ok).toBe(true);
       expect(dup.ok).toBe(true);
+      if (fresh.ok && dup.ok) {
+        expect(dup.eventId).toBe(fresh.eventId);
+      }
       expect(capturedPayloads).toHaveLength(1);
       expect(capturedPayloads[0]?.method).toBe("POST");
       expect(capturedPayloads[0]?.body).toEqual({ method: "SPOOF", body: "SPOOF", ok: true });
+
+      // Mismatched source scope vs listener scope MUST be rejected!
+      const mismatchedScopeErr = yield* bus
+        .upsertListener({
+          name: "mismatched-source-scope",
+          owner: { kind: "bot", botId: botB },
+          scope: { kind: "global" },
+          sourceId: signed.source.id,
+          eventTypePattern: "webhook.*",
+          action: { kind: "bot_inbox", botId: botB, urgency: "silent" },
+        })
+        .pipe(Effect.flip);
+      expect(mismatchedScopeErr.message).toContain("scope must match");
+
+      // bot_dream enforces runtimeModeCeiling just like bot_inbox!
+      const dreamCeilingErr = yield* bus
+        .upsertListener({
+          name: "dream-above-ceiling",
+          owner: { kind: "bot", botId: botA },
+          scope: { kind: "bot", botId: botA },
+          eventTypePattern: "timer.dream",
+          action: { kind: "bot_dream", botId: botA },
+          runtimeModeCeiling: "approval-required",
+        })
+        .pipe(Effect.flip);
+      expect(dreamCeilingErr.message).toContain("ceiling");
 
       // "ignored" outcome does NOT disable a once:true listener, and permanently failing events cap at 5 attempts ('failed')!
       let ignoredCalls = 0;

@@ -180,7 +180,9 @@ function readNestedField(payload: Readonly<Record<string, unknown>>, fieldPath: 
   const parts = fieldPath.split(".").filter(Boolean);
   let cursor: unknown = payload;
   for (const part of parts) {
-    if (cursor === null || typeof cursor !== "object") return undefined;
+    if (cursor === null || typeof cursor !== "object" || !Object.hasOwn(cursor, part)) {
+      return undefined;
+    }
     cursor = (cursor as Record<string, unknown>)[part];
   }
   return cursor;

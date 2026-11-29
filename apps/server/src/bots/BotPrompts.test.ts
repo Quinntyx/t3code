@@ -49,6 +49,12 @@ describe("BotPrompts", () => {
     ).toBe(true);
     expect(matchesEventFilters(payload, [{ fieldPath: "repo.branch", equals: "dev" }])).toBe(false);
     expect(matchesEventFilters(payload, [{ fieldPath: "missing.key", equals: "x" }])).toBe(false);
+    expect(matchesEventFilters(payload, [{ fieldPath: "toString", contains: "function" }])).toBe(
+      false,
+    );
+    expect(
+      matchesEventFilters(payload, [{ fieldPath: "repo.constructor", contains: "Object" }]),
+    ).toBe(false);
   });
 
   it("injects owning bot, origin channel, lifetime deadline, and reporting tools into worker context", () => {
