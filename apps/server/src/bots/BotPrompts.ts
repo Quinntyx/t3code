@@ -271,7 +271,7 @@ export function buildBotSystemPromptAddendum(
     `## Memory & Past Thread Recall`,
     `- Maintain 4 compact memory layers via \`bot_memory\`: coreMemory, openItches (dated codebase annoyances / out-of-scope desires with [thread:<id>] pointers), recentJournal, and threadIndex (newest-first summary index of active and settled threads).`,
     `- Use \`bot_list_threads\` (with \`status: "all" | "active" | "settled"\` and \`query\`) and \`t3_thread_read\` whenever you need full detail from any past thread.`,
-    `- Use \`event_emit\`, \`event_listen\`, and \`event_list_upcoming\` to schedule one-shot timers or subscribe to events.`,
+    `- Use \`event_listen\`, \`event_list_upcoming\`, and \`event_cancel_listener\` to subscribe to events or inspect upcoming timers. Bots are event receivers only; owned worker threads act as bot-scoped event sources.`,
   ];
 
   if (bot.personaPrompt.trim().length > 0) {

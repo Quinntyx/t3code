@@ -5,18 +5,23 @@ import {
   ProviderInstanceId,
   type Bot,
   type BotCategory,
+  type BotChatMessage,
   type BotRoom,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { m } from "../../i18n/messages";
 import {
+  botAccentClasses,
+  deriveBotInlineStatus,
   detectActiveMentionQuery,
   filterVisibleBotMessages,
   formatBotLifetimeDisplay,
   formatContextReleaseCountdown,
   groupBotsAndRoomsByCategory,
+  injectBotMentionLinks,
   insertMentionHandle,
+  parseNowMinuteMs,
   resolveBotPresenceStatus,
 } from "./bots.logic";
 
@@ -57,6 +62,21 @@ const makeBot = (overrides: Partial<Bot> = {}): Bot => ({
   archived: false,
   createdAt: "2026-11-29T00:00:00.000Z",
   updatedAt: "2026-11-29T00:00:00.000Z",
+  ...overrides,
+});
+
+const makeMessage = (overrides: Partial<BotChatMessage> = {}): BotChatMessage => ({
+  id: "msg:1" as BotChatMessage["id"],
+  botId: BotId.make("bot:1"),
+  roomId: null,
+  role: "bot",
+  visibility: "visible",
+  kind: "bot_message",
+  text: "hello",
+  runId: null,
+  threadId: null,
+  actionRef: null,
+  createdAt: "2026-11-29T00:00:00.000Z",
   ...overrides,
 });
 
@@ -207,5 +227,92 @@ describe("bots.logic", () => {
     );
     expect(urgent?.tone).toBe("urgent");
     expect(formatContextReleaseCountdown("2026-11-29T00:12:00.000Z", nowMs, m)).toBeTruthy();
+    expect(parseNowMinuteMs("2026-11-29T00:00")).toBe(nowMs);
+    expect(parseNowMinuteMs("2026-11-29T00:00:00.000Z")).toBe(nowMs);
+  });
+
+  it("exposes literal mention pill and banner classes for every accent color", () => {
+    for (const color of ["gray", "rose", "sky", "lime", "fuchsia"] as const) {
+      expect(botAccentClasses(color).mentionPill).toContain(`${color}-500/15`);
+      expect(botAccentClasses(color).banner).toContain(`from-${color}-500/25`);
+    }
+  });
+
+  it("links known @handles and leaves code, links, and emails alone", () => {
+    const botsByHandle = new Map([
+      ["ops", { handle: "Ops" }],
+      ["review", { handle: "review" }],
+    ]);
+    const inject = (text: string) => injectBotMentionLinks(text, botsByHandle);
+
+    expect(inject("hey @ops can you look")).toBe(
+      "hey [@Ops](t3-context://v1/bot-mention/Ops) can you look",
+    );
+    expect(inject("@ops, ping (@review)!")).toBe(
+      "[@Ops](t3-context://v1/bot-mention/Ops), ping ([@review](t3-context://v1/bot-mention/review))!",
+    );
+    expect(inject("mail me at dev@ops.co")).toBe("mail me at dev@ops.co");
+    expect(inject("ping @unknown")).toBe("ping @unknown");
+    expect(inject("```\n@ops\n```")).toBe("```\n@ops\n```");
+    expect(inject("~~~\n@ops\n~~~")).toBe("~~~\n@ops\n~~~");
+    expect(inject("run `@ops` now")).toBe("run `@ops` now");
+    expect(inject("[docs](https://example.com/@ops)")).toBe("[docs](https://example.com/@ops)");
+    expect(inject("[@Ops](t3-context://v1/bot-mention/Ops) hi")).toBe(
+      "[@Ops](t3-context://v1/bot-mention/Ops) hi",
+    );
+    expect(injectBotMentionLinks("@ops", new Map())).toBe("@ops");
+  });
+
+  it("hides system-only message kinds from the chat view", () => {
+    const messages = [
+      makeMessage({ id: "visible" as BotChatMessage["id"] }),
+      makeMessage({
+        id: "dream" as BotChatMessage["id"],
+        visibility: "monologue",
+        kind: "dream_summary",
+      }),
+      makeMessage({
+        id: "dispatch" as BotChatMessage["id"],
+        kind: "thread_dispatch",
+      }),
+    ];
+    expect(filterVisibleBotMessages(messages, false).map((message) => message.id)).toEqual([
+      "visible",
+    ]);
+    expect(filterVisibleBotMessages(messages, true)).toHaveLength(3);
+  });
+
+  it("derives inline status in attention, working, active, then idle order", () => {
+    const derive = (bot: Partial<Bot>, expiredThreadCount = 0, activeListenerCount = 0) =>
+      deriveBotInlineStatus({
+        bot: makeBot(bot),
+        expiredThreadCount,
+        activeListenerCount,
+      });
+
+    expect(derive({ presence: "error" }, 2)).toEqual({ label: "Error", tone: "attention" });
+    expect(derive({ presence: "needs_attention" }, 1)).toEqual({
+      label: "1 expired thread",
+      tone: "attention",
+    });
+    expect(derive({ presence: "needs_attention" })).toEqual({
+      label: "Needs attention",
+      tone: "attention",
+    });
+    expect(derive({ presence: "working", activeThreadCount: 2 })).toEqual({
+      label: "Working · 2 active",
+      tone: "working",
+    });
+    expect(derive({ presence: "working" })).toEqual({ label: "Working", tone: "working" });
+    expect(derive({ activeThreadCount: 1 })).toEqual({
+      label: "1 active thread",
+      tone: "active",
+    });
+    expect(derive({ pendingSilentCount: 3 })).toEqual({
+      label: "3 queued updates",
+      tone: "active",
+    });
+    expect(derive({}, 0, 4)).toEqual({ label: "4 active listeners", tone: "idle" });
+    expect(derive({})).toEqual({ label: "Idle", tone: "idle" });
   });
 });

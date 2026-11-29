@@ -679,5 +679,51 @@ it.effect(
         owner: { kind: "bot", botId: botA },
       });
       expect(ownCancel.cancelled).toBe(true);
+
+      // Source targetBotIds audience restriction blocks non-targeted bots at registration & dispatch.
+      const targetedSource = (yield* bus.upsertSource({
+        name: "Bot A Only Source",
+        scope: { kind: "global" },
+        targetBotIds: [botA],
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "targeted.tick" },
+      })).source;
+      expect(targetedSource.targetBotIds).toEqual([botA]);
+      const deniedTargetErr = yield* bus
+        .upsertListener({
+          name: "bot-b-sub-to-bot-a-source",
+          owner: { kind: "bot", botId: botB },
+          scope: { kind: "global" },
+          sourceId: targetedSource.id,
+          eventTypePattern: "targeted.*",
+          action: { kind: "bot_inbox", botId: botB, urgency: "silent" },
+        })
+        .pipe(Effect.flip);
+      expect(deniedTargetErr.message).toContain("does not publish to that bot");
+
+      // Thread event listener awaiting matches only thread-owned enabled listeners.
+      const waitThread = ThreadId.make("thread:wait-owner");
+      const otherThread = ThreadId.make("thread:wait-other");
+      const threadLis = (yield* bus.upsertListener({
+        name: "wait-for-deploy",
+        owner: { kind: "thread", threadId: waitThread },
+        scope: { kind: "global" },
+        eventTypePattern: "deploy.done",
+        once: true,
+        action: { kind: "thread_wake", threadId: waitThread },
+      })).listener;
+      const waitRes = yield* bus.awaitListeners({
+        threadId: waitThread,
+        listenerIds: [threadLis.id, "evtlis:nonexistent"],
+        awaited: true,
+      });
+      expect(waitRes.matched).toEqual([threadLis.id]);
+      expect(waitRes.unmatched).toEqual(["evtlis:nonexistent"]);
+      const wrongOwnerWait = yield* bus.awaitListeners({
+        threadId: otherThread,
+        listenerIds: [threadLis.id],
+        awaited: true,
+      });
+      expect(wrongOwnerWait.matched).toEqual([]);
+      expect(wrongOwnerWait.unmatched).toEqual([threadLis.id]);
     }).pipe(Effect.provide(makeTestLayer())),
 );

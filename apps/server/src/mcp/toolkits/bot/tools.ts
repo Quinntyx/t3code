@@ -282,11 +282,10 @@ const NotifyBotTool = Tool.make("notify_bot", {
 
 const EventEmitTool = Tool.make("event_emit", {
   description:
-    "Emit an immutable event into the scoped Event Stream. Pass a future ISO `deliverAt` timestamp to schedule a one-shot timer event (fires once, never self-spawns). Threads emit only into their own thread-local scope; bots emit into their own bot scope or member channels.",
+    "Emit an immutable event into this thread's local Event Stream. Pass a future ISO `deliverAt` timestamp to schedule a one-shot timer event (fires once, never self-spawns). Persistent bots are receivers only; owned worker threads notify their bot via `notify_bot`.",
   parameters: Schema.Struct({
     eventType: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
-    scopeKind: Schema.optional(Schema.Literals(["self", "channel"])),
-    roomId: Schema.optional(BotRoomId),
+    urgency: Schema.optional(BotNotificationUrgency),
     title: TrimmedNonEmptyString.check(Schema.isMaxLength(240)),
     payload: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
     deliverAt: Schema.optional(IsoDateTime),
@@ -321,6 +320,7 @@ const EventListenTool = Tool.make("event_listen", {
     eventTypePattern: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
     filters: Schema.optional(Schema.Array(EventFilterPredicate)),
     once: Schema.optional(Schema.Boolean),
+    await: Schema.optional(Schema.Boolean),
     urgency: Schema.optional(BotNotificationUrgency),
     promptTemplate: Schema.optional(Schema.String.check(Schema.isMaxLength(4_000))),
   }),

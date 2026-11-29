@@ -243,51 +243,22 @@ const handlers = {
           "thread.lifetime_expired is reserved for system lifetime deadlines.",
         );
       }
-
-      const kind = input.scopeKind ?? "self";
-      let eventScope: EventScope;
-      if (kind === "channel") {
-        if (botSession === null) {
-          return yield* mcpError(
-            "invalid_request",
-            "Only persistent bot sessions may emit channel-scoped events.",
-          );
-        }
-        const roomId = input.roomId ?? botSession.roomId ?? null;
-        if (roomId === null) {
-          return yield* mcpError(
-            "invalid_request",
-            "roomId is required for channel-scoped events.",
-          );
-        }
-        const room = yield* bots
-          .getRoom(roomId)
-          .pipe(Effect.mapError((error) => mcpError("orchestration_error", error.message)));
-        if (room === null || room.archived) {
-          return yield* mcpError("invalid_request", "Target channel not found.");
-        }
-        if (
-          room.leadBotId !== botSession.bot.id &&
-          !room.memberBotIds.includes(botSession.bot.id)
-        ) {
-          return yield* mcpError(
-            "invalid_request",
-            "This bot is not a member of the target channel.",
-          );
-        }
-        eventScope = { kind: "channel", roomId };
-      } else if (botSession !== null) {
-        eventScope = { kind: "bot", botId: botSession.bot.id };
-      } else {
-        eventScope = { kind: "thread", threadId: threadScope.thread.threadId };
+      if (botSession !== null) {
+        return yield* mcpError(
+          "invalid_request",
+          "Persistent bots are event receivers and cannot emit events as event sources. Register event sources in Settings or use send_bot_message to communicate.",
+        );
       }
+
+      const eventScope: EventScope = { kind: "thread", threadId: threadScope.thread.threadId };
 
       return yield* eventBus
         .emit({
           eventType: input.eventType,
           scope: eventScope,
           title: input.title,
-          createdByBotId: botSession?.bot.id ?? null,
+          createdByBotId: null,
+          ...(input.urgency === undefined ? {} : { urgency: input.urgency }),
           ...(input.payload === undefined ? {} : { payload: input.payload }),
           ...(input.deliverAt === undefined ? {} : { deliverAt: input.deliverAt }),
         })
@@ -383,7 +354,7 @@ const handlers = {
       const callerThread = yield* threadManagement
         .getThreadRecords(threadScope.thread.threadId, [])
         .pipe(Effect.mapError((error) => mcpError("orchestration_error", error.message)));
-      return yield* eventBus
+      const created = yield* eventBus
         .upsertListener({
           name: input.name,
           enabled: true,
@@ -401,6 +372,16 @@ const handlers = {
           runtimeModeCeiling: callerThread.thread.runtimeMode,
         })
         .pipe(Effect.mapError((error) => mcpError("invalid_request", error.message)));
+      if (input.await !== false) {
+        yield* eventBus
+          .awaitListeners({
+            threadId: threadScope.thread.threadId,
+            listenerIds: [created.listener.id],
+            awaited: true,
+          })
+          .pipe(Effect.ignore);
+      }
+      return created;
     }),
   ),
 

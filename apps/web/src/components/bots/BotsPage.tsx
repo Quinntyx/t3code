@@ -19,10 +19,15 @@ import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { BotChatPane } from "./BotChatPane";
 import { BotForm } from "./BotForm";
-import { BotInspector } from "./BotInspector";
+import { BotMiniProfileDialog } from "./BotMiniProfileDialog";
+import { BotProfileModal, type BotProfileTab } from "./BotProfileModal";
+import { BotRightPanel } from "./BotRightPanel";
 import { BotsSidebar, type SelectedBotChannel } from "./BotsSidebar";
 import { unwrapBotCommandResult } from "./bots.logic";
+import { AddBotsToChannelModal, ChannelListenersModal, EditChannelModal } from "./ChannelModals";
 import { RoomForm } from "./RoomForm";
+
+type ChannelModalKind = "edit" | "add_bots" | "listeners";
 
 export function BotsPage(props: {
   readonly initialBotId?: BotId;
@@ -62,6 +67,15 @@ export function BotsPage(props: {
   >(null);
   const [newCategoryName, setNewCategoryName] = useState("");
   const [savingCategory, setSavingCategory] = useState(false);
+  const [miniProfileBotId, setMiniProfileBotId] = useState<BotId | null>(null);
+  const [profileModalState, setProfileModalState] = useState<{
+    readonly botId: BotId;
+    readonly initialTab?: BotProfileTab;
+  } | null>(null);
+  const [channelModalState, setChannelModalState] = useState<{
+    readonly kind: ChannelModalKind;
+    readonly roomId: BotRoomId;
+  } | null>(null);
 
   const upsertCategory = useAtomCommand(serverEnvironment.upsertBotCategory);
 
@@ -86,6 +100,29 @@ export function BotsPage(props: {
     effectiveSelected?.kind === "room"
       ? (rooms.find((r) => r.id === effectiveSelected.roomId) ?? null)
       : null;
+
+  const miniProfileBot = miniProfileBotId
+    ? (bots.find((bot) => bot.id === miniProfileBotId) ?? null)
+    : null;
+  const profileModalBot = profileModalState
+    ? (bots.find((bot) => bot.id === profileModalState.botId) ?? null)
+    : null;
+  const channelModalRoom = channelModalState
+    ? (rooms.find((room) => room.id === channelModalState.roomId) ?? null)
+    : null;
+
+  const openBotProfile = (botId: BotId) => setMiniProfileBotId(botId);
+  const editBotProfile = (botId: BotId, initialTab?: BotProfileTab) => {
+    setMiniProfileBotId(null);
+    setProfileModalState(initialTab ? { botId, initialTab } : { botId });
+  };
+  const messageBot = (botId: BotId) => {
+    setMiniProfileBotId(null);
+    setSelected({ kind: "dm", botId });
+  };
+  const openChannelModal = (room: { readonly id: BotRoomId }, kind: ChannelModalKind) => {
+    setChannelModalState({ kind, roomId: room.id });
+  };
 
   if (!environmentId) {
     return (
@@ -131,6 +168,11 @@ export function BotsPage(props: {
           setDialogMode(categoryId ? { kind: "room", categoryId } : { kind: "room" })
         }
         onCreateCategory={() => setDialogMode({ kind: "category" })}
+        onOpenBotProfile={openBotProfile}
+        onEditBotProfile={editBotProfile}
+        onEditRoom={(room) => openChannelModal(room, "edit")}
+        onAddBotsToRoom={(room) => openChannelModal(room, "add_bots")}
+        onManageRoomListeners={(room) => openChannelModal(room, "listeners")}
       />
 
       <BotChatPane
@@ -140,19 +182,97 @@ export function BotsPage(props: {
         allBots={bots}
         inspectorOpen={inspectorOpen}
         onToggleInspector={() => setInspectorOpen((prev) => !prev)}
+        onOpenBotProfile={openBotProfile}
+        onEditRoom={(room) => openChannelModal(room, "edit")}
+        onAddBotsToRoom={(room) => openChannelModal(room, "add_bots")}
       />
 
       {inspectorOpen && (activeBot || activeRoom) ? (
-        <BotInspector
+        <BotRightPanel
           environmentId={environmentId}
           activeBot={activeBot}
           activeRoom={activeRoom}
           bots={bots}
-          categories={categories}
           threadBotMap={threadBotMap}
           threadLifetimes={threadLifetimes}
-          onBotDeleted={() => setSelected(null)}
-          onRoomDeleted={() => setSelected(null)}
+          onOpenBotProfile={openBotProfile}
+          onEditBotProfile={editBotProfile}
+          onEditRoom={(room) => openChannelModal(room, "edit")}
+          onAddBotsToRoom={(room) => openChannelModal(room, "add_bots")}
+          onOpenChannelListeners={(room) => openChannelModal(room, "listeners")}
+        />
+      ) : null}
+
+      {miniProfileBot ? (
+        <BotMiniProfileDialog
+          environmentId={environmentId}
+          bot={miniProfileBot}
+          open
+          threadBotMap={threadBotMap}
+          threadLifetimes={threadLifetimes}
+          onOpenChange={(open) => {
+            if (!open) setMiniProfileBotId(null);
+          }}
+          onEditProfile={editBotProfile}
+          onMessageBot={messageBot}
+        />
+      ) : null}
+
+      {profileModalBot && profileModalState ? (
+        <BotProfileModal
+          environmentId={environmentId}
+          bot={profileModalBot}
+          open
+          initialTab={profileModalState.initialTab}
+          categories={categories}
+          rooms={rooms}
+          threadBotMap={threadBotMap}
+          threadLifetimes={threadLifetimes}
+          onOpenChange={(open) => {
+            if (!open) setProfileModalState(null);
+          }}
+          onDeleted={(botId) => {
+            setProfileModalState(null);
+            if (effectiveSelected?.kind === "dm" && effectiveSelected.botId === botId) {
+              setSelected(null);
+            }
+          }}
+        />
+      ) : null}
+
+      {channelModalState && channelModalState.kind === "edit" ? (
+        <EditChannelModal
+          environmentId={environmentId}
+          room={channelModalRoom}
+          bots={bots}
+          categories={categories}
+          open
+          onOpenChange={(open) => {
+            if (!open) setChannelModalState(null);
+          }}
+        />
+      ) : null}
+
+      {channelModalState && channelModalState.kind === "add_bots" ? (
+        <AddBotsToChannelModal
+          environmentId={environmentId}
+          room={channelModalRoom}
+          bots={bots}
+          open
+          onOpenChange={(open) => {
+            if (!open) setChannelModalState(null);
+          }}
+        />
+      ) : null}
+
+      {channelModalState && channelModalState.kind === "listeners" ? (
+        <ChannelListenersModal
+          environmentId={environmentId}
+          room={channelModalRoom}
+          open
+          onOpenChange={(open) => {
+            if (!open) setChannelModalState(null);
+          }}
         />
       ) : null}
 

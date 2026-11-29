@@ -213,6 +213,7 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
       scope_kind TEXT NOT NULL,
       scope_id TEXT,
       config_json TEXT NOT NULL,
+      target_bot_ids_json TEXT,
       webhook_token_hash TEXT,
       webhook_secret TEXT,
       next_fire_at TEXT,
@@ -235,6 +236,7 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
       event_type TEXT NOT NULL,
       scope_kind TEXT NOT NULL,
       scope_id TEXT,
+      urgency TEXT NOT NULL DEFAULT 'when_idle',
       title TEXT NOT NULL,
       payload_json TEXT NOT NULL DEFAULT '{}',
       deliver_at TEXT NOT NULL,
@@ -245,6 +247,21 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
       delivered_at TEXT
     )
   `;
+  // Additive column upgrades for existing dev/local bots.sqlite files.
+  const ensureColumn = Effect.fn("BotDatabase.ensureColumn")(function* (
+    table: string,
+    column: string,
+    definition: string,
+  ) {
+    const cols = yield* sql<{ readonly name: string }>`
+      SELECT name FROM pragma_table_info(${table})
+    `;
+    if (!cols.some((c) => c.name === column)) {
+      yield* sql.unsafe(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  });
+  yield* ensureColumn("event_sources", "target_bot_ids_json", "TEXT");
+  yield* ensureColumn("event_stream", "urgency", "TEXT NOT NULL DEFAULT 'when_idle'");
   yield* sql`
     CREATE INDEX IF NOT EXISTS idx_event_stream_pending_deliver
     ON event_stream(deliver_at) WHERE status = 'pending'

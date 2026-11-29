@@ -122,6 +122,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as BotService from "../bots/BotService.ts";
+import * as EventBusService from "../bots/EventBusService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   clientModeCeiling,
@@ -1235,6 +1236,7 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
   const botServiceOption = yield* Effect.serviceOption(BotService.BotService);
+  const eventBusOption = yield* Effect.serviceOption(EventBusService.EventBusService);
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -2322,14 +2324,23 @@ const make = Effect.gen(function* () {
         const scheduled = yield* scheduledTasks
           .awaitTasks({ threadId, taskIds: input.taskIds, awaited })
           .pipe(Effect.mapError((cause) => failure("orchestration_error", cause.message)));
-        if (scheduled.unmatched.length === 0) return scheduled;
+        let matched = [...scheduled.matched];
+        let remaining = [...scheduled.unmatched];
+        if (remaining.length > 0 && eventBusOption._tag === "Some") {
+          const eventMatched = yield* eventBusOption.value
+            .awaitListeners({ threadId, listenerIds: remaining, awaited })
+            .pipe(Effect.mapError((cause) => failure("orchestration_error", cause.message)));
+          matched = [...matched, ...eventMatched.matched];
+          remaining = [...eventMatched.unmatched];
+        }
+        if (remaining.length === 0) return { matched, unmatched: [] };
         const native = yield* threadManagement
-          .awaitBackgroundTasks({ threadId, taskIds: scheduled.unmatched, awaited })
+          .awaitBackgroundTasks({ threadId, taskIds: remaining, awaited })
           .pipe(
             Effect.catch((cause) =>
-              scheduled.matched.length > 0 &&
+              matched.length > 0 &&
               (cause.reason === "unsupported" || cause.reason === "unavailable")
-                ? Effect.succeed({ matched: [], unmatched: scheduled.unmatched })
+                ? Effect.succeed({ matched: [], unmatched: remaining })
                 : Effect.fail(
                     failure(
                       cause.reason === "unsupported" || cause.reason === "unmatched"
@@ -2340,7 +2351,7 @@ const make = Effect.gen(function* () {
                   ),
             ),
           );
-        return { matched: [...scheduled.matched, ...native.matched], unmatched: native.unmatched };
+        return { matched: [...matched, ...native.matched], unmatched: native.unmatched };
       },
     ),
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {

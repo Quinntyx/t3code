@@ -45,13 +45,163 @@ export const BOT_ACCENT_COLORS = PROJECT_ICON_COLORS;
 
 const ACCENT_BY_VALUE = new Map(PROJECT_ICON_COLORS.map((entry) => [entry.value, entry]));
 
+const MENTION_PILL_BY_COLOR: Record<BotAccentColor, string> = {
+  gray: "bg-gray-500/15 text-gray-700 hover:bg-gray-500/25 dark:text-gray-300",
+  red: "bg-red-500/15 text-red-700 hover:bg-red-500/25 dark:text-red-300",
+  orange: "bg-orange-500/15 text-orange-700 hover:bg-orange-500/25 dark:text-orange-300",
+  amber: "bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 dark:text-amber-300",
+  yellow: "bg-yellow-500/15 text-yellow-700 hover:bg-yellow-500/25 dark:text-yellow-300",
+  lime: "bg-lime-500/15 text-lime-700 hover:bg-lime-500/25 dark:text-lime-300",
+  green: "bg-green-500/15 text-green-700 hover:bg-green-500/25 dark:text-green-300",
+  emerald: "bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300",
+  teal: "bg-teal-500/15 text-teal-700 hover:bg-teal-500/25 dark:text-teal-300",
+  cyan: "bg-cyan-500/15 text-cyan-700 hover:bg-cyan-500/25 dark:text-cyan-300",
+  sky: "bg-sky-500/15 text-sky-700 hover:bg-sky-500/25 dark:text-sky-300",
+  blue: "bg-blue-500/15 text-blue-700 hover:bg-blue-500/25 dark:text-blue-300",
+  indigo: "bg-indigo-500/15 text-indigo-700 hover:bg-indigo-500/25 dark:text-indigo-300",
+  violet: "bg-violet-500/15 text-violet-700 hover:bg-violet-500/25 dark:text-violet-300",
+  purple: "bg-purple-500/15 text-purple-700 hover:bg-purple-500/25 dark:text-purple-300",
+  fuchsia: "bg-fuchsia-500/15 text-fuchsia-700 hover:bg-fuchsia-500/25 dark:text-fuchsia-300",
+  pink: "bg-pink-500/15 text-pink-700 hover:bg-pink-500/25 dark:text-pink-300",
+  rose: "bg-rose-500/15 text-rose-700 hover:bg-rose-500/25 dark:text-rose-300",
+};
+
+const BANNER_BY_COLOR: Record<BotAccentColor, string> = {
+  gray: "bg-linear-to-r from-gray-500/25 via-gray-500/10 to-transparent",
+  red: "bg-linear-to-r from-red-500/25 via-red-500/10 to-transparent",
+  orange: "bg-linear-to-r from-orange-500/25 via-orange-500/10 to-transparent",
+  amber: "bg-linear-to-r from-amber-500/25 via-amber-500/10 to-transparent",
+  yellow: "bg-linear-to-r from-yellow-500/25 via-yellow-500/10 to-transparent",
+  lime: "bg-linear-to-r from-lime-500/25 via-lime-500/10 to-transparent",
+  green: "bg-linear-to-r from-green-500/25 via-green-500/10 to-transparent",
+  emerald: "bg-linear-to-r from-emerald-500/25 via-emerald-500/10 to-transparent",
+  teal: "bg-linear-to-r from-teal-500/25 via-teal-500/10 to-transparent",
+  cyan: "bg-linear-to-r from-cyan-500/25 via-cyan-500/10 to-transparent",
+  sky: "bg-linear-to-r from-sky-500/25 via-sky-500/10 to-transparent",
+  blue: "bg-linear-to-r from-blue-500/25 via-blue-500/10 to-transparent",
+  indigo: "bg-linear-to-r from-indigo-500/25 via-indigo-500/10 to-transparent",
+  violet: "bg-linear-to-r from-violet-500/25 via-violet-500/10 to-transparent",
+  purple: "bg-linear-to-r from-purple-500/25 via-purple-500/10 to-transparent",
+  fuchsia: "bg-linear-to-r from-fuchsia-500/25 via-fuchsia-500/10 to-transparent",
+  pink: "bg-linear-to-r from-pink-500/25 via-pink-500/10 to-transparent",
+  rose: "bg-linear-to-r from-rose-500/25 via-rose-500/10 to-transparent",
+};
+
 export function botAccentClasses(color: BotAccentColor) {
   const entry = ACCENT_BY_VALUE.get(color) ?? PROJECT_ICON_COLORS[0]!;
   return {
     dot: entry.swatchClassName,
     text: entry.className,
     badge: `border-border/80 bg-muted/40 ${entry.className}`,
+    mentionPill: MENTION_PILL_BY_COLOR[color] ?? MENTION_PILL_BY_COLOR.gray,
+    banner: BANNER_BY_COLOR[color] ?? BANNER_BY_COLOR.gray,
   };
+}
+
+const MENTION_BOUNDARY = /[\s([{>.,!?:;"'-]/;
+const HANDLE_CHARS = /[A-Za-z0-9_-]/;
+const BOT_MENTION_URL_PREFIX = "t3-context://v1/bot-mention/";
+
+function injectMentionsInLine(
+  line: string,
+  botsByHandle: ReadonlyMap<string, Pick<Bot, "handle">>,
+): string {
+  let out = "";
+  let index = 0;
+  let inInlineCode = false;
+  while (index < line.length) {
+    const char = line[index]!;
+    if (char === "`") {
+      inInlineCode = !inInlineCode;
+      out += char;
+      index += 1;
+      continue;
+    }
+    if (inInlineCode) {
+      out += char;
+      index += 1;
+      continue;
+    }
+    // Skip markdown link destinations so `](...@handle...)` is left alone.
+    if (char === "]" && line[index + 1] === "(") {
+      let depth = 0;
+      let cursor = index + 1;
+      for (; cursor < line.length; cursor += 1) {
+        const inner = line[cursor]!;
+        if (inner === "(") depth += 1;
+        else if (inner === ")") {
+          depth -= 1;
+          if (depth === 0) {
+            cursor += 1;
+            break;
+          }
+        }
+      }
+      out += line.slice(index, cursor);
+      index = cursor;
+      continue;
+    }
+    if (char !== "@") {
+      out += char;
+      index += 1;
+      continue;
+    }
+    const previous = index > 0 ? line[index - 1]! : "";
+    if (previous !== "" && !MENTION_BOUNDARY.test(previous)) {
+      out += char;
+      index += 1;
+      continue;
+    }
+    let end = index + 1;
+    while (end < line.length && HANDLE_CHARS.test(line[end]!)) end += 1;
+    const handle = line.slice(index + 1, end);
+    const mentioned = handle.length > 0 ? botsByHandle.get(handle.toLowerCase()) : undefined;
+    if (!mentioned) {
+      out += char;
+      index += 1;
+      continue;
+    }
+    // Already a link label: `[@handle](...)`.
+    if (line[end] === "]" && line[end + 1] === "(") {
+      out += line.slice(index, end);
+      index = end;
+      continue;
+    }
+    out += `[@${mentioned.handle}](${BOT_MENTION_URL_PREFIX}${mentioned.handle})`;
+    index = end;
+  }
+  return out;
+}
+
+/**
+ * Rewrites known `@handle` mentions into `t3-context://v1/bot-mention/...` markdown links,
+ * leaving code fences, inline code, link destinations, and emails untouched.
+ */
+export function injectBotMentionLinks(
+  text: string,
+  botsByHandle: ReadonlyMap<string, Pick<Bot, "handle">>,
+): string {
+  if (botsByHandle.size === 0 || !text.includes("@")) return text;
+  let inFence = false;
+  let fenceMarker = "";
+  return text
+    .split("\n")
+    .map((line) => {
+      const fence = /^\s*(```|~~~)/.exec(line);
+      if (fence) {
+        const marker = fence[1]!;
+        if (!inFence) {
+          inFence = true;
+          fenceMarker = marker;
+        } else if (marker === fenceMarker) {
+          inFence = false;
+          fenceMarker = "";
+        }
+        return line;
+      }
+      return inFence ? line : injectMentionsInLine(line, botsByHandle);
+    })
+    .join("\n");
 }
 
 export type BotPresenceDotKind = "working" | "active" | "reactive" | "attention";
@@ -69,17 +219,107 @@ export function resolveBotPresenceStatus(
   return "reactive";
 }
 
+const HIDDEN_IN_CHAT_VIEW_KINDS = new Set<BotChatMessage["kind"]>([
+  "dream_summary",
+  "thread_dispatch",
+]);
+
 export function filterVisibleBotMessages(
   messages: ReadonlyArray<BotChatMessage>,
   showMonologue: boolean,
 ): ReadonlyArray<BotChatMessage> {
   if (showMonologue) return messages;
-  return messages.filter((message) => message.visibility === "visible");
+  return messages.filter(
+    (message) => message.visibility === "visible" && !HIDDEN_IN_CHAT_VIEW_KINDS.has(message.kind),
+  );
+}
+
+export type BotInlineStatusTone = "attention" | "working" | "active" | "idle";
+
+export interface BotInlineStatus {
+  readonly label: string;
+  readonly tone: BotInlineStatusTone;
+}
+
+/**
+ * Single-line status used in the bot header and lists. Attention states win over activity,
+ * and an expiring thread outranks presence because it needs the user's hand.
+ */
+export function deriveBotInlineStatus(
+  input: {
+    readonly bot: Bot;
+    readonly expiredThreadCount: number;
+    readonly activeListenerCount: number;
+  },
+  resolve: MessageResolver = m,
+): BotInlineStatus {
+  const { bot, expiredThreadCount, activeListenerCount } = input;
+  if (bot.presence === "error") {
+    return { label: resolve(msg("Error")), tone: "attention" };
+  }
+  if (expiredThreadCount > 0) {
+    return {
+      label:
+        expiredThreadCount === 1
+          ? resolve(msg("{count} expired thread", { count: expiredThreadCount }))
+          : resolve(msg("{count} expired threads", { count: expiredThreadCount })),
+      tone: "attention",
+    };
+  }
+  if (bot.presence === "needs_attention") {
+    return { label: resolve(msg("Needs attention")), tone: "attention" };
+  }
+  if (bot.presence === "working" && bot.activeThreadCount > 0) {
+    return {
+      label: resolve(msg("Working · {count} active", { count: bot.activeThreadCount })),
+      tone: "working",
+    };
+  }
+  if (bot.presence === "working") {
+    return { label: resolve(msg("Working")), tone: "working" };
+  }
+  if (bot.activeThreadCount > 0) {
+    return {
+      label:
+        bot.activeThreadCount === 1
+          ? resolve(msg("{count} active thread", { count: bot.activeThreadCount }))
+          : resolve(msg("{count} active threads", { count: bot.activeThreadCount })),
+      tone: "active",
+    };
+  }
+  if (bot.pendingSilentCount > 0) {
+    return {
+      label:
+        bot.pendingSilentCount === 1
+          ? resolve(msg("{count} queued update", { count: bot.pendingSilentCount }))
+          : resolve(msg("{count} queued updates", { count: bot.pendingSilentCount })),
+      tone: "active",
+    };
+  }
+  if (activeListenerCount > 0) {
+    return {
+      label:
+        activeListenerCount === 1
+          ? resolve(msg("{count} active listener", { count: activeListenerCount }))
+          : resolve(msg("{count} active listeners", { count: activeListenerCount })),
+      tone: "idle",
+    };
+  }
+  return { label: resolve(msg("Idle")), tone: "idle" };
 }
 
 export interface BotLifetimeDisplay {
   readonly label: string;
   readonly tone: "active" | "urgent" | "expired" | "settled";
+}
+
+/**
+ * Parses `useNowMinute()` (`YYYY-MM-DDTHH:mm` UTC without trailing `Z`) as a UTC epoch timestamp
+ * so countdowns stay accurate in negative/positive local timezones.
+ */
+export function parseNowMinuteMs(minuteIso: string): number {
+  const normalized = /(?:Z|[+-]\d{2}:\d{2})$/.test(minuteIso) ? minuteIso : `${minuteIso}Z`;
+  return Date.parse(normalized);
 }
 
 export function formatBotLifetimeDisplay(

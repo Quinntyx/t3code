@@ -9,35 +9,57 @@ import type {
   EnvironmentId,
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { T, useGT } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import {
   ArrowLeftIcon,
+  BellIcon,
   BotIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   FolderPlusIcon,
   HashIcon,
   LockIcon,
+  MessageSquareIcon,
+  MoreHorizontalIcon,
+  PencilIcon,
   PlusIcon,
   SearchIcon,
   SettingsIcon,
+  Trash2Icon,
+  UserIcon,
+  UsersIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 
 import { cn } from "../../lib/utils";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
+import { stackedThreadToast, toastManager } from "../ui/toast";
 import {
   botAccentClasses,
   groupBotsAndRoomsByCategory,
   resolveBotPresenceStatus,
+  unwrapBotCommandResult,
 } from "./bots.logic";
 
 export type SelectedBotChannel =
   | { readonly kind: "dm"; readonly botId: BotId }
   | { readonly kind: "room"; readonly roomId: BotRoomId };
+
+type BotsContextTarget =
+  | { readonly kind: "bot"; readonly bot: Bot }
+  | { readonly kind: "room"; readonly room: BotRoom }
+  | { readonly kind: "category"; readonly category: BotCategory };
+
+interface BotsContextMenuState {
+  readonly x: number;
+  readonly y: number;
+  readonly target: BotsContextTarget;
+  readonly confirmDelete: boolean;
+}
 
 export interface BotsSidebarProps {
   readonly environmentId: EnvironmentId;
@@ -49,6 +71,11 @@ export interface BotsSidebarProps {
   readonly onCreateBot: (categoryId?: BotCategoryId) => void;
   readonly onCreateRoom: (categoryId?: BotCategoryId) => void;
   readonly onCreateCategory: () => void;
+  readonly onOpenBotProfile: (botId: BotId) => void;
+  readonly onEditBotProfile: (botId: BotId, tab?: "profile" | "listeners") => void;
+  readonly onEditRoom: (room: BotRoom) => void;
+  readonly onAddBotsToRoom: (room: BotRoom) => void;
+  readonly onManageRoomListeners: (room: BotRoom) => void;
 }
 
 export function BotsSidebar({
@@ -61,14 +88,28 @@ export function BotsSidebar({
   onCreateBot,
   onCreateRoom,
   onCreateCategory,
+  onOpenBotProfile,
+  onEditBotProfile,
+  onEditRoom,
+  onAddBotsToRoom,
+  onManageRoomListeners,
 }: BotsSidebarProps) {
   const gt = useGT();
+  const m = useMessages();
   const navigate = useNavigate();
   const [searchQuery, setSearchQuery] = useState("");
   const [localCollapsed, setLocalCollapsed] = useState<Readonly<Record<string, boolean>>>({});
+  const [contextMenu, setContextMenu] = useState<BotsContextMenuState | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const upsertCategory = useAtomCommand(serverEnvironment.upsertBotCategory);
+  const deleteCategory = useAtomCommand(serverEnvironment.deleteBotCategory);
+  const deleteRoom = useAtomCommand(serverEnvironment.deleteBotRoom);
   const canCreateBot = useAtomValue(serverEnvironment.upsertBot.permissionAtom(environmentId));
   const canCreateRoom = useAtomValue(serverEnvironment.upsertBotRoom.permissionAtom(environmentId));
+  const canDeleteRoom = useAtomValue(serverEnvironment.deleteBotRoom.permissionAtom(environmentId));
+  const canDeleteCategory = useAtomValue(
+    serverEnvironment.deleteBotCategory.permissionAtom(environmentId),
+  );
   const canManageCategories = useAtomValue(
     serverEnvironment.upsertBotCategory.permissionAtom(environmentId),
   );
@@ -79,6 +120,29 @@ export function BotsSidebar({
     rooms,
     searchQuery,
   });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- document-level listeners dismiss the cursor menu
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
+      close();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") close();
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [contextMenu]);
 
   const toggleCategoryCollapse = (category: BotCategory) => {
     const currentCollapsed = localCollapsed[category.id] ?? category.collapsed;
@@ -96,6 +160,60 @@ export function BotsSidebar({
       },
     });
   };
+
+  const openContextMenu = (event: React.MouseEvent, target: BotsContextTarget) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setContextMenu({ x: event.clientX, y: event.clientY, target, confirmDelete: false });
+  };
+
+  const openTriggerMenu = (event: React.MouseEvent, target: BotsContextTarget) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = event.currentTarget.getBoundingClientRect();
+    setContextMenu({
+      x: rect.right - 176,
+      y: rect.bottom + 4,
+      target,
+      confirmDelete: false,
+    });
+  };
+
+  const runAction = (action: () => void) => {
+    setContextMenu(null);
+    action();
+  };
+
+  const removeRoom = (room: BotRoom) => {
+    void deleteRoom({ environmentId, input: { roomId: room.id } }).then((result) => {
+      if (unwrapBotCommandResult(result, gt("Could not delete channel"), m) !== null) {
+        toastManager.add(stackedThreadToast({ type: "success", title: gt("Channel deleted") }));
+      }
+    });
+  };
+
+  const removeCategory = (category: BotCategory) => {
+    void deleteCategory({
+      environmentId,
+      input: { categoryId: category.id },
+    }).then((result) => {
+      if (unwrapBotCommandResult(result, gt("Could not delete category"), m) !== null) {
+        toastManager.add(stackedThreadToast({ type: "success", title: gt("Category deleted") }));
+      }
+    });
+  };
+
+  const menuPosition =
+    contextMenu && typeof window !== "undefined"
+      ? {
+          left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 200)),
+          top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 200)),
+        }
+      : null;
+  const contextTarget = contextMenu?.target ?? null;
+  const roomTarget = contextTarget?.kind === "room" ? contextTarget : null;
+  const botTarget = contextTarget?.kind === "bot" ? contextTarget : null;
+  const categoryTarget = contextTarget?.kind === "category" ? contextTarget : null;
 
   return (
     <aside className="flex h-full w-64 shrink-0 flex-col border-r border-border/70 bg-sidebar/60">
@@ -184,7 +302,10 @@ export function BotsSidebar({
           const canAddToCategory = isChannelsDefault ? canCreateRoom : canCreateBot;
           return (
             <section key={category.id} className="mb-3">
-              <div className="group flex items-center justify-between px-1.5 py-1">
+              <div
+                className="group flex items-center justify-between px-1.5 py-1"
+                onContextMenu={(event) => openContextMenu(event, { kind: "category", category })}
+              >
                 <button
                   type="button"
                   aria-expanded={!isCollapsed}
@@ -226,63 +347,76 @@ export function BotsSidebar({
                     const accent = botAccentClasses(bot.accentColor);
 
                     return (
-                      <button
+                      <div
                         key={bot.id}
-                        type="button"
-                        onClick={() => onSelect({ kind: "dm", botId: bot.id })}
-                        className={cn(
-                          "group relative flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors",
-                          isSelected
-                            ? "bg-accent text-foreground"
-                            : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-                        )}
+                        className="group/row relative"
+                        onContextMenu={(event) => openContextMenu(event, { kind: "bot", bot })}
                       >
-                        {/* Far-left Discord unread pill indicator */}
-                        {hasUnread && !isSelected ? (
-                          <span
-                            aria-hidden="true"
-                            className="absolute left-0 h-2 w-1 rounded-r-full bg-foreground"
-                          />
-                        ) : null}
+                        <button
+                          type="button"
+                          onClick={() => onSelect({ kind: "dm", botId: bot.id })}
+                          className={cn(
+                            "group relative flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 pe-8 text-left transition-colors",
+                            isSelected
+                              ? "bg-accent text-foreground"
+                              : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                          )}
+                        >
+                          {/* Far-left Discord unread pill indicator */}
+                          {hasUnread && !isSelected ? (
+                            <span
+                              aria-hidden="true"
+                              className="absolute left-0 h-2 w-1 rounded-r-full bg-foreground"
+                            />
+                          ) : null}
 
-                        {/* Circular avatar + bottom-right presence dot */}
-                        <span className="relative flex size-8 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-sm">
-                          <span aria-hidden="true">{bot.avatarEmoji ?? "🤖"}</span>
-                          <span
-                            aria-hidden="true"
-                            className={cn(
-                              "absolute -right-0.5 -bottom-0.5 size-3 rounded-full ring-2 ring-sidebar",
-                              presence === "working"
-                                ? "bg-warning"
-                                : presence === "active"
-                                  ? "bg-success"
-                                  : presence === "attention"
-                                    ? "bg-destructive"
-                                    : "border-2 border-muted-foreground/70 bg-sidebar",
-                            )}
-                          />
-                        </span>
-
-                        <span className="min-w-0 flex-1">
-                          <span
-                            className={cn(
-                              "block truncate text-sm leading-tight",
-                              hasUnread || isSelected
-                                ? "font-semibold text-foreground"
-                                : "font-medium text-muted-foreground group-hover:text-foreground",
-                            )}
-                          >
-                            {bot.name}
+                          {/* Circular avatar + bottom-right presence dot */}
+                          <span className="relative flex size-8 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-sm">
+                            <span aria-hidden="true">{bot.avatarEmoji ?? "🤖"}</span>
+                            <span
+                              aria-hidden="true"
+                              className={cn(
+                                "absolute -right-0.5 -bottom-0.5 size-3 rounded-full ring-2 ring-sidebar",
+                                presence === "working"
+                                  ? "bg-warning"
+                                  : presence === "active"
+                                    ? "bg-success"
+                                    : presence === "attention"
+                                      ? "bg-destructive"
+                                      : "border-2 border-muted-foreground/70 bg-sidebar",
+                              )}
+                            />
                           </span>
-                        </span>
 
-                        {bot.activeThreadCount > 0 ? (
-                          <span className="inline-flex items-center gap-1 text-2xs text-muted-foreground">
-                            <span className={cn("size-1.5 rounded-full", accent.dot)} />
-                            <span>{bot.activeThreadCount}</span>
+                          <span className="min-w-0 flex-1">
+                            <span
+                              className={cn(
+                                "block truncate text-sm leading-tight",
+                                hasUnread || isSelected
+                                  ? "font-semibold text-foreground"
+                                  : "font-medium text-muted-foreground group-hover:text-foreground",
+                              )}
+                            >
+                              {bot.name}
+                            </span>
                           </span>
-                        ) : null}
-                      </button>
+
+                          {bot.activeThreadCount > 0 ? (
+                            <span className="inline-flex items-center gap-1 text-2xs text-muted-foreground">
+                              <span className={cn("size-1.5 rounded-full", accent.dot)} />
+                              <span>{bot.activeThreadCount}</span>
+                            </span>
+                          ) : null}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={gt("Bot actions")}
+                          onClick={(event) => openTriggerMenu(event, { kind: "bot", bot })}
+                          className="absolute end-1 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover/row:opacity-100"
+                        >
+                          <MoreHorizontalIcon className="size-3.5" />
+                        </button>
+                      </div>
                     );
                   })}
 
@@ -291,42 +425,55 @@ export function BotsSidebar({
                     const isSelected = selected?.kind === "room" && selected.roomId === room.id;
                     const hasUnread = room.unreadCount > 0;
                     return (
-                      <button
+                      <div
                         key={room.id}
-                        type="button"
-                        onClick={() => onSelect({ kind: "room", roomId: room.id })}
-                        className={cn(
-                          "group relative flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors",
-                          isSelected
-                            ? "bg-accent text-foreground"
-                            : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-                        )}
+                        className="group/row relative"
+                        onContextMenu={(event) => openContextMenu(event, { kind: "room", room })}
                       >
-                        {hasUnread && !isSelected ? (
-                          <span
-                            aria-hidden="true"
-                            className="absolute left-0 h-2 w-1 rounded-r-full bg-foreground"
-                          />
-                        ) : null}
-
-                        <span className="relative flex size-6 shrink-0 items-center justify-center text-muted-foreground">
-                          <HashIcon className="size-4" />
-                          {room.projectId ? (
-                            <LockIcon className="absolute -top-0.5 -right-0.5 size-2.5 text-muted-foreground" />
-                          ) : null}
-                        </span>
-
-                        <span
+                        <button
+                          type="button"
+                          onClick={() => onSelect({ kind: "room", roomId: room.id })}
                           className={cn(
-                            "min-w-0 flex-1 truncate text-sm",
-                            hasUnread || isSelected
-                              ? "font-semibold text-foreground"
-                              : "font-medium text-muted-foreground group-hover:text-foreground",
+                            "group relative flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 pe-8 text-left transition-colors",
+                            isSelected
+                              ? "bg-accent text-foreground"
+                              : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
                           )}
                         >
-                          {room.slug}
-                        </span>
-                      </button>
+                          {hasUnread && !isSelected ? (
+                            <span
+                              aria-hidden="true"
+                              className="absolute left-0 h-2 w-1 rounded-r-full bg-foreground"
+                            />
+                          ) : null}
+
+                          <span className="relative flex size-6 shrink-0 items-center justify-center text-muted-foreground">
+                            <HashIcon className="size-4" />
+                            {room.projectId ? (
+                              <LockIcon className="absolute -top-0.5 -right-0.5 size-2.5 text-muted-foreground" />
+                            ) : null}
+                          </span>
+
+                          <span
+                            className={cn(
+                              "min-w-0 flex-1 truncate text-sm",
+                              hasUnread || isSelected
+                                ? "font-semibold text-foreground"
+                                : "font-medium text-muted-foreground group-hover:text-foreground",
+                            )}
+                          >
+                            {room.slug}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={gt("Channel actions")}
+                          onClick={(event) => openTriggerMenu(event, { kind: "room", room })}
+                          className="absolute end-1 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover/row:opacity-100"
+                        >
+                          <MoreHorizontalIcon className="size-3.5" />
+                        </button>
+                      </div>
                     );
                   })}
 
@@ -353,6 +500,148 @@ export function BotsSidebar({
           </div>
         ) : null}
       </nav>
+
+      {contextMenu && menuPosition
+        ? createPortal(
+            <div
+              ref={menuRef}
+              role="menu"
+              aria-label={gt("Actions")}
+              className="dropdown-glass fixed z-[130] min-w-48 rounded-lg p-1 shadow-lg outline-none"
+              style={{ left: menuPosition.left, top: menuPosition.top }}
+            >
+              {roomTarget ? (
+                <>
+                  <ContextMenuButton
+                    icon={<PencilIcon />}
+                    onClick={() => runAction(() => onEditRoom(roomTarget.room))}
+                  >
+                    <T>Edit channel</T>
+                  </ContextMenuButton>
+                  <ContextMenuButton
+                    icon={<UsersIcon />}
+                    onClick={() => runAction(() => onAddBotsToRoom(roomTarget.room))}
+                  >
+                    <T>Add bots</T>
+                  </ContextMenuButton>
+                  <ContextMenuButton
+                    icon={<BellIcon />}
+                    onClick={() => runAction(() => onManageRoomListeners(roomTarget.room))}
+                  >
+                    <T>Channel listeners</T>
+                  </ContextMenuButton>
+                  <div className="my-1 h-px bg-border/70" />
+                  <ContextMenuButton
+                    icon={<Trash2Icon />}
+                    destructive
+                    disabled={!canDeleteRoom}
+                    onClick={() => {
+                      if (!contextMenu.confirmDelete) {
+                        setContextMenu({ ...contextMenu, confirmDelete: true });
+                        return;
+                      }
+                      runAction(() => removeRoom(roomTarget.room));
+                    }}
+                  >
+                    {contextMenu.confirmDelete ? (
+                      <T>Confirm delete channel</T>
+                    ) : (
+                      <T>Delete channel</T>
+                    )}
+                  </ContextMenuButton>
+                </>
+              ) : null}
+
+              {botTarget ? (
+                <>
+                  <ContextMenuButton
+                    icon={<UserIcon />}
+                    onClick={() => runAction(() => onOpenBotProfile(botTarget.bot.id))}
+                  >
+                    <T>View profile</T>
+                  </ContextMenuButton>
+                  <ContextMenuButton
+                    icon={<PencilIcon />}
+                    onClick={() => runAction(() => onEditBotProfile(botTarget.bot.id, "profile"))}
+                  >
+                    <T>Edit profile</T>
+                  </ContextMenuButton>
+                  <ContextMenuButton
+                    icon={<MessageSquareIcon />}
+                    onClick={() => runAction(() => onEditBotProfile(botTarget.bot.id, "listeners"))}
+                  >
+                    <T>Event listeners</T>
+                  </ContextMenuButton>
+                </>
+              ) : null}
+
+              {categoryTarget ? (
+                <>
+                  <ContextMenuButton
+                    icon={<BotIcon />}
+                    disabled={!canCreateBot}
+                    onClick={() => runAction(() => onCreateBot(categoryTarget.category.id))}
+                  >
+                    <T>New bot here</T>
+                  </ContextMenuButton>
+                  <ContextMenuButton
+                    icon={<HashIcon />}
+                    disabled={!canCreateRoom}
+                    onClick={() => runAction(() => onCreateRoom(categoryTarget.category.id))}
+                  >
+                    <T>New channel here</T>
+                  </ContextMenuButton>
+                  <div className="my-1 h-px bg-border/70" />
+                  <ContextMenuButton
+                    icon={<Trash2Icon />}
+                    destructive
+                    disabled={!canDeleteCategory}
+                    onClick={() => {
+                      if (!contextMenu.confirmDelete) {
+                        setContextMenu({ ...contextMenu, confirmDelete: true });
+                        return;
+                      }
+                      runAction(() => removeCategory(categoryTarget.category));
+                    }}
+                  >
+                    {contextMenu.confirmDelete ? (
+                      <T>Confirm delete category</T>
+                    ) : (
+                      <T>Delete category</T>
+                    )}
+                  </ContextMenuButton>
+                </>
+              ) : null}
+            </div>,
+            document.body,
+          )
+        : null}
     </aside>
+  );
+}
+
+function ContextMenuButton(props: {
+  readonly icon: ReactNode;
+  readonly destructive?: boolean;
+  readonly disabled?: boolean;
+  readonly onClick: () => void;
+  readonly children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      disabled={props.disabled}
+      onClick={props.onClick}
+      className={cn(
+        "flex min-h-7 w-full items-center gap-2 rounded-sm px-2 py-1 text-left text-sm outline-none transition-colors hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-64 [&>svg]:size-4 [&>svg]:shrink-0 [&>svg]:opacity-80",
+        props.destructive
+          ? "text-destructive-foreground hover:bg-destructive/10 [&>svg]:text-current"
+          : "text-foreground [&>svg]:text-muted-foreground",
+      )}
+    >
+      {props.icon}
+      <span className="flex-1">{props.children}</span>
+    </button>
   );
 }

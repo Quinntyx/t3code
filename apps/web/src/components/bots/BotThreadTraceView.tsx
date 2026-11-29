@@ -1,0 +1,288 @@
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import type {
+  Bot,
+  BotChatMessage,
+  BotId,
+  BotRoom,
+  EnvironmentId,
+  ThreadId,
+} from "@t3tools/contracts";
+import { T, useGT, Var } from "gt-react";
+import { ActivityIcon, AtSignIcon, BrainIcon } from "lucide-react";
+import { useState } from "react";
+
+import { cn } from "../../lib/utils";
+import { useThreadProjection } from "../../state/entities";
+import { orchestrationEnvironment } from "../../state/orchestration";
+import ChatMarkdown, { type ChatMarkdownContextReference } from "../ChatMarkdown";
+import { ReadOnlyThreadTimeline } from "../chat/ReadOnlyThreadTimeline";
+import type { TurnItemSource } from "../chat/timelineRowContext";
+import { Spinner } from "../ui/spinner";
+import { botAccentClasses, injectBotMentionLinks } from "./bots.logic";
+
+const NO_ATTACHMENT_URLS = () => new Map<string, string>();
+const ignore = () => {};
+
+export interface BotThreadTraceViewProps {
+  readonly environmentId: EnvironmentId;
+  readonly activeBot: Bot | null;
+  readonly activeRoom: BotRoom | null;
+  readonly allBots: ReadonlyArray<Bot>;
+  /** Every recorded message for the open DM or channel, in chronological order. */
+  readonly messages: ReadonlyArray<BotChatMessage>;
+  readonly onOpenBotProfile?: ((botId: BotId) => void) | undefined;
+}
+
+/** The bot whose live provider session this channel's trace shows, or the lead as a default. */
+function resolveTraceBot(
+  activeBot: Bot | null,
+  activeRoom: BotRoom | null,
+  allBots: ReadonlyArray<Bot>,
+  selectedBotId: BotId | null,
+): Bot | null {
+  if (activeBot) return activeBot;
+  if (!activeRoom) return null;
+  const members = allBots.filter((bot) => activeRoom.memberBotIds.includes(bot.id));
+  const selected = selectedBotId ? members.find((bot) => bot.id === selectedBotId) : undefined;
+  if (selected) return selected;
+  return (
+    members.find((bot) => bot.id === activeRoom.leadBotId) ??
+    members.find((bot) => activeRoom.roomSessionThreadIds?.[bot.id] !== undefined) ??
+    members[0] ??
+    null
+  );
+}
+
+export function BotThreadTraceView(props: BotThreadTraceViewProps) {
+  const { activeBot, activeRoom, allBots, environmentId, messages } = props;
+  const [selectedBotId, setSelectedBotId] = useState<BotId | null>(null);
+  const traceBot = resolveTraceBot(activeBot, activeRoom, allBots, selectedBotId);
+
+  const providerThreadId: ThreadId | null = activeRoom
+    ? traceBot
+      ? (activeRoom.roomSessionThreadIds?.[traceBot.id] ?? null)
+      : null
+    : (activeBot?.dmThreadId ?? null);
+  const thread = useThreadProjection(
+    providerThreadId === null ? null : scopeThreadRef(environmentId, providerThreadId),
+  );
+
+  const turnItemSource: TurnItemSource = {
+    detail: (input) =>
+      orchestrationEnvironment.turnItem({
+        environmentId,
+        input,
+      }),
+  };
+
+  const memberBots = activeRoom
+    ? allBots.filter((bot) => activeRoom.memberBotIds.includes(bot.id))
+    : [];
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      {activeRoom && memberBots.length > 1 ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border/60 px-4 py-2">
+          <span className="mr-1 text-2xs text-muted-foreground">
+            <T>Agent</T>
+          </span>
+          {memberBots.map((bot) => {
+            const active = traceBot?.id === bot.id;
+            const hasSession = activeRoom.roomSessionThreadIds?.[bot.id] !== undefined;
+            return (
+              <button
+                key={bot.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setSelectedBotId(bot.id)}
+                className={cn(
+                  "flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-2xs transition-colors",
+                  active
+                    ? cn(
+                        "border-transparent font-medium",
+                        botAccentClasses(bot.accentColor).mentionPill,
+                      )
+                    : "border-border/70 bg-muted/30 text-muted-foreground hover:bg-muted/60",
+                )}
+              >
+                <span>{bot.avatarEmoji ?? "🤖"}</span>
+                <span className="max-w-28 truncate">{bot.name}</span>
+                {hasSession ? (
+                  <span className="size-1.5 rounded-full bg-success" aria-hidden="true" />
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+
+      {traceBot === null ? (
+        <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+          <ActivityIcon className="mb-3 size-8 text-muted-foreground/60" />
+          <p className="text-sm font-medium text-foreground">
+            <T>No agent to trace yet</T>
+          </p>
+          <p className="mt-1 max-w-sm text-xs text-muted-foreground">
+            <T>Send a message and this bot's live agent trajectory will appear here.</T>
+          </p>
+        </div>
+      ) : providerThreadId !== null && thread !== null ? (
+        <ReadOnlyThreadTimeline
+          // No ":" so the timeline finds no environment thread behind the key.
+          threadKey={`bot-trace-${encodeURIComponent(traceBot.id)}-${encodeURIComponent(providerThreadId)}`}
+          projection={thread.projection}
+          historyControls={undefined}
+          turnItemSource={turnItemSource}
+          attachmentUrls={NO_ATTACHMENT_URLS}
+          onImageExpand={ignore}
+          onFileOpen={ignore}
+          renderHtmlRender={() => (
+            <p className="chat-content-lane text-xs text-muted-foreground">
+              <T>Open the bot's thread to see this visual.</T>
+            </p>
+          )}
+        >
+          {() => null}
+        </ReadOnlyThreadTimeline>
+      ) : (
+        <RecordedTraceFallback
+          environmentId={environmentId}
+          traceBot={traceBot}
+          messages={messages}
+          allBots={allBots}
+          loading={providerThreadId !== null && thread === null}
+          onOpenBotProfile={props.onOpenBotProfile}
+        />
+      )}
+    </div>
+  );
+}
+
+function RecordedTraceFallback(props: {
+  readonly environmentId: EnvironmentId;
+  readonly traceBot: Bot;
+  readonly messages: ReadonlyArray<BotChatMessage>;
+  readonly allBots: ReadonlyArray<Bot>;
+  readonly loading: boolean;
+  readonly onOpenBotProfile?: ((botId: BotId) => void) | undefined;
+}) {
+  const { traceBot, messages, allBots } = props;
+  const gt = useGT();
+  const botsByHandle = new Map(allBots.map((bot) => [bot.handle.toLowerCase(), bot]));
+  const accent = botAccentClasses(traceBot.accentColor);
+  const renderBotMention = (ref: ChatMarkdownContextReference) => {
+    if (ref.kind !== "bot-mention") return <span>{ref.label}</span>;
+    const mentioned = botsByHandle.get(ref.contextId.toLowerCase());
+    if (!mentioned) return <span>{ref.label}</span>;
+    const mentionAccent = botAccentClasses(mentioned.accentColor);
+    return (
+      <button
+        type="button"
+        onClick={() => props.onOpenBotProfile?.(mentioned.id)}
+        className={cn(
+          "inline-flex items-center rounded px-1 py-0 font-medium transition-colors",
+          mentionAccent.mentionPill,
+        )}
+      >
+        {ref.label}
+      </button>
+    );
+  };
+  const steps = messages.filter(
+    (message) =>
+      message.botId === traceBot.id &&
+      (message.visibility === "monologue" ||
+        (message.visibility === "visible" && message.kind === "bot_message")),
+  );
+
+  return (
+    <div className="scrollbar-gutter-both min-h-0 flex-1 overflow-y-auto px-4 py-4">
+      <div className="mx-auto flex max-w-3xl flex-col gap-3">
+        <div
+          className={cn(
+            "flex items-center gap-2 rounded-lg border border-border/60 px-3 py-2",
+            accent.banner,
+          )}
+        >
+          {props.loading ? <Spinner size="sm" /> : <ActivityIcon className="size-4" />}
+          <div className="min-w-0">
+            <p className="flex items-center gap-1.5 text-sm font-medium text-foreground">
+              <Var>{traceBot.name}</Var>
+              <span className="text-xs text-muted-foreground">@{traceBot.handle}</span>
+            </p>
+            <p className="text-2xs text-muted-foreground">
+              <T>Live provider trace appears here once this bot runs a turn.</T>
+            </p>
+          </div>
+        </div>
+
+        {steps.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-border/70 bg-muted/20 p-6 text-center">
+            <p className="text-sm font-medium text-foreground">
+              <T>No recorded steps yet</T>
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              <T>Reasoning steps and sent messages show up here as the bot works.</T>
+            </p>
+          </div>
+        ) : (
+          steps.map((message) => {
+            const isReasoning = message.visibility === "monologue";
+            if (isReasoning) {
+              return (
+                <div key={message.id} className="flex gap-2.5">
+                  <span className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-muted-foreground">
+                    <BrainIcon className="size-3" />
+                  </span>
+                  <div className="min-w-0 flex-1 rounded-lg border border-dashed border-border/80 bg-muted/20 px-3 py-2 text-sm text-muted-foreground">
+                    <div className="mb-1 flex items-center gap-1.5 text-2xs">
+                      <AtSignIcon className="size-3" />
+                      <span>
+                        <T>Reasoning</T>
+                      </span>
+                    </div>
+                    <ChatMarkdown
+                      text={injectBotMentionLinks(message.text, botsByHandle)}
+                      cwd={undefined}
+                      environmentId={props.environmentId}
+                      className="text-muted-foreground"
+                      renderContextReference={renderBotMention}
+                      lineBreaks
+                    />
+                  </div>
+                </div>
+              );
+            }
+            return (
+              <div key={message.id} className="flex justify-start gap-2.5">
+                <button
+                  type="button"
+                  aria-label={gt("Open {name}", { name: traceBot.name })}
+                  onClick={() => props.onOpenBotProfile?.(traceBot.id)}
+                  className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                >
+                  {traceBot.avatarEmoji ?? "🤖"}
+                </button>
+                <div className="max-w-[82%] rounded-xl border border-border/70 bg-card px-3.5 py-2.5 text-sm text-foreground">
+                  <div className="mb-1 flex items-center gap-1.5 text-xs">
+                    <span className={cn("font-semibold", accent.text)}>{traceBot.name}</span>
+                    <span className="rounded bg-muted px-1.5 py-0 text-3xs text-muted-foreground">
+                      <T>Sent to chat</T>
+                    </span>
+                  </div>
+                  <ChatMarkdown
+                    text={injectBotMentionLinks(message.text, botsByHandle)}
+                    cwd={undefined}
+                    environmentId={props.environmentId}
+                    renderContextReference={renderBotMention}
+                    lineBreaks
+                  />
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+}

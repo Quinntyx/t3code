@@ -85,11 +85,19 @@ export const EventMcpPushSourceConfig = Schema.Struct({
 });
 export type EventMcpPushSourceConfig = typeof EventMcpPushSourceConfig.Type;
 
+export const EventThreadSourceConfig = Schema.Struct({
+  kind: Schema.Literal("thread"),
+  threadId: ThreadId,
+  eventType: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(EVENT_TYPE_MAX_CHARS))),
+});
+export type EventThreadSourceConfig = typeof EventThreadSourceConfig.Type;
+
 export const EventSourceConfig = Schema.Union([
   EventTimerIntervalConfig,
   EventTimerFixedTimeConfig,
   EventWebhookSourceConfig,
   EventMcpPushSourceConfig,
+  EventThreadSourceConfig,
 ]);
 export type EventSourceConfig = typeof EventSourceConfig.Type;
 
@@ -99,6 +107,8 @@ export const EventSource = Schema.Struct({
   enabled: Schema.Boolean,
   scope: EventSourceScope,
   config: EventSourceConfig,
+  /** When non-empty, only these bots (and rooms containing them) may subscribe to or receive events from this source. */
+  targetBotIds: Schema.optional(Schema.NullOr(Schema.Array(BotId))),
   webhookUrl: Schema.optional(Schema.NullOr(Schema.String)),
   nextFireAt: Schema.NullOr(IsoDateTime),
   lastFiredAt: Schema.NullOr(IsoDateTime),
@@ -116,6 +126,7 @@ export const StreamEvent = Schema.Struct({
   sourceId: Schema.NullOr(EventSourceId),
   eventType: TrimmedNonEmptyString.check(Schema.isMaxLength(EVENT_TYPE_MAX_CHARS)),
   scope: EventScope,
+  urgency: Schema.optional(BotNotificationUrgency),
   title: Schema.String.check(Schema.isMaxLength(EVENT_TITLE_MAX_CHARS)),
   payload: Schema.Record(Schema.String, Schema.Unknown),
   deliverAt: IsoDateTime,
@@ -134,6 +145,7 @@ export type EventFilterPredicate = typeof EventFilterPredicate.Type;
 
 export const EventListenerOwner = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("bot"), botId: BotId }),
+  Schema.Struct({ kind: Schema.Literal("room"), roomId: BotRoomId }),
   Schema.Struct({ kind: Schema.Literal("thread"), threadId: ThreadId }),
 ]);
 export type EventListenerOwner = typeof EventListenerOwner.Type;
@@ -146,6 +158,11 @@ export const EventListenerAction = Schema.Union([
     roomId: Schema.optional(Schema.NullOr(BotRoomId)),
     modelOverride: Schema.optional(Schema.NullOr(ModelSelection)),
     promptPrefix: Schema.optional(Schema.String.check(Schema.isMaxLength(4_000))),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("room_message"),
+    roomId: BotRoomId,
+    messageTemplate: Schema.optional(Schema.String.check(Schema.isMaxLength(4_000))),
   }),
   Schema.Struct({
     kind: Schema.Literal("bot_spawn_thread"),
@@ -213,6 +230,8 @@ export const EventSourceUpsertInput = Schema.Struct({
   enabled: Schema.optional(Schema.Boolean),
   scope: EventSourceScope,
   config: EventSourceConfig,
+  /** Optional allow-list of bots this source publishes to. Omit or pass null/empty for all bots & rooms. */
+  targetBotIds: Schema.optional(Schema.NullOr(Schema.Array(BotId))),
   /** Optional HMAC signing secret for webhook sources; auto-generated when signature verification is enabled and omitted. */
   webhookSigningSecret: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
 });
@@ -288,6 +307,7 @@ export const EventEmitInput = Schema.Struct({
   sourceId: Schema.optional(Schema.NullOr(EventSourceId)),
   eventType: TrimmedNonEmptyString.check(Schema.isMaxLength(EVENT_TYPE_MAX_CHARS)),
   scope: EventScope,
+  urgency: Schema.optional(BotNotificationUrgency),
   title: Schema.String.check(Schema.isMaxLength(EVENT_TITLE_MAX_CHARS)),
   payload: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
   /** Omit for immediate delivery, or pass a future ISO timestamp for a one-shot timer event. */

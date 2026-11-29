@@ -2,10 +2,9 @@ import { useAtomValue } from "@effect/atom-react";
 import type {
   Bot,
   BotId,
-  BotNotificationUrgency,
   BotRoomId,
   EnvironmentId,
-  EventScope,
+  EventSource,
   EventSourceConfig,
   EventSourceId,
   EventSourceScope,
@@ -17,13 +16,18 @@ import { Atom } from "effect/reactivity";
 import { T, useGT } from "gt-react";
 import {
   BotIcon,
+  CalendarClockIcon,
+  CheckIcon,
   CopyIcon,
   ExternalLinkIcon,
+  InfoIcon,
   PauseIcon,
   PencilIcon,
   PlayIcon,
+  PlugIcon,
   PlusIcon,
   RefreshCwIcon,
+  TimerIcon,
   Trash2Icon,
   WebhookIcon,
 } from "lucide-react";
@@ -36,6 +40,7 @@ import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { BotForm } from "../bots/BotForm";
 import { botAccentClasses, unwrapBotCommandResult } from "../bots/bots.logic";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -49,12 +54,16 @@ import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { stackedThreadToast, toastManager } from "../ui/toast";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ScheduledTasksSettings } from "./ScheduledTasksSettings";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 
 type NewSourceKind = "timer_interval" | "timer_fixed_time" | "webhook" | "mcp_push";
+type ConfigurableSource = EventSource & {
+  readonly config: Exclude<EventSourceConfig, { readonly kind: "thread" }>;
+};
 
 const DEFAULT_SOURCE_EVENT_TYPES: Readonly<Record<NewSourceKind, string>> = {
   timer_interval: "timer.heartbeat",
@@ -64,6 +73,33 @@ const DEFAULT_SOURCE_EVENT_TYPES: Readonly<Record<NewSourceKind, string>> = {
 };
 
 const BUILTIN_DEFAULT_EVENT_TYPES = new Set<string>(Object.values(DEFAULT_SOURCE_EVENT_TYPES));
+
+const SOURCE_TILE_CLASSNAME: Readonly<Record<NewSourceKind, string>> = {
+  timer_interval: "border-sky-500/25 bg-sky-500/12 text-sky-600 dark:text-sky-300",
+  timer_fixed_time: "border-violet-500/25 bg-violet-500/12 text-violet-600 dark:text-violet-300",
+  webhook: "border-emerald-500/25 bg-emerald-500/12 text-emerald-600 dark:text-emerald-300",
+  mcp_push: "border-amber-500/25 bg-amber-500/12 text-amber-600 dark:text-amber-300",
+};
+
+const DATE_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
+function formatTimestamp(iso: string): string {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? iso : DATE_TIME_FORMATTER.format(date);
+}
+
+function scopeToValue(scope: EventSourceScope): string {
+  if (scope.kind === "global") return "__global__";
+  if (scope.kind === "channel") return `room:${scope.roomId}`;
+  return scope.botId;
+}
+
+function configEventType(config: EventSourceConfig | undefined): string {
+  return config && config.kind !== "thread" ? (config.eventType ?? "") : "";
+}
 
 function resolveAbsoluteWebhookUrl(url: string, environmentHttpBaseUrl: string | null): string {
   if (!url.startsWith("/")) return url;
@@ -75,7 +111,182 @@ function resolveAbsoluteWebhookUrl(url: string, environmentHttpBaseUrl: string |
   }
   return url;
 }
+
 const FALSE_PERMISSION_ATOM = Atom.make(false);
+
+function BotAvatar({ bot }: { readonly bot: Bot }) {
+  const accent = botAccentClasses(bot.accentColor);
+  return (
+    <span className="relative grid size-8 shrink-0 place-items-center rounded-full border border-border/60 bg-muted/50 text-base leading-none shadow-xs/5">
+      <span aria-hidden>{bot.avatarEmoji ?? "🤖"}</span>
+      <span
+        aria-hidden
+        className={cn(
+          "absolute right-0 bottom-0 size-2.5 rounded-full ring-2 ring-background",
+          accent.dot,
+        )}
+      />
+    </span>
+  );
+}
+
+function SourceKindTile({ kind }: { readonly kind: NewSourceKind }) {
+  const Icon =
+    kind === "timer_interval"
+      ? TimerIcon
+      : kind === "timer_fixed_time"
+        ? CalendarClockIcon
+        : kind === "webhook"
+          ? WebhookIcon
+          : PlugIcon;
+  return (
+    <span
+      aria-hidden
+      className={cn(
+        "grid size-8 shrink-0 place-items-center rounded-lg border shadow-xs/5",
+        SOURCE_TILE_CLASSNAME[kind],
+      )}
+    >
+      <Icon className="size-4" />
+    </span>
+  );
+}
+
+function SourceSchedulePill({ source }: { readonly source: ConfigurableSource }) {
+  const gt = useGT();
+  const { config } = source;
+  if (config.kind === "timer_interval") {
+    const minutes = Math.max(1, Math.round(config.everyMs / 60_000));
+    if (minutes % 1440 === 0) {
+      return (
+        <Badge size="sm" variant="outline">
+          {gt("Every {count}d", { count: minutes / 1440 })}
+        </Badge>
+      );
+    }
+    if (minutes % 60 === 0) {
+      return (
+        <Badge size="sm" variant="outline">
+          {gt("Every {count}h", { count: minutes / 60 })}
+        </Badge>
+      );
+    }
+    return (
+      <Badge size="sm" variant="outline">
+        {gt("Every {count}m", { count: minutes })}
+      </Badge>
+    );
+  }
+  if (config.kind === "timer_fixed_time") {
+    const weekdays = config.weekdays ?? [];
+    const businessWeek = weekdays.length === 5 && weekdays.every((day) => day >= 1 && day <= 5);
+    return (
+      <Badge size="sm" variant="outline">
+        {businessWeek
+          ? gt("Weekdays at {time}", { time: config.timeOfDay })
+          : gt("Daily at {time}", { time: config.timeOfDay })}
+      </Badge>
+    );
+  }
+  if (config.kind === "webhook") {
+    return (
+      <Badge size="sm" variant="outline">
+        <T>Webhook</T>
+      </Badge>
+    );
+  }
+  return (
+    <Badge size="sm" variant="outline">
+      <T>MCP Push</T>
+    </Badge>
+  );
+}
+
+function SourceAudiencePill({
+  source,
+  bots,
+}: {
+  readonly source: ConfigurableSource;
+  readonly bots: readonly Bot[];
+}) {
+  const targetBotIds = source.targetBotIds ?? [];
+  if (targetBotIds.length === 0) {
+    return (
+      <Badge size="sm" variant="secondary">
+        <T>All bots</T>
+      </Badge>
+    );
+  }
+  const names = targetBotIds.flatMap((botId) => {
+    const bot = bots.find((candidate) => candidate.id === botId);
+    return bot ? [bot.name] : [];
+  });
+  return (
+    <Badge size="sm" variant="secondary">
+      {names.length > 0 ? names.join(", ") : <T>Unknown bots</T>}
+    </Badge>
+  );
+}
+
+function DetailLine({ label, value }: { readonly label: string; readonly value: string }) {
+  return (
+    <div className="flex items-baseline justify-between gap-4">
+      <dt className="text-muted-foreground">{label}</dt>
+      <dd className="font-mono text-2xs text-foreground">{value}</dd>
+    </div>
+  );
+}
+
+function SourceDetailsTooltip({
+  source,
+  bots,
+  rooms,
+}: {
+  readonly source: ConfigurableSource;
+  readonly bots: readonly Bot[];
+  readonly rooms: ReadonlyArray<{ readonly id: BotRoomId; readonly slug: string }>;
+}) {
+  const gt = useGT();
+  const { config, scope } = source;
+  const scopeLabel =
+    scope.kind === "global"
+      ? gt("Global")
+      : scope.kind === "bot"
+        ? (bots.find((bot) => bot.id === scope.botId)?.name ?? gt("Bot"))
+        : `#${rooms.find((room) => room.id === scope.roomId)?.slug ?? ""}`;
+  const eventType =
+    config.kind === "mcp_push"
+      ? (config.eventType ?? config.methodPattern)
+      : (config.eventType ?? gt("Built-in default"));
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button type="button" size="icon-xs" variant="ghost" aria-label={gt("Source details")}>
+            <InfoIcon className="size-3" />
+          </Button>
+        }
+      />
+      <TooltipPopup side="top" align="end">
+        <dl className="w-56 space-y-1 text-left">
+          <DetailLine label={gt("Event type")} value={eventType} />
+          <DetailLine label={gt("Scope")} value={scopeLabel} />
+          <DetailLine
+            label={gt("Fired")}
+            value={gt("{count} times", { count: source.fireCount })}
+          />
+          <DetailLine
+            label={gt("Next fire")}
+            value={source.nextFireAt ? formatTimestamp(source.nextFireAt) : gt("Not scheduled")}
+          />
+          {config.kind === "webhook" && config.signature ? (
+            <DetailLine label={gt("Signature header")} value={config.signature.header} />
+          ) : null}
+        </dl>
+      </TooltipPopup>
+    </Tooltip>
+  );
+}
 
 export function BotsSettingsPanel(target: {
   readonly environmentId?: EnvironmentId;
@@ -89,47 +300,33 @@ export function BotsSettingsPanel(target: {
   const activeEnvironmentId = target.environmentId ?? activeEnvironment?.environmentId ?? null;
   const environmentHttpBaseUrl = useEnvironmentHttpBaseUrl(activeEnvironmentId);
   const { bots, categories, rooms } = useEnvironmentBots(activeEnvironmentId);
-  const { sources, listeners, upcomingEvents } = useEnvironmentEvents(activeEnvironmentId);
+  const { sources } = useEnvironmentEvents(activeEnvironmentId);
 
   const [editingBot, setEditingBot] = useState<{ readonly bot: Bot | null } | null>(null);
   const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
-  const [listenerDialogOpen, setListenerDialogOpen] = useState(false);
+  const [editingSourceId, setEditingSourceId] = useState<EventSourceId | null>(null);
   const [revealedWebhookUrls, setRevealedWebhookUrls] = useState<Readonly<Record<string, string>>>(
     {},
   );
   const [busy, setBusy] = useState(false);
 
-  // New Event Source form state
+  // Event source form state
   const [sourceName, setSourceName] = useState("");
   const [sourceKind, setSourceKind] = useState<NewSourceKind>("timer_interval");
   const [sourceIntervalMinutes, setSourceIntervalMinutes] = useState("15");
-  const [sourceTimeOfDay, setSourceTimeOfDay] = useState("09:00");
+  const [sourceTimeOfDay, setSourceTimeOfDay] = useState("03:00");
   const [sourceEventType, setSourceEventType] = useState("timer.heartbeat");
   const [sourceWebhookSecret, setSourceWebhookSecret] = useState("");
   const [sourceMcpServerId, setSourceMcpServerId] = useState("");
   const [sourceMcpMethod, setSourceMcpMethod] = useState("notifications/*");
   const [sourceScopeValue, setSourceScopeValue] = useState<string>("__global__");
-
-  // New Event Listener form state
-  const [listenerName, setListenerName] = useState("");
-  const [listenerBotId, setListenerBotId] = useState<string>("");
-  const [listenerScopeValue, setListenerScopeValue] = useState<string>("__global__");
-  const [listenerSourceId, setListenerSourceId] = useState<string>("__any__");
-  const [listenerPattern, setListenerPattern] = useState("*");
-  const [listenerFilterField, setListenerFilterField] = useState("");
-  const [listenerFilterEquals, setListenerFilterEquals] = useState("");
-  const [listenerUrgency, setListenerUrgency] = useState<BotNotificationUrgency>("when_idle");
-  const [listenerActionKind, setListenerActionKind] = useState<"bot_inbox" | "bot_dream">(
-    "bot_inbox",
-  );
+  const [sourceAudienceMode, setSourceAudienceMode] = useState<"all" | "specific">("all");
+  const [sourceTargetBotIds, setSourceTargetBotIds] = useState<readonly BotId[]>([]);
 
   const upsertSource = useAtomCommand(serverEnvironment.upsertEventSource);
   const setSourceEnabled = useAtomCommand(serverEnvironment.setEventSourceEnabled);
   const deleteSource = useAtomCommand(serverEnvironment.deleteEventSource);
   const rotateWebhook = useAtomCommand(serverEnvironment.rotateEventSourceWebhookToken);
-  const upsertListener = useAtomCommand(serverEnvironment.upsertEventListener);
-  const setListenerEnabled = useAtomCommand(serverEnvironment.setEventListenerEnabled);
-  const deleteListener = useAtomCommand(serverEnvironment.deleteEventListener);
   const canManageBots = useAtomValue(
     activeEnvironmentId
       ? serverEnvironment.upsertBot.permissionAtom(activeEnvironmentId)
@@ -140,6 +337,13 @@ export function BotsSettingsPanel(target: {
       ? serverEnvironment.upsertEventSource.permissionAtom(activeEnvironmentId)
       : FALSE_PERMISSION_ATOM,
   );
+
+  const visibleSources = sources.filter(
+    (source): source is ConfigurableSource => source.config.kind !== "thread",
+  );
+  const editingSource = editingSourceId
+    ? (visibleSources.find((source) => source.id === editingSourceId) ?? null)
+    : null;
 
   const runAction = async <A, E>(
     label: string,
@@ -155,9 +359,75 @@ export function BotsSettingsPanel(target: {
     }
   };
 
-  const handleCreateSource = async (e: React.FormEvent) => {
+  const resetSourceForm = () => {
+    setEditingSourceId(null);
+    setSourceName("");
+    setSourceKind("timer_interval");
+    setSourceIntervalMinutes("15");
+    setSourceTimeOfDay("03:00");
+    setSourceEventType(DEFAULT_SOURCE_EVENT_TYPES.timer_interval);
+    setSourceWebhookSecret("");
+    setSourceMcpServerId("");
+    setSourceMcpMethod("notifications/*");
+    setSourceScopeValue("__global__");
+    setSourceAudienceMode("all");
+    setSourceTargetBotIds([]);
+  };
+
+  const openSourceDialog = (source: ConfigurableSource | null) => {
+    if (source === null) {
+      resetSourceForm();
+      setSourceDialogOpen(true);
+      return;
+    }
+    const { config } = source;
+    setEditingSourceId(source.id);
+    setSourceName(source.name);
+    setSourceKind(config.kind);
+    setSourceIntervalMinutes(
+      config.kind === "timer_interval"
+        ? String(Math.max(1, Math.round(config.everyMs / 60_000)))
+        : "15",
+    );
+    setSourceTimeOfDay(config.kind === "timer_fixed_time" ? config.timeOfDay : "03:00");
+    setSourceEventType(configEventType(config) || DEFAULT_SOURCE_EVENT_TYPES[config.kind]);
+    setSourceWebhookSecret("");
+    setSourceMcpServerId(config.kind === "mcp_push" ? (config.serverId ?? "") : "");
+    setSourceMcpMethod(config.kind === "mcp_push" ? config.methodPattern : "notifications/*");
+    setSourceScopeValue(scopeToValue(source.scope));
+    setSourceTargetBotIds(source.targetBotIds ?? []);
+    setSourceAudienceMode((source.targetBotIds ?? []).length > 0 ? "specific" : "all");
+    setSourceDialogOpen(true);
+  };
+
+  const applySourceTemplate = (template: {
+    readonly kind: NewSourceKind;
+    readonly name: string;
+    readonly intervalMinutes?: string;
+    readonly timeOfDay?: string;
+    readonly eventType: string;
+  }) => {
+    setSourceKind(template.kind);
+    setSourceName((current) => (current.trim().length > 0 ? current : template.name));
+    if (template.intervalMinutes !== undefined) {
+      setSourceIntervalMinutes(template.intervalMinutes);
+    }
+    if (template.timeOfDay !== undefined) {
+      setSourceTimeOfDay(template.timeOfDay);
+    }
+    setSourceEventType(template.eventType);
+  };
+
+  const toggleTargetBot = (botId: BotId) => {
+    setSourceTargetBotIds((current) =>
+      current.includes(botId) ? current.filter((id) => id !== botId) : [...current, botId],
+    );
+  };
+
+  const handleSubmitSource = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeEnvironmentId || !sourceName.trim()) return;
+    if (sourceAudienceMode === "specific" && sourceTargetBotIds.length === 0) return;
     const scope: EventSourceScope =
       sourceScopeValue === "__global__"
         ? { kind: "global" }
@@ -165,6 +435,8 @@ export function BotsSettingsPanel(target: {
           ? { kind: "channel", roomId: sourceScopeValue.slice("room:".length) as BotRoomId }
           : { kind: "bot", botId: sourceScopeValue as BotId };
     const trimmedSecret = sourceWebhookSecret.trim();
+    const existingSignature =
+      editingSource?.config.kind === "webhook" ? (editingSource.config.signature ?? null) : null;
     let config: EventSourceConfig;
     if (sourceKind === "timer_interval") {
       const mins = Math.max(1, Math.min(10080, Math.round(Number(sourceIntervalMinutes) || 15)));
@@ -176,22 +448,17 @@ export function BotsSettingsPanel(target: {
     } else if (sourceKind === "timer_fixed_time") {
       config = {
         kind: "timer_fixed_time",
-        timeOfDay: sourceTimeOfDay || "09:00",
+        timeOfDay: sourceTimeOfDay || "03:00",
         eventType: sourceEventType.trim() || "timer.daily",
       };
     } else if (sourceKind === "webhook") {
+      const signature = trimmedSecret
+        ? { header: "x-hub-signature-256", prefix: "sha256=", encoding: "hex" as const }
+        : (existingSignature ?? undefined);
       config = {
         kind: "webhook",
         eventType: sourceEventType.trim() || "webhook.received",
-        ...(trimmedSecret
-          ? {
-              signature: {
-                header: "x-hub-signature-256",
-                prefix: "sha256=",
-                encoding: "hex" as const,
-              },
-            }
-          : {}),
+        ...(signature ? { signature } : {}),
       };
     } else {
       config = {
@@ -200,25 +467,33 @@ export function BotsSettingsPanel(target: {
         methodPattern: sourceMcpMethod.trim() || "notifications/*",
       };
     }
+    const targetBotIds =
+      sourceAudienceMode === "specific" && sourceTargetBotIds.length > 0
+        ? [...sourceTargetBotIds]
+        : null;
+    const isEditing = editingSourceId !== null;
 
     await runAction(
-      gt("Could not create event source"),
+      isEditing ? gt("Could not save event source") : gt("Could not create event source"),
       () =>
         upsertSource({
           environmentId: activeEnvironmentId,
           input: {
+            ...(editingSourceId ? { id: editingSourceId } : {}),
+            ...(editingSource ? { enabled: editingSource.enabled } : {}),
             name: sourceName.trim(),
             scope,
             config,
+            targetBotIds,
             ...(sourceKind === "webhook" && trimmedSecret
               ? { webhookSigningSecret: trimmedSecret }
               : {}),
           },
         }),
-      (created) => {
-        if (created.webhookUrl) {
-          const url = resolveAbsoluteWebhookUrl(created.webhookUrl, environmentHttpBaseUrl);
-          setRevealedWebhookUrls((prev) => ({ ...prev, [created.source.id]: url }));
+      (saved) => {
+        if (!isEditing && saved.webhookUrl) {
+          const url = resolveAbsoluteWebhookUrl(saved.webhookUrl, environmentHttpBaseUrl);
+          setRevealedWebhookUrls((prev) => ({ ...prev, [saved.source.id]: url }));
           void navigator.clipboard?.writeText(url);
           toastManager.add(
             stackedThreadToast({
@@ -226,64 +501,22 @@ export function BotsSettingsPanel(target: {
               title: gt("Webhook source created and URL copied"),
             }),
           );
+        } else {
+          toastManager.add(
+            stackedThreadToast({
+              type: "success",
+              title: isEditing ? gt("Event source saved") : gt("Event source created"),
+            }),
+          );
         }
-        setSourceName("");
-        setSourceWebhookSecret("");
+        resetSourceForm();
         setSourceDialogOpen(false);
-      },
-    );
-  };
-
-  const handleCreateListener = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const targetBotId = (listenerBotId || bots[0]?.id) as BotId | undefined;
-    if (!activeEnvironmentId || !targetBotId || !listenerName.trim()) return;
-    const listenerScope: EventScope =
-      listenerScopeValue === "__bot__"
-        ? { kind: "bot", botId: targetBotId }
-        : listenerScopeValue.startsWith("room:")
-          ? { kind: "channel", roomId: listenerScopeValue.slice("room:".length) as BotRoomId }
-          : { kind: "global" };
-    const filters =
-      listenerFilterField.trim().length > 0 && listenerFilterEquals.trim().length > 0
-        ? [{ fieldPath: listenerFilterField.trim(), equals: listenerFilterEquals.trim() }]
-        : [];
-    const targetRoomId = listenerScope.kind === "channel" ? listenerScope.roomId : undefined;
-    await runAction(
-      gt("Could not create listener"),
-      () =>
-        upsertListener({
-          environmentId: activeEnvironmentId,
-          input: {
-            name: listenerName.trim(),
-            owner: { kind: "bot", botId: targetBotId },
-            scope: listenerScope,
-            sourceId: listenerSourceId !== "__any__" ? (listenerSourceId as EventSourceId) : null,
-            eventTypePattern: listenerPattern.trim() || "*",
-            filters,
-            action:
-              listenerActionKind === "bot_dream"
-                ? { kind: "bot_dream", botId: targetBotId }
-                : {
-                    kind: "bot_inbox",
-                    botId: targetBotId,
-                    urgency: listenerUrgency,
-                    ...(targetRoomId ? { roomId: targetRoomId } : {}),
-                  },
-          },
-        }),
-      () => {
-        setListenerName("");
-        setListenerFilterField("");
-        setListenerFilterEquals("");
-        setListenerDialogOpen(false);
       },
     );
   };
 
   return (
     <SettingsPageContainer>
-      {/* Bots Overview */}
       <SettingsSection
         {...setting("bots")}
         title={gt("Bots")}
@@ -311,43 +544,63 @@ export function BotsSettingsPanel(target: {
           </div>
         }
       >
+        <p className="max-w-2xl px-3 pt-3 pb-2 text-xs leading-normal text-muted-foreground text-pretty sm:px-4">
+          <T>
+            Persistent teammates with their own memory, model, and chat. Give a bot a heartbeat to
+            wake it on a schedule.
+          </T>
+        </p>
+
         {bots.length === 0 ? (
           <SettingsRow
             title={gt("No bots yet")}
             description={gt(
               "Create reactive bots with persistent memory, multi-bot channels, and event-driven triggers.",
             )}
-          >
-            <Button
-              size="xs"
-              disabled={!activeEnvironmentId || !canManageBots}
-              onClick={() => setEditingBot({ bot: null })}
-            >
-              <BotIcon className="mr-1.5 size-3.5" />
-              <T>Create bot</T>
-            </Button>
-          </SettingsRow>
-        ) : (
-          bots.map((bot) => {
-            const accent = botAccentClasses(bot.accentColor);
-            return (
-              <SettingsRow
-                key={bot.id}
-                title={
-                  <span className="flex items-center gap-2">
-                    <span className={cn("size-2 rounded-full", accent.dot)} />
-                    <span>{bot.avatarEmoji ?? "🤖"}</span>
-                    <span>{bot.name}</span>
-                    <span className="text-xs text-muted-foreground">@{bot.handle}</span>
-                  </span>
-                }
-                description={
-                  bot.description ||
-                  `${bot.modelSelection.model} · ${
-                    bot.hasActiveHeartbeat ? gt("Heartbeat active") : gt("Reactive")
-                  }`
-                }
+            control={
+              <Button
+                size="xs"
+                disabled={!activeEnvironmentId || !canManageBots}
+                onClick={() => setEditingBot({ bot: null })}
               >
+                <BotIcon className="mr-1.5 size-3.5" />
+                <T>Create bot</T>
+              </Button>
+            }
+          />
+        ) : (
+          bots.map((bot) => (
+            <SettingsRow
+              key={bot.id}
+              title={
+                <span className="flex min-w-0 items-center gap-2.5">
+                  <BotAvatar bot={bot} />
+                  <span className="truncate font-semibold">{bot.name}</span>
+                  <span className="shrink-0 rounded-full bg-muted/60 px-1.5 py-0.5 text-2xs leading-none font-normal text-muted-foreground">
+                    @{bot.handle}
+                  </span>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={<span className="inline-flex shrink-0 outline-none" tabIndex={0} />}
+                    >
+                      {bot.hasActiveHeartbeat ? (
+                        <Badge size="sm" variant="success">
+                          <T>Heartbeat</T>
+                        </Badge>
+                      ) : (
+                        <Badge size="sm" variant="outline">
+                          <T>Reactive</T>
+                        </Badge>
+                      )}
+                    </TooltipTrigger>
+                    <TooltipPopup side="top">
+                      {gt("Model {model}", { model: bot.modelSelection.model })}
+                    </TooltipPopup>
+                  </Tooltip>
+                </span>
+              }
+              description={bot.description || undefined}
+              control={
                 <div className="flex items-center gap-1.5">
                   <Button
                     size="xs"
@@ -365,7 +618,7 @@ export function BotsSettingsPanel(target: {
                     <T>Open chat</T>
                   </Button>
                   <Button
-                    size="xs"
+                    size="icon-xs"
                     variant="outline"
                     disabled={!canManageBots}
                     onClick={() => setEditingBot({ bot })}
@@ -374,9 +627,9 @@ export function BotsSettingsPanel(target: {
                     <PencilIcon className="size-3" />
                   </Button>
                 </div>
-              </SettingsRow>
-            );
-          })
+              }
+            />
+          ))
         )}
 
         {rooms.length > 0 ? (
@@ -385,21 +638,21 @@ export function BotsSettingsPanel(target: {
             description={gt("{count} active rooms configured in the Bots workspace", {
               count: rooms.length,
             })}
-          >
-            <Button
-              size="xs"
-              variant="outline"
-              onClick={() => {
-                void navigate({ to: "/bots" });
-              }}
-            >
-              <T>Open channels</T>
-            </Button>
-          </SettingsRow>
+            control={
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => {
+                  void navigate({ to: "/bots" });
+                }}
+              >
+                <T>Open channels</T>
+              </Button>
+            }
+          />
         ) : null}
       </SettingsSection>
 
-      {/* Unified Event Bus: Sources */}
       <SettingsSection
         {...setting("event-sources")}
         title={gt("Event sources")}
@@ -408,14 +661,21 @@ export function BotsSettingsPanel(target: {
             size="xs"
             variant="ghost-muted"
             disabled={!activeEnvironmentId || !canManageEvents}
-            onClick={() => setSourceDialogOpen(true)}
+            onClick={() => openSourceDialog(null)}
           >
             <PlusIcon className="size-3" />
             <T>New source</T>
           </Button>
         }
       >
-        {sources.length === 0 ? (
+        <p className="max-w-2xl px-3 pt-3 pb-2 text-xs leading-normal text-muted-foreground text-pretty sm:px-4">
+          <T>
+            Timers, webhooks, and MCP pushes that publish events to your bots and channels. Each
+            bot, channel, and thread decides on its own what to listen to.
+          </T>
+        </p>
+
+        {visibleSources.length === 0 ? (
           <SettingsRow
             title={gt("No event sources configured")}
             description={gt(
@@ -423,218 +683,153 @@ export function BotsSettingsPanel(target: {
             )}
           />
         ) : (
-          sources.map((source) => {
+          visibleSources.map((source) => {
             const copyableWebhookUrl = source.webhookUrl ?? revealedWebhookUrls[source.id] ?? null;
             return (
               <SettingsRow
                 key={source.id}
                 title={
-                  <span className="flex items-center gap-1.5">
-                    {source.config.kind === "webhook" ? <WebhookIcon className="size-3.5" /> : null}
-                    <span>{source.name}</span>
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <SourceKindTile kind={source.config.kind} />
+                    <span className="truncate font-semibold">{source.name}</span>
+                    {source.enabled ? null : (
+                      <Badge size="sm" variant="warning">
+                        <T>Paused</T>
+                      </Badge>
+                    )}
                   </span>
                 }
-                description={`${source.config.kind} · ${source.scope.kind}${
-                  source.nextFireAt ? ` · next ${source.nextFireAt}` : ""
-                }`}
-              >
-                <div className="flex items-center gap-1">
-                  {copyableWebhookUrl ? (
+                description={
+                  <span className="flex flex-wrap items-center gap-1.5">
+                    <SourceSchedulePill source={source} />
+                    <SourceAudiencePill source={source} bots={bots} />
+                  </span>
+                }
+                control={
+                  <div className="flex items-center gap-1">
+                    {copyableWebhookUrl ? (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(
+                            resolveAbsoluteWebhookUrl(copyableWebhookUrl, environmentHttpBaseUrl),
+                          );
+                          toastManager.add(
+                            stackedThreadToast({
+                              type: "success",
+                              title: gt("Webhook URL copied"),
+                            }),
+                          );
+                        }}
+                      >
+                        <CopyIcon className="mr-1 size-3" />
+                        <T>Copy URL</T>
+                      </Button>
+                    ) : null}
+                    {source.config.kind === "webhook" ? (
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="ghost"
+                        disabled={busy || !activeEnvironmentId || !canManageEvents}
+                        aria-label={gt("Rotate webhook token")}
+                        onClick={() =>
+                          activeEnvironmentId &&
+                          void runAction(
+                            gt("Could not rotate token"),
+                            () =>
+                              rotateWebhook({
+                                environmentId: activeEnvironmentId,
+                                input: { sourceId: source.id },
+                              }),
+                            (res) => {
+                              if (res.webhookUrl) {
+                                const url = resolveAbsoluteWebhookUrl(
+                                  res.webhookUrl,
+                                  environmentHttpBaseUrl,
+                                );
+                                setRevealedWebhookUrls((prev) => ({
+                                  ...prev,
+                                  [res.source.id]: url,
+                                }));
+                                void navigator.clipboard?.writeText(url);
+                              }
+                              toastManager.add(
+                                stackedThreadToast({
+                                  type: "success",
+                                  title: gt("Webhook token rotated and copied"),
+                                }),
+                              );
+                            },
+                          )
+                        }
+                      >
+                        <RefreshCwIcon className="size-3" />
+                      </Button>
+                    ) : null}
                     <Button
-                      size="xs"
-                      variant="outline"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(
-                          resolveAbsoluteWebhookUrl(copyableWebhookUrl, environmentHttpBaseUrl),
-                        );
-                        toastManager.add(
-                          stackedThreadToast({
-                            type: "success",
-                            title: gt("Webhook URL copied"),
-                          }),
-                        );
-                      }}
-                    >
-                      <CopyIcon className="mr-1 size-3" />
-                      <T>Copy URL</T>
-                    </Button>
-                  ) : null}
-                  {source.config.kind === "webhook" ? (
-                    <Button
+                      type="button"
                       size="icon-xs"
                       variant="ghost"
                       disabled={busy || !activeEnvironmentId || !canManageEvents}
-                      aria-label={gt("Rotate webhook token")}
+                      aria-label={source.enabled ? gt("Pause source") : gt("Resume source")}
                       onClick={() =>
                         activeEnvironmentId &&
-                        void runAction(
-                          gt("Could not rotate token"),
-                          () =>
-                            rotateWebhook({
-                              environmentId: activeEnvironmentId,
-                              input: { sourceId: source.id },
-                            }),
-                          (res) => {
-                            if (res.webhookUrl) {
-                              const url = resolveAbsoluteWebhookUrl(
-                                res.webhookUrl,
-                                environmentHttpBaseUrl,
-                              );
-                              setRevealedWebhookUrls((prev) => ({
-                                ...prev,
-                                [res.source.id]: url,
-                              }));
-                              void navigator.clipboard?.writeText(url);
-                            }
-                            toastManager.add(
-                              stackedThreadToast({
-                                type: "success",
-                                title: gt("Webhook token rotated and copied"),
-                              }),
-                            );
-                          },
+                        void runAction(gt("Could not toggle source"), () =>
+                          setSourceEnabled({
+                            environmentId: activeEnvironmentId,
+                            input: { sourceId: source.id, enabled: !source.enabled },
+                          }),
                         )
                       }
                     >
-                      <RefreshCwIcon className="size-3" />
+                      {source.enabled ? (
+                        <PauseIcon className="size-3" />
+                      ) : (
+                        <PlayIcon className="size-3" />
+                      )}
                     </Button>
-                  ) : null}
-                  <Button
-                    size="icon-xs"
-                    variant="ghost"
-                    disabled={busy || !activeEnvironmentId || !canManageEvents}
-                    aria-label={source.enabled ? gt("Pause source") : gt("Resume source")}
-                    onClick={() =>
-                      activeEnvironmentId &&
-                      void runAction(gt("Could not toggle source"), () =>
-                        setSourceEnabled({
-                          environmentId: activeEnvironmentId,
-                          input: { sourceId: source.id, enabled: !source.enabled },
-                        }),
-                      )
-                    }
-                  >
-                    {source.enabled ? (
-                      <PauseIcon className="size-3" />
-                    ) : (
-                      <PlayIcon className="size-3" />
-                    )}
-                  </Button>
-                  <Button
-                    size="icon-xs"
-                    variant="ghost"
-                    disabled={busy || !activeEnvironmentId || !canManageEvents}
-                    aria-label={gt("Delete source")}
-                    onClick={() =>
-                      activeEnvironmentId &&
-                      void runAction(gt("Could not delete source"), () =>
-                        deleteSource({
-                          environmentId: activeEnvironmentId,
-                          input: { sourceId: source.id },
-                        }),
-                      )
-                    }
-                  >
-                    <Trash2Icon className="size-3" />
-                  </Button>
-                </div>
-              </SettingsRow>
+                    <SourceDetailsTooltip source={source} bots={bots} rooms={rooms} />
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      disabled={!activeEnvironmentId || !canManageEvents}
+                      aria-label={gt("Edit {name}", { name: source.name })}
+                      onClick={() => openSourceDialog(source)}
+                    >
+                      <PencilIcon className="size-3" />
+                    </Button>
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      disabled={busy || !activeEnvironmentId || !canManageEvents}
+                      aria-label={gt("Delete source")}
+                      onClick={() =>
+                        activeEnvironmentId &&
+                        void runAction(gt("Could not delete source"), () =>
+                          deleteSource({
+                            environmentId: activeEnvironmentId,
+                            input: { sourceId: source.id },
+                          }),
+                        )
+                      }
+                    >
+                      <Trash2Icon className="size-3" />
+                    </Button>
+                  </div>
+                }
+              />
             );
           })
         )}
       </SettingsSection>
 
-      {/* Unified Event Bus: Listeners */}
-      <SettingsSection
-        {...setting("event-listeners")}
-        title={gt("Event listeners")}
-        headerAction={
-          <Button
-            size="xs"
-            variant="ghost-muted"
-            disabled={!activeEnvironmentId || !canManageEvents || bots.length === 0}
-            onClick={() => {
-              setListenerBotId(bots[0]?.id ?? "");
-              setListenerDialogOpen(true);
-            }}
-          >
-            <PlusIcon className="size-3" />
-            <T>New listener</T>
-          </Button>
-        }
-      >
-        {listeners.length === 0 ? (
-          <SettingsRow
-            title={gt("No listeners configured")}
-            description={gt(
-              "Listeners match scoped events by type pattern and JSON filters, then route them into a bot inbox, dreaming pass, or thread wake.",
-            )}
-          />
-        ) : (
-          listeners.map((listener) => (
-            <SettingsRow
-              key={listener.id}
-              title={listener.name}
-              description={`${listener.eventTypePattern} (${listener.scope.kind}) → ${listener.action.kind}`}
-            >
-              <div className="flex items-center gap-1">
-                <Button
-                  size="icon-xs"
-                  variant="ghost"
-                  disabled={busy || !activeEnvironmentId || !canManageEvents}
-                  aria-label={listener.enabled ? gt("Pause listener") : gt("Resume listener")}
-                  onClick={() =>
-                    activeEnvironmentId &&
-                    void runAction(gt("Could not toggle listener"), () =>
-                      setListenerEnabled({
-                        environmentId: activeEnvironmentId,
-                        input: { listenerId: listener.id, enabled: !listener.enabled },
-                      }),
-                    )
-                  }
-                >
-                  {listener.enabled ? (
-                    <PauseIcon className="size-3" />
-                  ) : (
-                    <PlayIcon className="size-3" />
-                  )}
-                </Button>
-                <Button
-                  size="icon-xs"
-                  variant="ghost"
-                  disabled={busy || !activeEnvironmentId || !canManageEvents}
-                  aria-label={gt("Delete listener")}
-                  onClick={() =>
-                    activeEnvironmentId &&
-                    void runAction(gt("Could not delete listener"), () =>
-                      deleteListener({
-                        environmentId: activeEnvironmentId,
-                        input: { listenerId: listener.id },
-                      }),
-                    )
-                  }
-                >
-                  <Trash2Icon className="size-3" />
-                </Button>
-              </div>
-            </SettingsRow>
-          ))
-        )}
-
-        {upcomingEvents.length > 0 ? (
-          <SettingsRow
-            title={gt("Upcoming stream events")}
-            description={gt("{count} pending one-shot or future events queued", {
-              count: upcomingEvents.length,
-            })}
-          />
-        ) : null}
-      </SettingsSection>
-
-      {/* Legacy Scheduled Tasks folded cleanly underneath */}
       <ScheduledTasksSettings {...target} />
 
-      {/* Edit / Create Bot Dialog */}
       <Dialog
         open={editingBot !== null}
         onOpenChange={(open) => {
@@ -663,19 +858,100 @@ export function BotsSettingsPanel(target: {
         </DialogPopup>
       </Dialog>
 
-      {/* New Event Source Dialog */}
-      <Dialog open={sourceDialogOpen} onOpenChange={setSourceDialogOpen}>
-        <DialogPopup className="max-w-md">
+      <Dialog
+        open={sourceDialogOpen}
+        onOpenChange={(open) => {
+          setSourceDialogOpen(open);
+          if (!open) setEditingSourceId(null);
+        }}
+      >
+        <DialogPopup className="max-w-lg">
           <DialogHeader>
             <DialogTitle>
-              <T>New event source</T>
+              {editingSource ? <T>Edit event source</T> : <T>New event source</T>}
             </DialogTitle>
             <DialogDescription>
-              <T>Create a recurring timer, webhook endpoint, or external MCP push source.</T>
+              {editingSource ? (
+                <T>Update this source's schedule, audience, and delivery settings.</T>
+              ) : (
+                <T>Create a recurring timer, webhook endpoint, or external MCP push source.</T>
+              )}
             </DialogDescription>
           </DialogHeader>
           <DialogPanel>
-            <form onSubmit={(e) => void handleCreateSource(e)} className="space-y-3">
+            <form onSubmit={(e) => void handleSubmitSource(e)} className="space-y-3">
+              {editingSource ? null : (
+                <div className="space-y-1.5">
+                  <Label>
+                    <T>Start from a template</T>
+                  </Label>
+                  <div className="flex flex-wrap gap-1.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() =>
+                        applySourceTemplate({
+                          kind: "timer_interval",
+                          name: gt("Heartbeat"),
+                          intervalMinutes: "15",
+                          eventType: "timer.heartbeat",
+                        })
+                      }
+                    >
+                      <TimerIcon className="size-3.5" />
+                      <T>Heartbeat (15m)</T>
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() =>
+                        applySourceTemplate({
+                          kind: "timer_fixed_time",
+                          name: gt("Daily dreaming"),
+                          timeOfDay: "03:00",
+                          eventType: "timer.daily",
+                        })
+                      }
+                    >
+                      <CalendarClockIcon className="size-3.5" />
+                      <T>Daily Dreaming (03:00)</T>
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() =>
+                        applySourceTemplate({
+                          kind: "webhook",
+                          name: gt("Webhook"),
+                          eventType: "webhook.received",
+                        })
+                      }
+                    >
+                      <WebhookIcon className="size-3.5" />
+                      <T>Webhook</T>
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() =>
+                        applySourceTemplate({
+                          kind: "mcp_push",
+                          name: gt("MCP push"),
+                          eventType: "",
+                        })
+                      }
+                    >
+                      <PlugIcon className="size-3.5" />
+                      <T>MCP Push</T>
+                    </Button>
+                  </div>
+                </div>
+              )}
+
               <div className="space-y-1">
                 <Label htmlFor="evtsrc-name">
                   <T>Name</T>
@@ -696,16 +972,15 @@ export function BotsSettingsPanel(target: {
                   </Label>
                   <Select
                     value={sourceKind}
-                    onValueChange={(v) => {
-                      if (v !== null) {
-                        const nextKind = v as NewSourceKind;
-                        setSourceKind(nextKind);
-                        setSourceEventType((current) =>
-                          current.trim() === "" || BUILTIN_DEFAULT_EVENT_TYPES.has(current.trim())
-                            ? DEFAULT_SOURCE_EVENT_TYPES[nextKind]
-                            : current,
-                        );
-                      }
+                    onValueChange={(value) => {
+                      if (value === null) return;
+                      const nextKind = value as NewSourceKind;
+                      setSourceKind(nextKind);
+                      setSourceEventType((current) =>
+                        current.trim() === "" || BUILTIN_DEFAULT_EVENT_TYPES.has(current.trim())
+                          ? DEFAULT_SOURCE_EVENT_TYPES[nextKind]
+                          : current,
+                      );
                     }}
                   >
                     <SelectTrigger>
@@ -744,8 +1019,8 @@ export function BotsSettingsPanel(target: {
                   </Label>
                   <Select
                     value={sourceScopeValue}
-                    onValueChange={(v) => {
-                      if (v !== null) setSourceScopeValue(v);
+                    onValueChange={(value) => {
+                      if (value !== null) setSourceScopeValue(value);
                     }}
                   >
                     <SelectTrigger>
@@ -753,11 +1028,11 @@ export function BotsSettingsPanel(target: {
                         {sourceScopeValue === "__global__" ? (
                           <T>Global</T>
                         ) : sourceScopeValue.startsWith("room:") ? (
-                          `#${rooms.find((r) => r.id === sourceScopeValue.slice("room:".length))?.slug ?? ""}`
+                          `#${rooms.find((room) => room.id === sourceScopeValue.slice("room:".length))?.slug ?? ""}`
                         ) : (
                           (() => {
-                            const b = bots.find((bot) => bot.id === sourceScopeValue);
-                            return b ? `${b.avatarEmoji ?? "🤖"} ${b.name}` : "";
+                            const bot = bots.find((candidate) => candidate.id === sourceScopeValue);
+                            return bot ? `${bot.avatarEmoji ?? "🤖"} ${bot.name}` : "";
                           })()
                         )}
                       </SelectValue>
@@ -766,19 +1041,80 @@ export function BotsSettingsPanel(target: {
                       <SelectItem value="__global__">
                         <T>Global</T>
                       </SelectItem>
-                      {bots.map((b) => (
-                        <SelectItem key={b.id} value={b.id}>
-                          {b.avatarEmoji ?? "🤖"} {b.name}
+                      {bots.map((bot) => (
+                        <SelectItem key={bot.id} value={bot.id}>
+                          {bot.avatarEmoji ?? "🤖"} {bot.name}
                         </SelectItem>
                       ))}
-                      {rooms.map((r) => (
-                        <SelectItem key={r.id} value={`room:${r.id}`}>
-                          #{r.slug}
+                      {rooms.map((room) => (
+                        <SelectItem key={room.id} value={`room:${room.id}`}>
+                          #{room.slug}
                         </SelectItem>
                       ))}
                     </SelectPopup>
                   </Select>
                 </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label>
+                  <T>Publishes to</T>
+                </Label>
+                <Select
+                  value={sourceAudienceMode}
+                  onValueChange={(value) => {
+                    if (value === null) return;
+                    setSourceAudienceMode(value as "all" | "specific");
+                  }}
+                >
+                  <SelectTrigger>
+                    <SelectValue>
+                      {sourceAudienceMode === "all" ? (
+                        <T>All bots &amp; channels</T>
+                      ) : (
+                        <T>Specific bots</T>
+                      )}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    <SelectItem value="all">
+                      <T>All bots &amp; channels</T>
+                    </SelectItem>
+                    <SelectItem value="specific">
+                      <T>Specific bots</T>
+                    </SelectItem>
+                  </SelectPopup>
+                </Select>
+                {sourceAudienceMode === "specific" ? (
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {bots.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">
+                        <T>No bots yet. Create a bot first.</T>
+                      </p>
+                    ) : sourceTargetBotIds.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">
+                        <T>Pick at least one bot. Without one, this publishes to everyone.</T>
+                      </p>
+                    ) : null}
+                    {bots.map((bot) => {
+                      const selected = sourceTargetBotIds.includes(bot.id);
+                      return (
+                        <Button
+                          key={bot.id}
+                          type="button"
+                          size="xs"
+                          variant={selected ? "secondary" : "outline"}
+                          aria-pressed={selected}
+                          onClick={() => toggleTargetBot(bot.id)}
+                        >
+                          {selected ? <CheckIcon className="size-3.5" /> : null}
+                          <span aria-hidden>{bot.avatarEmoji ?? "🤖"}</span>
+                          <span>{bot.name}</span>
+                        </Button>
+                      );
+                    })}
+                  </div>
+                ) : null}
               </div>
 
               {sourceKind === "webhook" ? (
@@ -875,297 +1211,14 @@ export function BotsSettingsPanel(target: {
                 <Button
                   type="submit"
                   size="sm"
-                  disabled={busy || !canManageEvents || !sourceName.trim()}
+                  disabled={
+                    busy ||
+                    !canManageEvents ||
+                    !sourceName.trim() ||
+                    (sourceAudienceMode === "specific" && sourceTargetBotIds.length === 0)
+                  }
                 >
-                  <T>Create source</T>
-                </Button>
-              </div>
-            </form>
-          </DialogPanel>
-        </DialogPopup>
-      </Dialog>
-
-      {/* New Event Listener Dialog */}
-      <Dialog open={listenerDialogOpen} onOpenChange={setListenerDialogOpen}>
-        <DialogPopup className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>
-              <T>New event listener</T>
-            </DialogTitle>
-            <DialogDescription>
-              <T>Subscribe a bot to matching events from the scoped Event Stream.</T>
-            </DialogDescription>
-          </DialogHeader>
-          <DialogPanel>
-            <form onSubmit={(e) => void handleCreateListener(e)} className="space-y-3">
-              <div className="space-y-1">
-                <Label htmlFor="evtlst-name">
-                  <T>Listener name</T>
-                </Label>
-                <Input
-                  id="evtlst-name"
-                  value={listenerName}
-                  onChange={(e) => setListenerName(e.target.value)}
-                  placeholder={gt("Route deploy webhooks to Ops Bot")}
-                  required
-                />
-              </div>
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <Label>
-                    <T>Target bot</T>
-                  </Label>
-                  <Select
-                    value={listenerBotId}
-                    onValueChange={(v) => {
-                      if (v !== null) {
-                        setListenerBotId(v);
-                        if (listenerScopeValue === "__bot__") {
-                          setListenerSourceId("__any__");
-                        }
-                      }
-                    }}
-                  >
-                    <SelectTrigger>
-                      <SelectValue>
-                        {(() => {
-                          const targetBot = bots.find(
-                            (b) => b.id === (listenerBotId || bots[0]?.id),
-                          );
-                          return targetBot
-                            ? `${targetBot.avatarEmoji ?? "🤖"} ${targetBot.name}`
-                            : "";
-                        })()}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectPopup>
-                      {bots.map((b) => (
-                        <SelectItem key={b.id} value={b.id}>
-                          {b.avatarEmoji ?? "🤖"} {b.name}
-                        </SelectItem>
-                      ))}
-                    </SelectPopup>
-                  </Select>
-                </div>
-
-                <div className="space-y-1">
-                  <Label htmlFor="evtlst-pattern">
-                    <T>Event type pattern</T>
-                  </Label>
-                  <Input
-                    id="evtlst-pattern"
-                    value={listenerPattern}
-                    onChange={(e) => setListenerPattern(e.target.value)}
-                    placeholder={gt("webhook.*")}
-                  />
-                </div>
-              </div>
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <Label>
-                    <T>Scope</T>
-                  </Label>
-                  <Select
-                    value={listenerScopeValue}
-                    onValueChange={(v) => {
-                      if (v !== null) {
-                        setListenerScopeValue(v);
-                        setListenerSourceId("__any__");
-                      }
-                    }}
-                  >
-                    <SelectTrigger>
-                      <SelectValue>
-                        {listenerScopeValue === "__global__" ? (
-                          <T>Global</T>
-                        ) : listenerScopeValue === "__bot__" ? (
-                          <T>Target bot scope</T>
-                        ) : (
-                          `#${rooms.find((r) => r.id === listenerScopeValue.slice("room:".length))?.slug ?? ""}`
-                        )}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectPopup>
-                      <SelectItem value="__global__">
-                        <T>Global</T>
-                      </SelectItem>
-                      <SelectItem value="__bot__">
-                        <T>Target bot scope</T>
-                      </SelectItem>
-                      {rooms.map((r) => (
-                        <SelectItem key={r.id} value={`room:${r.id}`}>
-                          #{r.slug}
-                        </SelectItem>
-                      ))}
-                    </SelectPopup>
-                  </Select>
-                </div>
-
-                <div className="space-y-1">
-                  <Label>
-                    <T>Event source (optional)</T>
-                  </Label>
-                  <Select
-                    value={listenerSourceId}
-                    onValueChange={(v) => {
-                      if (v !== null) setListenerSourceId(v);
-                    }}
-                  >
-                    <SelectTrigger>
-                      <SelectValue>
-                        {listenerSourceId === "__any__" ? (
-                          <T>Any source</T>
-                        ) : (
-                          (sources.find((s) => s.id === listenerSourceId)?.name ?? (
-                            <T>Any source</T>
-                          ))
-                        )}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectPopup>
-                      <SelectItem value="__any__">
-                        <T>Any source</T>
-                      </SelectItem>
-                      {sources
-                        .filter((src) => {
-                          if (listenerScopeValue === "__global__") {
-                            return src.scope.kind === "global";
-                          }
-                          if (listenerScopeValue === "__bot__") {
-                            const effectiveBotId = listenerBotId || bots[0]?.id || "";
-                            return (
-                              src.scope.kind === "bot" &&
-                              effectiveBotId !== "" &&
-                              src.scope.botId === effectiveBotId
-                            );
-                          }
-                          if (listenerScopeValue.startsWith("room:")) {
-                            const roomId = listenerScopeValue.slice("room:".length);
-                            return src.scope.kind === "channel" && src.scope.roomId === roomId;
-                          }
-                          return false;
-                        })
-                        .map((src) => (
-                          <SelectItem key={src.id} value={src.id}>
-                            {src.name}
-                          </SelectItem>
-                        ))}
-                    </SelectPopup>
-                  </Select>
-                </div>
-              </div>
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <Label htmlFor="evtlst-filter-field">
-                    <T>Filter field path (optional)</T>
-                  </Label>
-                  <Input
-                    id="evtlst-filter-field"
-                    value={listenerFilterField}
-                    onChange={(e) => setListenerFilterField(e.target.value)}
-                    placeholder={gt("action")}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label htmlFor="evtlst-filter-equals">
-                    <T>Filter equals (optional)</T>
-                  </Label>
-                  <Input
-                    id="evtlst-filter-equals"
-                    value={listenerFilterEquals}
-                    onChange={(e) => setListenerFilterEquals(e.target.value)}
-                    placeholder={gt("opened")}
-                  />
-                </div>
-              </div>
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <Label>
-                    <T>Action</T>
-                  </Label>
-                  <Select
-                    value={listenerActionKind}
-                    onValueChange={(v) => {
-                      if (v !== null) setListenerActionKind(v as "bot_inbox" | "bot_dream");
-                    }}
-                  >
-                    <SelectTrigger>
-                      <SelectValue>
-                        {listenerActionKind === "bot_inbox" ? (
-                          <T>Deliver to bot inbox</T>
-                        ) : (
-                          <T>Run memory dreaming</T>
-                        )}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectPopup>
-                      <SelectItem value="bot_inbox">
-                        <T>Deliver to bot inbox</T>
-                      </SelectItem>
-                      <SelectItem value="bot_dream">
-                        <T>Run memory dreaming</T>
-                      </SelectItem>
-                    </SelectPopup>
-                  </Select>
-                </div>
-
-                {listenerActionKind === "bot_inbox" ? (
-                  <div className="space-y-1">
-                    <Label>
-                      <T>Urgency</T>
-                    </Label>
-                    <Select
-                      value={listenerUrgency}
-                      onValueChange={(v) => {
-                        if (v !== null) setListenerUrgency(v as BotNotificationUrgency);
-                      }}
-                    >
-                      <SelectTrigger>
-                        <SelectValue>
-                          {listenerUrgency === "silent" ? (
-                            <T>Silent (queue)</T>
-                          ) : listenerUrgency === "when_idle" ? (
-                            <T>Wake when idle</T>
-                          ) : (
-                            <T>Interrupt now</T>
-                          )}
-                        </SelectValue>
-                      </SelectTrigger>
-                      <SelectPopup>
-                        <SelectItem value="silent">
-                          <T>Silent (queue)</T>
-                        </SelectItem>
-                        <SelectItem value="when_idle">
-                          <T>Wake when idle</T>
-                        </SelectItem>
-                        <SelectItem value="interrupt">
-                          <T>Interrupt now</T>
-                        </SelectItem>
-                      </SelectPopup>
-                    </Select>
-                  </div>
-                ) : null}
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setListenerDialogOpen(false)}
-                >
-                  <T>Cancel</T>
-                </Button>
-                <Button
-                  type="submit"
-                  size="sm"
-                  disabled={busy || !canManageEvents || !listenerName.trim()}
-                >
-                  <T>Create listener</T>
+                  {editingSource ? <T>Save source</T> : <T>Create source</T>}
                 </Button>
               </div>
             </form>

@@ -10,15 +10,17 @@ import type {
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
+  ActivityIcon,
   AtSignIcon,
   BotIcon,
-  EyeIcon,
-  EyeOffIcon,
   FolderGit2Icon,
   HashIcon,
+  MessageSquareIcon,
   PanelRightIcon,
   RotateCcwIcon,
   SendHorizontalIcon,
+  Settings2Icon,
+  UserPlusIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
@@ -28,17 +30,22 @@ import { useBotMessages } from "../../state/bots";
 import { useProjects } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
+import ChatMarkdown, { type ChatMarkdownContextReference } from "../ChatMarkdown";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/textarea";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { BotBubbledActionCard } from "./BotBubbledActionCard";
+import { BotThreadTraceView } from "./BotThreadTraceView";
 import {
   type ActiveMentionQuery,
   botAccentClasses,
+  deriveBotInlineStatus,
   detectActiveMentionQuery,
   filterVisibleBotMessages,
   formatContextReleaseCountdown,
+  injectBotMentionLinks,
   insertMentionHandle,
+  parseNowMinuteMs,
   resolveBotPresenceStatus,
   unwrapBotCommandResult,
 } from "./bots.logic";
@@ -50,7 +57,12 @@ export interface BotChatPaneProps {
   readonly allBots: ReadonlyArray<Bot>;
   readonly inspectorOpen: boolean;
   readonly onToggleInspector: () => void;
+  readonly onOpenBotProfile?: ((botId: BotId) => void) | undefined;
+  readonly onEditRoom?: ((room: BotRoom) => void) | undefined;
+  readonly onAddBotsToRoom?: ((room: BotRoom) => void) | undefined;
 }
+
+type BotChatViewMode = "chat" | "trace";
 
 export function BotChatPane({
   environmentId,
@@ -59,16 +71,19 @@ export function BotChatPane({
   allBots,
   inspectorOpen,
   onToggleInspector,
+  onOpenBotProfile,
+  onEditRoom,
+  onAddBotsToRoom,
 }: BotChatPaneProps) {
   const gt = useGT();
   const m = useMessages();
   const navigate = useNavigate();
   const projects = useProjects().filter((project) => project.environmentId === environmentId);
-  const nowMs = Date.parse(useNowMinute());
+  const nowMs = parseNowMinuteMs(useNowMinute());
 
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
-  const [showMonologue, setShowMonologue] = useState(false);
+  const [viewMode, setViewMode] = useState<BotChatViewMode>("chat");
   const [mentionQuery, setMentionQuery] = useState<ActiveMentionQuery | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -82,8 +97,7 @@ export function BotChatPane({
 
   const messagesQuery = useBotMessages(environmentId, target);
   const rawMessages = messagesQuery.data?.messages ?? [];
-  const visibleMessages = filterVisibleBotMessages(rawMessages, showMonologue);
-  const hiddenMonologueCount = rawMessages.length - visibleMessages.length;
+  const visibleMessages = filterVisibleBotMessages(rawMessages, false);
 
   const sendBotMessage = useAtomCommand(serverEnvironment.sendBotMessage);
   const markBotRead = useAtomCommand(serverEnvironment.markBotRead);
@@ -97,6 +111,9 @@ export function BotChatPane({
   );
 
   const botById = new Map<BotId, Bot>(allBots.map((b) => [b.id, b]));
+  const botsByHandle = new Map<string, Bot>(
+    allBots.map((b) => [b.handle.toLowerCase(), b] as const),
+  );
   const roomProject = activeRoom?.projectId
     ? (projects.find((p) => p.id === activeRoom.projectId) ?? null)
     : null;
@@ -132,10 +149,10 @@ export function BotChatPane({
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls DOM sentinel into view when new visible messages arrive
   useEffect(() => {
-    if (visibleMessages.length > 0) {
+    if (viewMode === "chat" && visibleMessages.length > 0) {
       scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
     }
-  }, [visibleMessages.length]);
+  }, [viewMode, visibleMessages.length]);
 
   const handleDraftChange = (nextValue: string, caret: number) => {
     setDraft(nextValue);
@@ -226,6 +243,31 @@ export function BotChatPane({
   const dmReleaseLabel = activeBot
     ? formatContextReleaseCountdown(activeBot.dmContextReleaseAfter, nowMs, m)
     : null;
+  const dmStatus = activeBot
+    ? deriveBotInlineStatus({ bot: activeBot, expiredThreadCount: 0, activeListenerCount: 0 }, m)
+    : null;
+
+  // Discord-style mention pill. Inside an outgoing bubble the accent tint would vanish against
+  // the primary fill, so those use a translucent high-contrast pill instead.
+  const renderBotMention = (reference: ChatMarkdownContextReference, inUserBubble: boolean) => {
+    if (reference.kind !== "bot-mention") return <span>{reference.label}</span>;
+    const mentioned = botsByHandle.get(reference.contextId.toLowerCase());
+    if (!mentioned) return <span>{reference.label}</span>;
+    return (
+      <button
+        type="button"
+        onClick={() => onOpenBotProfile?.(mentioned.id)}
+        className={cn(
+          "mx-0.5 inline-flex items-baseline rounded px-1 py-0 align-baseline font-medium transition-colors",
+          inUserBubble
+            ? "bg-primary-foreground/20 text-primary-foreground hover:bg-primary-foreground/30"
+            : botAccentClasses(mentioned.accentColor).mentionPill,
+        )}
+      >
+        @{mentioned.handle}
+      </button>
+    );
+  };
 
   return (
     <div className="flex min-w-0 flex-1 flex-col bg-background">
@@ -256,7 +298,12 @@ export function BotChatPane({
             </>
           ) : activeBot ? (
             <>
-              <span className="relative flex size-8 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-sm">
+              <button
+                type="button"
+                aria-label={gt("Open {name}'s profile", { name: activeBot.name })}
+                onClick={() => onOpenBotProfile?.(activeBot.id)}
+                className="relative flex size-8 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+              >
                 <span>{activeBot.avatarEmoji ?? "🤖"}</span>
                 <span
                   aria-hidden="true"
@@ -271,13 +318,35 @@ export function BotChatPane({
                           : "border-2 border-muted-foreground/70 bg-background",
                   )}
                 />
-              </span>
+              </button>
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
                   <h2 className="truncate text-sm font-semibold text-foreground">
-                    {activeBot.name}
+                    <button
+                      type="button"
+                      onClick={() => onOpenBotProfile?.(activeBot.id)}
+                      className="truncate hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                    >
+                      {activeBot.name}
+                    </button>
                   </h2>
                   <span className="text-xs text-muted-foreground">@{activeBot.handle}</span>
+                  {dmStatus ? (
+                    <span
+                      className={cn(
+                        "rounded border px-1.5 py-0 text-2xs",
+                        dmStatus.tone === "attention"
+                          ? "border-destructive/30 bg-destructive/10 text-destructive"
+                          : dmStatus.tone === "working"
+                            ? "border-warning/30 bg-warning/10 text-warning"
+                            : dmStatus.tone === "active"
+                              ? "border-success/30 bg-success/10 text-success"
+                              : "border-border/60 bg-muted/40 text-muted-foreground",
+                      )}
+                    >
+                      {dmStatus.label}
+                    </span>
+                  ) : null}
                   <span className="rounded border border-border/60 bg-muted/40 px-1.5 py-0 text-2xs text-muted-foreground">
                     {activeBot.modelSelection.model}
                   </span>
@@ -309,23 +378,62 @@ export function BotChatPane({
               <T>Reset context</T>
             </Button>
           ) : null}
-          <Button
-            type="button"
-            variant={showMonologue ? "secondary" : "ghost"}
-            size="xs"
-            onClick={() => setShowMonologue((prev) => !prev)}
-            aria-pressed={showMonologue}
+          {activeRoom && onAddBotsToRoom ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              onClick={() => onAddBotsToRoom(activeRoom)}
+              aria-label={gt("Add bots to this channel")}
+            >
+              <UserPlusIcon className="size-4" />
+            </Button>
+          ) : null}
+          {activeRoom && onEditRoom ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              onClick={() => onEditRoom(activeRoom)}
+              aria-label={gt("Edit this channel")}
+            >
+              <Settings2Icon className="size-4" />
+            </Button>
+          ) : null}
+          <div
+            role="group"
+            aria-label={gt("Message view")}
+            className="flex items-center rounded-md border border-border/70 bg-muted/30 p-0.5"
           >
-            {showMonologue ? (
-              <EyeIcon className="mr-1 size-3" />
-            ) : (
-              <EyeOffIcon className="mr-1 size-3" />
-            )}
-            <T>Monologue</T>
-            {hiddenMonologueCount > 0 && !showMonologue ? (
-              <span className="ml-1 text-2xs text-muted-foreground">({hiddenMonologueCount})</span>
-            ) : null}
-          </Button>
+            <button
+              type="button"
+              aria-pressed={viewMode === "chat"}
+              onClick={() => setViewMode("chat")}
+              className={cn(
+                "flex items-center gap-1 rounded px-2 py-0.5 text-2xs transition-colors",
+                viewMode === "chat"
+                  ? "bg-background text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <MessageSquareIcon className="size-3" />
+              <T>Chat</T>
+            </button>
+            <button
+              type="button"
+              aria-pressed={viewMode === "trace"}
+              onClick={() => setViewMode("trace")}
+              className={cn(
+                "flex items-center gap-1 rounded px-2 py-0.5 text-2xs transition-colors",
+                viewMode === "trace"
+                  ? "bg-background text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <ActivityIcon className="size-3" />
+              <T>Agent trace</T>
+            </button>
+          </div>
           <Button
             type="button"
             variant={inspectorOpen ? "secondary" : "ghost"}
@@ -340,136 +448,153 @@ export function BotChatPane({
       </header>
 
       {/* Message stream */}
-      <div className="scrollbar-gutter-both flex-1 overflow-y-auto px-4 py-4">
-        <div className="mx-auto flex max-w-3xl flex-col gap-3">
-          {visibleMessages.length === 0 ? (
-            <div className="my-10 rounded-xl border border-dashed border-border/70 bg-muted/20 p-6 text-center">
-              <p className="text-sm font-medium text-foreground">
-                {activeRoom ? (
-                  <T>
-                    Start a conversation in #<Var>{activeRoom.slug}</Var>
-                  </T>
-                ) : (
-                  <T>
-                    Say hello to <Var>{activeBot?.name}</Var>
-                  </T>
-                )}
-              </p>
-              <p className="mt-1 text-xs text-muted-foreground">
-                {activeRoom ? (
-                  leadBot ? (
+      {viewMode === "chat" ? (
+        <div className="scrollbar-gutter-both flex-1 overflow-y-auto px-4 py-4">
+          <div className="mx-auto flex max-w-3xl flex-col gap-3">
+            {visibleMessages.length === 0 ? (
+              <div className="my-10 rounded-xl border border-dashed border-border/70 bg-muted/20 p-6 text-center">
+                <p className="text-sm font-medium text-foreground">
+                  {activeRoom ? (
                     <T>
-                      Type @handle to wake specific bots, or send a message for{" "}
-                      <Var>@{leadBot.handle}</Var> to respond.
+                      Start a conversation in #<Var>{activeRoom.slug}</Var>
                     </T>
                   ) : (
-                    <T>Type @handle to wake one or more bots in this channel.</T>
-                  )
-                ) : (
-                  <T>
-                    Plain bot reasoning stays hidden in Monologue. Replies sent via send_bot_message
-                    and worker updates appear here.
-                  </T>
-                )}
-              </p>
-            </div>
-          ) : (
-            visibleMessages.map((msg: BotChatMessage) => {
-              const senderBot = msg.botId ? (botById.get(msg.botId) ?? activeBot) : null;
-              const isUser = msg.role === "user";
-              const isMonologue = msg.visibility === "monologue";
-              const isSystem = msg.role === "system";
-              const accent = senderBot ? botAccentClasses(senderBot.accentColor) : null;
+                    <T>
+                      Say hello to <Var>{activeBot?.name}</Var>
+                    </T>
+                  )}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {activeRoom ? (
+                    leadBot ? (
+                      <T>
+                        Type @handle to wake specific bots, or send a message for{" "}
+                        <Var>@{leadBot.handle}</Var> to respond.
+                      </T>
+                    ) : (
+                      <T>Type @handle to wake one or more bots in this channel.</T>
+                    )
+                  ) : (
+                    <T>
+                      Plain bot reasoning lives in Agent trace. Replies appear here as they are
+                      sent.
+                    </T>
+                  )}
+                </p>
+              </div>
+            ) : (
+              visibleMessages.map((msg: BotChatMessage) => {
+                const senderBot = msg.botId ? (botById.get(msg.botId) ?? activeBot) : null;
+                const isUser = msg.role === "user";
+                const isSystem = msg.role === "system";
+                const accent = senderBot ? botAccentClasses(senderBot.accentColor) : null;
 
-              if (isSystem) {
-                return (
-                  <div
-                    key={msg.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground"
-                  >
-                    <span>{msg.text}</span>
-                    {msg.threadId ? (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="xs"
-                        onClick={() => openThread(msg.threadId!)}
-                      >
-                        <T>Open thread</T>
-                      </Button>
-                    ) : null}
-                  </div>
-                );
-              }
-
-              return (
-                <div
-                  key={msg.id}
-                  className={cn("flex gap-2.5", isUser ? "justify-end" : "justify-start")}
-                >
-                  {!isUser ? (
-                    <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-xs">
-                      {senderBot?.avatarEmoji ?? "🤖"}
-                    </span>
-                  ) : null}
-
-                  <div
-                    className={cn(
-                      "max-w-[82%] rounded-xl px-3.5 py-2.5 text-sm",
-                      isUser
-                        ? "bg-primary text-primary-foreground"
-                        : isMonologue
-                          ? "border border-dashed border-border/80 bg-muted/30 text-muted-foreground italic"
-                          : "border border-border/70 bg-card text-foreground",
-                    )}
-                  >
-                    {!isUser ? (
-                      <div className="mb-1 flex items-center gap-1.5 text-xs">
-                        <span className={cn("font-semibold", accent?.text)}>
-                          {senderBot?.name ?? gt("Bot")}
-                        </span>
-                        {senderBot ? (
-                          <span className="text-muted-foreground">@{senderBot.handle}</span>
-                        ) : null}
-                        {isMonologue ? (
-                          <span className="rounded bg-muted px-1.5 py-0 text-3xs not-italic text-muted-foreground">
-                            <T>Monologue</T>
-                          </span>
-                        ) : null}
-                      </div>
-                    ) : null}
-
-                    <div className="whitespace-pre-wrap break-words leading-relaxed">
-                      {msg.text}
-                    </div>
-
-                    {msg.threadId && !msg.actionRef ? (
-                      <div className="mt-2">
+                if (isSystem) {
+                  return (
+                    <div
+                      key={msg.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground"
+                    >
+                      <span>{msg.text}</span>
+                      {msg.threadId ? (
                         <Button
                           type="button"
-                          variant="outline"
+                          variant="ghost"
                           size="xs"
                           onClick={() => openThread(msg.threadId!)}
                         >
-                          <T>Open worker thread</T>
+                          <T>Open thread</T>
                         </Button>
-                      </div>
+                      ) : null}
+                    </div>
+                  );
+                }
+
+                return (
+                  <div
+                    key={msg.id}
+                    className={cn("flex gap-2.5", isUser ? "justify-end" : "justify-start")}
+                  >
+                    {!isUser ? (
+                      <button
+                        type="button"
+                        aria-label={
+                          senderBot
+                            ? gt("Open {name}'s profile", { name: senderBot.name })
+                            : gt("Bot")
+                        }
+                        onClick={() => {
+                          if (senderBot) onOpenBotProfile?.(senderBot.id);
+                        }}
+                        className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                      >
+                        {senderBot?.avatarEmoji ?? "🤖"}
+                      </button>
                     ) : null}
 
-                    {msg.actionRef ? (
-                      <BotBubbledActionCard
+                    <div
+                      className={cn(
+                        "max-w-[82%] rounded-xl px-3.5 py-2.5 text-sm",
+                        isUser
+                          ? "bg-primary text-primary-foreground"
+                          : "border border-border/70 bg-card text-foreground",
+                      )}
+                    >
+                      {!isUser ? (
+                        <div className="mb-1 flex items-center gap-1.5 text-xs">
+                          {senderBot ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenBotProfile?.(senderBot.id)}
+                              className={cn(
+                                "font-semibold hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none",
+                                accent?.text,
+                              )}
+                            >
+                              {senderBot.name}
+                            </button>
+                          ) : (
+                            <span className="font-semibold">{gt("Bot")}</span>
+                          )}
+                          {senderBot ? (
+                            <span className="text-muted-foreground">@{senderBot.handle}</span>
+                          ) : null}
+                        </div>
+                      ) : null}
+
+                      <ChatMarkdown
+                        text={injectBotMentionLinks(msg.text, botsByHandle)}
+                        cwd={roomProject?.workspaceRoot}
                         environmentId={environmentId}
-                        actionRef={msg.actionRef}
+                        className={isUser ? "text-primary-foreground" : "text-foreground"}
+                        lineBreaks
+                        renderContextReference={(reference) => renderBotMention(reference, isUser)}
                       />
-                    ) : null}
+
+                      {msg.actionRef ? (
+                        <BotBubbledActionCard
+                          environmentId={environmentId}
+                          actionRef={msg.actionRef}
+                        />
+                      ) : null}
+                    </div>
                   </div>
-                </div>
-              );
-            })
-          )}
-          <div ref={scrollEndRef} />
+                );
+              })
+            )}
+            <div ref={scrollEndRef} />
+          </div>
         </div>
-      </div>
+      ) : (
+        <BotThreadTraceView
+          environmentId={environmentId}
+          activeBot={activeBot}
+          activeRoom={activeRoom}
+          allBots={allBots}
+          messages={rawMessages}
+          onOpenBotProfile={onOpenBotProfile}
+        />
+      )}
 
       {/* Composer with @handle mention autocomplete for Rooms */}
       <div className="border-t border-border/70 px-4 py-3">

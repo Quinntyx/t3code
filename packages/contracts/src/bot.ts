@@ -155,6 +155,8 @@ export const BotRoom = Schema.Struct({
   projectId: Schema.NullOr(ProjectId),
   leadBotId: Schema.NullOr(BotId),
   memberBotIds: Schema.Array(BotId),
+  /** Maps participating bot IDs to their live provider session thread IDs for Agent Trace inspection. */
+  roomSessionThreadIds: Schema.optional(Schema.Record(Schema.String, ThreadId)),
   unreadCount: NonNegativeInt,
   lastMessageAt: Schema.NullOr(IsoDateTime),
   lastReadAt: Schema.NullOr(IsoDateTime),

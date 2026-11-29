@@ -520,6 +520,78 @@ it.effect(
       const opsInboxAfterRoomDelete = yield* bots.listInbox({ botId: ops.id });
       expect(opsInboxAfterRoomDelete.events.some((e) => e.title === "Temp room alert")).toBe(false);
 
+      // Owned worker thread automatically registers as a bot-scoped Event Source, and notifyBotFromThread emits a normal StreamEvent with urgency!
+      const opsSources = (yield* bus.snapshot({ botId: ops.id })).sources;
+      expect(
+        opsSources.some((s) => s.config.kind === "thread" && s.config.threadId === ownedThread),
+      ).toBe(true);
+      yield* bots.notifyBotFromThread({
+        threadId: ownedThread,
+        urgency: "silent",
+        title: "Worker checkpoint",
+        message: "Passed lint and unit checks.",
+      });
+      const opsInboxAfterNotify = yield* bots.listInbox({ botId: ops.id });
+      expect(
+        opsInboxAfterNotify.events.some(
+          (e) =>
+            e.title === "Worker checkpoint" &&
+            e.urgency === "silent" &&
+            e.source === "thread_update",
+        ),
+      ).toBe(true);
+
+      // Room listener publishes directly as a visible channel message when an event fires!
+      const deploySource = (yield* bus.upsertSource({
+        name: "Deploy Feed",
+        scope: { kind: "global" },
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "deploy.alert" },
+      })).source;
+      yield* bus.upsertListener({
+        name: "Post deploys to room",
+        owner: { kind: "room", roomId: room.id },
+        scope: { kind: "global" },
+        sourceId: deploySource.id,
+        eventTypePattern: "deploy.alert",
+        action: { kind: "room_message", roomId: room.id },
+      });
+      yield* bus.emit({
+        sourceId: deploySource.id,
+        eventType: "deploy.alert",
+        scope: { kind: "global" },
+        title: "Staging green",
+        payload: { body: "v1.2.3 deployed cleanly" },
+      });
+      const roomMsgsAfterHook = yield* bots.listMessages({ roomId: room.id, limit: 20 });
+      expect(
+        roomMsgsAfterHook.messages.some(
+          (m) =>
+            m.visibility === "visible" &&
+            m.kind === "event_notice" &&
+            m.text.includes("Staging green") &&
+            m.text.includes("v1.2.3 deployed cleanly"),
+        ),
+      ).toBe(true);
+
+      // Dreaming reflection is strictly silent (updates lastReflectionAt, emits zero chat messages)
+      // and recordThreadDispatch stays hidden from visible Chat Mode!
+      const dmMsgsBeforeDream = (yield* bots.listMessages({ botId: ops.id, limit: 50 })).messages
+        .length;
+      const dreamResult = yield* bots.reflectNow({ botId: ops.id });
+      expect(dreamResult.bot.lastReflectionAt).not.toBeNull();
+      const dmMsgsAfterDream = (yield* bots.listMessages({ botId: ops.id, limit: 50 })).messages;
+      expect(dmMsgsAfterDream.length).toBe(dmMsgsBeforeDream);
+      expect(dmMsgsAfterDream.some((m) => m.kind === "dream_summary")).toBe(false);
+
+      const dispatchMsg = yield* bots.recordThreadDispatch({
+        botId: ops.id,
+        roomId: room.id,
+        threadId: ownedThread,
+        title: "Hidden dispatch check",
+        releaseContext: false,
+      });
+      expect(dispatchMsg.visibility).toBe("monologue");
+
       // Deleting the bot cleans up its scoped sources, listeners, and pending events via EventBusService.
       yield* bots.delete({ botId: ops.id });
       const busSnapAfterDelete = yield* bus.snapshot({ botId: ops.id });

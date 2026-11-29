@@ -6,13 +6,13 @@ import { memo } from "react";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { cn } from "../../lib/utils";
 import { useBotForThread, useThreadBotId } from "../../state/bots";
-import { botAccentClasses, formatBotLifetimeDisplay } from "./bots.logic";
+import { botAccentClasses, formatBotLifetimeDisplay, parseNowMinuteMs } from "./bots.logic";
 
 const ThreadLifetimeBadge = memo(function ThreadLifetimeBadge(props: {
   readonly lifetime: BotThreadLifetime;
 }) {
   const m = useMessages();
-  const nowMs = Date.parse(useNowMinute());
+  const nowMs = parseNowMinuteMs(useNowMinute());
   const lifetimeDisplay = formatBotLifetimeDisplay(props.lifetime, nowMs, m);
   if (!lifetimeDisplay) return null;
 
