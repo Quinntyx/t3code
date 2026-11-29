@@ -48,6 +48,7 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
       name TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',
       avatar_emoji TEXT,
+      avatar_image TEXT,
       accent_color TEXT NOT NULL DEFAULT 'sky',
       category_id TEXT REFERENCES bot_categories(category_id) ON DELETE SET NULL,
       model_selection_json TEXT NOT NULL,
@@ -210,6 +211,7 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
       source_id TEXT PRIMARY KEY,
       kind TEXT NOT NULL,
       name TEXT NOT NULL,
+      icon TEXT,
       enabled INTEGER NOT NULL DEFAULT 1,
       scope_kind TEXT NOT NULL,
       scope_id TEXT,
@@ -263,6 +265,8 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
     }
   });
   yield* ensureColumn("bots", "thread_listener_seeded", "INTEGER NOT NULL DEFAULT 0");
+  yield* ensureColumn("bots", "avatar_image", "TEXT");
+  yield* ensureColumn("event_sources", "icon", "TEXT");
   yield* ensureColumn("event_sources", "target_bot_ids_json", "TEXT");
   yield* ensureColumn("event_stream", "urgency", "TEXT NOT NULL DEFAULT ''");
   yield* ensureColumn("event_stream", "target_bot_ids_json", "TEXT");

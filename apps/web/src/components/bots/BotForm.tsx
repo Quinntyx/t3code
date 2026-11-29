@@ -12,11 +12,10 @@ import {
   type RuntimeMode,
 } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react";
-import { ArrowDownIcon, ArrowUpIcon, PlusIcon, Trash2Icon } from "lucide-react";
+import { ArrowDownIcon, ArrowUpIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { useState } from "react";
 
 import { useEnvironmentSettings } from "../../hooks/useSettings";
-import { cn } from "../../lib/utils";
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
 import { providerInstanceEntriesFor } from "../../providerInstances";
 import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
@@ -27,9 +26,9 @@ import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Textarea } from "../ui/textarea";
-import { BOT_ACCENT_COLORS, reorderFallbackModels, unwrapBotCommandResult } from "./bots.logic";
-
-const EMOJI_PRESETS = ["🤖", "🧠", "🦉", "🦊", "🛰️", "⚡", "🏺", "🔥", "🌙", "🧭"] as const;
+import { BotAvatarPickerModal } from "./BotAvatarPickerModal";
+import { BotColorPicker } from "./BotColorPicker";
+import { reorderFallbackModels, unwrapBotCommandResult } from "./bots.logic";
 
 export interface BotFormProps {
   readonly environmentId: EnvironmentId;
@@ -68,6 +67,8 @@ export function BotForm({
   const [handle, setHandle] = useState(bot?.handle ?? "");
   const [description, setDescription] = useState(bot?.description ?? "");
   const [avatarEmoji, setAvatarEmoji] = useState(bot?.avatarEmoji ?? "🤖");
+  const [avatarImage, setAvatarImage] = useState<string | null>(bot?.avatarImage ?? null);
+  const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
   const [accentColor, setAccentColor] = useState<BotAccentColor>(bot?.accentColor ?? "sky");
   const [categoryId, setCategoryId] = useState<string>(
     bot?.categoryId ?? defaultCategoryId ?? categories[0]?.id ?? "",
@@ -123,6 +124,7 @@ export function BotForm({
       ...(normalizedHandle ? { handle: normalizedHandle } : {}),
       description: description.trim(),
       avatarEmoji: avatarEmoji.trim() || null,
+      avatarImage,
       accentColor,
       categoryId: categoryId ? (categoryId as BotCategoryId) : null,
       modelSelection,
@@ -197,31 +199,30 @@ export function BotForm({
         />
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-2">
-        <div className="space-y-1.5">
-          <Label>
-            <T>Avatar</T>
-          </Label>
-          <div className="flex flex-wrap gap-1">
-            {EMOJI_PRESETS.map((emoji) => (
-              <button
-                key={emoji}
-                type="button"
-                onClick={() => setAvatarEmoji(emoji)}
-                className={cn(
-                  "flex size-7 items-center justify-center rounded-md border text-sm transition-colors",
-                  avatarEmoji === emoji
-                    ? "border-primary bg-accent"
-                    : "border-border/70 bg-background hover:bg-accent/50",
-                )}
-              >
-                {emoji}
-              </button>
-            ))}
-          </div>
+      <div className="flex flex-wrap items-center gap-4">
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            aria-label={gt("Change avatar")}
+            onClick={() => setAvatarPickerOpen(true)}
+            className="group relative flex size-12 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-full border border-border/70 bg-muted text-xl focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+          >
+            {avatarImage ? (
+              <img src={avatarImage} alt="" className="size-full rounded-full object-cover" />
+            ) : (
+              <span aria-hidden="true">{avatarEmoji}</span>
+            )}
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-full bg-background/60 opacity-0 transition-opacity group-hover:opacity-100"
+            >
+              <PencilIcon className="size-3.5 text-foreground" />
+            </span>
+          </button>
+          <BotColorPicker value={accentColor} onChange={setAccentColor} disabled={saving} />
         </div>
 
-        <div className="space-y-1.5">
+        <div className="min-w-40 flex-1 space-y-1">
           <Label>
             <T>Category</T>
           </Label>
@@ -245,29 +246,19 @@ export function BotForm({
             </SelectPopup>
           </Select>
         </div>
-      </div>
 
-      <div className="space-y-1.5">
-        <Label>
-          <T>Accent color</T>
-        </Label>
-        <div className="flex flex-wrap gap-1.5">
-          {BOT_ACCENT_COLORS.map((color) => (
-            <button
-              key={color.value}
-              type="button"
-              aria-label={m(color.label)}
-              onClick={() => setAccentColor(color.value)}
-              className={cn(
-                "size-5 rounded-full border-2 transition-transform",
-                color.swatchClassName,
-                accentColor === color.value
-                  ? "scale-110 border-foreground"
-                  : "border-transparent opacity-75 hover:opacity-100",
-              )}
-            />
-          ))}
-        </div>
+        <BotAvatarPickerModal
+          open={avatarPickerOpen}
+          onOpenChange={setAvatarPickerOpen}
+          currentEmoji={avatarEmoji}
+          currentImage={avatarImage}
+          onSelectPreset={(emoji) => {
+            setAvatarEmoji(emoji);
+            setAvatarImage(null);
+          }}
+          onSelectImage={(dataUrl) => setAvatarImage(dataUrl)}
+          onRemoveImage={() => setAvatarImage(null)}
+        />
       </div>
 
       <div className="space-y-2 rounded-lg border border-border/70 bg-muted/20 p-3">

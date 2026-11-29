@@ -9,6 +9,7 @@ import {
   EVENT_LISTENER_NAME_MAX_CHARS,
   type Bot,
   type BotAccentColor,
+  type BotAccentColorName,
   type BotCategory,
   type BotChatMessage,
   type BotNotificationUrgency,
@@ -18,6 +19,7 @@ import {
   type EventSource,
   type ModelSelection,
   type OrchestrationV2TurnItem,
+  type StreamEvent,
 } from "@t3tools/contracts";
 import { botSentMessageFromToolItem } from "@t3tools/shared/toolOutput";
 import { msg } from "gt-react";
@@ -49,11 +51,67 @@ export function unwrapBotCommandResult<A, E>(
   return null;
 }
 
-export const BOT_ACCENT_COLORS = PROJECT_ICON_COLORS;
+const ACCENT_BY_VALUE = new Map<string, (typeof PROJECT_ICON_COLORS)[number]>(
+  PROJECT_ICON_COLORS.map((entry) => [entry.value, entry]),
+);
 
-const ACCENT_BY_VALUE = new Map(PROJECT_ICON_COLORS.map((entry) => [entry.value, entry]));
+const HEX_BY_COLOR_NAME: Record<BotAccentColorName, string> = {
+  gray: "#71717a",
+  red: "#ef4444",
+  orange: "#f97316",
+  amber: "#f59e0b",
+  yellow: "#eab308",
+  lime: "#84cc16",
+  green: "#22c55e",
+  emerald: "#10b981",
+  teal: "#14b8a6",
+  cyan: "#06b6d4",
+  sky: "#0ea5e9",
+  blue: "#3b82f6",
+  indigo: "#6366f1",
+  violet: "#8b5cf6",
+  purple: "#a855f7",
+  fuchsia: "#d946ef",
+  pink: "#ec4899",
+  rose: "#f43f5e",
+};
 
-const MENTION_PILL_BY_COLOR: Record<BotAccentColor, string> = {
+export function resolveBotAccentHex(color: BotAccentColor): string {
+  if (color.startsWith("#") && /^#[0-9a-fA-F]{6}$/.test(color)) {
+    return color.toLowerCase();
+  }
+  return HEX_BY_COLOR_NAME[color as BotAccentColorName] ?? HEX_BY_COLOR_NAME.sky;
+}
+
+function hexToRgbTuple(hex: string): readonly [number, number, number] {
+  const clean = hex.startsWith("#") ? hex.slice(1) : hex;
+  const numeric = Number.parseInt(clean, 16);
+  if (!Number.isFinite(numeric)) return [14, 165, 233];
+  return [(numeric >> 16) & 255, (numeric >> 8) & 255, numeric & 255];
+}
+
+export function botAccentInlineStyles(color: BotAccentColor) {
+  const hex = resolveBotAccentHex(color);
+  const [r, g, b] = hexToRgbTuple(hex);
+  const rgba = (alpha: number) => `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  return {
+    hex,
+    dotStyle: { backgroundColor: hex },
+    textStyle: { color: hex },
+    bannerSolidStyle: {
+      backgroundImage: `linear-gradient(135deg, ${rgba(0.62)} 0%, ${rgba(0.36)} 55%, ${rgba(0.18)} 100%)`,
+    },
+    cardSurfaceStyle: {
+      backgroundImage: `linear-gradient(180deg, ${rgba(0.16)} 0%, ${rgba(0.06)} 45%, transparent 100%)`,
+    },
+    mentionPillStyle: {
+      backgroundColor: rgba(0.18),
+      color: hex,
+    },
+  };
+}
+
+const MENTION_PILL_BY_COLOR: Record<BotAccentColorName, string> = {
   gray: "bg-gray-500/15 text-gray-700 hover:bg-gray-500/25 dark:text-gray-300",
   red: "bg-red-500/15 text-red-700 hover:bg-red-500/25 dark:text-red-300",
   orange: "bg-orange-500/15 text-orange-700 hover:bg-orange-500/25 dark:text-orange-300",
@@ -74,7 +132,7 @@ const MENTION_PILL_BY_COLOR: Record<BotAccentColor, string> = {
   rose: "bg-rose-500/15 text-rose-700 hover:bg-rose-500/25 dark:text-rose-300",
 };
 
-const BANNER_BY_COLOR: Record<BotAccentColor, string> = {
+const BANNER_BY_COLOR: Record<BotAccentColorName, string> = {
   gray: "bg-linear-to-r from-gray-500/25 via-gray-500/10 to-transparent",
   red: "bg-linear-to-r from-red-500/25 via-red-500/10 to-transparent",
   orange: "bg-linear-to-r from-orange-500/25 via-orange-500/10 to-transparent",
@@ -95,7 +153,7 @@ const BANNER_BY_COLOR: Record<BotAccentColor, string> = {
   rose: "bg-linear-to-r from-rose-500/25 via-rose-500/10 to-transparent",
 };
 
-const CARD_SURFACE_BY_COLOR: Record<BotAccentColor, string> = {
+const CARD_SURFACE_BY_COLOR: Record<BotAccentColorName, string> = {
   gray: "bg-linear-to-b from-gray-500/12 via-gray-500/6 to-popover",
   red: "bg-linear-to-b from-red-500/14 via-red-500/6 to-popover",
   orange: "bg-linear-to-b from-orange-500/14 via-orange-500/6 to-popover",
@@ -116,7 +174,7 @@ const CARD_SURFACE_BY_COLOR: Record<BotAccentColor, string> = {
   rose: "bg-linear-to-b from-rose-500/14 via-rose-500/6 to-popover",
 };
 
-const BANNER_SOLID_BY_COLOR: Record<BotAccentColor, string> = {
+const BANNER_SOLID_BY_COLOR: Record<BotAccentColorName, string> = {
   gray: "bg-linear-to-br from-gray-500/45 via-gray-500/30 to-gray-500/15",
   red: "bg-linear-to-br from-red-500/50 via-red-500/32 to-red-500/15",
   orange: "bg-linear-to-br from-orange-500/50 via-orange-500/32 to-orange-500/15",
@@ -138,15 +196,16 @@ const BANNER_SOLID_BY_COLOR: Record<BotAccentColor, string> = {
 };
 
 export function botAccentClasses(color: BotAccentColor) {
-  const entry = ACCENT_BY_VALUE.get(color) ?? PROJECT_ICON_COLORS[0]!;
+  const name = color in MENTION_PILL_BY_COLOR ? (color as BotAccentColorName) : null;
+  const entry = (name ? ACCENT_BY_VALUE.get(name) : null) ?? PROJECT_ICON_COLORS[0]!;
   return {
     dot: entry.swatchClassName,
     text: entry.className,
     badge: `border-border/80 bg-muted/40 ${entry.className}`,
-    mentionPill: MENTION_PILL_BY_COLOR[color] ?? MENTION_PILL_BY_COLOR.gray,
-    banner: BANNER_BY_COLOR[color] ?? BANNER_BY_COLOR.gray,
-    bannerSolid: BANNER_SOLID_BY_COLOR[color] ?? BANNER_SOLID_BY_COLOR.gray,
-    cardSurface: CARD_SURFACE_BY_COLOR[color] ?? CARD_SURFACE_BY_COLOR.gray,
+    mentionPill: name ? MENTION_PILL_BY_COLOR[name] : MENTION_PILL_BY_COLOR.gray,
+    banner: name ? BANNER_BY_COLOR[name] : BANNER_BY_COLOR.gray,
+    bannerSolid: name ? BANNER_SOLID_BY_COLOR[name] : BANNER_SOLID_BY_COLOR.gray,
+    cardSurface: name ? CARD_SURFACE_BY_COLOR[name] : CARD_SURFACE_BY_COLOR.gray,
   };
 }
 
@@ -307,10 +366,11 @@ export function deriveBotInlineStatus(
     readonly bot: Bot;
     readonly expiredThreadCount: number;
     readonly activeListenerCount: number;
+    readonly projectActivitySummary?: string | null | undefined;
   },
   resolve: MessageResolver = m,
 ): BotInlineStatus {
-  const { bot, expiredThreadCount, activeListenerCount } = input;
+  const { bot, expiredThreadCount, activeListenerCount, projectActivitySummary } = input;
   if (bot.presence === "error") {
     return { label: resolve(msg("Error")), tone: "attention" };
   }
@@ -325,6 +385,12 @@ export function deriveBotInlineStatus(
   }
   if (bot.presence === "needs_attention") {
     return { label: resolve(msg("Needs attention")), tone: "attention" };
+  }
+  if (projectActivitySummary) {
+    return {
+      label: projectActivitySummary,
+      tone: bot.presence === "working" ? "working" : "active",
+    };
   }
   if (bot.presence === "working" && bot.activeThreadCount > 0) {
     return {
@@ -654,11 +720,67 @@ export function formatThinkingIndicatorLabel(
   return resolve(msg("{count} bots are thinking…"), { count: botNames.length });
 }
 
+export interface BotProjectThreadEntry {
+  readonly projectName: string | null;
+  readonly isRunning: boolean;
+  readonly isWaiting: boolean;
+}
+
+/**
+ * Formats a Discord-style condensed project activity stack:
+ * e.g. "Working on t3code" or "Working on t3code and 2 more".
+ */
+export function formatProjectActivitySummary(
+  entries: ReadonlyArray<BotProjectThreadEntry>,
+  resolve: MessageResolver = m,
+): string | null {
+  if (entries.length === 0) return null;
+  const projectPriority = new Map<string, number>();
+  for (const entry of entries) {
+    const name = entry.projectName?.trim() || resolve(msg("workspace"));
+    const rank = entry.isRunning ? 3 : entry.isWaiting ? 2 : 1;
+    const prev = projectPriority.get(name) ?? 0;
+    if (rank > prev) projectPriority.set(name, rank);
+  }
+  const sortedProjects = [...projectPriority.entries()].toSorted((a, b) => {
+    if (b[1] !== a[1]) return b[1] - a[1];
+    return a[0].localeCompare(b[0]);
+  });
+  const topProject = sortedProjects[0]![0];
+  const anyRunning = entries.some((entry) => entry.isRunning);
+  const anyWaiting = entries.some((entry) => entry.isWaiting);
+  const otherProjectCount = sortedProjects.length - 1;
+
+  if (otherProjectCount > 0) {
+    return anyRunning
+      ? resolve(msg("Working on {project} and {count} more"), {
+          project: topProject,
+          count: otherProjectCount,
+        })
+      : anyWaiting
+        ? resolve(msg("Waiting on {project} and {count} more"), {
+            project: topProject,
+            count: otherProjectCount,
+          })
+        : resolve(msg("Active on {project} and {count} more"), {
+            project: topProject,
+            count: otherProjectCount,
+          });
+  }
+  return anyRunning
+    ? resolve(msg("Working on {project}"), { project: topProject })
+    : anyWaiting
+      ? resolve(msg("Waiting on {project}"), { project: topProject })
+      : resolve(msg("Active on {project}"), { project: topProject });
+}
+
 export function formatBotThoughtBubble(
   bot: Pick<Bot, "presence" | "activeThreadCount" | "pendingSilentCount" | "hasActiveHeartbeat">,
   activeListenerCount: number,
   resolve: MessageResolver = m,
+  projectActivitySummary?: string | null,
 ): string {
+  if (projectActivitySummary) return projectActivitySummary;
   if (bot.presence === "working") {
     return bot.activeThreadCount > 0
       ? resolve(msg("Thinking · {count} active"), { count: bot.activeThreadCount })
@@ -693,20 +815,250 @@ export type EventQueueScopeFilter =
 
 export type EventQueueItemKind = "queued_event" | "timer_source" | "scheduled_task";
 
+export const EVENT_SOURCE_ICON_PRESETS = [
+  "heart-pulse",
+  "timer",
+  "calendar-clock",
+  "webhook",
+  "radio",
+  "git-branch",
+  "bell",
+  "moon",
+  "zap",
+  "shield-alert",
+  "terminal",
+  "bug",
+  "rocket",
+  "mail",
+  "database",
+  "activity",
+] as const;
+
+export function defaultEventSourceIconName(source: Pick<EventSource, "icon" | "config">): string {
+  if (source.icon) return source.icon;
+  if (source.config.kind === "timer_interval") {
+    const evt = source.config.eventType?.toLowerCase() ?? "";
+    if (evt.includes("heartbeat")) return "heart-pulse";
+    return "timer";
+  }
+  if (source.config.kind === "timer_fixed_time") {
+    const evt = source.config.eventType?.toLowerCase() ?? "";
+    if (evt.includes("dream")) return "moon";
+    return "calendar-clock";
+  }
+  if (source.config.kind === "webhook") return "webhook";
+  if (source.config.kind === "thread") return "git-branch";
+  return "radio";
+}
+
+export function isHeartbeatEventType(eventType: string | null | undefined, name?: string): boolean {
+  const lower = (eventType ?? "").toLowerCase();
+  if (lower.includes("heartbeat")) return true;
+  if (name && name.toLowerCase().includes("heartbeat")) return true;
+  return false;
+}
+
+export function summarizeEventContent(
+  event: Pick<StreamEvent, "title" | "eventType" | "payload">,
+): string {
+  const payload = event.payload;
+  const candidateKeys = ["summary", "message", "body", "prompt", "text", "description"] as const;
+  for (const key of candidateKeys) {
+    const raw = payload[key];
+    if (typeof raw === "string" && raw.trim().length > 0) {
+      return raw.trim();
+    }
+  }
+  const title = event.title.trim();
+  if (title.length > 0 && title.toLowerCase() !== event.eventType.toLowerCase()) {
+    return title;
+  }
+  const compactPairs: Array<string> = [];
+  for (const [k, v] of Object.entries(payload)) {
+    if (v === null || v === undefined) continue;
+    if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+      compactPairs.push(`${k}=${String(v)}`);
+    }
+    if (compactPairs.length >= 3) break;
+  }
+  if (compactPairs.length > 0) return compactPairs.join(" · ");
+  return event.eventType;
+}
+
 export interface EventQueueTimelineItem {
   readonly id: string;
   readonly kind: EventQueueItemKind;
+  readonly eventCategory: "heartbeat" | "timer" | "queued" | "scheduled" | "webhook";
   readonly fireAtIso: string;
   readonly fireAtMs: number;
   readonly title: string;
+  readonly contentSummary: string;
   readonly subtitle: string;
+  readonly iconName: string;
+  readonly compact: boolean;
   readonly scopeKind: "global" | "bot" | "channel" | "thread";
   readonly scopeId: string | null;
-  readonly urgency?: BotNotificationUrgency | undefined;
+  readonly scopeToken: string;
+  readonly scopeLabel: string;
+  readonly sourceName: string | null;
+  readonly urgency: BotNotificationUrgency;
   readonly eventId?: import("@t3tools/contracts").StreamEventId | undefined;
   readonly sourceId?: import("@t3tools/contracts").EventSourceId | undefined;
   readonly taskId?: import("@t3tools/contracts").ScheduledTaskId | undefined;
   readonly targetBotIds?: ReadonlyArray<string> | null | undefined;
+  readonly targetBotHandles?: ReadonlyArray<string> | undefined;
+  readonly payload?: Readonly<Record<string, unknown>> | undefined;
+}
+
+export interface EventQueueFilterToken {
+  readonly raw: string;
+  readonly key: "scope" | "type" | "urgency" | "source" | "text";
+  readonly value: string;
+}
+
+/**
+ * Parses a GitHub/Linear-style search filter query such as
+ * `scope:ops type:heartbeat urgency:interrupt source:"GitHub Deploy" staging`.
+ */
+export function parseEventQueueFilterDsl(query: string): ReadonlyArray<EventQueueFilterToken> {
+  const tokens: Array<EventQueueFilterToken> = [];
+  const regex = /(?:([a-zA-Z]+):)?(?:"([^"]*)"|(\S+))/g;
+  for (const match of query.matchAll(regex)) {
+    const rawKey = match[1]?.toLowerCase();
+    const val = (match[2] ?? match[3] ?? "").trim();
+    if (!val) continue;
+    if (rawKey === "scope" || rawKey === "type" || rawKey === "urgency" || rawKey === "source") {
+      tokens.push({ raw: match[0], key: rawKey, value: val.toLowerCase() });
+    } else {
+      tokens.push({ raw: match[0], key: "text", value: match[0].toLowerCase() });
+    }
+  }
+  return tokens;
+}
+
+export function matchesEventQueueFilterDsl(
+  item: Pick<
+    EventQueueTimelineItem,
+    | "scopeKind"
+    | "scopeToken"
+    | "scopeLabel"
+    | "kind"
+    | "eventCategory"
+    | "urgency"
+    | "sourceName"
+    | "title"
+    | "contentSummary"
+    | "targetBotHandles"
+  >,
+  tokens: ReadonlyArray<EventQueueFilterToken>,
+): boolean {
+  for (const token of tokens) {
+    if (token.key === "scope") {
+      const want = token.value.replace(/^@/, "");
+      const itemScopeToken = item.scopeToken.toLowerCase().replace(/^@/, "");
+      const itemScopeLabel = item.scopeLabel.toLowerCase().replace(/^@/, "");
+      const matchesTargetBot =
+        item.targetBotHandles?.some((h) => h.toLowerCase() === want) ?? false;
+      const matchesKind =
+        (want === "global" && item.scopeKind === "global") ||
+        (want === "bot" &&
+          (item.scopeKind === "bot" || (item.targetBotHandles?.length ?? 0) > 0)) ||
+        (want === "channel" && item.scopeKind === "channel") ||
+        (want === "thread" && item.scopeKind === "thread");
+      if (!matchesKind && itemScopeToken !== want && itemScopeLabel !== want && !matchesTargetBot) {
+        return false;
+      }
+      continue;
+    }
+    if (token.key === "type") {
+      const want = token.value;
+      const matches =
+        want === item.eventCategory ||
+        (want === "queued" && item.kind === "queued_event") ||
+        (want === "timer" && item.kind === "timer_source") ||
+        (want === "scheduled" && item.kind === "scheduled_task");
+      if (!matches) return false;
+      continue;
+    }
+    if (token.key === "urgency") {
+      if (item.urgency !== token.value) return false;
+      continue;
+    }
+    if (token.key === "source") {
+      const want = token.value;
+      if (want === "ephemeral" || want === "none") {
+        if (item.sourceName !== null) return false;
+      } else if (!(item.sourceName?.toLowerCase().includes(want) ?? false)) {
+        return false;
+      }
+      continue;
+    }
+    const haystack =
+      `${item.title} ${item.contentSummary} ${item.sourceName ?? ""} ${item.scopeLabel}`.toLowerCase();
+    if (!haystack.includes(token.value)) return false;
+  }
+  return true;
+}
+
+export interface EventQueueHourSlot {
+  readonly key: string;
+  readonly hourStartMs: number;
+  readonly label: string;
+  readonly dayLabel: string | null;
+  readonly items: ReadonlyArray<EventQueueTimelineItem>;
+}
+
+export function buildEventQueueHourSlots(
+  items: ReadonlyArray<EventQueueTimelineItem>,
+  nowMs: number,
+): ReadonlyArray<EventQueueHourSlot> {
+  const sorted = [...items].toSorted((a, b) => a.fireAtMs - b.fireAtMs);
+  const buckets = new Map<number, Array<EventQueueTimelineItem>>();
+  const nowDate = new Date(nowMs);
+  const startOfToday = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate(),
+  ).getTime();
+
+  for (const item of sorted) {
+    const clampedMs = Math.max(nowMs, item.fireAtMs);
+    const d = new Date(clampedMs);
+    const hourStart = new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours()).getTime();
+    const list = buckets.get(hourStart) ?? [];
+    list.push(item);
+    buckets.set(hourStart, list);
+  }
+
+  const sortedHours = [...buckets.keys()].toSorted((a, b) => a - b);
+  let lastDayKey = "";
+  return sortedHours.map((hourStartMs) => {
+    const d = new Date(hourStartMs);
+    const dayKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+    let dayLabel: string | null = null;
+    if (dayKey !== lastDayKey) {
+      lastDayKey = dayKey;
+      const dayDiff = Math.floor(
+        (new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() - startOfToday) /
+          (24 * 60 * 60_000),
+      );
+      if (dayDiff > 0) {
+        dayLabel = d.toLocaleDateString(undefined, {
+          weekday: "short",
+          month: "short",
+          day: "numeric",
+        });
+      }
+    }
+    const label = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+    return {
+      key: String(hourStartMs),
+      hourStartMs,
+      label,
+      dayLabel,
+      items: buckets.get(hourStartMs) ?? [],
+    };
+  });
 }
 
 export function formatRelativeFutureTime(

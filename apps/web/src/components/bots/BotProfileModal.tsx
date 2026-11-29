@@ -25,13 +25,12 @@ import {
   ArrowUpIcon,
   BellIcon,
   BrainIcon,
-  ClockIcon,
-  ExternalLinkIcon,
   HashIcon,
   InboxIcon,
   MessageSquareIcon,
   MoonIcon,
   PauseIcon,
+  PencilIcon,
   PlayIcon,
   PlusIcon,
   SettingsIcon,
@@ -42,7 +41,6 @@ import {
 import { useState } from "react";
 
 import { useEnvironmentSettings } from "../../hooks/useSettings";
-import { useNowMinute } from "../../hooks/useNowMinute";
 import { cn } from "../../lib/utils";
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
 import { providerInstanceEntriesFor } from "../../providerInstances";
@@ -59,25 +57,29 @@ import { Label } from "../ui/label";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Textarea } from "../ui/textarea";
 import { stackedThreadToast, toastManager } from "../ui/toast";
+import { BotAvatarPickerModal } from "./BotAvatarPickerModal";
+import { BotColorPicker } from "./BotColorPicker";
+import { BotInfoTooltip } from "./BotInfoTooltip";
 import { BotThoughtBubble } from "./BotMiniProfileDialog";
 import { BotAvatar } from "./BotRightPanel";
 import {
-  BOT_ACCENT_COLORS,
-  botAccentClasses,
+  BotThreadActivityCard,
+  isThreadShellRunning,
+  isThreadShellWaiting,
+} from "./BotThreadActivityCard";
+import {
+  botAccentInlineStyles,
   defaultEventPatternForSource,
   formatAutoListenerName,
-  formatBotLifetimeDisplay,
   formatBotThoughtBubble,
   formatListenerActionLabel,
-  parseNowMinuteMs,
+  formatProjectActivitySummary,
   reorderFallbackModels,
   unwrapBotCommandResult,
 } from "./bots.logic";
 
 export type BotProfileTab = "profile" | "model" | "threads" | "memory" | "listeners";
 type EditorTab = "profile" | "model" | "memory" | "listeners";
-
-const EMOJI_PRESETS = ["🤖", "🧠", "🦉", "🦊", "🛰️", "⚡", "🏺", "🔥", "🌙", "🧭"] as const;
 
 function normalizeEditorTab(tab: BotProfileTab | undefined): EditorTab {
   if (!tab || tab === "threads") return "profile";
@@ -115,7 +117,7 @@ export function BotProfileModal(props: BotProfileModalProps) {
 }
 
 function ActivityBoardCard(props: {
-  readonly icon: typeof ClockIcon;
+  readonly icon: typeof BellIcon;
   readonly title: string;
   readonly subtitle?: string | undefined;
   readonly action?: React.ReactNode | undefined;
@@ -150,7 +152,6 @@ function BotProfileEditor(
   const gt = useGT();
   const m = useMessages();
   const navigate = useNavigate();
-  const nowMs = parseNowMinuteMs(useNowMinute());
 
   const [tab, setTab] = useState<EditorTab>(() => normalizeEditorTab(props.initialTab));
   const [prevInitialTab, setPrevInitialTab] = useState<BotProfileTab | undefined>(props.initialTab);
@@ -163,6 +164,8 @@ function BotProfileEditor(
   const [handle, setHandle] = useState(bot.handle);
   const [description, setDescription] = useState(bot.description);
   const [avatarEmoji, setAvatarEmoji] = useState(bot.avatarEmoji ?? "🤖");
+  const [avatarImage, setAvatarImage] = useState<string | null>(bot.avatarImage ?? null);
+  const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
   const [accentColor, setAccentColor] = useState<BotAccentColor>(bot.accentColor);
   const [categoryId, setCategoryId] = useState<string>(bot.categoryId ?? categories[0]?.id ?? "");
   const [modelSelection, setModelSelection] = useState<ModelSelection>(bot.modelSelection);
@@ -232,13 +235,14 @@ function BotProfileEditor(
       .map((shell) => [shell.id, shell]),
   );
 
-  const accent = botAccentClasses(accentColor);
+  const accentStyle = botAccentInlineStyles(accentColor);
 
   const ownedThreads = Object.entries(threadBotMap)
     .filter(([, botId]) => botId === bot.id)
     .map(([threadId]) => ({
       threadId: threadId as ThreadId,
       lifetime: threadLifetimes[threadId] ?? null,
+      shell: threadShellsById.get(threadId as ThreadId),
     }))
     .sort((a, b) => {
       const aActive = a.lifetime?.settledAt === null || a.lifetime === null;
@@ -261,11 +265,31 @@ function BotProfileEditor(
     handle: (handle.trim() || bot.handle) as Bot["handle"],
     description: description.trim(),
     avatarEmoji: avatarEmoji.trim() || "🤖",
+    avatarImage,
     accentColor,
     modelSelection,
     runtimeMode,
   };
-  const thoughtBubbleText = formatBotThoughtBubble(previewBot, activeListenerCount, m);
+  const openThreads = ownedThreads.filter(
+    (entry) => entry.lifetime === null || entry.lifetime.settledAt === null,
+  );
+  const projectActivitySummary = formatProjectActivitySummary(
+    openThreads.map(({ shell }) => {
+      const project = shell?.projectId ? (projectsById.get(shell.projectId) ?? null) : null;
+      return {
+        projectName: project?.title ?? null,
+        isRunning: isThreadShellRunning(shell),
+        isWaiting: isThreadShellWaiting(shell),
+      };
+    }),
+    m,
+  );
+  const thoughtBubbleText = formatBotThoughtBubble(
+    previewBot,
+    activeListenerCount,
+    m,
+    projectActivitySummary,
+  );
 
   const openThread = (threadId: ThreadId) => {
     props.onOpenChange(false);
@@ -298,6 +322,7 @@ function BotProfileEditor(
       ...(normalizedHandle ? { handle: normalizedHandle as Bot["handle"] } : {}),
       description: description.trim(),
       avatarEmoji: avatarEmoji.trim() || null,
+      avatarImage,
       accentColor,
       categoryId: categoryId ? (categoryId as BotCategoryId) : null,
       modelSelection,
@@ -452,60 +477,17 @@ function BotProfileEditor(
                 </Label>
                 <Textarea
                   id="profile-desc"
-                  rows={2}
+                  rows={3}
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
-                  placeholder={gt("What does this bot own or watch?")}
                 />
               </div>
 
-              <div className="space-y-1.5">
-                <Label>
-                  <T>Avatar</T>
-                </Label>
-                <div className="flex flex-wrap gap-1">
-                  {EMOJI_PRESETS.map((emoji) => (
-                    <button
-                      key={emoji}
-                      type="button"
-                      aria-label={gt("Avatar {emoji}", { emoji })}
-                      aria-pressed={avatarEmoji === emoji}
-                      onClick={() => setAvatarEmoji(emoji)}
-                      className={cn(
-                        "flex size-7 items-center justify-center rounded-md border text-sm transition-colors",
-                        avatarEmoji === emoji
-                          ? "border-primary bg-primary/15"
-                          : "border-border/70 bg-muted/30 hover:bg-muted",
-                      )}
-                    >
-                      {emoji}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
                 <Label>
                   <T>Theme color</T>
                 </Label>
-                <div className="flex flex-wrap gap-1.5">
-                  {BOT_ACCENT_COLORS.map((color) => (
-                    <button
-                      key={color.value}
-                      type="button"
-                      aria-label={color.label}
-                      aria-pressed={accentColor === color.value}
-                      onClick={() => setAccentColor(color.value)}
-                      className={cn(
-                        "size-5 rounded-full transition-transform",
-                        color.swatchClassName,
-                        accentColor === color.value
-                          ? "scale-110 ring-2 ring-foreground ring-offset-2 ring-offset-background"
-                          : "opacity-80 hover:opacity-100",
-                      )}
-                    />
-                  ))}
-                </div>
+                <BotColorPicker value={accentColor} onChange={setAccentColor} disabled={saving} />
               </div>
 
               <div className="space-y-1">
@@ -564,9 +546,16 @@ function BotProfileEditor(
                 </div>
 
                 <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-2">
-                  <Label>
-                    <T>Dreaming model</T>
-                  </Label>
+                  <span className="flex items-center gap-1">
+                    <Label>
+                      <T>Dreaming model</T>
+                    </Label>
+                    <BotInfoTooltip
+                      text={gt(
+                        "Optional cheaper model used for silent background memory reflection.",
+                      )}
+                    />
+                  </span>
                   {foldingModelSelection ? (
                     <div className="flex items-center gap-1">
                       <ProviderModelPicker
@@ -758,9 +747,14 @@ function BotProfileEditor(
                   />
                 </div>
                 <div className="space-y-1">
-                  <Label htmlFor="profile-grace">
-                    <T>Context grace</T>
-                  </Label>
+                  <span className="flex items-center gap-1">
+                    <Label htmlFor="profile-grace">
+                      <T>Context grace</T>
+                    </Label>
+                    <BotInfoTooltip
+                      text={gt("Minutes to keep session context warm before releasing it.")}
+                    />
+                  </span>
                   <Input
                     id="profile-grace"
                     type="number"
@@ -964,10 +958,8 @@ function BotProfileEditor(
 
       {/* Columns 2 + 3: Accent-tinted Discord Profile Canvas */}
       <div
-        className={cn(
-          "relative flex min-h-0 flex-1 flex-col overflow-hidden bg-popover lg:flex-row",
-          accent.cardSurface,
-        )}
+        style={accentStyle.cardSurfaceStyle}
+        className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-popover lg:flex-row"
       >
         <Button
           type="button"
@@ -983,11 +975,24 @@ function BotProfileEditor(
         {/* Column 2: Live Profile Card Preview (Discord center column) */}
         <div className="w-full shrink-0 overflow-y-auto p-4 lg:w-[292px]">
           <div className="overflow-hidden rounded-2xl border border-border/70 bg-background/85 shadow-sm backdrop-blur-xs">
-            <div className={cn("h-24", accent.bannerSolid)} />
+            <div className="h-24" style={accentStyle.bannerSolidStyle} />
             <div className="-mt-10 flex items-end gap-2 px-4">
-              <div className="relative shrink-0 rounded-full ring-4 ring-background">
+              <button
+                type="button"
+                aria-label={gt("Change avatar")}
+                onClick={() => setAvatarPickerOpen(true)}
+                className="group relative shrink-0 cursor-pointer rounded-full ring-4 ring-background focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+              >
                 <BotAvatar bot={previewBot} size="lg" ringClassName="ring-background" />
-              </div>
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-full bg-background/60 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100"
+                >
+                  <span className="flex size-7 items-center justify-center rounded-lg bg-popover/90 text-foreground shadow-sm">
+                    <PencilIcon className="size-3.5" />
+                  </span>
+                </span>
+              </button>
               <BotThoughtBubble text={thoughtBubbleText} className="mb-1 min-w-0 flex-1" />
             </div>
 
@@ -1102,130 +1107,36 @@ function BotProfileEditor(
             </Button>
           </div>
 
-          {/* Activity Card 1: Worker Threads */}
-          <ActivityBoardCard
-            icon={ClockIcon}
-            title={gt("Worker threads")}
-            subtitle={
-              ownedThreads.length === 0
-                ? gt("Spawned tasks appear here with live status and timers.")
-                : gt("{count} assigned", { count: ownedThreads.length })
-            }
-          >
-            {ownedThreads.length === 0 ? (
-              <p className="text-xs text-muted-foreground">
-                <T>No worker threads assigned yet.</T>
-              </p>
-            ) : (
-              <div className="space-y-2">
-                {ownedThreads.map(({ threadId, lifetime }) => {
-                  const display = formatBotLifetimeDisplay(lifetime, nowMs, m);
-                  const shell = threadShellsById.get(threadId);
-                  const status = shell?.runtime?.status;
-                  const isRunning =
-                    status === "preparing" ||
-                    status === "queued" ||
-                    status === "starting" ||
-                    status === "running";
-                  const isWaiting = status === "waiting" || shell?.blockedOnThreadWait === true;
-                  return (
-                    <div
-                      key={threadId}
-                      className="space-y-1.5 rounded-xl border border-border/60 bg-card/80 p-2.5 text-xs"
-                    >
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => openThread(threadId)}
-                          className="flex min-w-0 flex-1 items-center gap-1 truncate text-left font-medium text-foreground hover:underline"
-                        >
-                          <span className="truncate">{shell?.title ?? threadId}</span>
-                          <ExternalLinkIcon className="size-3 shrink-0 text-muted-foreground" />
-                        </button>
-                        {isRunning ? (
-                          <span className="inline-flex shrink-0 items-center gap-1 rounded border border-success/40 bg-success/10 px-1.5 text-3xs font-medium text-success">
-                            <span
-                              aria-hidden="true"
-                              className="size-1.5 animate-pulse rounded-full bg-success"
-                            />
-                            <T>Running</T>
-                          </span>
-                        ) : isWaiting ? (
-                          <span className="shrink-0 rounded border border-warning/40 bg-warning/10 px-1.5 text-3xs text-warning">
-                            <T>Waiting</T>
-                          </span>
-                        ) : (
-                          <span className="shrink-0 rounded border border-border px-1.5 text-3xs text-muted-foreground">
-                            <T>Idle</T>
-                          </span>
-                        )}
-                        {display ? (
-                          <span
-                            className={cn(
-                              "shrink-0 rounded border px-1.5 text-3xs",
-                              display.tone === "expired"
-                                ? "border-destructive/50 text-destructive"
-                                : display.tone === "urgent"
-                                  ? "border-warning/50 text-warning"
-                                  : "border-border text-muted-foreground",
-                            )}
-                          >
-                            {display.label}
-                          </span>
-                        ) : null}
-                      </div>
-                      {lifetime?.episodeSummary ? (
-                        <p className="line-clamp-2 text-2xs text-muted-foreground">
-                          {lifetime.episodeSummary}
-                        </p>
-                      ) : null}
-                      <div className="flex items-center gap-1.5">
-                        {lifetime && lifetime.settledAt === null ? (
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="outline"
-                            disabled={busy || !canExtendLifetime}
-                            onClick={() => {
-                              setBusy(true);
-                              void extendLifetime({
-                                environmentId,
-                                input: { threadId, additionalMinutes: 30 },
-                              })
-                                .then((result) =>
-                                  unwrapBotCommandResult(
-                                    result,
-                                    gt("Could not extend worker lifetime"),
-                                    m,
-                                  ),
-                                )
-                                .finally(() => setBusy(false));
-                            }}
-                          >
-                            <T>+30m</T>
-                          </Button>
-                        ) : null}
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="ghost"
-                          onClick={() => openThread(threadId)}
-                        >
-                          <T>Open</T>
-                        </Button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </ActivityBoardCard>
+          {/* Individual Discord-style activity card per assigned thread */}
+          {ownedThreads.map(({ threadId, lifetime, shell }) => (
+            <BotThreadActivityCard
+              key={threadId}
+              environmentId={environmentId}
+              threadId={threadId}
+              shell={shell}
+              project={shell?.projectId ? (projectsById.get(shell.projectId) ?? null) : null}
+              lifetime={lifetime}
+              busy={busy}
+              canExtendLifetime={canExtendLifetime}
+              onOpen={openThread}
+              onExtendLifetime={(id) => {
+                setBusy(true);
+                void extendLifetime({
+                  environmentId,
+                  input: { threadId: id, additionalMinutes: 30 },
+                })
+                  .then((result) =>
+                    unwrapBotCommandResult(result, gt("Could not extend worker lifetime"), m),
+                  )
+                  .finally(() => setBusy(false));
+              }}
+            />
+          ))}
 
-          {/* Activity Card 2: Event Listeners */}
+          {/* Activity Card: Event Listeners */}
           <ActivityBoardCard
             icon={BellIcon}
             title={gt("Event listeners")}
-            subtitle={gt("Events that wake this bot invisibly")}
             action={
               <Button type="button" size="xs" variant="ghost" onClick={() => setTab("listeners")}>
                 <T>Manage</T>
@@ -1234,7 +1145,7 @@ function BotProfileEditor(
           >
             {botListeners.length === 0 ? (
               <p className="text-xs text-muted-foreground">
-                <T>Reactive only: responds to DMs and @mentions.</T>
+                <T>None</T>
               </p>
             ) : (
               <ul className="space-y-1.5">
@@ -1288,11 +1199,7 @@ function BotProfileEditor(
           <ActivityBoardCard
             icon={InboxIcon}
             title={gt("Inbox & memory")}
-            subtitle={
-              queuedCount > 0
-                ? gt("{count} silent updates queued", { count: queuedCount })
-                : gt("No silent updates queued")
-            }
+            subtitle={queuedCount > 0 ? gt("{count} queued", { count: queuedCount }) : undefined}
             action={
               <Button
                 type="button"
@@ -1312,7 +1219,7 @@ function BotProfileEditor(
                   ? gt("Last dreamed {time}", {
                       time: new Date(bot.lastReflectionAt).toLocaleString(),
                     })
-                  : gt("Never reflected yet")}
+                  : gt("Never reflected")}
               </p>
               {bot.memory.openItches.trim() ? (
                 <p className="line-clamp-3 rounded-lg border border-border/50 bg-card/70 p-2 text-foreground/85">
@@ -1323,6 +1230,23 @@ function BotProfileEditor(
           </ActivityBoardCard>
         </div>
       </div>
+
+      <BotAvatarPickerModal
+        open={avatarPickerOpen}
+        onOpenChange={setAvatarPickerOpen}
+        currentEmoji={avatarEmoji}
+        currentImage={avatarImage}
+        onSelectPreset={(emoji) => {
+          setAvatarEmoji(emoji);
+          setAvatarImage(null);
+        }}
+        onSelectImage={(dataUrl) => {
+          setAvatarImage(dataUrl);
+        }}
+        onRemoveImage={() => {
+          setAvatarImage(null);
+        }}
+      />
     </div>
   );
 }

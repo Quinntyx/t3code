@@ -39,7 +39,7 @@ import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import {
-  botAccentClasses,
+  botAccentInlineStyles,
   type BotProfileAnchor,
   groupBotsAndRoomsByCategory,
   resolveBotPresenceStatus,
@@ -390,7 +390,7 @@ export function BotsSidebar({
                     const isSelected = selected?.kind === "dm" && selected.botId === bot.id;
                     const hasUnread = bot.unreadCount > 0;
                     const presence = resolveBotPresenceStatus(bot);
-                    const accent = botAccentClasses(bot.accentColor);
+                    const accentStyle = botAccentInlineStyles(bot.accentColor);
 
                     return (
                       <div
@@ -418,7 +418,15 @@ export function BotsSidebar({
 
                           {/* Circular avatar + bottom-right presence dot */}
                           <span className="relative flex size-8 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-sm">
-                            <span aria-hidden="true">{bot.avatarEmoji ?? "🤖"}</span>
+                            {bot.avatarImage ? (
+                              <img
+                                src={bot.avatarImage}
+                                alt=""
+                                className="size-full rounded-full object-cover"
+                              />
+                            ) : (
+                              <span aria-hidden="true">{bot.avatarEmoji ?? "🤖"}</span>
+                            )}
                             <span
                               aria-hidden="true"
                               className={cn(
@@ -449,7 +457,10 @@ export function BotsSidebar({
 
                           {bot.activeThreadCount > 0 ? (
                             <span className="inline-flex items-center gap-1 text-2xs text-muted-foreground">
-                              <span className={cn("size-1.5 rounded-full", accent.dot)} />
+                              <span
+                                className="size-1.5 rounded-full"
+                                style={accentStyle.dotStyle}
+                              />
                               <span>{bot.activeThreadCount}</span>
                             </span>
                           ) : null}

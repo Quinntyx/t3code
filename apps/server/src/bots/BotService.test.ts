@@ -1069,6 +1069,27 @@ it.effect(
       });
       expect(dispatchMsg.visibility).toBe("monologue");
 
+      // Custom hex accent color, cropped avatar image, and configurable EventSource icon persist cleanly.
+      const tinyPng =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+      const styledBot = (yield* bots.upsert({
+        id: ops.id,
+        name: ops.name,
+        accentColor: "#7c3aed",
+        avatarImage: tinyPng,
+        modelSelection: makeModelSelection(),
+      })).bot;
+      expect(styledBot.accentColor).toBe("#7c3aed");
+      expect(styledBot.avatarImage).toBe(tinyPng);
+
+      const iconSource = (yield* bus.upsertSource({
+        name: "Custom Icon Feed",
+        icon: "rocket",
+        scope: { kind: "global" },
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "release.ping" },
+      })).source;
+      expect(iconSource.icon).toBe("rocket");
+
       // Deleting the bot cleans up its scoped sources, listeners, and pending events via EventBusService.
       yield* bots.delete({ botId: ops.id });
       const busSnapAfterDelete = yield* bus.snapshot({ botId: ops.id });

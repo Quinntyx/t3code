@@ -41,7 +41,7 @@ export const BotRoomSlug = TrimmedNonEmptyString.check(
 );
 export type BotRoomSlug = typeof BotRoomSlug.Type;
 
-export const BotAccentColor = Schema.Literals([
+export const BotAccentColorName = Schema.Literals([
   "gray",
   "red",
   "orange",
@@ -61,7 +61,19 @@ export const BotAccentColor = Schema.Literals([
   "pink",
   "rose",
 ]);
+export type BotAccentColorName = typeof BotAccentColorName.Type;
+
+export const BotAccentHexColor = Schema.String.check(Schema.isPattern(/^#[0-9a-fA-F]{6}$/));
+export type BotAccentHexColor = typeof BotAccentHexColor.Type;
+
+export const BotAccentColor = Schema.Union([BotAccentColorName, BotAccentHexColor]);
 export type BotAccentColor = typeof BotAccentColor.Type;
+
+export const BotAvatarImage = Schema.String.check(
+  Schema.isMaxLength(262_144),
+  Schema.isPattern(/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/),
+);
+export type BotAvatarImage = typeof BotAvatarImage.Type;
 
 export const BotPresenceStatus = Schema.Literals([
   "idle",
@@ -172,6 +184,7 @@ export const Bot = Schema.Struct({
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(BOT_NAME_MAX_CHARS)),
   description: Schema.String.check(Schema.isMaxLength(BOT_DESCRIPTION_MAX_CHARS)),
   avatarEmoji: Schema.NullOr(TrimmedNonEmptyString.check(Schema.isMaxLength(16))),
+  avatarImage: Schema.optional(Schema.NullOr(BotAvatarImage)),
   accentColor: BotAccentColor,
   categoryId: Schema.NullOr(BotCategoryId),
   modelSelection: ModelSelection,
@@ -291,6 +304,7 @@ export const BotUpsertInput = Schema.Struct({
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(BOT_NAME_MAX_CHARS)),
   description: Schema.optional(Schema.String.check(Schema.isMaxLength(BOT_DESCRIPTION_MAX_CHARS))),
   avatarEmoji: Schema.optional(Schema.NullOr(TrimmedNonEmptyString.check(Schema.isMaxLength(16)))),
+  avatarImage: Schema.optional(Schema.NullOr(BotAvatarImage)),
   accentColor: Schema.optional(BotAccentColor),
   categoryId: Schema.optional(Schema.NullOr(BotCategoryId)),
   modelSelection: ModelSelection,

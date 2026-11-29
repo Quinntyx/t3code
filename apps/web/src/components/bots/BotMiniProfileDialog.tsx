@@ -1,32 +1,27 @@
 import type { Bot, BotId, BotThreadLifetime, EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT, useMessages } from "gt-react";
-import {
-  BellIcon,
-  ClockIcon,
-  ExternalLinkIcon,
-  InboxIcon,
-  MessageSquareIcon,
-  PencilIcon,
-  XIcon,
-} from "lucide-react";
+import { BellIcon, InboxIcon, MessageSquareIcon, PencilIcon, XIcon } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 
-import { useNowMinute } from "../../hooks/useNowMinute";
 import { cn } from "../../lib/utils";
 import { useBotInbox, useEnvironmentEvents } from "../../state/bots";
-import { useThreadShells } from "../../state/entities";
+import { useProjects, useThreadShells } from "../../state/entities";
 import { Button } from "../ui/button";
-import { BotAvatar } from "./BotRightPanel";
 import type { BotProfileTab } from "./BotProfileModal";
+import { BotAvatar } from "./BotRightPanel";
 import {
-  botAccentClasses,
+  BotThreadActivityCard,
+  isThreadShellRunning,
+  isThreadShellWaiting,
+} from "./BotThreadActivityCard";
+import {
+  botAccentInlineStyles,
   type BotProfileAnchor,
   computePopoverPosition,
-  formatBotLifetimeDisplay,
   formatBotThoughtBubble,
-  parseNowMinuteMs,
+  formatProjectActivitySummary,
 } from "./bots.logic";
 
 export interface BotMiniProfileDialogProps {
@@ -43,9 +38,9 @@ export interface BotMiniProfileDialogProps {
 }
 
 const POPOVER_WIDTH = 324;
-const POPOVER_ESTIMATED_HEIGHT = 460;
+const POPOVER_ESTIMATED_HEIGHT = 480;
 
-/** Cute Discord-style floating thought-bubble status graphic beside the avatar. */
+/** Floating Discord-style thought-bubble status graphic beside the avatar. */
 export function BotThoughtBubble(props: {
   readonly text: string;
   readonly className?: string | undefined;
@@ -71,7 +66,7 @@ function ActivitySubCard(props: {
   readonly icon: typeof BellIcon;
   readonly title: string;
   readonly count?: number;
-  readonly children: React.ReactNode;
+  readonly children?: React.ReactNode;
 }) {
   const Icon = props.icon;
   return (
@@ -94,7 +89,8 @@ function ActivitySubCard(props: {
 
 /**
  * Anchored Discord-style read-only mini profile popover.
- * Opens beside the clicked chat avatar, mention pill, or right-panel row instead of taking over the screen.
+ * Shows separate activity cards per open worker thread (broken down by project)
+ * and opens beside the clicked avatar, username, mention, or right-panel row.
  */
 export function BotMiniProfileDialog({
   environmentId,
@@ -111,11 +107,15 @@ export function BotMiniProfileDialog({
   const gt = useGT();
   const m = useMessages();
   const navigate = useNavigate();
-  const nowMs = parseNowMinuteMs(useNowMinute());
   const cardRef = useRef<HTMLDivElement | null>(null);
 
   const { listeners } = useEnvironmentEvents(environmentId);
   const inbox = useBotInbox(environmentId, bot?.id ?? null);
+  const projectsById = new Map(
+    useProjects()
+      .filter((project) => project.environmentId === environmentId)
+      .map((project) => [project.id, project]),
+  );
   const threadShellsById = new Map(
     useThreadShells()
       .filter((shell) => shell.environmentId === environmentId)
@@ -149,20 +149,38 @@ export function BotMiniProfileDialog({
 
   if (!open || !bot) return null;
 
-  const accent = botAccentClasses(bot.accentColor);
+  const accentStyle = botAccentInlineStyles(bot.accentColor);
   const queuedCount = Math.max(bot.pendingSilentCount, inbox.data?.events.length ?? 0);
   const botListeners = listeners.filter(
     (listener) => listener.owner.kind === "bot" && listener.owner.botId === bot.id,
   );
   const activeListenerCount = botListeners.filter((listener) => listener.enabled).length;
-  const thoughtBubbleText = formatBotThoughtBubble(bot, activeListenerCount, m);
   const ownedThreads = Object.entries(threadBotMap)
     .filter(([, botId]) => botId === bot.id)
     .map(([threadId]) => ({
       threadId: threadId as ThreadId,
       lifetime: threadLifetimes[threadId] ?? null,
+      shell: threadShellsById.get(threadId as ThreadId),
     }))
     .filter((entry) => entry.lifetime === null || entry.lifetime.settledAt === null);
+
+  const projectActivitySummary = formatProjectActivitySummary(
+    ownedThreads.map(({ shell }) => {
+      const project = shell?.projectId ? (projectsById.get(shell.projectId) ?? null) : null;
+      return {
+        projectName: project?.title ?? null,
+        isRunning: isThreadShellRunning(shell),
+        isWaiting: isThreadShellWaiting(shell),
+      };
+    }),
+    m,
+  );
+  const thoughtBubbleText = formatBotThoughtBubble(
+    bot,
+    activeListenerCount,
+    m,
+    projectActivitySummary,
+  );
 
   const openThread = (threadId: ThreadId) => {
     onOpenChange(false);
@@ -186,14 +204,16 @@ export function BotMiniProfileDialog({
       ref={cardRef}
       role="dialog"
       aria-label={gt("{name} profile", { name: bot.name })}
-      style={{ left: pos.left, top: pos.top, width: POPOVER_WIDTH }}
-      className={cn(
-        "fixed z-50 flex max-h-[min(38rem,calc(100vh-24px))] flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover shadow-2xl",
-        accent.cardSurface,
-      )}
+      style={{
+        left: pos.left,
+        top: pos.top,
+        width: POPOVER_WIDTH,
+        ...accentStyle.cardSurfaceStyle,
+      }}
+      className="fixed z-50 flex max-h-[min(38rem,calc(100vh-24px))] flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover shadow-2xl"
     >
       {/* Banner */}
-      <div className={cn("relative h-[84px] shrink-0", accent.bannerSolid)}>
+      <div className="relative h-[84px] shrink-0" style={accentStyle.bannerSolidStyle}>
         <Button
           type="button"
           size="icon-xs"
@@ -206,7 +226,7 @@ export function BotMiniProfileDialog({
         </Button>
       </div>
 
-      {/* Overlapping avatar + floating thought-bubble status */}
+      {/* Overlapping avatar + thought-bubble status */}
       <div className="-mt-10 flex items-end gap-2 px-4">
         <div className="relative shrink-0 rounded-full ring-4 ring-popover">
           <BotAvatar bot={bot} size="lg" ringClassName="ring-popover" />
@@ -214,14 +234,14 @@ export function BotMiniProfileDialog({
         <BotThoughtBubble text={thoughtBubbleText} className="mb-1 min-w-0 flex-1" />
       </div>
 
-      {/* Scrollable body: identity + bio + clearly separated activity cards */}
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pt-2.5 pb-3">
+      {/* Identity, bio, and separate per-thread + activity cards */}
+      <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-4 pt-2.5 pb-3">
         <div className="space-y-1">
           <h2 className="truncate text-lg leading-tight font-bold text-foreground">{bot.name}</h2>
           <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
             <span>@{bot.handle}</span>
             <span aria-hidden="true">·</span>
-            <span className="truncate rounded-md bg-background/70 px-1.5 py-0.5 text-3xs font-medium text-foreground/80">
+            <span className="rounded-md bg-muted/90 px-1.5 py-0.5 text-3xs font-medium text-foreground/85">
               {bot.modelSelection.model}
             </span>
             {bot.hasActiveHeartbeat ? (
@@ -230,107 +250,36 @@ export function BotMiniProfileDialog({
               </span>
             ) : null}
             {bot.hasActiveDreaming ? (
-              <span className="rounded-md border border-border/70 bg-background/70 px-1.5 py-0.5 text-3xs text-muted-foreground">
+              <span className="rounded-md border border-border bg-muted/80 px-1.5 py-0.5 text-3xs font-medium text-foreground/80">
                 <T>Dreaming</T>
               </span>
             ) : null}
           </div>
           {bot.description ? (
-            <p className="pt-1.5 text-xs leading-relaxed text-foreground/85">{bot.description}</p>
+            <p className="pt-1 text-xs leading-relaxed text-foreground/90">{bot.description}</p>
           ) : null}
         </div>
 
-        {/* Activity Card 1: Worker Threads */}
-        <ActivitySubCard icon={ClockIcon} title={gt("Worker threads")} count={ownedThreads.length}>
-          {ownedThreads.length === 0 ? (
-            <p className="text-xs text-muted-foreground">
-              <T>No active worker threads.</T>
-            </p>
-          ) : (
-            <ul className="space-y-1.5">
-              {ownedThreads.map(({ threadId, lifetime }) => {
-                const display = formatBotLifetimeDisplay(lifetime, nowMs, m);
-                const shell = threadShellsById.get(threadId);
-                const status = shell?.runtime?.status;
-                const isRunning =
-                  status === "preparing" ||
-                  status === "queued" ||
-                  status === "starting" ||
-                  status === "running";
-                const isWaiting = status === "waiting" || shell?.blockedOnThreadWait === true;
-                return (
-                  <li
-                    key={threadId}
-                    className="space-y-1 rounded-lg border border-border/50 bg-card/70 p-2"
-                  >
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => openThread(threadId)}
-                        className="min-w-0 flex-1 truncate text-left text-xs font-medium text-foreground hover:underline"
-                      >
-                        {shell?.title ?? threadId}
-                      </button>
-                      <Button
-                        type="button"
-                        size="icon-micro"
-                        variant="ghost"
-                        aria-label={gt("Open worker thread")}
-                        onClick={() => openThread(threadId)}
-                      >
-                        <ExternalLinkIcon className="size-3" />
-                      </Button>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1">
-                      {isRunning ? (
-                        <span className="inline-flex items-center gap-1 rounded border border-success/40 bg-success/10 px-1.5 text-3xs font-medium text-success">
-                          <span
-                            aria-hidden="true"
-                            className="size-1.5 animate-pulse rounded-full bg-success"
-                          />
-                          <T>Running</T>
-                        </span>
-                      ) : isWaiting ? (
-                        <span className="rounded border border-warning/40 bg-warning/10 px-1.5 text-3xs text-warning">
-                          <T>Waiting</T>
-                        </span>
-                      ) : (
-                        <span className="rounded border border-border px-1.5 text-3xs text-muted-foreground">
-                          <T>Idle</T>
-                        </span>
-                      )}
-                      {display ? (
-                        <span
-                          className={cn(
-                            "rounded border px-1.5 text-3xs",
-                            display.tone === "expired"
-                              ? "border-destructive/50 text-destructive"
-                              : display.tone === "urgent"
-                                ? "border-warning/50 text-warning"
-                                : "border-border text-muted-foreground",
-                          )}
-                        >
-                          {display.label}
-                        </span>
-                      ) : null}
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </ActivitySubCard>
+        {/* Individual Discord-style activity card per active thread */}
+        {ownedThreads.slice(0, 3).map(({ threadId, lifetime, shell }) => (
+          <BotThreadActivityCard
+            key={threadId}
+            environmentId={environmentId}
+            threadId={threadId}
+            shell={shell}
+            project={shell?.projectId ? (projectsById.get(shell.projectId) ?? null) : null}
+            lifetime={lifetime}
+            compact
+            onOpen={openThread}
+          />
+        ))}
 
-        {/* Activity Card 2: Queued inbox (only when present) */}
+        {/* Queued inbox (only when non-empty) */}
         {queuedCount > 0 ? (
-          <ActivitySubCard icon={InboxIcon} title={gt("Queued inbox")} count={queuedCount}>
-            <p className="text-xs text-muted-foreground">
-              <T>Silent updates waiting for the next turn.</T>
-            </p>
-          </ActivitySubCard>
+          <ActivitySubCard icon={InboxIcon} title={gt("Queued inbox")} count={queuedCount} />
         ) : null}
 
-        {/* Activity Card 3: Listeners */}
+        {/* Event listeners */}
         {botListeners.length > 0 ? (
           <ActivitySubCard
             icon={BellIcon}
@@ -356,13 +305,16 @@ export function BotMiniProfileDialog({
         ) : null}
       </div>
 
-      {/* Prominent Edit Profile footer (Discord-style) */}
+      {/* Prominent Edit Profile footer */}
       <div className="flex shrink-0 items-center gap-2 border-t border-border/60 bg-background/60 px-4 py-3">
         <Button
           type="button"
           size="sm"
           className="flex-1"
-          onClick={() => onEditProfile(bot.id, "profile")}
+          onClick={() => {
+            onOpenChange(false);
+            onEditProfile(bot.id, "profile");
+          }}
         >
           <PencilIcon className="mr-1.5 size-3.5" />
           <T>Edit Profile</T>
@@ -370,10 +322,13 @@ export function BotMiniProfileDialog({
         {showMessageButton ? (
           <Button
             type="button"
-            size="sm"
+            size="icon-sm"
             variant="outline"
-            onClick={() => onMessageBot(bot.id)}
             aria-label={gt("Message @{handle}", { handle: bot.handle })}
+            onClick={() => {
+              onOpenChange(false);
+              onMessageBot(bot.id);
+            }}
           >
             <MessageSquareIcon className="size-3.5" />
           </Button>

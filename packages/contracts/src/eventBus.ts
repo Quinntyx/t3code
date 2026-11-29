@@ -101,9 +101,16 @@ export const EventSourceConfig = Schema.Union([
 ]);
 export type EventSourceConfig = typeof EventSourceConfig.Type;
 
+export const EventSourceIconName = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(48),
+  Schema.isPattern(/^[a-z0-9-]+$/),
+);
+export type EventSourceIconName = typeof EventSourceIconName.Type;
+
 export const EventSource = Schema.Struct({
   id: EventSourceId,
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(EVENT_SOURCE_NAME_MAX_CHARS)),
+  icon: Schema.optional(Schema.NullOr(EventSourceIconName)),
   enabled: Schema.Boolean,
   scope: EventSourceScope,
   config: EventSourceConfig,
@@ -228,6 +235,7 @@ export type EventBusSnapshot = typeof EventBusSnapshot.Type;
 export const EventSourceUpsertInput = Schema.Struct({
   id: Schema.optional(EventSourceId),
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(EVENT_SOURCE_NAME_MAX_CHARS)),
+  icon: Schema.optional(Schema.NullOr(EventSourceIconName)),
   enabled: Schema.optional(Schema.Boolean),
   scope: EventSourceScope,
   config: EventSourceConfig,

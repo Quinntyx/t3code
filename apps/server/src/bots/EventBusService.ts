@@ -107,6 +107,7 @@ interface EventSourceRow {
   readonly source_id: string;
   readonly kind: string;
   readonly name: string;
+  readonly icon: string | null;
   readonly enabled: number;
   readonly scope_kind: string;
   readonly scope_id: string | null;
@@ -450,6 +451,7 @@ export const layer = Layer.effect(
       return {
         id: EventSourceId.make(row.source_id),
         name: row.name,
+        ...(row.icon ? { icon: row.icon } : {}),
         enabled: row.enabled === 1,
         scope: decodeSourceScopeColumns(row.scope_kind, row.scope_id),
         config,
@@ -1446,14 +1448,15 @@ export const layer = Layer.effect(
         }
       }
 
+      const icon = input.icon !== undefined ? input.icon : (existing?.icon ?? null);
       if (existing === null) {
         yield* sql`
           INSERT INTO event_sources (
-            source_id, kind, name, enabled, scope_kind, scope_id, config_json,
+            source_id, kind, name, icon, enabled, scope_kind, scope_id, config_json,
             target_bot_ids_json, webhook_token_hash, webhook_secret, next_fire_at,
             last_fired_at, fire_count, created_at, updated_at
           ) VALUES (
-            ${sourceId}, ${input.config.kind}, ${input.name}, ${enabled ? 1 : 0},
+            ${sourceId}, ${input.config.kind}, ${input.name}, ${icon}, ${enabled ? 1 : 0},
             ${scopeCols.scopeKind}, ${scopeCols.scopeId}, ${configJson},
             ${targetBotIdsJson}, ${webhookTokenHash}, ${webhookSecret}, ${nextFireAt},
             NULL, 0, ${now}, ${now}
@@ -1464,6 +1467,7 @@ export const layer = Layer.effect(
           UPDATE event_sources
           SET kind = ${input.config.kind},
               name = ${input.name},
+              icon = ${icon},
               enabled = ${enabled ? 1 : 0},
               scope_kind = ${scopeCols.scopeKind},
               scope_id = ${scopeCols.scopeId},

@@ -14,21 +14,13 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 
-import { cn } from "../../lib/utils";
 import { useEnvironmentBots, useEnvironmentEvents } from "../../state/bots";
 import { serverEnvironment } from "../../state/server";
 import { BotForm } from "../bots/BotForm";
-import { botAccentClasses } from "../bots/bots.logic";
+import { botAccentInlineStyles } from "../bots/bots.logic";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
-import {
-  Dialog,
-  DialogDescription,
-  DialogHeader,
-  DialogPanel,
-  DialogPopup,
-  DialogTitle,
-} from "../ui/dialog";
+import { Dialog, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "../ui/dialog";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
@@ -37,16 +29,18 @@ import { useSearchableSetting } from "./settingsSearch";
 const FALSE_ATOM = Atom.make(false);
 
 function BotAvatar({ bot }: { readonly bot: Bot }) {
-  const accent = botAccentClasses(bot.accentColor);
+  const accentStyle = botAccentInlineStyles(bot.accentColor);
   return (
     <span className="relative flex size-8 shrink-0 items-center justify-center rounded-full border border-border/70 bg-muted/60 text-sm">
-      <span aria-hidden="true">{bot.avatarEmoji ?? "🤖"}</span>
+      {bot.avatarImage ? (
+        <img src={bot.avatarImage} alt="" className="size-full rounded-full object-cover" />
+      ) : (
+        <span aria-hidden="true">{bot.avatarEmoji ?? "🤖"}</span>
+      )}
       <span
         aria-hidden="true"
-        className={cn(
-          "absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-background",
-          accent.dot,
-        )}
+        style={accentStyle.dotStyle}
+        className="absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-background"
       />
     </span>
   );
@@ -102,19 +96,9 @@ export function BotsSettingsPanel(target: { readonly environmentId?: Environment
           </div>
         }
       >
-        <p className="max-w-2xl px-3 pt-3 pb-2 text-xs leading-normal text-muted-foreground text-pretty sm:px-4">
-          <T>
-            Persistent teammates with their own memory, model, and chat. Manage what publishes
-            events to them under Event sources and inspect upcoming triggers in Event queue.
-          </T>
-        </p>
-
         {bots.length === 0 ? (
           <SettingsRow
             title={gt("No bots yet")}
-            description={gt(
-              "Create reactive bots with persistent memory, multi-bot channels, and event-driven triggers.",
-            )}
             control={
               <Button
                 size="xs"
@@ -193,9 +177,7 @@ export function BotsSettingsPanel(target: { readonly environmentId?: Environment
         {rooms.length > 0 ? (
           <SettingsRow
             title={gt("Channels")}
-            description={gt("{count} active rooms configured in the Bots workspace", {
-              count: rooms.length,
-            })}
+            description={gt("{count} active", { count: rooms.length })}
             control={
               <Button
                 size="xs"
@@ -222,12 +204,7 @@ export function BotsSettingsPanel(target: { readonly environmentId?: Environment
               <T>Event sources</T>
             </span>
           }
-          description={gt(
-            "{count} sources configured across timers, webhooks, and worker threads",
-            {
-              count: sources.length,
-            },
-          )}
+          description={gt("{count} sources", { count: sources.length })}
           control={
             <Button
               size="xs"
@@ -251,9 +228,7 @@ export function BotsSettingsPanel(target: { readonly environmentId?: Environment
               <T>Event queue</T>
             </span>
           }
-          description={gt("{count} queued upcoming events and scheduled runs", {
-            count: upcomingEvents.length,
-          })}
+          description={gt("{count} upcoming", { count: upcomingEvents.length })}
           control={
             <Button
               size="xs"
@@ -281,9 +256,6 @@ export function BotsSettingsPanel(target: { readonly environmentId?: Environment
         <DialogPopup className="max-w-xl">
           <DialogHeader>
             <DialogTitle>{editingBot?.bot ? <T>Edit bot</T> : <T>New bot</T>}</DialogTitle>
-            <DialogDescription>
-              <T>Configure identity, primary/fallback models, persona, and thread defaults.</T>
-            </DialogDescription>
           </DialogHeader>
           <DialogPanel>
             {activeEnvironmentId && editingBot !== null ? (

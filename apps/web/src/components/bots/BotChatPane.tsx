@@ -41,7 +41,7 @@ import { renderBotMentionReference } from "./BotMentionPill";
 import { BotThreadTraceView } from "./BotThreadTraceView";
 import {
   type ActiveMentionQuery,
-  botAccentClasses,
+  botAccentInlineStyles,
   botMentionMarkdownExtensions,
   type BotProfileAnchor,
   deriveBotInlineStatus,
@@ -522,7 +522,7 @@ export function BotChatPane({
                 const senderBot = msg.botId ? (botById.get(msg.botId) ?? activeBot) : null;
                 const isUser = msg.role === "user";
                 const isSystem = msg.role === "system";
-                const accent = senderBot ? botAccentClasses(senderBot.accentColor) : null;
+                const accentStyle = senderBot ? botAccentInlineStyles(senderBot.accentColor) : null;
 
                 if (isSystem) {
                   return (
@@ -576,9 +576,17 @@ export function BotChatPane({
                             });
                           }
                         }}
-                        className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                        className="mt-0.5 flex size-7 shrink-0 items-center justify-center overflow-hidden rounded-full border border-border/60 bg-muted text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
                       >
-                        {senderBot?.avatarEmoji ?? "🤖"}
+                        {senderBot?.avatarImage ? (
+                          <img
+                            src={senderBot.avatarImage}
+                            alt=""
+                            className="size-full rounded-full object-cover"
+                          />
+                        ) : (
+                          (senderBot?.avatarEmoji ?? "🤖")
+                        )}
                       </button>
                     ) : null}
 
@@ -601,10 +609,8 @@ export function BotChatPane({
                                   preferredSide: "right",
                                 })
                               }
-                              className={cn(
-                                "font-semibold hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none",
-                                accent?.text,
-                              )}
+                              style={accentStyle?.textStyle}
+                              className="font-semibold hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
                             >
                               {senderBot.name}
                             </button>

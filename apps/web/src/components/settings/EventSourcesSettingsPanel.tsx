@@ -15,41 +15,37 @@ import { useNavigate } from "@tanstack/react-router";
 import { Atom } from "effect/reactivity";
 import { T, useGT } from "gt-react";
 import {
-  CalendarClockIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   CopyIcon,
   ExternalLinkIcon,
-  GitBranchIcon,
   PencilIcon,
-  PlugIcon,
   PlusIcon,
+  RadioIcon,
   RefreshCwIcon,
-  TimerIcon,
   Trash2Icon,
-  WebhookIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { createElement, useState } from "react";
 
+import { lucideIconByName } from "../../lib/lucideIconByName";
 import { cn } from "../../lib/utils";
 import { useEnvironmentBots, useEnvironmentEvents } from "../../state/bots";
 import { useEnvironmentHttpBaseUrl } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { unwrapBotCommandResult } from "../bots/bots.logic";
+import { BotInfoTooltip } from "../bots/BotInfoTooltip";
+import {
+  defaultEventSourceIconName,
+  EVENT_SOURCE_ICON_PRESETS,
+  unwrapBotCommandResult,
+} from "../bots/bots.logic";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
-import {
-  Dialog,
-  DialogDescription,
-  DialogHeader,
-  DialogPanel,
-  DialogPopup,
-  DialogTitle,
-} from "../ui/dialog";
+import { Dialog, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
+import { Popover, PopoverClose, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import { stackedThreadToast, toastManager } from "../ui/toast";
@@ -92,19 +88,15 @@ function resolveAbsoluteWebhookUrl(pathOrUrl: string, baseUrl: string | null): s
   return origin ? `${origin.replace(/\/+$/, "")}${pathOrUrl}` : pathOrUrl;
 }
 
-function sourceIcon(kind: EventSourceConfig["kind"]) {
-  switch (kind) {
-    case "timer_interval":
-      return <TimerIcon className="size-4" />;
-    case "timer_fixed_time":
-      return <CalendarClockIcon className="size-4" />;
-    case "webhook":
-      return <WebhookIcon className="size-4" />;
-    case "mcp_push":
-      return <PlugIcon className="size-4" />;
-    case "thread":
-      return <GitBranchIcon className="size-4" />;
-  }
+function SourceIconGlyph({
+  iconName,
+  className = "size-4",
+}: {
+  readonly iconName: string;
+  readonly className?: string | undefined;
+}) {
+  const Icon = lucideIconByName(iconName);
+  return Icon ? createElement(Icon, { className }) : <RadioIcon className={className} />;
 }
 
 function SourceSchedulePill({ config }: { readonly config: EventSourceConfig }) {
@@ -232,6 +224,7 @@ function DetailRow({ label, value }: { readonly label: string; readonly value: s
  */
 export function EventSourcesSettingsPanel(target: {
   readonly environmentId?: EnvironmentId | undefined;
+  readonly sourceId?: string | undefined;
 }) {
   const gt = useGT();
   const navigate = useNavigate();
@@ -243,11 +236,14 @@ export function EventSourcesSettingsPanel(target: {
   const { bots, rooms } = useEnvironmentBots(activeEnvironmentId);
   const { sources } = useEnvironmentEvents(activeEnvironmentId);
 
-  const [expandedIds, setExpandedIds] = useState<Readonly<Record<string, boolean>>>({});
+  const [expandedIds, setExpandedIds] = useState<Readonly<Record<string, boolean>>>(() =>
+    target.sourceId ? { [target.sourceId]: true } : {},
+  );
   const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
   const [editingSourceId, setEditingSourceId] = useState<EventSourceId | null>(null);
   const [sourceKind, setSourceKind] = useState<NewSourceKind>("timer_interval");
   const [sourceName, setSourceName] = useState("");
+  const [sourceIconName, setSourceIconName] = useState<string | null>(null);
   const [sourceScopeValue, setSourceScopeValue] = useState<string>("__global__");
   const [sourceAudienceMode, setSourceAudienceMode] = useState<"all" | "specific">("all");
   const [sourceTargetBotIds, setSourceTargetBotIds] = useState<ReadonlyArray<BotId>>([]);
@@ -302,6 +298,7 @@ export function EventSourcesSettingsPanel(target: {
     setEditingSourceId(null);
     setSourceKind("timer_interval");
     setSourceName("");
+    setSourceIconName(null);
     setSourceScopeValue("__global__");
     setSourceAudienceMode("all");
     setSourceTargetBotIds([]);
@@ -319,6 +316,7 @@ export function EventSourcesSettingsPanel(target: {
     setEditingSourceId(source.id);
     setSourceKind(source.config.kind);
     setSourceName(source.name);
+    setSourceIconName(source.icon ?? null);
     setSourceScopeValue(
       source.scope.kind === "global"
         ? "__global__"
@@ -466,6 +464,7 @@ export function EventSourcesSettingsPanel(target: {
             ...(editingSourceId ? { id: editingSourceId } : {}),
             ...(editingSource ? { enabled: editingSource.enabled } : {}),
             name: sourceName.trim(),
+            icon: sourceIconName,
             scope,
             config,
             targetBotIds,
@@ -517,22 +516,10 @@ export function EventSourcesSettingsPanel(target: {
           </Button>
         }
       >
-        <p className="mb-4 max-w-2xl text-xs leading-normal text-muted-foreground text-pretty">
-          <T>
-            Timers, webhooks, MCP pushes, and worker threads that publish events to your bots and
-            channels. Expand any card to inspect its schedule, webhook URL, or edit its audience.
-          </T>
-        </p>
-
         {sources.length === 0 ? (
           <div className="rounded-xl border border-dashed border-border/70 bg-card/40 p-6 text-center">
             <p className="text-sm font-medium text-foreground">
               <T>No event sources yet</T>
-            </p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              <T>
-                Add a recurring timer, inbound webhook, or MCP push feed to start publishing events.
-              </T>
             </p>
             <Button
               size="xs"
@@ -547,7 +534,11 @@ export function EventSourcesSettingsPanel(target: {
         ) : (
           <div className="space-y-2.5">
             {sources.map((source) => {
-              const isExpanded = Boolean(expandedIds[source.id]);
+              const isExpanded =
+                expandedIds[source.id] !== undefined
+                  ? Boolean(expandedIds[source.id])
+                  : target.sourceId === source.id;
+              const isHighlighted = target.sourceId === source.id;
               const isThreadSource = source.config.kind === "thread";
               const threadId = source.config.kind === "thread" ? source.config.threadId : null;
               const revealedUrl = revealedWebhookUrls[source.id];
@@ -564,16 +555,19 @@ export function EventSourcesSettingsPanel(target: {
                   : source.config.kind === "thread"
                     ? "thread.*"
                     : (source.config.eventType ?? gt("Built-in default"));
+              const resolvedIconName = defaultEventSourceIconName(source);
 
               return (
                 <div
                   key={source.id}
+                  id={`event-source-${source.id}`}
                   className={cn(
-                    "overflow-hidden rounded-xl border border-border/70 bg-card/70 shadow-2xs transition-colors",
+                    "overflow-hidden rounded-xl border bg-card/70 shadow-2xs transition-colors",
+                    isHighlighted ? "border-primary/70 ring-1 ring-primary/30" : "border-border/70",
                     !source.enabled && "opacity-75",
                   )}
                 >
-                  {/* Collapsible Card Header (Discord Connections style) */}
+                  {/* Collapsible Card Header */}
                   <div className="flex items-center gap-3 px-4 py-3">
                     <button
                       type="button"
@@ -588,7 +582,7 @@ export function EventSourcesSettingsPanel(target: {
                           SOURCE_TILE_CLASSNAME[source.config.kind],
                         )}
                       >
-                        {sourceIcon(source.config.kind)}
+                        <SourceIconGlyph iconName={resolvedIconName} />
                       </span>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -675,8 +669,13 @@ export function EventSourcesSettingsPanel(target: {
                       {source.config.kind === "webhook" ? (
                         <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/20 p-2.5">
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-2xs font-medium text-muted-foreground">
+                            <span className="inline-flex items-center gap-1 text-2xs font-medium text-muted-foreground">
                               <T>Webhook endpoint</T>
+                              <BotInfoTooltip
+                                text={gt(
+                                  "Tokens are shown once at creation. Rotate to generate a new URL.",
+                                )}
+                              />
                             </span>
                             <div className="flex items-center gap-1">
                               {revealedUrl ? (
@@ -742,14 +741,7 @@ export function EventSourcesSettingsPanel(target: {
                             <p className="truncate font-mono text-2xs text-foreground">
                               {revealedUrl}
                             </p>
-                          ) : (
-                            <p className="text-2xs text-muted-foreground">
-                              <T>
-                                Webhook tokens are shown once at creation. Rotate to generate a new
-                                URL.
-                              </T>
-                            </p>
-                          )}
+                          ) : null}
                         </div>
                       ) : null}
 
@@ -825,26 +817,93 @@ export function EventSourcesSettingsPanel(target: {
             <DialogTitle>
               {editingSource ? <T>Edit event source</T> : <T>New event source</T>}
             </DialogTitle>
-            <DialogDescription>
-              <T>
-                Event sources publish events to bots and channels. Attach listeners from a bot's
-                profile or channel settings.
-              </T>
-            </DialogDescription>
           </DialogHeader>
           <DialogPanel>
             <form onSubmit={(e) => void handleSaveSource(e)} className="space-y-3">
-              <div className="space-y-1">
-                <Label htmlFor="evtsrc-name">
-                  <T>Name</T>
-                </Label>
-                <Input
-                  id="evtsrc-name"
-                  required
-                  value={sourceName}
-                  onChange={(e) => setSourceName(e.target.value)}
-                  placeholder={gt("e.g. Ops Heartbeat, GitHub CI Webhook, Nightly Dream")}
-                />
+              <div className="flex items-end gap-2">
+                <div className="space-y-1">
+                  <Label>
+                    <T>Icon</T>
+                  </Label>
+                  <Popover>
+                    <PopoverTrigger
+                      render={
+                        <button
+                          type="button"
+                          aria-label={gt("Choose event source icon")}
+                          className={cn(
+                            "flex size-9 items-center justify-center rounded-lg border transition-colors hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none",
+                            SOURCE_TILE_CLASSNAME[sourceKind],
+                          )}
+                        >
+                          <SourceIconGlyph
+                            iconName={
+                              sourceIconName ??
+                              defaultEventSourceIconName({
+                                icon: null,
+                                config:
+                                  sourceKind === "timer_interval"
+                                    ? {
+                                        kind: "timer_interval",
+                                        everyMs: 60_000,
+                                        eventType: sourceEventType || undefined,
+                                      }
+                                    : sourceKind === "timer_fixed_time"
+                                      ? {
+                                          kind: "timer_fixed_time",
+                                          timeOfDay: "03:00",
+                                          eventType: sourceEventType || undefined,
+                                        }
+                                      : sourceKind === "webhook"
+                                        ? { kind: "webhook" }
+                                        : { kind: "mcp_push", methodPattern: "notifications/*" },
+                              })
+                            }
+                          />
+                        </button>
+                      }
+                    />
+                    <PopoverPopup side="bottom" align="start" sideOffset={6} padding="none">
+                      <div className="grid w-52 grid-cols-4 gap-1 p-2">
+                        {EVENT_SOURCE_ICON_PRESETS.map((iconPreset) => {
+                          const active = sourceIconName === iconPreset;
+                          return (
+                            <PopoverClose
+                              key={iconPreset}
+                              render={
+                                <button
+                                  type="button"
+                                  aria-label={iconPreset}
+                                  onClick={() => setSourceIconName(iconPreset)}
+                                  className={cn(
+                                    "flex size-10 items-center justify-center rounded-lg border transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none",
+                                    active
+                                      ? "border-primary bg-primary/15 text-foreground"
+                                      : "border-transparent text-muted-foreground",
+                                  )}
+                                >
+                                  <SourceIconGlyph iconName={iconPreset} />
+                                </button>
+                              }
+                            />
+                          );
+                        })}
+                      </div>
+                    </PopoverPopup>
+                  </Popover>
+                </div>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <Label htmlFor="evtsrc-name">
+                    <T>Name</T>
+                  </Label>
+                  <Input
+                    id="evtsrc-name"
+                    required
+                    value={sourceName}
+                    onChange={(e) => setSourceName(e.target.value)}
+                    placeholder={gt("Ops Heartbeat")}
+                  />
+                </div>
               </div>
 
               <div className="grid gap-3 sm:grid-cols-2">

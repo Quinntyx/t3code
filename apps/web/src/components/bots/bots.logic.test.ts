@@ -16,7 +16,9 @@ import { m } from "../../i18n/messages";
 import { wordsHast } from "../../markdown/wordsHast";
 import {
   botAccentClasses,
+  botAccentInlineStyles,
   botMentionMarkdownExtensions,
+  buildEventQueueHourSlots,
   computePopoverPosition,
   defaultEventPatternForSource,
   deriveBotInlineStatus,
@@ -26,15 +28,20 @@ import {
   formatBotLifetimeDisplay,
   formatBotThoughtBubble,
   formatContextReleaseCountdown,
+  formatProjectActivitySummary,
   formatRelativeFutureTime,
   formatThinkingIndicatorLabel,
   groupBotsAndRoomsByCategory,
   insertMentionHandle,
+  matchesEventQueueFilterDsl,
   matchesEventQueueScope,
+  parseEventQueueFilterDsl,
   parseNowMinuteMs,
+  resolveBotAccentHex,
   resolveBotPresenceStatus,
   selectNextMissingTraceMessageIds,
   sortEventQueueTimeline,
+  summarizeEventContent,
   type EventQueueTimelineItem,
 } from "./bots.logic";
 
@@ -484,39 +491,64 @@ describe("bots.logic", () => {
     expect(formatBotThoughtBubble(makeBot(), 1)).toBe("Listening to 1 source");
   });
 
-  it("filters event queue items by scope and sorts soonest upcoming first", () => {
+  it("filters event queue items with DSL tokens, summarizes event content, and groups hour slots", () => {
     const nowMs = Date.parse("2026-11-29T12:00:00.000Z");
     const items: Array<EventQueueTimelineItem> = [
       {
         id: "far",
         kind: "scheduled_task",
+        eventCategory: "scheduled",
         fireAtIso: "2026-11-30T12:00:00.000Z",
         fireAtMs: nowMs + 24 * 60 * 60_000,
         title: "Daily summary",
-        subtitle: "Scheduled automation",
+        contentSummary: "Summarize open PRs",
+        subtitle: "Daily summary",
+        iconName: "calendar-clock",
+        compact: false,
         scopeKind: "global",
         scopeId: null,
+        scopeToken: "global",
+        scopeLabel: "Global",
+        sourceName: null,
+        urgency: "when_idle",
       },
       {
         id: "soon",
         kind: "queued_event",
+        eventCategory: "heartbeat",
         fireAtIso: "2026-11-29T12:05:00.000Z",
         fireAtMs: nowMs + 5 * 60_000,
-        title: "Deploy check",
-        subtitle: "timer.interval",
+        title: "Heartbeat",
+        contentSummary: "Check inbox",
+        subtitle: "timer.heartbeat",
+        iconName: "heart-pulse",
+        compact: true,
         scopeKind: "bot",
         scopeId: "bot:1",
+        scopeToken: "ops",
+        scopeLabel: "@ops",
+        sourceName: "Ops Heartbeat",
+        urgency: "silent",
       },
       {
         id: "mid",
         kind: "timer_source",
+        eventCategory: "timer",
         fireAtIso: "2026-11-29T13:00:00.000Z",
         fireAtMs: nowMs + 60 * 60_000,
         title: "Channel digest",
-        subtitle: "Recurring interval",
+        contentSummary: "Post staging summary",
+        subtitle: "deploy.digest",
+        iconName: "timer",
+        compact: false,
         scopeKind: "channel",
         scopeId: "room:1",
+        scopeToken: "#prod-alerts",
+        scopeLabel: "#prod-alerts",
+        sourceName: "GitHub Deploy",
+        urgency: "interrupt",
         targetBotIds: ["bot:1"],
+        targetBotHandles: ["ops"],
       },
     ];
 
@@ -529,11 +561,61 @@ describe("bots.logic", () => {
         .filter((item) => matchesEventQueueScope(item, { kind: "bot", botId: "bot:1" }))
         .map((i) => i.id),
     ).toEqual(["soon", "mid"]);
+
+    // DSL filter queries
     expect(
       items
-        .filter((item) => matchesEventQueueScope(item, { kind: "channel", roomId: "room:1" }))
+        .filter((item) =>
+          matchesEventQueueFilterDsl(item, parseEventQueueFilterDsl("scope:ops type:heartbeat")),
+        )
+        .map((i) => i.id),
+    ).toEqual(["soon"]);
+    expect(
+      items
+        .filter((item) =>
+          matchesEventQueueFilterDsl(
+            item,
+            parseEventQueueFilterDsl('scope:#prod-alerts urgency:interrupt source:"GitHub Deploy"'),
+          ),
+        )
         .map((i) => i.id),
     ).toEqual(["mid"]);
+    expect(
+      items
+        .filter((item) =>
+          matchesEventQueueFilterDsl(item, parseEventQueueFilterDsl("source:ephemeral")),
+        )
+        .map((i) => i.id),
+    ).toEqual(["far"]);
+
+    // Hour-increment buckets
+    const slots = buildEventQueueHourSlots(items, nowMs);
+    expect(slots).toHaveLength(3);
+    expect(slots[0]!.items.map((i) => i.id)).toEqual(["soon"]);
+    expect(slots[1]!.items.map((i) => i.id)).toEqual(["mid"]);
+    expect(slots[2]!.dayLabel).toBeTruthy();
+
+    // Content summary & custom hex colors & project activity summaries
+    expect(
+      summarizeEventContent({
+        title: "Webhook",
+        eventType: "github.deploy",
+        payload: { body: "staging-eu-west failed healthcheck" },
+      }),
+    ).toBe("staging-eu-west failed healthcheck");
+    expect(resolveBotAccentHex("#A1B2C3")).toBe("#a1b2c3");
+    expect(botAccentInlineStyles("#ff0088").dotStyle).toEqual({ backgroundColor: "#ff0088" });
+    expect(
+      formatProjectActivitySummary([{ projectName: "t3code", isRunning: true, isWaiting: false }]),
+    ).toBe("Working on t3code");
+    expect(
+      formatProjectActivitySummary([
+        { projectName: "schooner", isRunning: false, isWaiting: false },
+        { projectName: "t3code", isRunning: true, isWaiting: false },
+        { projectName: "QStack", isRunning: false, isWaiting: true },
+      ]),
+    ).toBe("Working on t3code and 2 more");
+
     expect(formatRelativeFutureTime(nowMs - 5_000, nowMs)).toBe("Due now");
     expect(formatRelativeFutureTime(nowMs + 5 * 60_000, nowMs)).toBe("in 5m");
     expect(formatRelativeFutureTime(nowMs + 90 * 60_000, nowMs)).toBe("in 1h 30m");

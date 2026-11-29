@@ -42,7 +42,7 @@ import { stackedThreadToast, toastManager } from "../ui/toast";
 import { BotAvatar } from "./BotRightPanel";
 import { RoomForm } from "./RoomForm";
 import {
-  botAccentClasses,
+  botAccentInlineStyles,
   defaultEventPatternForSource,
   formatAutoListenerName,
   unwrapBotCommandResult,
@@ -222,10 +222,8 @@ function AddBotsEditor(props: {
                 key={botId}
                 type="button"
                 onClick={() => toggle(botId)}
-                className={cn(
-                  "flex items-center gap-1 rounded-full border border-border/70 bg-accent/60 py-0.5 pe-1.5 ps-1 text-2xs",
-                  botAccentClasses(bot.accentColor).text,
-                )}
+                style={botAccentInlineStyles(bot.accentColor).textStyle}
+                className="flex items-center gap-1 rounded-full border border-border/70 bg-accent/60 py-0.5 pe-1.5 ps-1 text-2xs"
               >
                 <span aria-hidden="true">{bot.avatarEmoji ?? "🤖"}</span>
                 <span className="max-w-24 truncate">{bot.name}</span>
@@ -266,10 +264,8 @@ function AddBotsEditor(props: {
                 <BotAvatar bot={bot} size="sm" />
                 <span className="min-w-0 flex-1">
                   <span
-                    className={cn(
-                      "flex items-center gap-1 truncate text-xs font-medium",
-                      botAccentClasses(bot.accentColor).text,
-                    )}
+                    style={botAccentInlineStyles(bot.accentColor).textStyle}
+                    className="flex items-center gap-1 truncate text-xs font-medium"
                   >
                     {bot.name}
                     {isLead ? (

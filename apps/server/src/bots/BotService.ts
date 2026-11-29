@@ -125,6 +125,7 @@ interface BotRow {
   readonly name: string;
   readonly description: string;
   readonly avatar_emoji: string | null;
+  readonly avatar_image: string | null;
   readonly accent_color: string;
   readonly category_id: string | null;
   readonly model_selection_json: string;
@@ -729,6 +730,7 @@ export const layer = Layer.effect(
         name: row.name,
         description: row.description,
         avatarEmoji: row.avatar_emoji,
+        avatarImage: row.avatar_image ?? null,
         accentColor: accent._tag === "Some" ? accent.value : "sky",
         categoryId: row.category_id ? BotCategoryId.make(row.category_id) : null,
         modelSelection,
@@ -1026,6 +1028,8 @@ export const layer = Layer.effect(
       const description = input.description ?? existing?.description ?? "";
       const avatarEmoji =
         input.avatarEmoji !== undefined ? input.avatarEmoji : (existing?.avatar_emoji ?? null);
+      const avatarImage =
+        input.avatarImage !== undefined ? input.avatarImage : (existing?.avatar_image ?? null);
       const accentColor = input.accentColor ?? existing?.accent_color ?? "sky";
       const categoryId =
         input.categoryId !== undefined
@@ -1056,12 +1060,12 @@ export const layer = Layer.effect(
       if (existing === null) {
         yield* sql`
           INSERT INTO bots (
-            bot_id, handle, name, description, avatar_emoji, accent_color, category_id,
+            bot_id, handle, name, description, avatar_emoji, avatar_image, accent_color, category_id,
             model_selection_json, fallback_model_selections_json, folding_model_selection_json,
             persona_prompt, runtime_mode, default_thread_lifetime_minutes,
             context_release_grace_minutes, archived, created_at, updated_at
           ) VALUES (
-            ${botId}, ${handle}, ${input.name}, ${description}, ${avatarEmoji}, ${accentColor},
+            ${botId}, ${handle}, ${input.name}, ${description}, ${avatarEmoji}, ${avatarImage}, ${accentColor},
             ${categoryId}, ${modelSelectionJson}, ${fallbackJson}, ${foldingJson},
             ${personaPrompt}, ${runtimeMode}, ${defaultThreadLifetimeMinutes},
             ${contextReleaseGraceMinutes}, ${archived}, ${now}, ${now}
@@ -1075,6 +1079,7 @@ export const layer = Layer.effect(
               name = ${input.name},
               description = ${description},
               avatar_emoji = ${avatarEmoji},
+              avatar_image = ${avatarImage},
               accent_color = ${accentColor},
               category_id = ${categoryId},
               model_selection_json = ${modelSelectionJson},

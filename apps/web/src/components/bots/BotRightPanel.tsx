@@ -13,26 +13,28 @@ import {
   BellIcon,
   ChevronRightIcon,
   CrownIcon,
-  ExternalLinkIcon,
   MessageSquareIcon,
   PlusIcon,
   XIcon,
 } from "lucide-react";
 
-import { useNowMinute } from "../../hooks/useNowMinute";
 import { cn } from "../../lib/utils";
 import { useEnvironmentEvents } from "../../state/bots";
-import { useThreadShells } from "../../state/entities";
+import { useProjects, useThreadShells } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
 import { Button } from "../ui/button";
 import type { BotProfileTab } from "./BotProfileModal";
 import {
-  botAccentClasses,
+  BotThreadActivityCard,
+  isThreadShellRunning,
+  isThreadShellWaiting,
+} from "./BotThreadActivityCard";
+import {
+  botAccentInlineStyles,
   type BotProfileAnchor,
   deriveBotInlineStatus,
-  formatBotLifetimeDisplay,
   formatListenerActionLabel,
-  parseNowMinuteMs,
+  formatProjectActivitySummary,
   resolveBotPresenceStatus,
 } from "./bots.logic";
 
@@ -77,7 +79,11 @@ export function BotAvatar(props: {
         size === "lg" ? "size-14 text-2xl" : size === "md" ? "size-9 text-base" : "size-7 text-sm",
       )}
     >
-      <span aria-hidden="true">{props.bot.avatarEmoji ?? "🤖"}</span>
+      {props.bot.avatarImage ? (
+        <img src={props.bot.avatarImage} alt="" className="size-full rounded-full object-cover" />
+      ) : (
+        <span aria-hidden="true">{props.bot.avatarEmoji ?? "🤖"}</span>
+      )}
       <BotPresenceDot bot={props.bot} ringClassName={props.ringClassName} />
     </span>
   );
@@ -174,6 +180,16 @@ function ChannelPanel(props: {
   const m = useMessages();
 
   const { sources, listeners } = useEnvironmentEvents(environmentId);
+  const projectsById = new Map(
+    useProjects()
+      .filter((project) => project.environmentId === environmentId)
+      .map((project) => [project.id, project]),
+  );
+  const threadShellsById = new Map(
+    useThreadShells()
+      .filter((shell) => shell.environmentId === environmentId)
+      .map((shell) => [shell.id, shell]),
+  );
   const canManageListeners = useAtomValue(
     serverEnvironment.upsertEventListener.permissionAtom(environmentId),
   );
@@ -194,11 +210,28 @@ function ChannelPanel(props: {
 
   const members = memberBots
     .map((bot) => {
+      const openThreadEntries = Object.entries(threadBotMap)
+        .filter(([, owner]) => owner === bot.id)
+        .filter(([threadId]) => {
+          const lifetime = threadLifetimes[threadId];
+          return lifetime === undefined || lifetime.settledAt === null;
+        })
+        .map(([threadId]) => {
+          const shell = threadShellsById.get(threadId as ThreadId);
+          const project = shell?.projectId ? (projectsById.get(shell.projectId) ?? null) : null;
+          return {
+            projectName: project?.title ?? null,
+            isRunning: isThreadShellRunning(shell),
+            isWaiting: isThreadShellWaiting(shell),
+          };
+        });
+      const projectActivitySummary = formatProjectActivitySummary(openThreadEntries, m);
       const status = deriveBotInlineStatus(
         {
           bot,
           expiredThreadCount: countExpiredThreads(bot.id, threadBotMap, threadLifetimes),
           activeListenerCount: activeListenerCountByBot.get(bot.id) ?? 0,
+          projectActivitySummary,
         },
         m,
       );
@@ -273,10 +306,8 @@ function ChannelPanel(props: {
                   <span className="min-w-0 flex-1">
                     <span className="flex items-center gap-1">
                       <span
-                        className={cn(
-                          "truncate text-sm font-medium",
-                          botAccentClasses(bot.accentColor).text,
-                        )}
+                        style={botAccentInlineStyles(bot.accentColor).textStyle}
+                        className="truncate text-sm font-medium"
                       >
                         {bot.name}
                       </span>
@@ -373,36 +404,54 @@ function DmPanel(props: {
   const gt = useGT();
   const m = useMessages();
   const navigate = useNavigate();
-  const nowMs = parseNowMinuteMs(useNowMinute());
-  const accent = botAccentClasses(bot.accentColor);
+  const accentStyle = botAccentInlineStyles(bot.accentColor);
 
   const { listeners } = useEnvironmentEvents(environmentId);
-  const threadTitles = new Map(
+  const projectsById = new Map(
+    useProjects()
+      .filter((project) => project.environmentId === environmentId)
+      .map((project) => [project.id, project]),
+  );
+  const threadShellsById = new Map(
     useThreadShells()
       .filter((shell) => shell.environmentId === environmentId)
-      .map((shell) => [shell.id, shell.title]),
+      .map((shell) => [shell.id, shell]),
   );
 
   const botListeners = listeners.filter(
     (listener) => listener.owner.kind === "bot" && listener.owner.botId === bot.id,
   );
-  const status = deriveBotInlineStatus(
-    {
-      bot,
-      expiredThreadCount: countExpiredThreads(bot.id, threadBotMap, threadLifetimes),
-      activeListenerCount: botListeners.filter((listener) => listener.enabled).length,
-    },
-    m,
-  );
-
   const ownedThreads = Object.entries(threadBotMap)
     .filter(([, botId]) => botId === bot.id)
     .map(([threadId]) => ({
       threadId: threadId as ThreadId,
       lifetime: threadLifetimes[threadId] ?? null,
+      shell: threadShellsById.get(threadId as ThreadId),
     }))
     .filter((entry) => entry.lifetime === null || entry.lifetime.settledAt === null)
     .slice(0, 4);
+
+  const projectActivitySummary = formatProjectActivitySummary(
+    ownedThreads.map(({ shell }) => {
+      const project = shell?.projectId ? (projectsById.get(shell.projectId) ?? null) : null;
+      return {
+        projectName: project?.title ?? null,
+        isRunning: isThreadShellRunning(shell),
+        isWaiting: isThreadShellWaiting(shell),
+      };
+    }),
+    m,
+  );
+
+  const status = deriveBotInlineStatus(
+    {
+      bot,
+      expiredThreadCount: countExpiredThreads(bot.id, threadBotMap, threadLifetimes),
+      activeListenerCount: botListeners.filter((listener) => listener.enabled).length,
+      projectActivitySummary,
+    },
+    m,
+  );
 
   const openThread = (threadId: ThreadId) => {
     void navigate({
@@ -413,7 +462,7 @@ function DmPanel(props: {
 
   return (
     <aside className="flex h-full w-72 max-w-[85vw] shrink-0 flex-col overflow-y-auto border-l border-border/70 bg-sidebar/40 max-lg:absolute max-lg:inset-y-0 max-lg:end-0 max-lg:z-30 max-lg:bg-background max-lg:shadow-lg">
-      <div className={cn("relative h-16 shrink-0", accent.banner)}>
+      <div className="relative h-16 shrink-0" style={accentStyle.bannerSolidStyle}>
         {props.onClose ? (
           <Button
             type="button"
@@ -444,7 +493,9 @@ function DmPanel(props: {
         </div>
 
         <div className="space-y-0.5">
-          <h2 className={cn("truncate text-base font-semibold", accent.text)}>{bot.name}</h2>
+          <h2 className="truncate text-base font-semibold" style={accentStyle.textStyle}>
+            {bot.name}
+          </h2>
           <p className="truncate text-xs text-muted-foreground">@{bot.handle}</p>
           <p className="text-xs text-muted-foreground">{status.label}</p>
         </div>
@@ -454,73 +505,22 @@ function DmPanel(props: {
         ) : null}
       </div>
 
-      <section className="mt-3 space-y-1 border-t border-border/70 p-3">
-        <h3 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
-          <T>Working on</T>
-        </h3>
-        {ownedThreads.length === 0 ? (
-          <p className="px-0.5 py-1 text-xs text-muted-foreground">
-            <T>No active worker threads.</T>
-          </p>
-        ) : (
-          <ul className="space-y-1">
-            {ownedThreads.map(({ threadId, lifetime }) => {
-              const display = formatBotLifetimeDisplay(lifetime, nowMs, m);
-              return (
-                <li
-                  key={threadId}
-                  className="space-y-1 rounded-lg border border-border/60 bg-background/60 p-2"
-                >
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => openThread(threadId)}
-                      className="min-w-0 flex-1 truncate text-left text-xs font-medium text-foreground hover:underline"
-                    >
-                      {threadTitles.get(threadId) ?? threadId}
-                    </button>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-micro"
-                      aria-label={gt("Open worker thread")}
-                      onClick={() => openThread(threadId)}
-                    >
-                      <ExternalLinkIcon className="size-3" />
-                    </Button>
-                  </div>
-                  <div className="flex items-center justify-between gap-1">
-                    {display ? (
-                      <span
-                        className={cn(
-                          "rounded border px-1.5 text-3xs",
-                          display.tone === "expired"
-                            ? "border-destructive/50 text-destructive"
-                            : display.tone === "urgent"
-                              ? "border-warning/50 text-warning"
-                              : "border-border text-muted-foreground",
-                        )}
-                      >
-                        {display.label}
-                      </span>
-                    ) : null}
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-        <Button
-          type="button"
-          variant="ghost"
-          size="xs"
-          className="w-full justify-start"
-          onClick={() => props.onEditBotProfile(bot.id, "threads")}
-        >
-          <ChevronRightIcon className="mr-1 size-3" />
-          <T>View all in profile</T>
-        </Button>
-      </section>
+      {ownedThreads.length > 0 ? (
+        <div className="mt-3 space-y-2 border-t border-border/70 p-3">
+          {ownedThreads.map(({ threadId, lifetime, shell }) => (
+            <BotThreadActivityCard
+              key={threadId}
+              environmentId={environmentId}
+              threadId={threadId}
+              shell={shell}
+              project={shell?.projectId ? (projectsById.get(shell.projectId) ?? null) : null}
+              lifetime={lifetime}
+              compact
+              onOpen={openThread}
+            />
+          ))}
+        </div>
+      ) : null}
 
       <section className="space-y-1 border-t border-border/70 p-3">
         <div className="flex items-center justify-between gap-2">
@@ -539,7 +539,7 @@ function DmPanel(props: {
         </div>
         {botListeners.length === 0 ? (
           <p className="px-0.5 py-1 text-xs text-muted-foreground">
-            <T>Reactive only, no listeners attached.</T>
+            <T>None</T>
           </p>
         ) : (
           <ul className="space-y-0.5">
