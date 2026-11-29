@@ -132,152 +132,154 @@ export function BotMiniProfileDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup className="max-w-sm overflow-hidden" showCloseButton={false}>
         <DialogTitle className="sr-only">{bot.name}</DialogTitle>
-        <div className={cn("relative h-20 shrink-0", accent.banner)}>
-          <div className="absolute end-2 top-2 flex items-center gap-1">
-            <Button
-              type="button"
-              size="icon-sm-pill"
-              variant="media-close"
-              aria-label={gt("Close profile")}
-              onClick={() => onOpenChange(false)}
-            >
-              <XIcon className="size-3.5" />
-            </Button>
-            <Button
-              type="button"
-              size="icon-sm-pill"
-              variant="media-close"
-              aria-label={gt("Edit bot profile")}
-              onClick={() => onEditProfile(bot.id, "profile")}
-            >
-              <PencilIcon className="size-3.5" />
-            </Button>
-          </div>
-        </div>
-
-        <div className="max-h-[65vh] space-y-3 overflow-y-auto p-3.5">
-          <div className="-mt-9 flex items-end gap-2.5">
-            <span className="rounded-full ring-4 ring-popover">
-              <BotAvatar bot={bot} size="lg" ringClassName="ring-popover" />
-            </span>
+        <div className="relative max-h-[75vh] overflow-y-auto">
+          <div className={cn("relative h-20 shrink-0", accent.banner)}>
+            <div className="absolute end-2 top-2 flex items-center gap-1">
+              <Button
+                type="button"
+                size="icon-sm-pill"
+                variant="media-close"
+                aria-label={gt("Close profile")}
+                onClick={() => onOpenChange(false)}
+              >
+                <XIcon className="size-3.5" />
+              </Button>
+              <Button
+                type="button"
+                size="icon-sm-pill"
+                variant="media-close"
+                aria-label={gt("Edit bot profile")}
+                onClick={() => onEditProfile(bot.id, "profile")}
+              >
+                <PencilIcon className="size-3.5" />
+              </Button>
+            </div>
           </div>
 
-          <div className="space-y-1">
-            <h2 className={cn("text-lg leading-tight font-semibold", accent.text)}>{bot.name}</h2>
-            <p className="text-xs text-muted-foreground">@{bot.handle}</p>
-            <div className="flex flex-wrap items-center gap-1 pt-0.5">
-              <span className={cn("rounded border px-1.5 py-0.5 text-3xs", accent.badge)}>
-                {bot.modelSelection.model}
+          <div className="space-y-3 p-3.5">
+            <div className="-mt-10 flex items-end gap-2.5">
+              <span className="rounded-full ring-4 ring-popover">
+                <BotAvatar bot={bot} size="lg" ringClassName="ring-popover" />
               </span>
-              {bot.hasActiveHeartbeat ? (
-                <span className="rounded border border-border/80 px-1.5 py-0.5 text-3xs text-muted-foreground">
-                  <T>Heartbeat</T>
+            </div>
+
+            <div className="space-y-1">
+              <h2 className={cn("text-lg leading-tight font-semibold", accent.text)}>{bot.name}</h2>
+              <p className="text-xs text-muted-foreground">@{bot.handle}</p>
+              <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                <span className={cn("rounded border px-1.5 py-0.5 text-3xs", accent.badge)}>
+                  {bot.modelSelection.model}
                 </span>
-              ) : null}
-              {bot.hasActiveDreaming ? (
-                <span className="rounded border border-border/80 px-1.5 py-0.5 text-3xs text-muted-foreground">
-                  <T>Dreaming</T>
-                </span>
+                {bot.hasActiveHeartbeat ? (
+                  <span className="rounded border border-border/80 px-1.5 py-0.5 text-3xs text-muted-foreground">
+                    <T>Heartbeat</T>
+                  </span>
+                ) : null}
+                {bot.hasActiveDreaming ? (
+                  <span className="rounded border border-border/80 px-1.5 py-0.5 text-3xs text-muted-foreground">
+                    <T>Dreaming</T>
+                  </span>
+                ) : null}
+              </div>
+              {bot.description ? (
+                <p className="pt-1 text-xs text-muted-foreground">{bot.description}</p>
               ) : null}
             </div>
-            {bot.description ? (
-              <p className="pt-1 text-xs text-muted-foreground">{bot.description}</p>
-            ) : null}
-          </div>
 
-          <StatusCard icon={ClockIcon} title={gt("Worker threads")} count={ownedThreads.length}>
-            {ownedThreads.length === 0 ? (
-              <p className="text-xs text-muted-foreground">
-                <T>No active worker threads.</T>
-              </p>
-            ) : (
-              <ul className="space-y-1">
-                {ownedThreads.map(({ threadId, lifetime }) => {
-                  const display = formatBotLifetimeDisplay(lifetime, nowMs, m);
-                  return (
-                    <li
-                      key={threadId}
-                      className="space-y-1 rounded-md border border-border/50 bg-background/70 p-1.5"
-                    >
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => openThread(threadId)}
-                          className="min-w-0 flex-1 truncate text-left text-xs font-medium text-foreground hover:underline"
-                        >
-                          {threadTitles.get(threadId) ?? threadId}
-                        </button>
-                        <Button
-                          type="button"
-                          size="icon-micro"
-                          variant="ghost"
-                          aria-label={gt("Open worker thread")}
-                          onClick={() => openThread(threadId)}
-                        >
-                          <ExternalLinkIcon className="size-3" />
-                        </Button>
-                      </div>
-                      <div className="flex items-center justify-between gap-1">
-                        {display ? (
-                          <span
-                            className={cn(
-                              "rounded border px-1 text-3xs",
-                              display.tone === "expired"
-                                ? "border-destructive/50 text-destructive"
-                                : display.tone === "urgent"
-                                  ? "border-warning/50 text-warning"
-                                  : "border-border text-muted-foreground",
-                            )}
+            <StatusCard icon={ClockIcon} title={gt("Worker threads")} count={ownedThreads.length}>
+              {ownedThreads.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  <T>No active worker threads.</T>
+                </p>
+              ) : (
+                <ul className="space-y-1">
+                  {ownedThreads.map(({ threadId, lifetime }) => {
+                    const display = formatBotLifetimeDisplay(lifetime, nowMs, m);
+                    return (
+                      <li
+                        key={threadId}
+                        className="space-y-1 rounded-md border border-border/50 bg-background/70 p-1.5"
+                      >
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => openThread(threadId)}
+                            className="min-w-0 flex-1 truncate text-left text-xs font-medium text-foreground hover:underline"
                           >
-                            {display.label}
-                          </span>
-                        ) : (
-                          <span />
-                        )}
-                        {lifetime && lifetime.settledAt === null ? (
+                            {threadTitles.get(threadId) ?? threadId}
+                          </button>
                           <Button
                             type="button"
-                            size="micro"
-                            variant="outline"
-                            disabled={busy || !canExtendLifetime}
-                            onClick={() => void runExtend(threadId)}
+                            size="icon-micro"
+                            variant="ghost"
+                            aria-label={gt("Open worker thread")}
+                            onClick={() => openThread(threadId)}
                           >
-                            <T>+30m</T>
+                            <ExternalLinkIcon className="size-3" />
                           </Button>
-                        ) : null}
-                      </div>
+                        </div>
+                        <div className="flex items-center justify-between gap-1">
+                          {display ? (
+                            <span
+                              className={cn(
+                                "rounded border px-1 text-3xs",
+                                display.tone === "expired"
+                                  ? "border-destructive/50 text-destructive"
+                                  : display.tone === "urgent"
+                                    ? "border-warning/50 text-warning"
+                                    : "border-border text-muted-foreground",
+                              )}
+                            >
+                              {display.label}
+                            </span>
+                          ) : (
+                            <span />
+                          )}
+                          {lifetime && lifetime.settledAt === null ? (
+                            <Button
+                              type="button"
+                              size="micro"
+                              variant="outline"
+                              disabled={busy || !canExtendLifetime}
+                              onClick={() => void runExtend(threadId)}
+                            >
+                              <T>+30m</T>
+                            </Button>
+                          ) : null}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </StatusCard>
+
+            {queuedCount > 0 ? (
+              <StatusCard icon={InboxIcon} title={gt("Queued inbox")} count={queuedCount}>
+                <p className="text-xs text-muted-foreground">
+                  <T>Silent updates are waiting for the next turn.</T>
+                </p>
+              </StatusCard>
+            ) : null}
+
+            {botListeners.length > 0 ? (
+              <StatusCard icon={BellIcon} title={gt("Event listeners")} count={botListeners.length}>
+                <ul className="space-y-0.5">
+                  {botListeners.slice(0, 6).map((listener) => (
+                    <li key={listener.id} className="flex items-center gap-1.5 text-xs">
+                      <MessageSquareIcon className="size-3 shrink-0 text-muted-foreground" />
+                      <span className="min-w-0 flex-1 truncate">{listener.name}</span>
+                      {!listener.enabled ? (
+                        <span className="text-3xs text-muted-foreground">
+                          <T>Paused</T>
+                        </span>
+                      ) : null}
                     </li>
-                  );
-                })}
-              </ul>
-            )}
-          </StatusCard>
-
-          {queuedCount > 0 ? (
-            <StatusCard icon={InboxIcon} title={gt("Queued inbox")} count={queuedCount}>
-              <p className="text-xs text-muted-foreground">
-                <T>Silent updates are waiting for the next turn.</T>
-              </p>
-            </StatusCard>
-          ) : null}
-
-          {botListeners.length > 0 ? (
-            <StatusCard icon={BellIcon} title={gt("Event listeners")} count={botListeners.length}>
-              <ul className="space-y-0.5">
-                {botListeners.slice(0, 6).map((listener) => (
-                  <li key={listener.id} className="flex items-center gap-1.5 text-xs">
-                    <MessageSquareIcon className="size-3 shrink-0 text-muted-foreground" />
-                    <span className="min-w-0 flex-1 truncate">{listener.name}</span>
-                    {!listener.enabled ? (
-                      <span className="text-3xs text-muted-foreground">
-                        <T>Paused</T>
-                      </span>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            </StatusCard>
-          ) : null}
+                  ))}
+                </ul>
+              </StatusCard>
+            ) : null}
+          </div>
         </div>
 
         <div className="flex items-center gap-2 border-t border-border/70 p-3">

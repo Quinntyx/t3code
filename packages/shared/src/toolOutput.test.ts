@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  botSentMessageFromToolItem,
   compactDynamicToolOutput,
   MAX_TOOL_OUTPUT_IMAGES,
   mcpToolResultOutput,
@@ -35,6 +36,58 @@ describe("compactDynamicToolOutput", () => {
     // OpenCode 2 Code Mode reports a script's nested send_to_user call as one `execute` item.
     const output = JSON.stringify({ sentMessage: "Draft", message: "Shown to the user." });
     expect(sentMessageFromToolItem({ toolName: "execute", output })).toBe("Draft");
+  });
+
+  it("extracts send_bot_message metadata across provider tool names and ignores failures", () => {
+    const dmOutput = JSON.stringify({
+      messageId: "botmsg_1",
+      botId: "bot_1",
+      roomId: null,
+      sent: true,
+    });
+    const roomOutput = [
+      {
+        type: "text",
+        text: JSON.stringify({
+          messageId: "botmsg_2",
+          botId: "bot_1",
+          roomId: "room_1",
+          sent: true,
+        }),
+      },
+    ];
+
+    for (const toolName of [
+      "send_bot_message",
+      "mcp__t3-code__send_bot_message",
+      "t3-code.send_bot_message",
+      "mcp_t3-code_send_bot_message",
+      "execute",
+    ]) {
+      expect(botSentMessageFromToolItem({ toolName, output: dmOutput })).toEqual({
+        messageId: "botmsg_1",
+        botId: "bot_1",
+        roomId: null,
+      });
+      expect(botSentMessageFromToolItem({ toolName, output: roomOutput })).toEqual({
+        messageId: "botmsg_2",
+        botId: "bot_1",
+        roomId: "room_1",
+      });
+    }
+
+    expect(
+      botSentMessageFromToolItem({
+        toolName: "mcp__t3-code__send_bot_message",
+        output: { isError: true, structuredContent: { messageId: "botmsg_3", botId: "bot_1" } },
+      }),
+    ).toBeUndefined();
+    expect(
+      botSentMessageFromToolItem({
+        toolName: "execute",
+        output: JSON.stringify({ messageId: "msg_not_bot" }),
+      }),
+    ).toBeUndefined();
   });
 
   it("keeps nested thread identity and scalar task IDs without result bodies", () => {

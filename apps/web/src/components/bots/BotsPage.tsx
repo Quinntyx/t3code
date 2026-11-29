@@ -180,6 +180,8 @@ export function BotsPage(props: {
         activeBot={activeBot}
         activeRoom={activeRoom}
         allBots={bots}
+        threadBotMap={threadBotMap}
+        threadLifetimes={threadLifetimes}
         inspectorOpen={inspectorOpen}
         onToggleInspector={() => setInspectorOpen((prev) => !prev)}
         onOpenBotProfile={openBotProfile}

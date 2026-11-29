@@ -69,6 +69,7 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
       last_activity_at TEXT,
       last_read_at TEXT,
       last_reflection_at TEXT,
+      thread_listener_seeded INTEGER NOT NULL DEFAULT 0,
       archived INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -236,7 +237,8 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
       event_type TEXT NOT NULL,
       scope_kind TEXT NOT NULL,
       scope_id TEXT,
-      urgency TEXT NOT NULL DEFAULT 'when_idle',
+      urgency TEXT NOT NULL DEFAULT '',
+      target_bot_ids_json TEXT,
       title TEXT NOT NULL,
       payload_json TEXT NOT NULL DEFAULT '{}',
       deliver_at TEXT NOT NULL,
@@ -260,8 +262,10 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
       yield* sql.unsafe(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
     }
   });
+  yield* ensureColumn("bots", "thread_listener_seeded", "INTEGER NOT NULL DEFAULT 0");
   yield* ensureColumn("event_sources", "target_bot_ids_json", "TEXT");
-  yield* ensureColumn("event_stream", "urgency", "TEXT NOT NULL DEFAULT 'when_idle'");
+  yield* ensureColumn("event_stream", "urgency", "TEXT NOT NULL DEFAULT ''");
+  yield* ensureColumn("event_stream", "target_bot_ids_json", "TEXT");
   yield* sql`
     CREATE INDEX IF NOT EXISTS idx_event_stream_pending_deliver
     ON event_stream(deliver_at) WHERE status = 'pending'

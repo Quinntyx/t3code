@@ -373,13 +373,17 @@ const handlers = {
         })
         .pipe(Effect.mapError((error) => mcpError("invalid_request", error.message)));
       if (input.await !== false) {
-        yield* eventBus
+        const awaited = yield* eventBus
           .awaitListeners({
             threadId: threadScope.thread.threadId,
             listenerIds: [created.listener.id],
             awaited: true,
           })
-          .pipe(Effect.ignore);
+          .pipe(Effect.result);
+        if (awaited._tag === "Failure") {
+          yield* eventBus.deleteListener({ listenerId: created.listener.id }).pipe(Effect.ignore);
+          return yield* mcpError("orchestration_error", awaited.failure.message);
+        }
       }
       return created;
     }),

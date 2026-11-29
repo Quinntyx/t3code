@@ -9,8 +9,11 @@ import type {
   BotAccentColor,
   BotCategory,
   BotChatMessage,
+  BotNotificationUrgency,
   BotRoom,
   BotThreadLifetime,
+  EventListenerAction,
+  EventSource,
   ModelSelection,
 } from "@t3tools/contracts";
 import { msg } from "gt-react";
@@ -102,106 +105,229 @@ const MENTION_BOUNDARY = /[\s([{>.,!?:;"'-]/;
 const HANDLE_CHARS = /[A-Za-z0-9_-]/;
 const BOT_MENTION_URL_PREFIX = "t3-context://v1/bot-mention/";
 
-function injectMentionsInLine(
-  line: string,
-  botsByHandle: ReadonlyMap<string, Pick<Bot, "handle">>,
-): string {
-  let out = "";
-  let index = 0;
-  let inInlineCode = false;
-  while (index < line.length) {
-    const char = line[index]!;
-    if (char === "`") {
-      inInlineCode = !inInlineCode;
-      out += char;
-      index += 1;
+/** Find the closing index (exclusive) of a CommonMark backtick code span starting at `start`. */
+function findInlineCodeSpanEnd(text: string, start: number): number | null {
+  let runLen = 0;
+  while (start + runLen < text.length && text[start + runLen] === "`") runLen += 1;
+  let cursor = start + runLen;
+  while (cursor < text.length) {
+    if (text[cursor] === "`") {
+      let closeLen = 0;
+      while (cursor + closeLen < text.length && text[cursor + closeLen] === "`") closeLen += 1;
+      if (closeLen === runLen) return cursor + closeLen;
+      cursor += closeLen;
       continue;
     }
-    if (inInlineCode) {
-      out += char;
-      index += 1;
-      continue;
-    }
-    // Skip markdown link destinations so `](...@handle...)` is left alone.
-    if (char === "]" && line[index + 1] === "(") {
-      let depth = 0;
-      let cursor = index + 1;
-      for (; cursor < line.length; cursor += 1) {
-        const inner = line[cursor]!;
-        if (inner === "(") depth += 1;
-        else if (inner === ")") {
-          depth -= 1;
-          if (depth === 0) {
-            cursor += 1;
-            break;
-          }
-        }
-      }
-      out += line.slice(index, cursor);
-      index = cursor;
-      continue;
-    }
-    if (char !== "@") {
-      out += char;
-      index += 1;
-      continue;
-    }
-    const previous = index > 0 ? line[index - 1]! : "";
-    if (previous !== "" && !MENTION_BOUNDARY.test(previous)) {
-      out += char;
-      index += 1;
-      continue;
-    }
-    let end = index + 1;
-    while (end < line.length && HANDLE_CHARS.test(line[end]!)) end += 1;
-    const handle = line.slice(index + 1, end);
-    const mentioned = handle.length > 0 ? botsByHandle.get(handle.toLowerCase()) : undefined;
-    if (!mentioned) {
-      out += char;
-      index += 1;
-      continue;
-    }
-    // Already a link label: `[@handle](...)`.
-    if (line[end] === "]" && line[end + 1] === "(") {
-      out += line.slice(index, end);
-      index = end;
-      continue;
-    }
-    out += `[@${mentioned.handle}](${BOT_MENTION_URL_PREFIX}${mentioned.handle})`;
-    index = end;
+    cursor += 1;
   }
-  return out;
+  return null;
+}
+
+/** Find the closing index (exclusive) of a Markdown link `[label](dest)` starting at `[` (`start`). */
+function findMarkdownLinkEnd(text: string, start: number): number | null {
+  if (text[start] !== "[") return null;
+  let cursor = start + 1;
+  let bracketDepth = 1;
+  while (cursor < text.length && bracketDepth > 0) {
+    const ch = text[cursor]!;
+    if (ch === "\\") {
+      cursor += 2;
+      continue;
+    }
+    if (ch === "`") {
+      const codeEnd = findInlineCodeSpanEnd(text, cursor);
+      if (codeEnd !== null) {
+        cursor = codeEnd;
+        continue;
+      }
+      while (cursor < text.length && text[cursor] === "`") cursor += 1;
+      continue;
+    }
+    if (ch === "[") bracketDepth += 1;
+    else if (ch === "]") bracketDepth -= 1;
+    cursor += 1;
+  }
+  if (bracketDepth !== 0 || text[cursor] !== "(") return null;
+  let parenDepth = 0;
+  while (cursor < text.length) {
+    const ch = text[cursor]!;
+    if (ch === "\\") {
+      cursor += 2;
+      continue;
+    }
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")") {
+      parenDepth -= 1;
+      if (parenDepth === 0) return cursor + 1;
+    }
+    cursor += 1;
+  }
+  return null;
 }
 
 /**
  * Rewrites known `@handle` mentions into `t3-context://v1/bot-mention/...` markdown links,
- * leaving code fences, inline code, link destinations, and emails untouched.
+ * leaving code fences, single/multi-backtick and multiline code spans, markdown links (both labels
+ * and destinations), and emails untouched.
  */
 export function injectBotMentionLinks(
   text: string,
   botsByHandle: ReadonlyMap<string, Pick<Bot, "handle">>,
 ): string {
   if (botsByHandle.size === 0 || !text.includes("@")) return text;
-  let inFence = false;
-  let fenceMarker = "";
-  return text
-    .split("\n")
-    .map((line) => {
-      const fence = /^\s*(```|~~~)/.exec(line);
-      if (fence) {
-        const marker = fence[1]!;
-        if (!inFence) {
-          inFence = true;
-          fenceMarker = marker;
-        } else if (marker === fenceMarker) {
-          inFence = false;
-          fenceMarker = "";
+  let out = "";
+  let index = 0;
+  let atLineStart = true;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  while (index < text.length) {
+    if (atLineStart) {
+      const lineEnd = text.indexOf("\n", index);
+      const line = lineEnd === -1 ? text.slice(index) : text.slice(index, lineEnd);
+      const fenceMatch = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+      if (fenceChar !== "") {
+        // Inside a fenced block: emit entire line verbatim; close only on matching fence.
+        if (
+          fenceMatch &&
+          fenceMatch[1]![0] === fenceChar &&
+          fenceMatch[1]!.length >= fenceLen &&
+          fenceMatch[2]!.trim() === ""
+        ) {
+          fenceChar = "";
+          fenceLen = 0;
         }
-        return line;
+        out += lineEnd === -1 ? line : `${line}\n`;
+        index = lineEnd === -1 ? text.length : lineEnd + 1;
+        atLineStart = true;
+        continue;
       }
-      return inFence ? line : injectMentionsInLine(line, botsByHandle);
-    })
-    .join("\n");
+      if (fenceMatch && !(fenceMatch[1]![0] === "`" && fenceMatch[2]!.includes("`"))) {
+        fenceChar = fenceMatch[1]![0]!;
+        fenceLen = fenceMatch[1]!.length;
+        out += lineEnd === -1 ? line : `${line}\n`;
+        index = lineEnd === -1 ? text.length : lineEnd + 1;
+        atLineStart = true;
+        continue;
+      }
+    }
+
+    const char = text[index]!;
+    if (char === "\n") {
+      out += char;
+      index += 1;
+      atLineStart = true;
+      continue;
+    }
+    atLineStart = false;
+
+    if (char === "`") {
+      const codeEnd = findInlineCodeSpanEnd(text, index);
+      if (codeEnd !== null) {
+        out += text.slice(index, codeEnd);
+        index = codeEnd;
+        continue;
+      }
+      // Unmatched backtick run is literal text in CommonMark.
+      while (index < text.length && text[index] === "`") {
+        out += "`";
+        index += 1;
+      }
+      continue;
+    }
+
+    if (char === "[") {
+      const linkEnd = findMarkdownLinkEnd(text, index);
+      if (linkEnd !== null) {
+        out += text.slice(index, linkEnd);
+        index = linkEnd;
+        continue;
+      }
+      out += char;
+      index += 1;
+      continue;
+    }
+
+    if (char !== "@") {
+      out += char;
+      index += 1;
+      continue;
+    }
+
+    const previous = index > 0 ? text[index - 1]! : "";
+    if (previous !== "" && !MENTION_BOUNDARY.test(previous)) {
+      out += char;
+      index += 1;
+      continue;
+    }
+
+    let end = index + 1;
+    while (end < text.length && HANDLE_CHARS.test(text[end]!)) end += 1;
+    const handle = text.slice(index + 1, end);
+    const mentioned = handle.length > 0 ? botsByHandle.get(handle.toLowerCase()) : undefined;
+    if (!mentioned) {
+      out += char;
+      index += 1;
+      continue;
+    }
+    out += `[@${mentioned.handle}](${BOT_MENTION_URL_PREFIX}${mentioned.handle})`;
+    index = end;
+  }
+
+  return out;
+}
+
+/** Default listener event-type pattern matching what an event source actually emits. */
+export function defaultEventPatternForSource(source: EventSource | null): string {
+  if (source === null) return "*";
+  const custom = source.config.eventType?.trim();
+  if (custom) return custom;
+  switch (source.config.kind) {
+    case "webhook":
+      return "webhook.received";
+    case "timer_interval":
+      return "timer.interval";
+    case "timer_fixed_time":
+      return "timer.fixed_time";
+    case "mcp_push":
+      return "mcp.push.*";
+    case "thread":
+      return "thread.*";
+  }
+}
+
+function formatListenerUrgencyLabel(
+  urgency: BotNotificationUrgency,
+  resolve: MessageResolver = m,
+): string {
+  switch (urgency) {
+    case "silent":
+      return resolve(msg("Silent"));
+    case "when_idle":
+      return resolve(msg("When idle"));
+    case "interrupt":
+      return resolve(msg("Interrupt"));
+  }
+}
+
+export function formatListenerActionLabel(
+  action: EventListenerAction,
+  resolve: MessageResolver = m,
+): string {
+  switch (action.kind) {
+    case "bot_inbox":
+      return `${resolve(msg("Wake bot"))} · ${formatListenerUrgencyLabel(action.urgency, resolve)}`;
+    case "bot_dream":
+      return resolve(msg("Dream memory"));
+    case "bot_spawn_thread":
+      return resolve(msg("Spawn worker thread"));
+    case "room_message":
+      return resolve(msg("Posts to channel"));
+    case "thread_wake":
+      return resolve(msg("Wake thread"));
+    case "thread_interrupt":
+      return resolve(msg("Interrupt thread"));
+  }
 }
 
 export type BotPresenceDotKind = "working" | "active" | "reactive" | "attention";

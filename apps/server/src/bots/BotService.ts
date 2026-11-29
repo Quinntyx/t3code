@@ -903,6 +903,43 @@ export const layer = Layer.effect(
       return row ? decodeAssignment(row) : null;
     });
 
+    const seedBotOwnedThreadListenerOnce = Effect.fn("BotService.seedBotOwnedThreadListenerOnce")(
+      function* (botId: BotId) {
+        const rows = yield* sql<{ readonly thread_listener_seeded: number }>`
+          SELECT thread_listener_seeded FROM bots WHERE bot_id = ${botId}
+        `.pipe(
+          Effect.orElseSucceed(
+            () => [] as ReadonlyArray<{ readonly thread_listener_seeded: number }>,
+          ),
+        );
+        if (!rows[0] || rows[0].thread_listener_seeded === 1) return;
+        const created = yield* eventBus
+          .upsertListener({
+            id: EventListenerId.make(`evtlis:threads:${botId}`),
+            name: "Owned worker thread updates",
+            enabled: true,
+            once: false,
+            owner: { kind: "bot", botId },
+            scope: { kind: "bot", botId },
+            sourceId: null,
+            eventTypePattern: "thread.*",
+            filters: [],
+            action: {
+              kind: "bot_inbox",
+              botId,
+              urgency: "when_idle",
+            },
+            runtimeModeCeiling: "full-access",
+          })
+          .pipe(Effect.result);
+        if (created._tag === "Success") {
+          yield* sql`
+            UPDATE bots SET thread_listener_seeded = 1 WHERE bot_id = ${botId}
+          `.pipe(Effect.ignore);
+        }
+      },
+    );
+
     const allocateUniqueHandle = Effect.fn("BotService.allocateUniqueHandle")(function* (
       desiredRaw: string,
       excludeBotId: BotId,
@@ -1015,6 +1052,7 @@ export const layer = Layer.effect(
             ${contextReleaseGraceMinutes}, ${archived}, ${now}, ${now}
           )
         `.pipe(Effect.mapError(mapUnknownBotError("Could not create bot.", botId)));
+        yield* seedBotOwnedThreadListenerOnce(botId);
       } else {
         yield* sql`
           UPDATE bots
@@ -1186,6 +1224,12 @@ export const layer = Layer.effect(
     const deleteCategory: BotService["Service"]["deleteCategory"] = Effect.fn(
       "BotService.deleteCategory",
     )(function* (input) {
+      if (
+        input.categoryId === DEFAULT_DM_CATEGORY_ID ||
+        input.categoryId === DEFAULT_CHANNELS_CATEGORY_ID
+      ) {
+        return yield* botError("Default categories cannot be deleted.");
+      }
       yield* sql`DELETE FROM bot_categories WHERE category_id = ${input.categoryId}`.pipe(
         Effect.mapError(mapUnknownBotError("Could not delete category.")),
       );
@@ -1557,30 +1601,6 @@ export const layer = Layer.effect(
       },
     );
 
-    const ensureBotOwnedThreadListener = Effect.fn("BotService.ensureBotOwnedThreadListener")(
-      function* (botId: BotId) {
-        yield* eventBus
-          .upsertListener({
-            id: EventListenerId.make(`evtlis:threads:${botId}`),
-            name: "Owned worker thread updates",
-            enabled: true,
-            once: false,
-            owner: { kind: "bot", botId },
-            scope: { kind: "bot", botId },
-            sourceId: null,
-            eventTypePattern: "thread.*",
-            filters: [],
-            action: {
-              kind: "bot_inbox",
-              botId,
-              urgency: "when_idle",
-            },
-            runtimeModeCeiling: "full-access",
-          })
-          .pipe(Effect.ignore);
-      },
-    );
-
     const assignThread: BotService["Service"]["assignThread"] = Effect.fn(
       "BotService.assignThread",
     )(function* (input) {
@@ -1662,8 +1682,12 @@ export const layer = Layer.effect(
           botId: input.botId,
           title: threadShell?.title ?? "Worker thread",
         })
-        .pipe(Effect.ignore);
-      yield* ensureBotOwnedThreadListener(input.botId);
+        .pipe(
+          Effect.mapError(
+            mapUnknownBotError("Could not register worker thread event source.", input.botId),
+          ),
+        );
+      yield* seedBotOwnedThreadListenerOnce(input.botId);
 
       yield* notifyListChanged;
       const saved = yield* getAssignmentRow(input.threadId);
@@ -3167,8 +3191,10 @@ export const layer = Layer.effect(
         .pipe(
           Effect.mapError(mapUnknownBotError("Could not register worker thread source.", botId)),
         );
-      yield* ensureBotOwnedThreadListener(botId);
-      yield* eventBus
+      if (!source.enabled) {
+        return { delivered: false, botId };
+      }
+      const emitted = yield* eventBus
         .emit({
           sourceId: source.id,
           eventType: "thread.update",
@@ -3176,14 +3202,14 @@ export const layer = Layer.effect(
           urgency: input.urgency,
           title: input.title ?? (shell ? `Update from "${shell.title}"` : "Thread status update"),
           payload: {
-            threadId: input.threadId,
-            projectId: shell?.projectId ?? null,
-            roomId: assignment.origin_room_id ?? null,
             body: input.message,
           },
         })
         .pipe(Effect.mapError(mapUnknownBotError("Could not emit worker thread update.", botId)));
-      return { delivered: true, botId };
+      const deliveryCount = yield* eventBus
+        .countEventDeliveries(emitted.event.id)
+        .pipe(Effect.orElseSucceed(() => 0));
+      return { delivered: deliveryCount > 0, botId };
     });
 
     const buildWorkerContextForThread: BotService["Service"]["buildWorkerContextForThread"] =
@@ -3724,6 +3750,41 @@ export const layer = Layer.effect(
       }
     });
 
+    const emitOwnedThreadLifecycleEvent = Effect.fn("BotService.emitOwnedThreadLifecycleEvent")(
+      function* (input: {
+        readonly threadId: ThreadId;
+        readonly botId: BotId;
+        readonly threadTitle: string;
+        readonly eventType: string;
+        readonly urgency: BotNotificationUrgency;
+        readonly title: string;
+        readonly body: string;
+        readonly dedupeKey?: string;
+      }) {
+        const source = yield* eventBus
+          .ensureThreadSource({
+            threadId: input.threadId,
+            botId: input.botId,
+            title: input.threadTitle,
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (source === null || !source.enabled) return;
+        yield* eventBus
+          .emit({
+            sourceId: source.id,
+            eventType: input.eventType,
+            scope: { kind: "bot", botId: input.botId },
+            urgency: input.urgency,
+            title: input.title,
+            payload: {
+              body: input.body,
+              ...(input.dedupeKey === undefined ? {} : { dedupeKey: input.dedupeKey }),
+            },
+          })
+          .pipe(Effect.ignore);
+      },
+    );
+
     const handleOwnedThreadEvent = Effect.fn("BotService.handleOwnedThreadEvent")(function* (
       event: OrchestrationV2DomainEvent,
     ) {
@@ -3756,9 +3817,6 @@ export const layer = Layer.effect(
         );
         if (assignment === null) return;
         const botId = BotId.make(assignment.bot_id);
-        const originRoomId = assignment.origin_room_id
-          ? BotRoomId.make(assignment.origin_room_id)
-          : null;
 
         if (event.payload.settledAt === null) {
           if (assignment.settled_at !== null) {
@@ -3814,16 +3872,15 @@ export const layer = Layer.effect(
                   })
                   .pipe(Effect.ignore);
               }
-              yield* pushEvent({
-                botId,
-                roomId: originRoomId,
-                source: "thread_lifecycle",
-                urgency: "when_idle",
+              yield* emitOwnedThreadLifecycleEvent({
                 threadId: event.threadId,
-                projectId: shell?.projectId ?? null,
+                botId,
+                threadTitle: shell?.title ?? event.threadId,
+                eventType: "thread.lifetime_expired",
+                urgency: "when_idle",
                 title: `Lifetime expired (${assignment.lifetime_minutes ?? "?"}m): "${shell?.title ?? event.threadId}"`,
                 body: `This thread was reopened after its real-world time limit (${assignment.lifetime_minutes ?? "?"}m) had already elapsed. Extend its lifetime with bot_extend_thread_lifetime or settle it.`,
-              }).pipe(Effect.ignore);
+              });
             }
           }
           return;
@@ -3873,16 +3930,15 @@ export const layer = Layer.effect(
             })
             .pipe(Effect.ignore);
 
-          yield* pushEvent({
-            botId,
-            roomId: originRoomId,
-            source: "thread_lifecycle",
-            urgency: "silent",
+          yield* emitOwnedThreadLifecycleEvent({
             threadId: event.threadId,
-            projectId: event.payload.projectId,
+            botId,
+            threadTitle: event.payload.title,
+            eventType: "thread.settled",
+            urgency: "silent",
             title: `Thread settled: "${event.payload.title}"`,
             body: timing ? `Settled (${timing}).` : "Thread settled.",
-          }).pipe(Effect.ignore);
+          });
         }
         return;
       }
@@ -3928,30 +3984,32 @@ export const layer = Layer.effect(
           Number.isFinite(expiresMs) &&
           expiresMs > nowMs;
         const remainingLabel = hasRemainingTime ? formatElapsedDuration(expiresMs - nowMs) : null;
-        const originRoomId = assignment.origin_room_id
-          ? BotRoomId.make(assignment.origin_room_id)
-          : null;
+        const threadTitle = shell?.title ?? event.threadId;
 
-        yield* pushEvent({
+        yield* emitOwnedThreadLifecycleEvent({
+          threadId: event.threadId,
           botId: BotId.make(assignment.bot_id),
-          roomId: originRoomId,
-          source: "thread_lifecycle",
+          threadTitle,
+          eventType:
+            status === "failed"
+              ? "thread.run_failed"
+              : status === "interrupted" || status === "cancelled"
+                ? "thread.run_stopped"
+                : "thread.run_completed",
           urgency:
             status === "failed" ||
             ((status === "interrupted" || status === "cancelled") && shell?.settledAt === null) ||
             hasRemainingTime
               ? "when_idle"
               : "silent",
-          threadId: event.threadId,
-          projectId: shell?.projectId ?? null,
           title:
             status === "failed"
-              ? `Thread failed: "${shell?.title ?? event.threadId}"`
+              ? `Thread failed: "${threadTitle}"`
               : status === "interrupted" || status === "cancelled"
-                ? `Thread stopped (${status}): "${shell?.title ?? event.threadId}"`
+                ? `Thread stopped (${status}): "${threadTitle}"`
                 : hasRemainingTime
-                  ? `Thread paused with ${remainingLabel} left: "${shell?.title ?? event.threadId}"`
-                  : `Thread finished turn: "${shell?.title ?? event.threadId}"`,
+                  ? `Thread paused with ${remainingLabel} left: "${threadTitle}"`
+                  : `Thread finished turn: "${threadTitle}"`,
           body:
             status === "failed"
               ? "The thread run failed. Use t3_thread_read to inspect the failure."
@@ -3960,7 +4018,7 @@ export const layer = Layer.effect(
                 : hasRemainingTime
                   ? `Turn completed while unsettled (${remainingLabel} left of ${assignment.lifetime_minutes}m budget). Inspect with t3_thread_read: respond on the user's behalf, bubble up a question, or settle it if done.`
                   : "Run completed. Use t3_thread_read if you want to inspect the result.",
-        }).pipe(Effect.ignore);
+        });
         return;
       }
 
@@ -3974,24 +4032,21 @@ export const layer = Layer.effect(
           .getThreadShell(event.threadId)
           .pipe(Effect.orElseSucceed(() => null));
         const isQuestion = event.payload.kind === "user_input";
-        const originRoomId = assignment.origin_room_id
-          ? BotRoomId.make(assignment.origin_room_id)
-          : null;
-        yield* pushEventInternal({
-          botId: BotId.make(assignment.bot_id),
-          roomId: originRoomId,
-          source: "thread_lifecycle",
-          urgency: "when_idle",
+        const threadTitle = shell?.title ?? event.threadId;
+        yield* emitOwnedThreadLifecycleEvent({
           threadId: event.threadId,
-          projectId: shell?.projectId ?? null,
+          botId: BotId.make(assignment.bot_id),
+          threadTitle,
+          eventType: "thread.pending_request",
+          urgency: "when_idle",
           dedupeKey: `req:${event.threadId}:${event.payload.id}`,
           title: isQuestion
-            ? `Thread asked a question: "${shell?.title ?? event.threadId}"`
-            : `Thread needs approval: "${shell?.title ?? event.threadId}"`,
+            ? `Thread asked a question: "${threadTitle}"`
+            : `Thread needs approval: "${threadTitle}"`,
           body: isQuestion
             ? `Pending question (${event.payload.id}). Read with t3_pending_request and either answer on the user's behalf or bubble up via send_bot_message with actionRef={threadId:"${event.threadId}",kind:"question",itemId:"${event.payload.id}"}.`
             : `Pending ${event.payload.kind} approval (${event.payload.id}). You cannot approve permissions, but you can decline via bot_decline_request or bubble up via send_bot_message with actionRef={threadId:"${event.threadId}",kind:"approval",itemId:"${event.payload.id}"}.`,
-        }).pipe(Effect.ignore);
+        });
         return;
       }
 
@@ -4010,9 +4065,6 @@ export const layer = Layer.effect(
         const shell = yield* threadManagement
           .getThreadShell(event.threadId)
           .pipe(Effect.orElseSucceed(() => null));
-        const originRoomId = assignment.origin_room_id
-          ? BotRoomId.make(assignment.origin_room_id)
-          : null;
         const threadTitle = shell?.title ?? event.threadId;
         const title =
           item.type === "secret_request"
@@ -4026,17 +4078,16 @@ export const layer = Layer.effect(
             : item.type === "email_request"
               ? `Pending email draft (${item.id}, subject="${item.draft.subject}", to=${item.draft.to.join(", ") || "(empty)"}). Either discard via bot_decline_request(kind="email_request") if unnecessary, or bubble up the native email review card via send_bot_message with actionRef={threadId:"${event.threadId}",kind:"email_request",itemId:"${item.id}"}.`
               : "";
-        yield* pushEventInternal({
-          botId: BotId.make(assignment.bot_id),
-          roomId: originRoomId,
-          source: "thread_lifecycle",
-          urgency: "when_idle",
+        yield* emitOwnedThreadLifecycleEvent({
           threadId: event.threadId,
-          projectId: shell?.projectId ?? null,
+          botId: BotId.make(assignment.bot_id),
+          threadTitle,
+          eventType: "thread.pending_item",
+          urgency: "when_idle",
           dedupeKey: `item:${event.threadId}:${item.id}`,
           title,
           body,
-        }).pipe(Effect.ignore);
+        });
       }
     });
 
@@ -4045,55 +4096,90 @@ export const layer = Layer.effect(
       Effect.gen(function* () {
         const action = listener.action;
         if (action.kind === "bot_inbox") {
-          const origin: BotEventOrigin = event.eventType.startsWith("timer.")
-            ? "timer"
-            : event.eventType.startsWith("webhook.")
-              ? "webhook"
-              : event.eventType.startsWith("mcp.push")
-                ? "mcp_push"
-                : event.eventType.startsWith("thread.")
-                  ? "thread_update"
-                  : "manual";
+          // Derive thread/room/project context ONLY from a server-verified owned worker thread
+          // Event Source — never from untrusted fields in event.payload (e.g. external webhooks).
+          let verifiedThreadId: ThreadId | null = null;
+          let verifiedProjectId: ProjectId | null = null;
+          let verifiedOriginRoomId: BotRoomId | null = null;
+          if (event.sourceId !== null) {
+            const source = yield* eventBus
+              .getSource(event.sourceId)
+              .pipe(Effect.orElseSucceed(() => null));
+            if (
+              source !== null &&
+              source.config.kind === "thread" &&
+              source.scope.kind === "bot" &&
+              source.scope.botId === action.botId
+            ) {
+              const assignment = yield* getAssignmentRow(source.config.threadId).pipe(
+                Effect.orElseSucceed(() => null),
+              );
+              if (assignment !== null && assignment.bot_id === action.botId) {
+                verifiedThreadId = source.config.threadId;
+                const shell = yield* threadManagement
+                  .getThreadShell(verifiedThreadId)
+                  .pipe(Effect.orElseSucceed(() => null));
+                verifiedProjectId = shell?.projectId ?? null;
+                if (assignment.origin_room_id !== null) {
+                  const candidateRoomId = BotRoomId.make(assignment.origin_room_id);
+                  const room = yield* getRoom(candidateRoomId).pipe(
+                    Effect.orElseSucceed(() => null),
+                  );
+                  if (
+                    room !== null &&
+                    !room.archived &&
+                    (room.leadBotId === action.botId || room.memberBotIds.includes(action.botId))
+                  ) {
+                    verifiedOriginRoomId = candidateRoomId;
+                  }
+                }
+              }
+            }
+          }
+
+          const origin: BotEventOrigin =
+            verifiedThreadId !== null
+              ? event.eventType === "thread.update"
+                ? "thread_update"
+                : "thread_lifecycle"
+              : event.eventType.startsWith("timer.")
+                ? "timer"
+                : event.eventType.startsWith("webhook.")
+                  ? "webhook"
+                  : event.eventType.startsWith("mcp.push")
+                    ? "mcp_push"
+                    : "manual";
           const body =
             typeof event.payload.body === "string"
               ? event.payload.body
               : safeJsonPreview(event.payload, 4_000);
-          const payloadRoomId =
-            typeof event.payload.roomId === "string" && event.payload.roomId.length > 0
-              ? BotRoomId.make(event.payload.roomId)
-              : null;
-          const payloadThreadId =
-            typeof event.payload.threadId === "string" && event.payload.threadId.length > 0
-              ? ThreadId.make(event.payload.threadId)
-              : null;
-          const payloadProjectId =
-            typeof event.payload.projectId === "string" && event.payload.projectId.length > 0
-              ? ProjectId.make(event.payload.projectId)
-              : null;
           const resolvedRoomId =
             action.roomId !== undefined
               ? action.roomId
-              : payloadRoomId !== null
-                ? payloadRoomId
+              : verifiedOriginRoomId !== null
+                ? verifiedOriginRoomId
                 : event.scope.kind === "channel"
                   ? event.scope.roomId
                   : null;
-          // Respect event-level 3-tier urgency for thread-origin events, else listener urgency.
-          const resolvedUrgency =
-            event.eventType.startsWith("thread.") && event.urgency !== undefined
-              ? event.urgency
-              : action.urgency;
+          // Explicit event-level 3-tier urgency governs for every event type; listeners provide the default.
+          const resolvedUrgency = event.urgency ?? action.urgency;
+          const trustedDedupeKey =
+            verifiedThreadId !== null &&
+            typeof event.payload.dedupeKey === "string" &&
+            event.payload.dedupeKey.length > 0
+              ? `${event.payload.dedupeKey}:${listener.id}`
+              : `evt:${event.id}:${listener.id}`;
           const pushed = yield* pushEventInternal({
             botId: action.botId,
             roomId: resolvedRoomId,
             source: origin,
             urgency: resolvedUrgency,
-            threadId: payloadThreadId,
-            projectId: payloadProjectId,
+            threadId: verifiedThreadId,
+            projectId: verifiedProjectId,
             title: event.title,
             body: action.promptPrefix ? `${action.promptPrefix}\n\n${body}` : body,
             eventStreamId: event.id,
-            dedupeKey: `evt:${event.id}:${listener.id}`,
+            dedupeKey: trustedDedupeKey,
             retryWakeOnDuplicate: true,
             isHeartbeat: event.eventType === "timer.heartbeat" && resolvedRoomId === null,
             ...(action.modelOverride === undefined ? {} : { modelOverride: action.modelOverride }),

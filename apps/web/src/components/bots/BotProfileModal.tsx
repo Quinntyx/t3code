@@ -56,7 +56,9 @@ import { BotAvatar } from "./BotRightPanel";
 import {
   BOT_ACCENT_COLORS,
   botAccentClasses,
+  defaultEventPatternForSource,
   formatBotLifetimeDisplay,
+  formatListenerActionLabel,
   parseNowMinuteMs,
   reorderFallbackModels,
   unwrapBotCommandResult,
@@ -944,17 +946,17 @@ function BotProfileEditor(
               sources={sources}
               listeners={botListeners}
               canManage={canManageListeners}
-              onUpsert={(input) => {
+              onUpsert={async (input) => {
                 setBusy(true);
-                void upsertListener({ environmentId, input })
-                  .then((result) => {
-                    if (unwrapBotCommandResult(result, gt("Could not add listener"), m) !== null) {
-                      toastManager.add(
-                        stackedThreadToast({ type: "success", title: gt("Listener added") }),
-                      );
-                    }
-                  })
-                  .finally(() => setBusy(false));
+                const result = await upsertListener({ environmentId, input });
+                setBusy(false);
+                if (unwrapBotCommandResult(result, gt("Could not add listener"), m) !== null) {
+                  toastManager.add(
+                    stackedThreadToast({ type: "success", title: gt("Listener added") }),
+                  );
+                  return true;
+                }
+                return false;
               }}
               onToggle={(listenerId, enabled) => {
                 setBusy(true);
@@ -1010,7 +1012,9 @@ function ListenersTab(props: {
   readonly listeners: ReadonlyArray<import("@t3tools/contracts").EventListener>;
   readonly canManage: boolean;
   readonly busy: boolean;
-  readonly onUpsert: (input: import("@t3tools/contracts").EventListenerUpsertInput) => void;
+  readonly onUpsert: (
+    input: import("@t3tools/contracts").EventListenerUpsertInput,
+  ) => Promise<boolean>;
   readonly onToggle: (
     listenerId: import("@t3tools/contracts").EventListenerId,
     enabled: boolean,
@@ -1019,6 +1023,7 @@ function ListenersTab(props: {
 }) {
   const { bot, rooms, sources, listeners, canManage, busy } = props;
   const gt = useGT();
+  const m = useMessages();
   const navigate = useNavigate();
   const [adding, setAdding] = useState(false);
   const [sourceId, setSourceId] = useState<string>("");
@@ -1027,7 +1032,9 @@ function ListenersTab(props: {
   const [actionKind, setActionKind] = useState<"bot_inbox" | "bot_dream">("bot_inbox");
 
   const memberRoomIds = new Set(
-    rooms.filter((room) => room.memberBotIds.includes(bot.id)).map((room) => room.id),
+    rooms
+      .filter((room) => room.leadBotId === bot.id || room.memberBotIds.includes(bot.id))
+      .map((room) => room.id),
   );
   const eligibleSources = sources.filter(
     (source) =>
@@ -1040,10 +1047,8 @@ function ListenersTab(props: {
         (source.scope.kind === "channel" && memberRoomIds.has(source.scope.roomId))),
   );
   const selectedSource = eligibleSources.find((source) => source.id === sourceId) ?? null;
-  const defaultPattern =
-    selectedSource?.config.eventType ??
-    (selectedSource ? selectedSource.name.toLowerCase().replace(/[^a-z0-9._-]+/g, "_") : "");
-  const pattern = eventTypePattern.trim() || defaultPattern || "*";
+  const defaultPattern = defaultEventPatternForSource(selectedSource);
+  const pattern = eventTypePattern.trim() || defaultPattern;
 
   return (
     <div className="space-y-3">
@@ -1190,20 +1195,25 @@ function ListenersTab(props: {
                   disabled={!canManage || busy || !selectedSource}
                   onClick={() => {
                     if (!selectedSource) return;
-                    props.onUpsert({
-                      name: `${selectedSource.name} → ${bot.handle}`,
-                      owner: { kind: "bot", botId: bot.id },
-                      scope: { kind: "bot", botId: bot.id },
-                      sourceId: selectedSource.id,
-                      eventTypePattern: pattern,
-                      action:
-                        actionKind === "bot_dream"
-                          ? { kind: "bot_dream", botId: bot.id }
-                          : { kind: "bot_inbox", botId: bot.id, urgency },
-                    });
-                    setAdding(false);
-                    setSourceId("");
-                    setEventTypePattern("");
+                    void props
+                      .onUpsert({
+                        name: `${selectedSource.name} → ${bot.handle}`,
+                        owner: { kind: "bot", botId: bot.id },
+                        scope: selectedSource.scope,
+                        sourceId: selectedSource.id,
+                        eventTypePattern: pattern,
+                        action:
+                          actionKind === "bot_dream"
+                            ? { kind: "bot_dream", botId: bot.id }
+                            : { kind: "bot_inbox", botId: bot.id, urgency },
+                      })
+                      .then((ok) => {
+                        if (ok) {
+                          setAdding(false);
+                          setSourceId("");
+                          setEventTypePattern("");
+                        }
+                      });
                   }}
                 >
                   <T>Create listener</T>
@@ -1229,16 +1239,12 @@ function ListenersTab(props: {
               <div className="min-w-0 flex-1">
                 <p className="truncate font-medium text-foreground">{listener.name}</p>
                 <p className="truncate text-2xs text-muted-foreground">
-                  {sources.find((source) => source.id === listener.sourceId)?.name ??
-                    listener.eventTypePattern}
+                  {listener.sourceId === null
+                    ? listener.eventTypePattern
+                    : (sources.find((source) => source.id === listener.sourceId)?.name ??
+                      listener.eventTypePattern)}
                   {" → "}
-                  {listener.action.kind === "bot_dream" ? (
-                    <T>Silent dreaming</T>
-                  ) : listener.action.kind === "bot_inbox" ? (
-                    listener.action.urgency
-                  ) : (
-                    listener.action.kind
-                  )}
+                  {formatListenerActionLabel(listener.action, m)}
                 </p>
               </div>
               <Button

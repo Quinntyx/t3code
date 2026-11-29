@@ -13,6 +13,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { m } from "../../i18n/messages";
 import {
   botAccentClasses,
+  defaultEventPatternForSource,
   deriveBotInlineStatus,
   detectActiveMentionQuery,
   filterVisibleBotMessages,
@@ -256,11 +257,48 @@ describe("bots.logic", () => {
     expect(inject("```\n@ops\n```")).toBe("```\n@ops\n```");
     expect(inject("~~~\n@ops\n~~~")).toBe("~~~\n@ops\n~~~");
     expect(inject("run `@ops` now")).toBe("run `@ops` now");
+    expect(inject("run ``use `@ops` here`` now")).toBe("run ``use `@ops` here`` now");
+    expect(inject("run `line 1\n@ops\nline 2` now")).toBe("run `line 1\n@ops\nline 2` now");
     expect(inject("[docs](https://example.com/@ops)")).toBe("[docs](https://example.com/@ops)");
+    expect(inject("[see @ops status](https://example.com)")).toBe(
+      "[see @ops status](https://example.com)",
+    );
     expect(inject("[@Ops](t3-context://v1/bot-mention/Ops) hi")).toBe(
       "[@Ops](t3-context://v1/bot-mention/Ops) hi",
     );
     expect(injectBotMentionLinks("@ops", new Map())).toBe("@ops");
+  });
+
+  it("derives default listener event patterns that match what each event source emits", () => {
+    const base = {
+      id: "evtsrc:1" as never,
+      name: "My Fancy Source",
+      enabled: true,
+      scope: { kind: "global" as const },
+      nextFireAt: null,
+      lastFiredAt: null,
+      fireCount: 0,
+      createdAt: "2026-11-29T00:00:00.000Z",
+      updatedAt: "2026-11-29T00:00:00.000Z",
+    };
+    expect(
+      defaultEventPatternForSource({
+        ...base,
+        config: { kind: "mcp_push", methodPattern: "notifications/*" },
+      }),
+    ).toBe("mcp.push.*");
+    expect(
+      defaultEventPatternForSource({
+        ...base,
+        config: { kind: "webhook" },
+      }),
+    ).toBe("webhook.received");
+    expect(
+      defaultEventPatternForSource({
+        ...base,
+        config: { kind: "timer_interval", everyMs: 60_000, eventType: "custom.tick" },
+      }),
+    ).toBe("custom.tick");
   });
 
   it("hides system-only message kinds from the chat view", () => {

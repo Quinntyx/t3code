@@ -9,12 +9,44 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as BotDatabase from "./BotDatabase.ts";
 import * as EventBusService from "./EventBusService.ts";
+import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 
-const makeTestLayer = () =>
-  EventBusService.layer.pipe(
+const makeTestLayer = (options?: {
+  readonly awaitedByThread?: Map<string, Set<string>>;
+  readonly failWaitDispatch?: boolean;
+}) => {
+  const awaitedByThread = options?.awaitedByThread ?? new Map<string, Set<string>>();
+  const mockThreadManagement = Layer.mock(ThreadManagementService)({
+    getThreadRecords: (threadId) =>
+      Effect.succeed({
+        thread: {
+          id: threadId,
+          deletedAt: null,
+          runtimeMode: "full-access",
+          awaitedScheduledTaskIds: [...(awaitedByThread.get(threadId) ?? [])],
+        },
+      } as never),
+    dispatch: (command) => {
+      if (command.type === "thread.metadata.update" && command.scheduledTaskWait !== undefined) {
+        if (options?.failWaitDispatch) {
+          return Effect.fail(new Error("Simulated wait dispatch failure") as never);
+        }
+        const set = awaitedByThread.get(command.threadId) ?? new Set<string>();
+        for (const taskId of command.scheduledTaskWait.taskIds) {
+          if (command.scheduledTaskWait.awaited) set.add(taskId);
+          else set.delete(taskId);
+        }
+        awaitedByThread.set(command.threadId, set);
+      }
+      return Effect.succeed({ sequence: 1 } as never);
+    },
+  });
+  return EventBusService.layer.pipe(
     Layer.provideMerge(BotDatabase.layerMemory),
+    Layer.provide(mockThreadManagement),
     Layer.provide(NodeCrypto.layer),
   );
+};
 
 const tokenFromWebhookUrl = (url: string | null | undefined): string => {
   expect(url).toBeTruthy();
@@ -326,8 +358,9 @@ it.effect(
 
 it.effect(
   "defers delivery until executor registration, deduplicates partial retries, and enforces dispatch-time scope/ceiling guards",
-  () =>
-    Effect.gen(function* () {
+  () => {
+    const awaitedByThread = new Map<string, Set<string>>();
+    return Effect.gen(function* () {
       const bus = yield* EventBusService.EventBusService;
       const sql = yield* BotDatabase.BotDatabase;
       const botA = BotId.make("bot:a");
@@ -680,7 +713,7 @@ it.effect(
       });
       expect(ownCancel.cancelled).toBe(true);
 
-      // Source targetBotIds audience restriction blocks non-targeted bots at registration & dispatch.
+      // Source targetBotIds audience restriction blocks non-targeted bots at registration, snapshot, & dispatch (and fails closed on source deletion).
       const targetedSource = (yield* bus.upsertSource({
         name: "Bot A Only Source",
         scope: { kind: "global" },
@@ -688,6 +721,8 @@ it.effect(
         config: { kind: "timer_interval", everyMs: 600_000, eventType: "targeted.tick" },
       })).source;
       expect(targetedSource.targetBotIds).toEqual([botA]);
+      const botBSnap = yield* bus.snapshot({ botId: botB });
+      expect(botBSnap.sources.some((s) => s.id === targetedSource.id)).toBe(false);
       const deniedTargetErr = yield* bus
         .upsertListener({
           name: "bot-b-sub-to-bot-a-source",
@@ -700,13 +735,70 @@ it.effect(
         .pipe(Effect.flip);
       expect(deniedTargetErr.message).toContain("does not publish to that bot");
 
-      // Thread event listener awaiting matches only thread-owned enabled listeners.
+      // Pending event from targetedSource is hidden from botB snapshot and cancelled on deleteSource (never fails open).
+      yield* bus.upsertListener({
+        name: "bot-b-wildcard-targeted",
+        owner: { kind: "bot", botId: botB },
+        scope: { kind: "global" },
+        sourceId: null,
+        eventTypePattern: "targeted.*",
+        action: { kind: "bot_inbox", botId: botB, urgency: "silent" },
+      });
+      const pendingTargeted = (yield* bus.emit({
+        sourceId: targetedSource.id,
+        eventType: "targeted.tick",
+        scope: { kind: "global" },
+        title: "Secret for Bot A",
+        deliverAt: futureAt,
+      })).event;
+      expect(
+        (yield* bus.snapshot({ botId: botB })).upcomingEvents.some(
+          (e) => e.id === pendingTargeted.id,
+        ),
+      ).toBe(false);
+      expect(
+        (yield* bus.snapshot({ botId: botA })).upcomingEvents.some(
+          (e) => e.id === pendingTargeted.id,
+        ),
+      ).toBe(true);
+      yield* bus.deleteSource({ sourceId: targetedSource.id });
+      const afterDeleteTarget = yield* bus.snapshot();
+      expect(afterDeleteTarget.upcomingEvents.some((e) => e.id === pendingTargeted.id)).toBe(false);
+
+      // cleanupScope({ kind: "bot" }) prunes deleted bot from targetBotIds and disables orphaned single-bot sources fail-closed.
+      const sharedTargetSource = (yield* bus.upsertSource({
+        name: "Shared Targeted Source",
+        scope: { kind: "global" },
+        targetBotIds: [botA, botB],
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "shared.tick" },
+      })).source;
+      const singleBotSource = (yield* bus.upsertSource({
+        name: "Single Bot Source",
+        scope: { kind: "global" },
+        targetBotIds: [botA],
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "single.tick" },
+      })).source;
+      yield* bus.cleanupScope({ kind: "bot", botId: botA });
+      const prunedShared = yield* bus.getSource(sharedTargetSource.id);
+      expect(prunedShared?.targetBotIds).toEqual([botB]);
+      expect(prunedShared?.enabled).toBe(true);
+      const disabledSingle = yield* bus.getSource(singleBotSource.id);
+      expect(disabledSingle?.enabled).toBe(false);
+      expect(disabledSingle?.targetBotIds).toBeUndefined();
+
+      // Thread event listener awaiting persists scheduledTaskWait and releases it on fire, disable-via-upsert, and cascading source delete.
       const waitThread = ThreadId.make("thread:wait-owner");
       const otherThread = ThreadId.make("thread:wait-other");
+      const waitSource = (yield* bus.upsertSource({
+        name: "Wait Source",
+        scope: { kind: "global" },
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "deploy.done" },
+      })).source;
       const threadLis = (yield* bus.upsertListener({
         name: "wait-for-deploy",
         owner: { kind: "thread", threadId: waitThread },
         scope: { kind: "global" },
+        sourceId: waitSource.id,
         eventTypePattern: "deploy.done",
         once: true,
         action: { kind: "thread_wake", threadId: waitThread },
@@ -718,6 +810,7 @@ it.effect(
       });
       expect(waitRes.matched).toEqual([threadLis.id]);
       expect(waitRes.unmatched).toEqual(["evtlis:nonexistent"]);
+      expect(awaitedByThread.get(waitThread)?.has(threadLis.id)).toBe(true);
       const wrongOwnerWait = yield* bus.awaitListeners({
         threadId: otherThread,
         listenerIds: [threadLis.id],
@@ -725,5 +818,30 @@ it.effect(
       });
       expect(wrongOwnerWait.matched).toEqual([]);
       expect(wrongOwnerWait.unmatched).toEqual([threadLis.id]);
-    }).pipe(Effect.provide(makeTestLayer())),
+
+      // Disabling via upsertListener releases the thread wait.
+      yield* bus.upsertListener({
+        id: threadLis.id,
+        name: threadLis.name,
+        enabled: false,
+        owner: threadLis.owner,
+        scope: threadLis.scope,
+        sourceId: threadLis.sourceId,
+        eventTypePattern: threadLis.eventTypePattern,
+        action: threadLis.action,
+      });
+      expect(awaitedByThread.get(waitThread)?.has(threadLis.id)).toBe(false);
+
+      // Re-enabling, re-awaiting, and deleting the source releases the thread wait before cascade delete.
+      yield* bus.setListenerEnabled({ listenerId: threadLis.id, enabled: true });
+      yield* bus.awaitListeners({
+        threadId: waitThread,
+        listenerIds: [threadLis.id],
+        awaited: true,
+      });
+      expect(awaitedByThread.get(waitThread)?.has(threadLis.id)).toBe(true);
+      yield* bus.deleteSource({ sourceId: waitSource.id });
+      expect(awaitedByThread.get(waitThread)?.has(threadLis.id)).toBe(false);
+    }).pipe(Effect.provide(makeTestLayer({ awaitedByThread })));
+  },
 );

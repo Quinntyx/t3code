@@ -39,13 +39,7 @@ import type { ExpandedImagePreview } from "./ExpandedImagePreview";
 import { workGroupImageGallery } from "./markdownImageGallery";
 import { McpSignInAction } from "./McpSignInAction";
 import * as DateTime from "effect/DateTime";
-import {
-  ChevronRightIcon,
-  CircleAlertIcon,
-  SendHorizontalIcon,
-  XIcon,
-  RotateCcwIcon,
-} from "lucide-react";
+import { ChevronRightIcon, CircleAlertIcon, XIcon, RotateCcwIcon } from "lucide-react";
 import { Button, InlineButton } from "../ui/button";
 import { useAssetUrls } from "../../assets/assetUrls";
 import { observeResize } from "../../lib/observeResize";
@@ -438,8 +432,6 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       : null;
   const viewedImagePath = workEntryViewedImagePath(workEntry);
   const payload = workEntry.structuredPayload;
-  const botSentMessage =
-    payload?.type === "dynamic_tool" ? readBotSentMessage(payload.input, payload.toolName) : null;
   const mcpSignIn =
     payload?.type === "system_notice" &&
     payload.mcpSignIn !== undefined &&
@@ -690,14 +682,6 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         </>
       }
     >
-      {botSentMessage ? (
-        <BotSentMessageBubble
-          text={botSentMessage}
-          cwd={ctx.markdownCwd}
-          environmentId={ctx.activeThreadEnvironmentId}
-          rawInput={payload?.type === "dynamic_tool" ? payload.input : null}
-        />
-      ) : null}
       {expanded && viewedImage && threadRef ? (
         <WorkLogDetails kind="media">
           <ChatMarkdownAssetImage
@@ -753,58 +737,6 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         </WorkLogDetails>
       ) : null}
     </WorkLogRow>
-  );
-}
-
-const BOT_SEND_TOOL_SUFFIX = "__send_bot_message";
-
-/** The user-facing text a bot tool call posted to its DM or channel, when this item is one. */
-function readBotSentMessage(input: unknown, toolName: string | null): string | null {
-  if (toolName === null) return null;
-  if (toolName !== "send_bot_message" && !toolName.endsWith(BOT_SEND_TOOL_SUFFIX)) return null;
-  if (typeof input !== "object" || input === null) return null;
-  const message = (input as { readonly message?: unknown }).message;
-  return typeof message === "string" && message.trim().length > 0 ? message : null;
-}
-
-/** The chat bubble a `send_bot_message` tool call produced, shown inline in the agent trace. */
-function BotSentMessageBubble(props: {
-  readonly text: string;
-  readonly cwd: string | undefined;
-  readonly environmentId: EnvironmentId;
-  readonly rawInput: unknown;
-}) {
-  const [showDetails, setShowDetails] = useState(false);
-  return (
-    <div className="ms-7 mt-1" onClick={stopRowToggle}>
-      <div className="rounded-xl border border-border/70 bg-card px-3 py-2">
-        <div className="mb-1 flex items-center gap-1.5 text-2xs text-muted-foreground">
-          <SendHorizontalIcon aria-hidden className="size-3 shrink-0" />
-          <span className="rounded bg-muted px-1.5 py-0 text-3xs uppercase tracking-wide">
-            <T>Sent to chat</T>
-          </span>
-          <button
-            type="button"
-            className="ms-auto rounded px-1 text-2xs hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
-            aria-expanded={showDetails}
-            onClick={() => setShowDetails((current) => !current)}
-          >
-            {showDetails ? <T>Hide tool details</T> : <T>Tool details</T>}
-          </button>
-        </div>
-        <ChatMarkdown
-          text={props.text}
-          cwd={props.cwd}
-          environmentId={props.environmentId}
-          lineBreaks
-        />
-      </div>
-      {showDetails ? (
-        <pre className={toolCallExpandedBodyClassName}>
-          {JSON.stringify(props.rawInput, null, 2)}
-        </pre>
-      ) : null}
-    </div>
   );
 }
 

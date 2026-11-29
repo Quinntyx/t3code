@@ -591,25 +591,30 @@ export function BotsSidebar({
                   >
                     <T>New channel here</T>
                   </ContextMenuButton>
-                  <div className="my-1 h-px bg-border/70" />
-                  <ContextMenuButton
-                    icon={<Trash2Icon />}
-                    destructive
-                    disabled={!canDeleteCategory}
-                    onClick={() => {
-                      if (!contextMenu.confirmDelete) {
-                        setContextMenu({ ...contextMenu, confirmDelete: true });
-                        return;
-                      }
-                      runAction(() => removeCategory(categoryTarget.category));
-                    }}
-                  >
-                    {contextMenu.confirmDelete ? (
-                      <T>Confirm delete category</T>
-                    ) : (
-                      <T>Delete category</T>
-                    )}
-                  </ContextMenuButton>
+                  {categoryTarget.category.id !== "cat:dms" &&
+                  categoryTarget.category.id !== "cat:channels" ? (
+                    <>
+                      <div className="my-1 h-px bg-border/70" />
+                      <ContextMenuButton
+                        icon={<Trash2Icon />}
+                        destructive
+                        disabled={!canDeleteCategory}
+                        onClick={() => {
+                          if (!contextMenu.confirmDelete) {
+                            setContextMenu({ ...contextMenu, confirmDelete: true });
+                            return;
+                          }
+                          runAction(() => removeCategory(categoryTarget.category));
+                        }}
+                      >
+                        {contextMenu.confirmDelete ? (
+                          <T>Confirm delete category</T>
+                        ) : (
+                          <T>Delete category</T>
+                        )}
+                      </ContextMenuButton>
+                    </>
+                  ) : null}
                 </>
               ) : null}
             </div>,

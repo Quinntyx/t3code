@@ -1093,7 +1093,7 @@ export function BotsSettingsPanel(target: {
                       </p>
                     ) : sourceTargetBotIds.length === 0 ? (
                       <p className="text-xs text-muted-foreground">
-                        <T>Pick at least one bot. Without one, this publishes to everyone.</T>
+                        <T>Pick at least one bot, or switch back to All bots.</T>
                       </p>
                     ) : null}
                     {bots.map((bot) => {

@@ -130,6 +130,7 @@ interface StreamEventRow {
   readonly scope_kind: string;
   readonly scope_id: string | null;
   readonly urgency: string | null;
+  readonly target_bot_ids_json: string | null;
   readonly title: string;
   readonly payload_json: string;
   readonly deliver_at: string;
@@ -372,6 +373,10 @@ export class EventBusService extends Context.Service<
       readonly title: string;
     }) => Effect.Effect<EventSource, EventBusError>;
     readonly deleteThreadSource: (threadId: ThreadId) => Effect.Effect<void, EventBusError>;
+    readonly getSource: (
+      sourceId: EventSourceId,
+    ) => Effect.Effect<EventSource | null, EventBusError>;
+    readonly countEventDeliveries: (eventId: StreamEventId) => Effect.Effect<number, EventBusError>;
     readonly awaitListeners: (input: {
       readonly threadId: ThreadId;
       readonly listenerIds: ReadonlyArray<string>;
@@ -452,16 +457,16 @@ export const layer = Layer.effect(
 
     const decodeEventRow = (row: StreamEventRow): StreamEvent => {
       const decodedStatus = decodeStreamStatus(row.status);
-      const decodedUrgency = row.urgency ? decodeUrgency(row.urgency) : null;
+      const decodedUrgency =
+        row.urgency && row.urgency.length > 0 ? decodeUrgency(row.urgency) : null;
       return {
         id: StreamEventId.make(row.event_id),
         sourceId: row.source_id ? EventSourceId.make(row.source_id) : null,
         eventType: row.event_type,
         scope: decodeScopeColumns(row.scope_kind, row.scope_id),
-        urgency:
-          decodedUrgency !== null && decodedUrgency._tag === "Some"
-            ? decodedUrgency.value
-            : "when_idle",
+        ...(decodedUrgency !== null && decodedUrgency._tag === "Some"
+          ? { urgency: decodedUrgency.value }
+          : {}),
         title: row.title,
         payload: parsePayloadJson(row.payload_json),
         deliverAt: row.deliver_at,
@@ -505,26 +510,86 @@ export const layer = Layer.effect(
         threadId: ThreadId,
         listenerIds: ReadonlyArray<EventListenerId>,
         awaited: boolean,
+        strict = false,
       ) {
-        if (listenerIds.length === 0 || threadManagementOption._tag === "None") return;
-        const records = yield* threadManagementOption.value
-          .getThreadRecords(threadId, [])
-          .pipe(Effect.orElseSucceed(() => null));
-        if (records === null || records.thread.deletedAt !== null) return;
+        if (listenerIds.length === 0) return;
+        if (threadManagementOption._tag === "None") {
+          if (strict) {
+            return yield* eventBusError(
+              "Thread management is unavailable to register an event listener wait.",
+            );
+          }
+          return;
+        }
+        const records = strict
+          ? yield* threadManagementOption.value
+              .getThreadRecords(threadId, [])
+              .pipe(
+                Effect.mapError(
+                  mapUnknownEventError("Could not load thread to register event listener wait."),
+                ),
+              )
+          : yield* threadManagementOption.value
+              .getThreadRecords(threadId, [])
+              .pipe(Effect.orElseSucceed(() => null));
+        if (records === null || records.thread.deletedAt !== null) {
+          if (strict) {
+            return yield* eventBusError("Target thread not found or deleted.");
+          }
+          return;
+        }
         const taskIds = listenerIds.map((id) => ScheduledTaskId.make(id));
         const current = new Set(records.thread.awaitedScheduledTaskIds ?? []);
         if (!taskIds.some((id) => current.has(id) !== awaited)) return;
         const uuid = yield* random.uuidV4();
-        yield* threadManagementOption.value
-          .dispatch({
-            type: "thread.metadata.update",
-            commandId: CommandId.make(`event-listener-wait:${uuid}`),
-            threadId,
-            scheduledTaskWait: { taskIds, awaited },
-          })
-          .pipe(Effect.ignore);
+        const dispatchEffect = threadManagementOption.value.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(`event-listener-wait:${uuid}`),
+          threadId,
+          scheduledTaskWait: { taskIds, awaited },
+        });
+        if (strict) {
+          yield* dispatchEffect.pipe(
+            Effect.mapError(
+              mapUnknownEventError("Could not persist thread wait state for event listener."),
+            ),
+          );
+        } else {
+          yield* dispatchEffect.pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("Could not release thread event listener wait", {
+                threadId,
+                listenerIds,
+                error: String(error),
+              }),
+            ),
+          );
+        }
       },
     );
+
+    const releaseThreadWaitsForListeners = Effect.fn(
+      "EventBusService.releaseThreadWaitsForListeners",
+    )(function* (
+      rows: ReadonlyArray<{
+        readonly owner_kind: string;
+        readonly owner_id: string;
+        readonly listener_id: string;
+      }>,
+    ) {
+      const byThread = new Map<string, Array<EventListenerId>>();
+      for (const row of rows) {
+        if (row.owner_kind !== "thread") continue;
+        const list = byThread.get(row.owner_id) ?? [];
+        list.push(EventListenerId.make(row.listener_id));
+        byThread.set(row.owner_id, list);
+      }
+      for (const [threadId, listenerIds] of byThread) {
+        yield* updateThreadListenerAwait(ThreadId.make(threadId), listenerIds, false, false).pipe(
+          Effect.ignore,
+        );
+      }
+    });
 
     const assertSourceAudienceAllowed = Effect.fn("EventBusService.assertSourceAudienceAllowed")(
       function* (targetBotIds: ReadonlyArray<BotId> | null, owner: EventListenerOwner) {
@@ -810,13 +875,14 @@ export const layer = Layer.effect(
         return;
       }
 
-      const statusRows = yield* sql<{ readonly status: string; readonly attempts: number }>`
-        SELECT status, attempts FROM event_stream WHERE event_id = ${event.id}
-      `.pipe(
-        Effect.orElseSucceed(
-          () => [] as ReadonlyArray<{ readonly status: string; readonly attempts: number }>,
-        ),
-      );
+      const statusRows = yield* sql<{
+        readonly status: string;
+        readonly attempts: number;
+        readonly source_id: string | null;
+        readonly target_bot_ids_json: string | null;
+      }>`
+        SELECT status, attempts, source_id, target_bot_ids_json FROM event_stream WHERE event_id = ${event.id}
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not read event stream status.")));
       const currentRow = statusRows[0];
       if (!currentRow || currentRow.status !== "pending") {
         return;
@@ -840,16 +906,34 @@ export const layer = Layer.effect(
       const now = DateTime.formatIso(nowDt);
       let shouldRetryLater = false;
 
-      // Load source audience restriction (targetBotIds) once if this event came from a registered source.
-      const sourceTargetBotIds =
-        event.sourceId !== null
-          ? yield* sql<{ readonly target_bot_ids_json: string | null }>`
-              SELECT target_bot_ids_json FROM event_sources WHERE source_id = ${event.sourceId}
-            `.pipe(
-              Effect.map((rows) => parseTargetBotIdsJson(rows[0]?.target_bot_ids_json)),
-              Effect.orElseSucceed(() => null),
-            )
-          : null;
+      // Enforce source audience fail-closed: missing or disabled source cancels delivery instead of
+      // falling back to unrestricted, and snapshotted target_bot_ids_json preserves restrictions even
+      // if source_id was cleared.
+      const effectiveSourceId = currentRow.source_id
+        ? EventSourceId.make(currentRow.source_id)
+        : event.sourceId;
+      let sourceTargetBotIds: ReadonlyArray<BotId> | null = parseTargetBotIdsJson(
+        currentRow.target_bot_ids_json,
+      );
+      if (effectiveSourceId !== null) {
+        const sourceRows = yield* sql<{
+          readonly enabled: number;
+          readonly target_bot_ids_json: string | null;
+        }>`
+          SELECT enabled, target_bot_ids_json FROM event_sources WHERE source_id = ${effectiveSourceId}
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not verify event source audience.")));
+        const sourceRow = sourceRows[0];
+        if (!sourceRow || sourceRow.enabled !== 1) {
+          yield* sql`
+            UPDATE event_stream
+            SET status = 'cancelled', next_retry_at = NULL
+            WHERE event_id = ${event.id} AND status = 'pending'
+          `.pipe(Effect.ignore);
+          yield* notifyChanged;
+          return;
+        }
+        sourceTargetBotIds = parseTargetBotIdsJson(sourceRow.target_bot_ids_json);
+      }
 
       for (const row of candidateRows) {
         const listener = yield* decodeListenerRow(row).pipe(Effect.orElseSucceed(() => null));
@@ -981,7 +1065,16 @@ export const layer = Layer.effect(
               : yield* sql<EventSourceRow>`
                   SELECT * FROM event_sources ORDER BY created_at ASC
                 `.pipe(Effect.mapError(mapUnknownEventError("Could not list event sources.")));
-        const sources = yield* Effect.forEach(sourceRows, decodeSourceRow);
+        const decodedSources = yield* Effect.forEach(sourceRows, decodeSourceRow);
+        const sources =
+          input?.botId !== undefined
+            ? decodedSources.filter(
+                (source) =>
+                  !source.targetBotIds ||
+                  source.targetBotIds.length === 0 ||
+                  source.targetBotIds.includes(input.botId!),
+              )
+            : decodedSources;
 
         const listenerRows =
           input?.botId !== undefined
@@ -1038,10 +1131,39 @@ export const layer = Layer.effect(
                   LIMIT 100
                 `.pipe(Effect.mapError(mapUnknownEventError("Could not list upcoming events.")));
 
+        let visibleUpcomingRows = upcomingRows;
+        if (input?.botId !== undefined && upcomingRows.length > 0) {
+          const targetBotId = input.botId;
+          const liveAudienceBySource = new Map<
+            string,
+            { readonly enabled: boolean; readonly targetBotIds: ReadonlyArray<BotId> | null }
+          >();
+          for (const row of sourceRows) {
+            liveAudienceBySource.set(row.source_id, {
+              enabled: row.enabled === 1,
+              targetBotIds: parseTargetBotIdsJson(row.target_bot_ids_json),
+            });
+          }
+          visibleUpcomingRows = upcomingRows.filter((row) => {
+            if (row.source_id !== null) {
+              const live = liveAudienceBySource.get(row.source_id);
+              if (!live || !live.enabled) return false;
+              if (live.targetBotIds && live.targetBotIds.length > 0) {
+                return live.targetBotIds.includes(targetBotId);
+              }
+            }
+            const snapshotted = parseTargetBotIdsJson(row.target_bot_ids_json);
+            if (snapshotted && snapshotted.length > 0) {
+              return snapshotted.includes(targetBotId);
+            }
+            return true;
+          });
+        }
+
         return {
           sources,
           listeners,
-          upcomingEvents: upcomingRows.map(decodeEventRow),
+          upcomingEvents: visibleUpcomingRows.map(decodeEventRow),
         } satisfies EventBusSnapshot;
       },
     );
@@ -1251,6 +1373,28 @@ export const layer = Layer.effect(
     const deleteSource: EventBusService["Service"]["deleteSource"] = Effect.fn(
       "EventBusService.deleteSource",
     )(function* (input) {
+      const boundThreadListeners = yield* sql<{
+        readonly owner_kind: string;
+        readonly owner_id: string;
+        readonly listener_id: string;
+      }>`
+        SELECT owner_kind, owner_id, listener_id FROM event_listeners
+        WHERE source_id = ${input.sourceId} AND owner_kind = 'thread'
+      `.pipe(
+        Effect.mapError(
+          mapUnknownEventError("Could not inspect listeners before deleting source."),
+        ),
+      );
+      yield* releaseThreadWaitsForListeners(boundThreadListeners);
+      yield* sql`
+        UPDATE event_stream
+        SET status = 'cancelled', next_retry_at = NULL
+        WHERE status = 'pending' AND source_id = ${input.sourceId}
+      `.pipe(
+        Effect.mapError(
+          mapUnknownEventError("Could not cancel pending events for deleted source."),
+        ),
+      );
       yield* sql`DELETE FROM event_sources WHERE source_id = ${input.sourceId}`.pipe(
         Effect.mapError(mapUnknownEventError("Could not delete event source.")),
       );
@@ -1378,6 +1522,11 @@ export const layer = Layer.effect(
               updated_at = ${now}
           WHERE listener_id = ${listenerId}
         `.pipe(Effect.mapError(mapUnknownEventError("Could not update event listener.")));
+        if (!enabled && input.owner.kind === "thread") {
+          yield* updateThreadListenerAwait(input.owner.threadId, [listenerId], false, false).pipe(
+            Effect.ignore,
+          );
+        }
       }
 
       yield* notifyChanged;
@@ -1453,7 +1602,7 @@ export const layer = Layer.effect(
       `.pipe(Effect.mapError(mapUnknownEventError("Could not load thread event listeners.")));
       const matched = rows.map((row) => EventListenerId.make(row.listener_id));
       if (matched.length > 0) {
-        yield* updateThreadListenerAwait(input.threadId, matched, input.awaited);
+        yield* updateThreadListenerAwait(input.threadId, matched, input.awaited, input.awaited);
       }
       const matchedSet = new Set<string>(matched);
       return {
@@ -1467,6 +1616,61 @@ export const layer = Layer.effect(
     )(function* (input) {
       const sourceId = EventSourceId.make(`evtsrc:thread:${input.threadId}`);
       const trimmedTitle = input.title.trim().slice(0, 72) || "Worker thread";
+      const existingRows = yield* sql<EventSourceRow>`
+        SELECT * FROM event_sources WHERE source_id = ${sourceId}
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not load worker thread event source.")));
+      const existing = existingRows[0] ?? null;
+
+      if (existing !== null) {
+        if (existing.scope_kind === "bot" && existing.scope_id === input.botId) {
+          // Preserve user pause/resume state on the existing worker source; only sync title.
+          if (existing.name !== trimmedTitle) {
+            const now = yield* nowIso;
+            yield* sql`
+              UPDATE event_sources SET name = ${trimmedTitle}, updated_at = ${now}
+              WHERE source_id = ${sourceId}
+            `.pipe(
+              Effect.mapError(mapUnknownEventError("Could not rename worker thread event source.")),
+            );
+            yield* notifyChanged;
+            return yield* decodeSourceRow({ ...existing, name: trimmedTitle, updated_at: now });
+          }
+          return yield* decodeSourceRow(existing);
+        }
+
+        // Thread was reassigned to a different bot: clean up old bot's source-bound listeners and
+        // pending events before moving the source scope to the new owner bot.
+        const boundThreadListeners = yield* sql<{
+          readonly owner_kind: string;
+          readonly owner_id: string;
+          readonly listener_id: string;
+        }>`
+          SELECT owner_kind, owner_id, listener_id FROM event_listeners
+          WHERE source_id = ${sourceId} AND owner_kind = 'thread'
+        `.pipe(
+          Effect.mapError(
+            mapUnknownEventError("Could not inspect listeners before reassigning thread source."),
+          ),
+        );
+        yield* releaseThreadWaitsForListeners(boundThreadListeners);
+        yield* sql`
+          DELETE FROM event_listeners WHERE source_id = ${sourceId}
+        `.pipe(
+          Effect.mapError(
+            mapUnknownEventError("Could not clear listeners before reassigning thread source."),
+          ),
+        );
+        yield* sql`
+          UPDATE event_stream
+          SET status = 'cancelled', next_retry_at = NULL
+          WHERE status = 'pending' AND source_id = ${sourceId}
+        `.pipe(
+          Effect.mapError(
+            mapUnknownEventError("Could not cancel pending events for reassigned thread source."),
+          ),
+        );
+      }
+
       const result = yield* upsertSource({
         id: sourceId,
         name: trimmedTitle,
@@ -1486,11 +1690,52 @@ export const layer = Layer.effect(
       "EventBusService.deleteThreadSource",
     )(function* (threadId) {
       const sourceId = EventSourceId.make(`evtsrc:thread:${threadId}`);
+      const boundThreadListeners = yield* sql<{
+        readonly owner_kind: string;
+        readonly owner_id: string;
+        readonly listener_id: string;
+      }>`
+        SELECT owner_kind, owner_id, listener_id FROM event_listeners
+        WHERE source_id = ${sourceId} AND owner_kind = 'thread'
+      `.pipe(
+        Effect.mapError(
+          mapUnknownEventError("Could not inspect listeners before deleting thread source."),
+        ),
+      );
+      yield* releaseThreadWaitsForListeners(boundThreadListeners);
+      yield* sql`
+        UPDATE event_stream
+        SET status = 'cancelled', next_retry_at = NULL
+        WHERE status = 'pending' AND source_id = ${sourceId}
+      `.pipe(
+        Effect.mapError(
+          mapUnknownEventError("Could not cancel pending events for deleted thread source."),
+        ),
+      );
       yield* sql`DELETE FROM event_sources WHERE source_id = ${sourceId}`.pipe(
         Effect.mapError(mapUnknownEventError("Could not delete thread event source.")),
       );
       yield* notifyChanged;
     }, mutationPermit.withPermits(1));
+
+    const getSource: EventBusService["Service"]["getSource"] = Effect.fn(
+      "EventBusService.getSource",
+    )(function* (sourceId) {
+      const rows = yield* sql<EventSourceRow>`
+        SELECT * FROM event_sources WHERE source_id = ${sourceId}
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not load event source.")));
+      const row = rows[0];
+      return row ? yield* decodeSourceRow(row) : null;
+    });
+
+    const countEventDeliveries: EventBusService["Service"]["countEventDeliveries"] = Effect.fn(
+      "EventBusService.countEventDeliveries",
+    )(function* (eventId) {
+      const rows = yield* sql<{ readonly count: number }>`
+        SELECT COUNT(*) AS count FROM event_deliveries WHERE event_id = ${eventId}
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not count event deliveries.")));
+      return rows[0]?.count ?? 0;
+    });
 
     const emit: EventBusService["Service"]["emit"] = Effect.fn("EventBusService.emit")(
       function* (input) {
@@ -1508,18 +1753,32 @@ export const layer = Layer.effect(
           deliverMs = DateTime.toEpochMillis(parsed.value);
         }
         const scopeCols = encodeScopeColumns(input.scope);
-        const urgency = input.urgency ?? "when_idle";
+        let targetBotIdsJson: string | null = null;
+        if (input.sourceId !== undefined && input.sourceId !== null) {
+          const sourceRows = yield* sql<{
+            readonly enabled: number;
+            readonly target_bot_ids_json: string | null;
+          }>`
+            SELECT enabled, target_bot_ids_json FROM event_sources WHERE source_id = ${input.sourceId}
+          `.pipe(Effect.mapError(mapUnknownEventError("Could not load source for event emit.")));
+          const sourceRow = sourceRows[0];
+          if (!sourceRow) {
+            return yield* eventBusError("Event source not found.");
+          }
+          targetBotIdsJson = sourceRow.target_bot_ids_json;
+        }
+        const urgencyColumn = input.urgency ?? "";
         const payload = input.payload ?? {};
         const payloadJson = encodePayloadJsonSafe(payload);
 
         yield* sql`
         INSERT INTO event_stream (
           event_id, source_id, created_by_bot_id, event_type, scope_kind, scope_id,
-          urgency, title, payload_json, deliver_at, status, created_at, delivered_at
+          urgency, target_bot_ids_json, title, payload_json, deliver_at, status, created_at, delivered_at
         ) VALUES (
           ${eventId}, ${input.sourceId ?? null}, ${input.createdByBotId ?? null}, ${input.eventType},
           ${scopeCols.scopeKind}, ${scopeCols.scopeId},
-          ${urgency}, ${input.title}, ${payloadJson}, ${deliverAt}, 'pending', ${now}, NULL
+          ${urgencyColumn}, ${targetBotIdsJson}, ${input.title}, ${payloadJson}, ${deliverAt}, 'pending', ${now}, NULL
         )
       `.pipe(Effect.mapError(mapUnknownEventError("Could not emit event onto stream.")));
 
@@ -1528,7 +1787,7 @@ export const layer = Layer.effect(
           sourceId: input.sourceId ?? null,
           eventType: input.eventType,
           scope: input.scope,
-          urgency,
+          ...(input.urgency === undefined ? {} : { urgency: input.urgency }),
           title: input.title,
           payload,
           deliverAt,
@@ -1876,11 +2135,11 @@ export const layer = Layer.effect(
               yield* sql`
                 INSERT INTO event_stream (
                   event_id, source_id, event_type, scope_kind, scope_id,
-                  title, payload_json, deliver_at, status, created_at, delivered_at
+                  urgency, target_bot_ids_json, title, payload_json, deliver_at, status, created_at, delivered_at
                 ) VALUES (
                   ${candidateEventId}, ${request.sourceId}, ${eventType},
                   ${scopeCols.scopeKind}, ${scopeCols.scopeId},
-                  ${title}, ${payloadJson}, ${now}, 'pending', ${now}, NULL
+                  ${""}, ${row.target_bot_ids_json}, ${title}, ${payloadJson}, ${now}, 'pending', ${now}, NULL
                 )
               `;
 
@@ -1952,6 +2211,28 @@ export const layer = Layer.effect(
       "EventBusService.cleanupScope",
     )(function* (scope) {
       if (scope.kind === "bot") {
+        const affectedThreadListeners = yield* sql<{
+          readonly owner_kind: string;
+          readonly owner_id: string;
+          readonly listener_id: string;
+        }>`
+          SELECT owner_kind, owner_id, listener_id FROM event_listeners
+          WHERE owner_kind = 'thread'
+            AND (
+              (scope_kind = 'bot' AND scope_id = ${scope.botId})
+              OR source_id IN (SELECT source_id FROM event_sources WHERE scope_kind = 'bot' AND scope_id = ${scope.botId})
+              OR (
+                scope_kind = 'thread'
+                AND listener_id LIKE 'evtlis:lifetime:%'
+                AND scope_id IN (SELECT thread_id FROM bot_thread_assignments WHERE bot_id = ${scope.botId})
+              )
+            )
+        `.pipe(
+          Effect.mapError(
+            mapUnknownEventError("Could not inspect thread listeners during bot cleanup."),
+          ),
+        );
+        yield* releaseThreadWaitsForListeners(affectedThreadListeners);
         yield* sql`
           DELETE FROM event_listeners
           WHERE (owner_kind = 'bot' AND owner_id = ${scope.botId})
@@ -1963,15 +2244,12 @@ export const layer = Layer.effect(
              )
         `.pipe(Effect.mapError(mapUnknownEventError("Could not clean up bot event listeners.")));
         yield* sql`
-          DELETE FROM event_sources
-          WHERE scope_kind = 'bot' AND scope_id = ${scope.botId}
-        `.pipe(Effect.mapError(mapUnknownEventError("Could not clean up bot event sources.")));
-        yield* sql`
           UPDATE event_stream
-          SET status = 'cancelled'
+          SET status = 'cancelled', next_retry_at = NULL
           WHERE status = 'pending'
             AND (
               (scope_kind = 'bot' AND scope_id = ${scope.botId})
+              OR source_id IN (SELECT source_id FROM event_sources WHERE scope_kind = 'bot' AND scope_id = ${scope.botId})
               OR (
                 scope_kind = 'thread'
                 AND event_type = 'thread.lifetime_expired'
@@ -1979,10 +2257,78 @@ export const layer = Layer.effect(
               )
             )
         `.pipe(Effect.mapError(mapUnknownEventError("Could not cancel bot pending events.")));
+        yield* sql`
+          DELETE FROM event_sources
+          WHERE scope_kind = 'bot' AND scope_id = ${scope.botId}
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not clean up bot event sources.")));
+
+        // Prune the deleted bot from target_bot_ids_json on any remaining global/channel sources.
+        // If this bot was the sole target, fail closed by disabling the source & cancelling its pending events.
+        const targetedSources = yield* sql<{
+          readonly source_id: string;
+          readonly target_bot_ids_json: string | null;
+        }>`
+          SELECT source_id, target_bot_ids_json FROM event_sources
+          WHERE target_bot_ids_json IS NOT NULL
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not inspect targeted event sources.")));
+        const now = yield* nowIso;
+        for (const row of targetedSources) {
+          const parsed = parseTargetBotIdsJson(row.target_bot_ids_json);
+          if (!parsed || !parsed.includes(scope.botId)) continue;
+          const remaining = parsed.filter((id) => id !== scope.botId);
+          if (remaining.length > 0) {
+            const encoded = yield* encodeTargetBotIds(remaining).pipe(
+              Effect.mapError(mapUnknownEventError("Could not update pruned target bot IDs.")),
+            );
+            yield* sql`
+              UPDATE event_sources
+              SET target_bot_ids_json = ${encoded}, updated_at = ${now}
+              WHERE source_id = ${row.source_id}
+            `.pipe(
+              Effect.mapError(mapUnknownEventError("Could not prune deleted bot from source.")),
+            );
+          } else {
+            yield* sql`
+              UPDATE event_sources
+              SET enabled = 0, next_fire_at = NULL, target_bot_ids_json = NULL, updated_at = ${now}
+              WHERE source_id = ${row.source_id}
+            `.pipe(
+              Effect.mapError(
+                mapUnknownEventError("Could not disable orphaned single-bot event source."),
+              ),
+            );
+            yield* sql`
+              UPDATE event_stream
+              SET status = 'cancelled', next_retry_at = NULL
+              WHERE status = 'pending' AND source_id = ${row.source_id}
+            `.pipe(
+              Effect.mapError(
+                mapUnknownEventError("Could not cancel pending events for disabled source."),
+              ),
+            );
+          }
+        }
         yield* notifyChanged;
         return;
       }
       if (scope.kind === "channel") {
+        const affectedThreadListeners = yield* sql<{
+          readonly owner_kind: string;
+          readonly owner_id: string;
+          readonly listener_id: string;
+        }>`
+          SELECT owner_kind, owner_id, listener_id FROM event_listeners
+          WHERE owner_kind = 'thread'
+            AND (
+              (scope_kind = 'channel' AND scope_id = ${scope.roomId})
+              OR source_id IN (SELECT source_id FROM event_sources WHERE scope_kind = 'channel' AND scope_id = ${scope.roomId})
+            )
+        `.pipe(
+          Effect.mapError(
+            mapUnknownEventError("Could not inspect thread listeners during channel cleanup."),
+          ),
+        );
+        yield* releaseThreadWaitsForListeners(affectedThreadListeners);
         yield* sql`
           DELETE FROM event_listeners
           WHERE (scope_kind = 'channel' AND scope_id = ${scope.roomId})
@@ -1990,15 +2336,18 @@ export const layer = Layer.effect(
              OR (action_kind = 'room_message' AND json_extract(action_config_json, '$.roomId') = ${scope.roomId})
         `.pipe(Effect.mapError(mapUnknownEventError("Could not clean up channel listeners.")));
         yield* sql`
+          UPDATE event_stream
+          SET status = 'cancelled', next_retry_at = NULL
+          WHERE status = 'pending'
+            AND (
+              (scope_kind = 'channel' AND scope_id = ${scope.roomId})
+              OR source_id IN (SELECT source_id FROM event_sources WHERE scope_kind = 'channel' AND scope_id = ${scope.roomId})
+            )
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not cancel channel pending events.")));
+        yield* sql`
           DELETE FROM event_sources
           WHERE scope_kind = 'channel' AND scope_id = ${scope.roomId}
         `.pipe(Effect.mapError(mapUnknownEventError("Could not clean up channel sources.")));
-        yield* sql`
-          UPDATE event_stream
-          SET status = 'cancelled'
-          WHERE status = 'pending'
-            AND scope_kind = 'channel' AND scope_id = ${scope.roomId}
-        `.pipe(Effect.mapError(mapUnknownEventError("Could not cancel channel pending events.")));
         yield* notifyChanged;
       }
     }, mutationPermit.withPermits(1));
@@ -2068,11 +2417,11 @@ export const layer = Layer.effect(
                 yield* sql`
                   INSERT INTO event_stream (
                     event_id, source_id, event_type, scope_kind, scope_id,
-                    title, payload_json, deliver_at, status, created_at, delivered_at
+                    urgency, target_bot_ids_json, title, payload_json, deliver_at, status, created_at, delivered_at
                   ) VALUES (
                     ${eventId}, ${row.source_id}, ${eventType},
                     ${scopeCols.scopeKind}, ${scopeCols.scopeId},
-                    ${row.name}, ${payloadJson}, ${now}, 'pending', ${now}, NULL
+                    ${""}, ${row.target_bot_ids_json}, ${row.name}, ${payloadJson}, ${now}, 'pending', ${now}, NULL
                   )
                 `;
                 return {
@@ -2158,6 +2507,8 @@ export const layer = Layer.effect(
       cleanupScope,
       ensureThreadSource,
       deleteThreadSource,
+      getSource,
+      countEventDeliveries,
       awaitListeners,
     });
   }),

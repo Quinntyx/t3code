@@ -26,7 +26,14 @@ import { useEnvironmentEvents } from "../../state/bots";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
-import { Dialog, DialogDescription, DialogHeader, DialogPopup, DialogTitle } from "../ui/dialog";
+import {
+  Dialog,
+  DialogDescription,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "../ui/dialog";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -34,7 +41,11 @@ import { Textarea } from "../ui/textarea";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { BotAvatar } from "./BotRightPanel";
 import { RoomForm } from "./RoomForm";
-import { botAccentClasses, unwrapBotCommandResult } from "./bots.logic";
+import {
+  botAccentClasses,
+  defaultEventPatternForSource,
+  unwrapBotCommandResult,
+} from "./bots.logic";
 
 export interface EditChannelModalProps {
   readonly environmentId: EnvironmentId;
@@ -65,16 +76,18 @@ export function EditChannelModal({
           </DialogDescription>
         </DialogHeader>
         {room ? (
-          <RoomForm
-            key={room.id}
-            environmentId={environmentId}
-            room={room}
-            bots={bots}
-            categories={categories}
-            onSaved={() => onOpenChange(false)}
-            onDeleted={() => onOpenChange(false)}
-            onCancel={() => onOpenChange(false)}
-          />
+          <DialogPanel>
+            <RoomForm
+              key={room.id}
+              environmentId={environmentId}
+              room={room}
+              bots={bots}
+              categories={categories}
+              onSaved={() => onOpenChange(false)}
+              onDeleted={() => onOpenChange(false)}
+              onCancel={() => onOpenChange(false)}
+            />
+          </DialogPanel>
         ) : null}
       </DialogPopup>
     </Dialog>
@@ -109,13 +122,15 @@ export function AddBotsToChannelModal({
           </DialogDescription>
         </DialogHeader>
         {room ? (
-          <AddBotsEditor
-            key={`${room.id}:${room.memberBotIds.join(",")}`}
-            environmentId={environmentId}
-            room={room}
-            bots={bots}
-            onOpenChange={onOpenChange}
-          />
+          <DialogPanel>
+            <AddBotsEditor
+              key={`${room.id}:${room.memberBotIds.join(",")}`}
+              environmentId={environmentId}
+              room={room}
+              bots={bots}
+              onOpenChange={onOpenChange}
+            />
+          </DialogPanel>
         ) : null}
       </DialogPopup>
     </Dialog>
@@ -323,7 +338,9 @@ export function ChannelListenersModal({
           </DialogDescription>
         </DialogHeader>
         {room ? (
-          <ChannelListenersEditor key={room.id} environmentId={environmentId} room={room} />
+          <DialogPanel>
+            <ChannelListenersEditor key={room.id} environmentId={environmentId} room={room} />
+          </DialogPanel>
         ) : null}
       </DialogPopup>
     </Dialog>
@@ -358,7 +375,8 @@ function ChannelListenersEditor(props: {
       (listener.action.kind === "room_message" && listener.action.roomId === room.id),
   );
 
-  const memberBotIds = new Set(room.memberBotIds);
+  const memberBotIds = new Set<string>(room.memberBotIds);
+  if (room.leadBotId) memberBotIds.add(room.leadBotId);
   const eligibleSources = sources.filter((source) => {
     if (source.config.kind === "thread") return false;
     if (source.scope.kind === "bot") return false;
@@ -368,18 +386,21 @@ function ChannelListenersEditor(props: {
     return targets.some((botId) => memberBotIds.has(botId));
   });
   const selectedSource = eligibleSources.find((source) => source.id === sourceId) ?? null;
-  const defaultPattern = selectedSource?.config.eventType ?? "*";
+  const defaultPattern = defaultEventPatternForSource(selectedSource);
   const pattern = eventTypePattern.trim() || defaultPattern;
 
   const sourceName = (listener: EventListener) =>
-    sources.find((source) => source.id === listener.sourceId)?.name ?? gt("Deleted event source");
+    listener.sourceId === null
+      ? gt("Any source")
+      : (sources.find((source) => source.id === listener.sourceId)?.name ??
+        gt("Deleted event source"));
 
   const addListener = async () => {
     if (!selectedSource) return;
     const input: EventListenerUpsertInput = {
       name: `${selectedSource.name} → #${room.name}`,
       owner: { kind: "room", roomId: room.id },
-      scope: { kind: "channel", roomId: room.id },
+      scope: selectedSource.scope,
       sourceId: selectedSource.id,
       eventTypePattern: pattern,
       action: {

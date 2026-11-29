@@ -1,4 +1,5 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { shouldShowLoadEarlierControl } from "@t3tools/client-runtime/state/threads";
 import type {
   Bot,
   BotChatMessage,
@@ -8,15 +9,24 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import { T, useGT, Var } from "gt-react";
-import { ActivityIcon, AtSignIcon, BrainIcon } from "lucide-react";
+import {
+  ActivityIcon,
+  AtSignIcon,
+  BrainIcon,
+  GitBranchIcon,
+  SendHorizontalIcon,
+} from "lucide-react";
 import { useState } from "react";
 
 import { cn } from "../../lib/utils";
-import { useThreadProjection } from "../../state/entities";
+import { useThreadHistory, useThreadProjection } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
+import { threadEnvironment } from "../../state/threads";
+import { useAtomCommand } from "../../state/use-atom-command";
 import ChatMarkdown, { type ChatMarkdownContextReference } from "../ChatMarkdown";
+import type { MessagesTimelineHistoryControls } from "../chat/MessagesTimeline";
 import { ReadOnlyThreadTimeline } from "../chat/ReadOnlyThreadTimeline";
-import type { TurnItemSource } from "../chat/timelineRowContext";
+import type { TimelineRow, TurnItemSource } from "../chat/timelineRowContext";
 import { Spinner } from "../ui/spinner";
 import { botAccentClasses, injectBotMentionLinks } from "./bots.logic";
 
@@ -33,6 +43,12 @@ export interface BotThreadTraceViewProps {
   readonly onOpenBotProfile?: ((botId: BotId) => void) | undefined;
 }
 
+function roomMemberBots(activeRoom: BotRoom, allBots: ReadonlyArray<Bot>): ReadonlyArray<Bot> {
+  const memberIds = new Set<string>(activeRoom.memberBotIds);
+  if (activeRoom.leadBotId) memberIds.add(activeRoom.leadBotId);
+  return allBots.filter((bot) => memberIds.has(bot.id));
+}
+
 /** The bot whose live provider session this channel's trace shows, or the lead as a default. */
 function resolveTraceBot(
   activeBot: Bot | null,
@@ -42,7 +58,7 @@ function resolveTraceBot(
 ): Bot | null {
   if (activeBot) return activeBot;
   if (!activeRoom) return null;
-  const members = allBots.filter((bot) => activeRoom.memberBotIds.includes(bot.id));
+  const members = roomMemberBots(activeRoom, allBots);
   const selected = selectedBotId ? members.find((bot) => bot.id === selectedBotId) : undefined;
   if (selected) return selected;
   return (
@@ -55,6 +71,7 @@ function resolveTraceBot(
 
 export function BotThreadTraceView(props: BotThreadTraceViewProps) {
   const { activeBot, activeRoom, allBots, environmentId, messages } = props;
+  const gt = useGT();
   const [selectedBotId, setSelectedBotId] = useState<BotId | null>(null);
   const traceBot = resolveTraceBot(activeBot, activeRoom, allBots, selectedBotId);
 
@@ -63,9 +80,31 @@ export function BotThreadTraceView(props: BotThreadTraceViewProps) {
       ? (activeRoom.roomSessionThreadIds?.[traceBot.id] ?? null)
       : null
     : (activeBot?.dmThreadId ?? null);
-  const thread = useThreadProjection(
-    providerThreadId === null ? null : scopeThreadRef(environmentId, providerThreadId),
-  );
+  const threadRef =
+    providerThreadId === null ? null : scopeThreadRef(environmentId, providerThreadId);
+  const thread = useThreadProjection(threadRef);
+  const threadHistory = useThreadHistory(threadRef);
+  const loadEarlierThreadHistory = useAtomCommand(threadEnvironment.loadEarlierHistory, {
+    label: "load earlier thread history",
+    reportFailure: false,
+  });
+  const historyControls: MessagesTimelineHistoryControls | undefined =
+    threadRef === null || !shouldShowLoadEarlierControl(threadHistory)
+      ? undefined
+      : {
+          hasMoreHistory: threadHistory.hasMoreHistory,
+          loading: threadHistory.loading,
+          error: threadHistory.error,
+          onLoadEarlier: (throughEntryId) => {
+            void loadEarlierThreadHistory({
+              environmentId: threadRef.environmentId,
+              input: {
+                threadId: threadRef.threadId,
+                ...(throughEntryId === undefined ? {} : { throughEntryId }),
+              },
+            });
+          },
+        };
 
   const turnItemSource: TurnItemSource = {
     detail: (input) =>
@@ -75,9 +114,93 @@ export function BotThreadTraceView(props: BotThreadTraceViewProps) {
       }),
   };
 
-  const memberBots = activeRoom
-    ? allBots.filter((bot) => activeRoom.memberBotIds.includes(bot.id))
-    : [];
+  const memberBots = activeRoom ? roomMemberBots(activeRoom, allBots) : [];
+  const activeRoomId = activeRoom?.id ?? null;
+  const botsById = new Map(allBots.map((bot) => [bot.id, bot]));
+  const botsByHandle = new Map(allBots.map((bot) => [bot.handle.toLowerCase(), bot]));
+  const messagesById = new Map<string, BotChatMessage>(messages.map((msg) => [msg.id, msg]));
+
+  const renderBotMention = (ref: ChatMarkdownContextReference) => {
+    if (ref.kind !== "bot-mention") return <span>{ref.label}</span>;
+    const mentioned = botsByHandle.get(ref.contextId.toLowerCase());
+    if (!mentioned) return <span>{ref.label}</span>;
+    return (
+      <button
+        type="button"
+        onClick={() => props.onOpenBotProfile?.(mentioned.id)}
+        className={cn(
+          "mx-0.5 inline-flex items-baseline rounded px-1 py-0 align-baseline font-medium transition-colors",
+          botAccentClasses(mentioned.accentColor).mentionPill,
+        )}
+      >
+        @{mentioned.handle}
+      </button>
+    );
+  };
+
+  const renderSentMessage = (row: Extract<TimelineRow, { kind: "sent-message" }>) => {
+    const ref = row.botMessage;
+    if (!ref) return null;
+    const persisted = messagesById.get(ref.messageId);
+    if (persisted) {
+      const senderBot = (persisted.botId ? botsById.get(persisted.botId) : undefined) ?? traceBot;
+      const accent = senderBot ? botAccentClasses(senderBot.accentColor) : null;
+      return (
+        <div className="flex justify-start gap-2.5 py-0.5">
+          {senderBot ? (
+            <button
+              type="button"
+              aria-label={gt("Open {name}'s profile", { name: senderBot.name })}
+              onClick={() => props.onOpenBotProfile?.(senderBot.id)}
+              className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+            >
+              {senderBot.avatarEmoji ?? "🤖"}
+            </button>
+          ) : null}
+          <div className="min-w-0 max-w-[85%] rounded-xl border border-border/70 bg-card px-3.5 py-2.5 text-sm text-foreground">
+            <div className="mb-1 flex items-center gap-1.5 text-xs">
+              {senderBot ? (
+                <button
+                  type="button"
+                  onClick={() => props.onOpenBotProfile?.(senderBot.id)}
+                  className={cn("font-semibold hover:underline", accent?.text)}
+                >
+                  {senderBot.name}
+                </button>
+              ) : null}
+              <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0 text-3xs text-muted-foreground">
+                <SendHorizontalIcon aria-hidden className="size-2.5" />
+                <T>Sent to chat</T>
+              </span>
+            </div>
+            <ChatMarkdown
+              text={injectBotMentionLinks(persisted.text, botsByHandle)}
+              cwd={undefined}
+              environmentId={environmentId}
+              renderContextReference={renderBotMention}
+              lineBreaks
+            />
+          </div>
+        </div>
+      );
+    }
+
+    const isOtherConversation = ref.roomId !== undefined && ref.roomId !== activeRoomId;
+    return (
+      <div className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 bg-muted/30 px-2.5 py-1 text-xs text-muted-foreground">
+        <SendHorizontalIcon aria-hidden className="size-3 shrink-0" />
+        {isOtherConversation ? (
+          ref.roomId === null ? (
+            <T>Sent message to DM</T>
+          ) : (
+            <T>Sent message to another channel</T>
+          )
+        ) : (
+          <T>Sent to chat</T>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -131,11 +254,12 @@ export function BotThreadTraceView(props: BotThreadTraceViewProps) {
           // No ":" so the timeline finds no environment thread behind the key.
           threadKey={`bot-trace-${encodeURIComponent(traceBot.id)}-${encodeURIComponent(providerThreadId)}`}
           projection={thread.projection}
-          historyControls={undefined}
+          historyControls={historyControls}
           turnItemSource={turnItemSource}
           attachmentUrls={NO_ATTACHMENT_URLS}
           onImageExpand={ignore}
           onFileOpen={ignore}
+          renderSentMessage={renderSentMessage}
           renderHtmlRender={() => (
             <p className="chat-content-lane text-xs text-muted-foreground">
               <T>Open the bot's thread to see this visual.</T>
@@ -192,6 +316,7 @@ function RecordedTraceFallback(props: {
     (message) =>
       message.botId === traceBot.id &&
       (message.visibility === "monologue" ||
+        message.kind === "thread_dispatch" ||
         (message.visibility === "visible" && message.kind === "bot_message")),
   );
 
@@ -227,7 +352,23 @@ function RecordedTraceFallback(props: {
           </div>
         ) : (
           steps.map((message) => {
-            const isReasoning = message.visibility === "monologue";
+            const isDispatch = message.kind === "thread_dispatch";
+            const isReasoning = message.visibility === "monologue" && !isDispatch;
+            if (isDispatch) {
+              return (
+                <div key={message.id} className="flex gap-2.5">
+                  <span className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-muted-foreground">
+                    <GitBranchIcon className="size-3" />
+                  </span>
+                  <div className="min-w-0 flex-1 rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+                    <div className="mb-0.5 flex items-center gap-1.5 text-2xs font-medium text-foreground">
+                      <T>Worker thread</T>
+                    </div>
+                    <p>{message.text}</p>
+                  </div>
+                </div>
+              );
+            }
             if (isReasoning) {
               return (
                 <div key={message.id} className="flex gap-2.5">

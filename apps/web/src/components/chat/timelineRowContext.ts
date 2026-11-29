@@ -81,6 +81,10 @@ export interface TimelineRowSharedState {
    * loads it through its own route.
    */
   renderHtmlRender: ((row: Extract<TimelineRow, { kind: "html-render" }>) => ReactNode) | undefined;
+  /** Optional custom renderer for promoted `sent-message` rows (e.g. bot trace message bubbles). */
+  renderSentMessage:
+    | ((row: Extract<TimelineRow, { kind: "sent-message" }>) => ReactNode)
+    | undefined;
   /** Unset, expanded rows read detail and command output from the environment. */
   turnItemSource: TurnItemSource | undefined;
   onOpenThread: (

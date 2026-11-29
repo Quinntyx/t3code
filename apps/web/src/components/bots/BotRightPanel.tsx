@@ -7,7 +7,6 @@ import type {
   EnvironmentId,
   ThreadId,
 } from "@t3tools/contracts";
-import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT, useMessages } from "gt-react";
 import {
@@ -16,10 +15,7 @@ import {
   CrownIcon,
   ExternalLinkIcon,
   MessageSquareIcon,
-  PauseIcon,
-  PlayIcon,
   PlusIcon,
-  Trash2Icon,
 } from "lucide-react";
 import { useState } from "react";
 
@@ -35,6 +31,7 @@ import {
   botAccentClasses,
   deriveBotInlineStatus,
   formatBotLifetimeDisplay,
+  formatListenerActionLabel,
   parseNowMinuteMs,
   resolveBotPresenceStatus,
   unwrapBotCommandResult,
@@ -173,17 +170,14 @@ function ChannelPanel(props: {
   const m = useMessages();
 
   const { sources, listeners } = useEnvironmentEvents(environmentId);
-  const setListenerEnabled = useAtomCommand(serverEnvironment.setEventListenerEnabled);
-  const deleteListener = useAtomCommand(serverEnvironment.deleteEventListener);
   const canManageListeners = useAtomValue(
     serverEnvironment.upsertEventListener.permissionAtom(environmentId),
   );
   const canEditRoom = useAtomValue(serverEnvironment.upsertBotRoom.permissionAtom(environmentId));
-  const [busy, setBusy] = useState(false);
 
-  const memberBots = room.memberBotIds
-    .map((botId) => bots.find((bot) => bot.id === botId) ?? null)
-    .filter((bot): bot is Bot => bot !== null);
+  const memberIds = new Set<string>(room.memberBotIds);
+  if (room.leadBotId) memberIds.add(room.leadBotId);
+  const memberBots = bots.filter((bot) => memberIds.has(bot.id));
 
   const activeListenerCountByBot = new Map<BotId, number>();
   for (const listener of listeners) {
@@ -213,19 +207,12 @@ function ChannelPanel(props: {
       return a.bot.name.localeCompare(b.bot.name);
     });
 
+  // Only show hooks owned by or publishing directly into this channel (bot-owned listeners live on bot profiles).
   const roomListeners = listeners.filter(
     (listener) =>
       (listener.owner.kind === "room" && listener.owner.roomId === room.id) ||
-      (listener.action.kind === "room_message" && listener.action.roomId === room.id) ||
-      (listener.scope.kind === "channel" && listener.scope.roomId === room.id),
+      (listener.action.kind === "room_message" && listener.action.roomId === room.id),
   );
-
-  const runAction = async <A, E>(label: string, fn: () => Promise<AtomCommandResult<A, E>>) => {
-    setBusy(true);
-    const result = await fn();
-    setBusy(false);
-    unwrapBotCommandResult(result, label, m);
-  };
 
   return (
     <aside className="flex h-full w-72 shrink-0 flex-col overflow-y-auto border-l border-border/70 bg-sidebar/40">
@@ -301,8 +288,7 @@ function ChannelPanel(props: {
             disabled={!canManageListeners}
             onClick={() => props.onOpenChannelListeners(room)}
           >
-            <PlusIcon className="mr-1 size-3" />
-            <T>Add listener</T>
+            <T>Manage</T>
           </Button>
         </div>
         {roomListeners.length === 0 ? (
@@ -314,59 +300,27 @@ function ChannelPanel(props: {
             {roomListeners.map((listener) => (
               <li
                 key={listener.id}
-                className="flex items-center gap-1.5 rounded-lg px-1.5 py-1.5 text-xs hover:bg-accent/40"
+                className="flex items-center gap-1.5 rounded-lg px-1.5 py-1.5 text-xs"
               >
                 <BellIcon className="size-3.5 shrink-0 text-muted-foreground" />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate font-medium text-foreground">
-                    {listener.name}
+                  <span className="flex items-center gap-1.5">
+                    <span className="truncate font-medium text-foreground">{listener.name}</span>
+                    {!listener.enabled ? (
+                      <span className="shrink-0 rounded bg-muted px-1 py-0 text-3xs text-muted-foreground">
+                        <T>Paused</T>
+                      </span>
+                    ) : null}
                   </span>
                   <span className="block truncate text-2xs text-muted-foreground">
-                    {sources.find((source) => source.id === listener.sourceId)?.name ??
-                      listener.eventTypePattern}
+                    {listener.sourceId === null
+                      ? listener.eventTypePattern
+                      : (sources.find((source) => source.id === listener.sourceId)?.name ??
+                        listener.eventTypePattern)}
                     {" · "}
-                    {listener.action.kind === "room_message" ? (
-                      <T>Posts to channel</T>
-                    ) : (
-                      listener.action.kind
-                    )}
+                    {formatListenerActionLabel(listener.action, m)}
                   </span>
                 </span>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-micro"
-                  disabled={busy || !canManageListeners}
-                  aria-label={listener.enabled ? gt("Pause hook") : gt("Resume hook")}
-                  onClick={() =>
-                    void runAction(gt("Could not update hook"), () =>
-                      setListenerEnabled({
-                        environmentId,
-                        input: { listenerId: listener.id, enabled: !listener.enabled },
-                      }),
-                    )
-                  }
-                >
-                  {listener.enabled ? (
-                    <PauseIcon className="size-3" />
-                  ) : (
-                    <PlayIcon className="size-3" />
-                  )}
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-micro"
-                  disabled={busy || !canManageListeners}
-                  aria-label={gt("Delete hook")}
-                  onClick={() =>
-                    void runAction(gt("Could not delete hook"), () =>
-                      deleteListener({ environmentId, input: { listenerId: listener.id } }),
-                    )
-                  }
-                >
-                  <Trash2Icon className="size-3" />
-                </Button>
               </li>
             ))}
           </ul>

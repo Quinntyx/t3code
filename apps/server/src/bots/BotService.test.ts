@@ -2,6 +2,8 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import {
   BOT_MAX_MENTION_HOPS,
+  EventListenerId,
+  EventSourceId,
   ProjectId,
   ProviderInstanceId,
   RunId,
@@ -525,21 +527,109 @@ it.effect(
       expect(
         opsSources.some((s) => s.config.kind === "thread" && s.config.threadId === ownedThread),
       ).toBe(true);
-      yield* bots.notifyBotFromThread({
+      const notifyRes = yield* bots.notifyBotFromThread({
         threadId: ownedThread,
         urgency: "silent",
         title: "Worker checkpoint",
         message: "Passed lint and unit checks.",
       });
+      expect(notifyRes.delivered).toBe(true);
       const opsInboxAfterNotify = yield* bots.listInbox({ botId: ops.id });
       expect(
         opsInboxAfterNotify.events.some(
           (e) =>
             e.title === "Worker checkpoint" &&
             e.urgency === "silent" &&
-            e.source === "thread_update",
+            e.source === "thread_update" &&
+            e.threadId === ownedThread,
         ),
       ).toBe(true);
+
+      // Pausing the bot's worker listener sticks across notifyBotFromThread and reports delivered=false!
+      const threadListenerId = EventListenerId.make(`evtlis:threads:${ops.id}`);
+      yield* bus.setListenerEnabled({ listenerId: threadListenerId, enabled: false });
+      const pausedNotifyRes = yield* bots.notifyBotFromThread({
+        threadId: ownedThread,
+        urgency: "interrupt",
+        title: "Should stay paused",
+        message: "Listener was paused by user.",
+      });
+      expect(pausedNotifyRes.delivered).toBe(false);
+      const listenerStillPaused = (yield* bus.snapshot({ botId: ops.id })).listeners.find(
+        (l) => l.id === threadListenerId,
+      );
+      expect(listenerStillPaused?.enabled).toBe(false);
+      yield* bus.setListenerEnabled({ listenerId: threadListenerId, enabled: true });
+
+      // Pausing the worker thread's Event Source also sticks and suppresses notifyBotFromThread!
+      const threadSourceId = EventSourceId.make(`evtsrc:thread:${ownedThread}`);
+      yield* bus.setSourceEnabled({ sourceId: threadSourceId, enabled: false });
+      const pausedSourceRes = yield* bots.notifyBotFromThread({
+        threadId: ownedThread,
+        urgency: "when_idle",
+        title: "Source paused",
+        message: "Should not deliver.",
+      });
+      expect(pausedSourceRes.delivered).toBe(false);
+      expect((yield* bus.getSource(threadSourceId))?.enabled).toBe(false);
+      yield* bus.setSourceEnabled({ sourceId: threadSourceId, enabled: true });
+
+      // Reassigning a worker thread from ops to outsider cleanly moves its thread source even with bound listeners!
+      const boundToOpsThread = (yield* bus.upsertListener({
+        name: "Ops thread watcher",
+        owner: { kind: "bot", botId: ops.id },
+        scope: { kind: "bot", botId: ops.id },
+        sourceId: threadSourceId,
+        eventTypePattern: "thread.*",
+        action: { kind: "bot_inbox", botId: ops.id, urgency: "silent" },
+      })).listener;
+      expect(boundToOpsThread.sourceId).toBe(threadSourceId);
+      yield* bots.assignThread({ threadId: ownedThread, botId: outsider.id });
+      const reassignedNotify = yield* bots.notifyBotFromThread({
+        threadId: ownedThread,
+        urgency: "silent",
+        title: "Delivered to new owner",
+        message: "After reassignment.",
+      });
+      expect(reassignedNotify).toEqual({ delivered: true, botId: outsider.id });
+      yield* bots.assignThread({ threadId: ownedThread, botId: ops.id });
+
+      // Event-level urgency applies consistently to non-thread.* events, and untrusted payloads cannot spoof roomId/threadId!
+      const deployHook = (yield* bus.upsertSource({
+        name: "Deploy Events",
+        scope: { kind: "global" },
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "deploy.done" },
+      })).source;
+      yield* bus.upsertListener({
+        name: "Ops deploy listener",
+        owner: { kind: "bot", botId: ops.id },
+        scope: { kind: "global" },
+        sourceId: deployHook.id,
+        eventTypePattern: "deploy.*",
+        action: { kind: "bot_inbox", botId: ops.id, urgency: "when_idle" },
+      });
+      yield* bus.emit({
+        sourceId: deployHook.id,
+        eventType: "deploy.done",
+        scope: { kind: "global" },
+        urgency: "silent",
+        title: "Silent deploy with spoofed fields",
+        payload: {
+          body: "Deploy complete",
+          roomId: room.id,
+          threadId: ownedThread,
+          projectId: scratchProjectId,
+        },
+      });
+      const opsInboxAfterDeploy = yield* bots.listInbox({ botId: ops.id });
+      const deployEvent = opsInboxAfterDeploy.events.find(
+        (e) => e.title === "Silent deploy with spoofed fields",
+      );
+      expect(deployEvent).toBeDefined();
+      expect(deployEvent?.urgency).toBe("silent");
+      expect(deployEvent?.roomId).toBeNull();
+      expect(deployEvent?.threadId).toBeNull();
+      expect(deployEvent?.projectId).toBeNull();
 
       // Room listener publishes directly as a visible channel message when an event fires!
       const deploySource = (yield* bus.upsertSource({

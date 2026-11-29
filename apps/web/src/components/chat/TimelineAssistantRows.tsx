@@ -137,13 +137,24 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
   );
 }
 
-/** Text an agent sent with `send_to_user`, shown as its own words. */
+/** Text an agent sent with `send_to_user` (or `send_bot_message`), shown as its own words. */
 export function SentMessageTimelineRow({
   row,
 }: {
   row: Extract<TimelineRow, { kind: "sent-message" }>;
 }) {
   const ctx = use(TimelineRowCtx);
+  const custom = ctx.renderSentMessage?.(row);
+  if (custom !== undefined && custom !== null) {
+    return <div className="min-w-0 px-1 py-0.5">{custom}</div>;
+  }
+  if (row.botMessage && row.text.trim().length === 0) {
+    return (
+      <div className="min-w-0 px-1 py-0.5 text-xs text-muted-foreground">
+        <T>Sent a bot message</T>
+      </div>
+    );
+  }
 
   return (
     <div className="min-w-0 px-1 py-0.5">

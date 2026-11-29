@@ -26,7 +26,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { cn } from "../../lib/utils";
-import { useBotMessages } from "../../state/bots";
+import { useBotMessages, useEnvironmentEvents } from "../../state/bots";
 import { useProjects } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -55,6 +55,10 @@ export interface BotChatPaneProps {
   readonly activeBot: Bot | null;
   readonly activeRoom: BotRoom | null;
   readonly allBots: ReadonlyArray<Bot>;
+  readonly threadBotMap?: Readonly<Record<string, BotId>> | undefined;
+  readonly threadLifetimes?:
+    | Readonly<Record<string, import("@t3tools/contracts").BotThreadLifetime>>
+    | undefined;
   readonly inspectorOpen: boolean;
   readonly onToggleInspector: () => void;
   readonly onOpenBotProfile?: ((botId: BotId) => void) | undefined;
@@ -69,6 +73,8 @@ export function BotChatPane({
   activeBot,
   activeRoom,
   allBots,
+  threadBotMap,
+  threadLifetimes,
   inspectorOpen,
   onToggleInspector,
   onOpenBotProfile,
@@ -79,6 +85,7 @@ export function BotChatPane({
   const m = useMessages();
   const navigate = useNavigate();
   const projects = useProjects().filter((project) => project.environmentId === environmentId);
+  const { listeners } = useEnvironmentEvents(environmentId);
   const nowMs = parseNowMinuteMs(useNowMinute());
 
   const [draft, setDraft] = useState("");
@@ -243,13 +250,37 @@ export function BotChatPane({
   const dmReleaseLabel = activeBot
     ? formatContextReleaseCountdown(activeBot.dmContextReleaseAfter, nowMs, m)
     : null;
+  const dmExpiredThreadCount =
+    activeBot && threadBotMap && threadLifetimes
+      ? Object.entries(threadBotMap).reduce((count, [threadId, ownerBotId]) => {
+          if (ownerBotId !== activeBot.id) return count;
+          const lifetime = threadLifetimes[threadId];
+          return lifetime && lifetime.expiredAt !== null && lifetime.settledAt === null
+            ? count + 1
+            : count;
+        }, 0)
+      : 0;
+  const dmActiveListenerCount = activeBot
+    ? listeners.filter(
+        (listener) =>
+          listener.enabled &&
+          listener.owner.kind === "bot" &&
+          listener.owner.botId === activeBot.id,
+      ).length
+    : 0;
   const dmStatus = activeBot
-    ? deriveBotInlineStatus({ bot: activeBot, expiredThreadCount: 0, activeListenerCount: 0 }, m)
+    ? deriveBotInlineStatus(
+        {
+          bot: activeBot,
+          expiredThreadCount: dmExpiredThreadCount,
+          activeListenerCount: dmActiveListenerCount,
+        },
+        m,
+      )
     : null;
 
-  // Discord-style mention pill. Inside an outgoing bubble the accent tint would vanish against
-  // the primary fill, so those use a translucent high-contrast pill instead.
-  const renderBotMention = (reference: ChatMarkdownContextReference, inUserBubble: boolean) => {
+  // Discord-style mention pill colored with the mentioned bot's username accent color.
+  const renderBotMention = (reference: ChatMarkdownContextReference) => {
     if (reference.kind !== "bot-mention") return <span>{reference.label}</span>;
     const mentioned = botsByHandle.get(reference.contextId.toLowerCase());
     if (!mentioned) return <span>{reference.label}</span>;
@@ -259,9 +290,7 @@ export function BotChatPane({
         onClick={() => onOpenBotProfile?.(mentioned.id)}
         className={cn(
           "mx-0.5 inline-flex items-baseline rounded px-1 py-0 align-baseline font-medium transition-colors",
-          inUserBubble
-            ? "bg-primary-foreground/20 text-primary-foreground hover:bg-primary-foreground/30"
-            : botAccentClasses(mentioned.accentColor).mentionPill,
+          botAccentClasses(mentioned.accentColor).mentionPill,
         )}
       >
         @{mentioned.handle}
@@ -493,9 +522,18 @@ export function BotChatPane({
                   return (
                     <div
                       key={msg.id}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground"
+                      className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
                     >
-                      <span>{msg.text}</span>
+                      <div className="min-w-0 flex-1">
+                        <ChatMarkdown
+                          text={injectBotMentionLinks(msg.text, botsByHandle)}
+                          cwd={roomProject?.workspaceRoot}
+                          environmentId={environmentId}
+                          className="text-xs text-foreground/90"
+                          lineBreaks
+                          renderContextReference={renderBotMention}
+                        />
+                      </div>
                       {msg.threadId ? (
                         <Button
                           type="button"
@@ -536,7 +574,7 @@ export function BotChatPane({
                       className={cn(
                         "max-w-[82%] rounded-xl px-3.5 py-2.5 text-sm",
                         isUser
-                          ? "bg-primary text-primary-foreground"
+                          ? "border border-primary/25 bg-primary/12 text-foreground"
                           : "border border-border/70 bg-card text-foreground",
                       )}
                     >
@@ -566,9 +604,9 @@ export function BotChatPane({
                         text={injectBotMentionLinks(msg.text, botsByHandle)}
                         cwd={roomProject?.workspaceRoot}
                         environmentId={environmentId}
-                        className={isUser ? "text-primary-foreground" : "text-foreground"}
+                        className="text-foreground"
                         lineBreaks
-                        renderContextReference={(reference) => renderBotMention(reference, isUser)}
+                        renderContextReference={renderBotMention}
                       />
 
                       {msg.actionRef ? (
