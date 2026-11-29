@@ -745,24 +745,6 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("test voice speech model transcription recognition")],
   },
   {
-    id: "voice-key",
-    title: msg("Device Gemini API key"),
-    to: "/settings/voice",
-    searchTerms: [msg("voice panel assistant gemini local device key save remove privacy")],
-  },
-  {
-    id: "voice-model",
-    title: msg("Live model"),
-    to: "/settings/voice",
-    searchTerms: [msg("voice panel gemini live audio model")],
-  },
-  {
-    id: "voice-shortcuts",
-    title: msg("Voice panel shortcuts"),
-    to: "/settings/voice",
-    searchTerms: [msg("voice keyboard keybindings microphone mute connect disconnect")],
-  },
-  {
     id: "auto-settle-inactive-threads",
     title: msg("Auto-settle inactive threads"),
     to: "/settings/threads",

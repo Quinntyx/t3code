@@ -64,7 +64,6 @@ import {
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
   ArrowLeftIcon,
-  AudioLinesIcon,
   BugIcon,
   ChartNoAxesColumnIcon,
   CheckIcon,
@@ -91,7 +90,6 @@ import {
   WorkflowIcon,
 } from "lucide-react";
 import { openThreadFind } from "./chat/threadFindStore";
-import { toggleVoice } from "../voice/controller";
 import { dispatchPreviewAction } from "./preview/previewActionBus";
 import { previewBridge } from "./preview/previewBridge";
 import {
@@ -1819,17 +1817,6 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  if (activeThread)
-    actionItems.push({
-      kind: "action",
-      value: "action:voice",
-      searchTerms: ["voice", "assistant", "talk", "microphone"],
-      title: gt("Toggle Voice"),
-      icon: <AudioLinesIcon className={ITEM_ICON_CLASS} />,
-      run: async () => {
-        toggleVoice();
-      },
-    });
   actionItems.push({
     kind: "action",
     value: "action:settings",

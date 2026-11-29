@@ -663,22 +663,6 @@
       "types": "./src/providerInstanceIds.ts",
       "default": "./src/providerInstanceIds.ts"
     },
-    "./voice/session": {
-      "types": "./src/voice/session.ts",
-      "default": "./src/voice/session.ts"
-    },
-    "./voice/notifications": {
-      "types": "./src/voice/notifications.ts",
-      "default": "./src/voice/notifications.ts"
-    },
-    "./voice/tools": {
-      "types": "./src/voice/tools.ts",
-      "default": "./src/voice/tools.ts"
-    },
-    "./voice/awaitAtom": {
-      "types": "./src/voice/awaitAtom.ts",
-      "default": "./src/voice/awaitAtom.ts"
-    },
     "./threadStacks": {
       "types": "./src/threadStacks.ts",
       "default": "./src/threadStacks.ts"
@@ -761,7 +745,6 @@
     "test": "vp test run"
   },
   "dependencies": {
-    "@google/genai": "2.31.0",
     "@pierre/diffs": "catalog:",
     "@t3tools/contracts": "workspace:*",
     "@t3tools/issue-tracker-linear": "workspace:*",

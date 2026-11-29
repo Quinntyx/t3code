@@ -135,13 +135,7 @@ export function decodeThreadSurface(surface: object): ThreadSurface | null {
   return threadId === "" ? null : threadSurface(ThreadId.make(threadId));
 }
 
-/**
- * The one app-wide Voice surface. It is pinned into whichever panel is on screen rather than
- * stored per thread, so it survives navigation and closes only when the user closes it.
- */
-type VoiceSurface = { readonly id: "voice"; readonly kind: "voice" };
-const VOICE_SURFACE: VoiceSurface = { id: "voice", kind: "voice" };
-export type RightPanelSurface = ThreadRightPanelSurface | VoiceSurface;
+export type RightPanelSurface = ThreadRightPanelSurface;
 
 const RIGHT_PANEL_STORAGE_KEY = "t3code:right-panel-state:v2";
 const RIGHT_PANEL_STORAGE_VERSION = 16;
@@ -180,14 +174,6 @@ export interface ThreadPanelVisibility {
 
 export interface RightPanelStoreState {
   byThreadKey: Record<string, ThreadRightPanelState>;
-  /** App-wide Voice: open it and every thread's panel shows the Voice tab. */
-  voiceOpen: boolean;
-  voiceActive: boolean;
-  /** The thread whose panel the client is showing, so only its own actions move focus off Voice. */
-  visibleThreadKey: string | null;
-  setVisibleThread: (threadKey: string | null) => void;
-  setVoiceOpen: (open: boolean) => void;
-  setVoiceActive: (active: boolean) => void;
   pendingMaximizeThreadKey: string | null;
   requestMaximize: (ref: ScopedThreadRef) => void;
   consumeMaximizeRequest: (ref: ScopedThreadRef) => boolean;
@@ -550,25 +536,17 @@ export function rightPanelHostRef(ref: ScopedThreadRef): ScopedThreadRef {
 
 interface RightPanelUserActionOptions {
   readonly closesView?: boolean;
-  /** The user picked a thread surface, so the panel should show it rather than Voice. */
-  readonly selectsSurface: boolean;
 }
 
 const userAction = (
   state: RightPanelStoreState,
   guestKey: string,
   updater: (current: ThreadRightPanelState) => ThreadRightPanelState,
-  options: RightPanelUserActionOptions,
+  options?: RightPanelUserActionOptions,
 ): Partial<RightPanelStoreState> => {
   const host = panelHosts.get(guestKey);
   const threadKey = host === undefined ? guestKey : scopedThreadKey(host);
-  return userActionOnThread(
-    state,
-    threadKey,
-    updater,
-    options.closesView ?? false,
-    options.selectsSurface,
-  );
+  return userActionOnThread(state, threadKey, updater, options?.closesView ?? false);
 };
 
 const userActionOnThread = (
@@ -576,7 +554,6 @@ const userActionOnThread = (
   threadKey: string,
   updater: (current: ThreadRightPanelState) => ThreadRightPanelState,
   closesView: boolean,
-  selectsSurface: boolean,
 ): Partial<RightPanelStoreState> => ({
   ...updateThread(state, threadKey, (current) => {
     const next = updater(current);
@@ -596,7 +573,6 @@ const userActionOnThread = (
       ],
     };
   }),
-  ...(showsThreadSurface(state, threadKey, selectsSurface) ? { voiceActive: false } : {}),
   userActionRevisionByThreadKey: {
     ...state.userActionRevisionByThreadKey,
     [threadKey]: (state.userActionRevisionByThreadKey[threadKey] ?? 0) + 1,
@@ -612,17 +588,6 @@ const userActionOnThread = (
 });
 
 /**
- * Only a thread surface being brought to the front, for the thread whose panel is on screen,
- * takes the panel off Voice. A background thread's agent reveal or an unrelated tab close never
- * steals it.
- */
-const showsThreadSurface = (
-  state: RightPanelStoreState,
-  threadKey: string,
-  selectsSurface: boolean,
-): boolean => state.voiceActive && selectsSurface && state.visibleThreadKey === threadKey;
-
-/**
  * Agent-driven activation: it brings a surface to the front for the thread on screen but stays out
  * of the user-action revision, so it does not suppress that thread's proactive panels.
  */
@@ -630,10 +595,8 @@ const revealAction = (
   state: RightPanelStoreState,
   threadKey: string,
   surfaceId: string,
-): Partial<RightPanelStoreState> => ({
-  ...updateThread(state, threadKey, (current) => activated(current, surfaceId)),
-  ...(showsThreadSurface(state, threadKey, true) ? { voiceActive: false } : {}),
-});
+): Partial<RightPanelStoreState> =>
+  updateThread(state, threadKey, (current) => activated(current, surfaceId));
 
 const activated = (current: ThreadRightPanelState, surfaceId: string): ThreadRightPanelState =>
   current.surfaces.some((surface) => surface.id === surfaceId)
@@ -644,26 +607,19 @@ const closeAction = (
   state: RightPanelStoreState,
   threadKey: string,
   updater: (current: ThreadRightPanelState) => ThreadRightPanelState,
-): Partial<RightPanelStoreState> =>
-  userAction(state, threadKey, updater, { closesView: true, selectsSurface: false });
+): Partial<RightPanelStoreState> => userAction(state, threadKey, updater, { closesView: true });
 
-/** The thread surfaces a bulk close removes, in the order the panel displays them. Voice is pinned
- * into that display but belongs to the app, so it is never a target or a victim. */
+/** The thread surfaces a bulk close removes, in the order the panel displays them. */
 export function bulkCloseTargets(
   displayed: ReadonlyArray<RightPanelSurface>,
   surfaceId: string,
   mode: "others" | "right" | "all",
 ): ReadonlyArray<ThreadRightPanelSurface> {
-  const threadSurfaces = displayed.filter(
-    (surface): surface is ThreadRightPanelSurface => surface.kind !== "voice",
-  );
-  if (mode === "all") return threadSurfaces;
-  if (mode === "others") return threadSurfaces.filter((surface) => surface.id !== surfaceId);
+  if (mode === "all") return displayed;
+  if (mode === "others") return displayed.filter((surface) => surface.id !== surfaceId);
   const index = displayed.findIndex((surface) => surface.id === surfaceId);
   if (index < 0) return [];
-  return displayed
-    .slice(index + 1)
-    .filter((surface): surface is ThreadRightPanelSurface => surface.kind !== "voice");
+  return displayed.slice(index + 1);
 }
 
 /** Which bulk closes the displayed tabs allow, so the menu agrees with what is on screen. */
@@ -873,21 +829,6 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
   persist(
     (set, get) => ({
       byThreadKey: {},
-      voiceOpen: false,
-      voiceActive: false,
-      visibleThreadKey: null,
-      setVisibleThread: (threadKey) => {
-        if (get().visibleThreadKey === threadKey) return;
-        set({ visibleThreadKey: threadKey });
-      },
-      setVoiceOpen: (open) => {
-        if (get().voiceOpen === open) return;
-        set({ voiceOpen: open, voiceActive: open });
-      },
-      setVoiceActive: (active) => {
-        if (!get().voiceOpen || get().voiceActive === active) return;
-        set({ voiceActive: active });
-      },
       pendingMaximizeThreadKey: null,
       requestMaximize: (ref) => set({ pendingMaximizeThreadKey: scopedThreadKey(ref) }),
       consumeMaximizeRequest: (ref) => {
@@ -952,18 +893,13 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
       },
       open: (ref, kind) =>
         set((state) =>
-          userAction(
-            state,
-            scopedThreadKey(ref),
-            (current) => {
-              if (kind === "preview") {
-                const existing = current.surfaces.find((surface) => surface.kind === "preview");
-                return upsertSurface(current, existing ?? browserSurface(null));
-              }
-              return upsertSurface(current, singletonSurface(kind));
-            },
-            { selectsSurface: true },
-          ),
+          userAction(state, scopedThreadKey(ref), (current) => {
+            if (kind === "preview") {
+              const existing = current.surfaces.find((surface) => surface.kind === "preview");
+              return upsertSurface(current, existing ?? browserSurface(null));
+            }
+            return upsertSurface(current, singletonSurface(kind));
+          }),
         ),
       openDevice: (ref, target, automatic = false) =>
         set((state) => {
@@ -988,41 +924,31 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             );
           };
           const key = scopedThreadKey(ref);
-          return automatic
-            ? automaticUpdate(state, key, update)
-            : userAction(state, key, update, { selectsSurface: true });
+          return automatic ? automaticUpdate(state, key, update) : userAction(state, key, update);
         }),
       openThread: (ref, threadId) =>
         set((state) =>
           rightPanelHostRef(ref).threadId === threadId
             ? state
-            : userAction(
-                state,
-                scopedThreadKey(ref),
-                (current) => upsertSurface(current, threadSurface(threadId)),
-                { selectsSurface: true },
+            : userAction(state, scopedThreadKey(ref), (current) =>
+                upsertSurface(current, threadSurface(threadId)),
               ),
         ),
       openLinkedThread: (ref, target) =>
         set((state) =>
-          userAction(
-            state,
-            scopedThreadKey(ref),
-            (current) => {
-              const surface = linkedThreadSurface(target);
-              const next = upsertSurface(current, surface);
-              return {
-                ...next,
-                // A later click may know the title or label an earlier one did not.
-                surfaces: next.surfaces.map((entry) =>
-                  entry.id === surface.id && entry.kind === "linked-thread"
-                    ? { ...surface, title: surface.title ?? entry.title }
-                    : entry,
-                ),
-              };
-            },
-            { selectsSurface: true },
-          ),
+          userAction(state, scopedThreadKey(ref), (current) => {
+            const surface = linkedThreadSurface(target);
+            const next = upsertSurface(current, surface);
+            return {
+              ...next,
+              // A later click may know the title or label an earlier one did not.
+              surfaces: next.surfaces.map((entry) =>
+                entry.id === surface.id && entry.kind === "linked-thread"
+                  ? { ...surface, title: surface.title ?? entry.title }
+                  : entry,
+              ),
+            };
+          }),
         ),
       setLinkedThreadTitle: (ref, surfaceId, title) =>
         set((state) => {
@@ -1042,83 +968,63 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         }),
       renameDevice: (ref, surfaceId, title) =>
         set((state) =>
-          userAction(
-            state,
-            scopedThreadKey(ref),
-            (current) => ({
-              ...current,
-              surfaces: current.surfaces.map((surface) =>
-                surface.id === surfaceId && surface.kind === "device"
-                  ? {
-                      ...surface,
-                      title:
-                        title.trim() ||
-                        surface.target?.name ||
-                        m(msg("Device", { $context: "a simulator or emulator" })),
-                    }
-                  : surface,
-              ),
-            }),
-            { selectsSurface: false },
-          ),
+          userAction(state, scopedThreadKey(ref), (current) => ({
+            ...current,
+            surfaces: current.surfaces.map((surface) =>
+              surface.id === surfaceId && surface.kind === "device"
+                ? {
+                    ...surface,
+                    title:
+                      title.trim() ||
+                      surface.target?.name ||
+                      m(msg("Device", { $context: "a simulator or emulator" })),
+                  }
+                : surface,
+            ),
+          })),
         ),
       openBrowser: (ref, tabId) =>
         set((state) =>
-          userAction(
-            state,
-            scopedThreadKey(ref),
-            (current) => {
-              const surface = browserSurface(tabId);
-              const withoutPlaceholder = tabId
-                ? current.surfaces.filter((entry) => entry.id !== "browser:new")
-                : current.surfaces;
-              return upsertSurface({ ...current, surfaces: withoutPlaceholder }, surface);
-            },
-            { selectsSurface: true },
-          ),
+          userAction(state, scopedThreadKey(ref), (current) => {
+            const surface = browserSurface(tabId);
+            const withoutPlaceholder = tabId
+              ? current.surfaces.filter((entry) => entry.id !== "browser:new")
+              : current.surfaces;
+            return upsertSurface({ ...current, surfaces: withoutPlaceholder }, surface);
+          }),
         ),
       openPullRequest: (ref, target) =>
         set((state) =>
-          userAction(
-            state,
-            scopedThreadKey(ref),
-            (current) => {
-              const surface = pullRequestSurface(target);
-              const next = upsertSurface(current, surface);
-              const { url, revealUrl } = target;
-              if (!url && !revealUrl) return next;
-              return {
-                ...next,
-                surfaces: next.surfaces.map((entry) => {
-                  if (entry.id !== surface.id || entry.kind !== "pull-request") return entry;
-                  // A later link replaces one not yet shown.
-                  const { revealUrl: _previous, ...rest } = entry;
-                  return { ...rest, ...surface, ...(revealUrl ? { revealUrl } : {}) };
-                }),
-              };
-            },
-            { selectsSurface: true },
-          ),
+          userAction(state, scopedThreadKey(ref), (current) => {
+            const surface = pullRequestSurface(target);
+            const next = upsertSurface(current, surface);
+            const { url, revealUrl } = target;
+            if (!url && !revealUrl) return next;
+            return {
+              ...next,
+              surfaces: next.surfaces.map((entry) => {
+                if (entry.id !== surface.id || entry.kind !== "pull-request") return entry;
+                // A later link replaces one not yet shown.
+                const { revealUrl: _previous, ...rest } = entry;
+                return { ...rest, ...surface, ...(revealUrl ? { revealUrl } : {}) };
+              }),
+            };
+          }),
         ),
       openIssue: (ref, target) =>
         set((state) =>
-          userAction(
-            state,
-            scopedThreadKey(ref),
-            (current) => {
-              const surface = issueSurface(target);
-              const next = upsertSurface(current, surface);
-              return target.url
-                ? {
-                    ...next,
-                    surfaces: next.surfaces.map((entry) =>
-                      entry.id === surface.id ? surface : entry,
-                    ),
-                  }
-                : next;
-            },
-            { selectsSurface: true },
-          ),
+          userAction(state, scopedThreadKey(ref), (current) => {
+            const surface = issueSurface(target);
+            const next = upsertSurface(current, surface);
+            return target.url
+              ? {
+                  ...next,
+                  surfaces: next.surfaces.map((entry) =>
+                    entry.id === surface.id ? surface : entry,
+                  ),
+                }
+              : next;
+          }),
         ),
       setPullRequestDetailTab: (ref, surfaceId, detailTab) =>
         set((state) => {
@@ -1153,144 +1059,116 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         }),
       openFile: (ref, requestedPath, line) =>
         set((state) =>
-          userAction(
-            state,
-            scopedThreadKey(ref),
-            (current) => {
-              if (requestedPath === ".") {
-                return upsertSurface(current, singletonSurface("files"));
-              }
-              // Workspace entry paths use '/', including on Windows.
-              const relativePath = /^[A-Za-z]:\/+$/.test(requestedPath)
-                ? requestedPath
-                : requestedPath.replace(/\/+$/, "") || requestedPath;
-              const withoutStandaloneExplorer = current.surfaces.filter(
-                (surface) => surface.kind !== "files",
-              );
-              const surfaceId = `file:${relativePath}` as const;
-              const existing = withoutStandaloneExplorer.find(
-                (surface): surface is Extract<ThreadRightPanelSurface, { kind: "file" }> =>
-                  surface.id === surfaceId && surface.kind === "file",
-              );
-              const surface = fileSurface(
-                relativePath,
-                normalizeRevealLine(line),
-                (existing?.revealRequestId ?? 0) + 1,
-              );
-              return {
-                ...current,
-                isOpen: true,
-                activeSurfaceId: surface.id,
-                surfaces: existing
-                  ? withoutStandaloneExplorer.map((entry) =>
-                      entry.id === surface.id ? surface : entry,
-                    )
-                  : [...withoutStandaloneExplorer, surface],
-              };
-            },
-            { selectsSurface: true },
-          ),
+          userAction(state, scopedThreadKey(ref), (current) => {
+            if (requestedPath === ".") {
+              return upsertSurface(current, singletonSurface("files"));
+            }
+            // Workspace entry paths use '/', including on Windows.
+            const relativePath = /^[A-Za-z]:\/+$/.test(requestedPath)
+              ? requestedPath
+              : requestedPath.replace(/\/+$/, "") || requestedPath;
+            const withoutStandaloneExplorer = current.surfaces.filter(
+              (surface) => surface.kind !== "files",
+            );
+            const surfaceId = `file:${relativePath}` as const;
+            const existing = withoutStandaloneExplorer.find(
+              (surface): surface is Extract<ThreadRightPanelSurface, { kind: "file" }> =>
+                surface.id === surfaceId && surface.kind === "file",
+            );
+            const surface = fileSurface(
+              relativePath,
+              normalizeRevealLine(line),
+              (existing?.revealRequestId ?? 0) + 1,
+            );
+            return {
+              ...current,
+              isOpen: true,
+              activeSurfaceId: surface.id,
+              surfaces: existing
+                ? withoutStandaloneExplorer.map((entry) =>
+                    entry.id === surface.id ? surface : entry,
+                  )
+                : [...withoutStandaloneExplorer, surface],
+            };
+          }),
         ),
       navigateFolder: (ref, surfaceId, relativePath, folderTrail, keepSource = false) =>
         set((state) =>
-          userAction(
-            state,
-            scopedThreadKey(ref),
-            (current) => {
-              const index = current.surfaces.findIndex((surface) => surface.id === surfaceId);
-              if (index < 0) return current;
-              const trail = folderTrail === relativePath ? {} : { folderTrail };
-              const target: ThreadRightPanelSurface =
-                relativePath === ""
-                  ? { ...singletonSurface("files"), ...trail }
-                  : { ...fileSurface(relativePath, null, 1), ...trail };
-              const source = current.surfaces[index]!;
-              const existing = current.surfaces.some(
-                (surface, i) => i !== index && surface.id === target.id,
-              );
-              const surfaces = current.surfaces.flatMap((surface, i) => {
-                if (i === index) {
-                  const kept = keepSource ? [source] : [];
-                  return existing ? kept : [...kept, target];
-                }
-                return !existing && target.kind === "file" && surface.kind === "files"
-                  ? []
-                  : [surface];
-              });
-              return { ...current, isOpen: true, activeSurfaceId: target.id, surfaces };
-            },
-            { selectsSurface: true },
-          ),
+          userAction(state, scopedThreadKey(ref), (current) => {
+            const index = current.surfaces.findIndex((surface) => surface.id === surfaceId);
+            if (index < 0) return current;
+            const trail = folderTrail === relativePath ? {} : { folderTrail };
+            const target: ThreadRightPanelSurface =
+              relativePath === ""
+                ? { ...singletonSurface("files"), ...trail }
+                : { ...fileSurface(relativePath, null, 1), ...trail };
+            const source = current.surfaces[index]!;
+            const existing = current.surfaces.some(
+              (surface, i) => i !== index && surface.id === target.id,
+            );
+            const surfaces = current.surfaces.flatMap((surface, i) => {
+              if (i === index) {
+                const kept = keepSource ? [source] : [];
+                return existing ? kept : [...kept, target];
+              }
+              return !existing && target.kind === "file" && surface.kind === "files"
+                ? []
+                : [surface];
+            });
+            return { ...current, isOpen: true, activeSurfaceId: target.id, surfaces };
+          }),
         ),
       openAttachment: (ref, attachment) =>
         set((state) =>
-          userAction(
-            state,
-            scopedThreadKey(ref),
-            (current) => {
-              const withoutStandaloneExplorer = current.surfaces.filter(
-                (surface) => surface.kind !== "files",
-              );
-              return upsertSurface(
-                { ...current, surfaces: withoutStandaloneExplorer },
-                attachmentSurface(attachment),
-              );
-            },
-            { selectsSurface: true },
-          ),
+          userAction(state, scopedThreadKey(ref), (current) => {
+            const withoutStandaloneExplorer = current.surfaces.filter(
+              (surface) => surface.kind !== "files",
+            );
+            return upsertSurface(
+              { ...current, surfaces: withoutStandaloneExplorer },
+              attachmentSurface(attachment),
+            );
+          }),
         ),
       openTerminal: (ref, terminalId) =>
         set((state) =>
-          userAction(
-            state,
-            scopedThreadKey(ref),
-            (current) => upsertSurface(current, terminalSurface(terminalId)),
-            { selectsSurface: true },
+          userAction(state, scopedThreadKey(ref), (current) =>
+            upsertSurface(current, terminalSurface(terminalId)),
           ),
         ),
       splitTerminal: (ref, surfaceId, terminalId, direction = "horizontal") =>
         set((state) =>
-          userAction(
-            state,
-            scopedThreadKey(ref),
-            (current) => ({
-              ...current,
-              isOpen: true,
-              activeSurfaceId: surfaceId,
-              surfaces: current.surfaces.map((surface) => {
-                if (surface.id !== surfaceId || surface.kind !== "terminal") return surface;
-                const { splitDirection: _splitDirection, ...baseSurface } = surface;
-                return {
-                  ...baseSurface,
-                  terminalIds: surface.terminalIds.includes(terminalId)
-                    ? surface.terminalIds
-                    : [...surface.terminalIds, terminalId],
-                  activeTerminalId: terminalId,
-                  ...(direction === "vertical" ? { splitDirection: "vertical" as const } : {}),
-                };
-              }),
+          userAction(state, scopedThreadKey(ref), (current) => ({
+            ...current,
+            isOpen: true,
+            activeSurfaceId: surfaceId,
+            surfaces: current.surfaces.map((surface) => {
+              if (surface.id !== surfaceId || surface.kind !== "terminal") return surface;
+              const { splitDirection: _splitDirection, ...baseSurface } = surface;
+              return {
+                ...baseSurface,
+                terminalIds: surface.terminalIds.includes(terminalId)
+                  ? surface.terminalIds
+                  : [...surface.terminalIds, terminalId],
+                activeTerminalId: terminalId,
+                ...(direction === "vertical" ? { splitDirection: "vertical" as const } : {}),
+              };
             }),
-            { selectsSurface: true },
-          ),
+          })),
         ),
       activateTerminal: (ref, surfaceId, terminalId) =>
         set((state) =>
-          userAction(
-            state,
-            scopedThreadKey(ref),
-            (current) => ({
-              ...current,
-              activeSurfaceId: surfaceId,
-              surfaces: current.surfaces.map((surface) =>
-                surface.id === surfaceId &&
-                surface.kind === "terminal" &&
-                surface.terminalIds.includes(terminalId)
-                  ? { ...surface, activeTerminalId: terminalId }
-                  : surface,
-              ),
-            }),
-            { selectsSurface: true },
-          ),
+          userAction(state, scopedThreadKey(ref), (current) => ({
+            ...current,
+            activeSurfaceId: surfaceId,
+            surfaces: current.surfaces.map((surface) =>
+              surface.id === surfaceId &&
+              surface.kind === "terminal" &&
+              surface.terminalIds.includes(terminalId)
+                ? { ...surface, activeTerminalId: terminalId }
+                : surface,
+            ),
+          })),
         ),
       closeTerminal: (ref, surfaceId, terminalId) =>
         set((state) =>
@@ -1333,9 +1211,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         ),
       activateSurface: (ref, surfaceId) =>
         set((state) =>
-          userAction(state, scopedThreadKey(ref), (current) => activated(current, surfaceId), {
-            selectsSurface: true,
-          }),
+          userAction(state, scopedThreadKey(ref), (current) => activated(current, surfaceId)),
         ),
       revealSurface: (ref, surfaceId) =>
         set((state) => revealAction(state, scopedThreadKey(ref), surfaceId)),
@@ -1465,20 +1341,14 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         ),
       show: (ref) =>
         set((state) =>
-          userAction(
-            state,
-            scopedThreadKey(ref),
-            (current) => (current.isOpen ? current : { ...current, isOpen: true }),
-            { selectsSurface: true },
+          userAction(state, scopedThreadKey(ref), (current) =>
+            current.isOpen ? current : { ...current, isOpen: true },
           ),
         ),
       close: (ref) =>
         set((state) =>
-          userAction(
-            state,
-            scopedThreadKey(ref),
-            (current) => (current.isOpen ? { ...current, isOpen: false } : current),
-            { selectsSurface: false },
+          userAction(state, scopedThreadKey(ref), (current) =>
+            current.isOpen ? { ...current, isOpen: false } : current,
           ),
         ),
       setMaximized: (ref, maximized) =>
@@ -1491,39 +1361,25 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         ),
       toggleVisibility: (ref) =>
         set((state) =>
-          userAction(
-            state,
-            scopedThreadKey(ref),
-            (current) => ({
-              ...current,
-              isOpen: !current.isOpen,
-            }),
-            { selectsSurface: false },
-          ),
+          userAction(state, scopedThreadKey(ref), (current) => ({
+            ...current,
+            isOpen: !current.isOpen,
+          })),
         ),
       toggle: (ref, kind) =>
         set((state) =>
-          userAction(
-            state,
-            scopedThreadKey(ref),
-            (current) => {
-              const active = current.surfaces.find(
-                (surface) => surface.id === current.activeSurfaceId,
-              );
-              // The saved tab being active is not enough: Voice can be what the panel shows.
-              const showing =
-                active?.kind === kind &&
-                (!state.voiceActive ||
-                  state.visibleThreadKey !== scopedThreadKey(rightPanelHostRef(ref)));
-              if (current.isOpen && showing) return { ...current, isOpen: false };
-              if (kind === "preview") {
-                const existing = current.surfaces.find((surface) => surface.kind === "preview");
-                return upsertSurface(current, existing ?? browserSurface(null));
-              }
-              return upsertSurface(current, singletonSurface(kind));
-            },
-            { selectsSurface: true },
-          ),
+          userAction(state, scopedThreadKey(ref), (current) => {
+            const active = current.surfaces.find(
+              (surface) => surface.id === current.activeSurfaceId,
+            );
+            const showing = active?.kind === kind;
+            if (current.isOpen && showing) return { ...current, isOpen: false };
+            if (kind === "preview") {
+              const existing = current.surfaces.find((surface) => surface.kind === "preview");
+              return upsertSurface(current, existing ?? browserSurface(null));
+            }
+            return upsertSurface(current, singletonSurface(kind));
+          }),
         ),
       setThreadPanelOpen: (ref, presentation, open) =>
         set((state) => ({
@@ -1662,49 +1518,6 @@ export function selectActiveRightPanel(
   const state = selectThreadRightPanelState(byThreadKey, ref);
   if (!state.isOpen) return null;
   return state.surfaces.find((surface) => surface.id === state.activeSurfaceId)?.kind ?? null;
-}
-
-export interface VoicePanelState {
-  readonly open: boolean;
-  readonly active: boolean;
-}
-
-/** What a thread's panel shows once the app-wide Voice surface is pinned into it. */
-export interface RightPanelView {
-  readonly isOpen: boolean;
-  readonly activeSurfaceId: string | null;
-  readonly surfaces: ReadonlyArray<RightPanelSurface>;
-}
-
-export function threadRightPanelView(
-  state: ThreadRightPanelState,
-  voice: VoicePanelState,
-): RightPanelView {
-  if (!voice.open) {
-    return {
-      isOpen: state.isOpen,
-      activeSurfaceId: state.activeSurfaceId,
-      surfaces: state.surfaces,
-    };
-  }
-  // A thread with nothing selected (or with its tab just closed) shows Voice rather than the picker.
-  const threadActive = state.isOpen
-    ? state.surfaces.find((surface) => surface.id === state.activeSurfaceId)
-    : undefined;
-  return {
-    isOpen: true,
-    activeSurfaceId: voice.active || !threadActive ? VOICE_SURFACE.id : state.activeSurfaceId,
-    // Pinned first so the tab keeps one place across every thread.
-    surfaces: [VOICE_SURFACE, ...state.surfaces],
-  };
-}
-
-export function selectThreadRightPanelView(
-  byThreadKey: Record<string, ThreadRightPanelState>,
-  ref: ScopedThreadRef | null | undefined,
-  voice: VoicePanelState,
-): RightPanelView {
-  return threadRightPanelView(selectThreadRightPanelState(byThreadKey, ref), voice);
 }
 
 export function selectActiveRightPanelSurface(

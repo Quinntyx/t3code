@@ -208,7 +208,6 @@ import {
   selectActiveRightPanel,
   selectThreadPanelOpen,
   selectThreadRightPanelState,
-  threadRightPanelView,
   useRightPanelStore,
 } from "../rightPanelStore";
 import { isPreviewSupportedInRuntime, useThreadPreviewState } from "../previewStateStore";
@@ -1163,29 +1162,16 @@ export default function ChatView(props: ChatViewProps) {
   if (anchorRunSettled) {
     setTimelineAnchor({ threadKey: activeThreadKey, messageId: null });
   }
-  // Primitives, not a fresh object: the store compares selector results by identity.
-  const voiceOpen = useRightPanelStore((state) => state.voiceOpen);
-  const voiceActive = useRightPanelStore((state) => state.voiceActive);
   const rightPanelState = useRightPanelStore((state) =>
     selectThreadRightPanelState(state.byThreadKey, activeThreadRef),
   );
   const shouldUsePlanSidebarSheet = prefersPlanSidebarSheet && rightPanelState.maximized !== true;
-  const rightPanelView = threadRightPanelView(rightPanelState, {
-    open: voiceOpen,
-    active: voiceActive,
-  });
+  const rightPanelView = rightPanelState;
   const activeRightPanelSurface = rightPanelView.isOpen
     ? (rightPanelView.surfaces.find((surface) => surface.id === rightPanelView.activeSurfaceId) ??
       null)
     : null;
-  // What the panel shows, not what the thread saved: Diff saved behind Voice is still closed.
   const diffOpen = activeRightPanelSurface?.kind === "diff";
-  // Only the thread the main panel shows takes the panel off Voice when its own surface is
-  // selected; an embedded side chat's actions land in its parent's panel instead.
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the on-screen thread so the panel store can scope Voice changes to it
-  useLayoutEffect(() => {
-    if (!embedded) useRightPanelStore.getState().setVisibleThread(activeThreadKey);
-  }, [activeThreadKey, embedded]);
   const threadRightPanelKind = useRightPanelStore((state) =>
     selectActiveRightPanel(state.byThreadKey, activeThreadRef),
   );
@@ -2631,7 +2617,6 @@ export default function ChatView(props: ChatViewProps) {
     addFilesSurfaceStable,
     addPullRequestSurfaceStable,
     addPullRequestsSurfaceStable,
-    addVoiceSurfaceStable,
     closePreviewPanelStable,
     copyRightPanelFilePathStable,
     createBrowserSurface,
@@ -4791,7 +4776,6 @@ export default function ChatView(props: ChatViewProps) {
           }
           onAddPullRequest={addPullRequestSurfaceStable}
           onAddPullRequests={addPullRequestsSurfaceStable}
-          onAddVoice={addVoiceSurfaceStable}
           onAddDevice={addDeviceSurfaceStable}
           onAddSideChat={sideChatsOffered ? openSideChatStable : undefined}
           browserAvailable={canOperatePreview && browserAvailable}

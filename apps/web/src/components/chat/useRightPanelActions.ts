@@ -39,13 +39,6 @@ import { openDeviceSetupDialog } from "./ChatOverlayHosts";
 import { previewEnvironment } from "../../state/preview";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { ChatShortcutCommands } from "./useChatShortcuts";
-import {
-  activateVoice,
-  connectVoiceMicrophone,
-  disconnectVoice,
-  muteVoice,
-  setVoiceOpen,
-} from "../../voice/controller";
 interface RightPanelActionsInput {
   readonly activeThreadRef: ScopedThreadRef | null;
   readonly activeProject: EnvironmentProject | null;
@@ -169,9 +162,6 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     useRightPanelStore.getState().open(activeThreadRef, "pull-requests");
   };
   const addPullRequestsSurfaceStable = useStableCallback(addPullRequestsSurface);
-  const addVoiceSurfaceStable = useStableCallback(() => {
-    if (activeThreadRef) activateVoice();
-  });
   const addDeviceSurface = () => {
     if (!activeThreadRef) return;
     if (!deviceState.onboardingCompleted || deviceState.hostStatus === "disabled") {
@@ -187,8 +177,6 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   };
   const openFileSurfaceStable = useStableCallback(openFileSurface);
   const closePreviewPanel = () => {
-    // Voice keeps every panel open while it is, so closing the panel must end it too.
-    if (useRightPanelStore.getState().voiceOpen) setVoiceOpen(false);
     if (activeThreadRef) {
       if (activeRightPanelSurface?.kind === "preview" && activeRightPanelSurface.resourceId) {
         usePreviewMiniPlayerStore
@@ -223,11 +211,6 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   const togglePreviewPanelStable = useStableCallback(togglePreviewPanel);
   const activateRightPanelSurface = (surface: RightPanelSurface) => {
     if (!activeThreadRef) return;
-    if (surface.kind === "voice") {
-      activateVoice();
-      return;
-    }
-    useRightPanelStore.getState().setVoiceActive(false);
     useRightPanelStore.getState().activateSurface(activeThreadRef, surface.id);
     if (surface.kind === "preview" && surface.resourceId) {
       setActivePreviewTab(activeThreadRef, surface.resourceId);
@@ -359,17 +342,6 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
       if (!event.repeat) closeRightPanelSurface(activeRightPanelSurface);
     },
     "diff.toggle": () => onToggleDiff(),
-    "voice.toggle": ({ event }) => {
-      if (!activeThreadRef) return false;
-      if (!event.repeat) setVoiceOpen(!useRightPanelStore.getState().voiceOpen);
-    },
-    "voice.connect": ({ event }) => {
-      if (!event.repeat) void connectVoiceMicrophone().catch(() => {});
-    },
-    "voice.disconnect": () => disconnectVoice(),
-    "voice.mute": ({ event }) => {
-      if (!event.repeat) muteVoice();
-    },
   } satisfies ChatShortcutCommands;
 
   return {
@@ -380,7 +352,6 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     addFilesSurfaceStable,
     addPullRequestSurfaceStable,
     addPullRequestsSurfaceStable,
-    addVoiceSurfaceStable,
     closePreviewPanelStable,
     copyRightPanelFilePathStable,
     createBrowserSurface,

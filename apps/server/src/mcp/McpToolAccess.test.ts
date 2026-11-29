@@ -517,20 +517,17 @@ it.effect("refuses to build a thread-bound tool that outside clients would be of
 );
 
 // These act on the caller's own thread without naming it, so no outside client has one to act on.
-it.each(["notify_voice", "t3_submit_output"] as const)(
-  "keeps %s hidden from outside clients",
-  (name) => {
-    const tool = ThreadToolkit.tools[name];
-    const parameters: unknown = tool.parametersSchema;
-    expect(
-      Predicate.hasProperty(parameters, "fields") &&
-        Predicate.hasProperty(parameters.fields, "threadId"),
-    ).toBe(false);
-    expect(Context.getOrUndefined(tool.annotations, McpSchema.EnabledWhen)).toBe(
-      McpInvocationContext.hiddenFromOutsideClients,
-    );
-  },
-);
+it.each(["t3_submit_output"] as const)("keeps %s hidden from outside clients", (name) => {
+  const tool = ThreadToolkit.tools[name];
+  const parameters: unknown = tool.parametersSchema;
+  expect(
+    Predicate.hasProperty(parameters, "fields") &&
+      Predicate.hasProperty(parameters.fields, "threadId"),
+  ).toBe(false);
+  expect(Context.getOrUndefined(tool.annotations, McpSchema.EnabledWhen)).toBe(
+    McpInvocationContext.hiddenFromOutsideClients,
+  );
+});
 
 it("registers presentation metadata for every native T3 MCP tool", () => {
   const missing = [...nativeToolNames].filter(
