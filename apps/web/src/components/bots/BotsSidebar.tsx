@@ -10,6 +10,7 @@ import type {
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import {
+  ArrowLeftIcon,
   BotIcon,
   ChevronDownIcon,
   ChevronRightIcon,
@@ -86,9 +87,20 @@ export function BotsSidebar({
 
   return (
     <aside className="flex h-full w-64 shrink-0 flex-col border-r border-border/70 bg-sidebar/60">
-      {/* Discord Favorites-style header: bold title + chevron/quick-create menu */}
-      <div className="flex items-center justify-between px-4 pt-3.5 pb-2">
+      {/* Discord Favorites-style header: back-to-threads + bold title + quick-create menu */}
+      <div className="flex items-center justify-between px-3 pt-3.5 pb-2">
         <div className="flex items-center gap-1">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label={gt("Back to threads")}
+            onClick={() => {
+              void navigate({ to: "/" });
+            }}
+          >
+            <ArrowLeftIcon className="size-4" />
+          </Button>
           <h1 className="text-base font-bold tracking-tight text-foreground">
             <T>Bots</T>
           </h1>

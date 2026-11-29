@@ -1234,6 +1234,7 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
+  const botServiceOption = yield* Effect.serviceOption(BotService.BotService);
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -2520,6 +2521,12 @@ const make = Effect.gen(function* () {
     ),
     requestSecret: Effect.fn("OrchestratorMcpService.requestSecret")(function* (scope, input) {
       const { scope: threadScope, parent } = yield* loadThreadCaller(scope, "request_secret");
+      if (threadScope.thread.botSession === true || parent.thread.lineage.botSession === true) {
+        return yield* failure(
+          "invalid_request",
+          "Persistent bot sessions cannot request or handle secrets directly. Spawn an isolated worker thread or bubble the worker's pending secret card via send_bot_message.",
+        );
+      }
       const threadId = threadScope.thread.threadId;
       const run = ThreadManagementService.latestActiveRun(parent);
       if (
@@ -3344,13 +3351,12 @@ const make = Effect.gen(function* () {
                   );
               }
               const projection = yield* loadThreadRecords(threadId, ["runs"]);
-              const botSvcOpt = yield* Effect.serviceOption(BotService.BotService);
-              if (Option.isSome(botSvcOpt)) {
-                const callerBotSession = yield* botSvcOpt.value
+              if (Option.isSome(botServiceOption)) {
+                const callerBotSession = yield* botServiceOption.value
                   .getSessionByProviderThreadId(scope.thread.threadId)
                   .pipe(Effect.orElseSucceed(() => null));
                 if (callerBotSession !== null) {
-                  yield* botSvcOpt.value
+                  yield* botServiceOption.value
                     .assignThread({
                       threadId,
                       botId: callerBotSession.bot.id,

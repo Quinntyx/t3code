@@ -104,7 +104,7 @@ export function BotForm({
     if (!trimmedName) return;
 
     const parsedLifetime = defaultLifetimeMinutes.trim()
-      ? Math.max(1, Math.min(10_080, Math.round(Number(defaultLifetimeMinutes))))
+      ? Math.max(1, Math.min(1_440, Math.round(Number(defaultLifetimeMinutes))))
       : null;
     const parsedGrace = graceMinutes.trim()
       ? Math.max(0, Math.min(240, Math.round(Number(graceMinutes))))
@@ -451,7 +451,7 @@ export function BotForm({
             id="bot-default-lifetime"
             type="number"
             min={1}
-            max={10080}
+            max={1440}
             value={defaultLifetimeMinutes}
             onChange={(e) => setDefaultLifetimeMinutes(e.target.value)}
             placeholder={gt("Unlimited")}

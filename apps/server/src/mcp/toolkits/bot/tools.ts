@@ -38,10 +38,10 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const SendBotMessageTool = Tool.make("send_bot_message", {
   description:
-    "Send a user-visible message in this bot's DM or a Room. Plain prose output is private monologue and hidden by default. Pass `roomId` to speak in a Room (defaults to the active Room or DM). Attach `actionRef` to render a thread's native secret, email, approval, or question card inline without exposing secrets.",
+    "Send a user-visible message in this bot's DM or a Room. Plain prose output is private monologue and hidden by default. Pass `roomId` to speak in a Room, `null` to DM the user, or omit to reply in the active Room or DM. Attach `actionRef` to render a thread's native secret, email, approval, or question card inline without exposing secrets.",
   parameters: Schema.Struct({
     message: TrimmedNonEmptyString.check(Schema.isMaxLength(BOT_MESSAGE_MAX_CHARS)),
-    roomId: Schema.optional(BotRoomId),
+    roomId: Schema.optional(Schema.NullOr(BotRoomId)),
     threadId: Schema.optional(ThreadId),
     actionRef: Schema.optional(BotMessageActionRef),
   }),

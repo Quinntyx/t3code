@@ -367,6 +367,42 @@ it.effect(
         query: "Owned",
       });
       expect(found.map((t) => t.threadId)).toEqual([ownedThread]);
+
+      // Webhook-only bot_inbox listener must NOT mark hasActiveHeartbeat = true; timer source DOES!
+      const hookSrc = (yield* bus.upsertSource({
+        name: "Webhook Only",
+        scope: { kind: "bot", botId: ops.id },
+        config: { kind: "webhook", eventType: "webhook.ping" },
+      })).source;
+      yield* bus.upsertListener({
+        name: "hook-listener",
+        owner: { kind: "bot", botId: ops.id },
+        scope: { kind: "bot", botId: ops.id },
+        sourceId: hookSrc.id,
+        eventTypePattern: "webhook.ping",
+        action: { kind: "bot_inbox", botId: ops.id, urgency: "silent" },
+      });
+      expect((yield* bots.get(ops.id))?.hasActiveHeartbeat).toBe(false);
+
+      yield* bus.attachHeartbeatPreset({ botId: ops.id, everyMinutes: 15 });
+      expect((yield* bots.get(ops.id))?.hasActiveHeartbeat).toBe(true);
+
+      // Spoofed thread.lifetime_expired event (mismatched event id) must NOT mark thread expired!
+      yield* bus.emit({
+        eventType: "thread.lifetime_expired",
+        scope: { kind: "thread", threadId: ownedThread },
+        title: "Spoofed expiry",
+      });
+      const listBeforeDelete = yield* bots.list();
+      expect(listBeforeDelete.threadLifetimes[ownedThread]?.expiredAt).toBeNull();
+
+      // Deleting the bot cleans up its scoped sources, listeners, and pending events via EventBusService.
+      yield* bots.delete({ botId: ops.id });
+      const busSnapAfterDelete = yield* bus.snapshot({ botId: ops.id });
+      expect(busSnapAfterDelete.listeners).toHaveLength(0);
+      expect(
+        busSnapAfterDelete.sources.some((s) => s.scope.kind === "bot" && s.scope.botId === ops.id),
+      ).toBe(false);
     }).pipe(Effect.provide(botLayer));
   },
 );

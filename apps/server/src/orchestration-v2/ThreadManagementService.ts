@@ -101,6 +101,7 @@ export function withCreationProvenance(
         delegatedFrom: _delegatedFrom,
         initialMessage: _initialMessage,
         workflowRun: _workflowRun,
+        botSession: _botSession,
         ...rest
       } = command;
       return { ...rest, ...provenance };

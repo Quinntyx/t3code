@@ -480,6 +480,7 @@ export const layerWithOptions = (
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
+      const botDatabase = yield* Effect.serviceOption(BotDatabase.BotDatabase);
       const eventSink = yield* EventSink.EventSinkV2;
       const commandOutput = yield* CommandOutputHub.CommandOutputHub;
       const promptSuggestionStore = yield* SubscriptionRef.make<
@@ -2720,11 +2721,10 @@ export const layerWithOptions = (
                     agentFeedbackMode.pipe(
                       Effect.flatMap((agentFeedback) =>
                         Effect.gen(function* () {
-                          const botDbOpt = yield* Effect.serviceOption(BotDatabase.BotDatabase);
                           let nextAppContext = input.appContext;
-                          if (Option.isSome(botDbOpt)) {
+                          if (Option.isSome(botDatabase)) {
                             const botEntries = yield* loadBotAppContextEntries(
-                              botDbOpt.value,
+                              botDatabase.value,
                               input.threadId,
                             );
                             if (botEntries.length > 0) {

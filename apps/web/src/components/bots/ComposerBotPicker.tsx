@@ -1,7 +1,7 @@
 import type { Bot, EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
 import { BotIcon, CheckIcon, ChevronDownIcon } from "lucide-react";
-import { memo, useState } from "react";
+import { memo } from "react";
 
 import { cn } from "../../lib/utils";
 import { useBotForThread, useEnvironmentBots } from "../../state/bots";
@@ -22,33 +22,23 @@ export const ComposerBotPicker = memo(function ComposerBotPicker(props: {
   const gt = useGT();
   const { bots } = useEnvironmentBots(environmentId);
   const { bot: assignedBot } = useBotForThread(environmentId, threadId);
-  const [draftBotId, setDraftBotId] = useState<Bot["id"] | null>(null);
   const assignBotThread = useAtomCommand(serverEnvironment.assignBotThread);
 
-  if (bots.length === 0) return null;
+  if (threadId === null || bots.length === 0) return null;
 
-  const activeBot =
-    threadId !== null
-      ? assignedBot
-      : draftBotId
-        ? (bots.find((candidate) => candidate.id === draftBotId) ?? null)
-        : null;
+  const activeBot = assignedBot;
 
   const handleSelectBot = (bot: Bot | null) => {
-    if (threadId !== null) {
-      void assignBotThread({
-        environmentId,
-        input: {
-          threadId,
-          botId: bot?.id ?? null,
-          ...(bot?.defaultThreadLifetimeMinutes != null
-            ? { lifetimeMinutes: bot.defaultThreadLifetimeMinutes }
-            : {}),
-        },
-      });
-    } else {
-      setDraftBotId(bot?.id ?? null);
-    }
+    void assignBotThread({
+      environmentId,
+      input: {
+        threadId,
+        botId: bot?.id ?? null,
+        ...(bot?.defaultThreadLifetimeMinutes != null
+          ? { lifetimeMinutes: bot.defaultThreadLifetimeMinutes }
+          : {}),
+      },
+    });
     if (bot !== null) {
       onApplyBotModel(bot.modelSelection.instanceId, bot.modelSelection.model);
     }

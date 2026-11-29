@@ -229,6 +229,13 @@ export const onlyInBotSessions = (): boolean => {
   return scope?.thread?.botSession === true;
 };
 
+/** `McpSchema.EnabledWhen` for thread-only tools hidden from persistent Bot sessions (e.g. `request_secret`). */
+export const hiddenFromOutsideClientsAndBotSessions = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope === undefined || (scope.thread !== undefined && scope.thread.botSession !== true);
+};
+
 /** `McpSchema.EnabledWhen` for tools that only serve links, hidden while the beta is off. */
 export const hiddenWhileLinksOff = (): boolean => {
   const fiber = Fiber.getCurrent();

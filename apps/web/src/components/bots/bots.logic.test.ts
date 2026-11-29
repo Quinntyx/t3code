@@ -175,6 +175,16 @@ describe("bots.logic", () => {
     });
     expect(filtered).toHaveLength(1);
     expect(filtered[0]!.rooms[0]!.slug).toBe("ai-stuff");
+
+    const fallback = groupBotsAndRoomsByCategory({
+      categories: [],
+      bots: [makeBot()],
+      rooms,
+      searchQuery: "",
+    });
+    expect(fallback).toHaveLength(2);
+    expect(fallback[0]!.bots).toHaveLength(1);
+    expect(fallback[1]!.rooms).toHaveLength(1);
   });
 
   it("formats thread lifetime and deferred context release countdowns", () => {

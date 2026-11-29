@@ -322,3 +322,198 @@ it.effect(
       expect(yield* bus.hasWebhookSource(EventSourceId.make("evtsrc:missing"))).toBe(false);
     }).pipe(Effect.provide(makeTestLayer())),
 );
+
+it.effect(
+  "defers delivery until executor registration, deduplicates partial retries, and enforces dispatch-time scope/ceiling guards",
+  () =>
+    Effect.gen(function* () {
+      const bus = yield* EventBusService.EventBusService;
+      const sql = yield* BotDatabase.BotDatabase;
+      const botA = BotId.make("bot:a");
+      const botB = BotId.make("bot:b");
+      const threadA = ThreadId.make("thread:owned-a");
+      const threadC = ThreadId.make("thread:owned-c");
+      const foreignThread = ThreadId.make("thread:foreign-z");
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+
+      yield* sql`
+        INSERT INTO bots (bot_id, handle, name, model_selection_json, runtime_mode, created_at, updated_at)
+        VALUES
+          (${botA}, 'bota', 'Bot A', '{"instanceId":"codex","model":"gpt-6.1-sol"}', 'approval-required', ${nowIso}, ${nowIso}),
+          (${botB}, 'botb', 'Bot B', '{"instanceId":"codex","model":"gpt-6.1-sol"}', 'full-access', ${nowIso}, ${nowIso})
+      `;
+      yield* sql`
+        INSERT INTO bot_thread_assignments (thread_id, bot_id, assigned_at)
+        VALUES
+          (${threadA}, ${botA}, ${nowIso}),
+          (${threadC}, ${botA}, ${nowIso})
+      `;
+
+      // Cross-thread bot listener from threadA targeting threadC MUST be rejected!
+      const crossThreadErr = yield* bus
+        .upsertListener({
+          name: "cross-thread",
+          owner: { kind: "bot", botId: botA },
+          scope: { kind: "thread", threadId: threadA },
+          eventTypePattern: "custom.*",
+          action: { kind: "thread_wake", threadId: threadC },
+        })
+        .pipe(Effect.flip);
+      expect(crossThreadErr.message).toContain("different thread");
+
+      // Bot listener targeting an unowned thread MUST be rejected!
+      const unownedThreadErr = yield* bus
+        .upsertListener({
+          name: "unowned-thread",
+          owner: { kind: "bot", botId: botA },
+          scope: { kind: "global" },
+          eventTypePattern: "custom.*",
+          action: { kind: "thread_interrupt", threadId: foreignThread },
+        })
+        .pipe(Effect.flip);
+      expect(unownedThreadErr.message).toContain("owned by that bot");
+
+      // Create two listeners before registering executor: one succeeds immediately, one fails once then succeeds.
+      const l1 = (yield* bus.upsertListener({
+        name: "listener-ok",
+        owner: { kind: "bot", botId: botA },
+        scope: { kind: "bot", botId: botA },
+        eventTypePattern: "startup.*",
+        once: false,
+        action: { kind: "bot_inbox", botId: botA, urgency: "when_idle" },
+        runtimeModeCeiling: "approval-required",
+      })).listener;
+      const l2 = (yield* bus.upsertListener({
+        name: "listener-flaky",
+        owner: { kind: "bot", botId: botA },
+        scope: { kind: "bot", botId: botA },
+        eventTypePattern: "startup.*",
+        once: true,
+        action: { kind: "bot_inbox", botId: botA, urgency: "silent" },
+        runtimeModeCeiling: "approval-required",
+      })).listener;
+
+      // Updating listener with a different owner MUST fail!
+      const ownerChangeErr = yield* bus
+        .upsertListener({
+          id: l1.id,
+          name: "hijack",
+          owner: { kind: "bot", botId: botB },
+          scope: { kind: "bot", botId: botB },
+          eventTypePattern: "startup.*",
+          action: { kind: "bot_inbox", botId: botB, urgency: "silent" },
+        })
+        .pipe(Effect.flip);
+      expect(ownerChangeErr.message).toContain("owner");
+
+      // Emit BEFORE registering executor: event stays pending even if runDueWork runs!
+      const preStartup = (yield* bus.emit({
+        eventType: "startup.check",
+        scope: { kind: "bot", botId: botA },
+        title: "Queued before executor",
+      })).event;
+      expect(preStartup.status).toBe("pending");
+      yield* bus.runDueWork();
+      expect(yield* bus.listUpcomingForScope({ kind: "bot", botId: botA })).toHaveLength(1);
+
+      const calls: Array<string> = [];
+      let flakyAttempts = 0;
+      yield* bus.registerActionExecutor(({ listener }) =>
+        Effect.sync(() => {
+          calls.push(listener.id);
+          if (listener.id === l2.id) {
+            flakyAttempts += 1;
+            return flakyAttempts >= 2;
+          }
+          return true;
+        }),
+      );
+
+      // Concurrent sweeps retry ONLY l2 (never re-firing l1) and deliver l2 strictly once!
+      yield* Effect.all([bus.runDueWork(), bus.runDueWork()], { concurrency: "unbounded" });
+      expect(calls).toEqual([l1.id, l2.id, l2.id]);
+      expect(yield* bus.listUpcomingForScope({ kind: "bot", botId: botA })).toHaveLength(0);
+
+      // Raise botA runtime_mode above l1's ceiling ('approval-required') -> dispatch MUST block execution!
+      yield* sql`UPDATE bots SET runtime_mode = 'full-access' WHERE bot_id = ${botA}`;
+      const callsBeforeEscalation = calls.length;
+      yield* bus.emit({
+        eventType: "startup.after-escalation",
+        scope: { kind: "bot", botId: botA },
+        title: "Blocked by ceiling",
+      });
+      expect(calls.length).toBe(callsBeforeEscalation);
+
+      // Signed webhook + maxDeliveryAgeMinutes + payload method/body preservation.
+      const signed = yield* bus.upsertSource({
+        name: "Signed Hook",
+        scope: { kind: "bot", botId: botB },
+        config: {
+          kind: "webhook",
+          eventType: "webhook.signed",
+          maxDeliveryAgeMinutes: 5,
+          signature: { header: "x-hub-signature-256", prefix: "sha256=", encoding: "hex" },
+        },
+        webhookSigningSecret: "top-secret-key",
+      });
+      expect(signed.webhookSigningSecret).toBe("top-secret-key");
+      const token = tokenFromWebhookUrl(signed.webhookUrl);
+      const rawBody = new TextEncoder().encode('{"method":"SPOOF","body":"SPOOF","ok":true}');
+
+      // Missing signature -> 401
+      const noSig = yield* bus.handleWebhook({
+        sourceId: signed.source.id,
+        token,
+        method: "POST",
+        headers: {},
+        rawBody,
+      });
+      expect(noSig.ok).toBe(false);
+      if (!noSig.ok) expect(noSig.status).toBe(401);
+
+      // Stale relayReceivedAt (>5m) with valid signature -> 410
+      const oldReceivedAt = DateTime.formatIso(
+        DateTime.subtractDuration(yield* DateTime.now, Duration.minutes(10)),
+      );
+      const { createHmac } = yield* Effect.promise(() => import("node:crypto"));
+      const validSig = `sha256=${createHmac("sha256", "top-secret-key").update(rawBody).digest("hex")}`;
+      const stale = yield* bus.handleWebhook({
+        sourceId: signed.source.id,
+        token,
+        method: "POST",
+        headers: { "x-hub-signature-256": validSig },
+        rawBody,
+        relayReceivedAt: oldReceivedAt,
+      });
+      expect(stale.ok).toBe(false);
+      if (!stale.ok) expect(stale.status).toBe(410);
+
+      // Fresh valid signature -> 202 and payload preserves real method + body!
+      const capturedPayloads: Array<Record<string, unknown>> = [];
+      yield* bus.upsertListener({
+        name: "signed-listener",
+        owner: { kind: "bot", botId: botB },
+        scope: { kind: "bot", botId: botB },
+        sourceId: signed.source.id,
+        eventTypePattern: "webhook.signed",
+        action: { kind: "bot_inbox", botId: botB, urgency: "silent" },
+      });
+      yield* bus.registerActionExecutor(({ event }) =>
+        Effect.sync(() => {
+          capturedPayloads.push(event.payload);
+          return true;
+        }),
+      );
+      const fresh = yield* bus.handleWebhook({
+        sourceId: signed.source.id,
+        token,
+        method: "POST",
+        headers: { "x-hub-signature-256": validSig },
+        rawBody,
+        relayReceivedAt: DateTime.formatIso(yield* DateTime.now),
+      });
+      expect(fresh.ok).toBe(true);
+      expect(capturedPayloads[0]?.method).toBe("POST");
+      expect(capturedPayloads[0]?.body).toEqual({ method: "SPOOF", body: "SPOOF", ok: true });
+    }).pipe(Effect.provide(makeTestLayer())),
+);

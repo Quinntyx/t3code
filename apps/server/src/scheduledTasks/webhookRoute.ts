@@ -108,6 +108,7 @@ export const layer = HttpApiBuilder.group(
           method: request.method,
           rawBody: body.value,
           headers,
+          ...(relayReceivedAt ? { relayReceivedAt } : {}),
         });
         return outcome.ok
           ? json(

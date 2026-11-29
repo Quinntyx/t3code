@@ -274,6 +274,15 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
     ON event_listeners(scope_kind, scope_id) WHERE enabled = 1
   `;
 
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS event_deliveries (
+      event_id TEXT NOT NULL REFERENCES event_stream(event_id) ON DELETE CASCADE,
+      listener_id TEXT NOT NULL REFERENCES event_listeners(listener_id) ON DELETE CASCADE,
+      delivered_at TEXT NOT NULL,
+      PRIMARY KEY (event_id, listener_id)
+    )
+  `;
+
   // Seed default Discord-style categories once when empty.
   const existingCategories = yield* sql<{ readonly count: number }>`
     SELECT COUNT(*) AS count FROM bot_categories

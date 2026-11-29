@@ -394,6 +394,7 @@ export class BotService extends Context.Service<
     readonly recordBotMessage: (input: {
       readonly botId: BotId;
       readonly roomId?: BotRoomId | null;
+      readonly botThreadId?: ThreadId | null;
       readonly text: string;
       readonly runId?: RunId | null;
       readonly threadId?: ThreadId | null;
@@ -402,6 +403,7 @@ export class BotService extends Context.Service<
     readonly recordThreadDispatch: (input: {
       readonly botId: BotId;
       readonly roomId?: BotRoomId | null;
+      readonly botThreadId?: ThreadId | null;
       readonly threadId: ThreadId;
       readonly title: string;
       readonly releaseContext: boolean;
@@ -454,6 +456,9 @@ export const layer = Layer.effect(
       readonly roomId: BotRoomId | null;
     }>(32);
     const activeRuns = yield* Ref.make<ReadonlyMap<RunId, ActiveBotRunMeta>>(new Map());
+    const pendingSessionDispatches = yield* Ref.make<ReadonlyMap<ThreadId, ActiveBotRunMeta>>(
+      new Map(),
+    );
 
     const nowDateTime = DateTime.now;
     const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
@@ -553,62 +558,66 @@ export const layer = Layer.effect(
     });
 
     const loadBotMetrics = Effect.fn("BotService.loadBotMetrics")(function* () {
-      const [silentRows, threadRows, unreadDmRows, listenerRows, activeRunMap] = yield* Effect.all([
-        sql<{ readonly bot_id: string; readonly count: number }>`
-          SELECT bot_id, COUNT(*) AS count
-          FROM bot_inbox_events
-          WHERE digested_at IS NULL
-          GROUP BY bot_id
-        `.pipe(
-          Effect.orElseSucceed(
-            () => [] as ReadonlyArray<{ readonly bot_id: string; readonly count: number }>,
+      const [silentRows, threadRows, unreadDmRows, listenerRows, activeRunMap, pendingRunMap] =
+        yield* Effect.all([
+          sql<{ readonly bot_id: string; readonly count: number }>`
+            SELECT bot_id, COUNT(*) AS count
+            FROM bot_inbox_events
+            WHERE digested_at IS NULL
+            GROUP BY bot_id
+          `.pipe(
+            Effect.orElseSucceed(
+              () => [] as ReadonlyArray<{ readonly bot_id: string; readonly count: number }>,
+            ),
           ),
-        ),
-        sql<{ readonly bot_id: string; readonly count: number }>`
-          SELECT bot_id, COUNT(*) AS count
-          FROM bot_thread_assignments
-          WHERE settled_at IS NULL
-          GROUP BY bot_id
-        `.pipe(
-          Effect.orElseSucceed(
-            () => [] as ReadonlyArray<{ readonly bot_id: string; readonly count: number }>,
+          sql<{ readonly bot_id: string; readonly count: number }>`
+            SELECT bot_id, COUNT(*) AS count
+            FROM bot_thread_assignments
+            WHERE settled_at IS NULL
+            GROUP BY bot_id
+          `.pipe(
+            Effect.orElseSucceed(
+              () => [] as ReadonlyArray<{ readonly bot_id: string; readonly count: number }>,
+            ),
           ),
-        ),
-        sql<{ readonly bot_id: string; readonly count: number }>`
-          SELECT m.bot_id, COUNT(*) AS count
-          FROM bot_messages m
-          JOIN bots b ON b.bot_id = m.bot_id
-          WHERE m.room_id IS NULL
-            AND m.visibility = 'visible'
-            AND m.role != 'user'
-            AND (b.last_read_at IS NULL OR m.created_at > b.last_read_at)
-          GROUP BY m.bot_id
-        `.pipe(
-          Effect.orElseSucceed(
-            () => [] as ReadonlyArray<{ readonly bot_id: string; readonly count: number }>,
+          sql<{ readonly bot_id: string; readonly count: number }>`
+            SELECT m.bot_id, COUNT(*) AS count
+            FROM bot_messages m
+            JOIN bots b ON b.bot_id = m.bot_id
+            WHERE m.room_id IS NULL
+              AND m.visibility = 'visible'
+              AND m.role != 'user'
+              AND (b.last_read_at IS NULL OR m.created_at > b.last_read_at)
+            GROUP BY m.bot_id
+          `.pipe(
+            Effect.orElseSucceed(
+              () => [] as ReadonlyArray<{ readonly bot_id: string; readonly count: number }>,
+            ),
           ),
-        ),
-        sql<{
-          readonly owner_id: string;
-          readonly action_kind: string;
-          readonly source_enabled: number | null;
-        }>`
-          SELECT l.owner_id, l.action_kind, s.enabled AS source_enabled
-          FROM event_listeners l
-          LEFT JOIN event_sources s ON s.source_id = l.source_id
-          WHERE l.enabled = 1 AND l.owner_kind = 'bot'
-        `.pipe(
-          Effect.orElseSucceed(
-            () =>
-              [] as ReadonlyArray<{
-                readonly owner_id: string;
-                readonly action_kind: string;
-                readonly source_enabled: number | null;
-              }>,
+          sql<{
+            readonly owner_id: string;
+            readonly action_kind: string;
+            readonly source_kind: string | null;
+            readonly source_enabled: number | null;
+          }>`
+            SELECT l.owner_id, l.action_kind, s.kind AS source_kind, s.enabled AS source_enabled
+            FROM event_listeners l
+            LEFT JOIN event_sources s ON s.source_id = l.source_id
+            WHERE l.enabled = 1 AND l.owner_kind = 'bot'
+          `.pipe(
+            Effect.orElseSucceed(
+              () =>
+                [] as ReadonlyArray<{
+                  readonly owner_id: string;
+                  readonly action_kind: string;
+                  readonly source_kind: string | null;
+                  readonly source_enabled: number | null;
+                }>,
+            ),
           ),
-        ),
-        Ref.get(activeRuns),
-      ]);
+          Ref.get(activeRuns),
+          Ref.get(pendingSessionDispatches),
+        ]);
 
       const pendingSilent = new Map(silentRows.map((r) => [r.bot_id, Number(r.count)]));
       const activeThreads = new Map(threadRows.map((r) => [r.bot_id, Number(r.count)]));
@@ -618,11 +627,18 @@ export const layer = Layer.effect(
       for (const l of listenerRows) {
         if (l.source_enabled === 0) continue;
         if (l.action_kind === "bot_dream") activeDreamBots.add(l.owner_id);
-        if (l.action_kind === "bot_inbox" && l.source_enabled === 1) {
+        if (
+          l.action_kind === "bot_inbox" &&
+          l.source_enabled === 1 &&
+          (l.source_kind === "timer_interval" || l.source_kind === "timer_fixed_time")
+        ) {
           activeHeartbeatBots.add(l.owner_id);
         }
       }
       const workingBots = new Set<string>();
+      for (const meta of pendingRunMap.values()) {
+        workingBots.add(meta.botId);
+      }
       for (const meta of activeRunMap.values()) {
         workingBots.add(meta.botId);
       }
@@ -1011,15 +1027,12 @@ export const layer = Layer.effect(
     const deleteBot: BotService["Service"]["delete"] = Effect.fn("BotService.delete")(function* (
       input,
     ) {
-      yield* sql
-        .withTransaction(
-          Effect.gen(function* () {
-            yield* sql`DELETE FROM event_listeners WHERE owner_kind = 'bot' AND owner_id = ${input.botId}`;
-            yield* sql`DELETE FROM event_sources WHERE scope_kind = 'bot' AND scope_id = ${input.botId}`;
-            yield* sql`DELETE FROM bots WHERE bot_id = ${input.botId}`;
-          }),
-        )
-        .pipe(Effect.mapError(mapUnknownBotError("Could not delete bot.", input.botId)));
+      yield* eventBus
+        .cleanupScope({ kind: "bot", botId: input.botId })
+        .pipe(Effect.mapError(mapUnknownBotError("Could not clean up bot events.", input.botId)));
+      yield* sql`DELETE FROM bots WHERE bot_id = ${input.botId}`.pipe(
+        Effect.mapError(mapUnknownBotError("Could not delete bot.", input.botId)),
+      );
       yield* notifyListChanged;
       yield* notifyMessagesChanged({ botId: input.botId, roomId: null });
       return { botId: input.botId };
@@ -1151,15 +1164,12 @@ export const layer = Layer.effect(
 
     const deleteRoom: BotService["Service"]["deleteRoom"] = Effect.fn("BotService.deleteRoom")(
       function* (input) {
-        yield* sql
-          .withTransaction(
-            Effect.gen(function* () {
-              yield* sql`DELETE FROM event_listeners WHERE scope_kind = 'channel' AND scope_id = ${input.roomId}`;
-              yield* sql`DELETE FROM event_sources WHERE scope_kind = 'channel' AND scope_id = ${input.roomId}`;
-              yield* sql`DELETE FROM bot_rooms WHERE room_id = ${input.roomId}`;
-            }),
-          )
-          .pipe(Effect.mapError(mapUnknownBotError("Could not delete bot room.")));
+        yield* eventBus
+          .cleanupScope({ kind: "channel", roomId: input.roomId })
+          .pipe(Effect.mapError(mapUnknownBotError("Could not clean up room events.")));
+        yield* sql`DELETE FROM bot_rooms WHERE room_id = ${input.roomId}`.pipe(
+          Effect.mapError(mapUnknownBotError("Could not delete bot room.")),
+        );
         yield* notifyListChanged;
         yield* notifyMessagesChanged({ botId: null, roomId: input.roomId });
         return { roomId: input.roomId };
@@ -1206,6 +1216,18 @@ export const layer = Layer.effect(
         for (const [runId, meta] of next) {
           if (meta.botId === input.botId) {
             next.set(runId, { ...meta, durableSideEffectCount: meta.durableSideEffectCount + 1 });
+          }
+        }
+        return next;
+      });
+      yield* Ref.update(pendingSessionDispatches, (map) => {
+        const next = new Map(map);
+        for (const [threadId, meta] of next) {
+          if (meta.botId === input.botId) {
+            next.set(threadId, {
+              ...meta,
+              durableSideEffectCount: meta.durableSideEffectCount + 1,
+            });
           }
         }
         return next;
@@ -1977,6 +1999,22 @@ export const layer = Layer.effect(
       const shouldFreshContext =
         input.mode !== "steer" && Number.isFinite(releaseAfterMs) && nowMs >= releaseAfterMs;
 
+      const deliveredEventIds = pendingEvents.map((e) => e.id);
+      const pendingMeta: ActiveBotRunMeta = {
+        botId: bot.id,
+        botThreadId: session.threadId,
+        roomId: input.roomId,
+        trigger: input.trigger,
+        deliveredEventIds,
+        sentBotMessageCount: 0,
+        durableSideEffectCount: 0,
+      };
+      yield* Ref.update(pendingSessionDispatches, (map) => {
+        const next = new Map(map);
+        next.set(session.threadId, pendingMeta);
+        return next;
+      });
+
       const candidates = yield* selectCandidatesForBot(bot, session.projectId, input.modelOverride);
       let sendResult: ThreadManagementService.ThreadManagementSendResult | null = null;
       let lastError: unknown = null;
@@ -2008,6 +2046,11 @@ export const layer = Layer.effect(
       }
 
       if (sendResult === null) {
+        yield* Ref.update(pendingSessionDispatches, (map) => {
+          const next = new Map(map);
+          next.delete(session.threadId);
+          return next;
+        });
         return yield* botError("Could not start bot turn with primary or fallback models.", {
           botId: bot.id,
           cause: lastError,
@@ -2033,7 +2076,6 @@ export const layer = Layer.effect(
         }
       }
 
-      const deliveredEventIds = pendingEvents.map((e) => e.id);
       if (deliveredEventIds.length > 0) {
         yield* sql`
           UPDATE bot_inbox_events
@@ -2042,38 +2084,43 @@ export const layer = Layer.effect(
         `.pipe(Effect.ignore);
       }
 
-      yield* Ref.update(activeRuns, (map) => {
+      const promotedMeta = yield* Ref.modify(pendingSessionDispatches, (map) => {
+        const found = map.get(session.threadId);
+        if (found === undefined) return [null, map] as const;
         const next = new Map(map);
-        const existingMeta = next.get(sendResult.run.id);
-        if (existingMeta !== undefined) {
-          next.set(sendResult.run.id, {
-            ...existingMeta,
-            trigger:
-              existingMeta.trigger === "user_message" ||
-              input.trigger === "user_message" ||
-              existingMeta.trigger === "room_mention" ||
-              input.trigger === "room_mention"
-                ? input.roomId !== null
-                  ? "room_mention"
-                  : "user_message"
-                : input.trigger,
-            deliveredEventIds: Array.from(
-              new Set([...existingMeta.deliveredEventIds, ...deliveredEventIds]),
-            ),
-          });
-        } else {
-          next.set(sendResult.run.id, {
-            botId: bot.id,
-            botThreadId: session.threadId,
-            roomId: input.roomId,
-            trigger: input.trigger,
-            deliveredEventIds,
-            sentBotMessageCount: 0,
-            durableSideEffectCount: 0,
-          });
-        }
-        return next;
+        next.delete(session.threadId);
+        return [found, next] as const;
       });
+      if (promotedMeta !== null) {
+        yield* Ref.update(activeRuns, (map) => {
+          const next = new Map(map);
+          const existingMeta = next.get(sendResult.run.id);
+          if (existingMeta !== undefined) {
+            next.set(sendResult.run.id, {
+              ...existingMeta,
+              trigger:
+                existingMeta.trigger === "user_message" ||
+                promotedMeta.trigger === "user_message" ||
+                existingMeta.trigger === "room_mention" ||
+                promotedMeta.trigger === "room_mention"
+                  ? input.roomId !== null
+                    ? "room_mention"
+                    : "user_message"
+                  : promotedMeta.trigger,
+              deliveredEventIds: Array.from(
+                new Set([...existingMeta.deliveredEventIds, ...promotedMeta.deliveredEventIds]),
+              ),
+              sentBotMessageCount:
+                existingMeta.sentBotMessageCount + promotedMeta.sentBotMessageCount,
+              durableSideEffectCount:
+                existingMeta.durableSideEffectCount + promotedMeta.durableSideEffectCount,
+            });
+          } else {
+            next.set(sendResult.run.id, promotedMeta);
+          }
+          return next;
+        });
+      }
       yield* notifyListChanged;
 
       return { botThreadId: session.threadId, runId: sendResult.run.id };
@@ -2199,31 +2246,44 @@ export const layer = Layer.effect(
         const records = yield* threadManagement
           .getThreadRecords(ref.threadId, ["turnItems", "runtimeRequests"])
           .pipe(Effect.orElseSucceed(() => null));
-        if (records !== null) {
-          const exists =
-            ref.kind === "secret_request"
+        if (records === null) {
+          return yield* botError("Could not load target thread records to validate actionRef.", {
+            botId: input.botId,
+          });
+        }
+        const exists =
+          ref.kind === "secret_request"
+            ? records.turnItems.some(
+                (item) =>
+                  item.id === ref.itemId &&
+                  item.type === "secret_request" &&
+                  item.secretStatus === "pending",
+              )
+            : ref.kind === "email_request"
               ? records.turnItems.some(
                   (item) =>
                     item.id === ref.itemId &&
-                    item.type === "secret_request" &&
-                    item.secretStatus === "pending",
+                    item.type === "email_request" &&
+                    (item.emailStatus === "pending" || item.status === "waiting"),
                 )
-              : ref.kind === "email_request"
-                ? records.turnItems.some(
-                    (item) =>
-                      item.id === ref.itemId &&
-                      item.type === "email_request" &&
-                      (item.emailStatus === "pending" || item.status === "waiting"),
+              : ref.kind === "question"
+                ? records.runtimeRequests.some(
+                    (req) =>
+                      req.id === ref.itemId &&
+                      req.status === "pending" &&
+                      req.kind === "user_input",
                   )
                 : records.runtimeRequests.some(
-                    (req) => req.id === ref.itemId && req.status === "pending",
+                    (req) =>
+                      req.id === ref.itemId &&
+                      req.status === "pending" &&
+                      req.kind !== "user_input",
                   );
-          if (!exists) {
-            return yield* botError(
-              "actionRef must reference an active pending request on the owned thread.",
-              { botId: input.botId },
-            );
-          }
+        if (!exists) {
+          return yield* botError(
+            "actionRef must reference an active pending request on the owned thread.",
+            { botId: input.botId },
+          );
         }
       }
 
@@ -2247,10 +2307,16 @@ export const layer = Layer.effect(
         actionRef: input.actionRef ?? null,
       });
 
+      const matchesRunMeta = (runId: RunId | null, meta: ActiveBotRunMeta) => {
+        if (meta.botId !== input.botId) return false;
+        if (input.runId) return runId === input.runId;
+        if (input.botThreadId) return meta.botThreadId === input.botThreadId;
+        return meta.roomId === roomId;
+      };
       yield* Ref.update(activeRuns, (map) => {
         const next = new Map(map);
         for (const [runId, meta] of next) {
-          if (meta.botId === input.botId && (!input.runId || runId === input.runId)) {
+          if (matchesRunMeta(runId, meta)) {
             next.set(runId, {
               ...meta,
               sentBotMessageCount: meta.sentBotMessageCount + 1,
@@ -2260,26 +2326,43 @@ export const layer = Layer.effect(
         }
         return next;
       });
+      yield* Ref.update(pendingSessionDispatches, (map) => {
+        const next = new Map(map);
+        for (const [threadId, meta] of next) {
+          if (matchesRunMeta(null, meta)) {
+            next.set(threadId, {
+              ...meta,
+              sentBotMessageCount: meta.sentBotMessageCount + 1,
+              durableSideEffectCount: meta.durableSideEffectCount + 1,
+            });
+          }
+        }
+        return next;
+      });
 
-      // Bot-to-bot @mentions inside a room (strictly capped at BOT_MAX_MENTION_HOPS = 3!).
+      // Bot-to-bot @mentions inside a room (strictly capped atomically at BOT_MAX_MENTION_HOPS = 3).
       if (roomId !== null) {
-        const roomRow = yield* getRoomRow(roomId);
-        if (roomRow !== null && roomRow.mention_hop_count < BOT_MAX_MENTION_HOPS) {
-          const activeBots = yield* sql<{ readonly bot_id: string; readonly handle: string }>`
-            SELECT bot_id, handle FROM bots WHERE archived = 0 AND bot_id != ${input.botId}
+        const activeBots = yield* sql<{ readonly bot_id: string; readonly handle: string }>`
+          SELECT bot_id, handle FROM bots WHERE archived = 0 AND bot_id != ${input.botId}
+        `.pipe(
+          Effect.orElseSucceed(
+            () => [] as ReadonlyArray<{ readonly bot_id: string; readonly handle: string }>,
+          ),
+        );
+        const byHandle = new Map(
+          activeBots.map((b) => [b.handle.toLowerCase(), BotId.make(b.bot_id)]),
+        );
+        const mentionedHandles = parseBotMentions(input.text, new Set(byHandle.keys()));
+        if (mentionedHandles.length > 0) {
+          const claimed = yield* sql<{ readonly mention_hop_count: number }>`
+            UPDATE bot_rooms
+            SET mention_hop_count = mention_hop_count + 1
+            WHERE room_id = ${roomId} AND mention_hop_count < ${BOT_MAX_MENTION_HOPS}
+            RETURNING mention_hop_count
           `.pipe(
-            Effect.orElseSucceed(
-              () => [] as ReadonlyArray<{ readonly bot_id: string; readonly handle: string }>,
-            ),
+            Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly mention_hop_count: number }>),
           );
-          const byHandle = new Map(
-            activeBots.map((b) => [b.handle.toLowerCase(), BotId.make(b.bot_id)]),
-          );
-          const mentionedHandles = parseBotMentions(input.text, new Set(byHandle.keys()));
-          if (mentionedHandles.length > 0) {
-            yield* sql`
-              UPDATE bot_rooms SET mention_hop_count = mention_hop_count + 1 WHERE room_id = ${roomId}
-            `.pipe(Effect.ignore);
+          if (claimed.length > 0) {
             for (const handle of mentionedHandles) {
               const peerId = byHandle.get(handle);
               if (peerId !== undefined) {
@@ -2343,11 +2426,29 @@ export const layer = Layer.effect(
         threadId: input.threadId,
       });
 
+      const matchesDispatchRunMeta = (runId: RunId | null, meta: ActiveBotRunMeta) => {
+        if (meta.botId !== input.botId) return false;
+        if (input.runId) return runId === input.runId;
+        if (input.botThreadId) return meta.botThreadId === input.botThreadId;
+        return meta.roomId === roomId;
+      };
       yield* Ref.update(activeRuns, (map) => {
         const next = new Map(map);
         for (const [runId, meta] of next) {
-          if (meta.botId === input.botId) {
+          if (matchesDispatchRunMeta(runId, meta)) {
             next.set(runId, { ...meta, durableSideEffectCount: meta.durableSideEffectCount + 1 });
+          }
+        }
+        return next;
+      });
+      yield* Ref.update(pendingSessionDispatches, (map) => {
+        const next = new Map(map);
+        for (const [threadId, meta] of next) {
+          if (matchesDispatchRunMeta(null, meta)) {
+            next.set(threadId, {
+              ...meta,
+              durableSideEffectCount: meta.durableSideEffectCount + 1,
+            });
           }
         }
         return next;
@@ -2874,13 +2975,23 @@ export const layer = Layer.effect(
       threadId: ThreadId,
       status: string,
     ) {
-      const meta = (yield* Ref.get(activeRuns)).get(runId);
-      if (meta === undefined) return;
-      yield* Ref.update(activeRuns, (map) => {
+      let meta = yield* Ref.modify(activeRuns, (map) => {
+        const found = map.get(runId);
+        if (found === undefined) return [undefined, map] as const;
         const next = new Map(map);
         next.delete(runId);
-        return next;
+        return [found, next] as const;
       });
+      if (meta === undefined) {
+        meta = yield* Ref.modify(pendingSessionDispatches, (map) => {
+          const found = map.get(threadId);
+          if (found === undefined) return [undefined, map] as const;
+          const next = new Map(map);
+          next.delete(threadId);
+          return [found, next] as const;
+        });
+      }
+      if (meta === undefined) return;
       yield* notifyListChanged;
 
       const now = yield* nowIso;
@@ -2964,7 +3075,20 @@ export const layer = Layer.effect(
       `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly room_id: string | null }>));
       if (urgentRows[0] !== undefined) {
         const nextRoomId = urgentRows[0].room_id ? BotRoomId.make(urgentRows[0].room_id) : null;
-        const stillBusy = yield* isBotSessionBusy(threadId);
+        const targetSessionThreadId =
+          nextRoomId === null
+            ? yield* getBotRow(meta.botId).pipe(
+                Effect.map((row) => (row?.dm_thread_id ? ThreadId.make(row.dm_thread_id) : null)),
+                Effect.orElseSucceed(() => null),
+              )
+            : yield* sql<{ readonly provider_thread_id: string }>`
+                SELECT provider_thread_id FROM bot_room_sessions
+                WHERE bot_id = ${meta.botId} AND room_id = ${nextRoomId}
+              `.pipe(
+                Effect.map((rs) => (rs[0] ? ThreadId.make(rs[0].provider_thread_id) : null)),
+                Effect.orElseSucceed(() => null),
+              );
+        const stillBusy = yield* isBotSessionBusy(targetSessionThreadId);
         if (!stillBusy) {
           yield* dispatchBotTurn({
             botId: meta.botId,
@@ -3093,7 +3217,11 @@ export const layer = Layer.effect(
           return;
         }
         const activeMeta = (yield* Ref.get(activeRuns)).get(event.payload.id);
-        if (activeMeta !== undefined) {
+        const pendingMeta =
+          activeMeta === undefined
+            ? (yield* Ref.get(pendingSessionDispatches)).get(event.threadId)
+            : undefined;
+        if (activeMeta !== undefined || pendingMeta !== undefined) {
           yield* handleTerminalBotRun(event.payload.id, event.threadId, status);
           return;
         }
@@ -3244,26 +3372,32 @@ export const layer = Layer.effect(
             typeof event.payload.body === "string"
               ? event.payload.body
               : safeJsonPreview(event.payload, 4_000);
-          yield* pushEvent({
+          const resolvedRoomId =
+            action.roomId !== undefined
+              ? action.roomId
+              : event.scope.kind === "channel"
+                ? event.scope.roomId
+                : null;
+          const pushed = yield* pushEvent({
             botId: action.botId,
-            roomId: action.roomId ?? null,
+            roomId: resolvedRoomId,
             source: origin,
             urgency: action.urgency,
             title: event.title,
             body: action.promptPrefix ? `${action.promptPrefix}\n\n${body}` : body,
             eventStreamId: event.id,
             ...(action.modelOverride === undefined ? {} : { modelOverride: action.modelOverride }),
-          }).pipe(Effect.ignore);
-          return true;
+          }).pipe(Effect.result);
+          return pushed._tag === "Success";
         }
 
         if (action.kind === "bot_dream") {
-          yield* reflectNow({ botId: action.botId }).pipe(Effect.ignore);
-          return true;
+          const reflected = yield* reflectNow({ botId: action.botId }).pipe(Effect.result);
+          return reflected._tag === "Success";
         }
 
         if (action.kind === "bot_spawn_thread") {
-          if (threadLaunchOption._tag === "None") return true;
+          if (threadLaunchOption._tag === "None") return false;
           const bot = yield* get(action.botId).pipe(Effect.orElseSucceed(() => null));
           if (bot === null || bot.archived) return true;
           const originRoom = action.originRoomId
@@ -3276,27 +3410,12 @@ export const layer = Layer.effect(
               Effect.map((s) => s.projectId),
               Effect.orElseSucceed(() => null),
             ));
-          if (projectId === null) return true;
+          if (projectId === null) return false;
           const uuid = yield* random.uuidV4();
           const lifetimeMinutes =
             action.lifetimeMinutes !== undefined
               ? action.lifetimeMinutes
               : bot.defaultThreadLifetimeMinutes;
-          const nowDt = yield* nowDateTime;
-          const expiresAt =
-            lifetimeMinutes !== null
-              ? DateTime.formatIso(DateTime.addDuration(nowDt, Duration.minutes(lifetimeMinutes)))
-              : null;
-          const workerContext = buildWorkerThreadBotContext({
-            botId: bot.id,
-            botName: bot.name,
-            botHandle: bot.handle,
-            originRoom: originRoom
-              ? { id: originRoom.id, slug: originRoom.slug, name: originRoom.name }
-              : null,
-            lifetimeMinutes,
-            expiresAt,
-          });
           const payloadPreview = safeJsonPreview(event.payload, 2_000);
           const launched = yield* threadLaunchOption.value
             .launch({
@@ -3307,24 +3426,34 @@ export const layer = Layer.effect(
               runtimeMode: action.runtimeMode,
               interactionMode: "default",
               workspaceStrategy: { type: "root" },
-              initialMessage: {
-                messageId: MessageId.make(`evt-spawn-msg:${uuid}`),
-                text: `${workerContext}\n\n${action.promptTemplate}\n\n<trigger_event type="${event.eventType}" title="${event.title}">\n${payloadPreview}\n</trigger_event>`,
-                attachments: [],
-              },
               createdBy: "system",
               creationSource: "server",
             })
             .pipe(Effect.result);
-          if (launched._tag === "Success") {
-            yield* assignThread({
+          if (launched._tag === "Failure") return false;
+
+          const assigned = yield* assignThread({
+            threadId: launched.success.threadId,
+            botId: bot.id,
+            originRoomId: action.originRoomId ?? null,
+            lifetimeMinutes,
+          }).pipe(Effect.result);
+          if (assigned._tag === "Failure") return false;
+
+          const sent = yield* threadManagement
+            .sendToThread({
+              projectId,
+              commandId: CommandId.make(`evt-spawn-send:${uuid}`),
               threadId: launched.success.threadId,
-              botId: bot.id,
-              originRoomId: action.originRoomId ?? null,
-              lifetimeMinutes,
-            }).pipe(Effect.ignore);
-          }
-          return true;
+              messageId: MessageId.make(`evt-spawn-msg:${uuid}`),
+              text: `${action.promptTemplate}\n\n<trigger_event type="${event.eventType}" title="${event.title}">\n${payloadPreview}\n</trigger_event>`,
+              attachments: [],
+              mode: "auto",
+              createdBy: "system",
+              creationSource: "server",
+            })
+            .pipe(Effect.result);
+          return sent._tag === "Success";
         }
 
         if (action.kind === "thread_wake") {
@@ -3336,7 +3465,7 @@ export const layer = Layer.effect(
           const text = action.promptTemplate
             ? `${action.promptTemplate}\n\n<event type="${event.eventType}" title="${event.title}">\n${payloadPreview}\n</event>`
             : `<event type="${event.eventType}" title="${event.title}">\n${payloadPreview}\n</event>`;
-          yield* threadManagement
+          const sent = yield* threadManagement
             .sendToThread({
               projectId: shell.projectId,
               commandId: CommandId.make(yield* makeId("evt-wake")),
@@ -3348,8 +3477,8 @@ export const layer = Layer.effect(
               createdBy: "system",
               creationSource: "server",
             })
-            .pipe(Effect.ignore);
-          return true;
+            .pipe(Effect.result);
+          return sent._tag === "Success";
         }
 
         // action.kind === "thread_interrupt" (including thread.lifetime_expired!).
@@ -3359,6 +3488,50 @@ export const layer = Layer.effect(
         if (shell === null || shell.deletedAt !== null || shell.settledAt !== null) {
           return true;
         }
+        if (event.eventType === "thread.lifetime_expired") {
+          const assignment = yield* getAssignmentRow(action.threadId).pipe(
+            Effect.orElseSucceed(() => null),
+          );
+          if (
+            assignment === null ||
+            assignment.settled_at !== null ||
+            assignment.lifetime_event_id !== event.id
+          ) {
+            // Ignore stale or spoofed lifetime expiry events that do not match the active deadline event.
+            return true;
+          }
+          if (shell.activeRunId !== null) {
+            const interrupted = yield* threadManagement
+              .dispatch({
+                type: "run.interrupt",
+                commandId: CommandId.make(yield* makeId("evt-interrupt")),
+                threadId: action.threadId,
+                runId: shell.activeRunId,
+                reason: action.reason ?? `Interrupted by event ${event.eventType}`,
+              })
+              .pipe(Effect.result);
+            if (interrupted._tag === "Failure") {
+              return false;
+            }
+          }
+          const now = yield* nowIso;
+          yield* sql`
+            UPDATE bot_thread_assignments SET expired_at = ${now} WHERE thread_id = ${action.threadId}
+          `.pipe(Effect.ignore);
+          yield* notifyListChanged;
+          yield* pushEvent({
+            botId: BotId.make(assignment.bot_id),
+            roomId: assignment.origin_room_id ? BotRoomId.make(assignment.origin_room_id) : null,
+            source: "thread_lifecycle",
+            urgency: "when_idle",
+            threadId: action.threadId,
+            projectId: shell.projectId,
+            title: `Lifetime expired (${assignment.lifetime_minutes ?? "?"}m): "${shell.title}"`,
+            body: `This thread hit its real-world time limit (${assignment.lifetime_minutes ?? "?"}m) while still unsettled and was stopped. Inspect with t3_thread_read and decide whether to extend (bot_extend_thread_lifetime), spawn a stronger model to continue, or settle it.`,
+          }).pipe(Effect.ignore);
+          return true;
+        }
+
         if (shell.activeRunId !== null) {
           const interrupted = yield* threadManagement
             .dispatch({
@@ -3370,30 +3543,7 @@ export const layer = Layer.effect(
             })
             .pipe(Effect.result);
           if (interrupted._tag === "Failure") {
-            // Leave pending for retry on next sweep instead of abandoning deadline enforcement!
             return false;
-          }
-        }
-        if (event.eventType === "thread.lifetime_expired") {
-          const now = yield* nowIso;
-          const assignment = yield* getAssignmentRow(action.threadId).pipe(
-            Effect.orElseSucceed(() => null),
-          );
-          if (assignment !== null && assignment.settled_at === null) {
-            yield* sql`
-              UPDATE bot_thread_assignments SET expired_at = ${now} WHERE thread_id = ${action.threadId}
-            `.pipe(Effect.ignore);
-            yield* notifyListChanged;
-            yield* pushEvent({
-              botId: BotId.make(assignment.bot_id),
-              roomId: assignment.origin_room_id ? BotRoomId.make(assignment.origin_room_id) : null,
-              source: "thread_lifecycle",
-              urgency: "when_idle",
-              threadId: action.threadId,
-              projectId: shell.projectId,
-              title: `Lifetime expired (${assignment.lifetime_minutes ?? "?"}m): "${shell.title}"`,
-              body: `This thread hit its real-world time limit (${assignment.lifetime_minutes ?? "?"}m) while still unsettled and was stopped. Inspect with t3_thread_read and decide whether to extend (bot_extend_thread_lifetime), spawn a stronger model to continue, or settle it.`,
-            }).pipe(Effect.ignore);
           }
         }
         return true;
@@ -3403,7 +3553,16 @@ export const layer = Layer.effect(
     if (eventSink._tag === "Some") {
       const latestSeq = yield* eventSink.value.latestSequence().pipe(Effect.orElseSucceed(() => 0));
       yield* eventSink.value.stream({ afterSequence: latestSeq, bounded: false }).pipe(
-        Stream.runForEach((envelope) => handleOwnedThreadEvent(envelope.event)),
+        Stream.runForEach((envelope) =>
+          handleOwnedThreadEvent(envelope.event).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Bot thread lifecycle event failed", {
+                eventType: envelope.event.type,
+                cause: String(cause),
+              }),
+            ),
+          ),
+        ),
         Effect.catch((error) =>
           Effect.logWarning("Bot thread lifecycle listener failed", {
             message: String(error),

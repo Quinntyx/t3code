@@ -38,11 +38,21 @@ export function BotsPage(props: {
   const { bots, categories, rooms, threadBotMap, threadLifetimes } =
     useEnvironmentBots(environmentId);
 
+  const initialSelectionKey = `${props.initialRoomId ?? ""}:${props.initialBotId ?? ""}`;
+  const [prevInitialSelectionKey, setPrevInitialSelectionKey] = useState(initialSelectionKey);
   const [selected, setSelected] = useState<SelectedBotChannel | null>(() => {
     if (props.initialRoomId) return { kind: "room", roomId: props.initialRoomId };
     if (props.initialBotId) return { kind: "dm", botId: props.initialBotId };
     return null;
   });
+  if (initialSelectionKey !== prevInitialSelectionKey) {
+    setPrevInitialSelectionKey(initialSelectionKey);
+    if (props.initialRoomId) {
+      setSelected({ kind: "room", roomId: props.initialRoomId });
+    } else if (props.initialBotId) {
+      setSelected({ kind: "dm", botId: props.initialBotId });
+    }
+  }
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [dialogMode, setDialogMode] = useState<
     | { readonly kind: "bot"; readonly categoryId?: BotCategoryId }

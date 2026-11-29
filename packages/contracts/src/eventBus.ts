@@ -145,7 +145,7 @@ export const EventListenerAction = Schema.Union([
     urgency: BotNotificationUrgency,
     roomId: Schema.optional(Schema.NullOr(BotRoomId)),
     modelOverride: Schema.optional(Schema.NullOr(ModelSelection)),
-    promptPrefix: Schema.optional(Schema.String.check(Schema.isMaxLength(1_000))),
+    promptPrefix: Schema.optional(Schema.String.check(Schema.isMaxLength(4_000))),
   }),
   Schema.Struct({
     kind: Schema.Literal("bot_spawn_thread"),
@@ -213,6 +213,8 @@ export const EventSourceUpsertInput = Schema.Struct({
   enabled: Schema.optional(Schema.Boolean),
   scope: EventSourceScope,
   config: EventSourceConfig,
+  /** Optional HMAC signing secret for webhook sources; auto-generated when signature verification is enabled and omitted. */
+  webhookSigningSecret: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
 });
 export type EventSourceUpsertInput = typeof EventSourceUpsertInput.Type;
 
@@ -220,6 +222,8 @@ export const EventSourceMutationResult = Schema.Struct({
   source: EventSource,
   /** Plaintext webhook URL returned once on creation or token rotation. */
   webhookUrl: Schema.optional(Schema.String),
+  /** Plaintext webhook signing secret returned once when set or generated for signed webhooks. */
+  webhookSigningSecret: Schema.optional(Schema.String),
 });
 export type EventSourceMutationResult = typeof EventSourceMutationResult.Type;
 

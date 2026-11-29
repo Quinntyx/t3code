@@ -1,13 +1,11 @@
 import { CommandId, type EventScope, MessageId, OrchestratorMcpFailure } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
-import * as Duration from "effect/Duration";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 
-import { buildWorkerThreadBotContext } from "../../../bots/BotPrompts.ts";
 import * as BotService from "../../../bots/BotService.ts";
 import * as EventBusService from "../../../bots/EventBusService.ts";
 import * as ThreadLaunchService from "../../../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -37,12 +35,13 @@ const resolveCallerBotSession = Effect.fn("BotToolkit.resolveCallerBotSession")(
 const handlers = {
   send_bot_message: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
-      const { session, bots } = yield* resolveCallerBotSession("send_bot_message");
+      const { scope, session, bots } = yield* resolveCallerBotSession("send_bot_message");
       const targetRoomId = input.roomId !== undefined ? input.roomId : session.roomId;
       const recorded = yield* bots
         .recordBotMessage({
           botId: session.bot.id,
           roomId: targetRoomId,
+          botThreadId: scope.thread.threadId,
           text: input.message,
           threadId: input.threadId ?? null,
           actionRef: input.actionRef ?? null,
@@ -76,6 +75,7 @@ const handlers = {
       Effect.gen(function* () {
         const { scope, session, bots } = yield* resolveCallerBotSession("bot_spawn_thread");
         const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
+        const threadManagement = yield* ThreadManagementService.ThreadManagementService;
         const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
         const random = yield* SecureRandom.SecureRandom;
 
@@ -92,22 +92,9 @@ const handlers = {
           input.lifetimeMinutes !== undefined
             ? input.lifetimeMinutes
             : session.bot.defaultThreadLifetimeMinutes;
-        const nowDt = yield* DateTime.now;
-        const expiresAt =
-          lifetimeMinutes !== null
-            ? DateTime.formatIso(DateTime.addDuration(nowDt, Duration.minutes(lifetimeMinutes)))
-            : null;
-        const workerContext = buildWorkerThreadBotContext({
-          botId: session.bot.id,
-          botName: session.bot.name,
-          botHandle: session.bot.handle,
-          originRoom: session.room
-            ? { id: session.room.id, slug: session.room.slug, name: session.room.name }
-            : null,
-          lifetimeMinutes,
-          expiresAt,
-        });
 
+        // Launch without initialMessage first so assignThread commits ownership + lifetime deadline
+        // BEFORE turn 1 starts (ProviderSessionManager injects <bot_worker_context> cleanly via appContext).
         const launched = yield* threadLaunch
           .launch({
             commandId: CommandId.make(`bot-spawn:${uuid}`),
@@ -118,12 +105,6 @@ const handlers = {
             interactionMode: modes.interactionMode,
             ...(modes.linkOrigin !== undefined ? { linkOrigin: modes.linkOrigin } : {}),
             workspaceStrategy: input.workspaceStrategy ?? { type: "root" },
-            initialMessage: {
-              messageId: MessageId.make(`bot-spawn-msg:${uuid}`),
-              senderThreadId: scope.thread.threadId,
-              text: `${workerContext}\n\n${input.prompt}`,
-              attachments: [],
-            },
             createdBy: "agent",
             creationSource: "mcp",
           })
@@ -138,11 +119,27 @@ const handlers = {
           })
           .pipe(Effect.mapError((error) => mcpError("orchestration_error", error.message)));
 
+        yield* threadManagement
+          .sendToThread({
+            projectId,
+            commandId: CommandId.make(`bot-spawn-send:${uuid}`),
+            threadId: launched.threadId,
+            messageId: MessageId.make(`bot-spawn-msg:${uuid}`),
+            senderThreadId: scope.thread.threadId,
+            text: input.prompt,
+            attachments: [],
+            mode: "auto",
+            createdBy: "agent",
+            creationSource: "mcp",
+          })
+          .pipe(Effect.mapError((error) => mcpError("orchestration_error", error.message)));
+
         const releaseContext = input.releaseContext !== false;
         yield* bots
           .recordThreadDispatch({
             botId: session.bot.id,
             roomId: session.roomId,
+            botThreadId: scope.thread.threadId,
             threadId: launched.threadId,
             title: input.title,
             releaseContext,
@@ -245,11 +242,32 @@ const handlers = {
       if (kind === "global") {
         eventScope = { kind: "global" };
       } else if (kind === "channel") {
-        const roomId = input.roomId ?? botSession?.roomId ?? null;
+        if (botSession === null) {
+          return yield* mcpError(
+            "invalid_request",
+            "Only persistent bot sessions may emit channel-scoped events.",
+          );
+        }
+        const roomId = input.roomId ?? botSession.roomId ?? null;
         if (roomId === null) {
           return yield* mcpError(
             "invalid_request",
             "roomId is required for channel-scoped events.",
+          );
+        }
+        const room = yield* bots
+          .getRoom(roomId)
+          .pipe(Effect.mapError((error) => mcpError("orchestration_error", error.message)));
+        if (room === null || room.archived) {
+          return yield* mcpError("invalid_request", "Target channel not found.");
+        }
+        if (
+          room.leadBotId !== botSession.bot.id &&
+          !room.memberBotIds.includes(botSession.bot.id)
+        ) {
+          return yield* mcpError(
+            "invalid_request",
+            "This bot is not a member of the target channel.",
           );
         }
         eventScope = { kind: "channel", roomId };
@@ -401,6 +419,12 @@ const handlers = {
 
       let cancelled = false;
       if (input.listenerId !== undefined) {
+        if (input.listenerId.startsWith("evtlis:lifetime:")) {
+          return yield* mcpError(
+            "invalid_request",
+            "Thread lifetime deadline listeners cannot be cancelled directly; use bot_extend_thread_lifetime.",
+          );
+        }
         const owner =
           botSession !== null
             ? ({ kind: "bot", botId: botSession.bot.id } as const)
@@ -424,10 +448,17 @@ const handlers = {
         const upcoming = yield* eventBus
           .listUpcomingForScope(callerScope, 100)
           .pipe(Effect.mapError((error) => mcpError("orchestration_error", error.message)));
-        if (!upcoming.some((e) => e.id === input.eventId)) {
+        const targetEvent = upcoming.find((e) => e.id === input.eventId);
+        if (!targetEvent) {
           return yield* mcpError(
             "invalid_request",
             "Caller does not own that pending event (or it is not pending).",
+          );
+        }
+        if (targetEvent.eventType === "thread.lifetime_expired") {
+          return yield* mcpError(
+            "invalid_request",
+            "Thread lifetime deadline events cannot be cancelled directly; use bot_extend_thread_lifetime.",
           );
         }
         const res = yield* eventBus

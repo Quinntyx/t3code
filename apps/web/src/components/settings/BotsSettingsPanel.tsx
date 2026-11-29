@@ -2,8 +2,11 @@ import type {
   Bot,
   BotId,
   BotNotificationUrgency,
+  BotRoomId,
   EnvironmentId,
+  EventScope,
   EventSourceConfig,
+  EventSourceId,
   EventSourceScope,
   ScheduledTaskId,
 } from "@t3tools/contracts";
@@ -77,14 +80,19 @@ export function BotsSettingsPanel(target: {
   const [sourceIntervalMinutes, setSourceIntervalMinutes] = useState("15");
   const [sourceTimeOfDay, setSourceTimeOfDay] = useState("09:00");
   const [sourceEventType, setSourceEventType] = useState("timer.heartbeat");
+  const [sourceWebhookSecret, setSourceWebhookSecret] = useState("");
   const [sourceMcpServerId, setSourceMcpServerId] = useState("");
   const [sourceMcpMethod, setSourceMcpMethod] = useState("notifications/*");
-  const [sourceScopeBotId, setSourceScopeBotId] = useState<string>("__global__");
+  const [sourceScopeValue, setSourceScopeValue] = useState<string>("__global__");
 
   // New Event Listener form state
   const [listenerName, setListenerName] = useState("");
   const [listenerBotId, setListenerBotId] = useState<string>("");
+  const [listenerScopeValue, setListenerScopeValue] = useState<string>("__global__");
+  const [listenerSourceId, setListenerSourceId] = useState<string>("__any__");
   const [listenerPattern, setListenerPattern] = useState("*");
+  const [listenerFilterField, setListenerFilterField] = useState("");
+  const [listenerFilterEquals, setListenerFilterEquals] = useState("");
   const [listenerUrgency, setListenerUrgency] = useState<BotNotificationUrgency>("when_idle");
   const [listenerActionKind, setListenerActionKind] = useState<"bot_inbox" | "bot_dream">(
     "bot_inbox",
@@ -116,9 +124,12 @@ export function BotsSettingsPanel(target: {
     e.preventDefault();
     if (!activeEnvironmentId || !sourceName.trim()) return;
     const scope: EventSourceScope =
-      sourceScopeBotId === "__global__"
+      sourceScopeValue === "__global__"
         ? { kind: "global" }
-        : { kind: "bot", botId: sourceScopeBotId as BotId };
+        : sourceScopeValue.startsWith("room:")
+          ? { kind: "channel", roomId: sourceScopeValue.slice("room:".length) as BotRoomId }
+          : { kind: "bot", botId: sourceScopeValue as BotId };
+    const trimmedSecret = sourceWebhookSecret.trim();
     let config: EventSourceConfig;
     if (sourceKind === "timer_interval") {
       const mins = Math.max(1, Math.min(10080, Math.round(Number(sourceIntervalMinutes) || 15)));
@@ -137,6 +148,15 @@ export function BotsSettingsPanel(target: {
       config = {
         kind: "webhook",
         eventType: sourceEventType.trim() || "webhook.received",
+        ...(trimmedSecret
+          ? {
+              signature: {
+                header: "x-hub-signature-256",
+                prefix: "sha256=",
+                encoding: "hex" as const,
+              },
+            }
+          : {}),
       };
     } else {
       config = {
@@ -151,7 +171,14 @@ export function BotsSettingsPanel(target: {
       () =>
         upsertSource({
           environmentId: activeEnvironmentId,
-          input: { name: sourceName.trim(), scope, config },
+          input: {
+            name: sourceName.trim(),
+            scope,
+            config,
+            ...(sourceKind === "webhook" && trimmedSecret
+              ? { webhookSigningSecret: trimmedSecret }
+              : {}),
+          },
         }),
       (created) => {
         if (created.webhookUrl) {
@@ -166,6 +193,7 @@ export function BotsSettingsPanel(target: {
           );
         }
         setSourceName("");
+        setSourceWebhookSecret("");
         setSourceDialogOpen(false);
       },
     );
@@ -175,6 +203,17 @@ export function BotsSettingsPanel(target: {
     e.preventDefault();
     const targetBotId = (listenerBotId || bots[0]?.id) as BotId | undefined;
     if (!activeEnvironmentId || !targetBotId || !listenerName.trim()) return;
+    const listenerScope: EventScope =
+      listenerScopeValue === "__bot__"
+        ? { kind: "bot", botId: targetBotId }
+        : listenerScopeValue.startsWith("room:")
+          ? { kind: "channel", roomId: listenerScopeValue.slice("room:".length) as BotRoomId }
+          : { kind: "global" };
+    const filters =
+      listenerFilterField.trim().length > 0 && listenerFilterEquals.trim().length > 0
+        ? [{ fieldPath: listenerFilterField.trim(), equals: listenerFilterEquals.trim() }]
+        : [];
+    const targetRoomId = listenerScope.kind === "channel" ? listenerScope.roomId : undefined;
     await runAction(
       gt("Could not create listener"),
       () =>
@@ -183,16 +222,25 @@ export function BotsSettingsPanel(target: {
           input: {
             name: listenerName.trim(),
             owner: { kind: "bot", botId: targetBotId },
-            scope: { kind: "global" },
+            scope: listenerScope,
+            sourceId: listenerSourceId !== "__any__" ? (listenerSourceId as EventSourceId) : null,
             eventTypePattern: listenerPattern.trim() || "*",
+            filters,
             action:
               listenerActionKind === "bot_dream"
                 ? { kind: "bot_dream", botId: targetBotId }
-                : { kind: "bot_inbox", botId: targetBotId, urgency: listenerUrgency },
+                : {
+                    kind: "bot_inbox",
+                    botId: targetBotId,
+                    urgency: listenerUrgency,
+                    ...(targetRoomId ? { roomId: targetRoomId } : {}),
+                  },
           },
         }),
       () => {
         setListenerName("");
+        setListenerFilterField("");
+        setListenerFilterEquals("");
         setListenerDialogOpen(false);
       },
     );
@@ -636,9 +684,9 @@ export function BotsSettingsPanel(target: {
                     <T>Scope</T>
                   </Label>
                   <Select
-                    value={sourceScopeBotId}
+                    value={sourceScopeValue}
                     onValueChange={(v) => {
-                      if (v !== null) setSourceScopeBotId(v);
+                      if (v !== null) setSourceScopeValue(v);
                     }}
                   >
                     <SelectTrigger>
@@ -653,10 +701,30 @@ export function BotsSettingsPanel(target: {
                           {b.avatarEmoji ?? "🤖"} {b.name}
                         </SelectItem>
                       ))}
+                      {rooms.map((r) => (
+                        <SelectItem key={r.id} value={`room:${r.id}`}>
+                          #{r.slug}
+                        </SelectItem>
+                      ))}
                     </SelectPopup>
                   </Select>
                 </div>
               </div>
+
+              {sourceKind === "webhook" ? (
+                <div className="space-y-1">
+                  <Label htmlFor="evtsrc-webhook-secret">
+                    <T>HMAC signing secret (optional)</T>
+                  </Label>
+                  <Input
+                    id="evtsrc-webhook-secret"
+                    type="password"
+                    value={sourceWebhookSecret}
+                    onChange={(e) => setSourceWebhookSecret(e.target.value)}
+                    placeholder={gt("Verify x-hub-signature-256 (sha256=...)")}
+                  />
+                </div>
+              ) : null}
 
               {sourceKind === "timer_interval" ? (
                 <div className="space-y-1">
@@ -802,6 +870,88 @@ export function BotsSettingsPanel(target: {
                     value={listenerPattern}
                     onChange={(e) => setListenerPattern(e.target.value)}
                     placeholder={gt("webhook.*")}
+                  />
+                </div>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <Label>
+                    <T>Scope</T>
+                  </Label>
+                  <Select
+                    value={listenerScopeValue}
+                    onValueChange={(v) => {
+                      if (v !== null) setListenerScopeValue(v);
+                    }}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectPopup>
+                      <SelectItem value="__global__">
+                        <T>Global</T>
+                      </SelectItem>
+                      <SelectItem value="__bot__">
+                        <T>Target bot scope</T>
+                      </SelectItem>
+                      {rooms.map((r) => (
+                        <SelectItem key={r.id} value={`room:${r.id}`}>
+                          #{r.slug}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </div>
+
+                <div className="space-y-1">
+                  <Label>
+                    <T>Event source (optional)</T>
+                  </Label>
+                  <Select
+                    value={listenerSourceId}
+                    onValueChange={(v) => {
+                      if (v !== null) setListenerSourceId(v);
+                    }}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectPopup>
+                      <SelectItem value="__any__">
+                        <T>Any source</T>
+                      </SelectItem>
+                      {sources.map((src) => (
+                        <SelectItem key={src.id} value={src.id}>
+                          {src.name}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </div>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <Label htmlFor="evtlst-filter-field">
+                    <T>Filter field path (optional)</T>
+                  </Label>
+                  <Input
+                    id="evtlst-filter-field"
+                    value={listenerFilterField}
+                    onChange={(e) => setListenerFilterField(e.target.value)}
+                    placeholder={gt("action")}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="evtlst-filter-equals">
+                    <T>Filter equals (optional)</T>
+                  </Label>
+                  <Input
+                    id="evtlst-filter-equals"
+                    value={listenerFilterEquals}
+                    onChange={(e) => setListenerFilterEquals(e.target.value)}
+                    placeholder={gt("opened")}
                   />
                 </div>
               </div>

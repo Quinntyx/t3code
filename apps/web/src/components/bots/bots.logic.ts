@@ -199,6 +199,38 @@ export function groupBotsAndRoomsByCategory(input: {
   const visibleRooms = input.rooms.filter((room) => !room.archived && matchesRoom(room));
 
   const sortedCategories = [...input.categories].toSorted((a, b) => a.position - b.position);
+  if (sortedCategories.length === 0) {
+    const fallbackGroups: Array<SidebarCategoryGroup> = [];
+    if (visibleBots.length > 0) {
+      fallbackGroups.push({
+        category: {
+          id: "cat:dms" as BotCategory["id"],
+          name: "DMs",
+          position: 0,
+          collapsed: false,
+          createdAt: "",
+          updatedAt: "",
+        },
+        bots: visibleBots,
+        rooms: [],
+      });
+    }
+    if (visibleRooms.length > 0) {
+      fallbackGroups.push({
+        category: {
+          id: "cat:channels" as BotCategory["id"],
+          name: "Channels",
+          position: 1,
+          collapsed: false,
+          createdAt: "",
+          updatedAt: "",
+        },
+        bots: [],
+        rooms: visibleRooms,
+      });
+    }
+    return fallbackGroups;
+  }
   const defaultDmCategoryId =
     sortedCategories.find((c) => c.id === "cat:dms")?.id ?? sortedCategories[0]?.id ?? null;
   const defaultChannelsCategoryId =

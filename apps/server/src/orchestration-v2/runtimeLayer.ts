@@ -374,6 +374,7 @@ const layerBotServiceProvided = BotService.layer.pipe(
     Layer.mergeAll(
       BotDatabase.layer,
       layerEventBusProvided,
+      layerEventSink,
       layerThreadLaunchProvided,
       layerThreadManagementProvided,
       layerManagedProjectFoldersProvided,

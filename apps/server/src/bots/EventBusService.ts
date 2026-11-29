@@ -41,6 +41,7 @@ import {
   managedRuntimeModeDenial,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Digest from "effect/crypto/Digest";
 import * as Mac from "effect/crypto/Mac";
 import * as Hex from "effect/encoding/Hex";
@@ -87,6 +88,7 @@ export interface EventBusWebhookRequest {
   readonly method: string;
   readonly rawBody: Uint8Array;
   readonly headers: Readonly<Record<string, string | undefined>>;
+  readonly relayReceivedAt?: string;
 }
 
 export type EventBusWebhookOutcome =
@@ -319,6 +321,7 @@ export class EventBusService extends Context.Service<
     readonly registerActionExecutor: (executor: EventBusActionExecutor) => Effect.Effect<void>;
     readonly runDueWork: () => Effect.Effect<void, EventBusError>;
     readonly hasWebhookSource: (sourceId: EventSourceId) => Effect.Effect<boolean>;
+    readonly cleanupScope: (scope: EventSourceScope) => Effect.Effect<void, EventBusError>;
   }
 >()("t3/bots/EventBusService") {}
 
@@ -332,8 +335,10 @@ export const layer = Layer.effect(
     const managedPolicyOption = yield* Effect.serviceOption(ManagedPolicy.ManagedPolicy);
     const webhookOriginOption = yield* Effect.serviceOption(ScheduledTaskWebhookOrigin);
     const mutationPermit = yield* Semaphore.make(1);
+    const dispatchPermit = yield* Semaphore.make(1);
     const changes = yield* PubSub.sliding<void>(1);
     const executorRef = yield* Ref.make<EventBusActionExecutor | null>(null);
+    const executorReady = yield* Deferred.make<void>();
 
     const sha256HexEffect = (value: string) =>
       digest
@@ -484,6 +489,21 @@ export const layer = Layer.effect(
         ) {
           return yield* eventBusError("A bot listener must target its owning bot.");
         }
+        if (action.kind === "thread_wake" || action.kind === "thread_interrupt") {
+          const targetRows = yield* sql<{ readonly bot_id: string }>`
+            SELECT bot_id FROM bot_thread_assignments WHERE thread_id = ${action.threadId}
+          `.pipe(Effect.mapError(mapUnknownEventError("Could not check target thread ownership.")));
+          if (targetRows[0]?.bot_id !== owner.botId) {
+            return yield* eventBusError(
+              "A bot listener may only wake or interrupt threads owned by that bot.",
+            );
+          }
+          if (scope.kind === "thread" && action.threadId !== scope.threadId) {
+            return yield* eventBusError(
+              "A thread-scoped listener cannot target a different thread.",
+            );
+          }
+        }
       },
     );
 
@@ -536,6 +556,19 @@ export const layer = Layer.effect(
     const dispatchSingleEvent = Effect.fn("EventBusService.dispatchSingleEvent")(function* (
       event: StreamEvent,
     ) {
+      const executor = yield* Ref.get(executorRef);
+      if (executor === null) {
+        // Keep events pending until the action executor is registered on startup.
+        return;
+      }
+
+      const statusRows = yield* sql<{ readonly status: string }>`
+        SELECT status FROM event_stream WHERE event_id = ${event.id}
+      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly status: string }>));
+      if (statusRows[0]?.status !== "pending") {
+        return;
+      }
+
       const scopeCols = encodeScopeColumns(event.scope);
       // Match listeners strictly in the SAME scope (global <-> global, bot:X <-> bot:X,
       // channel:R <-> channel:R, thread:T <-> thread:T).
@@ -550,7 +583,6 @@ export const layer = Layer.effect(
               WHERE enabled = 1 AND scope_kind = ${scopeCols.scopeKind} AND scope_id = ${scopeCols.scopeId}
             `.pipe(Effect.mapError(mapUnknownEventError("Could not query event listeners.")));
 
-      const executor = yield* Ref.get(executorRef);
       const now = yield* nowIso;
       let shouldRetryLater = false;
 
@@ -561,24 +593,42 @@ export const layer = Layer.effect(
         if (!matchesEventPattern(listener.eventTypePattern, event.eventType)) continue;
         if (!matchesEventFilters(event.payload, listener.filters)) continue;
 
-        // Defense-in-depth scope check at dispatch time as well.
-        if (
-          listener.owner.kind === "thread" &&
-          event.scope.kind === "thread" &&
-          listener.owner.threadId !== event.scope.threadId
-        ) {
+        const alreadyDelivered = yield* sql<{ readonly event_id: string }>`
+          SELECT event_id FROM event_deliveries
+          WHERE event_id = ${event.id} AND listener_id = ${listener.id}
+        `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly event_id: string }>));
+        if (alreadyDelivered.length > 0) continue;
+
+        // Defense-in-depth scope, ownership, runtime-mode ceiling, and policy check at dispatch time.
+        const dispatchAllowed = yield* assertListenerScopeAllowed(
+          listener.owner,
+          event.scope,
+          listener.action,
+        ).pipe(
+          Effect.andThen(
+            validateActionAndCeilings(listener.action, listener.runtimeModeCeiling, true),
+          ),
+          Effect.result,
+        );
+        if (dispatchAllowed._tag === "Failure") {
+          yield* Effect.logWarning("Skipping event listener blocked at dispatch time", {
+            listenerId: listener.id,
+            eventId: event.id,
+            reason: dispatchAllowed.failure.message,
+          });
           continue;
         }
 
-        let succeeded = true;
-        if (executor !== null) {
-          succeeded = yield* executor({ event, listener });
-        }
-
+        const succeeded = yield* executor({ event, listener });
         if (!succeeded) {
           shouldRetryLater = true;
           continue;
         }
+
+        yield* sql`
+          INSERT OR IGNORE INTO event_deliveries (event_id, listener_id, delivered_at)
+          VALUES (${event.id}, ${listener.id}, ${now})
+        `.pipe(Effect.ignore);
 
         yield* sql`
           UPDATE event_listeners
@@ -599,7 +649,7 @@ export const layer = Layer.effect(
         `.pipe(Effect.ignore);
       }
       yield* notifyChanged;
-    });
+    }, dispatchPermit.withPermits(1));
 
     const snapshot: EventBusService["Service"]["snapshot"] = Effect.fn("EventBusService.snapshot")(
       function* (input) {
@@ -705,13 +755,22 @@ export const layer = Layer.effect(
       let webhookTokenHash = existing?.webhook_token_hash ?? null;
       let webhookSecret = existing?.webhook_secret_ciphertext ?? null;
       let mintedWebhookUrl: string | undefined = undefined;
+      let returnedSigningSecret: string | undefined = undefined;
 
-      if (input.config.kind === "webhook" && webhookTokenHash === null) {
-        const token = yield* random.uuidV4();
-        const secret = yield* random.uuidV4();
-        webhookTokenHash = yield* sha256HexEffect(token);
-        webhookSecret = secret;
-        mintedWebhookUrl = yield* buildWebhookUrl(sourceId, token);
+      if (input.config.kind === "webhook") {
+        if (webhookTokenHash === null) {
+          const token = yield* random.uuidV4();
+          webhookTokenHash = yield* sha256HexEffect(token);
+          mintedWebhookUrl = yield* buildWebhookUrl(sourceId, token);
+        }
+        if (input.webhookSigningSecret !== undefined) {
+          webhookSecret = input.webhookSigningSecret;
+          returnedSigningSecret = input.webhookSigningSecret;
+        } else if (input.config.signature != null && webhookSecret === null) {
+          const secret = yield* random.uuidV4();
+          webhookSecret = secret;
+          returnedSigningSecret = secret;
+        }
       }
 
       if (existing === null) {
@@ -754,6 +813,9 @@ export const layer = Layer.effect(
       return {
         source,
         ...(mintedWebhookUrl === undefined ? {} : { webhookUrl: mintedWebhookUrl }),
+        ...(returnedSigningSecret === undefined
+          ? {}
+          : { webhookSigningSecret: returnedSigningSecret }),
       };
     }, mutationPermit.withPermits(1));
 
@@ -770,6 +832,12 @@ export const layer = Layer.effect(
       const config = yield* decodeSourceConfig(existing.config_json).pipe(
         Effect.mapError(mapUnknownEventError("Could not decode event source config.")),
       );
+      if (input.enabled && config.kind === "webhook" && managedPolicyOption._tag === "Some") {
+        const deniedOrg = ManagedPolicy.deniedBy(managedPolicyOption.value, "webhookTasks");
+        if (deniedOrg !== undefined) {
+          return yield* eventBusError(`Webhook event sources are blocked by ${deniedOrg} policy.`);
+        }
+      }
       const nextFireAt = input.enabled ? computeNextFireAt(config, nowDt) : null;
       yield* sql`
         UPDATE event_sources
@@ -831,6 +899,13 @@ export const layer = Layer.effect(
         SELECT * FROM event_listeners WHERE listener_id = ${listenerId}
       `.pipe(Effect.mapError(mapUnknownEventError("Could not load event listener.")));
       const existing = existingRows[0] ?? null;
+      const ownerId = input.owner.kind === "bot" ? input.owner.botId : input.owner.threadId;
+      if (
+        existing !== null &&
+        (existing.owner_kind !== input.owner.kind || existing.owner_id !== ownerId)
+      ) {
+        return yield* eventBusError("Cannot change the owner of an existing event listener.");
+      }
 
       const enabled = input.enabled ?? (existing ? existing.enabled === 1 : true);
       const once = input.once ?? (existing ? existing.once === 1 : false);
@@ -841,7 +916,6 @@ export const layer = Layer.effect(
       yield* validateActionAndCeilings(input.action, ceiling, enabled);
 
       const scopeCols = encodeScopeColumns(input.scope);
-      const ownerId = input.owner.kind === "bot" ? input.owner.botId : input.owner.threadId;
       const filterJson = yield* encodeFilters(input.filters ?? []).pipe(
         Effect.mapError(mapUnknownEventError("Could not encode listener filters.")),
       );
@@ -930,7 +1004,16 @@ export const layer = Layer.effect(
         const nowDt = yield* nowDateTime;
         const now = DateTime.formatIso(nowDt);
         const eventId = StreamEventId.make(yield* makeId("evt"));
-        const deliverAt = input.deliverAt ?? now;
+        let deliverAt = now;
+        let deliverMs = DateTime.toEpochMillis(nowDt);
+        if (input.deliverAt !== undefined) {
+          const parsed = DateTime.make(input.deliverAt);
+          if (parsed._tag === "None") {
+            return yield* eventBusError(`Invalid deliverAt timestamp: ${input.deliverAt}`);
+          }
+          deliverAt = DateTime.formatIso(parsed.value);
+          deliverMs = DateTime.toEpochMillis(parsed.value);
+        }
         const scopeCols = encodeScopeColumns(input.scope);
         const payload = input.payload ?? {};
         const payloadJson = encodePayloadJsonSafe(payload);
@@ -959,9 +1042,8 @@ export const layer = Layer.effect(
           deliveredAt: null,
         };
 
-        const deliverMs = Date.parse(deliverAt);
         const nowMs = DateTime.toEpochMillis(nowDt);
-        if (!Number.isFinite(deliverMs) || deliverMs <= nowMs) {
+        if (deliverMs <= nowMs) {
           yield* dispatchSingleEvent(event);
           const reloaded = yield* sql<StreamEventRow>`
           SELECT * FROM event_stream WHERE event_id = ${eventId}
@@ -1142,7 +1224,10 @@ export const layer = Layer.effect(
         return { ok: false as const, status: 500, error: "Invalid webhook source config." };
       }
 
-      if (config.signature != null && row.webhook_secret_ciphertext !== null) {
+      if (config.signature != null) {
+        if (row.webhook_secret_ciphertext === null) {
+          return { ok: false as const, status: 401, error: "Webhook signing secret missing." };
+        }
         const normalizedHeaders: Record<string, string> = {};
         for (const [k, v] of Object.entries(request.headers)) {
           if (typeof v === "string") {
@@ -1167,10 +1252,21 @@ export const layer = Layer.effect(
         }
       }
 
+      const nowDt = yield* nowDateTime;
+      if (config.maxDeliveryAgeMinutes != null && request.relayReceivedAt !== undefined) {
+        const receivedDt = DateTime.make(request.relayReceivedAt);
+        if (receivedDt._tag === "Some") {
+          const ageMs = DateTime.toEpochMillis(nowDt) - DateTime.toEpochMillis(receivedDt.value);
+          if (ageMs > config.maxDeliveryAgeMinutes * 60_000) {
+            return { ok: false as const, status: 410, error: "Webhook delivery expired." };
+          }
+        }
+      }
+
       const bodyText = new TextDecoder().decode(request.rawBody);
       const parsedBody = parseWebhookJsonBody(bodyText);
 
-      const now = yield* nowIso;
+      const now = DateTime.formatIso(nowDt);
       yield* sql`
         UPDATE event_sources
         SET last_fired_at = ${now}, fire_count = fire_count + 1, updated_at = ${now}
@@ -1183,9 +1279,9 @@ export const layer = Layer.effect(
         scope: decodeSourceScopeColumns(row.scope_kind, row.scope_id),
         title: `Webhook: ${row.name}`,
         payload: {
+          ...parsedBody,
           method: request.method,
           body: parsedBody,
-          ...parsedBody,
         },
       }).pipe(Effect.result);
 
@@ -1230,6 +1326,59 @@ export const layer = Layer.effect(
         }
       });
 
+    const cleanupScope: EventBusService["Service"]["cleanupScope"] = Effect.fn(
+      "EventBusService.cleanupScope",
+    )(function* (scope) {
+      if (scope.kind === "bot") {
+        yield* sql`
+          DELETE FROM event_listeners
+          WHERE (owner_kind = 'bot' AND owner_id = ${scope.botId})
+             OR (scope_kind = 'bot' AND scope_id = ${scope.botId})
+             OR (
+               scope_kind = 'thread'
+               AND listener_id LIKE 'evtlis:lifetime:%'
+               AND scope_id IN (SELECT thread_id FROM bot_thread_assignments WHERE bot_id = ${scope.botId})
+             )
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not clean up bot event listeners.")));
+        yield* sql`
+          DELETE FROM event_sources
+          WHERE scope_kind = 'bot' AND scope_id = ${scope.botId}
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not clean up bot event sources.")));
+        yield* sql`
+          UPDATE event_stream
+          SET status = 'cancelled'
+          WHERE status = 'pending'
+            AND (
+              (scope_kind = 'bot' AND scope_id = ${scope.botId})
+              OR (
+                scope_kind = 'thread'
+                AND event_type = 'thread.lifetime_expired'
+                AND scope_id IN (SELECT thread_id FROM bot_thread_assignments WHERE bot_id = ${scope.botId})
+              )
+            )
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not cancel bot pending events.")));
+        yield* notifyChanged;
+        return;
+      }
+      if (scope.kind === "channel") {
+        yield* sql`
+          DELETE FROM event_listeners
+          WHERE scope_kind = 'channel' AND scope_id = ${scope.roomId}
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not clean up channel listeners.")));
+        yield* sql`
+          DELETE FROM event_sources
+          WHERE scope_kind = 'channel' AND scope_id = ${scope.roomId}
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not clean up channel sources.")));
+        yield* sql`
+          UPDATE event_stream
+          SET status = 'cancelled'
+          WHERE status = 'pending'
+            AND scope_kind = 'channel' AND scope_id = ${scope.roomId}
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not cancel channel pending events.")));
+        yield* notifyChanged;
+      }
+    }, mutationPermit.withPermits(1));
+
     /**
      * Strict top-down background tick:
      * 1. Due recurring Event Sources emit one immutable event each and advance `next_fire_at`.
@@ -1239,6 +1388,10 @@ export const layer = Layer.effect(
     const runDueWork: EventBusService["Service"]["runDueWork"] = Effect.fn(
       "EventBusService.runDueWork",
     )(function* () {
+      const executor = yield* Ref.get(executorRef);
+      if (executor === null) {
+        return;
+      }
       const nowDt = yield* nowDateTime;
       const now = DateTime.formatIso(nowDt);
 
@@ -1302,12 +1455,16 @@ export const layer = Layer.effect(
       }
     });
 
-    // Background 15-second sweep (uses Effect TestClock cleanly in unit tests!).
-    yield* runDueWork().pipe(
-      Effect.catch((error) =>
-        Effect.logWarning("EventBus background sweep failed", { message: error.message }),
+    // Wait until the action executor is wired, then run the 15-second sweep (uses Effect TestClock in tests).
+    yield* Deferred.await(executorReady).pipe(
+      Effect.andThen(
+        runDueWork().pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("EventBus background sweep failed", { message: error.message }),
+          ),
+          Effect.repeat(Schedule.spaced(Duration.seconds(15))),
+        ),
       ),
-      Effect.repeat(Schedule.spaced(Duration.seconds(15))),
       Effect.forkScoped,
     );
 
@@ -1329,11 +1486,15 @@ export const layer = Layer.effect(
       attachDreamingPreset,
       handleWebhook,
       handleMcpPushNotification,
-      registerActionExecutor: Effect.fn("EventBusService.registerActionExecutor")(
-        (executor: EventBusActionExecutor) => Ref.set(executorRef, executor),
-      ),
+      registerActionExecutor: Effect.fn("EventBusService.registerActionExecutor")(function* (
+        executor: EventBusActionExecutor,
+      ) {
+        yield* Ref.set(executorRef, executor);
+        yield* Deferred.succeed(executorReady, undefined).pipe(Effect.asVoid);
+      }),
       runDueWork,
       hasWebhookSource,
+      cleanupScope,
     });
   }),
 );
