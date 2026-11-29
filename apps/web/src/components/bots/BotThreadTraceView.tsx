@@ -30,6 +30,7 @@ import { ReadOnlyThreadTimeline } from "../chat/ReadOnlyThreadTimeline";
 import type { TimelineRow, TurnItemSource } from "../chat/timelineRowContext";
 import { Spinner } from "../ui/spinner";
 import { BotBubbledActionCard } from "./BotBubbledActionCard";
+import { renderBotMentionReference } from "./BotMentionPill";
 import {
   botAccentClasses,
   botMentionMarkdownExtensions,
@@ -198,23 +199,8 @@ export function BotThreadTraceView(props: BotThreadTraceViewProps) {
     messagesById.set(msg.id, msg);
   }
 
-  const renderBotMention = (ref: ChatMarkdownContextReference) => {
-    if (ref.kind !== "bot-mention") return <span>{ref.label}</span>;
-    const mentioned = botsByHandle.get(ref.contextId.toLowerCase());
-    if (!mentioned) return <span>{ref.label}</span>;
-    return (
-      <button
-        type="button"
-        onClick={() => props.onOpenBotProfile?.(mentioned.id)}
-        className={cn(
-          "mx-0.5 inline-flex items-baseline rounded px-1 py-0 align-baseline font-medium transition-colors",
-          botAccentClasses(mentioned.accentColor).mentionPill,
-        )}
-      >
-        @{mentioned.handle}
-      </button>
-    );
-  };
+  const renderBotMention = (ref: ChatMarkdownContextReference) =>
+    renderBotMentionReference(ref, botsByHandle, props.onOpenBotProfile);
 
   const renderSentMessage = (row: Extract<TimelineRow, { kind: "sent-message" }>) => {
     const ref = row.botMessage;
@@ -340,6 +326,41 @@ export function BotThreadTraceView(props: BotThreadTraceViewProps) {
         </div>
       ) : null}
 
+      {activeRoom
+        ? (() => {
+            const roomEventNotices = messages.filter(
+              (msg) => msg.role === "system" && msg.kind === "event_notice",
+            );
+            if (roomEventNotices.length === 0) return null;
+            return (
+              <details className="shrink-0 border-b border-border/60 bg-muted/20 px-4 py-2 text-xs">
+                <summary className="cursor-pointer font-medium text-muted-foreground select-none hover:text-foreground">
+                  {roomEventNotices.length === 1
+                    ? gt("1 channel event notice")
+                    : gt("{count} channel event notices", { count: roomEventNotices.length })}
+                </summary>
+                <div className="mt-2 max-h-40 space-y-1.5 overflow-y-auto">
+                  {roomEventNotices.map((notice) => (
+                    <div
+                      key={notice.id}
+                      className="rounded-md border border-border/60 bg-background/70 px-2.5 py-1.5 text-xs"
+                    >
+                      <ChatMarkdown
+                        text={notice.text}
+                        cwd={undefined}
+                        environmentId={environmentId}
+                        extensions={mentionExtensions}
+                        renderContextReference={renderBotMention}
+                        lineBreaks
+                      />
+                    </div>
+                  ))}
+                </div>
+              </details>
+            );
+          })()
+        : null}
+
       {traceBot === null ? (
         <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
           <ActivityIcon className="mb-3 size-8 text-muted-foreground/60" />
@@ -393,27 +414,12 @@ function RecordedTraceFallback(props: {
   const botsByHandle = new Map(allBots.map((bot) => [bot.handle.toLowerCase(), bot]));
   const mentionExtensions = botMentionMarkdownExtensions(allBots);
   const accent = botAccentClasses(traceBot.accentColor);
-  const renderBotMention = (ref: ChatMarkdownContextReference) => {
-    if (ref.kind !== "bot-mention") return <span>{ref.label}</span>;
-    const mentioned = botsByHandle.get(ref.contextId.toLowerCase());
-    if (!mentioned) return <span>{ref.label}</span>;
-    const mentionAccent = botAccentClasses(mentioned.accentColor);
-    return (
-      <button
-        type="button"
-        onClick={() => props.onOpenBotProfile?.(mentioned.id)}
-        className={cn(
-          "inline-flex items-center rounded px-1 py-0 font-medium transition-colors",
-          mentionAccent.mentionPill,
-        )}
-      >
-        {ref.label}
-      </button>
-    );
-  };
+  const renderBotMention = (ref: ChatMarkdownContextReference) =>
+    renderBotMentionReference(ref, botsByHandle, props.onOpenBotProfile);
   const steps = messages.filter(
     (message) =>
       message.botId === traceBot.id &&
+      message.kind !== "dream_summary" &&
       (message.visibility === "monologue" ||
         message.kind === "thread_dispatch" ||
         (message.visibility === "visible" && message.kind === "bot_message")),

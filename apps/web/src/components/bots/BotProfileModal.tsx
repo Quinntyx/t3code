@@ -56,6 +56,7 @@ import {
   BOT_ACCENT_COLORS,
   botAccentClasses,
   defaultEventPatternForSource,
+  formatAutoListenerName,
   formatBotLifetimeDisplay,
   formatListenerActionLabel,
   parseNowMinuteMs,
@@ -133,10 +134,17 @@ function BotProfileEditor(
     bot.defaultThreadLifetimeMinutes !== null ? String(bot.defaultThreadLifetimeMinutes) : "",
   );
   const [graceMinutes, setGraceMinutes] = useState<string>(String(bot.contextReleaseGraceMinutes));
-  const [coreMemory, setCoreMemory] = useState(bot.memory.coreMemory);
-  const [openItches, setOpenItches] = useState(bot.memory.openItches);
-  const [recentJournal, setRecentJournal] = useState(bot.memory.recentJournal);
-  const [threadIndex, setThreadIndex] = useState(bot.memory.threadIndex);
+  const [memoryDrafts, setMemoryDrafts] = useState<{
+    readonly coreMemory?: string;
+    readonly openItches?: string;
+    readonly recentJournal?: string;
+    readonly threadIndex?: string;
+  }>({});
+  const coreMemory = memoryDrafts.coreMemory ?? bot.memory.coreMemory;
+  const openItches = memoryDrafts.openItches ?? bot.memory.openItches;
+  const recentJournal = memoryDrafts.recentJournal ?? bot.memory.recentJournal;
+  const threadIndex = memoryDrafts.threadIndex ?? bot.memory.threadIndex;
+  const hasDirtyMemory = Object.keys(memoryDrafts).length > 0;
   const [saving, setSaving] = useState(false);
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -843,10 +851,7 @@ function BotProfileEditor(
                           m,
                         );
                         if (value !== null) {
-                          setCoreMemory(value.bot.memory.coreMemory);
-                          setOpenItches(value.bot.memory.openItches);
-                          setRecentJournal(value.bot.memory.recentJournal);
-                          setThreadIndex(value.bot.memory.threadIndex);
+                          setMemoryDrafts({});
                           toastManager.add(
                             stackedThreadToast({
                               type: "success",
@@ -873,7 +878,9 @@ function BotProfileEditor(
                   id="memory-core"
                   rows={4}
                   value={coreMemory}
-                  onChange={(e) => setCoreMemory(e.target.value)}
+                  onChange={(e) =>
+                    setMemoryDrafts((prev) => ({ ...prev, coreMemory: e.target.value }))
+                  }
                 />
               </div>
               <div className="space-y-1">
@@ -884,7 +891,9 @@ function BotProfileEditor(
                   id="memory-itches"
                   rows={3}
                   value={openItches}
-                  onChange={(e) => setOpenItches(e.target.value)}
+                  onChange={(e) =>
+                    setMemoryDrafts((prev) => ({ ...prev, openItches: e.target.value }))
+                  }
                 />
               </div>
               <div className="space-y-1">
@@ -895,7 +904,9 @@ function BotProfileEditor(
                   id="memory-journal"
                   rows={3}
                   value={recentJournal}
-                  onChange={(e) => setRecentJournal(e.target.value)}
+                  onChange={(e) =>
+                    setMemoryDrafts((prev) => ({ ...prev, recentJournal: e.target.value }))
+                  }
                 />
               </div>
               <div className="space-y-1">
@@ -906,25 +917,42 @@ function BotProfileEditor(
                   id="memory-index"
                   rows={4}
                   value={threadIndex}
-                  onChange={(e) => setThreadIndex(e.target.value)}
+                  onChange={(e) =>
+                    setMemoryDrafts((prev) => ({ ...prev, threadIndex: e.target.value }))
+                  }
                 />
               </div>
 
               <Button
                 type="button"
                 size="sm"
-                disabled={busy || !canEditMemory}
+                disabled={busy || !canEditMemory || !hasDirtyMemory}
                 onClick={() => {
+                  const patch = {
+                    ...(memoryDrafts.coreMemory !== undefined
+                      ? { coreMemory: memoryDrafts.coreMemory }
+                      : {}),
+                    ...(memoryDrafts.openItches !== undefined
+                      ? { openItches: memoryDrafts.openItches }
+                      : {}),
+                    ...(memoryDrafts.recentJournal !== undefined
+                      ? { recentJournal: memoryDrafts.recentJournal }
+                      : {}),
+                    ...(memoryDrafts.threadIndex !== undefined
+                      ? { threadIndex: memoryDrafts.threadIndex }
+                      : {}),
+                  };
                   setBusy(true);
                   void updateBotMemory({
                     environmentId,
                     input: {
                       botId: bot.id,
-                      patch: { coreMemory, openItches, recentJournal, threadIndex },
+                      patch,
                     },
                   })
                     .then((result) => {
                       if (unwrapBotCommandResult(result, gt("Could not save memory"), m) !== null) {
+                        setMemoryDrafts({});
                         toastManager.add(
                           stackedThreadToast({ type: "success", title: gt("Memory saved") }),
                         );
@@ -1028,6 +1056,8 @@ function ListenersTab(props: {
   const [adding, setAdding] = useState(false);
   const [sourceId, setSourceId] = useState<string>("");
   const [eventTypePattern, setEventTypePattern] = useState("");
+  const [filterFieldPath, setFilterFieldPath] = useState("");
+  const [filterEquals, setFilterEquals] = useState("");
   const [urgency, setUrgency] = useState<"silent" | "when_idle" | "interrupt">("when_idle");
   const [actionKind, setActionKind] = useState<"bot_inbox" | "bot_dream">("bot_inbox");
 
@@ -1184,6 +1214,31 @@ function ListenersTab(props: {
                   </div>
                 ) : null}
               </div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <Label htmlFor="bot-listener-filter-path">
+                    <T>Payload field (optional)</T>
+                  </Label>
+                  <Input
+                    id="bot-listener-filter-path"
+                    value={filterFieldPath}
+                    onChange={(event) => setFilterFieldPath(event.target.value)}
+                    placeholder="body.action"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="bot-listener-filter-equals">
+                    <T>Equals value</T>
+                  </Label>
+                  <Input
+                    id="bot-listener-filter-equals"
+                    value={filterEquals}
+                    onChange={(event) => setFilterEquals(event.target.value)}
+                    placeholder="opened"
+                    disabled={!filterFieldPath.trim()}
+                  />
+                </div>
+              </div>
               <div className="flex justify-end gap-2">
                 <Button type="button" variant="ghost" size="xs" onClick={() => setAdding(false)}>
                   <T>Cancel</T>
@@ -1194,13 +1249,22 @@ function ListenersTab(props: {
                   disabled={!canManage || busy || !selectedSource}
                   onClick={() => {
                     if (!selectedSource) return;
+                    const filters = filterFieldPath.trim()
+                      ? [
+                          {
+                            fieldPath: filterFieldPath.trim(),
+                            ...(filterEquals.trim() ? { equals: filterEquals.trim() } : {}),
+                          },
+                        ]
+                      : [];
                     void props
                       .onUpsert({
-                        name: `${selectedSource.name} → ${bot.handle}`,
+                        name: formatAutoListenerName(selectedSource.name, bot.handle),
                         owner: { kind: "bot", botId: bot.id },
                         scope: selectedSource.scope,
                         sourceId: selectedSource.id,
                         eventTypePattern: pattern,
+                        filters,
                         action:
                           actionKind === "bot_dream"
                             ? { kind: "bot_dream", botId: bot.id }
@@ -1211,6 +1275,8 @@ function ListenersTab(props: {
                           setAdding(false);
                           setSourceId("");
                           setEventTypePattern("");
+                          setFilterFieldPath("");
+                          setFilterEquals("");
                         }
                       });
                   }}

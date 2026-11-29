@@ -6,6 +6,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   BotMessageId,
+  EVENT_LISTENER_NAME_MAX_CHARS,
   type Bot,
   type BotAccentColor,
   type BotCategory,
@@ -155,6 +156,7 @@ export function selectNextMissingTraceMessageIds(
 /** Default listener event-type pattern matching what an event source actually emits. */
 export function defaultEventPatternForSource(source: EventSource | null): string {
   if (source === null) return "*";
+  if (source.config.kind === "thread") return "thread.*";
   const custom = source.config.eventType?.trim();
   if (custom) return custom;
   switch (source.config.kind) {
@@ -166,9 +168,19 @@ export function defaultEventPatternForSource(source: EventSource | null): string
       return "timer.fixed_time";
     case "mcp_push":
       return "mcp.push.*";
-    case "thread":
-      return "thread.*";
   }
+}
+
+/** Formats an auto-generated listener name bounded to `EVENT_LISTENER_NAME_MAX_CHARS`. */
+export function formatAutoListenerName(sourceName: string, targetLabel: string): string {
+  const suffix = ` → ${targetLabel.trim()}`;
+  const maxPrefix = Math.max(1, EVENT_LISTENER_NAME_MAX_CHARS - suffix.length);
+  const trimmedSource = sourceName.trim();
+  const prefix =
+    trimmedSource.length <= maxPrefix
+      ? trimmedSource
+      : `${trimmedSource.slice(0, Math.max(1, maxPrefix - 1)).trimEnd()}…`;
+  return `${prefix}${suffix}`.slice(0, EVENT_LISTENER_NAME_MAX_CHARS);
 }
 
 function formatListenerUrgencyLabel(

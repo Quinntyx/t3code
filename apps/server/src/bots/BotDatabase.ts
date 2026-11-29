@@ -310,10 +310,12 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
     CREATE TABLE IF NOT EXISTS event_deliveries (
       event_id TEXT NOT NULL REFERENCES event_stream(event_id) ON DELETE CASCADE,
       listener_id TEXT NOT NULL REFERENCES event_listeners(listener_id) ON DELETE CASCADE,
+      outcome TEXT NOT NULL DEFAULT 'handled',
       delivered_at TEXT NOT NULL,
       PRIMARY KEY (event_id, listener_id)
     )
   `;
+  yield* ensureColumn("event_deliveries", "outcome", "TEXT NOT NULL DEFAULT 'handled'");
 
   yield* sql`
     CREATE TABLE IF NOT EXISTS event_spawn_claims (

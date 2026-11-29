@@ -1,0 +1,29 @@
+import type { Bot, BotId } from "@t3tools/contracts";
+import type { ReactNode } from "react";
+
+import { cn } from "../../lib/utils";
+import type { ChatMarkdownContextReference } from "../ChatMarkdown";
+import { botAccentClasses } from "./bots.logic";
+
+/** Shared Discord-style accent-colored clickable `@handle` mention pill for Chat and Agent Trace. */
+export function renderBotMentionReference(
+  ref: ChatMarkdownContextReference,
+  botsByHandle: ReadonlyMap<string, Bot>,
+  onOpenBotProfile?: ((botId: BotId) => void) | undefined,
+): ReactNode {
+  if (ref.kind !== "bot-mention") return <span>{ref.label}</span>;
+  const mentioned = botsByHandle.get(ref.contextId.toLowerCase());
+  if (!mentioned) return <span>{ref.label}</span>;
+  return (
+    <button
+      type="button"
+      onClick={() => onOpenBotProfile?.(mentioned.id)}
+      className={cn(
+        "mx-0.5 inline-flex items-baseline rounded px-1 py-0 align-baseline font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none",
+        botAccentClasses(mentioned.accentColor).mentionPill,
+      )}
+    >
+      @{mentioned.handle}
+    </button>
+  );
+}

@@ -39,6 +39,7 @@ interface MockDispatchRecord {
 const makeTestLayer = () => {
   const scratchProjectId = ProjectId.make("proj:scratch");
   const dispatchedRef = Ref.makeUnsafe<ReadonlyArray<MockDispatchRecord>>([]);
+  const awaitedByThread = new Map<string, Set<string>>();
   const threadsRef = Ref.makeUnsafe<
     Map<
       ThreadId,
@@ -85,6 +86,16 @@ const makeTestLayer = () => {
             text: command.text,
           };
           yield* Ref.update(dispatchedRef, (list) => [...list, rec]);
+        } else if (
+          command.type === "thread.metadata.update" &&
+          command.scheduledTaskWait !== undefined
+        ) {
+          const set = awaitedByThread.get(command.threadId) ?? new Set<string>();
+          for (const taskId of command.scheduledTaskWait.taskIds) {
+            if (command.scheduledTaskWait.awaited) set.add(taskId);
+            else set.delete(taskId);
+          }
+          awaitedByThread.set(command.threadId, set);
         }
         return {
           storedEvents: [],
@@ -128,27 +139,31 @@ const makeTestLayer = () => {
       ),
     getThreadRecords: (threadId) =>
       Ref.get(threadsRef).pipe(
-        Effect.map(
-          (map) =>
-            ({
-              thread: map.get(threadId) ?? {
-                id: threadId,
-                projectId: scratchProjectId,
-                title: "Worker Thread",
-                activeRunId: null,
-                deletedAt: null,
-                settledAt: null,
-                updatedAt: mockNow,
-                createdAt: mockNow,
-                status: "idle",
-              },
-              runs: [],
-              messages: [],
-              turnItems: [],
-              pendingRequests: [],
-              subagents: [],
-            }) as never,
-        ),
+        Effect.map((map) => {
+          const base = map.get(threadId) ?? {
+            id: threadId,
+            projectId: scratchProjectId,
+            title: "Worker Thread",
+            activeRunId: null,
+            deletedAt: null,
+            settledAt: null,
+            updatedAt: mockNow,
+            createdAt: mockNow,
+            status: "idle",
+          };
+          return {
+            thread: {
+              ...base,
+              runtimeMode: "full-access",
+              awaitedScheduledTaskIds: [...(awaitedByThread.get(threadId) ?? [])],
+            },
+            runs: [],
+            messages: [],
+            turnItems: [],
+            pendingRequests: [],
+            subagents: [],
+          } as never;
+        }),
       ),
   });
 
@@ -182,6 +197,7 @@ const makeTestLayer = () => {
   const dbLayer = BotDatabase.layerMemory;
   const eventBusLayer = EventBusService.layer.pipe(
     Layer.provideMerge(dbLayer),
+    Layer.provide(mockThreadManagement),
     Layer.provide(NodeCrypto.layer),
   );
   const botLayer = BotService.layer.pipe(
@@ -193,7 +209,7 @@ const makeTestLayer = () => {
     Layer.provide(NodeCrypto.layer),
   );
 
-  return { botLayer, dispatchedRef, threadsRef, scratchProjectId };
+  return { botLayer, dispatchedRef, threadsRef, scratchProjectId, awaitedByThread };
 };
 
 it.effect(
@@ -262,7 +278,8 @@ it.effect(
 it.effect(
   "enforces deferred brainstorm context release, explicit reset, worker context lookup, and actionRef ownership security",
   () => {
-    const { botLayer, dispatchedRef, threadsRef, scratchProjectId } = makeTestLayer();
+    const { botLayer, dispatchedRef, threadsRef, scratchProjectId, awaitedByThread } =
+      makeTestLayer();
     return Effect.gen(function* () {
       const bots = yield* BotService.BotService;
       const bus = yield* EventBusService.EventBusService;
@@ -725,6 +742,152 @@ it.effect(
         .filter((d) => d.kind === "send" && d.threadId === wakeThread)
         .slice(sendsBeforeDefaults);
       expect(defaultSends.map((d) => d.mode)).toEqual(["steer"]);
+
+      // Silent one-shot thread_wake consumes `once` and releases awaitedScheduledTaskIds without starting a turn,
+      // and when_idle on an idle thread uses `mode: "queue"` (never `"auto"`).
+      const idleWakeThread = ThreadId.make("thread:idle-wake");
+      yield* Ref.update(threadsRef, (map) => {
+        const next = new Map(map);
+        next.set(idleWakeThread, {
+          id: idleWakeThread,
+          projectId: scratchProjectId,
+          title: "Idle Worker",
+          activeRunId: null,
+          deletedAt: null,
+          settledAt: null,
+          updatedAt: wakeNow,
+          createdAt: wakeNow,
+          status: "idle",
+        });
+        return next;
+      });
+      const silentOnceLis = (yield* bus.upsertListener({
+        name: "Silent once wake",
+        owner: { kind: "thread", threadId: idleWakeThread },
+        scope: { kind: "global" },
+        eventTypePattern: "silent_once.*",
+        once: true,
+        action: { kind: "thread_wake", threadId: idleWakeThread, urgency: "silent" },
+      })).listener;
+      yield* bus.awaitListeners({
+        threadId: idleWakeThread,
+        listenerIds: [silentOnceLis.id],
+        awaited: true,
+      });
+      expect(awaitedByThread.get(idleWakeThread)?.has(silentOnceLis.id)).toBe(true);
+      const idleSendsBefore = (yield* Ref.get(dispatchedRef)).filter(
+        (d) => d.kind === "send" && d.threadId === idleWakeThread,
+      ).length;
+      const silentOnceEmitted = (yield* bus.emit({
+        eventType: "silent_once.done",
+        scope: { kind: "global" },
+        title: "Silent completion",
+      })).event;
+      expect(yield* bus.countEventDeliveries(silentOnceEmitted.id)).toBe(0);
+      expect(
+        (yield* Ref.get(dispatchedRef)).filter(
+          (d) => d.kind === "send" && d.threadId === idleWakeThread,
+        ).length,
+      ).toBe(idleSendsBefore);
+      expect(awaitedByThread.get(idleWakeThread)?.has(silentOnceLis.id)).toBe(false);
+      expect(
+        (yield* bus.snapshot({ threadId: idleWakeThread })).listeners.find(
+          (l) => l.id === silentOnceLis.id,
+        )?.enabled,
+      ).toBe(false);
+
+      yield* bus.upsertListener({
+        name: "Idle queue wake",
+        owner: { kind: "thread", threadId: idleWakeThread },
+        scope: { kind: "global" },
+        eventTypePattern: "idle_queue.*",
+        once: true,
+        action: { kind: "thread_wake", threadId: idleWakeThread, urgency: "when_idle" },
+      });
+      yield* bus.emit({
+        eventType: "idle_queue.ping",
+        scope: { kind: "global" },
+        title: "Idle when_idle ping",
+      });
+      const idleSendsAfter = (yield* Ref.get(dispatchedRef))
+        .filter((d) => d.kind === "send" && d.threadId === idleWakeThread)
+        .slice(idleSendsBefore);
+      expect(idleSendsAfter.map((d) => d.mode)).toEqual(["queue"]);
+
+      // Worker thread notifications increment thread source fireCount/lastFiredAt,
+      // and reassigning a worker thread disables & releases thread waits bound to the previous bot's sources.
+      const beforeWorkerFire = (yield* bus.getSource(threadSourceId))?.fireCount ?? 0;
+      yield* bots.notifyBotFromThread({
+        threadId: ownedThread,
+        urgency: "silent",
+        title: "Counted worker update",
+        message: "Should increment fireCount.",
+      });
+      const afterWorkerFire = yield* bus.getSource(threadSourceId);
+      expect(afterWorkerFire?.fireCount).toBe(beforeWorkerFire + 1);
+      expect(afterWorkerFire?.lastFiredAt).not.toBeNull();
+
+      const opsOnlyGlobalSrc = (yield* bus.upsertSource({
+        name: "Ops Restricted Feed",
+        scope: { kind: "global" },
+        targetBotIds: [ops.id],
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "ops_only.tick" },
+      })).source;
+      const ownedWaitForOpsSrc = (yield* bus.upsertListener({
+        name: "Owned thread waits on ops-only source",
+        owner: { kind: "thread", threadId: ownedThread },
+        scope: { kind: "global" },
+        sourceId: opsOnlyGlobalSrc.id,
+        eventTypePattern: "ops_only.tick",
+        once: true,
+        action: { kind: "thread_wake", threadId: ownedThread },
+      })).listener;
+      yield* bus.awaitListeners({
+        threadId: ownedThread,
+        listenerIds: [ownedWaitForOpsSrc.id],
+        awaited: true,
+      });
+      expect(awaitedByThread.get(ownedThread)?.has(ownedWaitForOpsSrc.id)).toBe(true);
+      yield* bots.assignThread({ threadId: ownedThread, botId: outsider.id });
+      expect(awaitedByThread.get(ownedThread)?.has(ownedWaitForOpsSrc.id)).toBe(false);
+      expect(
+        (yield* bus.snapshot({ threadId: ownedThread })).listeners.find(
+          (l) => l.id === ownedWaitForOpsSrc.id,
+        )?.enabled,
+      ).toBe(false);
+      yield* bots.assignThread({ threadId: ownedThread, botId: ops.id });
+
+      // Removing a bot from a room reconciles channel-scoped source audiences and disables its channel listeners.
+      yield* bots.upsertRoom({
+        id: room.id,
+        name: room.name,
+        memberBotIds: [ops.id, outsider.id],
+      });
+      const chanTargetedSrc = (yield* bus.upsertSource({
+        name: "Channel Restricted Hook",
+        scope: { kind: "channel", roomId: room.id },
+        targetBotIds: [ops.id, outsider.id],
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "chan.restricted" },
+      })).source;
+      const outsiderChanLis = (yield* bus.upsertListener({
+        name: "Outsider channel listener",
+        owner: { kind: "bot", botId: outsider.id },
+        scope: { kind: "channel", roomId: room.id },
+        sourceId: chanTargetedSrc.id,
+        eventTypePattern: "chan.restricted",
+        action: { kind: "bot_inbox", botId: outsider.id, urgency: "silent" },
+      })).listener;
+      yield* bots.upsertRoom({
+        id: room.id,
+        name: room.name,
+        memberBotIds: [ops.id],
+      });
+      expect((yield* bus.getSource(chanTargetedSrc.id))?.targetBotIds).toEqual([ops.id]);
+      expect(
+        (yield* bus.snapshot({ botId: outsider.id })).listeners.find(
+          (l) => l.id === outsiderChanLis.id,
+        )?.enabled,
+      ).toBe(false);
 
       // Pre-upgrade bot with thread_listener_seeded=0 gets seeded on first worker notify without needing assignThread.
       const legacyBotId = BotId.make("bot:legacy-upgrade");

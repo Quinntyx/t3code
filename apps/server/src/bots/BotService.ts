@@ -1388,6 +1388,12 @@ export const layer = Layer.effect(
               WHERE room_id = ${roomId} AND NOT ${sql.in("bot_id", allowedList)}
             `.pipe(Effect.ignore);
           }
+          yield* eventBus
+            .reconcileChannelSources(
+              roomId,
+              allowedList.map((id) => BotId.make(id)),
+            )
+            .pipe(Effect.ignore);
         }
 
         yield* notifyListChanged;
@@ -1618,6 +1624,7 @@ export const layer = Layer.effect(
         yield* sql`DELETE FROM bot_thread_assignments WHERE thread_id = ${input.threadId}`.pipe(
           Effect.mapError(mapUnknownBotError("Could not unassign thread from bot.")),
         );
+        yield* eventBus.reconcileThreadOwnerListeners(input.threadId).pipe(Effect.ignore);
         yield* notifyListChanged;
         return { threadId: input.threadId, botId: null, lifetime: null };
       }
@@ -1687,6 +1694,7 @@ export const layer = Layer.effect(
             mapUnknownBotError("Could not register worker thread event source.", input.botId),
           ),
         );
+      yield* eventBus.reconcileThreadOwnerListeners(input.threadId).pipe(Effect.ignore);
       yield* seedBotOwnedThreadListenerOnce(input.botId);
 
       yield* notifyListChanged;
@@ -3223,11 +3231,9 @@ export const layer = Layer.effect(
           botId,
           title: threadTitle,
         })
-        .pipe(
-          Effect.mapError(mapUnknownBotError("Could not register worker thread source.", botId)),
-        );
-      if (!source.enabled) {
-        return { delivered: false, botId };
+        .pipe(Effect.orElseSucceed(() => null));
+      if (source === null || !source.enabled) {
+        return { delivered: false, botId: source === null ? null : botId };
       }
       yield* seedBotOwnedThreadListenerOnce(botId);
       const emitted = yield* eventBus
@@ -3843,6 +3849,7 @@ export const layer = Layer.effect(
         yield* sql`DELETE FROM bot_thread_assignments WHERE thread_id = ${event.threadId}`.pipe(
           Effect.ignore,
         );
+        yield* eventBus.reconcileThreadOwnerListeners(event.threadId).pipe(Effect.ignore);
         yield* notifyListChanged;
         return;
       }
@@ -4370,20 +4377,16 @@ export const layer = Layer.effect(
           if (shell === null || shell.deletedAt !== null) return "ignored" as const;
           const urgency = event.urgency ?? action.urgency ?? "when_idle";
           if (urgency === "silent") {
-            return "ignored" as const;
+            return "silent" as const;
           }
           const payloadPreview = safeJsonPreview(event.payload, 2_000);
           const text = action.promptTemplate
             ? `${action.promptTemplate}\n\n<event type="${event.eventType}" title="${event.title}">\n${payloadPreview}\n</event>`
             : `<event type="${event.eventType}" title="${event.title}">\n${payloadPreview}\n</event>`;
+          // For `when_idle`, always use `"queue"` so authoritative dispatch starts immediately if
+          // idle or queues if a run started concurrently (never steering an active turn).
           const primaryMode =
-            urgency === "interrupt"
-              ? shell.activeRunId !== null
-                ? "steer"
-                : "auto"
-              : shell.activeRunId !== null
-                ? "queue"
-                : "auto";
+            urgency === "interrupt" ? (shell.activeRunId !== null ? "steer" : "auto") : "queue";
           const sent = yield* threadManagement
             .sendToThread({
               projectId: shell.projectId,

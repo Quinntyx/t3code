@@ -44,6 +44,7 @@ import { RoomForm } from "./RoomForm";
 import {
   botAccentClasses,
   defaultEventPatternForSource,
+  formatAutoListenerName,
   unwrapBotCommandResult,
 } from "./bots.logic";
 
@@ -362,6 +363,8 @@ function ChannelListenersEditor(props: {
   const [adding, setAdding] = useState(false);
   const [sourceId, setSourceId] = useState("");
   const [eventTypePattern, setEventTypePattern] = useState("");
+  const [filterFieldPath, setFilterFieldPath] = useState("");
+  const [filterEquals, setFilterEquals] = useState("");
   const [messageTemplate, setMessageTemplate] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -399,12 +402,21 @@ function ChannelListenersEditor(props: {
 
   const addListener = async () => {
     if (!selectedSource) return;
+    const filters = filterFieldPath.trim()
+      ? [
+          {
+            fieldPath: filterFieldPath.trim(),
+            ...(filterEquals.trim() ? { equals: filterEquals.trim() } : {}),
+          },
+        ]
+      : [];
     const input: EventListenerUpsertInput = {
-      name: `${selectedSource.name} → #${room.name}`,
+      name: formatAutoListenerName(selectedSource.name, `#${room.name}`),
       owner: { kind: "room", roomId: room.id },
       scope: selectedSource.scope,
       sourceId: selectedSource.id,
       eventTypePattern: pattern,
+      filters,
       action: {
         kind: "room_message",
         roomId: room.id,
@@ -419,6 +431,8 @@ function ChannelListenersEditor(props: {
       setAdding(false);
       setSourceId("");
       setEventTypePattern("");
+      setFilterFieldPath("");
+      setFilterEquals("");
       setMessageTemplate("");
     }
   };
@@ -481,6 +495,31 @@ function ChannelListenersEditor(props: {
                     value={eventTypePattern}
                     onChange={(event) => setEventTypePattern(event.target.value)}
                     placeholder={defaultPattern}
+                  />
+                </div>
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <Label htmlFor="channel-listener-filter-path">
+                    <T>Payload field (optional)</T>
+                  </Label>
+                  <Input
+                    id="channel-listener-filter-path"
+                    value={filterFieldPath}
+                    onChange={(event) => setFilterFieldPath(event.target.value)}
+                    placeholder="body.action"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="channel-listener-filter-equals">
+                    <T>Equals value</T>
+                  </Label>
+                  <Input
+                    id="channel-listener-filter-equals"
+                    value={filterEquals}
+                    onChange={(event) => setFilterEquals(event.target.value)}
+                    placeholder="opened"
+                    disabled={!filterFieldPath.trim()}
                   />
                 </div>
               </div>

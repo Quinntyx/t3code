@@ -17,14 +17,12 @@ import {
   MessageSquareIcon,
   PlusIcon,
 } from "lucide-react";
-import { useState } from "react";
 
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { cn } from "../../lib/utils";
 import { useEnvironmentEvents } from "../../state/bots";
 import { useThreadShells } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
-import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import type { BotProfileTab } from "./BotProfileModal";
 import {
@@ -34,7 +32,6 @@ import {
   formatListenerActionLabel,
   parseNowMinuteMs,
   resolveBotPresenceStatus,
-  unwrapBotCommandResult,
 } from "./bots.logic";
 
 const PRESENCE_DOT_CLASS: Record<"working" | "active" | "reactive" | "attention", string> = {
@@ -358,11 +355,6 @@ function DmPanel(props: {
       .filter((shell) => shell.environmentId === environmentId)
       .map((shell) => [shell.id, shell.title]),
   );
-  const extendLifetime = useAtomCommand(serverEnvironment.extendBotThreadLifetime);
-  const canExtendLifetime = useAtomValue(
-    serverEnvironment.extendBotThreadLifetime.permissionAtom(environmentId),
-  );
-  const [busy, setBusy] = useState(false);
 
   const botListeners = listeners.filter(
     (listener) => listener.owner.kind === "bot" && listener.owner.botId === bot.id,
@@ -471,29 +463,6 @@ function DmPanel(props: {
                       >
                         {display.label}
                       </span>
-                    ) : (
-                      <span />
-                    )}
-                    {lifetime && lifetime.settledAt === null ? (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="micro"
-                        disabled={busy || !canExtendLifetime}
-                        onClick={() => {
-                          setBusy(true);
-                          void extendLifetime({
-                            environmentId,
-                            input: { threadId, additionalMinutes: 30 },
-                          })
-                            .then((result) => {
-                              unwrapBotCommandResult(result, gt("Could not extend lifetime"), m);
-                            })
-                            .finally(() => setBusy(false));
-                        }}
-                      >
-                        <T>+30m</T>
-                      </Button>
                     ) : null}
                   </div>
                 </li>

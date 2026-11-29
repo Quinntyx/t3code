@@ -928,7 +928,8 @@ it.effect(
       yield* bus.runDueWork();
       expect(deliveredToBots).toEqual([]);
 
-      // Narrowing an unrestricted source to [botA] releases a waiting unassigned thread listener.
+      // Narrowing an unrestricted source to [botA] releases a waiting unassigned thread listener,
+      // and neither setListenerEnabled nor awaitListeners can revive or await an ineligible listener.
       const narrowSource = (yield* bus.upsertSource({
         name: "Narrow Source",
         scope: { kind: "global" },
@@ -957,6 +958,86 @@ it.effect(
         config: narrowSource.config,
       });
       expect(awaitedByThread.get(waitThread)?.has(narrowThreadLis.id)).toBe(false);
+      const reviveErr = yield* bus
+        .setListenerEnabled({ listenerId: narrowThreadLis.id, enabled: true })
+        .pipe(Effect.flip);
+      expect(reviveErr.message).toContain("does not publish to that thread");
+      const ineligibleAwait = yield* bus.awaitListeners({
+        threadId: waitThread,
+        listenerIds: [narrowThreadLis.id],
+        awaited: true,
+      });
+      expect(ineligibleAwait.matched).toEqual([]);
+      expect(ineligibleAwait.unmatched).toEqual([narrowThreadLis.id]);
+
+      // Public upsertSource rejects thread-kind sources and rejects overwriting managed thread sources;
+      // ensureThreadSource rejects stale bot owners when bot_thread_assignments disagrees.
+      const ownedThread = ThreadId.make("thread:managed-src");
+      const ownedNowIso = DateTime.formatIso(yield* DateTime.now);
+      yield* sql`
+        INSERT INTO bot_thread_assignments (thread_id, bot_id, assigned_at)
+        VALUES (${ownedThread}, ${botA}, ${ownedNowIso})
+      `;
+      const managedThreadSrc = yield* bus.ensureThreadSource({
+        threadId: ownedThread,
+        botId: botA,
+        title: "Managed Worker",
+      });
+      const publicCreateThreadSrcErr = yield* bus
+        .upsertSource({
+          name: "Spoofed Thread Source",
+          scope: { kind: "global" },
+          config: { kind: "thread", threadId: ownedThread, eventType: "thread.update" },
+        })
+        .pipe(Effect.flip);
+      expect(publicCreateThreadSrcErr.message).toContain("managed automatically");
+      const publicMutateThreadSrcErr = yield* bus
+        .upsertSource({
+          id: managedThreadSrc.id,
+          name: "Hijacked Thread Source",
+          scope: { kind: "global" },
+          config: { kind: "timer_interval", everyMs: 60_000, eventType: "hijack.tick" },
+        })
+        .pipe(Effect.flip);
+      expect(publicMutateThreadSrcErr.message).toContain("cannot be modified directly");
+      const staleOwnerErr = yield* bus
+        .ensureThreadSource({
+          threadId: ownedThread,
+          botId: botB,
+          title: "Stale Reversion",
+        })
+        .pipe(Effect.flip);
+      expect(staleOwnerErr.message).toContain("no longer matches");
+
+      // Multi-bot source pruning on bot deletion disables & releases waits for the deleted bot's thread listeners.
+      const multiTargetSrc = (yield* bus.upsertSource({
+        name: "Multi Target Source",
+        scope: { kind: "global" },
+        targetBotIds: [botA, botB],
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "multi.tick" },
+      })).source;
+      const ownedThreadWaitLis = (yield* bus.upsertListener({
+        name: "owned-thread-multi-wait",
+        owner: { kind: "thread", threadId: ownedThread },
+        scope: { kind: "global" },
+        sourceId: multiTargetSrc.id,
+        eventTypePattern: "multi.tick",
+        once: true,
+        action: { kind: "thread_wake", threadId: ownedThread },
+      })).listener;
+      yield* bus.awaitListeners({
+        threadId: ownedThread,
+        listenerIds: [ownedThreadWaitLis.id],
+        awaited: true,
+      });
+      expect(awaitedByThread.get(ownedThread)?.has(ownedThreadWaitLis.id)).toBe(true);
+      yield* bus.cleanupScope({ kind: "bot", botId: botA });
+      expect(awaitedByThread.get(ownedThread)?.has(ownedThreadWaitLis.id)).toBe(false);
+      expect(
+        (yield* bus.snapshot({ threadId: ownedThread })).listeners.find(
+          (l) => l.id === ownedThreadWaitLis.id,
+        )?.enabled,
+      ).toBe(false);
 
       // Deleting the sole target bot leaves targetBotIds=[] (orphaned) and blocks blind re-enable.
       const orphanSource = (yield* bus.upsertSource({
@@ -974,6 +1055,87 @@ it.effect(
         .pipe(Effect.flip);
       expect(reenableErr.message).toContain("no active target bots");
     }).pipe(Effect.provide(makeTestLayer({ awaitedByThread })));
+  },
+);
+
+it.effect(
+  "re-checks live source audience before each listener during a multi-listener dispatch",
+  () => {
+    const firstEntered = Deferred.makeUnsafe<void>();
+    const resumeFirst = Deferred.makeUnsafe<void>();
+    return Effect.gen(function* () {
+      const bus = yield* EventBusService.EventBusService;
+      const sql = yield* BotDatabase.BotDatabase;
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      const botA = BotId.make("bot:live-a");
+      const botB = BotId.make("bot:live-b");
+      yield* sql`
+        INSERT INTO bots (bot_id, handle, name, model_selection_json, created_at, updated_at)
+        VALUES (${botA}, 'live-a', 'Live A', '{"instanceId":"codex","model":"gpt-6.1-sol"}', ${nowIso}, ${nowIso}),
+               (${botB}, 'live-b', 'Live B', '{"instanceId":"codex","model":"gpt-6.1-sol"}', ${nowIso}, ${nowIso})
+      `;
+      const source = (yield* bus.upsertSource({
+        name: "Live Audience Source",
+        scope: { kind: "global" },
+        targetBotIds: [botA, botB],
+        config: { kind: "timer_interval", everyMs: 600_000, eventType: "live.alert" },
+      })).source;
+      yield* bus.upsertListener({
+        name: "listener-a",
+        owner: { kind: "bot", botId: botA },
+        scope: { kind: "global" },
+        sourceId: source.id,
+        eventTypePattern: "live.alert",
+        action: { kind: "bot_inbox", botId: botA, urgency: "silent" },
+      });
+      yield* bus.upsertListener({
+        name: "listener-b",
+        owner: { kind: "bot", botId: botB },
+        scope: { kind: "global" },
+        sourceId: source.id,
+        eventTypePattern: "live.alert",
+        action: { kind: "bot_inbox", botId: botB, urgency: "silent" },
+      });
+
+      const delivered: Array<string> = [];
+      let pausedFirst = false;
+      yield* bus.registerActionExecutor(({ listener }) =>
+        Effect.gen(function* () {
+          if (listener.owner.kind === "bot") {
+            delivered.push(listener.owner.botId);
+          }
+          if (!pausedFirst) {
+            pausedFirst = true;
+            yield* Deferred.succeed(firstEntered, undefined);
+            yield* Deferred.await(resumeFirst);
+          }
+          return "handled" as const;
+        }),
+      );
+
+      const emitFiber = yield* Effect.forkChild(
+        bus.emit({
+          sourceId: source.id,
+          eventType: "live.alert",
+          scope: { kind: "global" },
+          title: "Mid-dispatch narrow test",
+        }),
+      );
+      yield* Deferred.await(firstEntered);
+      // Narrow source to only whichever bot ran first so the second listener must NOT receive delivery.
+      const firstBot = delivered[0] as BotId;
+      yield* bus.upsertSource({
+        id: source.id,
+        name: source.name,
+        scope: { kind: "global" },
+        targetBotIds: [firstBot],
+        config: source.config,
+      });
+      yield* Deferred.succeed(resumeFirst, undefined);
+      yield* Fiber.join(emitFiber);
+
+      expect(delivered).toEqual([firstBot]);
+    }).pipe(Effect.provide(makeTestLayer()));
   },
 );
 

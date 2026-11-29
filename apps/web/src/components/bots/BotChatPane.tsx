@@ -35,6 +35,7 @@ import { Button } from "../ui/button";
 import { Textarea } from "../ui/textarea";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { BotBubbledActionCard } from "./BotBubbledActionCard";
+import { renderBotMentionReference } from "./BotMentionPill";
 import { BotThreadTraceView } from "./BotThreadTraceView";
 import {
   type ActiveMentionQuery,
@@ -142,9 +143,9 @@ export function BotChatPane({
       .slice(0, 6);
   })();
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs read cursor to server when viewing unread bot DM or room
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs read cursor to server when viewing unread bot DM or room in chat mode
   useEffect(() => {
-    if (!canMarkRead) return;
+    if (!canMarkRead || viewMode !== "chat") return;
     if (activeRoom) {
       if (activeRoom.unreadCount > 0) {
         void markBotRead({ environmentId, input: { roomId: activeRoom.id } });
@@ -152,7 +153,7 @@ export function BotChatPane({
     } else if (activeBot && activeBot.unreadCount > 0) {
       void markBotRead({ environmentId, input: { botId: activeBot.id } });
     }
-  }, [activeBot, activeRoom, canMarkRead, environmentId, markBotRead]);
+  }, [activeBot, activeRoom, canMarkRead, environmentId, markBotRead, viewMode]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls DOM sentinel into view when new visible messages arrive
   useEffect(() => {
@@ -280,23 +281,8 @@ export function BotChatPane({
     : null;
 
   // Discord-style mention pill colored with the mentioned bot's username accent color.
-  const renderBotMention = (reference: ChatMarkdownContextReference) => {
-    if (reference.kind !== "bot-mention") return <span>{reference.label}</span>;
-    const mentioned = botsByHandle.get(reference.contextId.toLowerCase());
-    if (!mentioned) return <span>{reference.label}</span>;
-    return (
-      <button
-        type="button"
-        onClick={() => onOpenBotProfile?.(mentioned.id)}
-        className={cn(
-          "mx-0.5 inline-flex items-baseline rounded px-1 py-0 align-baseline font-medium transition-colors",
-          botAccentClasses(mentioned.accentColor).mentionPill,
-        )}
-      >
-        @{mentioned.handle}
-      </button>
-    );
-  };
+  const renderBotMention = (reference: ChatMarkdownContextReference) =>
+    renderBotMentionReference(reference, botsByHandle, onOpenBotProfile);
 
   return (
     <div className="flex min-w-0 flex-1 flex-col bg-background">

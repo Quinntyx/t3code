@@ -121,15 +121,30 @@ export function BotsSidebar({
     searchQuery,
   });
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- document-level listeners and focus management for the cursor context menu
+  const menuSessionKey = contextMenu
+    ? `${contextMenu.x}:${contextMenu.y}:${contextMenu.target.kind}:${
+        contextMenu.target.kind === "room"
+          ? contextMenu.target.room.id
+          : contextMenu.target.kind === "bot"
+            ? contextMenu.target.bot.id
+            : contextMenu.target.category.id
+      }`
+    : null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses the first enabled menuitem when a context menu opens (not on inline confirmDelete toggle)
   useEffect(() => {
-    if (!contextMenu) return;
+    if (!menuSessionKey) return;
+    menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus();
+  }, [menuSessionKey]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- document-level dismissal and keyboard navigation for the cursor context menu
+  useEffect(() => {
+    if (!menuSessionKey) return;
     const getItems = () =>
       Array.from(
         menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ??
           [],
       );
-    getItems()[0]?.focus();
     const close = () => setContextMenu(null);
     const onPointerDown = (event: PointerEvent) => {
       if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
@@ -167,7 +182,7 @@ export function BotsSidebar({
       window.removeEventListener("resize", close);
       window.removeEventListener("scroll", close, true);
     };
-  }, [contextMenu]);
+  }, [menuSessionKey]);
 
   const toggleCategoryCollapse = (category: BotCategory) => {
     const currentCollapsed = localCollapsed[category.id] ?? category.collapsed;

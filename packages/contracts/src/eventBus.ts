@@ -25,7 +25,7 @@ export const EventWeekday = Schema.Int.check(
 export type EventWeekday = typeof EventWeekday.Type;
 
 const EVENT_SOURCE_NAME_MAX_CHARS = 80;
-const EVENT_LISTENER_NAME_MAX_CHARS = 100;
+export const EVENT_LISTENER_NAME_MAX_CHARS = 100;
 const EVENT_TYPE_MAX_CHARS = 120;
 const EVENT_TITLE_MAX_CHARS = 240;
 

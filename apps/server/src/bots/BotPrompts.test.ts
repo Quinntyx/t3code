@@ -14,13 +14,14 @@ import {
 } from "./BotPrompts.ts";
 
 describe("BotPrompts", () => {
-  it("parses @handle mentions case-insensitively without duplicates or email addresses", () => {
+  it("parses @handle mentions case-insensitively without duplicates, URLs, fences, or email addresses", () => {
     const known = new Set(["ops", "reviewer"]);
     const matched = parseBotMentions(
-      "Hey @Ops and @REVIEWER, cc alice@ops.example.com and @ops again",
+      "Hey @Ops and FYI:@REVIEWER, cc alice@ops.example.com, https://example.com/?@ops, ~~~\n@ops\n~~~ and @ops again",
       known,
     );
     expect(matched).toEqual(["ops", "reviewer"]);
+    expect(parseBotMentions("https://example.com/?@ops\n~~~\n@reviewer\n~~~", known)).toEqual([]);
   });
 
   it("slugifies bot handles and room slugs safely", () => {

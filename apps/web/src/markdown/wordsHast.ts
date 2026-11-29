@@ -566,7 +566,7 @@ const link = (href: string, label: string, properties: Element["properties"] = {
 });
 
 const BOT_MENTION_URL_PREFIX = "t3-context://v1/bot-mention/";
-const BOT_MENTION_BOUNDARY = /[\s([{"'“‘]/;
+const BOT_MENTION_BOUNDARY = /[\s([{"'“‘:,;!>—–]/;
 const BOT_MENTION_HANDLE_CHAR = /[A-Za-z0-9_-]/;
 const PLAIN_URL_RE = /https?:\/\/[^\s<>()]+/g;
 const botMentionHandleMapCache = new WeakMap<ReadonlyArray<string>, ReadonlyMap<string, string>>();

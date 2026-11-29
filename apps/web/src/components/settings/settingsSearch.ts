@@ -1194,12 +1194,6 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("heartbeat timer webhook mcp push recurring schedule")],
   },
   {
-    id: "event-listeners",
-    title: msg("Event listeners"),
-    to: "/settings/bots",
-    searchTerms: [msg("filter listener scope thread wake inbox automation")],
-  },
-  {
     id: "scheduled-tasks",
     title: msg("Scheduled tasks"),
     to: "/settings/bots",

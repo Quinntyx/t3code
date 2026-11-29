@@ -124,9 +124,13 @@ export function parseBotMentions(
   text: string,
   knownHandles: ReadonlySet<string>,
 ): ReadonlyArray<string> {
-  const stripped = text.replace(/```[\s\S]*?```/g, " ").replace(/`[^`]*`/g, " ");
+  const stripped = text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/~~~[\s\S]*?~~~/g, " ")
+    .replace(/`[^`]*`/g, " ")
+    .replace(/https?:\/\/[^\s<>()]+/g, " ");
   const matches = new Set<string>();
-  const regex = /(^|[^a-zA-Z0-9._%+-])@([a-z0-9][a-z0-9-_]{0,31})\b/gi;
+  const regex = /(^|[\s([{"'“‘:,;!>—–])@([a-z0-9][a-z0-9-_]{0,31})\b/gi;
   let match: RegExpExecArray | null = null;
   while ((match = regex.exec(stripped)) !== null) {
     const candidate = match[2]?.toLowerCase();
@@ -252,7 +256,7 @@ export function buildBotSystemPromptAddendum(
     `You are "${bot.name}" (@${bot.handle}, id: ${bot.id}), a persistent autonomous Bot inside T3 Code.`,
     ``,
     `## Output & Monologue Rules (CRITICAL)`,
-    `- Your plain assistant prose output is PRIVATE INTERNAL MONOLOGUE. The user does NOT see plain prose unless they explicitly toggle Monologue on.`,
+    `- Your plain assistant prose output is PRIVATE INTERNAL MONOLOGUE. The user does NOT see plain prose unless they switch to Agent trace.`,
     `- Whenever you want to say something to the user (in DM or in a Room), you MUST call the \`send_bot_message\` tool.`,
     `- On a proactive timer/heartbeat turn, if nothing warrants notifying the user, simply do NOT call \`send_bot_message\`.`,
     `- On a direct user message or room @mention, reply snappily FIRST via \`send_bot_message\`, then handle inbox housekeeping or memory updates after.`,
@@ -378,7 +382,7 @@ export function buildBotTurnPrompt(input: BotTurnContextInput): string {
     `current_time: ${input.nowIso}`,
     `last_user_message: ${elapsedSince(input.lastUserMessageAt, input.nowIso)}`,
     `last_activity: ${elapsedSince(input.lastActivityAt, input.nowIso)}`,
-    `rules: Plain prose is private monologue (never shown unless user toggles Monologue). Call send_bot_message (pass roomId for a room, omit for DM) to speak to the user.`,
+    `rules: Plain prose is private monologue (shown only in Agent trace). Call send_bot_message (pass roomId for a room, omit for DM) to speak to the user.`,
     ...(personaLine ? [personaLine] : []),
     ``,
     `## Channels (${input.channels.length})`,

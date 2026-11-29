@@ -21,6 +21,7 @@ import {
   deriveBotInlineStatus,
   detectActiveMentionQuery,
   filterVisibleBotMessages,
+  formatAutoListenerName,
   formatBotLifetimeDisplay,
   formatContextReleaseCountdown,
   groupBotsAndRoomsByCategory,
@@ -276,6 +277,10 @@ describe("bots.logic", () => {
       "t3-context://v1/bot-mention/Ops",
       "t3-context://v1/bot-mention/review",
     ]);
+    expect(mentionHrefs("FYI:@ops and (@review): check")).toEqual([
+      "t3-context://v1/bot-mention/Ops",
+      "t3-context://v1/bot-mention/review",
+    ]);
     expect(mentionHrefs("mail me at dev@ops.co and ping @unknown")).toEqual(["mailto:dev@ops.co"]);
     expect(mentionHrefs("```\n@ops\n```")).toEqual([]);
     expect(mentionHrefs("~~~\n@ops\n~~~")).toEqual([]);
@@ -350,6 +355,15 @@ describe("bots.logic", () => {
         config: { kind: "timer_interval", everyMs: 60_000, eventType: "custom.tick" },
       }),
     ).toBe("custom.tick");
+    expect(
+      defaultEventPatternForSource({
+        ...base,
+        config: { kind: "thread", threadId: "thread:w1" as never, eventType: "thread.update" },
+      }),
+    ).toBe("thread.*");
+    const longAutoName = formatAutoListenerName("A".repeat(80), "B".repeat(80));
+    expect(longAutoName.length).toBeLessThanOrEqual(100);
+    expect(longAutoName).toContain(" → ");
   });
 
   it("hides system-only message kinds from the chat view", () => {

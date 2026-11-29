@@ -446,7 +446,7 @@ export function BotsSettingsPanel(target: {
         : "15",
     );
     setSourceTimeOfDay(config.kind === "timer_fixed_time" ? config.timeOfDay : "03:00");
-    setSourceEventType(configEventType(config) || DEFAULT_SOURCE_EVENT_TYPES[config.kind]);
+    setSourceEventType(configEventType(config));
     setSourceWebhookSecret("");
     setSourceMcpServerId(config.kind === "mcp_push" ? (config.serverId ?? "") : "");
     setSourceMcpMethod(config.kind === "mcp_push" ? config.methodPattern : "notifications/*");
@@ -511,12 +511,13 @@ export function BotsSettingsPanel(target: {
     const existingSignature =
       existingConfig?.kind === "webhook" ? (existingConfig.signature ?? null) : null;
     let config: EventSourceConfig;
+    const trimmedEventType = sourceEventType.trim();
     if (sourceKind === "timer_interval") {
       const mins = Math.max(1, Math.min(10080, Math.round(Number(sourceIntervalMinutes) || 15)));
       config = {
         kind: "timer_interval",
         everyMs: mins * 60_000,
-        eventType: sourceEventType.trim() || "timer.tick",
+        ...(trimmedEventType ? { eventType: trimmedEventType } : {}),
       };
     } else if (sourceKind === "timer_fixed_time") {
       const preservedWeekdays =
@@ -525,7 +526,7 @@ export function BotsSettingsPanel(target: {
         kind: "timer_fixed_time",
         timeOfDay: sourceTimeOfDay || "03:00",
         ...(preservedWeekdays ? { weekdays: preservedWeekdays } : {}),
-        eventType: sourceEventType.trim() || "timer.daily",
+        ...(trimmedEventType ? { eventType: trimmedEventType } : {}),
       };
     } else if (sourceKind === "webhook") {
       const signature = trimmedSecret
@@ -535,7 +536,7 @@ export function BotsSettingsPanel(target: {
         existingConfig?.kind === "webhook" ? existingConfig.maxDeliveryAgeMinutes : undefined;
       config = {
         kind: "webhook",
-        eventType: sourceEventType.trim() || "webhook.received",
+        ...(trimmedEventType ? { eventType: trimmedEventType } : {}),
         ...(signature ? { signature } : {}),
         ...(preservedMaxAge !== undefined ? { maxDeliveryAgeMinutes: preservedMaxAge } : {}),
       };

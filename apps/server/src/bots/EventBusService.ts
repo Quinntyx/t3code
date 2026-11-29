@@ -77,13 +77,11 @@ export interface EventBusActionExecution {
   readonly listener: EventListener;
 }
 
-export type EventBusActionOutcome = "handled" | "ignored" | "retry";
+export type EventBusActionOutcome = "handled" | "silent" | "ignored" | "retry";
 
 /**
- * Callback implemented by BotService / ThreadManagement bridge to execute matched listener actions.
- * - `"handled"`: executed cleanly (records delivery and consumes `once` listeners).
- * - `"ignored"`: not applicable (e.g. stale/spoofed expiry); skips re-evaluation for this event without consuming `once`.
- * - `"retry"`: transient failure; schedules bounded exponential backoff retry.
+ * Executes a matched listener action.
+ * `"handled"` & `"silent"` consume `once` (only `"handled"` counts as active delivery); `"ignored"` skips; `"retry"` backs off.
  */
 export type EventBusActionExecutor = (
   execution: EventBusActionExecution,
@@ -378,6 +376,13 @@ export class EventBusService extends Context.Service<
       sourceId: EventSourceId,
     ) => Effect.Effect<EventSource | null, EventBusError>;
     readonly countEventDeliveries: (eventId: StreamEventId) => Effect.Effect<number, EventBusError>;
+    readonly reconcileThreadOwnerListeners: (
+      threadId: ThreadId,
+    ) => Effect.Effect<void, EventBusError>;
+    readonly reconcileChannelSources: (
+      roomId: BotRoomId,
+      memberBotIds: ReadonlyArray<BotId>,
+    ) => Effect.Effect<void, EventBusError>;
     readonly awaitListeners: (input: {
       readonly threadId: ThreadId;
       readonly listenerIds: ReadonlyArray<string>;
@@ -911,8 +916,13 @@ export const layer = Layer.effect(
         ? EventSourceId.make(currentRow.source_id)
         : event.sourceId;
       const snapshottedTargetBotIds = parseTargetBotIdsJson(currentRow.target_bot_ids_json);
-      let liveSourceTargetBotIds: ReadonlyArray<BotId> | null = null;
-      if (effectiveSourceId !== null) {
+      const loadLiveSourceState = Effect.fn("EventBusService.loadLiveSourceState")(function* () {
+        if (effectiveSourceId === null) {
+          return {
+            cancelled: false as const,
+            liveSourceTargetBotIds: null as ReadonlyArray<BotId> | null,
+          };
+        }
         const sourceRows = yield* sql<{
           readonly enabled: number;
           readonly target_bot_ids_json: string | null;
@@ -927,9 +937,20 @@ export const layer = Layer.effect(
             WHERE event_id = ${event.id} AND status = 'pending'
           `.pipe(Effect.ignore);
           yield* notifyChanged;
-          return;
+          return {
+            cancelled: true as const,
+            liveSourceTargetBotIds: null as ReadonlyArray<BotId> | null,
+          };
         }
-        liveSourceTargetBotIds = parseTargetBotIdsJson(sourceRow.target_bot_ids_json);
+        return {
+          cancelled: false as const,
+          liveSourceTargetBotIds: parseTargetBotIdsJson(sourceRow.target_bot_ids_json),
+        };
+      });
+
+      const initialSourceState = yield* loadLiveSourceState();
+      if (initialSourceState.cancelled) {
+        return;
       }
 
       for (const row of candidateRows) {
@@ -945,28 +966,6 @@ export const layer = Layer.effect(
         `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly event_id: string }>));
         if (alreadyDelivered.length > 0) continue;
 
-        // Defense-in-depth scope, ownership, audience, runtime-mode ceiling, and policy check at dispatch time.
-        const dispatchAllowed = yield* assertListenerScopeAllowed(
-          listener.owner,
-          event.scope,
-          listener.action,
-        ).pipe(
-          Effect.andThen(assertSourceAudienceAllowed(snapshottedTargetBotIds, listener.owner)),
-          Effect.andThen(assertSourceAudienceAllowed(liveSourceTargetBotIds, listener.owner)),
-          Effect.andThen(
-            validateActionAndCeilings(listener.action, listener.runtimeModeCeiling, true),
-          ),
-          Effect.result,
-        );
-        if (dispatchAllowed._tag === "Failure") {
-          yield* Effect.logWarning("Skipping event listener blocked at dispatch time", {
-            listenerId: listener.id,
-            eventId: event.id,
-            reason: dispatchAllowed.failure.message,
-          });
-          continue;
-        }
-
         if (listener.once) {
           if (inFlightOnceListeners.has(listener.id)) {
             shouldRetryLater = true;
@@ -974,30 +973,59 @@ export const layer = Layer.effect(
           }
           inFlightOnceListeners.add(listener.id);
         }
+        let sourceCancelledMidDispatch = false;
         const retryNeeded = yield* Effect.ensuring(
           Effect.gen(function* () {
-            if (listener.once) {
-              const live = yield* sql<{ readonly enabled: number }>`
-                SELECT enabled FROM event_listeners WHERE listener_id = ${listener.id}
-              `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly enabled: number }>));
-              if (!live[0] || live[0].enabled !== 1) {
-                return false;
-              }
+            // Re-read live listener enabled state and live source audience right before executing
+            // so revocations or pauses during an earlier listener take effect immediately.
+            const liveListener = yield* sql<{ readonly enabled: number }>`
+              SELECT enabled FROM event_listeners WHERE listener_id = ${listener.id}
+            `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly enabled: number }>));
+            if (!liveListener[0] || liveListener[0].enabled !== 1) {
+              return false;
             }
+            const liveSource = yield* loadLiveSourceState();
+            if (liveSource.cancelled) {
+              sourceCancelledMidDispatch = true;
+              return false;
+            }
+            const dispatchAllowed = yield* assertListenerScopeAllowed(
+              listener.owner,
+              event.scope,
+              listener.action,
+            ).pipe(
+              Effect.andThen(assertSourceAudienceAllowed(snapshottedTargetBotIds, listener.owner)),
+              Effect.andThen(
+                assertSourceAudienceAllowed(liveSource.liveSourceTargetBotIds, listener.owner),
+              ),
+              Effect.andThen(
+                validateActionAndCeilings(listener.action, listener.runtimeModeCeiling, true),
+              ),
+              Effect.result,
+            );
+            if (dispatchAllowed._tag === "Failure") {
+              yield* Effect.logWarning("Skipping event listener blocked at dispatch time", {
+                listenerId: listener.id,
+                eventId: event.id,
+                reason: dispatchAllowed.failure.message,
+              });
+              return false;
+            }
+
             const outcome = yield* executor({ event, listener });
             if (outcome === "retry") {
               return true;
             }
             yield* sql`
-              INSERT OR IGNORE INTO event_deliveries (event_id, listener_id, delivered_at)
-              VALUES (${event.id}, ${listener.id}, ${now})
+              INSERT OR IGNORE INTO event_deliveries (event_id, listener_id, outcome, delivered_at)
+              VALUES (${event.id}, ${listener.id}, ${outcome}, ${now})
             `.pipe(Effect.ignore);
 
-            if (outcome === "handled") {
+            if (outcome === "handled" || outcome === "silent") {
               yield* sql`
                 UPDATE event_listeners
-                SET last_triggered_at = ${now},
-                    trigger_count = trigger_count + 1,
+                SET last_triggered_at = ${outcome === "handled" ? now : listener.lastTriggeredAt},
+                    trigger_count = trigger_count + ${outcome === "handled" ? 1 : 0},
                     enabled = CASE WHEN once = 1 THEN 0 ELSE enabled END,
                     updated_at = ${now}
                 WHERE listener_id = ${listener.id}
@@ -1012,6 +1040,9 @@ export const layer = Layer.effect(
             if (listener.once) inFlightOnceListeners.delete(listener.id);
           }),
         );
+        if (sourceCancelledMidDispatch) {
+          return;
+        }
         if (retryNeeded) {
           shouldRetryLater = true;
         }
@@ -1452,6 +1483,19 @@ export const layer = Layer.effect(
     const upsertSource: EventBusService["Service"]["upsertSource"] = Effect.fn(
       "EventBusService.upsertSource",
     )(function* (input) {
+      if (input.config.kind === "thread") {
+        return yield* eventBusError(
+          "Worker thread event sources are managed automatically by thread assignments.",
+        );
+      }
+      if (input.id !== undefined) {
+        const existingKind = yield* sql<{ readonly kind: string }>`
+          SELECT kind FROM event_sources WHERE source_id = ${input.id}
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not inspect existing event source.")));
+        if (existingKind[0]?.kind === "thread") {
+          return yield* eventBusError("Worker thread event sources cannot be modified directly.");
+        }
+      }
       return yield* upsertSourceInternal(input);
     }, mutationPermit.withPermits(1));
 
@@ -1681,6 +1725,34 @@ export const layer = Layer.effect(
       if (input.enabled) {
         yield* assertListenerScopeAllowed(decoded.owner, decoded.scope, decoded.action);
         yield* validateActionAndCeilings(decoded.action, decoded.runtimeModeCeiling, true);
+        if (decoded.sourceId !== null) {
+          const sourceRows = yield* sql<{
+            readonly scope_kind: string;
+            readonly scope_id: string | null;
+            readonly target_bot_ids_json: string | null;
+          }>`
+            SELECT scope_kind, scope_id, target_bot_ids_json
+            FROM event_sources
+            WHERE source_id = ${decoded.sourceId}
+          `.pipe(
+            Effect.mapError(mapUnknownEventError("Could not verify bound event source audience.")),
+          );
+          const sourceRow = sourceRows[0];
+          if (!sourceRow) {
+            return yield* eventBusError("Bound event source no longer exists.");
+          }
+          const scopeCols = encodeScopeColumns(decoded.scope);
+          if (
+            sourceRow.scope_kind !== scopeCols.scopeKind ||
+            sourceRow.scope_id !== scopeCols.scopeId
+          ) {
+            return yield* eventBusError("Listener scope must match the bound event source scope.");
+          }
+          yield* assertSourceAudienceAllowed(
+            parseTargetBotIdsJson(sourceRow.target_bot_ids_json),
+            decoded.owner,
+          );
+        }
       }
       yield* sql`
         UPDATE event_listeners
@@ -1723,15 +1795,55 @@ export const layer = Layer.effect(
       if (input.listenerIds.length === 0) {
         return { matched: [], unmatched: [] };
       }
-      const rows = yield* sql<{ readonly listener_id: string }>`
-        SELECT listener_id FROM event_listeners
+      const rows = yield* sql<EventListenerRow>`
+        SELECT * FROM event_listeners
         WHERE owner_kind = 'thread'
           AND owner_id = ${input.threadId}
           AND ${sql.in("listener_id", input.listenerIds)}
           AND (${input.awaited ? 1 : 0} = 0 OR enabled = 1)
       `.pipe(Effect.mapError(mapUnknownEventError("Could not load thread event listeners.")));
-      const initialMatched = rows.map((row) => EventListenerId.make(row.listener_id));
-      let matched = initialMatched;
+      const initialMatched: Array<EventListenerId> = [];
+      for (const row of rows) {
+        if (!input.awaited) {
+          initialMatched.push(EventListenerId.make(row.listener_id));
+          continue;
+        }
+        const decoded = yield* decodeListenerRow(row).pipe(Effect.orElseSucceed(() => null));
+        if (!decoded) continue;
+        const scopeCheck = yield* assertListenerScopeAllowed(
+          decoded.owner,
+          decoded.scope,
+          decoded.action,
+        ).pipe(Effect.result);
+        if (scopeCheck._tag === "Failure") continue;
+        if (decoded.sourceId !== null) {
+          const sourceRows = yield* sql<{
+            readonly scope_kind: string;
+            readonly scope_id: string | null;
+            readonly target_bot_ids_json: string | null;
+          }>`
+            SELECT scope_kind, scope_id, target_bot_ids_json
+            FROM event_sources
+            WHERE source_id = ${decoded.sourceId}
+          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<never>));
+          const sourceRow = sourceRows[0];
+          if (!sourceRow) continue;
+          const scopeCols = encodeScopeColumns(decoded.scope);
+          if (
+            sourceRow.scope_kind !== scopeCols.scopeKind ||
+            sourceRow.scope_id !== scopeCols.scopeId
+          ) {
+            continue;
+          }
+          const audienceCheck = yield* assertSourceAudienceAllowed(
+            parseTargetBotIdsJson(sourceRow.target_bot_ids_json),
+            decoded.owner,
+          ).pipe(Effect.result);
+          if (audienceCheck._tag === "Failure") continue;
+        }
+        initialMatched.push(decoded.id);
+      }
+      let matched: ReadonlyArray<EventListenerId> = initialMatched;
       if (initialMatched.length > 0) {
         yield* updateThreadListenerAwait(
           input.threadId,
@@ -1777,6 +1889,15 @@ export const layer = Layer.effect(
     const ensureThreadSource: EventBusService["Service"]["ensureThreadSource"] = Effect.fn(
       "EventBusService.ensureThreadSource",
     )(function* (input) {
+      // Re-verify authoritative thread assignment under the mutation permit so a stale in-flight
+      // worker update can never revert a reassignment or resurrect a deleted source.
+      const assignmentRows = yield* sql<{ readonly bot_id: string }>`
+        SELECT bot_id FROM bot_thread_assignments WHERE thread_id = ${input.threadId}
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not verify worker thread assignment.")));
+      if (!assignmentRows[0] || assignmentRows[0].bot_id !== input.botId) {
+        return yield* eventBusError("Worker thread assignment no longer matches the target bot.");
+      }
+
       const sourceId = EventSourceId.make(`evtsrc:thread:${input.threadId}`);
       const trimmedTitle = input.title.trim().slice(0, 72) || "Worker thread";
       const existingRows = yield* sql<EventSourceRow>`
@@ -1895,10 +2016,212 @@ export const layer = Layer.effect(
       "EventBusService.countEventDeliveries",
     )(function* (eventId) {
       const rows = yield* sql<{ readonly count: number }>`
-        SELECT COUNT(*) AS count FROM event_deliveries WHERE event_id = ${eventId}
+        SELECT COUNT(*) AS count
+        FROM event_deliveries
+        WHERE event_id = ${eventId} AND outcome = 'handled'
       `.pipe(Effect.mapError(mapUnknownEventError("Could not count event deliveries.")));
       return rows[0]?.count ?? 0;
     });
+
+    const reconcileThreadOwnerListeners: EventBusService["Service"]["reconcileThreadOwnerListeners"] =
+      Effect.fn("EventBusService.reconcileThreadOwnerListeners")(function* (threadId) {
+        const now = yield* nowIso;
+        const threadListeners = yield* sql<EventListenerRow>`
+          SELECT * FROM event_listeners
+          WHERE owner_kind = 'thread'
+            AND owner_id = ${threadId}
+            AND enabled = 1
+            AND source_id IS NOT NULL
+        `.pipe(
+          Effect.mapError(mapUnknownEventError("Could not inspect thread-owned event listeners.")),
+        );
+        const disallowedIds: Array<string> = [];
+        const disallowedThreadRows: Array<{
+          readonly owner_kind: string;
+          readonly owner_id: string;
+          readonly listener_id: string;
+        }> = [];
+        for (const row of threadListeners) {
+          if (!row.source_id) continue;
+          const decoded = yield* decodeListenerRow(row).pipe(Effect.orElseSucceed(() => null));
+          if (!decoded) continue;
+          const sourceRows = yield* sql<{ readonly target_bot_ids_json: string | null }>`
+            SELECT target_bot_ids_json FROM event_sources WHERE source_id = ${row.source_id}
+          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<never>));
+          const sourceRow = sourceRows[0];
+          const allowed = sourceRow
+            ? yield* assertSourceAudienceAllowed(
+                parseTargetBotIdsJson(sourceRow.target_bot_ids_json),
+                decoded.owner,
+              ).pipe(Effect.result)
+            : { _tag: "Failure" as const };
+          if (allowed._tag === "Failure") {
+            disallowedIds.push(row.listener_id);
+            disallowedThreadRows.push({
+              owner_kind: row.owner_kind,
+              owner_id: row.owner_id,
+              listener_id: row.listener_id,
+            });
+          }
+        }
+        if (disallowedIds.length > 0) {
+          yield* sql`
+            UPDATE event_listeners
+            SET enabled = 0, updated_at = ${now}
+            WHERE ${sql.in("listener_id", disallowedIds)}
+          `.pipe(
+            Effect.mapError(
+              mapUnknownEventError("Could not disable incompatible thread listeners."),
+            ),
+          );
+          yield* releaseThreadWaitsForListeners(disallowedThreadRows);
+          yield* notifyChanged;
+        }
+      }, mutationPermit.withPermits(1));
+
+    const reconcileChannelSources: EventBusService["Service"]["reconcileChannelSources"] =
+      Effect.fn("EventBusService.reconcileChannelSources")(function* (roomId, memberBotIds) {
+        const memberSet = new Set<string>(memberBotIds);
+        const now = yield* nowIso;
+        const channelSources = yield* sql<{
+          readonly source_id: string;
+          readonly target_bot_ids_json: string | null;
+        }>`
+          SELECT source_id, target_bot_ids_json
+          FROM event_sources
+          WHERE scope_kind = 'channel'
+            AND scope_id = ${roomId}
+            AND target_bot_ids_json IS NOT NULL
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not inspect channel event sources.")));
+        let changed = false;
+        for (const row of channelSources) {
+          const parsed = parseTargetBotIdsJson(row.target_bot_ids_json);
+          if (!parsed || parsed.length === 0) continue;
+          const remaining = parsed.filter((id) => memberSet.has(id));
+          if (remaining.length === parsed.length) continue;
+          changed = true;
+          const nextTargetsJson =
+            remaining.length > 0
+              ? yield* encodeTargetBotIds(remaining).pipe(
+                  Effect.mapError(mapUnknownEventError("Could not encode channel target bot IDs.")),
+                )
+              : "[]";
+          if (remaining.length > 0) {
+            yield* sql`
+              UPDATE event_sources
+              SET target_bot_ids_json = ${nextTargetsJson}, updated_at = ${now}
+              WHERE source_id = ${row.source_id}
+            `.pipe(
+              Effect.mapError(mapUnknownEventError("Could not prune channel source audience.")),
+            );
+          } else {
+            yield* sql`
+              UPDATE event_sources
+              SET enabled = 0, next_fire_at = NULL, target_bot_ids_json = '[]', updated_at = ${now}
+              WHERE source_id = ${row.source_id}
+            `.pipe(
+              Effect.mapError(
+                mapUnknownEventError("Could not disable orphaned channel event source."),
+              ),
+            );
+            yield* sql`
+              UPDATE event_stream
+              SET status = 'cancelled', next_retry_at = NULL
+              WHERE status = 'pending' AND source_id = ${row.source_id}
+            `.pipe(
+              Effect.mapError(
+                mapUnknownEventError("Could not cancel pending events for channel source."),
+              ),
+            );
+          }
+          const boundRows = yield* sql<EventListenerRow>`
+            SELECT * FROM event_listeners
+            WHERE source_id = ${row.source_id} AND enabled = 1
+          `.pipe(
+            Effect.mapError(mapUnknownEventError("Could not inspect bound channel listeners.")),
+          );
+          const disallowedIds: Array<string> = [];
+          const disallowedThreadRows: Array<{
+            readonly owner_kind: string;
+            readonly owner_id: string;
+            readonly listener_id: string;
+          }> = [];
+          for (const bound of boundRows) {
+            const decoded = yield* decodeListenerRow(bound).pipe(Effect.orElseSucceed(() => null));
+            if (!decoded) continue;
+            const check = yield* assertSourceAudienceAllowed(remaining, decoded.owner).pipe(
+              Effect.result,
+            );
+            if (check._tag === "Failure") {
+              disallowedIds.push(bound.listener_id);
+              if (bound.owner_kind === "thread") {
+                disallowedThreadRows.push({
+                  owner_kind: bound.owner_kind,
+                  owner_id: bound.owner_id,
+                  listener_id: bound.listener_id,
+                });
+              }
+            }
+          }
+          if (disallowedIds.length > 0) {
+            yield* sql`
+              UPDATE event_listeners
+              SET enabled = 0, updated_at = ${now}
+              WHERE ${sql.in("listener_id", disallowedIds)}
+            `.pipe(
+              Effect.mapError(
+                mapUnknownEventError("Could not disable incompatible channel listeners."),
+              ),
+            );
+          }
+          if (disallowedThreadRows.length > 0) {
+            yield* releaseThreadWaitsForListeners(disallowedThreadRows);
+          }
+        }
+        // Also disable any bot listeners scoped directly to this channel for removed members.
+        const memberList = [...memberSet];
+        const staleChannelBotListeners =
+          memberList.length === 0
+            ? yield* sql<{ readonly listener_id: string }>`
+                SELECT listener_id FROM event_listeners
+                WHERE owner_kind = 'bot'
+                  AND scope_kind = 'channel'
+                  AND scope_id = ${roomId}
+                  AND enabled = 1
+              `.pipe(
+                Effect.mapError(
+                  mapUnknownEventError("Could not inspect channel-scoped bot listeners."),
+                ),
+              )
+            : yield* sql<{ readonly listener_id: string }>`
+                SELECT listener_id FROM event_listeners
+                WHERE owner_kind = 'bot'
+                  AND scope_kind = 'channel'
+                  AND scope_id = ${roomId}
+                  AND enabled = 1
+                  AND NOT ${sql.in("owner_id", memberList)}
+              `.pipe(
+                Effect.mapError(
+                  mapUnknownEventError("Could not inspect channel-scoped bot listeners."),
+                ),
+              );
+        if (staleChannelBotListeners.length > 0) {
+          changed = true;
+          const staleIds = staleChannelBotListeners.map((item) => item.listener_id);
+          yield* sql`
+            UPDATE event_listeners
+            SET enabled = 0, updated_at = ${now}
+            WHERE ${sql.in("listener_id", staleIds)}
+          `.pipe(
+            Effect.mapError(
+              mapUnknownEventError("Could not disable removed channel member listeners."),
+            ),
+          );
+        }
+        if (changed) {
+          yield* notifyChanged;
+        }
+      }, mutationPermit.withPermits(1));
 
     const emit: EventBusService["Service"]["emit"] = Effect.fn("EventBusService.emit")(
       function* (input) {
@@ -1917,18 +2240,21 @@ export const layer = Layer.effect(
         }
         const scopeCols = encodeScopeColumns(input.scope);
         let targetBotIdsJson: string | null = null;
+        let sourceKind: string | null = null;
         if (input.sourceId !== undefined && input.sourceId !== null) {
           const sourceRows = yield* sql<{
+            readonly kind: string;
             readonly enabled: number;
             readonly target_bot_ids_json: string | null;
           }>`
-            SELECT enabled, target_bot_ids_json FROM event_sources WHERE source_id = ${input.sourceId}
+            SELECT kind, enabled, target_bot_ids_json FROM event_sources WHERE source_id = ${input.sourceId}
           `.pipe(Effect.mapError(mapUnknownEventError("Could not load source for event emit.")));
           const sourceRow = sourceRows[0];
           if (!sourceRow) {
             return yield* eventBusError("Event source not found.");
           }
           targetBotIdsJson = sourceRow.target_bot_ids_json;
+          sourceKind = sourceRow.kind;
         }
         const urgencyColumn = input.urgency ?? "";
         const payload = input.payload ?? {};
@@ -1944,6 +2270,14 @@ export const layer = Layer.effect(
           ${urgencyColumn}, ${targetBotIdsJson}, ${input.title}, ${payloadJson}, ${deliverAt}, 'pending', ${now}, NULL
         )
       `.pipe(Effect.mapError(mapUnknownEventError("Could not emit event onto stream.")));
+
+        if (sourceKind === "thread" && input.sourceId !== undefined && input.sourceId !== null) {
+          yield* sql`
+            UPDATE event_sources
+            SET fire_count = fire_count + 1, last_fired_at = ${now}, updated_at = ${now}
+            WHERE source_id = ${input.sourceId}
+          `.pipe(Effect.ignore);
+        }
 
         const event: StreamEvent = {
           id: eventId,
@@ -2450,6 +2784,38 @@ export const layer = Layer.effect(
             `.pipe(
               Effect.mapError(mapUnknownEventError("Could not prune deleted bot from source.")),
             );
+            // Disable and release waits for any thread listeners bound to this source whose
+            // thread was owned by the deleted bot.
+            const strandedThreadListeners = yield* sql<{
+              readonly owner_kind: string;
+              readonly owner_id: string;
+              readonly listener_id: string;
+            }>`
+              SELECT owner_kind, owner_id, listener_id FROM event_listeners
+              WHERE source_id = ${row.source_id}
+                AND enabled = 1
+                AND owner_kind = 'thread'
+                AND owner_id IN (SELECT thread_id FROM bot_thread_assignments WHERE bot_id = ${scope.botId})
+            `.pipe(
+              Effect.mapError(
+                mapUnknownEventError(
+                  "Could not inspect stranded thread listeners on bot deletion.",
+                ),
+              ),
+            );
+            if (strandedThreadListeners.length > 0) {
+              const ids = strandedThreadListeners.map((item) => item.listener_id);
+              yield* sql`
+                UPDATE event_listeners
+                SET enabled = 0, updated_at = ${now}
+                WHERE ${sql.in("listener_id", ids)}
+              `.pipe(
+                Effect.mapError(
+                  mapUnknownEventError("Could not disable stranded thread listeners."),
+                ),
+              );
+              yield* releaseThreadWaitsForListeners(strandedThreadListeners);
+            }
           } else {
             const orphanedBoundThreadListeners = yield* sql<{
               readonly owner_kind: string;
@@ -2698,6 +3064,8 @@ export const layer = Layer.effect(
       deleteThreadSource,
       getSource,
       countEventDeliveries,
+      reconcileThreadOwnerListeners,
+      reconcileChannelSources,
       awaitListeners,
     });
   }),
