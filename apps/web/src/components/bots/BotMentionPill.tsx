@@ -3,13 +3,13 @@ import type { ReactNode } from "react";
 
 import { cn } from "../../lib/utils";
 import type { ChatMarkdownContextReference } from "../ChatMarkdown";
-import { botAccentClasses } from "./bots.logic";
+import { botAccentClasses, type BotProfileAnchor } from "./bots.logic";
 
 /** Shared Discord-style accent-colored clickable `@handle` mention pill for Chat and Agent Trace. */
 export function renderBotMentionReference(
   ref: ChatMarkdownContextReference,
   botsByHandle: ReadonlyMap<string, Bot>,
-  onOpenBotProfile?: ((botId: BotId) => void) | undefined,
+  onOpenBotProfile?: ((botId: BotId, anchor?: BotProfileAnchor) => void) | undefined,
 ): ReactNode {
   if (ref.kind !== "bot-mention") return <span>{ref.label}</span>;
   const mentioned = botsByHandle.get(ref.contextId.toLowerCase());
@@ -17,7 +17,10 @@ export function renderBotMentionReference(
   return (
     <button
       type="button"
-      onClick={() => onOpenBotProfile?.(mentioned.id)}
+      onClick={(event) => {
+        const rect = event.currentTarget.getBoundingClientRect();
+        onOpenBotProfile?.(mentioned.id, { rect, preferredSide: "right" });
+      }}
       className={cn(
         "mx-0.5 inline-flex items-baseline rounded px-1 py-0 align-baseline font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none",
         botAccentClasses(mentioned.accentColor).mentionPill,

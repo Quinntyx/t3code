@@ -18,7 +18,6 @@ import {
   ChevronRightIcon,
   FolderPlusIcon,
   HashIcon,
-  LockIcon,
   MoreHorizontalIcon,
   PencilIcon,
   PlusIcon,
@@ -32,13 +31,16 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { cn } from "../../lib/utils";
+import { useProjects } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { ProjectFavicon } from "../ProjectFavicon";
 import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import {
   botAccentClasses,
+  type BotProfileAnchor,
   groupBotsAndRoomsByCategory,
   resolveBotPresenceStatus,
   unwrapBotCommandResult,
@@ -70,7 +72,7 @@ export interface BotsSidebarProps {
   readonly onCreateBot: (categoryId?: BotCategoryId) => void;
   readonly onCreateRoom: (categoryId?: BotCategoryId) => void;
   readonly onCreateCategory: () => void;
-  readonly onOpenBotProfile: (botId: BotId) => void;
+  readonly onOpenBotProfile: (botId: BotId, anchor?: BotProfileAnchor) => void;
   readonly onEditBotProfile: (botId: BotId, tab?: "profile" | "listeners") => void;
   readonly onEditRoom: (room: BotRoom) => void;
   readonly onAddBotsToRoom: (room: BotRoom) => void;
@@ -96,6 +98,11 @@ export function BotsSidebar({
   const gt = useGT();
   const m = useMessages();
   const navigate = useNavigate();
+  const projectsById = new Map(
+    useProjects()
+      .filter((project) => project.environmentId === environmentId)
+      .map((project) => [project.id, project]),
+  );
   const [searchQuery, setSearchQuery] = useState("");
   const [localCollapsed, setLocalCollapsed] = useState<Readonly<Record<string, boolean>>>({});
   const [contextMenu, setContextMenu] = useState<BotsContextMenuState | null>(null);
@@ -487,10 +494,16 @@ export function BotsSidebar({
                           ) : null}
 
                           <span className="relative flex size-6 shrink-0 items-center justify-center text-muted-foreground">
-                            <HashIcon className="size-4" />
-                            {room.projectId ? (
-                              <LockIcon className="absolute -top-0.5 -right-0.5 size-2.5 text-muted-foreground" />
-                            ) : null}
+                            {(() => {
+                              const boundProject = room.projectId
+                                ? (projectsById.get(room.projectId) ?? null)
+                                : null;
+                              return boundProject ? (
+                                <ProjectFavicon project={boundProject} className="size-4" />
+                              ) : (
+                                <HashIcon className="size-4" />
+                              );
+                            })()}
                           </span>
 
                           <span
@@ -595,7 +608,12 @@ export function BotsSidebar({
                 <>
                   <ContextMenuButton
                     icon={<UserIcon />}
-                    onClick={() => runAction(() => onOpenBotProfile(botTarget.bot.id))}
+                    onClick={(event) => {
+                      const rect = event.currentTarget.getBoundingClientRect();
+                      runAction(() =>
+                        onOpenBotProfile(botTarget.bot.id, { rect, preferredSide: "right" }),
+                      );
+                    }}
                   >
                     <T>View profile</T>
                   </ContextMenuButton>
@@ -668,7 +686,7 @@ function ContextMenuButton(props: {
   readonly icon: ReactNode;
   readonly destructive?: boolean;
   readonly disabled?: boolean;
-  readonly onClick: () => void;
+  readonly onClick: (event: React.MouseEvent<HTMLButtonElement>) => void;
   readonly children: ReactNode;
 }) {
   return (

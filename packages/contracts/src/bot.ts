@@ -269,12 +269,19 @@ export const BotListInput = Schema.Struct({
 });
 export type BotListInput = typeof BotListInput.Type;
 
+export const BotActiveThinking = Schema.Struct({
+  botId: BotId,
+  roomId: Schema.NullOr(BotRoomId),
+});
+export type BotActiveThinking = typeof BotActiveThinking.Type;
+
 export const BotListResult = Schema.Struct({
   bots: Schema.Array(Bot),
   categories: Schema.Array(BotCategory),
   rooms: Schema.Array(BotRoom),
   threadBotMap: Schema.Record(Schema.String, BotId),
   threadLifetimes: Schema.Record(Schema.String, BotThreadLifetime),
+  activeThinking: Schema.optional(Schema.Array(BotActiveThinking)),
 });
 export type BotListResult = typeof BotListResult.Type;
 

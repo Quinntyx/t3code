@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import type {
   Bot,
+  BotActiveThinking,
   BotChatMessage,
   BotId,
   BotRoom,
@@ -31,6 +32,7 @@ import { useProjects } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import ChatMarkdown, { type ChatMarkdownContextReference } from "../ChatMarkdown";
+import { ProjectFavicon } from "../ProjectFavicon";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/textarea";
 import { stackedThreadToast, toastManager } from "../ui/toast";
@@ -41,10 +43,12 @@ import {
   type ActiveMentionQuery,
   botAccentClasses,
   botMentionMarkdownExtensions,
+  type BotProfileAnchor,
   deriveBotInlineStatus,
   detectActiveMentionQuery,
   filterVisibleBotMessages,
   formatContextReleaseCountdown,
+  formatThinkingIndicatorLabel,
   insertMentionHandle,
   parseNowMinuteMs,
   resolveBotPresenceStatus,
@@ -56,13 +60,14 @@ export interface BotChatPaneProps {
   readonly activeBot: Bot | null;
   readonly activeRoom: BotRoom | null;
   readonly allBots: ReadonlyArray<Bot>;
+  readonly activeThinking?: ReadonlyArray<BotActiveThinking> | undefined;
   readonly threadBotMap?: Readonly<Record<string, BotId>> | undefined;
   readonly threadLifetimes?:
     | Readonly<Record<string, import("@t3tools/contracts").BotThreadLifetime>>
     | undefined;
   readonly inspectorOpen: boolean;
   readonly onToggleInspector: () => void;
-  readonly onOpenBotProfile?: ((botId: BotId) => void) | undefined;
+  readonly onOpenBotProfile?: ((botId: BotId, anchor?: BotProfileAnchor) => void) | undefined;
   readonly onEditRoom?: ((room: BotRoom) => void) | undefined;
   readonly onAddBotsToRoom?: ((room: BotRoom) => void) | undefined;
 }
@@ -74,6 +79,7 @@ export function BotChatPane({
   activeBot,
   activeRoom,
   allBots,
+  activeThinking,
   threadBotMap,
   threadLifetimes,
   inspectorOpen,
@@ -292,7 +298,11 @@ export function BotChatPane({
           {activeRoom ? (
             <>
               <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
-                <HashIcon className="size-4" />
+                {roomProject ? (
+                  <ProjectFavicon project={roomProject} className="size-4" />
+                ) : (
+                  <HashIcon className="size-4" />
+                )}
               </span>
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
@@ -316,7 +326,12 @@ export function BotChatPane({
               <button
                 type="button"
                 aria-label={gt("Open {name}'s profile", { name: activeBot.name })}
-                onClick={() => onOpenBotProfile?.(activeBot.id)}
+                onClick={(event) =>
+                  onOpenBotProfile?.(activeBot.id, {
+                    rect: event.currentTarget.getBoundingClientRect(),
+                    preferredSide: "right",
+                  })
+                }
                 className="relative flex size-8 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
               >
                 <span>{activeBot.avatarEmoji ?? "🤖"}</span>
@@ -339,7 +354,12 @@ export function BotChatPane({
                   <h2 className="truncate text-sm font-semibold text-foreground">
                     <button
                       type="button"
-                      onClick={() => onOpenBotProfile?.(activeBot.id)}
+                      onClick={(event) =>
+                        onOpenBotProfile?.(activeBot.id, {
+                          rect: event.currentTarget.getBoundingClientRect(),
+                          preferredSide: "right",
+                        })
+                      }
                       className="truncate hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
                     >
                       {activeBot.name}
@@ -548,8 +568,13 @@ export function BotChatPane({
                             ? gt("Open {name}'s profile", { name: senderBot.name })
                             : gt("Bot")
                         }
-                        onClick={() => {
-                          if (senderBot) onOpenBotProfile?.(senderBot.id);
+                        onClick={(event) => {
+                          if (senderBot) {
+                            onOpenBotProfile?.(senderBot.id, {
+                              rect: event.currentTarget.getBoundingClientRect(),
+                              preferredSide: "right",
+                            });
+                          }
                         }}
                         className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
                       >
@@ -570,7 +595,12 @@ export function BotChatPane({
                           {senderBot ? (
                             <button
                               type="button"
-                              onClick={() => onOpenBotProfile?.(senderBot.id)}
+                              onClick={(event) =>
+                                onOpenBotProfile?.(senderBot.id, {
+                                  rect: event.currentTarget.getBoundingClientRect(),
+                                  preferredSide: "right",
+                                })
+                              }
                               className={cn(
                                 "font-semibold hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none",
                                 accent?.text,
@@ -623,6 +653,47 @@ export function BotChatPane({
           onOpenBotProfile={onOpenBotProfile}
         />
       )}
+
+      {/* Live thinking indicator bar (Discord-style typing bar scoped to active channel or DM) */}
+      {(() => {
+        const thinkingNames: Array<string> = [];
+        for (const entry of activeThinking ?? []) {
+          const matchesConversation = activeRoom
+            ? entry.roomId === activeRoom.id
+            : activeBot
+              ? entry.roomId === null && entry.botId === activeBot.id
+              : false;
+          if (!matchesConversation) continue;
+          const matchedBot = allBots.find((candidate) => candidate.id === entry.botId);
+          if (matchedBot && !thinkingNames.includes(matchedBot.name)) {
+            thinkingNames.push(matchedBot.name);
+          }
+        }
+        const label = formatThinkingIndicatorLabel(thinkingNames, m);
+        if (!label) return null;
+        return (
+          <div
+            role="status"
+            aria-live="polite"
+            className="border-t border-border/50 bg-muted/20 px-4 py-1.5"
+          >
+            <div className="mx-auto flex max-w-3xl items-center gap-2 text-xs text-muted-foreground">
+              <span aria-hidden="true" className="inline-flex items-center gap-0.5">
+                <span className="size-1.5 animate-pulse rounded-full bg-foreground/70" />
+                <span
+                  className="size-1.5 animate-pulse rounded-full bg-foreground/70"
+                  style={{ animationDelay: "150ms" }}
+                />
+                <span
+                  className="size-1.5 animate-pulse rounded-full bg-foreground/70"
+                  style={{ animationDelay: "300ms" }}
+                />
+              </span>
+              <span className="truncate font-medium text-foreground/85">{label}</span>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Composer with @handle mention autocomplete for Rooms */}
       <div className="border-t border-border/70 px-4 py-3">

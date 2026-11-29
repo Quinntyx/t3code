@@ -23,7 +23,7 @@ import { BotMiniProfileDialog } from "./BotMiniProfileDialog";
 import { BotProfileModal, type BotProfileTab } from "./BotProfileModal";
 import { BotRightPanel } from "./BotRightPanel";
 import { BotsSidebar, type SelectedBotChannel } from "./BotsSidebar";
-import { unwrapBotCommandResult } from "./bots.logic";
+import { type BotProfileAnchor, unwrapBotCommandResult } from "./bots.logic";
 import { AddBotsToChannelModal, ChannelListenersModal, EditChannelModal } from "./ChannelModals";
 import { RoomForm } from "./RoomForm";
 
@@ -40,7 +40,7 @@ export function BotsPage(props: {
   const environmentId =
     props.initialEnvironmentId ?? primaryEnvironmentId ?? environments[0]?.environmentId ?? null;
 
-  const { bots, categories, rooms, threadBotMap, threadLifetimes } =
+  const { bots, categories, rooms, threadBotMap, threadLifetimes, activeThinking } =
     useEnvironmentBots(environmentId);
 
   const initialSelectionKey = `${props.initialRoomId ?? ""}:${props.initialBotId ?? ""}`;
@@ -67,7 +67,10 @@ export function BotsPage(props: {
   >(null);
   const [newCategoryName, setNewCategoryName] = useState("");
   const [savingCategory, setSavingCategory] = useState(false);
-  const [miniProfileBotId, setMiniProfileBotId] = useState<BotId | null>(null);
+  const [miniProfileTarget, setMiniProfileTarget] = useState<{
+    readonly botId: BotId;
+    readonly anchor?: BotProfileAnchor;
+  } | null>(null);
   const [profileModalState, setProfileModalState] = useState<{
     readonly botId: BotId;
     readonly initialTab?: BotProfileTab;
@@ -101,8 +104,8 @@ export function BotsPage(props: {
       ? (rooms.find((r) => r.id === effectiveSelected.roomId) ?? null)
       : null;
 
-  const miniProfileBot = miniProfileBotId
-    ? (bots.find((bot) => bot.id === miniProfileBotId) ?? null)
+  const miniProfileBot = miniProfileTarget
+    ? (bots.find((bot) => bot.id === miniProfileTarget.botId) ?? null)
     : null;
   const profileModalBot = profileModalState
     ? (bots.find((bot) => bot.id === profileModalState.botId) ?? null)
@@ -111,13 +114,14 @@ export function BotsPage(props: {
     ? (rooms.find((room) => room.id === channelModalState.roomId) ?? null)
     : null;
 
-  const openBotProfile = (botId: BotId) => setMiniProfileBotId(botId);
+  const openBotProfile = (botId: BotId, anchor?: BotProfileAnchor) =>
+    setMiniProfileTarget(anchor ? { botId, anchor } : { botId });
   const editBotProfile = (botId: BotId, initialTab?: BotProfileTab) => {
-    setMiniProfileBotId(null);
+    setMiniProfileTarget(null);
     setProfileModalState(initialTab ? { botId, initialTab } : { botId });
   };
   const messageBot = (botId: BotId) => {
-    setMiniProfileBotId(null);
+    setMiniProfileTarget(null);
     setSelected({ kind: "dm", botId });
   };
   const openChannelModal = (room: { readonly id: BotRoomId }, kind: ChannelModalKind) => {
@@ -180,6 +184,7 @@ export function BotsPage(props: {
         activeBot={activeBot}
         activeRoom={activeRoom}
         allBots={bots}
+        activeThinking={activeThinking}
         threadBotMap={threadBotMap}
         threadLifetimes={threadLifetimes}
         inspectorOpen={inspectorOpen}
@@ -206,15 +211,17 @@ export function BotsPage(props: {
         />
       ) : null}
 
-      {miniProfileBot ? (
+      {miniProfileBot && miniProfileTarget ? (
         <BotMiniProfileDialog
           environmentId={environmentId}
           bot={miniProfileBot}
           open
+          anchor={miniProfileTarget.anchor}
+          showMessageButton={activeBot?.id !== miniProfileBot.id}
           threadBotMap={threadBotMap}
           threadLifetimes={threadLifetimes}
           onOpenChange={(open) => {
-            if (!open) setMiniProfileBotId(null);
+            if (!open) setMiniProfileTarget(null);
           }}
           onEditProfile={editBotProfile}
           onMessageBot={messageBot}
@@ -233,6 +240,10 @@ export function BotsPage(props: {
           threadLifetimes={threadLifetimes}
           onOpenChange={(open) => {
             if (!open) setProfileModalState(null);
+          }}
+          onMessageBot={(botId) => {
+            setProfileModalState(null);
+            messageBot(botId);
           }}
           onDeleted={(botId) => {
             setProfileModalState(null);

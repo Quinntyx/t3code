@@ -28,6 +28,7 @@ import { Button } from "../ui/button";
 import type { BotProfileTab } from "./BotProfileModal";
 import {
   botAccentClasses,
+  type BotProfileAnchor,
   deriveBotInlineStatus,
   formatBotLifetimeDisplay,
   formatListenerActionLabel,
@@ -103,7 +104,7 @@ export interface BotRightPanelProps {
   readonly bots: ReadonlyArray<Bot>;
   readonly threadBotMap: Readonly<Record<string, BotId>>;
   readonly threadLifetimes: Readonly<Record<string, BotThreadLifetime>>;
-  readonly onOpenBotProfile: (botId: BotId) => void;
+  readonly onOpenBotProfile: (botId: BotId, anchor?: BotProfileAnchor) => void;
   readonly onEditBotProfile: (botId: BotId, initialTab?: BotProfileTab) => void;
   readonly onEditRoom: (room: BotRoom) => void;
   readonly onAddBotsToRoom: (room: BotRoom) => void;
@@ -162,7 +163,7 @@ function ChannelPanel(props: {
   readonly bots: ReadonlyArray<Bot>;
   readonly threadBotMap: Readonly<Record<string, BotId>>;
   readonly threadLifetimes: Readonly<Record<string, BotThreadLifetime>>;
-  readonly onOpenBotProfile: (botId: BotId) => void;
+  readonly onOpenBotProfile: (botId: BotId, anchor?: BotProfileAnchor) => void;
   readonly onAddBotsToRoom: (room: BotRoom) => void;
   readonly onOpenChannelListeners: (room: BotRoom) => void;
   readonly onEditRoom: (room: BotRoom) => void;
@@ -260,7 +261,12 @@ function ChannelPanel(props: {
               <li key={bot.id}>
                 <button
                   type="button"
-                  onClick={() => props.onOpenBotProfile(bot.id)}
+                  onClick={(event) =>
+                    props.onOpenBotProfile(bot.id, {
+                      rect: event.currentTarget.getBoundingClientRect(),
+                      preferredSide: "left",
+                    })
+                  }
                   className="group flex w-full items-center gap-2 rounded-lg px-1.5 py-1.5 text-left transition-colors hover:bg-accent/50"
                 >
                   <BotAvatar bot={bot} />

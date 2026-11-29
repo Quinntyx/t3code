@@ -453,7 +453,7 @@ export function ScheduledTasksSettings(target: {
     setEditor(null);
     if (target.taskId === undefined) return;
     void navigate({
-      to: "/settings/bots",
+      to: "/settings/scheduled-tasks",
       search: ({ taskId: _closed, ...rest }: Record<string, unknown>) => rest,
       replace: true,
     });

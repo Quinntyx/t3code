@@ -659,11 +659,24 @@ export const layer = Layer.effect(
         }
       }
       const workingBots = new Set<string>();
-      for (const meta of pendingRunMap.values()) {
+      const activeThinkingMap = new Map<
+        string,
+        { readonly botId: BotId; readonly roomId: BotRoomId | null }
+      >();
+      const recordRunMeta = (meta: ActiveBotRunMeta) => {
         workingBots.add(meta.botId);
+        if (meta.trigger !== "heartbeat") {
+          const key = `${meta.botId}\0${meta.roomId ?? ""}`;
+          if (!activeThinkingMap.has(key)) {
+            activeThinkingMap.set(key, { botId: meta.botId, roomId: meta.roomId });
+          }
+        }
+      };
+      for (const meta of pendingRunMap.values()) {
+        recordRunMeta(meta);
       }
       for (const meta of activeRunMap.values()) {
-        workingBots.add(meta.botId);
+        recordRunMeta(meta);
       }
 
       return {
@@ -674,6 +687,7 @@ export const layer = Layer.effect(
         activeHeartbeatBots,
         activeDreamBots,
         workingBots,
+        activeThinking: Array.from(activeThinkingMap.values()),
       };
     });
 
@@ -835,6 +849,7 @@ export const layer = Layer.effect(
         rooms,
         threadBotMap,
         threadLifetimes,
+        activeThinking: metrics.activeThinking,
       };
     });
 

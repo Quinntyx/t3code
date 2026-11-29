@@ -95,6 +95,48 @@ const BANNER_BY_COLOR: Record<BotAccentColor, string> = {
   rose: "bg-linear-to-r from-rose-500/25 via-rose-500/10 to-transparent",
 };
 
+const CARD_SURFACE_BY_COLOR: Record<BotAccentColor, string> = {
+  gray: "bg-linear-to-b from-gray-500/12 via-gray-500/6 to-popover",
+  red: "bg-linear-to-b from-red-500/14 via-red-500/6 to-popover",
+  orange: "bg-linear-to-b from-orange-500/14 via-orange-500/6 to-popover",
+  amber: "bg-linear-to-b from-amber-500/14 via-amber-500/6 to-popover",
+  yellow: "bg-linear-to-b from-yellow-500/14 via-yellow-500/6 to-popover",
+  lime: "bg-linear-to-b from-lime-500/14 via-lime-500/6 to-popover",
+  green: "bg-linear-to-b from-green-500/14 via-green-500/6 to-popover",
+  emerald: "bg-linear-to-b from-emerald-500/14 via-emerald-500/6 to-popover",
+  teal: "bg-linear-to-b from-teal-500/14 via-teal-500/6 to-popover",
+  cyan: "bg-linear-to-b from-cyan-500/14 via-cyan-500/6 to-popover",
+  sky: "bg-linear-to-b from-sky-500/14 via-sky-500/6 to-popover",
+  blue: "bg-linear-to-b from-blue-500/14 via-blue-500/6 to-popover",
+  indigo: "bg-linear-to-b from-indigo-500/14 via-indigo-500/6 to-popover",
+  violet: "bg-linear-to-b from-violet-500/14 via-violet-500/6 to-popover",
+  purple: "bg-linear-to-b from-purple-500/14 via-purple-500/6 to-popover",
+  fuchsia: "bg-linear-to-b from-fuchsia-500/14 via-fuchsia-500/6 to-popover",
+  pink: "bg-linear-to-b from-pink-500/14 via-pink-500/6 to-popover",
+  rose: "bg-linear-to-b from-rose-500/14 via-rose-500/6 to-popover",
+};
+
+const BANNER_SOLID_BY_COLOR: Record<BotAccentColor, string> = {
+  gray: "bg-linear-to-br from-gray-500/45 via-gray-500/30 to-gray-500/15",
+  red: "bg-linear-to-br from-red-500/50 via-red-500/32 to-red-500/15",
+  orange: "bg-linear-to-br from-orange-500/50 via-orange-500/32 to-orange-500/15",
+  amber: "bg-linear-to-br from-amber-500/50 via-amber-500/32 to-amber-500/15",
+  yellow: "bg-linear-to-br from-yellow-500/50 via-yellow-500/32 to-yellow-500/15",
+  lime: "bg-linear-to-br from-lime-500/50 via-lime-500/32 to-lime-500/15",
+  green: "bg-linear-to-br from-green-500/50 via-green-500/32 to-green-500/15",
+  emerald: "bg-linear-to-br from-emerald-500/50 via-emerald-500/32 to-emerald-500/15",
+  teal: "bg-linear-to-br from-teal-500/50 via-teal-500/32 to-teal-500/15",
+  cyan: "bg-linear-to-br from-cyan-500/50 via-cyan-500/32 to-cyan-500/15",
+  sky: "bg-linear-to-br from-sky-500/50 via-sky-500/32 to-sky-500/15",
+  blue: "bg-linear-to-br from-blue-500/50 via-blue-500/32 to-blue-500/15",
+  indigo: "bg-linear-to-br from-indigo-500/50 via-indigo-500/32 to-indigo-500/15",
+  violet: "bg-linear-to-br from-violet-500/50 via-violet-500/32 to-violet-500/15",
+  purple: "bg-linear-to-br from-purple-500/50 via-purple-500/32 to-purple-500/15",
+  fuchsia: "bg-linear-to-br from-fuchsia-500/50 via-fuchsia-500/32 to-fuchsia-500/15",
+  pink: "bg-linear-to-br from-pink-500/50 via-pink-500/32 to-pink-500/15",
+  rose: "bg-linear-to-br from-rose-500/50 via-rose-500/32 to-rose-500/15",
+};
+
 export function botAccentClasses(color: BotAccentColor) {
   const entry = ACCENT_BY_VALUE.get(color) ?? PROJECT_ICON_COLORS[0]!;
   return {
@@ -103,6 +145,8 @@ export function botAccentClasses(color: BotAccentColor) {
     badge: `border-border/80 bg-muted/40 ${entry.className}`,
     mentionPill: MENTION_PILL_BY_COLOR[color] ?? MENTION_PILL_BY_COLOR.gray,
     banner: BANNER_BY_COLOR[color] ?? BANNER_BY_COLOR.gray,
+    bannerSolid: BANNER_SOLID_BY_COLOR[color] ?? BANNER_SOLID_BY_COLOR.gray,
+    cardSurface: CARD_SURFACE_BY_COLOR[color] ?? CARD_SURFACE_BY_COLOR.gray,
   };
 }
 
@@ -543,4 +587,178 @@ export function reorderFallbackModels(
     next.splice(toIndex, 0, moved);
   }
   return next;
+}
+
+export interface BotProfileAnchor {
+  readonly rect: {
+    readonly top: number;
+    readonly bottom: number;
+    readonly left: number;
+    readonly right: number;
+    readonly width: number;
+    readonly height: number;
+  };
+  readonly preferredSide?: "left" | "right";
+}
+
+export function computePopoverPosition(
+  anchor: BotProfileAnchor,
+  cardWidth: number,
+  cardHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  gap = 10,
+  margin = 12,
+): { readonly left: number; readonly top: number } {
+  const preferred = anchor.preferredSide ?? "right";
+  const rightX = anchor.rect.right + gap;
+  const leftX = anchor.rect.left - cardWidth - gap;
+  const fitsRight = rightX + cardWidth <= viewportWidth - margin;
+  const fitsLeft = leftX >= margin;
+
+  let left: number;
+  if (preferred === "left") {
+    left = fitsLeft
+      ? leftX
+      : fitsRight
+        ? rightX
+        : Math.max(margin, viewportWidth - cardWidth - margin);
+  } else {
+    left = fitsRight
+      ? rightX
+      : fitsLeft
+        ? leftX
+        : Math.max(margin, viewportWidth - cardWidth - margin);
+  }
+  left = Math.min(Math.max(margin, left), Math.max(margin, viewportWidth - cardWidth - margin));
+
+  const maxTop = Math.max(margin, viewportHeight - cardHeight - margin);
+  const top = Math.min(Math.max(margin, anchor.rect.top - 12), maxTop);
+  return { left, top };
+}
+
+export function formatThinkingIndicatorLabel(
+  botNames: ReadonlyArray<string>,
+  resolve: MessageResolver = m,
+): string | null {
+  if (botNames.length === 0) return null;
+  if (botNames.length === 1) {
+    return resolve(msg("{name} is thinking…"), { name: botNames[0]! });
+  }
+  if (botNames.length === 2) {
+    return resolve(msg("{first} and {second} are thinking…"), {
+      first: botNames[0]!,
+      second: botNames[1]!,
+    });
+  }
+  return resolve(msg("{count} bots are thinking…"), { count: botNames.length });
+}
+
+export function formatBotThoughtBubble(
+  bot: Pick<Bot, "presence" | "activeThreadCount" | "pendingSilentCount" | "hasActiveHeartbeat">,
+  activeListenerCount: number,
+  resolve: MessageResolver = m,
+): string {
+  if (bot.presence === "working") {
+    return bot.activeThreadCount > 0
+      ? resolve(msg("Thinking · {count} active"), { count: bot.activeThreadCount })
+      : resolve(msg("Thinking…"));
+  }
+  if (bot.presence === "needs_attention") {
+    return resolve(msg("Needs a quick look"));
+  }
+  if (bot.activeThreadCount === 1) {
+    return resolve(msg("1 worker thread running"));
+  }
+  if (bot.activeThreadCount > 1) {
+    return resolve(msg("{count} worker threads"), { count: bot.activeThreadCount });
+  }
+  if (bot.pendingSilentCount > 0) {
+    return resolve(msg("{count} queued updates"), { count: bot.pendingSilentCount });
+  }
+  if (activeListenerCount > 0) {
+    return activeListenerCount === 1
+      ? resolve(msg("Listening to 1 source"))
+      : resolve(msg("Listening to {count} sources"), { count: activeListenerCount });
+  }
+  return bot.hasActiveHeartbeat ? resolve(msg("Standing by")) : resolve(msg("Ready to chat"));
+}
+
+export type EventQueueScopeFilter =
+  | { readonly kind: "all" }
+  | { readonly kind: "global" }
+  | { readonly kind: "bot"; readonly botId?: string | undefined }
+  | { readonly kind: "channel"; readonly roomId?: string | undefined }
+  | { readonly kind: "thread" };
+
+export type EventQueueItemKind = "queued_event" | "timer_source" | "scheduled_task";
+
+export interface EventQueueTimelineItem {
+  readonly id: string;
+  readonly kind: EventQueueItemKind;
+  readonly fireAtIso: string;
+  readonly fireAtMs: number;
+  readonly title: string;
+  readonly subtitle: string;
+  readonly scopeKind: "global" | "bot" | "channel" | "thread";
+  readonly scopeId: string | null;
+  readonly urgency?: BotNotificationUrgency | undefined;
+  readonly eventId?: import("@t3tools/contracts").StreamEventId | undefined;
+  readonly sourceId?: import("@t3tools/contracts").EventSourceId | undefined;
+  readonly taskId?: import("@t3tools/contracts").ScheduledTaskId | undefined;
+  readonly targetBotIds?: ReadonlyArray<string> | null | undefined;
+}
+
+export function formatRelativeFutureTime(
+  fireAtMs: number,
+  nowMs: number,
+  resolve: MessageResolver = m,
+): string {
+  const diffMs = fireAtMs - nowMs;
+  if (!Number.isFinite(diffMs) || diffMs <= 0) return resolve(msg("Due now"));
+  const mins = Math.ceil(diffMs / 60_000);
+  if (mins < 60) return resolve(msg("in {mins}m"), { mins });
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) {
+    return remMins > 0
+      ? resolve(msg("in {hours}h {mins}m"), { hours, mins: remMins })
+      : resolve(msg("in {hours}h"), { hours });
+  }
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0
+    ? resolve(msg("in {days}d {hours}h"), { days, hours: remHours })
+    : resolve(msg("in {days}d"), { days });
+}
+
+export function matchesEventQueueScope(
+  item: Pick<EventQueueTimelineItem, "scopeKind" | "scopeId" | "targetBotIds">,
+  filter: EventQueueScopeFilter,
+): boolean {
+  if (filter.kind === "all") return true;
+  if (filter.kind === "global") return item.scopeKind === "global";
+  if (filter.kind === "thread") return item.scopeKind === "thread";
+  if (filter.kind === "bot") {
+    if (!filter.botId) {
+      return (
+        item.scopeKind === "bot" ||
+        (Array.isArray(item.targetBotIds) && item.targetBotIds.length > 0)
+      );
+    }
+    if (item.scopeKind === "bot" && item.scopeId === filter.botId) return true;
+    if (Array.isArray(item.targetBotIds) && item.targetBotIds.includes(filter.botId)) return true;
+    return false;
+  }
+  if (!filter.roomId) return item.scopeKind === "channel";
+  return item.scopeKind === "channel" && item.scopeId === filter.roomId;
+}
+
+export function sortEventQueueTimeline(
+  items: ReadonlyArray<EventQueueTimelineItem>,
+): ReadonlyArray<EventQueueTimelineItem> {
+  return [...items].sort((left, right) => {
+    if (left.fireAtMs !== right.fireAtMs) return left.fireAtMs - right.fireAtMs;
+    return left.title.localeCompare(right.title);
+  });
 }

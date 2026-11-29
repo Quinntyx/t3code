@@ -245,6 +245,11 @@ it.effect(
       });
       const afterHuman = yield* Ref.get(dispatchedRef);
       expect(afterHuman.filter((d) => d.kind === "send")).toHaveLength(1);
+      const listWhileThinking = yield* bots.list();
+      expect(listWhileThinking.activeThinking).toContainEqual({
+        botId: ops.id,
+        roomId: room.id,
+      });
 
       for (let hop = 0; hop < BOT_MAX_MENTION_HOPS + 2; hop++) {
         const sender = hop % 2 === 0 ? ops : reviewer;
@@ -270,6 +275,32 @@ it.effect(
       const afterReset = yield* Ref.get(dispatchedRef);
       expect(afterReset.filter((d) => d.kind === "send")).toHaveLength(
         1 + BOT_MAX_MENTION_HOPS + 3,
+      );
+
+      // Silent background heartbeat on a fresh bot must NOT show up in activeThinking.
+      const silentBot = (yield* bots.upsert({
+        name: "Quiet Heartbeat Bot",
+        handle: "quietbot",
+        modelSelection: makeModelSelection(),
+      })).bot;
+      const bus = yield* EventBusService.EventBusService;
+      yield* bus.upsertListener({
+        name: "Quiet heartbeat",
+        owner: { kind: "bot", botId: silentBot.id },
+        scope: { kind: "global" },
+        eventTypePattern: "timer.heartbeat",
+        action: { kind: "bot_inbox", botId: silentBot.id, urgency: "when_idle" },
+      });
+      yield* bus.emit({
+        eventType: "timer.heartbeat",
+        scope: { kind: "global" },
+        urgency: "when_idle",
+        title: "Heartbeat tick",
+      });
+      const listAfterHeartbeat = yield* bots.list();
+      expect(listAfterHeartbeat.bots.find((b) => b.id === silentBot.id)?.presence).toBe("working");
+      expect(listAfterHeartbeat.activeThinking?.some((entry) => entry.botId === silentBot.id)).toBe(
+        false,
       );
     }).pipe(Effect.provide(botLayer));
   },

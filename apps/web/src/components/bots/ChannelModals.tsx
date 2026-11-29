@@ -639,7 +639,7 @@ function ChannelListenersEditor(props: {
         size="xs"
         className="w-full"
         onClick={() => {
-          void navigate({ to: "/settings/bots", search: { machine: environmentId } });
+          void navigate({ to: "/settings/event-sources", search: { machine: environmentId } });
         }}
       >
         <T>Manage event sources in Settings</T>

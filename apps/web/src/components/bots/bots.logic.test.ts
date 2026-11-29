@@ -17,18 +17,25 @@ import { wordsHast } from "../../markdown/wordsHast";
 import {
   botAccentClasses,
   botMentionMarkdownExtensions,
+  computePopoverPosition,
   defaultEventPatternForSource,
   deriveBotInlineStatus,
   detectActiveMentionQuery,
   filterVisibleBotMessages,
   formatAutoListenerName,
   formatBotLifetimeDisplay,
+  formatBotThoughtBubble,
   formatContextReleaseCountdown,
+  formatRelativeFutureTime,
+  formatThinkingIndicatorLabel,
   groupBotsAndRoomsByCategory,
   insertMentionHandle,
+  matchesEventQueueScope,
   parseNowMinuteMs,
   resolveBotPresenceStatus,
   selectNextMissingTraceMessageIds,
+  sortEventQueueTimeline,
+  type EventQueueTimelineItem,
 } from "./bots.logic";
 
 const makeBot = (overrides: Partial<Bot> = {}): Bot => ({
@@ -419,5 +426,116 @@ describe("bots.logic", () => {
     });
     expect(derive({}, 0, 4)).toEqual({ label: "4 active listeners", tone: "idle" });
     expect(derive({})).toEqual({ label: "Idle", tone: "idle" });
+  });
+
+  it("anchors mini profile popover to the preferred side and flips or clamps within the viewport", () => {
+    const rightPos = computePopoverPosition(
+      {
+        rect: { top: 200, left: 120, right: 200, bottom: 230, width: 80, height: 30 },
+        preferredSide: "right",
+      },
+      320,
+      400,
+      1280,
+      800,
+    );
+    expect(rightPos).toEqual({ left: 210, top: 188 });
+
+    // Clicking on the right panel places it to the left of the anchor.
+    const leftPos = computePopoverPosition(
+      {
+        rect: { top: 200, left: 1050, right: 1240, bottom: 230, width: 190, height: 30 },
+        preferredSide: "left",
+      },
+      320,
+      400,
+      1280,
+      800,
+    );
+    expect(leftPos).toEqual({ left: 720, top: 188 });
+
+    // Overflowing the right edge flips left; overflowing the bottom clamps vertically.
+    const flipped = computePopoverPosition(
+      {
+        rect: { top: 700, left: 1050, right: 1120, bottom: 730, width: 70, height: 30 },
+        preferredSide: "right",
+      },
+      320,
+      400,
+      1280,
+      800,
+    );
+    expect(flipped.left).toBe(720);
+    expect(flipped.top).toBe(388);
+  });
+
+  it("formats live thinking labels and thought-bubble summaries", () => {
+    expect(formatThinkingIndicatorLabel([])).toBeNull();
+    expect(formatThinkingIndicatorLabel(["Ops Bot"])).toBe("Ops Bot is thinking…");
+    expect(formatThinkingIndicatorLabel(["Ops Bot", "Code Reviewer"])).toBe(
+      "Ops Bot and Code Reviewer are thinking…",
+    );
+    expect(formatThinkingIndicatorLabel(["Ops Bot", "Code Reviewer", "Docs"])).toBe(
+      "3 bots are thinking…",
+    );
+    expect(formatBotThoughtBubble(makeBot({ presence: "working" }), 0)).toBe("Thinking…");
+    expect(formatBotThoughtBubble(makeBot({ activeThreadCount: 2 }), 0)).toBe("2 worker threads");
+    expect(formatBotThoughtBubble(makeBot({ pendingSilentCount: 2 }), 0)).toBe("2 queued updates");
+    expect(formatBotThoughtBubble(makeBot(), 1)).toBe("Listening to 1 source");
+  });
+
+  it("filters event queue items by scope and sorts soonest upcoming first", () => {
+    const nowMs = Date.parse("2026-11-29T12:00:00.000Z");
+    const items: Array<EventQueueTimelineItem> = [
+      {
+        id: "far",
+        kind: "scheduled_task",
+        fireAtIso: "2026-11-30T12:00:00.000Z",
+        fireAtMs: nowMs + 24 * 60 * 60_000,
+        title: "Daily summary",
+        subtitle: "Scheduled automation",
+        scopeKind: "global",
+        scopeId: null,
+      },
+      {
+        id: "soon",
+        kind: "queued_event",
+        fireAtIso: "2026-11-29T12:05:00.000Z",
+        fireAtMs: nowMs + 5 * 60_000,
+        title: "Deploy check",
+        subtitle: "timer.interval",
+        scopeKind: "bot",
+        scopeId: "bot:1",
+      },
+      {
+        id: "mid",
+        kind: "timer_source",
+        fireAtIso: "2026-11-29T13:00:00.000Z",
+        fireAtMs: nowMs + 60 * 60_000,
+        title: "Channel digest",
+        subtitle: "Recurring interval",
+        scopeKind: "channel",
+        scopeId: "room:1",
+        targetBotIds: ["bot:1"],
+      },
+    ];
+
+    expect(sortEventQueueTimeline(items).map((item) => item.id)).toEqual(["soon", "mid", "far"]);
+    expect(
+      items.filter((item) => matchesEventQueueScope(item, { kind: "global" })).map((i) => i.id),
+    ).toEqual(["far"]);
+    expect(
+      items
+        .filter((item) => matchesEventQueueScope(item, { kind: "bot", botId: "bot:1" }))
+        .map((i) => i.id),
+    ).toEqual(["soon", "mid"]);
+    expect(
+      items
+        .filter((item) => matchesEventQueueScope(item, { kind: "channel", roomId: "room:1" }))
+        .map((i) => i.id),
+    ).toEqual(["mid"]);
+    expect(formatRelativeFutureTime(nowMs - 5_000, nowMs)).toBe("Due now");
+    expect(formatRelativeFutureTime(nowMs + 5 * 60_000, nowMs)).toBe("in 5m");
+    expect(formatRelativeFutureTime(nowMs + 90 * 60_000, nowMs)).toBe("in 1h 30m");
   });
 });

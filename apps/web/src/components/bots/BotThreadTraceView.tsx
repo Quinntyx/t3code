@@ -35,6 +35,7 @@ import { renderBotMentionReference } from "./BotMentionPill";
 import {
   botAccentClasses,
   botMentionMarkdownExtensions,
+  type BotProfileAnchor,
   selectNextMissingTraceMessageIds,
 } from "./bots.logic";
 
@@ -49,7 +50,7 @@ export interface BotThreadTraceViewProps {
   /** Every recorded message for the open DM or channel, in chronological order. */
   readonly messages: ReadonlyArray<BotChatMessage>;
   readonly cwd?: string | undefined;
-  readonly onOpenBotProfile?: ((botId: BotId) => void) | undefined;
+  readonly onOpenBotProfile?: ((botId: BotId, anchor?: BotProfileAnchor) => void) | undefined;
 }
 
 function roomMemberBots(activeRoom: BotRoom, allBots: ReadonlyArray<Bot>): ReadonlyArray<Bot> {
@@ -436,7 +437,7 @@ function RecordedTraceFallback(props: {
   readonly allBots: ReadonlyArray<Bot>;
   readonly cwd?: string | undefined;
   readonly loading: boolean;
-  readonly onOpenBotProfile?: ((botId: BotId) => void) | undefined;
+  readonly onOpenBotProfile?: ((botId: BotId, anchor?: BotProfileAnchor) => void) | undefined;
 }) {
   const { traceBot, messages, allBots } = props;
   const gt = useGT();

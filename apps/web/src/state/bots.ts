@@ -62,6 +62,7 @@ const EMPTY_BOT_LIST: BotListResult = {
   rooms: [],
   threadBotMap: {},
   threadLifetimes: {},
+  activeThinking: [],
 };
 
 const EMPTY_EVENT_BUS: EventBusSnapshot = {
@@ -82,6 +83,7 @@ export function useEnvironmentBots(environmentId: EnvironmentId | null) {
     rooms: data.rooms ?? EMPTY_BOT_LIST.rooms,
     threadBotMap: data.threadBotMap ?? EMPTY_BOT_LIST.threadBotMap,
     threadLifetimes: data.threadLifetimes ?? EMPTY_BOT_LIST.threadLifetimes,
+    activeThinking: data.activeThinking ?? EMPTY_BOT_LIST.activeThinking ?? [],
   };
 }
 
