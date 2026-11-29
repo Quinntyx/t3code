@@ -1,3 +1,5 @@
+import * as BotDatabase from "../bots/BotDatabase.ts";
+import { loadBotAppContextEntries } from "../bots/BotContextLookup.ts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
@@ -639,10 +641,14 @@ export const layerWithOptions = (
                 if (Option.getOrElse(backgroundWait, () => false)) {
                   capabilities.add("background-wait");
                 }
-                const subagent = yield* projectionStore.getThread(threadId).pipe(
-                  Effect.map((thread) => thread.lineage.relationshipToParent === "subagent"),
-                  Effect.orElseSucceed(() => false),
+                const threadLineage = yield* projectionStore.getThread(threadId).pipe(
+                  Effect.map((thread) => ({
+                    subagent: thread.lineage.relationshipToParent === "subagent",
+                    botSession: thread.lineage.botSession === true,
+                  })),
+                  Effect.orElseSucceed(() => ({ subagent: false, botSession: false })),
                 );
+                const { subagent, botSession } = threadLineage;
                 const existing = yield* mcpSessions.read(threadId);
                 if (existing !== undefined) {
                   // Reserve before async validation so release cannot revoke between validation and reservation.
@@ -668,7 +674,8 @@ export const layerWithOptions = (
                     (Option.isNone(backgroundWait) ||
                       resolved.capabilities.has("background-wait") === backgroundWait.value) &&
                     // A credential issued while the lineage read failed is replaced once it works.
-                    (resolved.thread.subagent === true) === subagent
+                    (resolved.thread.subagent === true) === subagent &&
+                    (resolved.thread.botSession === true) === botSession
                   ) {
                     return { mcpCredentialId: existing.providerSessionId, issued: false };
                   }
@@ -681,6 +688,7 @@ export const layerWithOptions = (
                   browserToolsAvailable,
                   capabilities,
                   subagent,
+                  botSession,
                 });
                 yield* mcpSessions.set({
                   ...credential.config,
@@ -2711,7 +2719,24 @@ export const layerWithOptions = (
                   () =>
                     agentFeedbackMode.pipe(
                       Effect.flatMap((agentFeedback) =>
-                        runtime.startTurn({ ...input, agentFeedback }),
+                        Effect.gen(function* () {
+                          const botDbOpt = yield* Effect.serviceOption(BotDatabase.BotDatabase);
+                          let nextAppContext = input.appContext;
+                          if (Option.isSome(botDbOpt)) {
+                            const botEntries = yield* loadBotAppContextEntries(
+                              botDbOpt.value,
+                              input.threadId,
+                            );
+                            if (botEntries.length > 0) {
+                              nextAppContext = [...(nextAppContext ?? []), ...botEntries];
+                            }
+                          }
+                          return yield* runtime.startTurn({
+                            ...input,
+                            ...(nextAppContext === undefined ? {} : { appContext: nextAppContext }),
+                            agentFeedback,
+                          });
+                        }),
                       ),
                       turnMetrics("send", input.modelSelection.model),
                     ),

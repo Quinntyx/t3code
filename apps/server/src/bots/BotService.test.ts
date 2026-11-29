@@ -1,0 +1,372 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { expect, it } from "@effect/vitest";
+import {
+  BOT_MAX_MENTION_HOPS,
+  ProjectId,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
+
+import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
+import { ProjectService } from "../project/ProjectService.ts";
+import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import * as BotDatabase from "./BotDatabase.ts";
+import * as BotService from "./BotService.ts";
+import * as EventBusService from "./EventBusService.ts";
+
+const makeModelSelection = () => ({
+  instanceId: ProviderInstanceId.make("codex"),
+  model: "gpt-6.1-sol",
+});
+
+interface MockDispatchRecord {
+  readonly kind: "create" | "send" | "dispatch";
+  readonly threadId: ThreadId;
+  readonly text?: string;
+}
+
+const makeTestLayer = () => {
+  const scratchProjectId = ProjectId.make("proj:scratch");
+  const dispatchedRef = Ref.makeUnsafe<ReadonlyArray<MockDispatchRecord>>([]);
+  const threadsRef = Ref.makeUnsafe<
+    Map<
+      ThreadId,
+      {
+        readonly id: ThreadId;
+        readonly projectId: ProjectId;
+        readonly title: string;
+        readonly activeRunId: null;
+        readonly deletedAt: null;
+        readonly settledAt: DateTime.Utc | null;
+        readonly updatedAt: DateTime.Utc;
+        readonly createdAt: DateTime.Utc;
+        readonly status: "idle";
+      }
+    >
+  >(new Map());
+  const mockNow = DateTime.makeUnsafe("2026-11-29T00:00:00.000Z");
+
+  const mockThreadManagement = Layer.mock(ThreadManagementService)({
+    dispatch: (command) =>
+      Effect.gen(function* () {
+        if (command.type === "thread.create") {
+          const rec: MockDispatchRecord = { kind: "create", threadId: command.threadId };
+          yield* Ref.update(dispatchedRef, (list) => [...list, rec]);
+          yield* Ref.update(threadsRef, (map) => {
+            const next = new Map(map);
+            next.set(command.threadId, {
+              id: command.threadId,
+              projectId: command.projectId,
+              title: command.title,
+              activeRunId: null,
+              deletedAt: null,
+              settledAt: null,
+              updatedAt: mockNow,
+              createdAt: mockNow,
+              status: "idle",
+            });
+            return next;
+          });
+        } else if (command.type === "message.dispatch") {
+          const rec: MockDispatchRecord = {
+            kind: "dispatch",
+            threadId: command.threadId,
+            text: command.text,
+          };
+          yield* Ref.update(dispatchedRef, (list) => [...list, rec]);
+        }
+        return {
+          storedEvents: [],
+          sequence: 1,
+          receipt: {
+            commandId: command.commandId,
+            status: "accepted" as const,
+            result: {},
+            committedAt: "2026-11-29T00:00:00.000Z",
+          },
+        } as never;
+      }),
+    sendToThread: (input) =>
+      Effect.gen(function* () {
+        const rec: MockDispatchRecord = {
+          kind: "send",
+          threadId: input.threadId,
+          text: input.text,
+        };
+        yield* Ref.update(dispatchedRef, (list) => [...list, rec]);
+        return {
+          delivery: "started" as const,
+          run: { id: RunId.make(`run:${input.commandId}`) },
+          storedEvents: [],
+          sequence: 1,
+        } as never;
+      }),
+    assertProviderInstanceEnabled: () => Effect.void,
+    getThreadShell: (threadId) =>
+      Ref.get(threadsRef).pipe(Effect.map((map) => (map.get(threadId) ?? null) as never)),
+    getShellSnapshot: (input) =>
+      Ref.get(threadsRef).pipe(
+        Effect.map((map) => {
+          const wanted = input?.threadIds ? new Set(input.threadIds) : null;
+          const threads = Array.from(map.values()).filter(
+            (t) => wanted === null || wanted.has(t.id),
+          );
+          return { threads } as never;
+        }),
+      ),
+    getThreadRecords: (threadId) =>
+      Ref.get(threadsRef).pipe(
+        Effect.map(
+          (map) =>
+            ({
+              thread: map.get(threadId) ?? {
+                id: threadId,
+                projectId: scratchProjectId,
+                title: "Worker Thread",
+                activeRunId: null,
+                deletedAt: null,
+                settledAt: null,
+                updatedAt: mockNow,
+                createdAt: mockNow,
+                status: "idle",
+              },
+              runs: [],
+              messages: [],
+              turnItems: [],
+              pendingRequests: [],
+              subagents: [],
+            }) as never,
+        ),
+      ),
+  });
+
+  const mockManagedFolders = Layer.mock(ManagedProjectFolders)({
+    namedProjectsRoot: "/tmp/projects",
+    ensureScratchProject: Effect.succeed({
+      projectId: scratchProjectId,
+      cwd: "/tmp/scratch",
+      created: false,
+    }),
+  });
+
+  const mockProjects = Layer.mock(ProjectService)({
+    snapshot: Effect.succeed({
+      projects: [
+        {
+          id: scratchProjectId,
+          title: "T3 Code",
+          workspaceRoot: "/tmp/t3code",
+        },
+      ],
+    } as never),
+    getById: (projectId) =>
+      Effect.succeed({
+        id: projectId,
+        title: "T3 Code",
+        workspaceRoot: "/tmp/t3code",
+      } as never),
+  });
+
+  const dbLayer = BotDatabase.layerMemory;
+  const eventBusLayer = EventBusService.layer.pipe(
+    Layer.provideMerge(dbLayer),
+    Layer.provide(NodeCrypto.layer),
+  );
+  const botLayer = BotService.layer.pipe(
+    Layer.provideMerge(eventBusLayer),
+    Layer.provideMerge(dbLayer),
+    Layer.provide(mockThreadManagement),
+    Layer.provide(mockManagedFolders),
+    Layer.provide(mockProjects),
+    Layer.provide(NodeCrypto.layer),
+  );
+
+  return { botLayer, dispatchedRef, threadsRef, scratchProjectId };
+};
+
+it.effect(
+  "creates bots, categories, and multi-bot rooms with @handle routing and hop-cap 3 reset on human message",
+  () => {
+    const { botLayer, dispatchedRef } = makeTestLayer();
+    return Effect.gen(function* () {
+      const bots = yield* BotService.BotService;
+
+      const initial = yield* bots.list();
+      expect(initial.categories.map((c) => c.name)).toEqual(["DMs", "Channels"]);
+
+      const ops = (yield* bots.upsert({
+        name: "Ops Bot",
+        handle: "ops",
+        modelSelection: makeModelSelection(),
+      })).bot;
+      const reviewer = (yield* bots.upsert({
+        name: "Review Bot",
+        handle: "reviewer",
+        modelSelection: makeModelSelection(),
+      })).bot;
+
+      const room = (yield* bots.upsertRoom({
+        name: "Release Room",
+        slug: "release-room",
+        memberBotIds: [ops.id, reviewer.id],
+      })).room;
+
+      yield* bots.sendMessage({
+        roomId: room.id,
+        text: "Hey @ops please check the build status",
+      });
+      const afterHuman = yield* Ref.get(dispatchedRef);
+      expect(afterHuman.filter((d) => d.kind === "send")).toHaveLength(1);
+
+      for (let hop = 0; hop < BOT_MAX_MENTION_HOPS + 2; hop++) {
+        const sender = hop % 2 === 0 ? ops : reviewer;
+        const targetHandle = hop % 2 === 0 ? "reviewer" : "ops";
+        yield* bots.recordBotMessage({
+          botId: sender.id,
+          roomId: room.id,
+          text: `Hop ${hop + 1} handing off to @${targetHandle}`,
+        });
+      }
+      const afterHops = yield* Ref.get(dispatchedRef);
+      expect(afterHops.filter((d) => d.kind === "send")).toHaveLength(1 + BOT_MAX_MENTION_HOPS);
+
+      yield* bots.sendMessage({
+        roomId: room.id,
+        text: "@ops new task, feel free to ping @reviewer",
+      });
+      yield* bots.recordBotMessage({
+        botId: ops.id,
+        roomId: room.id,
+        text: "Passing to @reviewer after human reset",
+      });
+      const afterReset = yield* Ref.get(dispatchedRef);
+      expect(afterReset.filter((d) => d.kind === "send")).toHaveLength(
+        1 + BOT_MAX_MENTION_HOPS + 3,
+      );
+    }).pipe(Effect.provide(botLayer));
+  },
+);
+
+it.effect(
+  "enforces deferred brainstorm context release, explicit reset, worker context lookup, and actionRef ownership security",
+  () => {
+    const { botLayer, threadsRef, scratchProjectId } = makeTestLayer();
+    return Effect.gen(function* () {
+      const bots = yield* BotService.BotService;
+      const bus = yield* EventBusService.EventBusService;
+
+      const ops = (yield* bots.upsert({
+        name: "Ops Bot",
+        handle: "ops",
+        contextReleaseGraceMinutes: 15,
+        defaultThreadLifetimeMinutes: 45,
+        modelSelection: makeModelSelection(),
+      })).bot;
+
+      const room = (yield* bots.upsertRoom({
+        name: "Backend",
+        slug: "backend",
+        projectId: scratchProjectId,
+        memberBotIds: [ops.id],
+      })).room;
+
+      const ownedThread = ThreadId.make("thread:owned");
+      const foreignThread = ThreadId.make("thread:foreign");
+      yield* Ref.update(threadsRef, (map) => {
+        const next = new Map(map);
+        for (const id of [ownedThread, foreignThread]) {
+          next.set(id, {
+            id,
+            projectId: scratchProjectId,
+            title: id === ownedThread ? "Owned Worker" : "Foreign Thread",
+            activeRunId: null,
+            deletedAt: null,
+            settledAt: null,
+            updatedAt: DateTime.makeUnsafe("2026-11-29T00:00:00.000Z"),
+            createdAt: DateTime.makeUnsafe("2026-11-29T00:00:00.000Z"),
+            status: "idle",
+          });
+        }
+        return next;
+      });
+
+      yield* bots.assignThread({
+        threadId: ownedThread,
+        botId: ops.id,
+        originRoomId: room.id,
+        lifetimeMinutes: 45,
+      });
+
+      const workerCtx = yield* bots.buildWorkerContextForThread(ownedThread);
+      expect(workerCtx).toContain("<bot_worker_context>");
+      expect(workerCtx).toContain("Ops Bot (@ops");
+      expect(workerCtx).toContain("#backend");
+      expect(workerCtx).toContain("45m");
+
+      const upcoming = yield* bus.listUpcomingForScope({
+        kind: "thread",
+        threadId: ownedThread,
+      });
+      expect(upcoming.some((e) => e.eventType === "thread.lifetime_expired")).toBe(true);
+
+      // Spawning with releaseContext schedules a future grace window (15m ahead).
+      yield* bots.recordThreadDispatch({
+        botId: ops.id,
+        roomId: null,
+        threadId: ownedThread,
+        title: "Owned Worker",
+        releaseContext: true,
+      });
+      const afterSpawn = yield* bots.get(ops.id);
+      expect(afterSpawn?.dmContextReleaseAfter).not.toBeNull();
+
+      // Explicit resetContext marks release immediately (<= now, earlier than the 15m grace window).
+      yield* bots.resetContext({ botId: ops.id, roomId: null });
+      const afterReset = yield* bots.get(ops.id);
+      expect(afterReset?.dmContextReleaseAfter).not.toBeNull();
+      expect(Date.parse(afterReset!.dmContextReleaseAfter!)).toBeLessThan(
+        Date.parse(afterSpawn!.dmContextReleaseAfter!),
+      );
+
+      // Security boundary: actionRef targeting a foreign thread MUST fail!
+      const badActionRef = yield* bots
+        .recordBotMessage({
+          botId: ops.id,
+          roomId: null,
+          text: "Trying to bubble foreign secret card",
+          actionRef: {
+            threadId: foreignThread,
+            kind: "secret_request",
+            itemId: "item:1",
+          },
+        })
+        .pipe(Effect.flip);
+      expect(badActionRef._tag).toBe("BotError");
+      expect(badActionRef.message).toContain("owned by this bot");
+
+      // Security boundary: declining a request on a foreign thread MUST fail!
+      const badDecline = yield* bots
+        .declineOwnedThreadRequest({
+          botId: ops.id,
+          threadId: foreignThread,
+          kind: "secret_request",
+          itemId: "item:1",
+        })
+        .pipe(Effect.flip);
+      expect(badDecline._tag).toBe("BotError");
+      expect(badDecline.message).toContain("does not own");
+
+      // listOwnedThreads finds the owned thread by query.
+      const found = yield* bots.listOwnedThreads(ops.id, {
+        status: "active",
+        query: "Owned",
+      });
+      expect(found.map((t) => t.threadId)).toEqual([ownedThread]);
+    }).pipe(Effect.provide(botLayer));
+  },
+);

@@ -1,4 +1,63 @@
 import {
+  BotAssignThreadInput,
+  BotAssignThreadResult,
+  BotCategoryDeleteInput,
+  BotCategoryDeleteResult,
+  BotCategoryMutationResult,
+  BotCategoryUpsertInput,
+  BotDeleteInput,
+  BotDeleteResult,
+  BotError,
+  BotExtendThreadLifetimeInput,
+  BotExtendThreadLifetimeResult,
+  BotListInboxInput,
+  BotListInboxResult,
+  BotListInput,
+  BotListResult,
+  BotMarkReadInput,
+  BotMarkReadResult,
+  BotMessagesResult,
+  BotMessagesSubscribeInput,
+  BotMutationResult,
+  BotPushEventInput,
+  BotPushEventResult,
+  BotReflectNowInput,
+  BotReflectNowResult,
+  BotResetContextInput,
+  BotResetContextResult,
+  BotRoomDeleteInput,
+  BotRoomDeleteResult,
+  BotRoomMutationResult,
+  BotRoomUpsertInput,
+  BotSendMessageInput,
+  BotSendMessageResult,
+  BotUpdateMemoryInput,
+  BotUpsertInput,
+} from "./bot.ts";
+import {
+  EventAttachBotDreamingPresetInput,
+  EventAttachBotHeartbeatPresetInput,
+  EventAttachPresetResult,
+  EventBusError,
+  EventBusSnapshot,
+  EventBusSubscribeInput,
+  EventCancelInput,
+  EventCancelResult,
+  EventEmitInput,
+  EventEmitResult,
+  EventListenerDeleteInput,
+  EventListenerDeleteResult,
+  EventListenerMutationResult,
+  EventListenerSetEnabledInput,
+  EventListenerUpsertInput,
+  EventSourceDeleteInput,
+  EventSourceDeleteResult,
+  EventSourceMutationResult,
+  EventSourceRotateWebhookTokenInput,
+  EventSourceSetEnabledInput,
+  EventSourceUpsertInput,
+} from "./eventBus.ts";
+import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -713,6 +772,37 @@ export const WS_METHODS = {
   guestShareCreate: "guestShare.create",
   scheduledTasksListWebhookDeliveries: "scheduledTasks.listWebhookDeliveries",
   scheduledTasksGetWebhookDelivery: "scheduledTasks.getWebhookDelivery",
+
+  botsSubscribe: "bots.subscribe",
+  botsUpsert: "bots.upsert",
+  botsDelete: "bots.delete",
+  botsCategoriesUpsert: "bots.categories.upsert",
+  botsCategoriesDelete: "bots.categories.delete",
+  botsRoomsUpsert: "bots.rooms.upsert",
+  botsRoomsDelete: "bots.rooms.delete",
+  botsMessagesSubscribe: "bots.messages.subscribe",
+  botsSendMessage: "bots.sendMessage",
+  botsMarkRead: "bots.markRead",
+  botsResetContext: "bots.resetContext",
+  botsUpdateMemory: "bots.updateMemory",
+  botsReflectNow: "bots.reflectNow",
+  botsAssignThread: "bots.assignThread",
+  botsExtendThreadLifetime: "bots.extendThreadLifetime",
+  botsListInbox: "bots.listInbox",
+  botsPushEvent: "bots.pushEvent",
+
+  eventsSubscribe: "events.subscribe",
+  eventsSourcesUpsert: "events.sources.upsert",
+  eventsSourcesSetEnabled: "events.sources.setEnabled",
+  eventsSourcesDelete: "events.sources.delete",
+  eventsSourcesRotateWebhookToken: "events.sources.rotateWebhookToken",
+  eventsListenersUpsert: "events.listeners.upsert",
+  eventsListenersSetEnabled: "events.listeners.setEnabled",
+  eventsListenersDelete: "events.listeners.delete",
+  eventsEmit: "events.emit",
+  eventsCancel: "events.cancel",
+  eventsAttachHeartbeatPreset: "events.attachHeartbeatPreset",
+  eventsAttachDreamingPreset: "events.attachDreamingPreset",
 
   cloudGetRelayClientStatus: "cloud.getRelayClientStatus",
   cloudInstallRelayClient: "cloud.installRelayClient",
@@ -2629,6 +2719,183 @@ const WsScheduledTasksGetWebhookDeliveryRpc = Rpc.make(
   },
 );
 
+const WsBotsSubscribeRpc = Rpc.make(WS_METHODS.botsSubscribe, {
+  payload: BotListInput,
+  success: BotListResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
+const WsBotsUpsertRpc = Rpc.make(WS_METHODS.botsUpsert, {
+  payload: BotUpsertInput,
+  success: BotMutationResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
+const WsBotsDeleteRpc = Rpc.make(WS_METHODS.botsDelete, {
+  payload: BotDeleteInput,
+  success: BotDeleteResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
+const WsBotsCategoriesUpsertRpc = Rpc.make(WS_METHODS.botsCategoriesUpsert, {
+  payload: BotCategoryUpsertInput,
+  success: BotCategoryMutationResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
+const WsBotsCategoriesDeleteRpc = Rpc.make(WS_METHODS.botsCategoriesDelete, {
+  payload: BotCategoryDeleteInput,
+  success: BotCategoryDeleteResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
+const WsBotsRoomsUpsertRpc = Rpc.make(WS_METHODS.botsRoomsUpsert, {
+  payload: BotRoomUpsertInput,
+  success: BotRoomMutationResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
+const WsBotsRoomsDeleteRpc = Rpc.make(WS_METHODS.botsRoomsDelete, {
+  payload: BotRoomDeleteInput,
+  success: BotRoomDeleteResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
+const WsBotsMessagesSubscribeRpc = Rpc.make(WS_METHODS.botsMessagesSubscribe, {
+  payload: BotMessagesSubscribeInput,
+  success: BotMessagesResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
+const WsBotsSendMessageRpc = Rpc.make(WS_METHODS.botsSendMessage, {
+  payload: BotSendMessageInput,
+  success: BotSendMessageResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
+const WsBotsMarkReadRpc = Rpc.make(WS_METHODS.botsMarkRead, {
+  payload: BotMarkReadInput,
+  success: BotMarkReadResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
+const WsBotsResetContextRpc = Rpc.make(WS_METHODS.botsResetContext, {
+  payload: BotResetContextInput,
+  success: BotResetContextResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
+const WsBotsUpdateMemoryRpc = Rpc.make(WS_METHODS.botsUpdateMemory, {
+  payload: BotUpdateMemoryInput,
+  success: BotMutationResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
+const WsBotsReflectNowRpc = Rpc.make(WS_METHODS.botsReflectNow, {
+  payload: BotReflectNowInput,
+  success: BotReflectNowResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
+const WsBotsAssignThreadRpc = Rpc.make(WS_METHODS.botsAssignThread, {
+  payload: BotAssignThreadInput,
+  success: BotAssignThreadResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
+const WsBotsExtendThreadLifetimeRpc = Rpc.make(WS_METHODS.botsExtendThreadLifetime, {
+  payload: BotExtendThreadLifetimeInput,
+  success: BotExtendThreadLifetimeResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
+const WsBotsListInboxRpc = Rpc.make(WS_METHODS.botsListInbox, {
+  payload: BotListInboxInput,
+  success: BotListInboxResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
+const WsBotsPushEventRpc = Rpc.make(WS_METHODS.botsPushEvent, {
+  payload: BotPushEventInput,
+  success: BotPushEventResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
+const WsEventsSubscribeRpc = Rpc.make(WS_METHODS.eventsSubscribe, {
+  payload: EventBusSubscribeInput,
+  success: EventBusSnapshot,
+  error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
+const WsEventsSourcesUpsertRpc = Rpc.make(WS_METHODS.eventsSourcesUpsert, {
+  payload: EventSourceUpsertInput,
+  success: EventSourceMutationResult,
+  error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
+});
+
+const WsEventsSourcesSetEnabledRpc = Rpc.make(WS_METHODS.eventsSourcesSetEnabled, {
+  payload: EventSourceSetEnabledInput,
+  success: EventSourceMutationResult,
+  error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
+});
+
+const WsEventsSourcesDeleteRpc = Rpc.make(WS_METHODS.eventsSourcesDelete, {
+  payload: EventSourceDeleteInput,
+  success: EventSourceDeleteResult,
+  error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
+});
+
+const WsEventsSourcesRotateWebhookTokenRpc = Rpc.make(WS_METHODS.eventsSourcesRotateWebhookToken, {
+  payload: EventSourceRotateWebhookTokenInput,
+  success: EventSourceMutationResult,
+  error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
+});
+
+const WsEventsListenersUpsertRpc = Rpc.make(WS_METHODS.eventsListenersUpsert, {
+  payload: EventListenerUpsertInput,
+  success: EventListenerMutationResult,
+  error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
+});
+
+const WsEventsListenersSetEnabledRpc = Rpc.make(WS_METHODS.eventsListenersSetEnabled, {
+  payload: EventListenerSetEnabledInput,
+  success: EventListenerMutationResult,
+  error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
+});
+
+const WsEventsListenersDeleteRpc = Rpc.make(WS_METHODS.eventsListenersDelete, {
+  payload: EventListenerDeleteInput,
+  success: EventListenerDeleteResult,
+  error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
+});
+
+const WsEventsEmitRpc = Rpc.make(WS_METHODS.eventsEmit, {
+  payload: EventEmitInput,
+  success: EventEmitResult,
+  error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
+});
+
+const WsEventsCancelRpc = Rpc.make(WS_METHODS.eventsCancel, {
+  payload: EventCancelInput,
+  success: EventCancelResult,
+  error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
+});
+
+const WsEventsAttachHeartbeatPresetRpc = Rpc.make(WS_METHODS.eventsAttachHeartbeatPreset, {
+  payload: EventAttachBotHeartbeatPresetInput,
+  success: EventAttachPresetResult,
+  error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
+});
+
+const WsEventsAttachDreamingPresetRpc = Rpc.make(WS_METHODS.eventsAttachDreamingPreset, {
+  payload: EventAttachBotDreamingPresetInput,
+  success: EventAttachPresetResult,
+  error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
+});
+
 const WsSubscribeAuthAccessRpc = Rpc.make(WS_METHODS.subscribeAuthAccess, {
   payload: Schema.Struct({}),
   success: AuthAccessStreamEvent,
@@ -2758,6 +3025,35 @@ export const WsRpcGroup = RpcGroup.make(
   WsAgentFeedbackAnswerRequestRpc,
   WsScheduledTasksListWebhookDeliveriesRpc,
   WsScheduledTasksGetWebhookDeliveryRpc,
+  WsBotsSubscribeRpc,
+  WsBotsUpsertRpc,
+  WsBotsDeleteRpc,
+  WsBotsCategoriesUpsertRpc,
+  WsBotsCategoriesDeleteRpc,
+  WsBotsRoomsUpsertRpc,
+  WsBotsRoomsDeleteRpc,
+  WsBotsMessagesSubscribeRpc,
+  WsBotsSendMessageRpc,
+  WsBotsMarkReadRpc,
+  WsBotsResetContextRpc,
+  WsBotsUpdateMemoryRpc,
+  WsBotsReflectNowRpc,
+  WsBotsAssignThreadRpc,
+  WsBotsExtendThreadLifetimeRpc,
+  WsBotsListInboxRpc,
+  WsBotsPushEventRpc,
+  WsEventsSubscribeRpc,
+  WsEventsSourcesUpsertRpc,
+  WsEventsSourcesSetEnabledRpc,
+  WsEventsSourcesDeleteRpc,
+  WsEventsSourcesRotateWebhookTokenRpc,
+  WsEventsListenersUpsertRpc,
+  WsEventsListenersSetEnabledRpc,
+  WsEventsListenersDeleteRpc,
+  WsEventsEmitRpc,
+  WsEventsCancelRpc,
+  WsEventsAttachHeartbeatPresetRpc,
+  WsEventsAttachDreamingPresetRpc,
   WsServerReportClientActivityRpc,
   WsCloudGetRelayClientStatusRpc,
   WsCloudInstallRelayClientRpc,

@@ -883,6 +883,74 @@ export function summarizeT3ToolCalls(
           );
       break;
     }
+    case "bot-memory": {
+      const count = selected.length;
+      label = done
+        ? resolve(
+            msg(
+              "{count, plural, one {Updated bot memory {count} time} other {Updated bot memory {count} times}}",
+              { count },
+            ),
+          )
+        : resolve(
+            msg(
+              "{count, plural, one {Tried to update bot memory {count} time} other {Tried to update bot memory {count} times}}",
+              { count },
+            ),
+          );
+      break;
+    }
+    case "bot-thread-action": {
+      const count = selected.length;
+      label = done
+        ? resolve(
+            msg(
+              "{count, plural, one {Updated {count} bot thread} other {Updated {count} bot threads}}",
+              { count },
+            ),
+          )
+        : resolve(
+            msg(
+              "{count, plural, one {Tried to update {count} bot thread} other {Tried to update {count} bot threads}}",
+              { count },
+            ),
+          );
+      break;
+    }
+    case "notify-bot": {
+      const count = selected.length;
+      label = done
+        ? resolve(
+            msg(
+              "{count, plural, one {Notified bot {count} time} other {Notified bot {count} times}}",
+              { count },
+            ),
+          )
+        : resolve(
+            msg(
+              "{count, plural, one {Tried to notify bot {count} time} other {Tried to notify bot {count} times}}",
+              { count },
+            ),
+          );
+      break;
+    }
+    case "event-bus": {
+      const count = selected.length;
+      label = done
+        ? resolve(
+            msg(
+              "{count, plural, one {Updated {count} event subscription} other {Updated {count} event subscriptions}}",
+              { count },
+            ),
+          )
+        : resolve(
+            msg(
+              "{count, plural, one {Tried to update {count} event subscription} other {Tried to update {count} event subscriptions}}",
+              { count },
+            ),
+          );
+      break;
+    }
     case "thread-list": {
       const count = selected.length;
       label = done

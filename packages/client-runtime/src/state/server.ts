@@ -1672,6 +1672,22 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:scheduled-tasks:live",
       tag: WS_METHODS.scheduledTasksSubscribe,
     }),
+    botsLive: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+      label: "environment-data:server:bots:live",
+      tag: WS_METHODS.botsSubscribe,
+    }),
+    botMessagesLive: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+      label: "environment-data:server:bots:messages:live",
+      tag: WS_METHODS.botsMessagesSubscribe,
+    }),
+    botInbox: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:bots:inbox",
+      tag: WS_METHODS.botsListInbox,
+    }),
+    eventsLive: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+      label: "environment-data:server:events:live",
+      tag: WS_METHODS.eventsSubscribe,
+    }),
     // A cold transcript scan is measured in seconds, so keep the result around
     // long enough that switching windows or re-rendering does not rescan. With
     // nothing to show yet, the server's last scan answers first, then a plain
@@ -1979,6 +1995,132 @@ export function createServerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.scheduledTasksRotateWebhookToken,
       scheduler: configScheduler,
       concurrency: configConcurrency,
+    }),
+    upsertBot: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:bots:upsert",
+      tag: WS_METHODS.botsUpsert,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
+    deleteBot: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:bots:delete",
+      tag: WS_METHODS.botsDelete,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
+    upsertBotCategory: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:bots:categories:upsert",
+      tag: WS_METHODS.botsCategoriesUpsert,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
+    deleteBotCategory: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:bots:categories:delete",
+      tag: WS_METHODS.botsCategoriesDelete,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
+    upsertBotRoom: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:bots:rooms:upsert",
+      tag: WS_METHODS.botsRoomsUpsert,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
+    deleteBotRoom: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:bots:rooms:delete",
+      tag: WS_METHODS.botsRoomsDelete,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
+    sendBotMessage: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:bots:send-message",
+      tag: WS_METHODS.botsSendMessage,
+    }),
+    markBotRead: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:bots:mark-read",
+      tag: WS_METHODS.botsMarkRead,
+    }),
+    resetBotContext: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:bots:reset-context",
+      tag: WS_METHODS.botsResetContext,
+    }),
+    updateBotMemory: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:bots:update-memory",
+      tag: WS_METHODS.botsUpdateMemory,
+    }),
+    reflectBotNow: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:bots:reflect-now",
+      tag: WS_METHODS.botsReflectNow,
+    }),
+    assignBotThread: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:bots:assign-thread",
+      tag: WS_METHODS.botsAssignThread,
+    }),
+    extendBotThreadLifetime: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:bots:extend-thread-lifetime",
+      tag: WS_METHODS.botsExtendThreadLifetime,
+    }),
+    pushBotEvent: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:bots:push-event",
+      tag: WS_METHODS.botsPushEvent,
+    }),
+    upsertEventSource: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:events:sources:upsert",
+      tag: WS_METHODS.eventsSourcesUpsert,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
+    setEventSourceEnabled: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:events:sources:set-enabled",
+      tag: WS_METHODS.eventsSourcesSetEnabled,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
+    deleteEventSource: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:events:sources:delete",
+      tag: WS_METHODS.eventsSourcesDelete,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
+    rotateEventSourceWebhookToken: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:events:sources:rotate-webhook-token",
+      tag: WS_METHODS.eventsSourcesRotateWebhookToken,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
+    upsertEventListener: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:events:listeners:upsert",
+      tag: WS_METHODS.eventsListenersUpsert,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
+    setEventListenerEnabled: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:events:listeners:set-enabled",
+      tag: WS_METHODS.eventsListenersSetEnabled,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
+    deleteEventListener: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:events:listeners:delete",
+      tag: WS_METHODS.eventsListenersDelete,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
+    emitEvent: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:events:emit",
+      tag: WS_METHODS.eventsEmit,
+    }),
+    cancelEvent: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:events:cancel",
+      tag: WS_METHODS.eventsCancel,
+    }),
+    attachBotHeartbeatPreset: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:events:attach-heartbeat-preset",
+      tag: WS_METHODS.eventsAttachHeartbeatPreset,
+    }),
+    attachBotDreamingPreset: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:events:attach-dreaming-preset",
+      tag: WS_METHODS.eventsAttachDreamingPreset,
     }),
     answerWorkflowQuestion: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:workflows:answer",

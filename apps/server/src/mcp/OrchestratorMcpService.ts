@@ -121,6 +121,7 @@ import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingEr
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as BotService from "../bots/BotService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   clientModeCeiling,
@@ -3343,6 +3344,21 @@ const make = Effect.gen(function* () {
                   );
               }
               const projection = yield* loadThreadRecords(threadId, ["runs"]);
+              const botSvcOpt = yield* Effect.serviceOption(BotService.BotService);
+              if (Option.isSome(botSvcOpt)) {
+                const callerBotSession = yield* botSvcOpt.value
+                  .getSessionByProviderThreadId(scope.thread.threadId)
+                  .pipe(Effect.orElseSucceed(() => null));
+                if (callerBotSession !== null) {
+                  yield* botSvcOpt.value
+                    .assignThread({
+                      threadId,
+                      botId: callerBotSession.bot.id,
+                      originRoomId: callerBotSession.roomId,
+                    })
+                    .pipe(Effect.ignore);
+                }
+              }
               const run = projection.runs.at(-1);
               yield* threadManagement
                 .dispatch({

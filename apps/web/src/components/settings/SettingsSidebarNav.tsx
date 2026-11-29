@@ -111,6 +111,7 @@ const SETTINGS_SECTION_ICONS: Readonly<
   "/settings/capabilities": PlugIcon,
   "/settings/devices": SmartphoneIcon,
   "/settings/email": MailIcon,
+  "/settings/bots": BotIcon,
   "/settings/scheduled-tasks": CalendarClockIcon,
   "/settings/source-control": GitBranchIcon,
   "/settings/worktrees": FolderTreeIcon,

@@ -1,0 +1,1339 @@
+import {
+  BotId,
+  BotRoomId,
+  EventBusError,
+  type EventBusSnapshot,
+  type EventBusSubscribeInput,
+  type EventCancelInput,
+  type EventCancelResult,
+  type EventAttachBotDreamingPresetInput,
+  type EventAttachBotHeartbeatPresetInput,
+  type EventAttachPresetResult,
+  type EventEmitInput,
+  type EventEmitResult,
+  EventFilterPredicate,
+  type EventListener,
+  EventListenerAction,
+  type EventListenerDeleteInput,
+  type EventListenerDeleteResult,
+  EventListenerId,
+  type EventListenerMutationResult,
+  type EventListenerOwner,
+  type EventListenerSetEnabledInput,
+  type EventListenerUpsertInput,
+  type EventScope,
+  type EventSource,
+  EventSourceConfig,
+  type EventSourceDeleteInput,
+  type EventSourceDeleteResult,
+  EventSourceId,
+  type EventSourceMutationResult,
+  type EventSourceRotateWebhookTokenInput,
+  type EventSourceScope,
+  type EventSourceSetEnabledInput,
+  type EventSourceUpsertInput,
+  RuntimeMode,
+  type StreamEvent,
+  StreamEventId,
+  StreamEventStatus,
+  ThreadId,
+  isRuntimeModeAbove,
+  managedRuntimeModeDenial,
+} from "@t3tools/contracts";
+import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
+import * as Mac from "effect/crypto/Mac";
+import * as Hex from "effect/encoding/Hex";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
+import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+
+import type { ExternalMcpPushNotification } from "../mcp/ExternalMcpServers.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import { nextScheduledRunAt } from "../scheduledTasks/Schedule.ts";
+import { ScheduledTaskWebhookOrigin } from "../scheduledTasks/ScheduledTaskService.ts";
+import {
+  constantTimeEquals,
+  verifyWebhookSignature,
+} from "../scheduledTasks/webhookVerification.ts";
+import { BotDatabase } from "./BotDatabase.ts";
+import { matchesEventFilters, matchesEventPattern } from "./BotPrompts.ts";
+
+export interface EventBusActionExecution {
+  readonly event: StreamEvent;
+  readonly listener: EventListener;
+}
+
+/**
+ * Callback implemented by BotService / ThreadManagement bridge to execute matched listener actions.
+ * Returns `true` when executed cleanly or `false` when a retryable action (such as `thread_interrupt`
+ * on lifetime expiry) failed and should remain pending for the next sweep.
+ */
+export type EventBusActionExecutor = (
+  execution: EventBusActionExecution,
+) => Effect.Effect<boolean, never>;
+
+export interface EventBusWebhookRequest {
+  readonly sourceId: EventSourceId;
+  readonly token: string;
+  readonly method: string;
+  readonly rawBody: Uint8Array;
+  readonly headers: Readonly<Record<string, string | undefined>>;
+}
+
+export type EventBusWebhookOutcome =
+  | { readonly ok: true; readonly eventId: StreamEventId }
+  | { readonly ok: false; readonly status: number; readonly error: string };
+
+interface EventSourceRow {
+  readonly source_id: string;
+  readonly kind: string;
+  readonly name: string;
+  readonly enabled: number;
+  readonly scope_kind: string;
+  readonly scope_id: string | null;
+  readonly config_json: string;
+  readonly webhook_token_hash: string | null;
+  readonly webhook_secret_ciphertext: string | null;
+  readonly next_fire_at: string | null;
+  readonly last_fired_at: string | null;
+  readonly fire_count: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface StreamEventRow {
+  readonly event_id: string;
+  readonly source_id: string | null;
+  readonly event_type: string;
+  readonly scope_kind: string;
+  readonly scope_id: string | null;
+  readonly title: string;
+  readonly payload_json: string;
+  readonly deliver_at: string;
+  readonly status: string;
+  readonly created_at: string;
+  readonly delivered_at: string | null;
+}
+
+interface EventListenerRow {
+  readonly listener_id: string;
+  readonly name: string;
+  readonly enabled: number;
+  readonly once: number;
+  readonly owner_kind: string;
+  readonly owner_id: string;
+  readonly scope_kind: string;
+  readonly scope_id: string | null;
+  readonly source_id: string | null;
+  readonly event_type_pattern: string;
+  readonly filter_json: string;
+  readonly action_kind: string;
+  readonly action_config_json: string;
+  readonly runtime_mode_ceiling: string;
+  readonly last_triggered_at: string | null;
+  readonly trigger_count: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+const decodeSourceConfig = Schema.decodeUnknownEffect(Schema.fromJsonString(EventSourceConfig));
+const encodeSourceConfig = Schema.encodeUnknownEffect(Schema.fromJsonString(EventSourceConfig));
+const decodeFilters = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Array(EventFilterPredicate)),
+);
+const encodeFilters = Schema.encodeUnknownEffect(
+  Schema.fromJsonString(Schema.Array(EventFilterPredicate)),
+);
+const decodeAction = Schema.decodeUnknownEffect(Schema.fromJsonString(EventListenerAction));
+const encodeAction = Schema.encodeUnknownEffect(Schema.fromJsonString(EventListenerAction));
+const decodeRuntimeMode = Schema.decodeUnknownOption(RuntimeMode);
+const decodeStreamStatus = Schema.decodeUnknownOption(StreamEventStatus);
+
+const eventBusError = (message: string, cause?: unknown): EventBusError =>
+  new EventBusError({ message, ...(cause === undefined ? {} : { cause }) });
+
+const decodeUnknownJsonOption = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+const encodeUnknownJsonOption = Schema.encodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+
+const encodePayloadJsonSafe = (payload: Record<string, unknown>): string => {
+  const encoded = encodeUnknownJsonOption(payload);
+  return encoded._tag === "Some" ? encoded.value : "{}";
+};
+
+const parseWebhookJsonBody = (bodyText: string): Record<string, unknown> => {
+  if (bodyText.trim().length === 0) return {};
+  const decoded = decodeUnknownJsonOption(bodyText);
+  if (decoded._tag === "None") {
+    return { rawBody: bodyText.slice(0, 8_000) };
+  }
+  const json = decoded.value;
+  return json !== null && typeof json === "object" && !Array.isArray(json)
+    ? (json as Record<string, unknown>)
+    : { value: json };
+};
+
+const isEventBusError = Schema.is(EventBusError);
+
+const mapUnknownEventError =
+  (fallback: string) =>
+  (cause: unknown): EventBusError =>
+    isEventBusError(cause) ? cause : eventBusError(fallback, cause);
+
+function encodeScopeColumns(scope: EventScope | EventSourceScope): {
+  readonly scopeKind: string;
+  readonly scopeId: string | null;
+} {
+  switch (scope.kind) {
+    case "global":
+      return { scopeKind: "global", scopeId: null };
+    case "thread":
+      return { scopeKind: "thread", scopeId: scope.threadId };
+    case "bot":
+      return { scopeKind: "bot", scopeId: scope.botId };
+    case "channel":
+      return { scopeKind: "channel", scopeId: scope.roomId };
+  }
+}
+
+function decodeScopeColumns(scopeKind: string, scopeId: string | null): EventScope {
+  if (scopeKind === "thread" && scopeId !== null) {
+    return { kind: "thread", threadId: ThreadId.make(scopeId) };
+  }
+  if (scopeKind === "bot" && scopeId !== null) {
+    return { kind: "bot", botId: BotId.make(scopeId) };
+  }
+  if (scopeKind === "channel" && scopeId !== null) {
+    return { kind: "channel", roomId: BotRoomId.make(scopeId) };
+  }
+  return { kind: "global" };
+}
+
+function decodeSourceScopeColumns(scopeKind: string, scopeId: string | null): EventSourceScope {
+  if (scopeKind === "bot" && scopeId !== null) {
+    return { kind: "bot", botId: BotId.make(scopeId) };
+  }
+  if (scopeKind === "channel" && scopeId !== null) {
+    return { kind: "channel", roomId: BotRoomId.make(scopeId) };
+  }
+  return { kind: "global" };
+}
+
+function decodeOwnerColumns(ownerKind: string, ownerId: string): EventListenerOwner {
+  return ownerKind === "thread"
+    ? { kind: "thread", threadId: ThreadId.make(ownerId) }
+    : { kind: "bot", botId: BotId.make(ownerId) };
+}
+
+function parsePayloadJson(raw: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function computeNextFireAt(config: EventSourceConfig, from: DateTime.DateTime): string | null {
+  if (config.kind === "timer_interval") {
+    const next = nextScheduledRunAt({ type: "interval", everyMs: config.everyMs }, from);
+    return next ? DateTime.formatIso(next) : null;
+  }
+  if (config.kind === "timer_fixed_time") {
+    const next = nextScheduledRunAt(
+      {
+        type: "fixed_time",
+        timeOfDay: config.timeOfDay,
+        ...(config.weekdays ? { weekdays: config.weekdays } : {}),
+      },
+      from,
+    );
+    return next ? DateTime.formatIso(next) : null;
+  }
+  return null;
+}
+
+export class EventBusService extends Context.Service<
+  EventBusService,
+  {
+    readonly snapshot: (
+      input?: EventBusSubscribeInput,
+    ) => Effect.Effect<EventBusSnapshot, EventBusError>;
+    readonly subscribe: (
+      input?: EventBusSubscribeInput,
+    ) => Stream.Stream<EventBusSnapshot, EventBusError>;
+    readonly upsertSource: (
+      input: EventSourceUpsertInput,
+    ) => Effect.Effect<EventSourceMutationResult, EventBusError>;
+    readonly setSourceEnabled: (
+      input: EventSourceSetEnabledInput,
+    ) => Effect.Effect<EventSourceMutationResult, EventBusError>;
+    readonly deleteSource: (
+      input: EventSourceDeleteInput,
+    ) => Effect.Effect<EventSourceDeleteResult, EventBusError>;
+    readonly rotateWebhookToken: (
+      input: EventSourceRotateWebhookTokenInput,
+    ) => Effect.Effect<EventSourceMutationResult, EventBusError>;
+    readonly upsertListener: (
+      input: EventListenerUpsertInput,
+    ) => Effect.Effect<EventListenerMutationResult, EventBusError>;
+    readonly setListenerEnabled: (
+      input: EventListenerSetEnabledInput,
+    ) => Effect.Effect<EventListenerMutationResult, EventBusError>;
+    readonly deleteListener: (
+      input: EventListenerDeleteInput,
+    ) => Effect.Effect<EventListenerDeleteResult, EventBusError>;
+    readonly emit: (input: EventEmitInput) => Effect.Effect<EventEmitResult, EventBusError>;
+    readonly cancelEvent: (
+      input: EventCancelInput,
+    ) => Effect.Effect<EventCancelResult, EventBusError>;
+    readonly listUpcomingForScope: (
+      scope: EventScope,
+      limit?: number,
+    ) => Effect.Effect<ReadonlyArray<StreamEvent>, EventBusError>;
+    readonly listListenersForOwner: (
+      owner: EventListenerOwner,
+    ) => Effect.Effect<ReadonlyArray<EventListener>, EventBusError>;
+    readonly attachHeartbeatPreset: (
+      input: EventAttachBotHeartbeatPresetInput,
+    ) => Effect.Effect<EventAttachPresetResult, EventBusError>;
+    readonly attachDreamingPreset: (
+      input: EventAttachBotDreamingPresetInput,
+    ) => Effect.Effect<EventAttachPresetResult, EventBusError>;
+    readonly handleWebhook: (
+      request: EventBusWebhookRequest,
+    ) => Effect.Effect<EventBusWebhookOutcome>;
+    readonly handleMcpPushNotification: (
+      notification: ExternalMcpPushNotification,
+    ) => Effect.Effect<void>;
+    readonly registerActionExecutor: (executor: EventBusActionExecutor) => Effect.Effect<void>;
+    readonly runDueWork: () => Effect.Effect<void, EventBusError>;
+    readonly hasWebhookSource: (sourceId: EventSourceId) => Effect.Effect<boolean>;
+  }
+>()("t3/bots/EventBusService") {}
+
+export const layer = Layer.effect(
+  EventBusService,
+  Effect.gen(function* () {
+    const sql = yield* BotDatabase;
+    const random = yield* SecureRandom.SecureRandom;
+    const digest = yield* Digest.Digest;
+    const mac = yield* Mac.Mac;
+    const managedPolicyOption = yield* Effect.serviceOption(ManagedPolicy.ManagedPolicy);
+    const webhookOriginOption = yield* Effect.serviceOption(ScheduledTaskWebhookOrigin);
+    const mutationPermit = yield* Semaphore.make(1);
+    const changes = yield* PubSub.sliding<void>(1);
+    const executorRef = yield* Ref.make<EventBusActionExecutor | null>(null);
+
+    const sha256HexEffect = (value: string) =>
+      digest
+        .digest(Digest.sha256, new TextEncoder().encode(value))
+        .pipe(Effect.map(Hex.encode), Effect.orDie);
+
+    const nowDateTime = DateTime.now;
+    const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
+    const notifyChanged = PubSub.publish(changes, undefined).pipe(Effect.asVoid);
+
+    const makeId = (prefix: string) =>
+      random.uuidV4().pipe(Effect.map((uuid) => `${prefix}:${uuid}`));
+
+    const buildWebhookUrl = Effect.fn("EventBusService.buildWebhookUrl")(function* (
+      sourceId: EventSourceId,
+      plaintextToken: string,
+    ) {
+      const origin =
+        webhookOriginOption._tag === "Some"
+          ? yield* webhookOriginOption.value.pipe(Effect.orElseSucceed(() => null))
+          : null;
+      const base = origin?.relayHookBaseUrl ?? null;
+      return base !== null
+        ? `${base}/${encodeURIComponent(sourceId)}/${encodeURIComponent(plaintextToken)}`
+        : `/hooks/${encodeURIComponent(sourceId)}/${encodeURIComponent(plaintextToken)}`;
+    });
+
+    const decodeSourceRow = Effect.fn("EventBusService.decodeSourceRow")(function* (
+      row: EventSourceRow,
+    ) {
+      const config = yield* decodeSourceConfig(row.config_json).pipe(
+        Effect.mapError(mapUnknownEventError("Could not decode event source config.")),
+      );
+      return {
+        id: EventSourceId.make(row.source_id),
+        name: row.name,
+        enabled: row.enabled === 1,
+        scope: decodeSourceScopeColumns(row.scope_kind, row.scope_id),
+        config,
+        nextFireAt: row.next_fire_at,
+        lastFiredAt: row.last_fired_at,
+        fireCount: row.fire_count,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      } satisfies EventSource;
+    });
+
+    const decodeEventRow = (row: StreamEventRow): StreamEvent => {
+      const decodedStatus = decodeStreamStatus(row.status);
+      return {
+        id: StreamEventId.make(row.event_id),
+        sourceId: row.source_id ? EventSourceId.make(row.source_id) : null,
+        eventType: row.event_type,
+        scope: decodeScopeColumns(row.scope_kind, row.scope_id),
+        title: row.title,
+        payload: parsePayloadJson(row.payload_json),
+        deliverAt: row.deliver_at,
+        status: decodedStatus._tag === "Some" ? decodedStatus.value : "pending",
+        createdAt: row.created_at,
+        deliveredAt: row.delivered_at,
+      };
+    };
+
+    const decodeListenerRow = Effect.fn("EventBusService.decodeListenerRow")(function* (
+      row: EventListenerRow,
+    ) {
+      const filters = yield* decodeFilters(row.filter_json).pipe(
+        Effect.orElseSucceed(() => [] as ReadonlyArray<EventFilterPredicate>),
+      );
+      const action = yield* decodeAction(row.action_config_json).pipe(
+        Effect.mapError(mapUnknownEventError("Could not decode event listener action.")),
+      );
+      const ceilingOpt = decodeRuntimeMode(row.runtime_mode_ceiling);
+      return {
+        id: EventListenerId.make(row.listener_id),
+        name: row.name,
+        enabled: row.enabled === 1,
+        once: row.once === 1,
+        owner: decodeOwnerColumns(row.owner_kind, row.owner_id),
+        scope: decodeScopeColumns(row.scope_kind, row.scope_id),
+        sourceId: row.source_id ? EventSourceId.make(row.source_id) : null,
+        eventTypePattern: row.event_type_pattern,
+        filters,
+        action,
+        runtimeModeCeiling: ceilingOpt._tag === "Some" ? ceilingOpt.value : "full-access",
+        lastTriggeredAt: row.last_triggered_at,
+        triggerCount: row.trigger_count,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      } satisfies EventListener;
+    });
+
+    /**
+     * Structural scope isolation enforced at registration and dispatch: threads may only listen to
+     * `thread:<self>` or `global`; bots may listen to `bot:<self>`, `channel:*`, `global`, or owned threads.
+     */
+    const assertListenerScopeAllowed = Effect.fn("EventBusService.assertListenerScopeAllowed")(
+      function* (owner: EventListenerOwner, scope: EventScope, action: EventListenerAction) {
+        if (owner.kind === "thread") {
+          if (scope.kind === "thread") {
+            if (scope.threadId !== owner.threadId) {
+              return yield* eventBusError(
+                "Thread listeners cannot subscribe to another thread's local events.",
+              );
+            }
+          } else if (scope.kind !== "global") {
+            return yield* eventBusError(
+              "Thread listeners may only subscribe to their own thread-local scope or global events.",
+            );
+          }
+          if (
+            (action.kind === "thread_wake" || action.kind === "thread_interrupt") &&
+            action.threadId !== owner.threadId
+          ) {
+            return yield* eventBusError("A thread listener may only target its own thread.");
+          }
+          if (
+            action.kind === "bot_inbox" ||
+            action.kind === "bot_spawn_thread" ||
+            action.kind === "bot_dream"
+          ) {
+            return yield* eventBusError("Thread listeners cannot execute bot actions directly.");
+          }
+          return;
+        }
+
+        // owner.kind === "bot"
+        if (scope.kind === "bot" && scope.botId !== owner.botId) {
+          return yield* eventBusError(
+            "A bot listener cannot subscribe to another bot's private scope.",
+          );
+        }
+        if (scope.kind === "thread") {
+          const rows = yield* sql<{ readonly bot_id: string }>`
+            SELECT bot_id FROM bot_thread_assignments WHERE thread_id = ${scope.threadId}
+          `.pipe(Effect.mapError(mapUnknownEventError("Could not check thread ownership.")));
+          if (rows[0]?.bot_id !== owner.botId) {
+            return yield* eventBusError(
+              "A bot listener may only subscribe to thread-local events for threads it owns.",
+            );
+          }
+        }
+        if (
+          (action.kind === "bot_inbox" ||
+            action.kind === "bot_spawn_thread" ||
+            action.kind === "bot_dream") &&
+          action.botId !== owner.botId
+        ) {
+          return yield* eventBusError("A bot listener must target its owning bot.");
+        }
+      },
+    );
+
+    const validateActionAndCeilings = Effect.fn("EventBusService.validateActionAndCeilings")(
+      function* (action: EventListenerAction, ceiling: RuntimeMode, enabled: boolean) {
+        const policySummary =
+          managedPolicyOption._tag === "Some" ? managedPolicyOption.value.summary : undefined;
+        if (
+          action.kind === "bot_inbox" ||
+          action.kind === "bot_spawn_thread" ||
+          action.kind === "bot_dream"
+        ) {
+          const botRows = yield* sql<{
+            readonly bot_id: string;
+            readonly name: string;
+            readonly runtime_mode: string;
+            readonly archived: number;
+          }>`
+            SELECT bot_id, name, runtime_mode, archived FROM bots WHERE bot_id = ${action.botId}
+          `.pipe(Effect.mapError(mapUnknownEventError("Could not validate listener target bot.")));
+          const targetBot = botRows[0];
+          if (!targetBot || targetBot.archived === 1) {
+            return yield* eventBusError("Listener target bot not found or archived.");
+          }
+          if (enabled && action.kind === "bot_inbox") {
+            const decodedBotMode = decodeRuntimeMode(targetBot.runtime_mode);
+            const botMode: RuntimeMode =
+              decodedBotMode._tag === "Some" ? decodedBotMode.value : "full-access";
+            if (isRuntimeModeAbove(botMode, ceiling)) {
+              return yield* eventBusError(
+                `Bot "${targetBot.name}" runs in ${botMode} mode, above this listener's ${ceiling} ceiling.`,
+              );
+            }
+            const denied = managedRuntimeModeDenial(policySummary, botMode);
+            if (denied !== undefined) return yield* eventBusError(denied);
+          }
+          if (enabled && action.kind === "bot_spawn_thread") {
+            if (isRuntimeModeAbove(action.runtimeMode, ceiling)) {
+              return yield* eventBusError(
+                `Spawn runtime mode ${action.runtimeMode} exceeds listener ceiling ${ceiling}.`,
+              );
+            }
+            const denied = managedRuntimeModeDenial(policySummary, action.runtimeMode);
+            if (denied !== undefined) return yield* eventBusError(denied);
+          }
+        }
+      },
+    );
+
+    const dispatchSingleEvent = Effect.fn("EventBusService.dispatchSingleEvent")(function* (
+      event: StreamEvent,
+    ) {
+      const scopeCols = encodeScopeColumns(event.scope);
+      // Match listeners strictly in the SAME scope (global <-> global, bot:X <-> bot:X,
+      // channel:R <-> channel:R, thread:T <-> thread:T).
+      const candidateRows =
+        scopeCols.scopeId === null
+          ? yield* sql<EventListenerRow>`
+              SELECT * FROM event_listeners
+              WHERE enabled = 1 AND scope_kind = ${scopeCols.scopeKind} AND scope_id IS NULL
+            `.pipe(Effect.mapError(mapUnknownEventError("Could not query event listeners.")))
+          : yield* sql<EventListenerRow>`
+              SELECT * FROM event_listeners
+              WHERE enabled = 1 AND scope_kind = ${scopeCols.scopeKind} AND scope_id = ${scopeCols.scopeId}
+            `.pipe(Effect.mapError(mapUnknownEventError("Could not query event listeners.")));
+
+      const executor = yield* Ref.get(executorRef);
+      const now = yield* nowIso;
+      let shouldRetryLater = false;
+
+      for (const row of candidateRows) {
+        const listener = yield* decodeListenerRow(row).pipe(Effect.orElseSucceed(() => null));
+        if (listener === null) continue;
+        if (listener.sourceId !== null && listener.sourceId !== event.sourceId) continue;
+        if (!matchesEventPattern(listener.eventTypePattern, event.eventType)) continue;
+        if (!matchesEventFilters(event.payload, listener.filters)) continue;
+
+        // Defense-in-depth scope check at dispatch time as well.
+        if (
+          listener.owner.kind === "thread" &&
+          event.scope.kind === "thread" &&
+          listener.owner.threadId !== event.scope.threadId
+        ) {
+          continue;
+        }
+
+        let succeeded = true;
+        if (executor !== null) {
+          succeeded = yield* executor({ event, listener });
+        }
+
+        if (!succeeded) {
+          shouldRetryLater = true;
+          continue;
+        }
+
+        yield* sql`
+          UPDATE event_listeners
+          SET last_triggered_at = ${now},
+              trigger_count = trigger_count + 1,
+              enabled = CASE WHEN once = 1 THEN 0 ELSE enabled END,
+              updated_at = ${now}
+          WHERE listener_id = ${listener.id}
+        `.pipe(Effect.ignore);
+      }
+
+      if (!shouldRetryLater) {
+        yield* sql`
+          UPDATE event_stream
+          SET status = 'delivered',
+              delivered_at = ${now}
+          WHERE event_id = ${event.id} AND status = 'pending'
+        `.pipe(Effect.ignore);
+      }
+      yield* notifyChanged;
+    });
+
+    const snapshot: EventBusService["Service"]["snapshot"] = Effect.fn("EventBusService.snapshot")(
+      function* (input) {
+        const sourceRows = yield* sql<EventSourceRow>`
+          SELECT * FROM event_sources ORDER BY created_at ASC
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not list event sources.")));
+        const sources = yield* Effect.forEach(sourceRows, decodeSourceRow);
+
+        const listenerRows =
+          input?.botId !== undefined
+            ? yield* sql<EventListenerRow>`
+                SELECT * FROM event_listeners
+                WHERE owner_kind = 'bot' AND owner_id = ${input.botId}
+                ORDER BY created_at ASC
+              `.pipe(Effect.mapError(mapUnknownEventError("Could not list bot listeners.")))
+            : input?.threadId !== undefined
+              ? yield* sql<EventListenerRow>`
+                  SELECT * FROM event_listeners
+                  WHERE owner_kind = 'thread' AND owner_id = ${input.threadId}
+                  ORDER BY created_at ASC
+                `.pipe(Effect.mapError(mapUnknownEventError("Could not list thread listeners.")))
+              : yield* sql<EventListenerRow>`
+                  SELECT * FROM event_listeners ORDER BY created_at ASC
+                `.pipe(Effect.mapError(mapUnknownEventError("Could not list event listeners.")));
+        const listeners = yield* Effect.forEach(listenerRows, decodeListenerRow);
+
+        const upcomingRows =
+          input?.threadId !== undefined
+            ? yield* sql<StreamEventRow>`
+                SELECT * FROM event_stream
+                WHERE status = 'pending'
+                  AND ((scope_kind = 'thread' AND scope_id = ${input.threadId}) OR scope_kind = 'global')
+                ORDER BY deliver_at ASC
+                LIMIT 60
+              `.pipe(Effect.mapError(mapUnknownEventError("Could not list upcoming events.")))
+            : input?.botId !== undefined
+              ? yield* sql<StreamEventRow>`
+                  SELECT * FROM event_stream
+                  WHERE status = 'pending'
+                    AND (
+                      (scope_kind = 'bot' AND scope_id = ${input.botId})
+                      OR scope_kind = 'global'
+                      OR scope_kind = 'channel'
+                      OR (
+                        scope_kind = 'thread'
+                        AND scope_id IN (SELECT thread_id FROM bot_thread_assignments WHERE bot_id = ${input.botId})
+                      )
+                    )
+                  ORDER BY deliver_at ASC
+                  LIMIT 60
+                `.pipe(Effect.mapError(mapUnknownEventError("Could not list upcoming events.")))
+              : yield* sql<StreamEventRow>`
+                  SELECT * FROM event_stream
+                  WHERE status = 'pending'
+                  ORDER BY deliver_at ASC
+                  LIMIT 100
+                `.pipe(Effect.mapError(mapUnknownEventError("Could not list upcoming events.")));
+
+        return {
+          sources,
+          listeners,
+          upcomingEvents: upcomingRows.map(decodeEventRow),
+        } satisfies EventBusSnapshot;
+      },
+    );
+
+    const subscribe: EventBusService["Service"]["subscribe"] = (input) =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          const sub = yield* PubSub.subscribe(changes);
+          return Stream.concat(
+            Stream.fromEffect(snapshot(input)),
+            Stream.fromSubscription(sub).pipe(Stream.mapEffect(() => snapshot(input))),
+          );
+        }),
+      );
+
+    const upsertSource: EventBusService["Service"]["upsertSource"] = Effect.fn(
+      "EventBusService.upsertSource",
+    )(function* (input) {
+      const nowDt = yield* nowDateTime;
+      const now = DateTime.formatIso(nowDt);
+      const sourceId = input.id ?? EventSourceId.make(yield* makeId("evtsrc"));
+      const existingRows = yield* sql<EventSourceRow>`
+        SELECT * FROM event_sources WHERE source_id = ${sourceId}
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not load event source.")));
+      const existing = existingRows[0] ?? null;
+
+      if (input.config.kind === "webhook" && managedPolicyOption._tag === "Some") {
+        const deniedOrg = ManagedPolicy.deniedBy(managedPolicyOption.value, "webhookTasks");
+        if (deniedOrg !== undefined && (input.enabled ?? true)) {
+          return yield* eventBusError(`Webhook event sources are blocked by ${deniedOrg} policy.`);
+        }
+      }
+
+      const enabled = input.enabled ?? (existing ? existing.enabled === 1 : true);
+      const scopeCols = encodeScopeColumns(input.scope);
+      const configJson = yield* encodeSourceConfig(input.config).pipe(
+        Effect.mapError(mapUnknownEventError("Could not encode event source config.")),
+      );
+      const nextFireAt = enabled ? computeNextFireAt(input.config, nowDt) : null;
+
+      let webhookTokenHash = existing?.webhook_token_hash ?? null;
+      let webhookSecret = existing?.webhook_secret_ciphertext ?? null;
+      let mintedWebhookUrl: string | undefined = undefined;
+
+      if (input.config.kind === "webhook" && webhookTokenHash === null) {
+        const token = yield* random.uuidV4();
+        const secret = yield* random.uuidV4();
+        webhookTokenHash = yield* sha256HexEffect(token);
+        webhookSecret = secret;
+        mintedWebhookUrl = yield* buildWebhookUrl(sourceId, token);
+      }
+
+      if (existing === null) {
+        yield* sql`
+          INSERT INTO event_sources (
+            source_id, kind, name, enabled, scope_kind, scope_id, config_json,
+            webhook_token_hash, webhook_secret_ciphertext, next_fire_at,
+            last_fired_at, fire_count, created_at, updated_at
+          ) VALUES (
+            ${sourceId}, ${input.config.kind}, ${input.name}, ${enabled ? 1 : 0},
+            ${scopeCols.scopeKind}, ${scopeCols.scopeId}, ${configJson},
+            ${webhookTokenHash}, ${webhookSecret}, ${nextFireAt},
+            NULL, 0, ${now}, ${now}
+          )
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not create event source.")));
+      } else {
+        yield* sql`
+          UPDATE event_sources
+          SET kind = ${input.config.kind},
+              name = ${input.name},
+              enabled = ${enabled ? 1 : 0},
+              scope_kind = ${scopeCols.scopeKind},
+              scope_id = ${scopeCols.scopeId},
+              config_json = ${configJson},
+              webhook_token_hash = ${webhookTokenHash},
+              webhook_secret_ciphertext = ${webhookSecret},
+              next_fire_at = ${nextFireAt},
+              updated_at = ${now}
+          WHERE source_id = ${sourceId}
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not update event source.")));
+      }
+
+      yield* notifyChanged;
+      const savedRows = yield* sql<EventSourceRow>`
+        SELECT * FROM event_sources WHERE source_id = ${sourceId}
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not reload event source.")));
+      const saved = savedRows[0];
+      if (!saved) return yield* eventBusError("Saved event source missing.");
+      const source = yield* decodeSourceRow(saved);
+      return {
+        source,
+        ...(mintedWebhookUrl === undefined ? {} : { webhookUrl: mintedWebhookUrl }),
+      };
+    }, mutationPermit.withPermits(1));
+
+    const setSourceEnabled: EventBusService["Service"]["setSourceEnabled"] = Effect.fn(
+      "EventBusService.setSourceEnabled",
+    )(function* (input) {
+      const nowDt = yield* nowDateTime;
+      const now = DateTime.formatIso(nowDt);
+      const rows = yield* sql<EventSourceRow>`
+        SELECT * FROM event_sources WHERE source_id = ${input.sourceId}
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not load event source.")));
+      const existing = rows[0];
+      if (!existing) return yield* eventBusError("Event source not found.");
+      const config = yield* decodeSourceConfig(existing.config_json).pipe(
+        Effect.mapError(mapUnknownEventError("Could not decode event source config.")),
+      );
+      const nextFireAt = input.enabled ? computeNextFireAt(config, nowDt) : null;
+      yield* sql`
+        UPDATE event_sources
+        SET enabled = ${input.enabled ? 1 : 0},
+            next_fire_at = ${nextFireAt},
+            updated_at = ${now}
+        WHERE source_id = ${input.sourceId}
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not toggle event source.")));
+      yield* notifyChanged;
+      const updated = yield* decodeSourceRow({
+        ...existing,
+        enabled: input.enabled ? 1 : 0,
+        next_fire_at: nextFireAt,
+        updated_at: now,
+      });
+      return { source: updated };
+    }, mutationPermit.withPermits(1));
+
+    const deleteSource: EventBusService["Service"]["deleteSource"] = Effect.fn(
+      "EventBusService.deleteSource",
+    )(function* (input) {
+      yield* sql`DELETE FROM event_sources WHERE source_id = ${input.sourceId}`.pipe(
+        Effect.mapError(mapUnknownEventError("Could not delete event source.")),
+      );
+      yield* notifyChanged;
+      return { sourceId: input.sourceId };
+    }, mutationPermit.withPermits(1));
+
+    const rotateWebhookToken: EventBusService["Service"]["rotateWebhookToken"] = Effect.fn(
+      "EventBusService.rotateWebhookToken",
+    )(function* (input) {
+      const now = yield* nowIso;
+      const rows = yield* sql<EventSourceRow>`
+        SELECT * FROM event_sources WHERE source_id = ${input.sourceId}
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not load event source.")));
+      const existing = rows[0];
+      if (!existing || existing.kind !== "webhook") {
+        return yield* eventBusError("Webhook event source not found.");
+      }
+      const token = yield* random.uuidV4();
+      const tokenHash = yield* sha256HexEffect(token);
+      yield* sql`
+        UPDATE event_sources
+        SET webhook_token_hash = ${tokenHash}, updated_at = ${now}
+        WHERE source_id = ${input.sourceId}
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not rotate webhook token.")));
+      yield* notifyChanged;
+      const webhookUrl = yield* buildWebhookUrl(input.sourceId, token);
+      const source = yield* decodeSourceRow({ ...existing, updated_at: now });
+      return { source, webhookUrl };
+    }, mutationPermit.withPermits(1));
+
+    const upsertListener: EventBusService["Service"]["upsertListener"] = Effect.fn(
+      "EventBusService.upsertListener",
+    )(function* (input) {
+      const now = yield* nowIso;
+      const listenerId = input.id ?? EventListenerId.make(yield* makeId("evtlis"));
+      const existingRows = yield* sql<EventListenerRow>`
+        SELECT * FROM event_listeners WHERE listener_id = ${listenerId}
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not load event listener.")));
+      const existing = existingRows[0] ?? null;
+
+      const enabled = input.enabled ?? (existing ? existing.enabled === 1 : true);
+      const once = input.once ?? (existing ? existing.once === 1 : false);
+      const ceiling: RuntimeMode = input.runtimeModeCeiling ?? "full-access";
+
+      // Strictly enforce structural scope isolation & runtime mode ceilings.
+      yield* assertListenerScopeAllowed(input.owner, input.scope, input.action);
+      yield* validateActionAndCeilings(input.action, ceiling, enabled);
+
+      const scopeCols = encodeScopeColumns(input.scope);
+      const ownerId = input.owner.kind === "bot" ? input.owner.botId : input.owner.threadId;
+      const filterJson = yield* encodeFilters(input.filters ?? []).pipe(
+        Effect.mapError(mapUnknownEventError("Could not encode listener filters.")),
+      );
+      const actionJson = yield* encodeAction(input.action).pipe(
+        Effect.mapError(mapUnknownEventError("Could not encode listener action.")),
+      );
+
+      if (existing === null) {
+        yield* sql`
+          INSERT INTO event_listeners (
+            listener_id, name, enabled, once, owner_kind, owner_id,
+            scope_kind, scope_id, source_id, event_type_pattern, filter_json,
+            action_kind, action_config_json, runtime_mode_ceiling,
+            last_triggered_at, trigger_count, created_at, updated_at
+          ) VALUES (
+            ${listenerId}, ${input.name}, ${enabled ? 1 : 0}, ${once ? 1 : 0},
+            ${input.owner.kind}, ${ownerId},
+            ${scopeCols.scopeKind}, ${scopeCols.scopeId}, ${input.sourceId ?? null},
+            ${input.eventTypePattern}, ${filterJson},
+            ${input.action.kind}, ${actionJson}, ${ceiling},
+            NULL, 0, ${now}, ${now}
+          )
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not create event listener.")));
+      } else {
+        yield* sql`
+          UPDATE event_listeners
+          SET name = ${input.name},
+              enabled = ${enabled ? 1 : 0},
+              once = ${once ? 1 : 0},
+              scope_kind = ${scopeCols.scopeKind},
+              scope_id = ${scopeCols.scopeId},
+              source_id = ${input.sourceId ?? null},
+              event_type_pattern = ${input.eventTypePattern},
+              filter_json = ${filterJson},
+              action_kind = ${input.action.kind},
+              action_config_json = ${actionJson},
+              runtime_mode_ceiling = ${ceiling},
+              updated_at = ${now}
+          WHERE listener_id = ${listenerId}
+        `.pipe(Effect.mapError(mapUnknownEventError("Could not update event listener.")));
+      }
+
+      yield* notifyChanged;
+      const savedRows = yield* sql<EventListenerRow>`
+        SELECT * FROM event_listeners WHERE listener_id = ${listenerId}
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not reload event listener.")));
+      const saved = savedRows[0];
+      if (!saved) return yield* eventBusError("Saved event listener missing.");
+      return { listener: yield* decodeListenerRow(saved) };
+    }, mutationPermit.withPermits(1));
+
+    const setListenerEnabled: EventBusService["Service"]["setListenerEnabled"] = Effect.fn(
+      "EventBusService.setListenerEnabled",
+    )(function* (input) {
+      const now = yield* nowIso;
+      const rows = yield* sql<EventListenerRow>`
+        SELECT * FROM event_listeners WHERE listener_id = ${input.listenerId}
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not load event listener.")));
+      const existing = rows[0];
+      if (!existing) return yield* eventBusError("Event listener not found.");
+      const decoded = yield* decodeListenerRow(existing);
+      if (input.enabled) {
+        yield* validateActionAndCeilings(decoded.action, decoded.runtimeModeCeiling, true);
+      }
+      yield* sql`
+        UPDATE event_listeners
+        SET enabled = ${input.enabled ? 1 : 0}, updated_at = ${now}
+        WHERE listener_id = ${input.listenerId}
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not toggle event listener.")));
+      yield* notifyChanged;
+      return { listener: { ...decoded, enabled: input.enabled, updatedAt: now } };
+    }, mutationPermit.withPermits(1));
+
+    const deleteListener: EventBusService["Service"]["deleteListener"] = Effect.fn(
+      "EventBusService.deleteListener",
+    )(function* (input) {
+      yield* sql`DELETE FROM event_listeners WHERE listener_id = ${input.listenerId}`.pipe(
+        Effect.mapError(mapUnknownEventError("Could not delete event listener.")),
+      );
+      yield* notifyChanged;
+      return { listenerId: input.listenerId };
+    }, mutationPermit.withPermits(1));
+
+    const emit: EventBusService["Service"]["emit"] = Effect.fn("EventBusService.emit")(
+      function* (input) {
+        const nowDt = yield* nowDateTime;
+        const now = DateTime.formatIso(nowDt);
+        const eventId = StreamEventId.make(yield* makeId("evt"));
+        const deliverAt = input.deliverAt ?? now;
+        const scopeCols = encodeScopeColumns(input.scope);
+        const payload = input.payload ?? {};
+        const payloadJson = encodePayloadJsonSafe(payload);
+
+        yield* sql`
+        INSERT INTO event_stream (
+          event_id, source_id, event_type, scope_kind, scope_id,
+          title, payload_json, deliver_at, status, created_at, delivered_at
+        ) VALUES (
+          ${eventId}, ${input.sourceId ?? null}, ${input.eventType},
+          ${scopeCols.scopeKind}, ${scopeCols.scopeId},
+          ${input.title}, ${payloadJson}, ${deliverAt}, 'pending', ${now}, NULL
+        )
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not emit event onto stream.")));
+
+        const event: StreamEvent = {
+          id: eventId,
+          sourceId: input.sourceId ?? null,
+          eventType: input.eventType,
+          scope: input.scope,
+          title: input.title,
+          payload,
+          deliverAt,
+          status: "pending",
+          createdAt: now,
+          deliveredAt: null,
+        };
+
+        const deliverMs = Date.parse(deliverAt);
+        const nowMs = DateTime.toEpochMillis(nowDt);
+        if (!Number.isFinite(deliverMs) || deliverMs <= nowMs) {
+          yield* dispatchSingleEvent(event);
+          const reloaded = yield* sql<StreamEventRow>`
+          SELECT * FROM event_stream WHERE event_id = ${eventId}
+        `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<StreamEventRow>));
+          return { event: reloaded[0] ? decodeEventRow(reloaded[0]) : event };
+        }
+
+        yield* notifyChanged;
+        return { event };
+      },
+    );
+
+    const cancelEvent: EventBusService["Service"]["cancelEvent"] = Effect.fn(
+      "EventBusService.cancelEvent",
+    )(function* (input) {
+      const rows = yield* sql<{ readonly event_id: string }>`
+        UPDATE event_stream
+        SET status = 'cancelled'
+        WHERE event_id = ${input.eventId} AND status = 'pending'
+        RETURNING event_id
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not cancel pending event.")));
+      yield* notifyChanged;
+      return { eventId: input.eventId, cancelled: rows.length > 0 };
+    });
+
+    const listUpcomingForScope: EventBusService["Service"]["listUpcomingForScope"] = Effect.fn(
+      "EventBusService.listUpcomingForScope",
+    )(
+      function* (scope, limit = 50) {
+        const bounded = Math.max(1, Math.min(200, limit));
+        const scopeCols = encodeScopeColumns(scope);
+        const rows =
+          scopeCols.scopeId === null
+            ? yield* sql<StreamEventRow>`
+                SELECT * FROM event_stream
+                WHERE status = 'pending' AND scope_kind = ${scopeCols.scopeKind} AND scope_id IS NULL
+                ORDER BY deliver_at ASC
+                LIMIT ${bounded}
+              `
+            : yield* sql<StreamEventRow>`
+                SELECT * FROM event_stream
+                WHERE status = 'pending' AND scope_kind = ${scopeCols.scopeKind} AND scope_id = ${scopeCols.scopeId}
+                ORDER BY deliver_at ASC
+                LIMIT ${bounded}
+              `;
+        return rows.map(decodeEventRow);
+      },
+      Effect.mapError(mapUnknownEventError("Could not list upcoming events.")),
+    );
+
+    const listListenersForOwner: EventBusService["Service"]["listListenersForOwner"] = Effect.fn(
+      "EventBusService.listListenersForOwner",
+    )(function* (owner) {
+      const ownerId = owner.kind === "bot" ? owner.botId : owner.threadId;
+      const rows = yield* sql<EventListenerRow>`
+        SELECT * FROM event_listeners
+        WHERE owner_kind = ${owner.kind} AND owner_id = ${ownerId}
+        ORDER BY created_at ASC
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not list owner listeners.")));
+      return yield* Effect.forEach(rows, decodeListenerRow);
+    });
+
+    const attachHeartbeatPreset: EventBusService["Service"]["attachHeartbeatPreset"] = Effect.fn(
+      "EventBusService.attachHeartbeatPreset",
+    )(function* (input) {
+      const sourceId = EventSourceId.make(`evtsrc:heartbeat:${input.botId}`);
+      const listenerId = EventListenerId.make(`evtlis:heartbeat:${input.botId}`);
+      const { source } = yield* upsertSource({
+        id: sourceId,
+        name: `Heartbeat (every ${input.everyMinutes}m)`,
+        enabled: true,
+        scope: { kind: "bot", botId: input.botId },
+        config: {
+          kind: "timer_interval",
+          everyMs: input.everyMinutes * 60_000,
+          eventType: "timer.heartbeat",
+        },
+      });
+      const { listener } = yield* upsertListener({
+        id: listenerId,
+        name: `Heartbeat check-in (${input.everyMinutes}m)`,
+        enabled: true,
+        once: false,
+        owner: { kind: "bot", botId: input.botId },
+        scope: { kind: "bot", botId: input.botId },
+        sourceId,
+        eventTypePattern: "timer.heartbeat",
+        filters: [],
+        action: {
+          kind: "bot_inbox",
+          botId: input.botId,
+          urgency: "when_idle",
+          ...(input.modelOverride === undefined ? {} : { modelOverride: input.modelOverride }),
+        },
+        runtimeModeCeiling: "full-access",
+      });
+      return { source, listener };
+    });
+
+    const attachDreamingPreset: EventBusService["Service"]["attachDreamingPreset"] = Effect.fn(
+      "EventBusService.attachDreamingPreset",
+    )(function* (input) {
+      const sourceId = EventSourceId.make(`evtsrc:dream:${input.botId}`);
+      const listenerId = EventListenerId.make(`evtlis:dream:${input.botId}`);
+      const { source } = yield* upsertSource({
+        id: sourceId,
+        name: `Daily Dreaming (${input.timeOfDay})`,
+        enabled: true,
+        scope: { kind: "bot", botId: input.botId },
+        config: {
+          kind: "timer_fixed_time",
+          timeOfDay: input.timeOfDay,
+          eventType: "timer.dream",
+        },
+      });
+      const { listener } = yield* upsertListener({
+        id: listenerId,
+        name: `Daily memory dreaming (${input.timeOfDay})`,
+        enabled: true,
+        once: false,
+        owner: { kind: "bot", botId: input.botId },
+        scope: { kind: "bot", botId: input.botId },
+        sourceId,
+        eventTypePattern: "timer.dream",
+        filters: [],
+        action: {
+          kind: "bot_dream",
+          botId: input.botId,
+        },
+        runtimeModeCeiling: "full-access",
+      });
+      return { source, listener };
+    });
+
+    const hasWebhookSource: EventBusService["Service"]["hasWebhookSource"] = (sourceId) =>
+      sql<{ readonly source_id: string }>`
+        SELECT source_id FROM event_sources WHERE source_id = ${sourceId} AND kind = 'webhook'
+      `.pipe(
+        Effect.map((rows) => rows.length > 0),
+        Effect.orElseSucceed(() => false),
+      );
+
+    const handleWebhook: EventBusService["Service"]["handleWebhook"] = Effect.fn(
+      "EventBusService.handleWebhook",
+    )(function* (request) {
+      if (managedPolicyOption._tag === "Some") {
+        const deniedOrg = ManagedPolicy.deniedBy(managedPolicyOption.value, "webhookTasks");
+        if (deniedOrg !== undefined) {
+          return {
+            ok: false as const,
+            status: 403,
+            error: `Webhook event sources are disabled by ${deniedOrg} policy.`,
+          };
+        }
+      }
+
+      const rows = yield* sql<EventSourceRow>`
+        SELECT * FROM event_sources WHERE source_id = ${request.sourceId} AND kind = 'webhook'
+      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<EventSourceRow>));
+      const row = rows[0];
+      if (!row || row.enabled !== 1 || row.webhook_token_hash === null) {
+        return { ok: false as const, status: 404, error: "Webhook event source not found." };
+      }
+
+      const tokenHash = yield* sha256HexEffect(request.token);
+      const tokenMatches = yield* constantTimeEquals(tokenHash, row.webhook_token_hash).pipe(
+        Effect.provideService(Digest.Digest, digest),
+        Effect.orElseSucceed(() => false),
+      );
+      if (!tokenMatches) {
+        return { ok: false as const, status: 401, error: "Invalid webhook token." };
+      }
+
+      const config = yield* decodeSourceConfig(row.config_json).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      if (config === null || config.kind !== "webhook") {
+        return { ok: false as const, status: 500, error: "Invalid webhook source config." };
+      }
+
+      if (config.signature != null && row.webhook_secret_ciphertext !== null) {
+        const normalizedHeaders: Record<string, string> = {};
+        for (const [k, v] of Object.entries(request.headers)) {
+          if (typeof v === "string") {
+            normalizedHeaders[k.toLowerCase()] = v;
+          }
+        }
+        const sigValid = yield* verifyWebhookSignature({
+          signature: {
+            header: config.signature.header,
+            prefix: config.signature.prefix ?? "",
+            encoding: config.signature.encoding,
+          },
+          secret: row.webhook_secret_ciphertext,
+          headers: normalizedHeaders,
+          body: request.rawBody,
+        }).pipe(
+          Effect.provideService(Mac.Mac, mac),
+          Effect.orElseSucceed(() => false),
+        );
+        if (!sigValid) {
+          return { ok: false as const, status: 401, error: "Invalid webhook signature." };
+        }
+      }
+
+      const bodyText = new TextDecoder().decode(request.rawBody);
+      const parsedBody = parseWebhookJsonBody(bodyText);
+
+      const now = yield* nowIso;
+      yield* sql`
+        UPDATE event_sources
+        SET last_fired_at = ${now}, fire_count = fire_count + 1, updated_at = ${now}
+        WHERE source_id = ${request.sourceId}
+      `.pipe(Effect.ignore);
+
+      const emitted = yield* emit({
+        sourceId: request.sourceId,
+        eventType: config.eventType ?? "webhook.received",
+        scope: decodeSourceScopeColumns(row.scope_kind, row.scope_id),
+        title: `Webhook: ${row.name}`,
+        payload: {
+          method: request.method,
+          body: parsedBody,
+          ...parsedBody,
+        },
+      }).pipe(Effect.result);
+
+      if (emitted._tag === "Failure") {
+        return { ok: false as const, status: 500, error: emitted.failure.message };
+      }
+      return { ok: true as const, eventId: emitted.success.event.id };
+    });
+
+    const handleMcpPushNotification: EventBusService["Service"]["handleMcpPushNotification"] =
+      Effect.fn("EventBusService.handleMcpPushNotification")(function* (notification) {
+        const rows = yield* sql<EventSourceRow>`
+          SELECT * FROM event_sources WHERE enabled = 1 AND kind = 'mcp_push'
+        `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<EventSourceRow>));
+        const now = yield* nowIso;
+
+        for (const row of rows) {
+          const config = yield* decodeSourceConfig(row.config_json).pipe(
+            Effect.orElseSucceed(() => null),
+          );
+          if (config === null || config.kind !== "mcp_push") continue;
+          if (config.serverId != null && config.serverId !== notification.serverId) continue;
+          if (!matchesEventPattern(config.methodPattern, notification.method)) continue;
+
+          yield* sql`
+            UPDATE event_sources
+            SET last_fired_at = ${now}, fire_count = fire_count + 1, updated_at = ${now}
+            WHERE source_id = ${row.source_id}
+          `.pipe(Effect.ignore);
+
+          yield* emit({
+            sourceId: EventSourceId.make(row.source_id),
+            eventType: config.eventType ?? `mcp.push.${notification.method}`,
+            scope: decodeSourceScopeColumns(row.scope_kind, row.scope_id),
+            title: `MCP push (${notification.serverId}): ${notification.method}`,
+            payload: {
+              serverId: notification.serverId,
+              method: notification.method,
+              params: notification.params ?? null,
+            },
+          }).pipe(Effect.ignore);
+        }
+      });
+
+    /**
+     * Strict top-down background tick:
+     * 1. Due recurring Event Sources emit one immutable event each and advance `next_fire_at`.
+     * 2. Due pending events in `event_stream` (including one-shot future timers) dispatch to matching listeners.
+     * Events NEVER create new recurring events.
+     */
+    const runDueWork: EventBusService["Service"]["runDueWork"] = Effect.fn(
+      "EventBusService.runDueWork",
+    )(function* () {
+      const nowDt = yield* nowDateTime;
+      const now = DateTime.formatIso(nowDt);
+
+      // Step 1: Fire due recurring timer sources.
+      const dueSources = yield* sql<EventSourceRow>`
+        SELECT * FROM event_sources
+        WHERE enabled = 1
+          AND next_fire_at IS NOT NULL
+          AND next_fire_at <= ${now}
+        ORDER BY next_fire_at ASC
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not scan due event sources.")));
+
+      for (const row of dueSources) {
+        const config = yield* decodeSourceConfig(row.config_json).pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        if (config === null) continue;
+        const nextFireAt = computeNextFireAt(config, nowDt);
+        // Atomically advance next_fire_at inside mutationPermit before emitting so restarts/concurrent ticks never double-fire.
+        const claimed = yield* mutationPermit.withPermits(1)(
+          sql<{ readonly source_id: string }>`
+            UPDATE event_sources
+            SET next_fire_at = ${nextFireAt},
+                last_fired_at = ${now},
+                fire_count = fire_count + 1,
+                updated_at = ${now}
+            WHERE source_id = ${row.source_id}
+              AND enabled = 1
+              AND next_fire_at IS NOT NULL
+              AND next_fire_at <= ${now}
+            RETURNING source_id
+          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly source_id: string }>)),
+        );
+        if (claimed.length === 0) continue;
+
+        const defaultEventType =
+          config.kind === "timer_interval"
+            ? "timer.interval"
+            : config.kind === "timer_fixed_time"
+              ? "timer.fixed_time"
+              : "timer.tick";
+        yield* emit({
+          sourceId: EventSourceId.make(row.source_id),
+          eventType: config.eventType ?? defaultEventType,
+          scope: decodeSourceScopeColumns(row.scope_kind, row.scope_id),
+          title: row.name,
+          payload: { sourceId: row.source_id, sourceKind: config.kind, firedAt: now },
+        }).pipe(Effect.ignore);
+      }
+
+      // Step 2: Deliver due pending events in the stream (including one-shot future timers).
+      const dueEvents = yield* sql<StreamEventRow>`
+        SELECT * FROM event_stream
+        WHERE status = 'pending' AND deliver_at <= ${now}
+        ORDER BY deliver_at ASC
+        LIMIT 100
+      `.pipe(Effect.mapError(mapUnknownEventError("Could not scan due stream events.")));
+
+      for (const row of dueEvents) {
+        yield* dispatchSingleEvent(decodeEventRow(row)).pipe(Effect.ignore);
+      }
+    });
+
+    // Background 15-second sweep (uses Effect TestClock cleanly in unit tests!).
+    yield* runDueWork().pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("EventBus background sweep failed", { message: error.message }),
+      ),
+      Effect.repeat(Schedule.spaced(Duration.seconds(15))),
+      Effect.forkScoped,
+    );
+
+    return EventBusService.of({
+      snapshot,
+      subscribe,
+      upsertSource,
+      setSourceEnabled,
+      deleteSource,
+      rotateWebhookToken,
+      upsertListener,
+      setListenerEnabled,
+      deleteListener,
+      emit,
+      cancelEvent,
+      listUpcomingForScope,
+      listListenersForOwner,
+      attachHeartbeatPreset,
+      attachDreamingPreset,
+      handleWebhook,
+      handleMcpPushNotification,
+      registerActionExecutor: Effect.fn("EventBusService.registerActionExecutor")(
+        (executor: EventBusActionExecutor) => Ref.set(executorRef, executor),
+      ),
+      runDueWork,
+      hasWebhookSource,
+    });
+  }),
+);

@@ -103,7 +103,7 @@ describe("searchSettings", () => {
   it("finds the Scheduled tasks page", () => {
     expect(searchSettings("scheduled tasks")[0]).toMatchObject({
       id: "scheduled-tasks",
-      to: "/settings/scheduled-tasks",
+      to: "/settings/bots",
     });
   });
 

@@ -33,6 +33,7 @@ export type SettingsPath =
   | "/settings/devices"
   | "/settings/email"
   | "/settings/capabilities"
+  | "/settings/bots"
   | "/settings/scheduled-tasks"
   | "/settings/source-control"
   | "/settings/worktrees"
@@ -113,6 +114,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/devices": msg("Devices"),
   "/settings/email": msg("Email"),
   "/settings/capabilities": msg("General"),
+  "/settings/bots": msg("Bots"),
   "/settings/scheduled-tasks": msg("Scheduled tasks"),
   "/settings/source-control": msg("Source control & issues"),
   "/settings/worktrees": msg("Worktrees"),
@@ -163,7 +165,7 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
       "/settings/threads",
       "/settings/browser",
       "/settings/devices",
-      "/settings/scheduled-tasks",
+      "/settings/bots",
     ],
   },
   {
@@ -1198,9 +1200,27 @@ export const SETTINGS_SEARCH_ITEMS = [
     providerSettingsOnly: true,
   },
   {
+    id: "bots",
+    title: msg("Bots"),
+    to: "/settings/bots",
+    searchTerms: [msg("bot agents channels rooms mentions memory dreaming reactive")],
+  },
+  {
+    id: "event-sources",
+    title: msg("Event sources"),
+    to: "/settings/bots",
+    searchTerms: [msg("heartbeat timer webhook mcp push recurring schedule")],
+  },
+  {
+    id: "event-listeners",
+    title: msg("Event listeners"),
+    to: "/settings/bots",
+    searchTerms: [msg("filter listener scope thread wake inbox automation")],
+  },
+  {
     id: "scheduled-tasks",
     title: msg("Scheduled tasks"),
-    to: "/settings/scheduled-tasks",
+    to: "/settings/bots",
   },
   {
     id: "agent-browser-access",
@@ -1717,6 +1737,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/connections": "connections",
   "/settings/access": "connections",
   "/settings/secrets": null,
+  "/settings/bots": null,
   "/settings/scheduled-tasks": null,
   "/settings/maintenance": null,
   "/settings/labs": null,

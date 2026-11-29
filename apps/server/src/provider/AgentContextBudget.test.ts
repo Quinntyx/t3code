@@ -47,6 +47,8 @@ import { PullRequestReviewGuideService } from "../pullRequest/PullRequestReviewG
 import { PullRequestService } from "../pullRequest/PullRequestService.ts";
 import { PullRequestStackService } from "../pullRequest/PullRequestStackService.ts";
 import { ScheduledTaskService } from "../scheduledTasks/ScheduledTaskService.ts";
+import { BotService } from "../bots/BotService.ts";
+import { EventBusService } from "../bots/EventBusService.ts";
 import { SecretRequests } from "../secrets/SecretRequests.ts";
 import { EmailRequests } from "../email/EmailRequests.ts";
 import { MailInbox } from "../email/MailInbox.ts";
@@ -92,6 +94,8 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(GitManager)({}),
   Layer.mock(RemoteDelegation)({}),
   Layer.mock(ScheduledTaskService)({}),
+  Layer.mock(BotService)({}),
+  Layer.mock(EventBusService)({}),
   Layer.mock(SecretRequests)({}),
   Layer.mock(EmailRequests)({}),
   Layer.mock(MailInbox)({}),
@@ -111,6 +115,7 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(ExternalMcpServers)({
     tools: Effect.succeed([]),
     changes: Stream.empty,
+    notifications: Stream.empty,
     states: Effect.succeed([]),
   }),
 ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
@@ -156,6 +161,7 @@ it.effect("only request_secret and send_to_user ask Claude Code to load them up 
     expect(alwaysLoad).toEqual([
       ["request_secret", { "anthropic/alwaysLoad": true }],
       ["send_to_user", { "anthropic/alwaysLoad": true }],
+      ["send_bot_message", { "anthropic/alwaysLoad": true }],
     ]);
   }).pipe(Effect.provide(layerAdvertisedTools)),
 );
