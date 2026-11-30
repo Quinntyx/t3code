@@ -733,9 +733,16 @@ function BotProfileEditor(
 
               <div className="grid grid-cols-2 gap-2">
                 <div className="space-y-1">
-                  <Label htmlFor="profile-lifetime">
-                    <T>Lifetime (min)</T>
-                  </Label>
+                  <span className="flex items-center gap-1">
+                    <Label htmlFor="profile-lifetime">
+                      <T>Worker budget (min)</T>
+                    </Label>
+                    <BotInfoTooltip
+                      text={gt(
+                        "Optional default time budget for worker threads spawned by this bot.",
+                      )}
+                    />
+                  </span>
                   <Input
                     id="profile-lifetime"
                     type="number"
@@ -1016,23 +1023,6 @@ function BotProfileEditor(
                   {previewBot.description}
                 </p>
               ) : null}
-
-              <div className="grid grid-cols-2 gap-2 border-t border-border/50 pt-2.5 text-2xs">
-                <div>
-                  <p className="text-3xs font-semibold tracking-wide text-muted-foreground uppercase">
-                    <T>Runtime</T>
-                  </p>
-                  <p className="mt-0.5 truncate font-medium text-foreground">{runtimeMode}</p>
-                </div>
-                <div>
-                  <p className="text-3xs font-semibold tracking-wide text-muted-foreground uppercase">
-                    <T>Default timer</T>
-                  </p>
-                  <p className="mt-0.5 truncate font-medium text-foreground">
-                    {lifetimeMinutes.trim() ? `${lifetimeMinutes.trim()}m` : gt("None")}
-                  </p>
-                </div>
-              </div>
 
               <div className="space-y-1.5 border-t border-border/50 pt-2.5">
                 <p className="text-3xs font-semibold tracking-wide text-muted-foreground uppercase">

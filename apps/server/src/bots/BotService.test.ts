@@ -1135,45 +1135,15 @@ it.effect(
       })).source;
       expect(iconSource.icon).toBe("rocket");
 
-      // Omitting name on update preserves the existing name; passing "" explicitly clears it.
-      const updatedWithoutName = (yield* bus.upsertSource({
-        id: iconSource.id,
-        scope: { kind: "global" },
-        config: { kind: "timer_interval", everyMs: 900_000, eventType: "release.ping" },
-      })).source;
-      expect(updatedWithoutName.name).toBe("Custom Icon Feed");
-
-      const clearedName = (yield* bus.upsertSource({
-        id: iconSource.id,
-        name: "",
-        scope: { kind: "global" },
-        config: { kind: "timer_interval", everyMs: 900_000, eventType: "release.ping" },
-      })).source;
-      expect(clearedName.name).toBe("");
-
-      const unnamedSource = (yield* bus.upsertSource({
-        name: "",
-        icon: "heart-pulse",
-        scope: { kind: "bot", botId: ops.id },
-        config: { kind: "timer_interval", everyMs: 900_000, eventType: "timer.heartbeat" },
-      })).source;
-      expect(unnamedSource.name).toBe("");
-      expect(unnamedSource.icon).toBe("heart-pulse");
-
-      // Reapplying heartbeat preset preserves a custom source name instead of wiping it.
-      const hbSourceId = EventSourceId.make(`evtsrc:heartbeat:${ops.id}`);
-      yield* bus.upsertSource({
-        id: hbSourceId,
-        name: "Ops Custom Pulse",
-        scope: { kind: "bot", botId: ops.id },
-        config: { kind: "timer_interval", everyMs: 900_000, eventType: "timer.heartbeat" },
-      });
-      const updatedPreset = yield* bus.attachHeartbeatPreset({ botId: ops.id, everyMinutes: 30 });
-      expect(updatedPreset.source.name).toBe("Ops Custom Pulse");
+      // Multiple bots share the exact same global heartbeat event source by cadence (no 1:1 coupling).
+      const hbOps = yield* bus.attachHeartbeatPreset({ botId: ops.id, everyMinutes: 15 });
+      const hbOutsider = yield* bus.attachHeartbeatPreset({ botId: outsider.id, everyMinutes: 15 });
+      expect(hbOps.source.id).toBe(hbOutsider.source.id);
+      expect(hbOps.source.scope.kind).toBe("global");
 
       // Recurring timer emitting empty title still spawns a worker thread via eventType fallback.
       const spawnTimer = (yield* bus.upsertSource({
-        name: "",
+        name: "Deploy Sweep Timer",
         scope: { kind: "bot", botId: ops.id },
         config: { kind: "timer_interval", everyMs: 60_000, eventType: "deploy.sweep" },
       })).source;

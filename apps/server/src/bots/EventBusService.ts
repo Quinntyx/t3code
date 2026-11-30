@@ -1448,7 +1448,7 @@ export const layer = Layer.effect(
         }
       }
 
-      const sourceName = input.name !== undefined ? input.name.trim() : (existing?.name ?? "");
+      const sourceName = input.name.trim();
       const icon = input.icon !== undefined ? input.icon : (existing?.icon ?? null);
       if (existing === null) {
         yield* sql`
@@ -2323,6 +2323,7 @@ export const layer = Layer.effect(
           sourceKind = sourceRow.kind;
         }
         const urgencyColumn = input.urgency ?? "";
+        const eventTitle = input.title ?? "";
         const payload = input.payload ?? {};
         const payloadJson = encodePayloadJsonSafe(payload);
 
@@ -2333,7 +2334,7 @@ export const layer = Layer.effect(
         ) VALUES (
           ${eventId}, ${input.sourceId ?? null}, ${input.createdByBotId ?? null}, ${input.eventType},
           ${scopeCols.scopeKind}, ${scopeCols.scopeId},
-          ${urgencyColumn}, ${targetBotIdsJson}, ${input.title}, ${payloadJson}, ${deliverAt}, 'pending', ${now}, NULL
+          ${urgencyColumn}, ${targetBotIdsJson}, ${eventTitle}, ${payloadJson}, ${deliverAt}, 'pending', ${now}, NULL
         )
       `.pipe(Effect.mapError(mapUnknownEventError("Could not emit event onto stream.")));
 
@@ -2351,7 +2352,7 @@ export const layer = Layer.effect(
           eventType: input.eventType,
           scope: input.scope,
           ...(input.urgency === undefined ? {} : { urgency: input.urgency }),
-          title: input.title,
+          title: eventTitle,
           payload,
           deliverAt,
           status: "pending",
@@ -2483,16 +2484,20 @@ export const layer = Layer.effect(
     const attachHeartbeatPreset: EventBusService["Service"]["attachHeartbeatPreset"] = Effect.fn(
       "EventBusService.attachHeartbeatPreset",
     )(function* (input) {
-      const sourceId = EventSourceId.make(`evtsrc:heartbeat:${input.botId}`);
+      // Heartbeats are shared global event sources by cadence; bots subscribe via listeners
+      // so multiple bots can listen to the exact same heartbeat instead of 1:1 per-bot timers.
+      const sourceId = EventSourceId.make(`evtsrc:heartbeat:${input.everyMinutes}m`);
       const listenerId = EventListenerId.make(`evtlis:heartbeat:${input.botId}`);
-      const existedRows = yield* sql<{ readonly source_id: string }>`
-        SELECT source_id FROM event_sources WHERE source_id = ${sourceId}
-      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly source_id: string }>));
-      const existed = existedRows.length > 0;
+      const existingRows = yield* sql<{ readonly name: string }>`
+        SELECT name FROM event_sources WHERE source_id = ${sourceId}
+      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly name: string }>));
+      const existingName = existingRows[0]?.name.trim();
+      const existed = existingRows.length > 0;
       const { source } = yield* upsertSource({
         id: sourceId,
+        name: existingName || `Heartbeat (${input.everyMinutes}m)`,
         enabled: true,
-        scope: { kind: "bot", botId: input.botId },
+        scope: { kind: "global" },
         config: {
           kind: "timer_interval",
           everyMs: input.everyMinutes * 60_000,
@@ -2505,7 +2510,7 @@ export const layer = Layer.effect(
         enabled: true,
         once: false,
         owner: { kind: "bot", botId: input.botId },
-        scope: { kind: "bot", botId: input.botId },
+        scope: { kind: "global" },
         sourceId,
         eventTypePattern: "timer.heartbeat",
         filters: [],
@@ -2529,13 +2534,14 @@ export const layer = Layer.effect(
     )(function* (input) {
       const sourceId = EventSourceId.make(`evtsrc:dream:${input.botId}`);
       const listenerId = EventListenerId.make(`evtlis:dream:${input.botId}`);
-      const existedRows = yield* sql<{ readonly source_id: string }>`
-        SELECT source_id FROM event_sources WHERE source_id = ${sourceId}
-      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly source_id: string }>));
-      const existed = existedRows.length > 0;
+      const existingRows = yield* sql<{ readonly name: string }>`
+        SELECT name FROM event_sources WHERE source_id = ${sourceId}
+      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly name: string }>));
+      const existingName = existingRows[0]?.name.trim();
+      const existed = existingRows.length > 0;
       const { source } = yield* upsertSource({
         id: sourceId,
-        ...(existed ? {} : { name: `Daily Dreaming (${input.timeOfDay})` }),
+        name: existingName || `Daily Dreaming (${input.timeOfDay})`,
         enabled: true,
         scope: { kind: "bot", botId: input.botId },
         config: {
@@ -2658,8 +2664,7 @@ export const layer = Layer.effect(
       const eventType = config.eventType ?? "webhook.received";
       const scope = decodeSourceScopeColumns(row.scope_kind, row.scope_id);
       const scopeCols = encodeScopeColumns(scope);
-      const trimmedSourceName = row.name.trim();
-      const title = trimmedSourceName ? `Webhook: ${trimmedSourceName}` : eventType;
+      const title = typeof parsedBody.title === "string" ? parsedBody.title.trim() : "";
       const payload = {
         ...parsedBody,
         method: request.method,

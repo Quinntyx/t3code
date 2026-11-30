@@ -602,14 +602,6 @@ describe("bots.logic", () => {
         )
         .map((i) => i.id),
     ).toEqual(["far"]);
-    // Unnamed persistent sources are filterable via source:unnamed, source:<id>, and source:<displayName>
-    expect(
-      items
-        .filter((item) =>
-          matchesEventQueueFilterDsl(item, parseEventQueueFilterDsl("source:unnamed")),
-        )
-        .map((i) => i.id),
-    ).toEqual(["soon"]);
     expect(
       items
         .filter((item) =>
@@ -706,11 +698,12 @@ describe("bots.logic", () => {
       "2026-12-02T03:00:00.000Z", // Wed
     ]);
 
-    const ticks = buildTimelineRulerTicks(nowMs, nowMs, nowMs + 26 * 3_600_000, 180, 60);
-    expect(ticks.length).toBeGreaterThan(24);
+    const ticks = buildTimelineRulerTicks(nowMs, nowMs, nowMs + 26 * 3_600_000, 180, 15, 60);
+    expect(ticks.length).toBeGreaterThan(96);
     expect(ticks.some((tick) => tick.dayLabel !== null)).toBe(true);
-    const day10Ticks = buildTimelineRulerTicks(nowMs, day10Start, day10WindowEnd, 440, 15);
-    expect(day10Ticks.length).toBeGreaterThanOrEqual(24);
+    expect(ticks.some((tick) => !tick.isMajor && tick.label === ":15")).toBe(true);
+    const day10Ticks = buildTimelineRulerTicks(nowMs, day10Start, day10WindowEnd, 480, 5, 15);
+    expect(day10Ticks.length).toBeGreaterThanOrEqual(72);
 
     // Shared center-time anchor math + past buffer preserves center time near Now from 15m -> 1d -> 15m
     expect(computeTimelineCenterTimeMs(0, 2 * TIMELINE_TOP_PADDING_PX, nowMs, 180)).toBe(nowMs);
@@ -817,62 +810,35 @@ describe("bots.logic", () => {
         { ...items[2]!, id: `b:${i}`, fireAtMs: tsB, fireAtIso: new Date(tsB).toISOString() },
       );
     }
-    const stackWinA = layoutTimelineItems(staggeredItems, staggeredBase, 440);
+    const stackWinA = layoutTimelineItems(staggeredItems, staggeredBase, 480);
     const stackWinB = layoutTimelineItems(
       staggeredItems.filter((it) => it.fireAtMs >= staggeredBase + 5 * 60_000),
       staggeredBase,
-      440,
+      480,
     );
     const midWindowStart = staggeredBase + 15 * 60_000;
-    const rowsA = stackWinA.filter((row) =>
-      row.kind === "event"
-        ? row.item.fireAtMs >= midWindowStart
-        : row.items.every((it) => it.fireAtMs >= midWindowStart),
-    );
-    const rowsB = stackWinB.filter((row) =>
-      row.kind === "event"
-        ? row.item.fireAtMs >= midWindowStart
-        : row.items.every((it) => it.fireAtMs >= midWindowStart),
-    );
+    const rowsA = stackWinA.filter((row) => row.items.every((it) => it.fireAtMs >= midWindowStart));
+    const rowsB = stackWinB.filter((row) => row.items.every((it) => it.fireAtMs >= midWindowStart));
     expect(rowsA.length).toBeGreaterThan(2);
     expect(rowsA).toEqual(rowsB);
 
-    // Compact heartbeat overlapping a full card's rendered slot merges into the full card's stack;
-    // one cleanly outside stays separate.
+    // Heartbeats render as independent heartbeat_rule rows without forcing normal events into stacks.
     const fullAtHour = {
       ...items[2]!,
       id: "col:full",
-      fireAtMs: nowMs + 60 * 60_000, // 13:00 slot (top 180px at 1h zoom)
+      fireAtMs: nowMs + 60 * 60_000,
       fireAtIso: new Date(nowMs + 60 * 60_000).toISOString(),
     };
-    const hbOverlapping = {
+    const hbSameTime = {
       ...items[1]!,
-      id: "col:hb-in",
-      fireAtMs: nowMs + 72 * 60_000, // 13:10 compact slot (top 210px, inside [180, 232))
-      fireAtIso: new Date(nowMs + 72 * 60_000).toISOString(),
+      id: "col:hb-same",
+      fireAtMs: nowMs + 60 * 60_000,
+      fireAtIso: new Date(nowMs + 60 * 60_000).toISOString(),
     };
-    const hbSeparate = {
-      ...items[1]!,
-      id: "col:hb-out",
-      fireAtMs: nowMs + 50 * 60_000, // 12:50 compact slot (top 150px, [150, 178) < 180)
-      fireAtIso: new Date(nowMs + 50 * 60_000).toISOString(),
-    };
-    const placedCollisions = layoutTimelineItems(
-      [fullAtHour, hbOverlapping, hbSeparate],
-      nowMs,
-      180,
-    );
-    expect(placedCollisions).toHaveLength(2);
-    const groupedRow = placedCollisions.find((r) => r.kind === "event_group");
-    const freeRow = placedCollisions.find((r) => r.kind === "compact_cluster");
-    expect(groupedRow?.kind).toBe("event_group");
-    if (groupedRow?.kind === "event_group") {
-      expect(groupedRow.items.map((e) => e.id)).toEqual(["col:full", "col:hb-in"]);
-    }
-    expect(freeRow?.kind).toBe("compact_cluster");
-    if (freeRow?.kind === "compact_cluster") {
-      expect(freeRow.items.map((e) => e.id)).toEqual(["col:hb-out"]);
-    }
+    const placedWithHeartbeat = layoutTimelineItems([fullAtHour, hbSameTime], nowMs, 180);
+    expect(placedWithHeartbeat).toHaveLength(2);
+    expect(placedWithHeartbeat.some((r) => r.kind === "event_row")).toBe(true);
+    expect(placedWithHeartbeat.some((r) => r.kind === "heartbeat_rule")).toBe(true);
 
     // Overdue item preserves its original fireAtMs while placing at minTopTimestampMs (nowMs)
     const overdueItem = {
@@ -886,11 +852,9 @@ describe("bots.logic", () => {
     expect(placedOverdue[0]!.topPx).toBe(
       TIMELINE_TOP_PADDING_PX + TIMELINE_PAST_BUFFER_HOURS * 180,
     );
-    if (placedOverdue[0]!.kind === "event") {
-      expect(placedOverdue[0]!.item.fireAtMs).toBe(overdueItem.fireAtMs);
-    }
+    expect(placedOverdue[0]!.items[0]!.fireAtMs).toBe(overdueItem.fireAtMs);
 
-    // 10 simultaneous non-compact events + 1 coincident compact heartbeat merge into ONE anchored stack
+    // Simultaneous regular events share one side-by-side event_row; heartbeats stay on their own rule
     const simultaneous = [
       ...Array.from({ length: 10 }, (_, idx) => ({
         ...items[2]!,
@@ -905,18 +869,18 @@ describe("bots.logic", () => {
         fireAtIso: new Date(nowMs + 2 * 3_600_000).toISOString(),
       },
     ];
-    const placedSim = layoutTimelineItems(simultaneous, nowMs, 64);
-    expect(placedSim).toHaveLength(1);
-    expect(placedSim[0]!.kind).toBe("event_group");
-    expect(placedSim[0]!.topPx).toBe(TIMELINE_TOP_PADDING_PX + 128);
-    if (placedSim[0]!.kind === "event_group") {
-      expect(placedSim[0]!.items).toHaveLength(11);
-      expect(placedSim[0]!.items.some((entry) => entry.id === "sim:hb")).toBe(true);
-    }
+    const placedSim = layoutTimelineItems(simultaneous, nowMs, 72);
+    expect(placedSim).toHaveLength(2);
+    const simEventRow = placedSim.find((r) => r.kind === "event_row");
+    const simHbRow = placedSim.find((r) => r.kind === "heartbeat_rule");
+    expect(simEventRow?.topPx).toBe(TIMELINE_TOP_PADDING_PX + 144);
+    expect(simEventRow?.items).toHaveLength(10);
+    expect(simHbRow?.topPx).toBe(TIMELINE_TOP_PADDING_PX + 144);
+    expect(simHbRow?.items.map((e) => e.id)).toEqual(["sim:hb"]);
 
     const placed = layoutTimelineItems(items, nowMs, 180);
-    expect(placed.some((row) => row.kind === "compact_cluster")).toBe(true);
-    expect(placed.filter((row) => row.kind === "event")).toHaveLength(2);
+    expect(placed.some((row) => row.kind === "heartbeat_rule")).toBe(true);
+    expect(placed.filter((row) => row.kind === "event_row")).toHaveLength(2);
 
     // Unnamed source display name & distinguishable dropdown option labels (audience + collision suffix)
     expect(

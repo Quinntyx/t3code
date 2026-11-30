@@ -530,12 +530,37 @@ export function EventQueueSettingsPanel(target: {
   const combinedQuery = [...filterTokens, filterInput].join(" ").trim();
   const parsedFilters = parseEventQueueFilterDsl(combinedQuery);
   const filteredItems = rawItems.filter((item) => matchesEventQueueFilterDsl(item, parsedFilters));
+  const inferSourceSubscriberHandles = (sourceId: EventSourceId): ReadonlyArray<string> => {
+    const handles: Array<string> = [];
+    for (const listener of listeners) {
+      if (!listener.enabled || listener.sourceId !== sourceId) continue;
+      if (listener.owner.kind === "bot") {
+        const handle = botsById.get(listener.owner.botId)?.handle;
+        if (handle && !handles.includes(`@${handle}`)) handles.push(`@${handle}`);
+      } else if (listener.owner.kind === "room") {
+        const slug = roomsById.get(listener.owner.roomId)?.slug;
+        if (slug && !handles.includes(`#${slug}`)) handles.push(`#${slug}`);
+      }
+    }
+    return handles;
+  };
+
+  const formatExactTooltipTime = (tsMs: number): string =>
+    new Date(tsMs).toLocaleString(undefined, {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+
   const rulerTicks = buildTimelineRulerTicks(
     timelineStartMs,
     windowStartMs,
     windowEndMs,
     zoom.pixelsPerHour,
     zoom.tickMinutes,
+    zoom.majorTickMinutes,
   );
   const placedRows = layoutTimelineItems(filteredItems, timelineStartMs, zoom.pixelsPerHour, nowMs);
   const totalCanvasHeight = Math.max(
@@ -845,16 +870,6 @@ export function EventQueueSettingsPanel(target: {
                     >
                       source:ephemeral
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        addFilterToken("source:unnamed");
-                        setFilterMenuOpen(false);
-                      }}
-                      className="rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 font-mono text-2xs text-foreground transition-colors hover:bg-accent"
-                    >
-                      source:unnamed
-                    </button>
                   </div>
                 </div>
               </div>
@@ -902,29 +917,38 @@ export function EventQueueSettingsPanel(target: {
                 <T>Now</T>
               </span>
             </div>
-            {rulerTicks.map((tick) => (
-              <div
-                key={tick.key}
-                style={{ top: tick.offsetPx }}
-                className="pointer-events-none absolute inset-x-0 -translate-y-1/2 pr-2.5 text-right"
-              >
-                {tick.dayLabel ? (
-                  <div className="mb-0.5 text-3xs font-semibold tracking-wide text-primary uppercase">
-                    {tick.dayLabel}
-                  </div>
-                ) : null}
-                <span
-                  className={cn(
-                    "font-mono tabular-nums",
-                    tick.isMajor
-                      ? "text-2xs font-medium text-muted-foreground"
-                      : "text-3xs text-muted-foreground/55",
-                  )}
+            {rulerTicks.map((tick) => {
+              const overlapsNow = Math.abs(tick.offsetPx - nowOffsetPx) < 18;
+              const showTimeLabel = tick.label !== null && !overlapsNow;
+              if (!showTimeLabel && tick.dayLabel === null) {
+                return null;
+              }
+              return (
+                <div
+                  key={tick.key}
+                  style={{ top: tick.offsetPx }}
+                  className="pointer-events-none absolute inset-x-0 -translate-y-1/2 pr-2.5 text-right"
                 >
-                  {tick.label}
-                </span>
-              </div>
-            ))}
+                  {tick.dayLabel ? (
+                    <div className="mb-0.5 text-3xs font-semibold tracking-wide text-primary uppercase">
+                      {tick.dayLabel}
+                    </div>
+                  ) : null}
+                  {showTimeLabel ? (
+                    <span
+                      className={cn(
+                        "font-mono tabular-nums",
+                        tick.isMajor
+                          ? "text-2xs font-medium text-muted-foreground"
+                          : "text-3xs text-muted-foreground/65",
+                      )}
+                    >
+                      {tick.label}
+                    </span>
+                  ) : null}
+                </div>
+              );
+            })}
           </div>
 
           {/* Right event track */}
@@ -948,7 +972,7 @@ export function EventQueueSettingsPanel(target: {
               </div>
             ) : null}
 
-            {/* Horizontal gridlines + day boundary highlights */}
+            {/* Dense zoom-adaptive horizontal rules + day boundary highlights */}
             {rulerTicks.map((tick) => (
               <div
                 key={`line:${tick.key}`}
@@ -956,219 +980,178 @@ export function EventQueueSettingsPanel(target: {
                 className={cn(
                   "pointer-events-none absolute inset-x-0 border-t",
                   tick.dayLabel
-                    ? "border-primary/40"
+                    ? "border-primary/55"
                     : tick.isMajor
-                      ? "border-border/55"
-                      : "border-border/25 border-dashed",
+                      ? "border-border/80"
+                      : "border-border/45",
                 )}
               />
             ))}
 
-            {/* Placed timeline events & compact heartbeat strips */}
+            {/* Placed timeline events (side-by-side chips) & ECG heartbeat monitor rules */}
             {placedRows.map((row) => {
-              if (row.kind === "compact_cluster") {
-                // Single-line compact row (strictly h-6 = 24px, never wraps) matching
-                // TIMELINE_COMPACT_ROW_HEIGHT_PX so collision geometry stays exact.
+              if (row.kind === "heartbeat_rule") {
                 const first = row.items[0]!;
-                const allSameSource =
-                  row.items.length > 1 &&
-                  row.items.every(
-                    (it) => it.sourceId === first.sourceId && it.scopeLabel === first.scopeLabel,
-                  );
-                const sameSourceTotal = row.items.reduce(
-                  (sum, it) => sum + (it.occurrenceCount ?? 1),
+                const totalPulses = row.items.reduce(
+                  (sum, entry) => sum + (entry.occurrenceCount ?? 1),
                   0,
                 );
-                const visibleChips = allSameSource ? [first] : row.items.slice(0, 2);
-                const hiddenCount = allSameSource ? 0 : row.items.length - visibleChips.length;
+                const subscribers = first.sourceId
+                  ? inferSourceSubscriberHandles(first.sourceId)
+                  : [];
+                const subscriberLabel =
+                  subscribers.length > 0 ? subscribers.join(", ") : first.scopeLabel;
+                const relative = formatRelativeFutureTime(first.fireAtMs, nowMs, m);
+                const exactWhen = formatExactTooltipTime(first.fireAtMs);
+                const opensPicker = row.items.length > 1 || totalPulses > 1;
                 return (
-                  <div
-                    key={row.key}
-                    style={{ top: row.topPx }}
-                    className="absolute inset-x-3 z-10 flex h-6 items-center gap-1.5"
-                  >
-                    <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-hidden">
-                      {visibleChips.map((item) => {
-                        const chipCount = allSameSource
-                          ? sameSourceTotal
-                          : (item.occurrenceCount ?? 1);
-                        const opensPicker =
-                          (allSameSource && row.items.length > 1) || chipCount > 1;
-                        return (
-                          <Tooltip key={item.id}>
-                            <TooltipTrigger
-                              render={
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    opensPicker
-                                      ? setSelectedGroup(
-                                          expandTimelineGroupItems(
-                                            allSameSource ? row.items : [item],
-                                          ),
-                                        )
-                                      : setSelectedItem(item)
-                                  }
-                                  className="inline-flex h-6 min-w-0 max-w-48 shrink items-center gap-1.5 rounded-full border border-border/70 bg-card/95 px-2 text-2xs text-foreground shadow-2xs transition-colors hover:border-foreground/30 hover:bg-accent/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
-                                >
-                                  <QueueEventIcon
-                                    iconName={item.iconName}
-                                    className="size-3 shrink-0 text-info"
-                                  />
-                                  <span className="shrink-0 font-mono text-3xs text-muted-foreground tabular-nums">
-                                    {new Date(item.fireAtMs).toLocaleTimeString(undefined, {
-                                      hour: "2-digit",
-                                      minute: "2-digit",
-                                    })}
-                                  </span>
-                                  {chipCount > 1 ? (
-                                    <span className="shrink-0 rounded bg-muted px-1 font-mono text-3xs text-foreground/85">
-                                      {chipCount}×
-                                    </span>
-                                  ) : null}
-                                  <span className="min-w-0 truncate text-3xs text-muted-foreground">
-                                    {item.scopeLabel}
-                                  </span>
-                                  <UrgencyIcon
-                                    urgency={item.urgency}
-                                    className="size-2.5 shrink-0"
-                                  />
-                                </button>
-                              }
+                  <Tooltip key={row.key}>
+                    <TooltipTrigger
+                      render={
+                        <button
+                          type="button"
+                          style={{ top: row.topPx }}
+                          aria-label={
+                            first.sourceName
+                              ? `${first.sourceName} · ${exactWhen}`
+                              : `${first.title} · ${exactWhen}`
+                          }
+                          onClick={() =>
+                            opensPicker
+                              ? setSelectedGroup(expandTimelineGroupItems(row.items))
+                              : setSelectedItem(first)
+                          }
+                          className="group/hb absolute inset-x-0 z-10 flex h-4 -translate-y-1/2 cursor-pointer items-center px-2 text-info/60 transition-colors hover:text-info focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="h-px w-3 shrink-0 bg-info/35 transition-colors group-hover/hb:bg-info/80"
+                          />
+                          <svg
+                            aria-hidden="true"
+                            viewBox="0 0 48 16"
+                            className="h-4 w-12 shrink-0 overflow-visible"
+                          >
+                            <path
+                              d="M 0 8 L 8 8 L 11 8 L 13.5 4.5 L 16 11 L 19 1.5 L 22.5 14.5 L 25.5 5.5 L 28 8 L 48 8"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.5"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
                             />
-                            <TooltipPopup side="top">{item.contentSummary}</TooltipPopup>
-                          </Tooltip>
-                        );
-                      })}
-                    </div>
-                    {hiddenCount > 0 ? (
-                      <button
-                        type="button"
-                        onClick={() => setSelectedGroup(expandTimelineGroupItems(row.items))}
-                        className="inline-flex h-6 shrink-0 items-center rounded-full border border-border/60 bg-muted/60 px-2 font-mono text-3xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
-                      >
-                        +{hiddenCount}
-                      </button>
-                    ) : null}
-                  </div>
+                          </svg>
+                          {totalPulses > 1 ? (
+                            <span className="ml-1 shrink-0 font-mono text-3xs text-info/75 tabular-nums group-hover/hb:text-info">
+                              {totalPulses}×
+                            </span>
+                          ) : null}
+                          <span
+                            aria-hidden="true"
+                            className="ml-1.5 h-px flex-1 bg-gradient-to-r from-info/35 via-info/20 to-transparent transition-colors group-hover/hb:from-info/80 group-hover/hb:via-info/45"
+                          />
+                          <span className="ml-2 hidden shrink-0 truncate font-mono text-3xs text-info/75 opacity-0 transition-opacity group-hover/hb:opacity-100 sm:inline">
+                            {subscriberLabel}
+                          </span>
+                        </button>
+                      }
+                    />
+                    <TooltipPopup side="top">
+                      <div className="space-y-0.5 text-2xs">
+                        <p className="font-medium text-foreground">
+                          {first.sourceName ?? first.title}
+                          {totalPulses > 1 ? ` · ${totalPulses}×` : ""}
+                        </p>
+                        <p className="font-mono text-3xs text-muted-foreground tabular-nums">
+                          {exactWhen} · {relative}
+                        </p>
+                        <p className="text-3xs text-muted-foreground">{subscriberLabel}</p>
+                      </div>
+                    </TooltipPopup>
+                  </Tooltip>
                 );
               }
 
-              const rowItems = row.kind === "event_group" ? row.items : [row.item];
-              const item =
-                row.kind === "event_group"
-                  ? (row.items.find((entry) => !entry.compact) ?? row.items[0]!)
-                  : row.item;
-              const totalCount = rowItems.reduce(
-                (sum, entry) => sum + (entry.occurrenceCount ?? 1),
-                0,
-              );
-              const groupExtraCount = totalCount - 1;
-              const relative = formatRelativeFutureTime(item.fireAtMs, nowMs, m);
-              const exactClock = new Date(item.fireAtMs).toLocaleTimeString(undefined, {
-                hour: "2-digit",
-                minute: "2-digit",
-              });
+              // Side-by-side horizontal lanes for regular events (up to 4 chips per row; overflow only at 5+)
+              const maxVisible = row.items.length > 4 ? 3 : 4;
+              const visibleItems = row.items.slice(0, maxVisible);
+              const overflowCount = row.items.length - visibleItems.length;
 
               return (
                 <div
                   key={row.key}
                   style={{ top: row.topPx }}
-                  className={cn(
-                    "absolute inset-x-3 z-20 flex items-center gap-2.5 rounded-xl border border-border/70 bg-card/95 px-3 py-2 shadow-2xs backdrop-blur-xs transition-colors hover:border-foreground/25 hover:bg-accent/35",
-                    groupExtraCount > 0 && "ring-1 ring-border/70",
-                  )}
+                  className="absolute inset-x-3 z-20 flex h-8 -translate-y-1/2 items-center gap-2"
                 >
-                  <button
-                    type="button"
-                    onClick={() => setSelectedItem(item)}
-                    className="flex min-w-0 flex-1 items-center gap-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
-                  >
-                    <span
-                      aria-hidden="true"
-                      className="flex size-6 shrink-0 items-center justify-center rounded-md border border-border/60 bg-muted/60 text-foreground/85"
-                    >
-                      <QueueEventIcon iconName={item.iconName} />
-                    </span>
-
-                    <div className="min-w-0 flex-1">
-                      <p className="flex items-center gap-1.5 truncate text-xs font-medium text-foreground">
-                        <span className="truncate">{item.contentSummary}</span>
-                        {item.occurrenceCount && item.occurrenceCount > 1 ? (
-                          <span className="shrink-0 rounded bg-muted px-1 font-mono text-3xs text-foreground/85">
-                            {item.occurrenceCount}×
-                          </span>
-                        ) : null}
-                      </p>
-                      <div className="mt-0.5 flex flex-nowrap items-center gap-1.5 overflow-hidden whitespace-nowrap text-3xs text-muted-foreground">
-                        <span className="font-mono tabular-nums">{exactClock}</span>
-                        <span>·</span>
-                        <span>{relative}</span>
-                        <span>·</span>
-                        <span className="truncate">{item.scopeLabel}</span>
-                      </div>
-                    </div>
-                  </button>
-
-                  {groupExtraCount > 0 ? (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      onClick={() => setSelectedGroup(expandTimelineGroupItems(rowItems))}
-                    >
-                      {gt("+{count} more", { count: groupExtraCount })}
-                    </Button>
-                  ) : null}
-
-                  <UrgencyIcon urgency={item.urgency} />
-
-                  {/* Source jump link: named source shows name + arrow; unnamed source shows icon-only arrow; ephemeral shows dashed icon */}
-                  {item.sourceId ? (
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <Button
-                            type="button"
-                            size={item.sourceName ? "xs" : "icon-micro"}
-                            variant="ghost"
-                            aria-label={
-                              item.sourceName
-                                ? gt("Open source {name}", { name: item.sourceName })
-                                : gt("Open event source")
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    {visibleItems.map((item) => {
+                      const chipCount = item.occurrenceCount ?? 1;
+                      const exactWhen = formatExactTooltipTime(item.fireAtMs);
+                      const relative = formatRelativeFutureTime(item.fireAtMs, nowMs, m);
+                      const displayText =
+                        item.contentSummary !== item.title
+                          ? item.contentSummary
+                          : item.title || item.subtitle;
+                      return (
+                        <Tooltip key={item.id}>
+                          <TooltipTrigger
+                            render={
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  chipCount > 1
+                                    ? setSelectedGroup(expandTimelineGroupItems([item]))
+                                    : setSelectedItem(item)
+                                }
+                                className={cn(
+                                  "group/chip flex h-8 min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-card/95 px-2.5 text-left shadow-2xs backdrop-blur-xs transition-colors hover:border-foreground/30 hover:bg-accent/55 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none",
+                                  visibleItems.length === 1 ? "max-w-lg" : "max-w-sm flex-1",
+                                )}
+                              >
+                                <QueueEventIcon
+                                  iconName={item.iconName}
+                                  className="size-3.5 shrink-0 text-foreground/80"
+                                />
+                                <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+                                  {displayText}
+                                </span>
+                                {chipCount > 1 ? (
+                                  <span className="shrink-0 rounded bg-muted px-1 font-mono text-3xs text-foreground/85 tabular-nums">
+                                    {chipCount}×
+                                  </span>
+                                ) : null}
+                                <span className="hidden shrink-0 truncate text-2xs text-muted-foreground sm:inline max-w-28">
+                                  {item.scopeLabel}
+                                </span>
+                                <UrgencyIcon urgency={item.urgency} className="size-3 shrink-0" />
+                              </button>
                             }
-                            onClick={() => jumpToSource(item.sourceId!)}
-                          >
-                            {item.sourceName ? (
-                              <span className="max-w-28 truncate text-2xs">{item.sourceName}</span>
-                            ) : null}
-                            <ArrowUpRightIcon
-                              className={cn("size-3", item.sourceName && "ml-0.5")}
-                            />
-                          </Button>
-                        }
-                      />
-                      <TooltipPopup side="top">
-                        <T>Open event source</T>
-                      </TooltipPopup>
-                    </Tooltip>
-                  ) : (
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <span
-                            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/60"
-                            tabIndex={0}
-                          >
-                            <CircleDashedIcon className="size-3.5" />
-                          </span>
-                        }
-                      />
-                      <TooltipPopup side="top">
-                        <T>Ephemeral event</T>
-                      </TooltipPopup>
-                    </Tooltip>
-                  )}
+                          />
+                          <TooltipPopup side="top">
+                            <div className="max-w-xs space-y-0.5 text-2xs">
+                              <p className="font-mono text-3xs text-muted-foreground tabular-nums">
+                                {exactWhen} · {relative}
+                              </p>
+                              <p className="font-medium text-foreground">{displayText}</p>
+                              <p className="text-3xs text-muted-foreground">
+                                {item.sourceName ?? gt("Ephemeral event")} · {item.scopeLabel}
+                              </p>
+                            </div>
+                          </TooltipPopup>
+                        </Tooltip>
+                      );
+                    })}
+                  </div>
+
+                  {overflowCount > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedGroup(expandTimelineGroupItems(row.items))}
+                      className="inline-flex h-8 shrink-0 items-center rounded-lg border border-border/70 bg-card/95 px-2.5 font-mono text-2xs text-muted-foreground shadow-2xs transition-colors hover:border-foreground/30 hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                    >
+                      +{overflowCount}
+                    </button>
+                  ) : null}
                 </div>
               );
             })}
@@ -1212,14 +1195,14 @@ export function EventQueueSettingsPanel(target: {
         </DialogPopup>
       </Dialog>
 
-      {/* Timestamp-Anchored Stack Picker Dialog for Overlapping Events */}
+      {/* Clean Flat Stack / Occurrence Picker Dialog */}
       <Dialog
         open={selectedGroup !== null}
         onOpenChange={(open) => {
           if (!open) setSelectedGroup(null);
         }}
       >
-        <DialogPopup className="max-w-md">
+        <DialogPopup className="max-w-sm">
           {selectedGroup ? (
             <>
               <DialogHeader>
@@ -1234,7 +1217,7 @@ export function EventQueueSettingsPanel(target: {
                 </DialogTitle>
               </DialogHeader>
               <DialogPanel>
-                <ul className="max-h-[60vh] space-y-1.5 overflow-y-auto">
+                <ul className="max-h-[55vh] divide-y divide-border/50 overflow-y-auto -mx-2">
                   {selectedGroup.map((item) => (
                     <li key={item.id}>
                       <button
@@ -1243,150 +1226,163 @@ export function EventQueueSettingsPanel(target: {
                           setSelectedGroup(null);
                           setSelectedItem(item);
                         }}
-                        className="flex w-full items-center gap-2.5 rounded-xl border border-border/70 bg-card/80 px-3 py-2 text-left transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                        className="flex w-full items-center gap-2.5 px-2 py-2 text-left transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
                       >
-                        <span
-                          aria-hidden="true"
-                          className="flex size-6 shrink-0 items-center justify-center rounded-md border border-border/60 bg-muted/60"
-                        >
-                          <QueueEventIcon iconName={item.iconName} />
-                        </span>
+                        <QueueEventIcon
+                          iconName={item.iconName}
+                          className="size-3.5 shrink-0 text-muted-foreground"
+                        />
                         <div className="min-w-0 flex-1">
                           <p className="truncate text-xs font-medium text-foreground">
                             {item.contentSummary}
                           </p>
                           <p className="truncate text-3xs text-muted-foreground">
-                            {new Date(item.fireAtMs).toLocaleTimeString(undefined, {
-                              hour: "2-digit",
-                              minute: "2-digit",
-                            })}
-                            {" · "}
-                            {item.scopeLabel}
+                            {item.sourceName ?? gt("Ephemeral")} · {item.scopeLabel}
                           </p>
                         </div>
-                        <UrgencyIcon urgency={item.urgency} />
+                        <span className="shrink-0 font-mono text-3xs text-muted-foreground tabular-nums">
+                          {new Date(item.fireAtMs).toLocaleTimeString(undefined, {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </span>
+                        <UrgencyIcon urgency={item.urgency} className="size-3 shrink-0" />
                       </button>
                     </li>
                   ))}
                 </ul>
               </DialogPanel>
-              <DialogFooter>
-                <Button type="button" size="sm" onClick={() => setSelectedGroup(null)}>
-                  <T>Close</T>
-                </Button>
-              </DialogFooter>
             </>
           ) : null}
         </DialogPopup>
       </Dialog>
 
-      {/* Click-to-inspect Event Detail Card */}
+      {/* Clean Minimal Event Detail Dialog */}
       <Dialog
         open={selectedItem !== null}
         onOpenChange={(open) => {
           if (!open) setSelectedItem(null);
         }}
       >
-        <DialogPopup className="max-w-md">
+        <DialogPopup className="max-w-sm">
           {selectedItem ? (
             <>
               <DialogHeader>
                 <DialogTitle>
                   <span className="flex items-center gap-2">
-                    <span className="flex size-7 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-muted/60">
-                      <QueueEventIcon iconName={selectedItem.iconName} className="size-4" />
+                    <QueueEventIcon
+                      iconName={selectedItem.iconName}
+                      className="size-4 shrink-0 text-muted-foreground"
+                    />
+                    <span className="truncate">
+                      {selectedItem.title !== selectedItem.subtitle
+                        ? selectedItem.title
+                        : (selectedItem.sourceName ?? selectedItem.title)}
                     </span>
-                    <span className="truncate font-mono text-sm">{selectedItem.title}</span>
                   </span>
                 </DialogTitle>
+                <p className="font-mono text-3xs text-muted-foreground">{selectedItem.subtitle}</p>
               </DialogHeader>
               <DialogPanel>
                 <div className="space-y-3 text-xs">
-                  <div className="rounded-lg border border-border/70 bg-muted/30 p-3">
-                    <p className="whitespace-pre-wrap text-foreground">
+                  {selectedItem.contentSummary &&
+                  selectedItem.contentSummary !== selectedItem.title &&
+                  selectedItem.contentSummary !== selectedItem.subtitle ? (
+                    <p className="leading-relaxed whitespace-pre-wrap text-foreground/90">
                       {selectedItem.contentSummary}
                     </p>
-                  </div>
+                  ) : null}
 
-                  <div className="grid grid-cols-2 gap-2 text-2xs">
-                    <div className="rounded-lg border border-border/60 bg-background/60 p-2">
-                      <p className="text-3xs font-semibold text-muted-foreground uppercase">
+                  <dl className="divide-y divide-border/50 border-t border-border/50 text-2xs">
+                    <div className="flex items-center justify-between gap-3 py-2">
+                      <dt className="text-muted-foreground">
                         <T>Scheduled for</T>
-                      </p>
-                      <p className="mt-0.5 font-mono text-foreground">
-                        {new Date(selectedItem.fireAtMs).toLocaleString()}
-                      </p>
+                      </dt>
+                      <dd className="text-right font-mono text-foreground tabular-nums">
+                        {formatExactTooltipTime(selectedItem.fireAtMs)}
+                        <span className="ml-1.5 font-sans text-3xs text-muted-foreground">
+                          ({formatRelativeFutureTime(selectedItem.fireAtMs, nowMs, m)})
+                        </span>
+                      </dd>
                     </div>
-                    <div className="rounded-lg border border-border/60 bg-background/60 p-2">
-                      <p className="text-3xs font-semibold text-muted-foreground uppercase">
+                    <div className="flex items-center justify-between gap-3 py-2">
+                      <dt className="text-muted-foreground">
                         <T>Delivery</T>
-                      </p>
-                      <p className="mt-0.5 flex items-center gap-1.5 text-foreground">
+                      </dt>
+                      <dd className="flex items-center gap-1.5 text-foreground">
                         <UrgencyIcon urgency={selectedItem.urgency} className="size-3" />
-                        <span>{selectedItem.urgency}</span>
-                        <span>·</span>
+                        <span>
+                          {selectedItem.urgency === "interrupt" ? (
+                            <T>Interrupt</T>
+                          ) : selectedItem.urgency === "when_idle" ? (
+                            <T>When idle</T>
+                          ) : (
+                            <T>Silent</T>
+                          )}
+                        </span>
+                        <span className="text-muted-foreground">·</span>
                         <span>{selectedItem.scopeLabel}</span>
-                      </p>
+                      </dd>
                     </div>
-                  </div>
-
-                  <div className="flex items-center justify-between rounded-lg border border-border/60 bg-background/60 px-2.5 py-2 text-2xs">
-                    <span className="text-muted-foreground">
-                      <T>Source</T>
-                    </span>
-                    {selectedItem.sourceId ? (
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => jumpToSource(selectedItem.sourceId!)}
-                      >
-                        <span>{selectedItem.sourceName ?? gt("Unnamed source")}</span>
-                        <ArrowUpRightIcon className="ml-1 size-3" />
-                      </Button>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 text-muted-foreground">
-                        <CircleDashedIcon className="size-3" />
-                        <T>Ephemeral</T>
-                      </span>
-                    )}
-                  </div>
+                    <div className="flex items-center justify-between gap-3 py-2">
+                      <dt className="text-muted-foreground">
+                        <T>Source</T>
+                      </dt>
+                      <dd>
+                        {selectedItem.sourceId ? (
+                          <button
+                            type="button"
+                            onClick={() => jumpToSource(selectedItem.sourceId!)}
+                            className="inline-flex items-center gap-1 text-foreground underline-offset-2 transition-colors hover:text-primary hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                          >
+                            <span>{selectedItem.sourceName ?? selectedItem.subtitle}</span>
+                            <ArrowUpRightIcon className="size-3" />
+                          </button>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-muted-foreground">
+                            <CircleDashedIcon className="size-3" />
+                            <T>Ephemeral</T>
+                          </span>
+                        )}
+                      </dd>
+                    </div>
+                  </dl>
 
                   {selectedItem.payload && Object.keys(selectedItem.payload).length > 0 ? (
-                    <pre className="max-h-40 overflow-auto rounded-lg border border-border/60 bg-muted/30 p-2 font-mono text-3xs text-muted-foreground">
+                    <pre className="max-h-36 overflow-auto rounded-md bg-muted/40 p-2.5 font-mono text-3xs text-muted-foreground">
                       {JSON.stringify(selectedItem.payload, null, 2)}
                     </pre>
                   ) : null}
                 </div>
               </DialogPanel>
-              <DialogFooter>
-                {selectedItem.kind === "queued_event" && selectedItem.eventId ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="destructive-outline"
-                    disabled={!canCancelEvents || cancellingId === selectedItem.id}
-                    onClick={() => handleCancelQueuedEvent(selectedItem)}
-                  >
-                    <T>Cancel event</T>
-                  </Button>
-                ) : selectedItem.kind === "scheduled_task" ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() => {
-                      setSelectedItem(null);
-                      setAutomationsOpen(true);
-                    }}
-                  >
-                    <T>Manage automation</T>
-                  </Button>
-                ) : null}
-                <Button type="button" size="sm" onClick={() => setSelectedItem(null)}>
-                  <T>Close</T>
-                </Button>
-              </DialogFooter>
+              {(selectedItem.kind === "queued_event" && selectedItem.eventId) ||
+              selectedItem.kind === "scheduled_task" ? (
+                <DialogFooter>
+                  {selectedItem.kind === "queued_event" && selectedItem.eventId ? (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="destructive-outline"
+                      disabled={!canCancelEvents || cancellingId === selectedItem.id}
+                      onClick={() => handleCancelQueuedEvent(selectedItem)}
+                    >
+                      <T>Cancel event</T>
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => {
+                        setSelectedItem(null);
+                        setAutomationsOpen(true);
+                      }}
+                    >
+                      <T>Manage automation</T>
+                    </Button>
+                  )}
+                </DialogFooter>
+              ) : null}
             </>
           ) : null}
         </DialogPopup>

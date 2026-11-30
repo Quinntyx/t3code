@@ -315,7 +315,7 @@ it.effect(
         rawBody: new TextEncoder().encode('{"env":"prod"}'),
       });
       expect(prod.ok).toBe(true);
-      expect(deliveredTitles).toEqual(["webhook.deploy:Webhook: GitHub Deploy Hook"]);
+      expect(deliveredTitles).toEqual(["webhook.deploy:"]);
 
       const rotated = yield* bus.rotateWebhookToken({ sourceId: created.source.id });
       const rotatedToken = tokenFromWebhookUrl(rotated.webhookUrl);
@@ -356,34 +356,17 @@ it.effect(
       const hb = yield* bus.attachHeartbeatPreset({ botId, everyMinutes: 15 });
       const dream = yield* bus.attachDreamingPreset({ botId, timeOfDay: "03:00" });
       expect(hb.source.config.kind).toBe("timer_interval");
+      expect(hb.source.scope.kind).toBe("global");
       expect(hb.listener.action.kind).toBe("bot_inbox");
       expect(dream.source.config.kind).toBe("timer_fixed_time");
       expect(dream.listener.action.kind).toBe("bot_dream");
 
-      // Unnamed webhook delivers eventType as title instead of a dangling "Webhook: ".
-      const unnamedHook = yield* bus.upsertSource({
-        name: "",
+      // Events may be emitted without a title (unnamed events); sources remain named.
+      const unnamedEvent = yield* bus.emit({
+        eventType: "custom.ping",
         scope: { kind: "global" },
-        config: { kind: "webhook", eventType: "webhook.unnamed_ping" },
       });
-      yield* bus.upsertListener({
-        name: "unnamed-hook-listener",
-        owner: { kind: "bot", botId },
-        scope: { kind: "global" },
-        sourceId: unnamedHook.source.id,
-        eventTypePattern: "webhook.*",
-        action: { kind: "bot_inbox", botId, urgency: "when_idle" },
-      });
-      const unnamedHookToken = tokenFromWebhookUrl(unnamedHook.webhookUrl);
-      const unnamedHookResp = yield* bus.handleWebhook({
-        sourceId: unnamedHook.source.id,
-        token: unnamedHookToken,
-        method: "POST",
-        headers: {},
-        rawBody: new TextEncoder().encode('{"ok":true}'),
-      });
-      expect(unnamedHookResp.ok).toBe(true);
-      expect(deliveredTitles).toContain("webhook.unnamed_ping:webhook.unnamed_ping");
+      expect(unnamedEvent.event.title).toBe("");
 
       expect(yield* bus.hasWebhookSource(EventSourceId.make("evtsrc:missing"))).toBe(false);
     }).pipe(Effect.provide(makeTestLayer())),

@@ -904,13 +904,14 @@ export function EventSourcesSettingsPanel(target: {
                 </div>
                 <div className="min-w-0 flex-1 space-y-1">
                   <Label htmlFor="evtsrc-name">
-                    <T>Name (optional)</T>
+                    <T>Name</T>
                   </Label>
                   <Input
                     id="evtsrc-name"
+                    required
                     value={sourceName}
                     onChange={(e) => setSourceName(e.target.value)}
-                    placeholder={gt("Optional name")}
+                    placeholder={gt("e.g. 15m Heartbeat or GitHub Deploy")}
                   />
                 </div>
               </div>
@@ -1197,6 +1198,7 @@ export function EventSourcesSettingsPanel(target: {
                   disabled={
                     busy ||
                     !canManageEvents ||
+                    sourceName.trim().length === 0 ||
                     ((sourceScopeValue === "__global__" || sourceScopeValue.startsWith("room:")) &&
                       sourceAudienceMode === "specific" &&
                       (sourceScopeValue.startsWith("room:")

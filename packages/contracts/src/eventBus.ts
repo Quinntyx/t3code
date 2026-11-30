@@ -109,7 +109,7 @@ export type EventSourceIconName = typeof EventSourceIconName.Type;
 
 export const EventSource = Schema.Struct({
   id: EventSourceId,
-  name: Schema.String.check(Schema.isMaxLength(EVENT_SOURCE_NAME_MAX_CHARS)),
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(EVENT_SOURCE_NAME_MAX_CHARS)),
   icon: Schema.optional(Schema.NullOr(EventSourceIconName)),
   enabled: Schema.Boolean,
   scope: EventSourceScope,
@@ -234,7 +234,7 @@ export type EventBusSnapshot = typeof EventBusSnapshot.Type;
 
 export const EventSourceUpsertInput = Schema.Struct({
   id: Schema.optional(EventSourceId),
-  name: Schema.optional(Schema.String.check(Schema.isMaxLength(EVENT_SOURCE_NAME_MAX_CHARS))),
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(EVENT_SOURCE_NAME_MAX_CHARS)),
   icon: Schema.optional(Schema.NullOr(EventSourceIconName)),
   enabled: Schema.optional(Schema.Boolean),
   scope: EventSourceScope,
@@ -317,7 +317,7 @@ export const EventEmitInput = Schema.Struct({
   eventType: TrimmedNonEmptyString.check(Schema.isMaxLength(EVENT_TYPE_MAX_CHARS)),
   scope: EventScope,
   urgency: Schema.optional(BotNotificationUrgency),
-  title: Schema.String.check(Schema.isMaxLength(EVENT_TITLE_MAX_CHARS)),
+  title: Schema.optional(Schema.String.check(Schema.isMaxLength(EVENT_TITLE_MAX_CHARS))),
   payload: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
   /** Omit for immediate delivery, or pass a future ISO timestamp for a one-shot timer event. */
   deliverAt: Schema.optional(IsoDateTime),

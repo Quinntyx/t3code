@@ -1116,8 +1116,6 @@ export function matchesEventQueueFilterDsl(
       const want = token.value;
       if (want === "ephemeral" || want === "none") {
         if (item.sourceId !== undefined) return false;
-      } else if (want === "unnamed") {
-        if (item.sourceId === undefined || Boolean(item.sourceName?.trim())) return false;
       } else {
         const matchesName = item.sourceName?.toLowerCase().includes(want) ?? false;
         const matchesDisplay = item.sourceDisplayName?.toLowerCase().includes(want) ?? false;
@@ -1135,15 +1133,50 @@ export function matchesEventQueueFilterDsl(
 
 export const TIMELINE_TOP_PADDING_PX = 18;
 export const TIMELINE_PAST_BUFFER_HOURS = 24;
-const TIMELINE_FULL_ROW_HEIGHT_PX = 52;
-const TIMELINE_COMPACT_ROW_HEIGHT_PX = 28;
+const TIMELINE_EVENT_ROW_HEIGHT_PX = 36;
+const TIMELINE_HEARTBEAT_RULE_HEIGHT_PX = 18;
 
 export const EVENT_QUEUE_ZOOM_LEVELS = [
-  { id: "15m", label: "15m", pixelsPerHour: 440, tickMinutes: 15, extendHours: 24 },
-  { id: "30m", label: "30m", pixelsPerHour: 260, tickMinutes: 30, extendHours: 36 },
-  { id: "1h", label: "1h", pixelsPerHour: 180, tickMinutes: 60, extendHours: 48 },
-  { id: "4h", label: "4h", pixelsPerHour: 64, tickMinutes: 240, extendHours: 120 },
-  { id: "1d", label: "1d", pixelsPerHour: 28, tickMinutes: 720, extendHours: 336 },
+  {
+    id: "15m",
+    label: "15m",
+    pixelsPerHour: 480,
+    tickMinutes: 5,
+    majorTickMinutes: 15,
+    extendHours: 24,
+  },
+  {
+    id: "30m",
+    label: "30m",
+    pixelsPerHour: 288,
+    tickMinutes: 10,
+    majorTickMinutes: 30,
+    extendHours: 36,
+  },
+  {
+    id: "1h",
+    label: "1h",
+    pixelsPerHour: 180,
+    tickMinutes: 15,
+    majorTickMinutes: 60,
+    extendHours: 48,
+  },
+  {
+    id: "4h",
+    label: "4h",
+    pixelsPerHour: 72,
+    tickMinutes: 30,
+    majorTickMinutes: 120,
+    extendHours: 120,
+  },
+  {
+    id: "1d",
+    label: "1d",
+    pixelsPerHour: 32,
+    tickMinutes: 60,
+    majorTickMinutes: 360,
+    extendHours: 336,
+  },
 ] as const;
 
 export type EventQueueZoomId = (typeof EVENT_QUEUE_ZOOM_LEVELS)[number]["id"];
@@ -1152,7 +1185,7 @@ export interface EventQueueRulerTick {
   readonly key: string;
   readonly timestampMs: number;
   readonly offsetPx: number;
-  readonly label: string;
+  readonly label: string | null;
   readonly isMajor: boolean;
   readonly dayLabel: string | null;
 }
@@ -1225,26 +1258,31 @@ export function planTimelineZoomStep(
 }
 
 /**
- * Returns epoch-aligned slot durations for full cards (>= 52px) and compact strips (>= 28px)
- * so cross-source stacks and bucket boundaries stay invariant across scroll windows.
+ * Returns epoch-aligned slot durations for side-by-side event rows (>= 36px) and
+ * thin heartbeat monitor rules (>= 18px) so grouping stays invariant across scroll windows.
  */
 export function timelineSlotDurationsMs(pixelsPerHour: number): {
   readonly fullSlotMs: number;
   readonly compactSlotMs: number;
 } {
   if (pixelsPerHour >= 400) {
-    return { fullSlotMs: 450_000, compactSlotMs: 300_000 };
+    // 15m (480 px/h): 5m = 40px, 2.5m = 20px
+    return { fullSlotMs: 300_000, compactSlotMs: 150_000 };
   }
   if (pixelsPerHour >= 220) {
-    return { fullSlotMs: 900_000, compactSlotMs: 600_000 };
+    // 30m (288 px/h): 10m = 48px, 5m = 24px
+    return { fullSlotMs: 600_000, compactSlotMs: 300_000 };
   }
   if (pixelsPerHour >= 120) {
-    return { fullSlotMs: 1_200_000, compactSlotMs: 600_000 };
+    // 1h (180 px/h): 15m = 45px, 10m = 30px
+    return { fullSlotMs: 900_000, compactSlotMs: 600_000 };
   }
   if (pixelsPerHour >= 40) {
-    return { fullSlotMs: 3_600_000, compactSlotMs: 3_600_000 };
+    // 4h (72 px/h): 30m = 36px, 30m = 36px
+    return { fullSlotMs: 1_800_000, compactSlotMs: 1_800_000 };
   }
-  return { fullSlotMs: 7_200_000, compactSlotMs: 10_800_000 };
+  // 1d (32 px/h): 2h = 64px, 1h = 32px
+  return { fullSlotMs: 7_200_000, compactSlotMs: 3_600_000 };
 }
 
 export interface ExpandedSourceOccurrence {
@@ -1378,9 +1416,9 @@ export function expandTimelineGroupItems(
 }
 
 /**
- * Builds local-clock left-ruler ticks across `[windowStartMs, windowEndMs]`.
- * Grids <= 60m step in real elapsed time (preserving repeated fall-back hours);
- * multi-hour grids step in local calendar hours so DST never drifts midnight.
+ * Builds dense local-clock horizontal rules and left-ruler ticks across `[windowStartMs, windowEndMs]`.
+ * Steps in real elapsed time for <= 60m grids (preserving repeated fall-back hours and half-hour DST)
+ * while aligning major labels and day boundaries to local wall-clock time.
  */
 export function buildTimelineRulerTicks(
   timelineStartMs: number,
@@ -1388,6 +1426,7 @@ export function buildTimelineRulerTicks(
   windowEndMs: number,
   pixelsPerHour: number,
   tickMinutes: number,
+  majorTickMinutes = Math.max(60, tickMinutes),
 ): ReadonlyArray<EventQueueRulerTick> {
   const clampedStartMs = Math.max(timelineStartMs, windowStartMs);
   if (windowEndMs < clampedStartMs) return [];
@@ -1401,14 +1440,13 @@ export function buildTimelineRulerTicks(
     });
 
   if (tickMinutes <= 60) {
-    const stepMs = Math.max(15, tickMinutes) * 60_000;
+    const stepMs = Math.max(5, tickMinutes) * 60_000;
     let cursorMs: number;
     if (tickMinutes === 60) {
       const startMs = Math.ceil(clampedStartMs / 60_000) * 60_000;
       const probe = new Date(startMs);
       const mins = probe.getMinutes();
       cursorMs = mins === 0 ? startMs : startMs + (60 - mins) * 60_000;
-      // Align past half-hour DST transitions (e.g. Australia/Lord_Howe 02:00 -> 02:30).
       while (new Date(cursorMs).getMinutes() !== 0) {
         cursorMs += 30 * 60_000;
       }
@@ -1423,11 +1461,28 @@ export function buildTimelineRulerTicks(
 
     while (cursorMs <= windowEndMs && ticks.length < 2000) {
       const d = new Date(cursorMs);
-      const isHourBoundary = d.getMinutes() === 0;
-      const isMidnight = isHourBoundary && d.getHours() === 0;
-      const label = isHourBoundary
-        ? d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
-        : `:${String(d.getMinutes()).padStart(2, "0")}`;
+      const minsOfDay = d.getHours() * 60 + d.getMinutes();
+      const isMidnight = d.getHours() === 0 && d.getMinutes() === 0;
+      const isMajor = isMidnight || minsOfDay % majorTickMinutes === 0;
+      let label: string | null;
+      if (isMajor) {
+        label = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+      } else if (tickMinutes < 30) {
+        // 5m / 10m / 15m zooms show crisp sub-hour labels (:05, :15, :30, :45)
+        label = `:${String(d.getMinutes()).padStart(2, "0")}`;
+      } else if (tickMinutes === 30) {
+        // 4h zoom: label on full hours, clean hairline on :30
+        label =
+          d.getMinutes() === 0
+            ? d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
+            : null;
+      } else {
+        // 1d zoom (60m rules): label every 2h, clean hairline on odd hours
+        label =
+          d.getHours() % 2 === 0
+            ? d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
+            : null;
+      }
       ticks.push({
         key: String(cursorMs),
         timestampMs: cursorMs,
@@ -1435,7 +1490,7 @@ export function buildTimelineRulerTicks(
           TIMELINE_TOP_PADDING_PX +
           Math.round(((cursorMs - timelineStartMs) / 3_600_000) * pixelsPerHour),
         label,
-        isMajor: isHourBoundary,
+        isMajor,
         dayLabel: isMidnight ? formatDayLabel(d) : null,
       });
       cursorMs += stepMs;
@@ -1493,27 +1548,22 @@ export function buildTimelineRulerTicks(
 
 export type PlacedTimelineRow =
   | {
-      readonly kind: "event";
-      readonly key: string;
-      readonly topPx: number;
-      readonly item: EventQueueTimelineItem;
-    }
-  | {
-      readonly kind: "event_group";
+      readonly kind: "event_row";
       readonly key: string;
       readonly topPx: number;
       readonly items: ReadonlyArray<EventQueueTimelineItem>;
     }
   | {
-      readonly kind: "compact_cluster";
+      readonly kind: "heartbeat_rule";
       readonly key: string;
       readonly topPx: number;
       readonly items: ReadonlyArray<EventQueueTimelineItem>;
     };
 
 /**
- * Places events onto deterministic epoch-aligned time slots so cross-source stacks stay
- * invariant across scroll windows and colliding compact strips merge into full-card stacks.
+ * Places non-heartbeat events into side-by-side horizontal rows on deterministic epoch-aligned
+ * time slots, and renders heartbeats as independent thin ECG monitor rules so heartbeats never
+ * clutter or force stacking on normal events.
  */
 export function layoutTimelineItems(
   items: ReadonlyArray<EventQueueTimelineItem>,
@@ -1522,8 +1572,8 @@ export function layoutTimelineItems(
   minTopTimestampMs = timelineStartMs,
 ): ReadonlyArray<PlacedTimelineRow> {
   const sorted = [...items].toSorted((a, b) => a.fireAtMs - b.fireAtMs);
-  const compactItems = sorted.filter((item) => item.compact);
-  const fullItems = sorted.filter((item) => !item.compact);
+  const heartbeatItems = sorted.filter((item) => item.compact);
+  const regularItems = sorted.filter((item) => !item.compact);
   const rows: Array<PlacedTimelineRow> = [];
 
   const clampMs = Math.max(timelineStartMs, minTopTimestampMs);
@@ -1536,7 +1586,7 @@ export function layoutTimelineItems(
   const firstFullSlot = Math.floor(clampMs / fullSlotMs);
   const firstFullTop = toTopPx(clampMs);
   const mergeSecondFullSlot =
-    toTopPx((firstFullSlot + 1) * fullSlotMs) - firstFullTop < TIMELINE_FULL_ROW_HEIGHT_PX;
+    toTopPx((firstFullSlot + 1) * fullSlotMs) - firstFullTop < TIMELINE_EVENT_ROW_HEIGHT_PX;
 
   const fullSlotMap = new Map<
     number,
@@ -1546,7 +1596,7 @@ export function layoutTimelineItems(
       readonly items: Array<EventQueueTimelineItem>;
     }
   >();
-  for (const item of fullItems) {
+  for (const item of regularItems) {
     const effectiveMs = Math.max(clampMs, item.fireAtMs);
     let slotIdx = Math.floor(effectiveMs / fullSlotMs);
     if (mergeSecondFullSlot && slotIdx === firstFullSlot + 1) {
@@ -1574,23 +1624,33 @@ export function layoutTimelineItems(
         items: group.items,
       };
     });
-  // Preserve exact timestamp placement for isolated events, pulling back to slotTopPx only
-  // when an adjacent occupied slot would otherwise overlap within TIMELINE_FULL_ROW_HEIGHT_PX.
   for (let i = fullGroups.length - 2; i >= 0; i -= 1) {
     const cur = fullGroups[i]!;
     const next = fullGroups[i + 1]!;
-    if (next.topPx - cur.topPx < TIMELINE_FULL_ROW_HEIGHT_PX) {
-      cur.topPx = Math.max(cur.slotTopPx, next.topPx - TIMELINE_FULL_ROW_HEIGHT_PX);
+    if (next.topPx - cur.topPx < TIMELINE_EVENT_ROW_HEIGHT_PX) {
+      cur.topPx = Math.max(cur.slotTopPx, next.topPx - TIMELINE_EVENT_ROW_HEIGHT_PX);
     }
   }
 
-  const firstCompactSlot = Math.floor(clampMs / compactSlotMs);
-  const firstCompactTop = toTopPx(clampMs);
-  const mergeSecondCompactSlot =
-    toTopPx((firstCompactSlot + 1) * compactSlotMs) - firstCompactTop <
-    TIMELINE_COMPACT_ROW_HEIGHT_PX;
+  for (const group of fullGroups) {
+    rows.push({
+      kind: "event_row",
+      key:
+        group.items.length === 1
+          ? group.items[0]!.id
+          : `row:${group.slotIdx}:${group.items.length}`,
+      topPx: group.topPx,
+      items: group.items,
+    });
+  }
 
-  const compactSlotMap = new Map<
+  const firstHeartbeatSlot = Math.floor(clampMs / compactSlotMs);
+  const firstHeartbeatTop = toTopPx(clampMs);
+  const mergeSecondHeartbeatSlot =
+    toTopPx((firstHeartbeatSlot + 1) * compactSlotMs) - firstHeartbeatTop <
+    TIMELINE_HEARTBEAT_RULE_HEIGHT_PX;
+
+  const heartbeatSlotMap = new Map<
     number,
     {
       readonly slotIdx: number;
@@ -1598,25 +1658,26 @@ export function layoutTimelineItems(
       readonly items: Array<EventQueueTimelineItem>;
     }
   >();
-  for (const item of compactItems) {
+  for (const item of heartbeatItems) {
     const effectiveMs = Math.max(clampMs, item.fireAtMs);
     let slotIdx = Math.floor(effectiveMs / compactSlotMs);
-    if (mergeSecondCompactSlot && slotIdx === firstCompactSlot + 1) {
-      slotIdx = firstCompactSlot;
+    if (mergeSecondHeartbeatSlot && slotIdx === firstHeartbeatSlot + 1) {
+      slotIdx = firstHeartbeatSlot;
     }
-    const existing = compactSlotMap.get(slotIdx);
+    const existing = heartbeatSlotMap.get(slotIdx);
     if (existing) {
       existing.items.push(item);
     } else {
-      compactSlotMap.set(slotIdx, {
+      heartbeatSlotMap.set(slotIdx, {
         slotIdx,
-        topPx: slotIdx === firstCompactSlot ? firstCompactTop : toTopPx(slotIdx * compactSlotMs),
+        topPx:
+          slotIdx === firstHeartbeatSlot ? firstHeartbeatTop : toTopPx(slotIdx * compactSlotMs),
         items: [item],
       });
     }
   }
 
-  const compactGroups = [...compactSlotMap.values()]
+  const heartbeatGroups = [...heartbeatSlotMap.values()]
     .toSorted((a, b) => a.slotIdx - b.slotIdx)
     .map((cluster) => {
       cluster.items.sort((a, b) => a.fireAtMs - b.fireAtMs);
@@ -1627,49 +1688,21 @@ export function layoutTimelineItems(
         items: cluster.items,
       };
     });
-  for (let i = compactGroups.length - 2; i >= 0; i -= 1) {
-    const cur = compactGroups[i]!;
-    const next = compactGroups[i + 1]!;
-    if (next.topPx - cur.topPx < TIMELINE_COMPACT_ROW_HEIGHT_PX) {
-      cur.topPx = Math.max(cur.slotTopPx, next.topPx - TIMELINE_COMPACT_ROW_HEIGHT_PX);
+  for (let i = heartbeatGroups.length - 2; i >= 0; i -= 1) {
+    const cur = heartbeatGroups[i]!;
+    const next = heartbeatGroups[i + 1]!;
+    if (next.topPx - cur.topPx < TIMELINE_HEARTBEAT_RULE_HEIGHT_PX) {
+      cur.topPx = Math.max(cur.slotTopPx, next.topPx - TIMELINE_HEARTBEAT_RULE_HEIGHT_PX);
     }
   }
 
-  for (const cluster of compactGroups) {
-    const overlappingFull = fullGroups.find(
-      (group) =>
-        cluster.topPx < group.topPx + TIMELINE_FULL_ROW_HEIGHT_PX &&
-        group.topPx < cluster.topPx + TIMELINE_COMPACT_ROW_HEIGHT_PX,
-    );
-    if (overlappingFull) {
-      overlappingFull.items.push(...cluster.items);
-    } else {
-      rows.push({
-        kind: "compact_cluster",
-        key: `cluster:${cluster.slotIdx}:${cluster.items.length}`,
-        topPx: cluster.topPx,
-        items: cluster.items,
-      });
-    }
-  }
-
-  for (const group of fullGroups) {
-    group.items.sort((a, b) => a.fireAtMs - b.fireAtMs);
-    if (group.items.length === 1) {
-      rows.push({
-        kind: "event",
-        key: group.items[0]!.id,
-        topPx: group.topPx,
-        item: group.items[0]!,
-      });
-    } else {
-      rows.push({
-        kind: "event_group",
-        key: `group:${group.slotIdx}:${group.items.length}`,
-        topPx: group.topPx,
-        items: group.items,
-      });
-    }
+  for (const cluster of heartbeatGroups) {
+    rows.push({
+      kind: "heartbeat_rule",
+      key: `hb:${cluster.slotIdx}:${cluster.items.length}`,
+      topPx: cluster.topPx,
+      items: cluster.items,
+    });
   }
 
   return rows.toSorted((a, b) => a.topPx - b.topPx);
