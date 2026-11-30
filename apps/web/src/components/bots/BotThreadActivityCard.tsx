@@ -88,12 +88,13 @@ export function BotThreadActivityCard({
   const isSettled = lifetime !== null && lifetime.settledAt !== null;
   const display = formatBotLifetimeDisplay(lifetime, nowMs, m);
   const projectName = project?.title ?? gt("workspace");
-  const headerText =
-    isWaiting && !isRunning
-      ? gt("Waiting on {project}", { project: projectName })
-      : isSettled && !isRunning
+  const headerText = isWaiting
+    ? gt("Waiting on {project}", { project: projectName })
+    : isRunning
+      ? gt("Working on {project}", { project: projectName })
+      : isSettled
         ? gt("Finished on {project}", { project: projectName })
-        : gt("Working on {project}", { project: projectName });
+        : gt("Open on {project}", { project: projectName });
 
   const activityTimestamp =
     shell?.latestRun?.completedAt ??
@@ -123,10 +124,10 @@ export function BotThreadActivityCard({
             aria-hidden="true"
             className={cn(
               "size-1.5 shrink-0 rounded-full",
-              isRunning
-                ? "animate-pulse bg-success"
-                : isWaiting
-                  ? "bg-warning"
+              isWaiting
+                ? "bg-warning"
+                : isRunning
+                  ? "animate-pulse bg-success"
                   : isSettled
                     ? "bg-muted-foreground/40"
                     : "bg-info/80",
@@ -173,15 +174,10 @@ export function BotThreadActivityCard({
             </Button>
           ) : null}
 
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-micro"
-            aria-label={gt("Open worker thread")}
-            onClick={() => onOpen(threadId)}
-          >
-            <ExternalLinkIcon className="size-3" />
-          </Button>
+          <ExternalLinkIcon
+            aria-hidden="true"
+            className="size-3 shrink-0 text-muted-foreground/60 transition-colors group-hover/thread-card:text-foreground"
+          />
         </div>
       </div>
 

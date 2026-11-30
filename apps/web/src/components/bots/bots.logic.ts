@@ -738,7 +738,7 @@ export function formatProjectActivitySummary(
   const projectPriority = new Map<string, number>();
   for (const entry of entries) {
     const name = entry.projectName?.trim() || resolve(msg("workspace"));
-    const rank = entry.isRunning ? 3 : entry.isWaiting ? 2 : 1;
+    const rank = entry.isWaiting ? 3 : entry.isRunning ? 2 : 1;
     const prev = projectPriority.get(name) ?? 0;
     if (rank > prev) projectPriority.set(name, rank);
   }
@@ -747,12 +747,11 @@ export function formatProjectActivitySummary(
     return a[0].localeCompare(b[0]);
   });
   const topProject = sortedProjects[0]![0];
-  const anyRunning = entries.some((entry) => entry.isRunning);
   const anyWaiting = entries.some((entry) => entry.isWaiting);
   const otherProjectCount = sortedProjects.length - 1;
 
   if (otherProjectCount > 0) {
-    return anyWaiting && !anyRunning
+    return anyWaiting
       ? resolve(msg("Waiting on {project} and {count} more"), {
           project: topProject,
           count: otherProjectCount,
@@ -762,7 +761,7 @@ export function formatProjectActivitySummary(
           count: otherProjectCount,
         });
   }
-  return anyWaiting && !anyRunning
+  return anyWaiting
     ? resolve(msg("Waiting on {project}"), { project: topProject })
     : resolve(msg("Working on {project}"), { project: topProject });
 }
@@ -1110,7 +1109,7 @@ export function matchesEventQueueFilterDsl(
 
 export const TIMELINE_TOP_PADDING_PX = 18;
 export const TIMELINE_PAST_BUFFER_HOURS = 24;
-export const TIMELINE_FULL_ROW_HEIGHT_PX = 52;
+const TIMELINE_FULL_ROW_HEIGHT_PX = 52;
 const TIMELINE_COMPACT_ROW_HEIGHT_PX = 28;
 
 export const EVENT_QUEUE_ZOOM_LEVELS = [
@@ -1151,6 +1150,74 @@ export function computeZoomTargetScrollTop(
   const anchorPx =
     TIMELINE_TOP_PADDING_PX + ((anchorMs - timelineStartMs) / 3_600_000) * pixelsPerHour;
   return Math.max(0, Math.round(anchorPx - clientHeight / 2));
+}
+
+interface TimelineZoomTransitionState {
+  readonly renderedPixelsPerHour: number;
+  readonly targetZoomIndex: number;
+  readonly pendingAnchorMs: number | null;
+}
+
+/**
+ * Plans a zoom step against the actually rendered scale so queued wheel bursts reuse the
+ * first captured anchor instead of recomputing against a stale scrollTop.
+ */
+export function planTimelineZoomStep(
+  state: TimelineZoomTransitionState,
+  nextZoomIndex: number,
+  scrollTop: number,
+  clientHeight: number,
+  timelineStartMs: number,
+  originNowMs: number,
+): {
+  readonly nextState: TimelineZoomTransitionState;
+  readonly nextZoom: (typeof EVENT_QUEUE_ZOOM_LEVELS)[number];
+  readonly requiredHorizonHours: number;
+} | null {
+  const clampedIdx = Math.max(0, Math.min(EVENT_QUEUE_ZOOM_LEVELS.length - 1, nextZoomIndex));
+  if (clampedIdx === state.targetZoomIndex) return null;
+  const nextZoom = EVENT_QUEUE_ZOOM_LEVELS[clampedIdx]!;
+  const anchorMs =
+    state.pendingAnchorMs ??
+    computeTimelineCenterTimeMs(
+      scrollTop,
+      clientHeight,
+      timelineStartMs,
+      state.renderedPixelsPerHour,
+    );
+  const anchorHours = Math.max(0, Math.ceil((anchorMs - originNowMs) / 3_600_000));
+  return {
+    nextState: {
+      renderedPixelsPerHour: state.renderedPixelsPerHour,
+      targetZoomIndex: clampedIdx,
+      pendingAnchorMs: anchorMs,
+    },
+    nextZoom,
+    requiredHorizonHours: anchorHours + nextZoom.extendHours,
+  };
+}
+
+/**
+ * Returns epoch-aligned slot durations for full cards (>= 52px) and compact strips (>= 28px)
+ * so cross-source stacks and bucket boundaries stay invariant across scroll windows.
+ */
+export function timelineSlotDurationsMs(pixelsPerHour: number): {
+  readonly fullSlotMs: number;
+  readonly compactSlotMs: number;
+} {
+  if (pixelsPerHour >= 400) {
+    return { fullSlotMs: 450_000, compactSlotMs: 300_000 };
+  }
+  if (pixelsPerHour >= 220) {
+    return { fullSlotMs: 900_000, compactSlotMs: 600_000 };
+  }
+  if (pixelsPerHour >= 120) {
+    return { fullSlotMs: 1_200_000, compactSlotMs: 600_000 };
+  }
+  if (pixelsPerHour >= 40) {
+    return { fullSlotMs: 3_600_000, compactSlotMs: 3_600_000 };
+  }
+  return { fullSlotMs: 7_200_000, compactSlotMs: 10_800_000 };
 }
 
 export interface ExpandedSourceOccurrence {
@@ -1259,7 +1326,7 @@ export function expandSourceOccurrences(
  */
 export function expandTimelineGroupItems(
   items: ReadonlyArray<EventQueueTimelineItem>,
-  maxPerBucket = 250,
+  maxPerBucket = 1000,
 ): ReadonlyArray<EventQueueTimelineItem> {
   const expanded: Array<EventQueueTimelineItem> = [];
   for (const item of items) {
@@ -1284,8 +1351,9 @@ export function expandTimelineGroupItems(
 }
 
 /**
- * Builds local-clock left-ruler ticks across `[windowStartMs, windowEndMs]` using calendar wall-clock
- * stepping for hourly+ grids so DST transitions never drift midnight day boundaries.
+ * Builds local-clock left-ruler ticks across `[windowStartMs, windowEndMs]`.
+ * Grids <= 60m step in real elapsed time (preserving repeated fall-back hours);
+ * multi-hour grids step in local calendar hours so DST never drifts midnight.
  */
 export function buildTimelineRulerTicks(
   timelineStartMs: number,
@@ -1305,16 +1373,23 @@ export function buildTimelineRulerTicks(
       day: "numeric",
     });
 
-  if (tickMinutes < 60) {
+  if (tickMinutes <= 60) {
     const stepMs = Math.max(15, tickMinutes) * 60_000;
     const firstTick = new Date(clampedStartMs);
     firstTick.setSeconds(0, 0);
     const mins = firstTick.getMinutes();
-    const rem = mins % tickMinutes;
-    if (rem !== 0) firstTick.setMinutes(mins + (tickMinutes - rem));
+    if (tickMinutes === 60) {
+      if (mins > 0) {
+        firstTick.setMinutes(0);
+        firstTick.setTime(firstTick.getTime() + 3_600_000);
+      }
+    } else {
+      const rem = mins % tickMinutes;
+      if (rem !== 0) firstTick.setMinutes(mins + (tickMinutes - rem));
+    }
 
     let cursorMs = firstTick.getTime();
-    while (cursorMs <= windowEndMs && ticks.length < 400) {
+    while (cursorMs <= windowEndMs && ticks.length < 2000) {
       const d = new Date(cursorMs);
       const isHourBoundary = d.getMinutes() === 0;
       const isMidnight = isHourBoundary && d.getHours() === 0;
@@ -1331,7 +1406,17 @@ export function buildTimelineRulerTicks(
         isMajor: isHourBoundary,
         dayLabel: isMidnight ? formatDayLabel(d) : null,
       });
-      cursorMs += stepMs;
+      const nextMs = cursorMs + stepMs;
+      if (tickMinutes === 60) {
+        const nextDate = new Date(nextMs);
+        if (nextDate.getMinutes() !== 0) {
+          nextDate.setMinutes(0, 0, 0);
+          if (nextDate.getTime() <= cursorMs) nextDate.setHours(nextDate.getHours() + 1);
+          cursorMs = nextDate.getTime();
+          continue;
+        }
+      }
+      cursorMs = nextMs;
     }
     return ticks;
   }
@@ -1352,7 +1437,7 @@ export function buildTimelineRulerTicks(
   let hour = firstTick.getHours();
   let lastEmittedMs = -Infinity;
 
-  while (ticks.length < 400) {
+  while (ticks.length < 2000) {
     const d = new Date(year, month, day, hour, 0, 0, 0);
     const ts = d.getTime();
     if (ts > windowEndMs) break;
@@ -1400,57 +1485,106 @@ export type PlacedTimelineRow =
     };
 
 /**
- * Anchors every event and heartbeat strip at its true ruler timestamp without pushing later
- * events off their timestamps. Collisions use rendered row geometry so no row is hidden.
+ * Places events onto deterministic epoch-aligned time slots so cross-source stacks stay
+ * invariant across scroll windows and colliding compact strips merge into full-card stacks.
  */
 export function layoutTimelineItems(
   items: ReadonlyArray<EventQueueTimelineItem>,
   timelineStartMs: number,
   pixelsPerHour: number,
+  minTopTimestampMs = timelineStartMs,
 ): ReadonlyArray<PlacedTimelineRow> {
   const sorted = [...items].toSorted((a, b) => a.fireAtMs - b.fireAtMs);
   const compactItems = sorted.filter((item) => item.compact);
   const fullItems = sorted.filter((item) => !item.compact);
   const rows: Array<PlacedTimelineRow> = [];
 
-  const toTopPx = (fireAtMs: number) =>
-    TIMELINE_TOP_PADDING_PX +
-    Math.round(
-      ((Math.max(timelineStartMs, fireAtMs) - timelineStartMs) / 3_600_000) * pixelsPerHour,
-    );
+  const clampMs = Math.max(timelineStartMs, minTopTimestampMs);
+  const { fullSlotMs, compactSlotMs } = timelineSlotDurationsMs(pixelsPerHour);
 
-  // 1. Place non-compact events strictly at their true ruler timestamp, grouping collisions.
-  const fullGroups: Array<{ topPx: number; items: Array<EventQueueTimelineItem> }> = [];
-  let fullIdx = 0;
-  while (fullIdx < fullItems.length) {
-    const lead = fullItems[fullIdx]!;
-    const leadTop = toTopPx(lead.fireAtMs);
-    const group: Array<EventQueueTimelineItem> = [lead];
-    let nextIdx = fullIdx + 1;
-    while (nextIdx < fullItems.length) {
-      const candidate = fullItems[nextIdx]!;
-      if (toTopPx(candidate.fireAtMs) - leadTop >= TIMELINE_FULL_ROW_HEIGHT_PX) break;
-      group.push(candidate);
-      nextIdx += 1;
+  const toTopPx = (ts: number) =>
+    TIMELINE_TOP_PADDING_PX +
+    Math.round(((Math.max(clampMs, ts) - timelineStartMs) / 3_600_000) * pixelsPerHour);
+
+  const firstFullSlot = Math.floor(clampMs / fullSlotMs);
+  const firstFullTop = toTopPx(clampMs);
+  const mergeSecondFullSlot =
+    toTopPx((firstFullSlot + 1) * fullSlotMs) - firstFullTop < TIMELINE_FULL_ROW_HEIGHT_PX;
+
+  const fullSlotMap = new Map<
+    number,
+    {
+      readonly slotIdx: number;
+      readonly topPx: number;
+      readonly items: Array<EventQueueTimelineItem>;
     }
-    fullGroups.push({ topPx: leadTop, items: group });
-    fullIdx = nextIdx;
+  >();
+  for (const item of fullItems) {
+    const effectiveMs = Math.max(clampMs, item.fireAtMs);
+    let slotIdx = Math.floor(effectiveMs / fullSlotMs);
+    if (mergeSecondFullSlot && slotIdx === firstFullSlot + 1) {
+      slotIdx = firstFullSlot;
+    }
+    const existing = fullSlotMap.get(slotIdx);
+    if (existing) {
+      existing.items.push(item);
+    } else {
+      fullSlotMap.set(slotIdx, {
+        slotIdx,
+        topPx: slotIdx === firstFullSlot ? firstFullTop : toTopPx(slotIdx * fullSlotMs),
+        items: [item],
+      });
+    }
+  }
+  const fullGroups = [...fullSlotMap.values()].toSorted((a, b) => a.topPx - b.topPx);
+
+  const firstCompactSlot = Math.floor(clampMs / compactSlotMs);
+  const firstCompactTop = toTopPx(clampMs);
+  const mergeSecondCompactSlot =
+    toTopPx((firstCompactSlot + 1) * compactSlotMs) - firstCompactTop <
+    TIMELINE_COMPACT_ROW_HEIGHT_PX;
+
+  const compactSlotMap = new Map<
+    number,
+    {
+      readonly slotIdx: number;
+      readonly topPx: number;
+      readonly items: Array<EventQueueTimelineItem>;
+    }
+  >();
+  for (const item of compactItems) {
+    const effectiveMs = Math.max(clampMs, item.fireAtMs);
+    let slotIdx = Math.floor(effectiveMs / compactSlotMs);
+    if (mergeSecondCompactSlot && slotIdx === firstCompactSlot + 1) {
+      slotIdx = firstCompactSlot;
+    }
+    const existing = compactSlotMap.get(slotIdx);
+    if (existing) {
+      existing.items.push(item);
+    } else {
+      compactSlotMap.set(slotIdx, {
+        slotIdx,
+        topPx: slotIdx === firstCompactSlot ? firstCompactTop : toTopPx(slotIdx * compactSlotMs),
+        items: [item],
+      });
+    }
   }
 
-  // 2. Attach any compact heartbeat whose rendered vertical span overlaps a full card's span
-  // into that card's stack so no heartbeat is ever hidden behind a full-width card.
-  const freeCompactItems: Array<EventQueueTimelineItem> = [];
-  for (const compactItem of compactItems) {
-    const compactTop = toTopPx(compactItem.fireAtMs);
+  for (const cluster of [...compactSlotMap.values()].toSorted((a, b) => a.topPx - b.topPx)) {
     const overlappingFull = fullGroups.find(
       (group) =>
-        compactTop < group.topPx + TIMELINE_FULL_ROW_HEIGHT_PX &&
-        group.topPx < compactTop + TIMELINE_COMPACT_ROW_HEIGHT_PX,
+        cluster.topPx < group.topPx + TIMELINE_FULL_ROW_HEIGHT_PX &&
+        group.topPx < cluster.topPx + TIMELINE_COMPACT_ROW_HEIGHT_PX,
     );
     if (overlappingFull) {
-      overlappingFull.items.push(compactItem);
+      overlappingFull.items.push(...cluster.items);
     } else {
-      freeCompactItems.push(compactItem);
+      rows.push({
+        kind: "compact_cluster",
+        key: `cluster:${cluster.slotIdx}:${cluster.items.length}`,
+        topPx: cluster.topPx,
+        items: cluster.items,
+      });
     }
   }
 
@@ -1466,34 +1600,11 @@ export function layoutTimelineItems(
     } else {
       rows.push({
         kind: "event_group",
-        key: `group:${group.items[0]!.id}:${group.items.length}`,
+        key: `group:${group.slotIdx}:${group.items.length}`,
         topPx: group.topPx,
         items: group.items,
       });
     }
-  }
-
-  // 3. Place remaining non-overlapping compact heartbeats strictly at their true ruler timestamp.
-  const compactWindowPx = pixelsPerHour < 40 ? 96 : pixelsPerHour < 120 ? 58 : 30;
-  let compactIdx = 0;
-  while (compactIdx < freeCompactItems.length) {
-    const lead = freeCompactItems[compactIdx]!;
-    const leadTop = toTopPx(lead.fireAtMs);
-    const cluster: Array<EventQueueTimelineItem> = [lead];
-    let nextIdx = compactIdx + 1;
-    while (nextIdx < freeCompactItems.length) {
-      const candidate = freeCompactItems[nextIdx]!;
-      if (toTopPx(candidate.fireAtMs) - leadTop >= compactWindowPx) break;
-      cluster.push(candidate);
-      nextIdx += 1;
-    }
-    rows.push({
-      kind: "compact_cluster",
-      key: `cluster:${lead.id}:${cluster.length}`,
-      topPx: leadTop,
-      items: cluster,
-    });
-    compactIdx = nextIdx;
   }
 
   return rows.toSorted((a, b) => a.topPx - b.topPx);

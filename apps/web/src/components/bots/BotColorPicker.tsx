@@ -39,6 +39,7 @@ function BotHsvPickerPanel({
   const [hsv, setHsv] = useState<HsvColor>(() => hexToHsv(hexValue));
   const [hexDraft, setHexDraft] = useState(hexValue);
   const [syncedHex, setSyncedHex] = useState(hexValue);
+  const [focusedAxis, setFocusedAxis] = useState<"h" | "s" | "v" | null>(null);
   const currentHex = hsvToHex(hsv.h, hsv.s, hsv.v);
 
   if (syncedHex !== hexValue) {
@@ -106,6 +107,8 @@ function BotHsvPickerPanel({
           step={1}
           aria-label={gt("Saturation")}
           value={Math.round(hsv.s * 100)}
+          onFocus={() => setFocusedAxis("s")}
+          onBlur={() => setFocusedAxis((prev) => (prev === "s" ? null : prev))}
           onChange={(event) =>
             commitHsv({ ...hsv, s: clamp01(Number(event.currentTarget.value) / 100) })
           }
@@ -118,6 +121,8 @@ function BotHsvPickerPanel({
           step={1}
           aria-label={gt("Brightness")}
           value={Math.round(hsv.v * 100)}
+          onFocus={() => setFocusedAxis("v")}
+          onBlur={() => setFocusedAxis((prev) => (prev === "v" ? null : prev))}
           onChange={(event) =>
             commitHsv({ ...hsv, v: clamp01(Number(event.currentTarget.value) / 100) })
           }
@@ -134,14 +139,40 @@ function BotHsvPickerPanel({
           step={1}
           aria-label={gt("Hue")}
           value={Math.round(hsv.h)}
+          onFocus={() => setFocusedAxis("h")}
+          onBlur={() => setFocusedAxis((prev) => (prev === "h" ? null : prev))}
           onChange={(event) => commitHsv({ ...hsv, h: Number(event.currentTarget.value) })}
           style={{ background: HUE_GRADIENT }}
           className="h-3 w-full cursor-pointer appearance-none rounded-full border border-border/50 accent-white"
         />
         <div className="flex items-center justify-between font-mono text-3xs text-muted-foreground tabular-nums">
-          <span>H {Math.round(hsv.h)}°</span>
-          <span>S {Math.round(hsv.s * 100)}%</span>
-          <span>V {Math.round(hsv.v * 100)}%</span>
+          <span
+            className={cn(
+              "rounded px-1 transition-colors",
+              focusedAxis === "h" &&
+                "bg-primary/15 font-semibold text-foreground ring-1 ring-ring ring-inset",
+            )}
+          >
+            H {Math.round(hsv.h)}°
+          </span>
+          <span
+            className={cn(
+              "rounded px-1 transition-colors",
+              focusedAxis === "s" &&
+                "bg-primary/15 font-semibold text-foreground ring-1 ring-ring ring-inset",
+            )}
+          >
+            S {Math.round(hsv.s * 100)}%
+          </span>
+          <span
+            className={cn(
+              "rounded px-1 transition-colors",
+              focusedAxis === "v" &&
+                "bg-primary/15 font-semibold text-foreground ring-1 ring-ring ring-inset",
+            )}
+          >
+            V {Math.round(hsv.v * 100)}%
+          </span>
         </div>
       </div>
 

@@ -45,6 +45,7 @@ import {
   matchesEventQueueScope,
   parseEventQueueFilterDsl,
   parseNowMinuteMs,
+  planTimelineZoomStep,
   resolveBotAccentHex,
   resolveBotPresenceStatus,
   selectNextMissingTraceMessageIds,
@@ -723,7 +724,36 @@ describe("bots.logic", () => {
     const centerAt1d = computeTimelineCenterTimeMs(scrollAt1d, 600, bufferedStartMs, 28);
     expect(Math.abs(centerAt1d - centerAt15m)).toBeLessThan(3 * 60_000);
 
-    // Local wall-clock ruler ticks land on exact 00:00 midnight even across DST transition weeks
+    // Batched wheel burst before commit reuses the first captured anchor against the rendered scale
+    const initialZoomState = {
+      renderedPixelsPerHour: 180,
+      targetZoomIndex: 2,
+      pendingAnchorMs: null,
+    };
+    const burstScrollTop = TIMELINE_PAST_BUFFER_HOURS * 180 + 180; // ~2.6h after Now at 1h zoom
+    const burstStep1 = planTimelineZoomStep(
+      initialZoomState,
+      3,
+      burstScrollTop,
+      600,
+      bufferedStartMs,
+      nowMs,
+    );
+    expect(burstStep1).not.toBeNull();
+    const burstStep2 = planTimelineZoomStep(
+      burstStep1!.nextState,
+      4,
+      burstScrollTop,
+      600,
+      bufferedStartMs,
+      nowMs,
+    );
+    expect(burstStep2).not.toBeNull();
+    expect(burstStep2!.nextState.pendingAnchorMs).toBe(burstStep1!.nextState.pendingAnchorMs);
+    expect(burstStep2!.nextZoom.id).toBe("1d");
+
+    // Local wall-clock ruler ticks land on exact 00:00 midnight across spring DST AND keep
+    // both repeated 01:00 hours on 1h zoom across fall-back DST
     const springStart = Date.parse("2026-03-07T06:00:00.000Z");
     const springEnd = Date.parse("2026-03-10T06:00:00.000Z");
     const spring4hTicks = buildTimelineRulerTicks(springStart, springStart, springEnd, 64, 240);
@@ -734,38 +764,99 @@ describe("bots.logic", () => {
       expect(local.getHours()).toBe(0);
       expect(local.getMinutes()).toBe(0);
     }
+    const fallStart = Date.parse("2026-11-01T04:00:00.000Z");
+    const fallEnd = Date.parse("2026-11-01T08:00:00.000Z");
+    const fall1hTicks = buildTimelineRulerTicks(fallStart, fallStart, fallEnd, 180, 60);
+    expect(fall1hTicks.map((t) => t.timestampMs)).toEqual([
+      Date.parse("2026-11-01T04:00:00.000Z"),
+      Date.parse("2026-11-01T05:00:00.000Z"),
+      Date.parse("2026-11-01T06:00:00.000Z"),
+      Date.parse("2026-11-01T07:00:00.000Z"),
+      Date.parse("2026-11-01T08:00:00.000Z"),
+    ]);
 
-    // Compact heartbeat 22px above a full card (inside 24px pill height) merges into the stack;
-    // one 32px above stays cleanly separate.
-    const fullAt100 = {
+    // Epoch-aligned cross-source stacking stays identical across shifted scroll windows
+    const staggeredBase = Date.parse("2026-11-29T03:00:00.000Z");
+    const staggeredItems: Array<EventQueueTimelineItem> = [];
+    for (let i = 0; i < 6; i += 1) {
+      const tsA = staggeredBase + i * 10 * 60_000;
+      const tsB = tsA + 5 * 60_000;
+      staggeredItems.push(
+        { ...items[2]!, id: `a:${i}`, fireAtMs: tsA, fireAtIso: new Date(tsA).toISOString() },
+        { ...items[2]!, id: `b:${i}`, fireAtMs: tsB, fireAtIso: new Date(tsB).toISOString() },
+      );
+    }
+    const stackWinA = layoutTimelineItems(staggeredItems, staggeredBase, 440);
+    const stackWinB = layoutTimelineItems(
+      staggeredItems.filter((it) => it.fireAtMs >= staggeredBase + 5 * 60_000),
+      staggeredBase,
+      440,
+    );
+    const midWindowStart = staggeredBase + 15 * 60_000;
+    const rowsA = stackWinA.filter((row) =>
+      row.kind === "event"
+        ? row.item.fireAtMs >= midWindowStart
+        : row.items.every((it) => it.fireAtMs >= midWindowStart),
+    );
+    const rowsB = stackWinB.filter((row) =>
+      row.kind === "event"
+        ? row.item.fireAtMs >= midWindowStart
+        : row.items.every((it) => it.fireAtMs >= midWindowStart),
+    );
+    expect(rowsA.length).toBeGreaterThan(2);
+    expect(rowsA).toEqual(rowsB);
+
+    // Compact heartbeat overlapping a full card's rendered slot merges into the full card's stack;
+    // one cleanly outside stays separate.
+    const fullAtHour = {
       ...items[2]!,
       id: "col:full",
-      fireAtMs: nowMs + 60 * 60_000, // 180px at 1h zoom
+      fireAtMs: nowMs + 60 * 60_000, // 13:00 slot (top 180px at 1h zoom)
       fireAtIso: new Date(nowMs + 60 * 60_000).toISOString(),
     };
-    const hb22Above = {
+    const hbOverlapping = {
       ...items[1]!,
-      id: "col:hb-22",
-      fireAtMs: nowMs + Math.round((158 / 180) * 3_600_000), // 22px before full card
-      fireAtIso: new Date(nowMs + Math.round((158 / 180) * 3_600_000)).toISOString(),
+      id: "col:hb-in",
+      fireAtMs: nowMs + 72 * 60_000, // 13:10 compact slot (top 210px, inside [180, 232))
+      fireAtIso: new Date(nowMs + 72 * 60_000).toISOString(),
     };
-    const hb32Above = {
+    const hbSeparate = {
       ...items[1]!,
-      id: "col:hb-32",
-      fireAtMs: nowMs + Math.round((148 / 180) * 3_600_000), // 32px before full card
-      fireAtIso: new Date(nowMs + Math.round((148 / 180) * 3_600_000)).toISOString(),
+      id: "col:hb-out",
+      fireAtMs: nowMs + 50 * 60_000, // 12:50 compact slot (top 150px, [150, 178) < 180)
+      fireAtIso: new Date(nowMs + 50 * 60_000).toISOString(),
     };
-    const placedCollisions = layoutTimelineItems([fullAt100, hb22Above, hb32Above], nowMs, 180);
+    const placedCollisions = layoutTimelineItems(
+      [fullAtHour, hbOverlapping, hbSeparate],
+      nowMs,
+      180,
+    );
     expect(placedCollisions).toHaveLength(2);
     const groupedRow = placedCollisions.find((r) => r.kind === "event_group");
     const freeRow = placedCollisions.find((r) => r.kind === "compact_cluster");
     expect(groupedRow?.kind).toBe("event_group");
     if (groupedRow?.kind === "event_group") {
-      expect(groupedRow.items.map((e) => e.id)).toEqual(["col:hb-22", "col:full"]);
+      expect(groupedRow.items.map((e) => e.id)).toEqual(["col:full", "col:hb-in"]);
     }
     expect(freeRow?.kind).toBe("compact_cluster");
     if (freeRow?.kind === "compact_cluster") {
-      expect(freeRow.items.map((e) => e.id)).toEqual(["col:hb-32"]);
+      expect(freeRow.items.map((e) => e.id)).toEqual(["col:hb-out"]);
+    }
+
+    // Overdue item preserves its original fireAtMs while placing at minTopTimestampMs (nowMs)
+    const overdueItem = {
+      ...items[2]!,
+      id: "overdue:1",
+      fireAtMs: nowMs - 3 * 3_600_000,
+      fireAtIso: new Date(nowMs - 3 * 3_600_000).toISOString(),
+    };
+    const placedOverdue = layoutTimelineItems([overdueItem], bufferedStartMs, 180, nowMs);
+    expect(placedOverdue).toHaveLength(1);
+    expect(placedOverdue[0]!.topPx).toBe(
+      TIMELINE_TOP_PADDING_PX + TIMELINE_PAST_BUFFER_HOURS * 180,
+    );
+    if (placedOverdue[0]!.kind === "event") {
+      expect(placedOverdue[0]!.item.fireAtMs).toBe(overdueItem.fireAtMs);
     }
 
     // 10 simultaneous non-compact events + 1 coincident compact heartbeat merge into ONE anchored stack
@@ -868,7 +959,7 @@ describe("bots.logic", () => {
         { projectName: "t3code", isRunning: true, isWaiting: false },
         { projectName: "QStack", isRunning: false, isWaiting: true },
       ]),
-    ).toBe("Working on t3code and 2 more");
+    ).toBe("Waiting on QStack and 2 more");
 
     expect(formatRelativeFutureTime(nowMs - 5_000, nowMs)).toBe("Due now");
     expect(formatRelativeFutureTime(nowMs + 5 * 60_000, nowMs)).toBe("in 5m");
