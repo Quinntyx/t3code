@@ -1,4 +1,10 @@
-import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  BotIcon,
+  ChartNoAxesColumnIcon,
+  SettingsIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
@@ -109,7 +115,7 @@ export function SidebarBrandWidthProbe({
   onWidthChange,
 }: {
   isElectron: boolean;
-  /** Room for the search row's four buttons when a theme moves them beside the brand. */
+  /** Room for the search row's three buttons when a theme moves them beside the brand. */
   reserveActions?: boolean;
   onWidthChange: (width: number) => void;
 }) {
@@ -128,7 +134,7 @@ export function SidebarBrandWidthProbe({
       <div className="ml-[var(--workspace-titlebar-content-left)] flex gap-1">
         <SidebarBrandMark onBackdrop={false} />
         {isElectron ? <div className="w-[calc(2*var(--workspace-titlebar-control-size))]" /> : null}
-        {reserveActions ? <div className="ml-1 w-28" /> : null}
+        {reserveActions ? <div className="ml-1 w-21" /> : null}
       </div>
     </div>
   );
@@ -273,6 +279,11 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu({ settled }: { settl
     void navigate({ to: "/usage" });
   };
 
+  const handleBotsClick = () => {
+    closeMobileSidebar();
+    void navigate({ to: "/bots" });
+  };
+
   const handleBackClick = () => {
     closeMobileSidebar();
     void navigateToMainApp();
@@ -310,6 +321,11 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu({ settled }: { settl
               onClick={handleIssuesClick}
             />
           ) : null}
+          <SidebarUtilityItem
+            icon={<BotIcon />}
+            label={gt("Bots", { $context: "sidebar link to the bots view" })}
+            onClick={handleBotsClick}
+          />
           <SidebarUtilityItem
             icon={<ChartNoAxesColumnIcon />}
             label={gt("Usage")}

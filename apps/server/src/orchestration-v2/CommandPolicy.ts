@@ -4,12 +4,13 @@ import {
   type OrchestrationV2Command,
   OrchestrationV2ProviderCapabilities,
   type OrchestrationV2GoalCommand,
-  type OrchestrationV2GoalStatus,
+  type OrchestrationV2ProviderGoalStatus,
   type OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -87,7 +88,7 @@ export function isNativeMaintenanceCommand(message: {
  */
 export function goalCommandStopsActiveRun(
   command: OrchestrationV2GoalCommand,
-  goalStatus: OrchestrationV2GoalStatus | null,
+  goalStatus: OrchestrationV2ProviderGoalStatus | null,
 ): boolean {
   switch (command.type) {
     case "set":
@@ -101,6 +102,25 @@ export function goalCommandStopsActiveRun(
   }
 }
 
+export function resolveMessageDispatch(
+  projection: OrchestrationV2ThreadProjection,
+  message: Pick<
+    Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+    "dispatchMode" | "deliveryIntent" | "text" | "attachments"
+  >,
+): MessageDispatchMode {
+  const mode = resolveMessageDispatchIntent(
+    projection,
+    message.dispatchMode,
+    message.deliveryIntent,
+  );
+  // A provider runs a steered command in place of the turn's task, so commands wait.
+  return mode.type === "steer_active" && isSlashCommand(message)
+    ? { type: "queue_after_active" }
+    : mode;
+}
+
+/** How a message joins active work when it is free to steer. */
 export function resolveMessageDispatchIntent(
   projection: OrchestrationV2ThreadProjection,
   requestedMode: MessageDispatchMode,

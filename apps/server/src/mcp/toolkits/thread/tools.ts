@@ -23,7 +23,7 @@ import {
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
-import { Tool, Toolkit } from "effect/ai";
+import { McpSchema, Tool, Toolkit } from "effect/ai";
 
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskService.ts";
@@ -146,18 +146,6 @@ const PendingRequestTool = Tool.make("t3_pending_request", {
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
 
-const GoalTool = Tool.make("t3_goal", {
-  ...commandTool,
-  description:
-    "Report a thread's goal outcome. The review that runs after each goal turn marks it `complete` when the goal is met; the agent working on the goal marks it `blocked` when it cannot finish. The agent working on a goal cannot mark it complete.",
-  parameters: Schema.Struct({
-    environmentId: OrchestratorMcpEnvironmentTarget,
-    threadId: Schema.optional(ThreadId),
-    action: Schema.Literals(["complete", "blocked"]),
-  }),
-  success: OrchestrationV2DispatchCommandResult,
-});
-
 const threadConfiguration = Schema.Struct({
   threadId: ThreadId,
   modelSelection: ModelSelection,
@@ -240,32 +228,26 @@ const ScheduledTaskRunTool = Tool.make("run_scheduled_task_now", {
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
 
-const NotifyVoiceTool = Tool.make("notify_voice", {
+const SubmitOutputTool = Tool.make("t3_submit_output", {
+  ...commandTool,
   description:
-    "Record a visible notification in this thread for client-side Voice assistants. Recording does not mean anyone heard it. Use interrupt for urgent decisions, when_idle for normal updates, silent for background context.",
-  parameters: Schema.Struct({
-    message: TrimmedNonEmptyString.check(Schema.isMaxLength(16000)),
-    urgency: Schema.Literals(["interrupt", "when_idle", "silent"]),
-  }),
-  success: Schema.Struct({ recorded: Schema.Literal(true) }),
-  failure: OrchestratorMcpFailure,
-  dependencies: [
-    ThreadManagementService.ThreadManagementService,
-    McpInvocationContext.McpInvocationContext,
-    SecureRandom.SecureRandom,
-  ],
+    "Return this turn's result as data, when the message asked for one. `json`: JSON text matching the schema it gave. A rejection says what did not fit; fix it and call again.",
+  // Stored on the run, which every client of the thread holds.
+  parameters: Schema.Struct({ json: Schema.String.check(Schema.isMaxLength(200000)) }),
+  success: Schema.Struct({ runId: RunId }),
 })
+  // It writes only the caller's own run, so a read-only or plan-mode agent can still answer.
+  .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
-  .annotate(Tool.OpenWorld, false);
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 export const ThreadToolkit = Toolkit.make(
-  NotifyVoiceTool,
   ScheduledTaskRunTool,
-  GoalTool,
   ThreadSearchTool,
   ThreadConfigureTool,
   ThreadTransferTool,
   ThreadOrganizeTool,
   PendingRequestTool,
   QueueTool,
+  SubmitOutputTool,
 );

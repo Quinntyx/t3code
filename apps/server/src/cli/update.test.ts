@@ -36,18 +36,33 @@ import {
 } from "./update.ts";
 
 // lsof listing one process, so prune sees a process list in which no runtime is running.
+const notPacmanResult = {
+  stdout: "",
+  stderr: "",
+  code: ChildProcessSpawner.ExitCode(1),
+  timedOut: false,
+  stdoutTruncated: false,
+  stderrTruncated: false,
+  stdoutInvalidUtf8: false,
+  stderrInvalidUtf8: false,
+} as const;
+
 const unrelatedLsof = ProcessRunner.ProcessRunner.of({
-  run: () =>
-    Effect.succeed({
-      stdout: "p1\nftxt\nn/usr/bin/true\n",
-      stderr: "",
-      code: ChildProcessSpawner.ExitCode(0),
-      timedOut: false,
-      stdoutTruncated: false,
-      stderrTruncated: false,
-      stdoutInvalidUtf8: false,
-      stderrInvalidUtf8: false,
-    }),
+  run: (input) =>
+    Effect.succeed(
+      input.command === "pacman"
+        ? notPacmanResult
+        : {
+            stdout: "p1\nftxt\nn/usr/bin/true\n",
+            stderr: "",
+            code: ChildProcessSpawner.ExitCode(0),
+            timedOut: false,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            stdoutInvalidUtf8: false,
+            stderrInvalidUtf8: false,
+          },
+    ),
 });
 
 afterEach(() => vi.restoreAllMocks());
@@ -149,7 +164,15 @@ it.layer(NodeServices.layer)("t3 update under a managed policy", (it) => {
           }),
           // Refusals happen before the update touches the network, the service, or a process.
           Layer.mock(BootService.BootService, {}),
-          Layer.mock(ProcessRunner.ProcessRunner, {}),
+          Layer.succeed(
+            ProcessRunner.ProcessRunner,
+            ProcessRunner.ProcessRunner.of({
+              run: (input) =>
+                input.command === "pacman"
+                  ? Effect.succeed(notPacmanResult)
+                  : Effect.die(`unexpected process: ${input.command}`),
+            }),
+          ),
           Layer.succeed(HttpClient.HttpClient, httpClient),
         ),
       ),
@@ -227,6 +250,32 @@ it.layer(NodeServices.layer)("t3 update launcher", (it) => {
       // Replaced, not written through.
       assert.equal(yield* fs.readFileString(oldExe), "");
     }).pipe(Effect.scoped, Effect.provideService(HostProcess.Platform, "linux")),
+  );
+
+  it.effect("repoints a recorded Windows launcher outside PATH", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const baseDir = path.join(root, "home");
+      const runtimeDir = path.join(baseDir, "runtime");
+      const launcher = path.join(root, "custom bin", "t3.cmd");
+      const launchedAs = path.join(runtimeDir, "versions", "1.0.0", "t3.exe");
+      const targetEntryPath = path.join(runtimeDir, "versions", "2.0.0", "t3.exe");
+      yield* fs.makeDirectory(runtimeDir, { recursive: true });
+      yield* fs.makeDirectory(path.dirname(launcher), { recursive: true });
+      yield* fs.writeFileString(launcher, `@echo off\r\n"${launchedAs}" %*`);
+      yield* fs.writeFileString(path.join(runtimeDir, "launchers"), `${launcher}\r\n`);
+
+      const repointed = yield* repointLauncher({ launchedAs, baseDir, targetEntryPath });
+
+      assert.equal(Option.getOrUndefined(repointed), launcher);
+      assert.equal(yield* fs.readFileString(launcher), `@echo off\r\n"${targetEntryPath}" %*`);
+    }).pipe(
+      Effect.scoped,
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provideService(HostProcess.Environment, { PATH: "" }),
+    ),
   );
 
   it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(

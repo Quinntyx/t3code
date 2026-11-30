@@ -58,6 +58,9 @@ const AuthFile = Schema.Struct({
   ),
 });
 const AuthFiles = Schema.Struct({ files: Schema.Array(AuthFile) });
+const AuthFileModels = Schema.Struct({
+  models: Schema.Array(Schema.Struct({ id: Schema.String })),
+});
 const ApiResponse = Schema.Struct({ status_code: Schema.Number, body: Schema.String });
 const CodexWindow = Schema.Struct({
   used_percent: Schema.Number,
@@ -167,6 +170,7 @@ const decodeAuthFiles = Schema.decodeUnknownEffect(AuthFiles);
 const decodeHubProviders = Schema.decodeUnknownEffect(HubProviders);
 const decodeHubUsage = Schema.decodeUnknownEffect(HubUsage);
 const decodeHubModels = Schema.decodeUnknownEffect(HubModels);
+const decodeAuthFileModels = Schema.decodeUnknownEffect(AuthFileModels);
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeApiResponse = Schema.decodeUnknownEffect(ApiResponse);
 const decodeCreditList = Schema.decodeUnknownEffect(Schema.fromJsonString(CreditList));
@@ -612,6 +616,20 @@ export const makeCliproxyApi = Effect.gen(function* () {
     return (yield* decodeAuthFiles(response)).files;
   });
 
+  // Older hubs lack this endpoint; the account then counts for every model of its driver.
+  const routedModels = Effect.fn("CliproxyApi.routedModels")(function* (
+    hub: CliproxyHub,
+    account: AuthFile,
+  ) {
+    const response = yield* management(
+      hub,
+      `auth-files/models?name=${encodeURIComponent(account.id)}`,
+    );
+    return (yield* decodeAuthFileModels(response)).models.flatMap(({ id }) =>
+      id.trim() ? [id.trim()] : [],
+    );
+  });
+
   const apiCall = Effect.fn("CliproxyApi.apiCall")(function* (
     hub: CliproxyHub,
     account: AuthFile,
@@ -645,21 +663,31 @@ export const makeCliproxyApi = Effect.gen(function* () {
       apiCall(hub, account, provider.header(account, platform, architecture), url, data);
     const reading = yield* provider.read({ account, call, checkedAt }).pipe(
       Effect.provideService(Digest.Digest, digest),
-      Effect.orElseSucceed(() => ({
-        ...listedIdentity(account),
-        usageLimits: makeUnavailableUsageLimits({
-          checkedAt,
-          reason: "probeFailed",
-          message: "The hub could not read this account's usage.",
+      Effect.catch((error) =>
+        Effect.succeed({
+          ...listedIdentity(account),
+          usageLimits: makeUnavailableUsageLimits({
+            checkedAt,
+            reason: "probeFailed",
+            // Source-error details are already credential-free (status codes only).
+            message: isUsageLimitSourceError(error)
+              ? error.detail
+              : "The hub could not read this account's usage.",
+          }),
         }),
-      })),
+      ),
     );
     return { id: account.id, driver: provider.driver, ...reading };
   });
 
+  const providerModelIds = (provider: HubManagementProvider): ReadonlyArray<string> => [
+    ...new Set((provider.model_ids ?? []).map((id) => id.trim()).filter(Boolean)),
+  ];
+
   const readNativeAccounts = Effect.fn("CliproxyApi.readNativeAccounts")(function* (
     hub: CliproxyHub,
     providers?: ReadonlySet<string>,
+    fallbackModelsByProvider?: ReadonlyMap<string, ReadonlyArray<string>>,
   ): Effect.fn.Return<ReadonlyArray<UsageLimitSourceAccount>, UsageLimitSourceError> {
     const accounts = yield* authFiles(hub).pipe(
       Effect.mapError((error) =>
@@ -668,16 +696,37 @@ export const makeCliproxyApi = Effect.gen(function* () {
           : new UsageLimitSourceError({ detail: "The hub could not list accounts." }),
       ),
     );
-    return yield* Effect.forEach(
-      accounts.flatMap((account) => {
-        if (account.disabled) return [];
-        if (providers !== undefined && !providers.has(account.provider)) return [];
-        const provider = HUB_PROVIDERS.get(account.provider);
-        return provider ? [{ account, provider }] : [];
-      }),
-      ({ account, provider }) => readAccount(hub, account, provider),
-      { concurrency: 4 },
+    const readable = accounts.flatMap((account) => {
+      if (account.disabled) return [];
+      if (providers !== undefined && !providers.has(account.provider)) return [];
+      const provider = HUB_PROVIDERS.get(account.provider);
+      return provider ? [{ account, provider }] : [];
+    });
+    // Model lists are optional, so their lookups run apart from the quota reads and stop at one
+    // short deadline; a slow lookup must not push a refresh past its budget.
+    const [readings, models] = yield* Effect.all(
+      [
+        Effect.forEach(readable, ({ account, provider }) => readAccount(hub, account, provider), {
+          concurrency: 4,
+        }),
+        Effect.forEach(
+          readable,
+          ({ account }) =>
+            routedModels(hub, account).pipe(
+              Effect.timeoutOption("2 seconds"),
+              Effect.orElseSucceed(() => Option.none()),
+            ),
+          { concurrency: "unbounded" },
+        ),
+      ],
+      { concurrency: 2 },
     );
+    return readings.map((reading, index) => {
+      const listed = models[index];
+      if (listed && Option.isSome(listed)) return { ...reading, models: listed.value };
+      const fallback = fallbackModelsByProvider?.get(readable[index]!.account.provider);
+      return fallback && fallback.length > 0 ? { ...reading, models: fallback } : reading;
+    });
   });
 
   const readProviderUsage = Effect.fn("CliproxyApi.readProviderUsage")(function* (
@@ -687,6 +736,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
     const now = DateTime.formatIso(yield* DateTime.now);
     const driver = hubProviderDriver(provider.id);
     const name = provider.name.trim() || provider.id;
+    const models = providerModelIds(provider);
     const usage = yield* managementRequest(
       hub,
       `v8/management/providers/${encodeURIComponent(provider.id)}/usage`,
@@ -697,6 +747,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
           id: provider.id,
           driver,
           label: name,
+          ...(models.length > 0 ? { models } : {}),
           usageLimits: makeUnavailableUsageLimits({
             checkedAt: now,
             reason: "probeFailed",
@@ -718,6 +769,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
           driver,
           ...(email ? { email } : { label: label || name }),
           ...(plan ? { plan } : {}),
+          ...(models.length > 0 ? { models } : {}),
           usageLimits: hubAccountLimits(account, isoOrUndefined(account.checked_at) ?? now),
         },
       ];
@@ -755,13 +807,18 @@ export const makeCliproxyApi = Effect.gen(function* () {
       Effect.forEach(list, (provider) => readProviderUsage(hub, provider), {
         concurrency: 4,
       }).pipe(Effect.map((accounts) => accounts.flat()));
+    const nativeModels = new Map(
+      native.map((provider) => [provider.id, providerModelIds(provider)]),
+    );
     const [nativeAccounts, hubAccounts] = yield* Effect.all(
       [
         native.length === 0
           ? Effect.succeed([])
-          : readNativeAccounts(hub, new Set(native.map((provider) => provider.id))).pipe(
-              Effect.catch(() => readHubUsage(native)),
-            ),
+          : readNativeAccounts(
+              hub,
+              new Set(native.map((provider) => provider.id)),
+              nativeModels,
+            ).pipe(Effect.catch(() => readHubUsage(native))),
         readHubUsage(
           enabled.filter(
             (provider) => provider.usage_supported === true && !HUB_PROVIDERS.has(provider.id),

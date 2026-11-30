@@ -10,12 +10,12 @@ import {
 } from "effect/http";
 
 import { authenticateMediaRequest } from "../auth/http.ts";
-
 import { requestUrl } from "../requestUrl.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { buddyCatalogEntries, buddyClipPath } from "./BuddySourceService.ts";
 
 const CATALOG_ROUTE = "/api/buddies/catalog";
-const CLIP_ROUTE = "/api/buddies/clip/*";
+const CLIP_ROUTE = "/api/buddies/clip";
 
 const json = (body: unknown, status = 200) =>
   HttpServerResponse.text(JSON.stringify(body), {
@@ -25,7 +25,7 @@ const json = (body: unknown, status = 200) =>
   });
 
 const query = (url: URL) => ({
-  source: url.searchParams.get("source") ?? "",
+  folder: url.searchParams.get("folder") ?? "",
   buddy: url.searchParams.get("buddy") ?? "",
   file: url.searchParams.get("file") ?? "",
 });
@@ -35,14 +35,10 @@ const layerCatalogRoute = HttpRouter.add(
   CATALOG_ROUTE,
   Effect.gen(function* () {
     yield* authenticateMediaRequest(AuthOrchestrationReadScope);
-    const request = yield* HttpServerRequest.HttpServerRequest;
-    const url = requestUrl(request);
-    if (url._tag === "None") return json({ error: "Bad request." }, 400);
-    // Every configured source is pulled on load; `refresh` forces a re-clone.
-    const sources = url.value.searchParams.getAll("source").filter((entry) => entry.length > 0);
-    const refresh = url.value.searchParams.get("refresh") === "1";
-    const entries = yield* buddyCatalogEntries(sources, { refresh });
-    return json({ sources: entries });
+    const settingsService = yield* ServerSettings.ServerSettingsService;
+    const settings = yield* settingsService.getSettings;
+    const folders = yield* buddyCatalogEntries(settings.buddyFolders);
+    return json({ folders });
   }).pipe(
     Effect.catchTags({
       EnvironmentAuthInvalidError: HttpServerRespondable.toResponse,
@@ -60,11 +56,18 @@ const layerClipRoute = HttpRouter.add(
     const request = yield* HttpServerRequest.HttpServerRequest;
     const url = requestUrl(request);
     if (url._tag === "None") return HttpServerResponse.text("Bad Request", { status: 400 });
-    const { source, buddy, file } = query(url.value);
-    if (source.length === 0 || buddy.length === 0 || file.length === 0) {
+    const { folder, buddy, file } = query(url.value);
+    if (folder.length === 0 || buddy.length === 0 || file.length === 0) {
       return HttpServerResponse.text("Bad Request", { status: 400 });
     }
-    const filePath = yield* buddyClipPath({ repositoryUrl: source, buddyId: buddy, file });
+    const settingsService = yield* ServerSettings.ServerSettingsService;
+    const settings = yield* settingsService.getSettings;
+    const filePath = yield* buddyClipPath({
+      configuredFolders: settings.buddyFolders,
+      folderPath: folder,
+      buddyId: buddy,
+      file,
+    });
     if (filePath === null) return HttpServerResponse.text("Not Found", { status: 404 });
     const fs = yield* FileSystem.FileSystem;
     const bytes = yield* fs
@@ -73,8 +76,7 @@ const layerClipRoute = HttpRouter.add(
     if (bytes === null) return HttpServerResponse.text("Not Found", { status: 404 });
     return HttpServerResponse.uint8Array(bytes, {
       contentType: "video/webm",
-      // Clips are immutable for a given source commit; a short private cache is enough.
-      headers: { "cache-control": "private, max-age=3600", "x-content-type-options": "nosniff" },
+      headers: { "cache-control": "private, no-store", "x-content-type-options": "nosniff" },
     });
   }).pipe(
     Effect.catchTags({

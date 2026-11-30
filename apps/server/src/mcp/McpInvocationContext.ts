@@ -1,4 +1,5 @@
 import {
+  type AgentFeedbackMode,
   type AuthMcpClientAccess,
   type EnvironmentId,
   McpCapabilityUnavailableError,
@@ -33,6 +34,8 @@ export interface McpThreadCaller {
   readonly providerInstanceId: ProviderInstanceId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
+  /** A persistent Bot session thread; only these sessions expose bot-only tools. */
+  readonly botSession?: boolean;
 }
 
 export interface McpClientCaller {
@@ -156,6 +159,10 @@ export interface McpInvocationScope {
   readonly email?: boolean;
   readonly emailInbox?: boolean;
   readonly emailTagging?: boolean;
+  /** The Agent feedback mode here; `/mcp` reads it per request. Unset is off. */
+  readonly agentFeedback?: AgentFeedbackMode;
+  /** True while Labs → Workflows is on here; `/mcp` reads it per request. Unset is off. */
+  readonly workflows?: boolean;
   /**
    * The origin this `/mcp` request reached, e.g. a T3 Connect tunnel. Hosted clients cannot
    * see the URL they were configured with, so links they must fetch carry it. Unset in-process.
@@ -208,13 +215,25 @@ export const hiddenFromOutsideClients = (): boolean => {
   return scope === undefined || scope.thread !== undefined;
 };
 
-/** `hiddenFromOutsideClients`, and hidden from a thread whose provider cannot hold for background work. */
-export const hiddenWithoutBackgroundWait = (): boolean => {
+/** `McpSchema.EnabledWhen` for tools only a client outside a thread drives, such as the CLI. */
+export const hiddenFromThreads = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
-  return (
-    scope === undefined || (scope.thread !== undefined && scope.capabilities.has("background-wait"))
-  );
+  return scope?.thread === undefined;
+};
+
+/** `McpSchema.EnabledWhen` for tools only persistent Bot sessions see. */
+export const onlyInBotSessions = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.thread?.botSession === true;
+};
+
+/** `McpSchema.EnabledWhen` for thread-only tools hidden from persistent Bot sessions (e.g. `request_secret`). */
+export const hiddenFromOutsideClientsAndBotSessions = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope === undefined || (scope.thread !== undefined && scope.thread.botSession !== true);
 };
 
 /** `McpSchema.EnabledWhen` for tools that only serve links, hidden while the beta is off. */
@@ -224,11 +243,14 @@ export const hiddenWhileLinksOff = (): boolean => {
   return scope?.linkedEnvironments !== false;
 };
 
-/** `hiddenFromOutsideClients`, and hidden while agent email is off. */
+/** `hiddenFromOutsideClients`, and hidden while agent email is off or in persistent bot sessions. */
 export const hiddenWhileEmailOff = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
-  return scope === undefined || (scope.thread !== undefined && scope.email !== false);
+  return (
+    scope === undefined ||
+    (scope.thread !== undefined && scope.thread.botSession !== true && scope.email !== false)
+  );
 };
 
 export const hiddenWhileInboxOff = (): boolean => {
@@ -241,6 +263,20 @@ export const hiddenWhileEmailTaggingOff = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope?.thread !== undefined && scope.emailInbox === true && scope.emailTagging === true;
+};
+
+/** `McpSchema.EnabledWhen` for agent feedback tools, for every client including `t3 feedback`. */
+export const hiddenWhileFeedbackOff = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.agentFeedback !== undefined && scope.agentFeedback !== "off";
+};
+
+/** `McpSchema.EnabledWhen` for workflow event types: outside clients only, while Workflows is on. */
+export const hiddenUnlessWorkflowEvents = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope !== undefined && scope.thread === undefined && scope.workflows === true;
 };
 
 /** `McpSchema.EnabledWhen` for tools that act on the thread's forge, hidden where it has none. */

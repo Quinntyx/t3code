@@ -8,11 +8,7 @@ import {
 import { expect, it, vi } from "vite-plus/test";
 
 import { useDiffPanelStore } from "../../diffPanelStore";
-import {
-  selectThreadRightPanelState,
-  threadRightPanelView,
-  useRightPanelStore,
-} from "../../rightPanelStore";
+import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPanelStore";
 import { render } from "../../../test/render";
 import { useRightPanelActions } from "./useRightPanelActions";
 
@@ -20,13 +16,6 @@ vi.mock("../../state/use-atom-command", () => ({
   useAtomCommand: () => async () => ({ _tag: "Success" }),
 }));
 vi.mock("../../state/preview", () => ({ previewEnvironment: { open: {} } }));
-vi.mock("../../voice/controller", () => ({
-  activateVoice: () => {},
-  connectVoiceMicrophone: async () => {},
-  disconnectVoice: () => {},
-  muteVoice: () => {},
-  setVoiceOpen: () => {},
-}));
 vi.mock("../ChatOverlayHosts", () => ({ openDeviceSetupDialog: () => {} }));
 vi.mock("../../lib/terminalFocus", () => ({
   focusActivePanelTerminal: () => {},
@@ -58,13 +47,10 @@ const ref: ScopedThreadRef = {
 };
 
 function Harness() {
-  const diffOpen = useRightPanelStore(
-    (state) =>
-      threadRightPanelView(selectThreadRightPanelState(state.byThreadKey, ref), {
-        open: state.voiceOpen,
-        active: state.voiceActive,
-      }).activeSurfaceId === "diff",
-  );
+  const diffOpen = useRightPanelStore((state) => {
+    const panel = selectThreadRightPanelState(state.byThreadKey, ref);
+    return panel.isOpen && panel.activeSurfaceId === "diff";
+  });
   const { onOpenTurnDiffStable, onOpenToolDiffStable } = useRightPanelActions({
     activeThreadRef: ref,
     activeProject: null,
@@ -76,7 +62,7 @@ function Harness() {
     threadPanelPresentation: "inline",
     isServerThread: true,
     embedded: false,
-    isGitRepo: true,
+    diffAvailable: true,
     browserAvailable: false,
     canOperatePreview: false,
     diffOpen,
@@ -112,9 +98,6 @@ function Harness() {
 function reset() {
   useRightPanelStore.setState({
     byThreadKey: {},
-    voiceOpen: false,
-    voiceActive: false,
-    visibleThreadKey: null,
     userActionRevisionByThreadKey: {},
     closeRevisionByThreadKey: {},
   });
@@ -123,27 +106,6 @@ function reset() {
     branchBaseRefByThreadKey: {},
   });
 }
-
-it("treats Diff saved behind Voice as closed, so opening a turn keeps its selection", async () => {
-  reset();
-  const store = useRightPanelStore.getState();
-  // Diff is the thread's saved, active tab, but the app-wide Voice surface is what is on screen.
-  store.setVisibleThread("env-1:thread-A");
-  store.open(ref, "diff");
-  store.setVoiceOpen(true);
-
-  await using screen = await render(<Harness />, {
-    // Nothing here navigates; the harness only calls panel actions.
-    router: false,
-  });
-  await screen.getByRole("button", { name: "Open turn diff" }).click();
-
-  expect(useRightPanelStore.getState().voiceActive).toBe(false);
-  expect(useDiffPanelStore.getState().byThreadKey["env-1:thread-A"]).toMatchObject({
-    kind: "turn",
-    turnId: "turn-1",
-  });
-});
 
 it("keeps the requested tool diff when Diff was not on screen", async () => {
   reset();
@@ -154,7 +116,6 @@ it("keeps the requested tool diff when Diff was not on screen", async () => {
   });
   await screen.getByRole("button", { name: "Open tool diff" }).click();
 
-  expect(useRightPanelStore.getState().voiceActive).toBe(false);
   expect(useDiffPanelStore.getState().byThreadKey["env-1:thread-A"]).toMatchObject({
     kind: "tool-call",
     itemId: "item-1",

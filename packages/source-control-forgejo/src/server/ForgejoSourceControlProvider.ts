@@ -19,7 +19,12 @@ import {
   type SourceControlCliDiscoverySpec,
   type SourceControlManagedCliDiscoverySpec,
 } from "@t3tools/source-control-core/server/discovery";
+import {
+  parseGitRemoteHost,
+  unknownRemoteProvider,
+} from "@t3tools/source-control-core/shared/definition";
 import { ForgejoPullRequestSchema, toForgejoChangeRequest } from "./forgejoPullRequests.ts";
+import * as ForgejoChangeRequestTemplate from "./forgejoChangeRequestTemplate.ts";
 
 const isForgejoCliError = Schema.is(ForgejoCli.ForgejoCliError);
 
@@ -217,8 +222,10 @@ const refineRepositoryIdentity: NonNullable<
   resolveContext,
 }) {
   const remote = ForgejoCli.parseForgejoRemote(identity.locator.remoteUrl);
+  const remoteHost = parseGitRemoteHost(identity.locator.remoteUrl);
   if (
     !remote ||
+    !remoteHost ||
     !identity.rootPath ||
     (identity.provider !== undefined &&
       identity.provider !== "unknown" &&
@@ -228,7 +235,7 @@ const refineRepositoryIdentity: NonNullable<
   const context = yield* resolveContext({
     cwd: identity.rootPath,
     context: {
-      provider: { kind: SourceControlProviderKind.make("unknown"), name: "Unknown", baseUrl: "" },
+      provider: unknownRemoteProvider(remoteHost),
       remoteName: identity.locator.remoteName,
       remoteUrl: identity.locator.remoteUrl,
     },
@@ -255,13 +262,11 @@ const resolveRemoteWebHost: NonNullable<
   context,
   resolveContext,
 }) {
-  if (!ForgejoCli.parseForgejoRemote(context.remoteUrl)?.ssh) return null;
+  const remoteHost = parseGitRemoteHost(context.remoteUrl);
+  if (!ForgejoCli.parseForgejoRemote(context.remoteUrl)?.ssh || !remoteHost) return null;
   const resolved = yield* resolveContext({
     cwd,
-    context: {
-      ...context,
-      provider: { kind: SourceControlProviderKind.make("unknown"), name: "Unknown", baseUrl: "" },
-    },
+    context: { ...context, provider: unknownRemoteProvider(remoteHost) },
   });
   return resolved?.provider.kind === "forgejo"
     ? new URL(resolved.provider.baseUrl).host.toLowerCase()
@@ -299,7 +304,7 @@ interface UnfilteredPulls {
 export const make = Effect.gen(function* () {
   const cli = yield* ForgejoCli.ForgejoCli;
   const fs = yield* FileSystem.FileSystem;
-  const { process } = yield* SourceControlHost.SourceControlHost;
+  const { git, process } = yield* SourceControlHost.SourceControlHost;
   const request = <S extends Schema.Codec<unknown, unknown, never, never>>(
     input: ForgejoCli.ForgejoApiInput,
     schema: S,
@@ -400,7 +405,7 @@ export const make = Effect.gen(function* () {
     listChangeRequests: Effect.fn("ForgejoSourceControlProvider.listChangeRequests")(
       function* (input) {
         const repo = yield* cli.resolveRepository(input);
-        const targetRepository = input.targetRepository ?? repo.repository;
+        const repository = input.repository ?? repo.repository;
         const source = SourceControlProvider.sourceControlRefFromInput(input);
         const branch = SourceControlProvider.sourceBranch(input);
         const limit = input.limit ?? 20;
@@ -418,7 +423,7 @@ export const make = Effect.gen(function* () {
           }
           return results;
         };
-        const key = `${repo.baseUrl}\n${targetRepository}`;
+        const key = `${repo.baseUrl}\n${repository}`;
         let unfiltered = unfilteredPulls.get(key);
         let firstPage: ReadonlyArray<ForgejoPull> | undefined;
         if (!unfiltered) {
@@ -427,7 +432,7 @@ export const make = Effect.gen(function* () {
             const items = yield* request(
               {
                 ...input,
-                path: `${repositoryPath(targetRepository)}/pulls?state=${input.state === "merged" ? "closed" : input.state}&head=${encodeURIComponent(branch)}&sort=recentupdate&limit=50&page=${page}`,
+                path: `${repositoryPath(repository)}/pulls?state=${input.state === "merged" ? "closed" : input.state}&head=${encodeURIComponent(branch)}&sort=recentupdate&limit=50&page=${page}`,
               },
               Schema.Array(ForgejoPullRequestSchema),
             );
@@ -449,7 +454,7 @@ export const make = Effect.gen(function* () {
           if (!unfiltered) return results.slice(0, limit);
         }
         const pulls = yield* unfiltered.lock.withPermits(1)(
-          readUnfilteredPulls(input, targetRepository, unfiltered, firstPage),
+          readUnfilteredPulls(input, repository, unfiltered, firstPage),
         );
         const candidates = matching(pulls.values()).toSorted(
           (left, right) =>
@@ -465,7 +470,7 @@ export const make = Effect.gen(function* () {
           const current = yield* request(
             {
               ...input,
-              path: `${repositoryPath(targetRepository)}/pulls/${candidate.number}`,
+              path: `${repositoryPath(repository)}/pulls/${candidate.number}`,
             },
             ForgejoPullRequestSchema,
           ).pipe(
@@ -484,6 +489,11 @@ export const make = Effect.gen(function* () {
         return results;
       },
       (effect, input) => effect.pipe(mapError("listChangeRequests", input.cwd)),
+    ),
+    readChangeRequestTemplate: Effect.fn("ForgejoSourceControlProvider.readChangeRequestTemplate")(
+      function ({ cwd, treeish }) {
+        return ForgejoChangeRequestTemplate.detect(cwd, treeish, git.execute);
+      },
     ),
     getChangeRequest: Effect.fn("ForgejoSourceControlProvider.getChangeRequest")(function (input) {
       return getPull(input).pipe(

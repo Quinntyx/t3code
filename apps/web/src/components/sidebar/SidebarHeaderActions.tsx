@@ -1,5 +1,5 @@
 import { useGT } from "gt-react";
-import { FolderPlusIcon, SquarePenIcon } from "lucide-react";
+import { SquarePenIcon } from "lucide-react";
 import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 
 import { SidebarHeaderIconButton } from "./SidebarThreadHeader";
@@ -8,7 +8,6 @@ export interface SidebarHeaderActionsProps {
   hasProjects: boolean;
   projectScope: ReactNode;
   threadVisibility?: ReactNode;
-  onNewProject: () => void;
   onNewThread: (event: ReactMouseEvent) => void;
   newThreadDisabled: boolean;
   newThreadShortcutLabel: string | null | undefined;
@@ -21,7 +20,6 @@ export function SidebarHeaderActions({
   hasProjects,
   projectScope,
   threadVisibility,
-  onNewProject,
   onNewThread,
   newThreadDisabled,
   newThreadShortcutLabel,
@@ -36,14 +34,7 @@ export function SidebarHeaderActions({
   return (
     <div className="flex shrink-0 items-center" data-sidebar-header-actions="">
       {threadVisibility}
-      {hasProjects ? (
-        <>
-          {projectScope}
-          <SidebarHeaderIconButton label={gt("Add project")} onClick={onNewProject}>
-            <FolderPlusIcon />
-          </SidebarHeaderIconButton>
-        </>
-      ) : null}
+      {hasProjects ? projectScope : null}
       <SidebarHeaderIconButton
         label={gt("New thread")}
         tooltip={

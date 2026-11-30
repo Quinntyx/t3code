@@ -6,10 +6,13 @@ import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { migrationManifest, runMigrations } from "./Migrations.ts";
-import SubagentLineageIndex from "./Migrations/104_SubagentLineageIndex.ts";
+import VoiceNotificationIndex from "./Migrations/111_VoiceNotificationIndex.ts";
+import SubagentLineageIndex from "./Migrations/112_SubagentLineageIndex.ts";
+import WaitingEmailRequestIndex from "./Migrations/114_WaitingEmailRequestIndex.ts";
+import ScratchDocuments from "./Migrations/115_ScratchDocuments.ts";
 import { reconciledForkHistory } from "./reconcileForkMigration.ts";
 
-// Historical fork migration 81 lacked `json_valid(payload_json)` before migration 103 hardened it.
+// Historical fork migration 81 lacked `json_valid(payload_json)` before migration 111 hardened it.
 const LegacyVoiceNotificationIndex = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`
@@ -37,7 +40,7 @@ const readIndexes = Effect.gen(function* () {
 
 describe("legacy fork migration reconciliation", () => {
   it.effect.each([false, true])(
-    "upgrades legacy fork database through 81 (with 82=%s) onto upstream 81..102 + fork 103..104",
+    "upgrades legacy fork database through 81 (with 82=%s) onto upstream 81..110 + fork 111..112",
     (withSubagentIndex) =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
@@ -61,7 +64,7 @@ describe("legacy fork migration reconciliation", () => {
         assert.include(voiceIndexSql, "json_valid(payload_json)");
         assert.isTrue(indexes.has("orchestration_v2_projection_threads_subagent_parent_idx"));
 
-        // Malformed system_notice JSON must not fail index maintenance after migration 103 rebuilds it.
+        // Malformed system_notice JSON must not fail index maintenance after migration 111 rebuilds it.
         yield* sql`
           INSERT INTO orchestration_v2_projection_turn_items (
             turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json
@@ -71,6 +74,52 @@ describe("legacy fork migration reconciliation", () => {
         `;
 
         // Second startup must be an idempotent read-only no-op.
+        yield* sql`PRAGMA query_only = ON`;
+        assert.deepStrictEqual(yield* runMigrations(), []);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect.each([1, 2, 3, 4] as const)(
+    "upgrades prior fork database through 103..%s onto upstream 103..110 + fork 111..115",
+    (forkCount) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 102 });
+        yield* Migrator.make({})({
+          loader: Migrator.fromRecord({
+            "103_VoiceNotificationIndex": VoiceNotificationIndex,
+            ...(forkCount >= 2 ? { "104_SubagentLineageIndex": SubagentLineageIndex } : {}),
+            ...(forkCount >= 3 ? { "105_WaitingEmailRequestIndex": WaitingEmailRequestIndex } : {}),
+            ...(forkCount >= 4 ? { "106_ScratchDocuments": ScratchDocuments } : {}),
+          }),
+        });
+        if (forkCount >= 4) {
+          yield* sql`
+            INSERT INTO scratch_documents (
+              scratch_key, markdown, has_content, revision, last_cursor_offset, updated_at
+            ) VALUES (
+              'project:1', 'keep me', 1, 3, 7, '2026-11-27T00:00:00.000Z'
+            )
+          `;
+        }
+
+        const executed = yield* runMigrations();
+        assert.deepStrictEqual(
+          executed,
+          migrationManifest.filter(([id]) => id >= 103),
+        );
+        assert.deepStrictEqual(yield* readHistory, migrationManifest);
+        const indexes = yield* readIndexes;
+        assert.isDefined(indexes.get("orchestration_v2_projection_turn_items_voice_idx"));
+        assert.isTrue(indexes.has("orchestration_v2_projection_threads_subagent_parent_idx"));
+        assert.isTrue(indexes.has("orchestration_v2_projection_turn_items_waiting_email_idx"));
+        if (forkCount >= 4) {
+          const rows = yield* sql<{ readonly markdown: string; readonly revision: number }>`
+            SELECT markdown, revision FROM scratch_documents WHERE scratch_key = 'project:1'
+          `;
+          assert.deepStrictEqual(rows, [{ markdown: "keep me", revision: 3 }]);
+        }
+
         yield* sql`PRAGMA query_only = ON`;
         assert.deepStrictEqual(yield* runMigrations(), []);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
@@ -102,6 +151,52 @@ describe("legacy fork migration reconciliation", () => {
           migrationManifest.filter(([id]) => id <= 81),
         );
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("respects bounded toMigrationInclusive targets on prior-fork 103..104 tails", () =>
+    Effect.gen(function* () {
+      yield* runMigrations({ toMigrationInclusive: 102 });
+      yield* Migrator.make({})({
+        loader: Migrator.fromRecord({
+          "103_VoiceNotificationIndex": VoiceNotificationIndex,
+          "104_SubagentLineageIndex": SubagentLineageIndex,
+        }),
+      });
+      const before = yield* readHistory;
+
+      // Targeting <= 102 must leave prior-fork 103/104 untouched.
+      assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 102 }), []);
+      assert.deepStrictEqual(yield* readHistory, before);
+
+      // Targeting 103 removes the prior-fork tail so canonical 103 actually runs.
+      const executed = yield* runMigrations({ toMigrationInclusive: 103 });
+      assert.deepStrictEqual(
+        executed,
+        migrationManifest.filter(([id]) => id === 103),
+      );
+      assert.deepStrictEqual(
+        yield* readHistory,
+        migrationManifest.filter(([id]) => id <= 103),
+      );
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("rejects dual legacy 81..82 + prior-fork 103..104 tails without modifying ledger", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 102 });
+      yield* sql`
+        UPDATE effect_sql_migrations SET name = 'VoiceNotificationIndex' WHERE migration_id = 81
+      `;
+      yield* sql`
+        INSERT INTO effect_sql_migrations (migration_id, name)
+        VALUES (103, 'VoiceNotificationIndex'), (104, 'SubagentLineageIndex')
+      `;
+      const before = yield* readHistory;
+      assert.isNull(reconciledForkHistory(before.map(([id, name]) => ({ id, name }))));
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(runMigrations())));
+      assert.deepStrictEqual(yield* readHistory, before);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
   it.effect("rejects invalid fork tails without modifying the ledger", () =>

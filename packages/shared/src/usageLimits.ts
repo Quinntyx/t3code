@@ -16,6 +16,7 @@ import {
   type ServerProviderUsageLimits,
   type ServerProviderUsageSource,
   type ServerProviderUsageWindow,
+  type UsageLimitSourceAccount,
   type UsageLimitSourceSnapshot,
   type UsageLimitSourceSnapshots,
 } from "@t3tools/contracts";
@@ -44,7 +45,7 @@ function usageDriverLabel(driver: string): string {
 // One hub is often entered as localhost in settings and 127.0.0.1 in a model base URL.
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "[::1]", "localhost"]);
 
-function usageOrigin(value: string): string | null {
+export function usageOrigin(value: string): string | null {
   try {
     const url = new URL(value);
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
@@ -55,72 +56,67 @@ function usageOrigin(value: string): string | null {
   }
 }
 
-function usageRoutesByOrigin(provider: ServerProvider): ReadonlyMap<string, ReadonlySet<string>> {
-  const routes = new Map<string, Set<string>>();
-  for (const route of provider.usageRoutes ?? []) {
-    const origin = usageOrigin(route.origin);
-    if (!origin) continue;
-    const drivers = routes.get(origin) ?? new Set<string>();
-    drivers.add(String(route.driver));
-    routes.set(origin, drivers);
-  }
-  return routes;
-}
+type UsageLimitProvider = {
+  readonly driver?: ServerProvider["driver"] | undefined;
+  readonly usageLimits?: ServerProviderUsageLimits | undefined;
+};
 
-/**
- * Drivers an instance can reach at a hub's origin. `null` keeps the same-driver fallback for a
- * provider whose routes are unknown, and an empty set hides a hub it cannot reach.
- */
-function hubRouteDrivers(
-  _provider: ServerProvider,
-  routesByOrigin: ReadonlyMap<string, ReadonlySet<string>>,
-  source: Pick<UsageLimitSourceSnapshot, "origin" | "endpoint">,
-): ReadonlySet<string> | null {
-  const rawOrigin = source.origin ?? source.endpoint;
-  const origin = rawOrigin ? usageOrigin(rawOrigin) : null;
-  const drivers = origin ? routesByOrigin.get(origin) : undefined;
-  if (drivers) return drivers;
-  // A source without an origin cannot be matched, so it keeps the driver fallback.
-  return origin && routesByOrigin.size > 0 ? new Set() : null;
-}
+const CLAUDE_SCOPED_WINDOW_PREFIX = "seven_day_";
 
-type UsageLimitProvider = Pick<ServerProvider, "driver" | "usageLimits">;
-
-function exhaustedUsageWindows(
-  provider: UsageLimitProvider | undefined,
-  now: number,
-  model?: string,
-) {
-  const windows = provider?.usageLimits?.windows ?? [];
-  const exhausted = windows.filter(
+function filterUsageWindowsForModel(
+  driver: ServerProvider["driver"] | undefined,
+  windows: ReadonlyArray<ServerProviderUsageWindow>,
+  model?: string | null,
+): ReadonlyArray<ServerProviderUsageWindow> {
+  const matching = windows.filter(
     (window) =>
-      (window.usedPercent ?? 0) >= 100 &&
-      (model === undefined || window.modelIds === undefined || window.modelIds.includes(model)) &&
-      (model === undefined ||
+      (typeof model !== "string" ||
+        window.modelIds === undefined ||
+        window.modelIds.includes(model)) &&
+      (typeof model !== "string" ||
         window.providerIds === undefined ||
-        window.providerIds.includes(model.split("/")[0] ?? "")) &&
-      (!window.resetsAt ||
-        !Number.isFinite(Date.parse(window.resetsAt)) ||
-        Date.parse(window.resetsAt) > now),
+        window.providerIds.includes(model.split("/")[0] ?? "")),
   );
-  if (model === undefined) return exhausted;
-  // A provider reading another provider's login reports that login's pool, so classify by its owner.
-  switch (provider?.usageLimits?.ownerDriver ?? provider?.driver) {
+  if (model === undefined) return matching;
+  if (model === null) {
+    // A model-scoped Claude weekly allowance blocks only its own model; an unknown model is not blocked.
+    if (driver === "claudeAgent") {
+      return matching.filter((window) => !window.id.startsWith("seven_day_"));
+    }
+    if (driver === "codex") {
+      const hasPlanWindows = windows.some(
+        (window) => window.id === "primary" || window.id === "secondary",
+      );
+      return matching.filter((window) => window.id !== "individual" || !hasPlanWindows);
+    }
+    return matching;
+  }
+  switch (driver) {
     case "cursor": {
-      const api = exhausted.find((window) => window.id === "apiPercentUsed");
-      const auto = exhausted.find((window) => window.id === "autoPercentUsed");
+      const hasSplitPools = matching.some(
+        (window) => window.id === "apiPercentUsed" || window.id === "autoPercentUsed",
+      );
+      if (!hasSplitPools) return matching;
       return /^(auto|default|grok|composer)/.test(model)
-        ? auto && api
-          ? [api, auto]
-          : []
-        : api
-          ? [api]
-          : [];
+        ? matching.filter(
+            (window) => window.id === "apiPercentUsed" || window.id === "autoPercentUsed",
+          )
+        : matching.filter((window) => window.id === "apiPercentUsed");
     }
     case "antigravity": {
-      const family = model.match(/^(gemini|claude|gpt)-/)?.[1];
-      return exhausted.filter((window) => {
+      // A hub can prefix model ids, such as "ag/gemini-3.1-pro".
+      const base = model.slice(model.lastIndexOf("/") + 1);
+      const family = base.match(/^(gemini|claude|gpt)(?:-|$)/)?.[1];
+      const geminiTier =
+        family === "gemini" ? base.match(/(?:^|-)(argon|carbon)(?:-|$)/)?.[1] : undefined;
+      const hasTieredGemini = matching.some((window) => /^gemini-(argon|carbon)-/.test(window.id));
+      return matching.filter((window) => {
+        const geminiBucketTier = window.id.match(/^gemini-(argon|carbon)-/)?.[1];
+        if (geminiBucketTier !== undefined) {
+          return family === undefined || (family === "gemini" && geminiTier === geminiBucketTier);
+        }
         const pool = window.id.match(/^(gemini|claude|gpt|3p)-/)?.[1];
+        if (pool === "gemini" && geminiTier !== undefined && hasTieredGemini) return false;
         return (
           pool === undefined ||
           family === undefined ||
@@ -130,50 +126,103 @@ function exhaustedUsageWindows(
       });
     }
     case "claudeAgent": {
-      const family = model.match(/(?:^|[-/])(opus|sonnet|haiku)(?:-|$)/)?.[1];
-      return exhausted.filter((window) => {
-        const scope = window.id.match(/^seven_day_(?:claude_)?(opus|sonnet|haiku)(?:_|$)/)?.[1];
-        return scope === undefined || family === undefined || scope === family;
+      const normalizedModel = model
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "");
+      const boundedModel = `_${normalizedModel}_`;
+      return matching.filter((window) => {
+        if (!window.id.startsWith("seven_day_")) return true;
+        const scope = window.id
+          .slice("seven_day_".length)
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "_")
+          .replace(/^_+|_+$/g, "")
+          .replace(/^claude_/, "");
+        return scope.length === 0 || boundedModel.includes(`_${scope}_`);
       });
     }
     case "codex": {
+      // Spark has its own Codex rate-limit bucket, which the Codex adapter omits from the main
+      // allowance windows, so unscoped Codex windows do not govern Spark models.
+      if (/(?:^|[-/])spark(?:$|[-/])/i.test(model)) {
+        return matching.filter((window) => window.modelIds !== undefined);
+      }
       // Seat-based plans spend credits only past their plan windows, so the credit cap blocks only plans without them.
       const hasPlanWindows = windows.some(
         (window) => window.id === "primary" || window.id === "secondary",
       );
-      return exhausted.filter((window) => window.id !== "individual" || !hasPlanWindows);
+      return matching.filter((window) => window.id !== "individual" || !hasPlanWindows);
     }
     case "opencode":
-      return exhausted.filter(
+      return matching.filter(
         (window) => !window.id.startsWith("go_") || model.startsWith("opencode-go/"),
       );
     default:
-      return exhausted;
+      return matching;
   }
 }
 
-export function exhaustedUsageWindow(
-  provider: ServerProvider | undefined,
+export function usageWindowsForModel(
+  provider: ServerProvider | UsageLimitProvider | undefined,
+  model?: string | null,
+): ReadonlyArray<ServerProviderUsageWindow> {
+  if (provider?.usageLimits?.unavailable) return [];
+  const windows = provider?.usageLimits?.windows ?? [];
+  // A provider reading another provider's login reports that login's pool, so classify by its owner.
+  const driver = provider?.usageLimits?.ownerDriver ?? provider?.driver;
+  return filterUsageWindowsForModel(driver, windows, model);
+}
+
+function exhaustedUsageWindows(
+  provider: UsageLimitProvider | undefined,
   now: number,
-  model?: string,
+  model?: string | null,
+) {
+  const applicable = usageWindowsForModel(provider, model);
+  const exhausted = applicable.filter(
+    (window) =>
+      (window.usedPercent ?? 0) >= 100 &&
+      (!window.resetsAt ||
+        !Number.isFinite(Date.parse(window.resetsAt)) ||
+        Date.parse(window.resetsAt) > now),
+  );
+  if (
+    typeof model === "string" &&
+    (provider?.usageLimits?.ownerDriver ?? provider?.driver) === "cursor" &&
+    /^(auto|default|grok|composer)/.test(model) &&
+    applicable.some((window) => window.id === "apiPercentUsed" || window.id === "autoPercentUsed")
+  ) {
+    const api = exhausted.find((window) => window.id === "apiPercentUsed");
+    const auto = exhausted.find((window) => window.id === "autoPercentUsed");
+    return auto && api ? [api, auto] : [];
+  }
+  return exhausted;
+}
+
+export function exhaustedUsageWindow(
+  provider: ServerProvider | UsageLimitProvider | undefined,
+  now: number,
+  model?: string | null,
 ) {
   return exhaustedUsageWindows(provider, now, model)[0];
 }
 
-export function usageLimitResetAt(
+function usageLimitResetAt(
   provider: UsageLimitProvider | undefined,
   now: number,
-  model?: string,
+  model?: string | null,
 ): string | null {
   if (provider?.usageLimits?.unavailable) return null;
   const windows = exhaustedUsageWindows(provider, now, model);
   if (windows.length === 0) return null;
   const resets = windows.map((window) => Date.parse(window.resetsAt ?? ""));
-  // Cursor's own models can spend either pool; other limits must all reset.
+  // Cursor's own models can spend either pool when split pools are reported; other limits must all reset.
   const alternativePools =
-    provider?.driver === "cursor" &&
-    model !== undefined &&
-    /^(auto|default|grok|composer)/.test(model);
+    (provider?.usageLimits?.ownerDriver ?? provider?.driver) === "cursor" &&
+    typeof model === "string" &&
+    /^(auto|default|grok|composer)/.test(model) &&
+    windows.some((window) => window.id === "apiPercentUsed" || window.id === "autoPercentUsed");
   if (!alternativePools && resets.some((reset) => !Number.isFinite(reset))) return null;
   const known = resets.filter(Number.isFinite);
   if (known.length === 0) return null;
@@ -181,45 +230,257 @@ export function usageLimitResetAt(
   return DateTime.formatIso(DateTime.makeUnsafe(reset));
 }
 
-export function usageLimitSourceResetAt(
+export function isPiHubModelProvider(provider: string | undefined): boolean {
+  return (
+    provider !== undefined &&
+    (/^cliproxy(?:api)?(?:-|$)/.test(provider) || provider.startsWith("t3-discover-"))
+  );
+}
+
+function quotaDriverForModel(
+  driver: ServerProvider["driver"],
+  model?: string | null,
+): ServerProvider["driver"] {
+  if (driver !== "pi" && driver !== "opencode") return driver;
+  const cleaned = model
+    ?.replace(/\[1m\]$/i, "")
+    .replace(/\([^)]*\)$/, "")
+    .replace(/:fast$/i, "");
+  const modelProvider = cleaned?.split(/[/:]/)[0];
+  if (modelProvider === "opencode-go" || modelProvider === "opencode") {
+    return "opencode" as ServerProvider["driver"];
+  }
+  const modelId = cleaned?.split(/[/:]/).at(-1);
+  if (modelId?.startsWith("claude-")) return "claudeAgent" as ServerProvider["driver"];
+  if (modelId !== undefined && /^(?:gpt-|codex(?:-|$)|o\d(?:-|$))/.test(modelId)) {
+    return "codex" as ServerProvider["driver"];
+  }
+  return driver;
+}
+
+type UsageTargetProvider = Pick<ServerProvider, "driver" | "auth" | "usageRoutes"> &
+  Partial<Pick<ServerProvider, "usageLimits" | "usageSources">>;
+
+/** Filters a limit snapshot's windows to those that meter `model`. */
+export function filterUsageLimitsForModel(
+  driver: ServerProvider["driver"],
+  limits: ServerProviderUsageLimits,
+  model: string | null,
+): ServerProviderUsageLimits {
+  if (limits.windows.length === 0) return limits;
+  const effectiveDriver = limits.ownerDriver ?? driver;
+  const windows = filterUsageWindowsForModel(effectiveDriver, limits.windows, model);
+  return windows.length === limits.windows.length ? limits : { ...limits, windows };
+}
+
+type ProviderUsageTarget =
+  | {
+      readonly kind: "hub";
+      readonly route: ReturnType<typeof resolveInstanceHubRoutes>;
+      /** Healthy routed hubs, narrowed to matched accounts with model-filtered windows. */
+      readonly hubs: UsageLimitSourceSnapshots;
+      readonly accounts: readonly UsageLimitSourceAccount[];
+      readonly readableAccounts: readonly UsageLimitSourceAccount[];
+    }
+  | {
+      readonly kind: "local";
+      readonly route: ReturnType<typeof resolveInstanceHubRoutes>;
+      /** True when the instance names a custom endpoint or route that matched no configured hub. */
+      readonly unmatchedEndpoint: boolean;
+      readonly ownLimits: ServerProviderUsageLimits | null;
+      readonly nativeSources: readonly ServerProviderUsageSource[];
+    }
+  | {
+      /** A Pi hub-prefixed model with no configured hub route must not leak local CLI limits. */
+      readonly kind: "none";
+      readonly route: ReturnType<typeof resolveInstanceHubRoutes>;
+    };
+
+/**
+ * Canonical model-aware usage target resolution for one provider instance: resolves whether
+ * a turn spends a routed hub pool, local instance limits/usageSources, or nothing.
+ */
+export function resolveProviderUsageTarget(
   sources: UsageLimitSourceSnapshots,
-  provider: ServerProvider | undefined,
+  provider: UsageTargetProvider,
+  model: string | null,
+): ProviderUsageTarget {
+  const route = resolveInstanceHubRoutes(provider, sources, model);
+  const modelProvider = model?.split(/[/:]/)[0];
+  const piHubModel = provider.driver === "pi" && isPiHubModelProvider(modelProvider);
+  if (route.hubs.length > 0) {
+    const healthyHubs = route.hubs.filter((source) => !source.error);
+    const matchesAccount = matchRoutedHubAccount(route, healthyHubs, provider.driver, model);
+    const hubs = healthyHubs.map((source) => ({
+      ...source,
+      accounts: source.accounts
+        .filter((account) => matchesAccount(account, source))
+        .map((account) => ({
+          ...account,
+          usageLimits: filterUsageLimitsForModel(account.driver, account.usageLimits, model),
+        })),
+    }));
+    const accounts = hubs.flatMap((source) => source.accounts);
+    const readableAccounts = accounts.filter(
+      (account) => limitsNotice(account.usageLimits) === null,
+    );
+    return { kind: "hub", route, hubs, accounts, readableAccounts };
+  }
+  if (piHubModel) {
+    return { kind: "none", route };
+  }
+  const ownDriver = provider.usageLimits?.ownerDriver ?? provider.driver;
+  const ownLimits =
+    provider.usageLimits !== undefined && ownDriver === route.driver ? provider.usageLimits : null;
+  const nativeSources = (provider.usageSources ?? []).filter((source) => {
+    const sourceDriver = source.limits.ownerDriver ?? source.driver;
+    if (sourceDriver !== route.driver) return false;
+    // On Pi, a ChatGPT (`codex`) OAuth source only meters `openai-codex/*` models, not direct API keys.
+    return (
+      provider.driver !== "pi" ||
+      sourceDriver !== "codex" ||
+      model === null ||
+      modelProvider === "openai-codex"
+    );
+  });
+  return {
+    kind: "local",
+    route,
+    unmatchedEndpoint: route.origins.length > 0,
+    ownLimits,
+    nativeSources,
+  };
+}
+
+function earliestHubAccountResetAt(
+  accounts: readonly UsageLimitSourceAccount[],
   now: number,
-  model?: string,
+  model: string | null,
+): string | null {
+  let earliest: number | null = null;
+  for (const account of accounts) {
+    // An unread account may be the one still blocked, so its refill is unknown.
+    if (account.usageLimits.unavailable) return null;
+    const resetIso = usageLimitResetAt(account, now, model);
+    if (resetIso === null) return null;
+    const recoversAt = Date.parse(resetIso);
+    if (!Number.isFinite(recoversAt) || recoversAt <= now) return null;
+    earliest = earliest === null ? recoversAt : Math.min(earliest, recoversAt);
+  }
+  return earliest === null ? null : DateTime.formatIso(DateTime.makeUnsafe(earliest));
+}
+
+/**
+ * Resolves the reset timestamp for a provider's active model without leaking local CLI limits
+ * onto hub-routed instances.
+ */
+export function resolveUsageLimitResetAt(
+  sources: UsageLimitSourceSnapshots,
+  provider: UsageTargetProvider | undefined,
+  now: number,
+  model?: string | null,
 ): string | null {
   if (provider === undefined) return null;
-  const modelId = model?.split(/[/:]/).at(-1);
-  const quotaDriver = modelId?.startsWith("claude-")
-    ? "claudeAgent"
-    : modelId !== undefined && /^(?:gpt-|codex(?:-|$)|o\d(?:-|$))/.test(modelId)
-      ? "codex"
-      : provider.driver;
-  const modelProvider = model?.split(/[/:]/)[0];
-  const nativeSources =
-    provider.driver === "pi" && modelProvider !== "openai-codex"
-      ? []
-      : (provider.usageSources ?? []);
-  const accounts = nativeSources.map((source) => ({
-    driver: source.driver,
-    usageLimits: source.limits,
-  }));
-  const routesByOrigin = usageRoutesByOrigin(provider);
-  for (const source of sources) {
-    if (provider.driver === "pi" && !/^cliproxy(?:api)?(?:-|$)/.test(modelProvider ?? "")) continue;
-    if (source.error) continue;
-    const drivers = hubRouteDrivers(provider, routesByOrigin, source);
-    if (drivers !== null && !drivers.has(quotaDriver)) continue;
-    accounts.push(...source.accounts);
+  const target = resolveProviderUsageTarget(sources, provider, model ?? null);
+  if (target.kind === "hub") {
+    return earliestHubAccountResetAt(target.accounts, now, model ?? null);
   }
-  let earliest: string | null = null;
-  for (const account of accounts) {
-    if (account.driver !== quotaDriver) continue;
-    const resetAt = usageLimitResetAt(account, now, model);
-    if (resetAt !== null && (earliest === null || Date.parse(resetAt) < Date.parse(earliest))) {
-      earliest = resetAt;
+  if (target.kind === "none" || target.unmatchedEndpoint) return null;
+  const ownReset =
+    target.ownLimits === null
+      ? null
+      : usageLimitResetAt({ driver: provider.driver, usageLimits: target.ownLimits }, now, model);
+  if (ownReset !== null) return ownReset;
+  let earliestNative: string | null = null;
+  for (const source of target.nativeSources) {
+    const resetAt = usageLimitResetAt(
+      { driver: source.driver, usageLimits: source.limits },
+      now,
+      model,
+    );
+    if (
+      resetAt !== null &&
+      (earliestNative === null || Date.parse(resetAt) < Date.parse(earliestNative))
+    ) {
+      earliestNative = resetAt;
     }
   }
-  return earliest;
+  return earliestNative;
+}
+
+const POOLED_LIMITS_ENVIRONMENT = "routed-hub-pool" as EnvironmentId;
+
+/**
+ * Resolves the merged limit pool for a hub-routed provider instance and model, including fresher
+ * readings from matching local logins with the same model-window filter applied before merging.
+ */
+export function resolveRoutedHubLimitPool(input: {
+  readonly provider: ServerProvider;
+  readonly model: string | null;
+  readonly providers: readonly ServerProvider[];
+  readonly sources: UsageLimitSourceSnapshots;
+  readonly now: number;
+}): {
+  readonly windows: readonly LimitPoolWindow[];
+  readonly amounts: readonly LimitPoolAmount[];
+} | null {
+  const target = resolveProviderUsageTarget(input.sources, input.provider, input.model);
+  if (target.kind !== "hub" || target.readableAccounts.length === 0) return null;
+
+  const resolveKey = accountKeyResolver([
+    ...input.providers.filter((candidate) => candidate.enabled).map(nativeReport),
+    ...input.providers.flatMap((candidate) =>
+      (candidate.usageSources ?? []).map(usageSourceReport),
+    ),
+    ...target.readableAccounts,
+  ]);
+  const routedKeys = new Set(
+    target.readableAccounts.flatMap((account) => {
+      const key = resolveKey(account);
+      return key === null ? [] : [key];
+    }),
+  );
+
+  // A signed-in login joins the pool only as a fresher reading of an account the hub routes to;
+  // filter its windows for `model` too so fresher local readings never reintroduce excluded windows.
+  const signedIn: ServerProvider[] = [];
+  for (const candidate of input.providers) {
+    const ownKey = candidate.usageLimits !== undefined ? resolveKey(nativeReport(candidate)) : null;
+    const filteredOwn =
+      ownKey !== null && routedKeys.has(ownKey) && candidate.usageLimits !== undefined
+        ? filterUsageLimitsForModel(candidate.driver, candidate.usageLimits, input.model)
+        : undefined;
+    const keepOwn = filteredOwn !== undefined && limitsNotice(filteredOwn) === null;
+    const matchingSources = (candidate.usageSources ?? []).flatMap((source) => {
+      const key = resolveKey(usageSourceReport(source));
+      if (key === null || !routedKeys.has(key)) return [];
+      const filtered = filterUsageLimitsForModel(source.driver, source.limits, input.model);
+      return limitsNotice(filtered) === null ? [{ ...source, limits: filtered }] : [];
+    });
+    if (!keepOwn && matchingSources.length === 0) continue;
+    signedIn.push({
+      ...candidate,
+      usageLimits: keepOwn ? filteredOwn : undefined,
+      usageSources: matchingSources,
+    });
+  }
+
+  const presentations = new Map([
+    [
+      POOLED_LIMITS_ENVIRONMENT,
+      {
+        entry: { target: { label: "" } },
+        serverConfig: { providers: signedIn, usageLimitSources: target.hubs },
+      },
+    ],
+  ]);
+  const pools = collectLimitPools(collectLimitAccounts(presentations), input.now);
+  return pools.length > 0
+    ? {
+        windows: pools.flatMap(displayLimitWindows),
+        amounts: pools.flatMap((pool) => pool.amounts),
+      }
+    : null;
 }
 
 export function resolveNewThreadModelSelection(input: {
@@ -418,6 +679,35 @@ function accountKeyResolver(reports: Iterable<AccountReport>) {
 const hubAccountName = (account: { readonly id: string; readonly label?: string | undefined }) =>
   account.label ?? account.id.replace(/\.json$/i, "");
 
+function limitAccountKeyResolver(presentations: LimitPresentations) {
+  return accountKeyResolver(
+    [...presentations.values()].flatMap((presentation) => [
+      ...(presentation.serverConfig?.providers ?? [])
+        .filter((provider) => provider.enabled)
+        .map(nativeReport),
+      ...(presentation.serverConfig?.providers ?? []).flatMap((provider) =>
+        (provider.usageSources ?? []).map(usageSourceReport),
+      ),
+      ...(presentation.serverConfig?.usageLimitSources ?? []).flatMap((source) => source.accounts),
+    ]),
+  );
+}
+
+const nativeRowKey = (
+  resolveKey: ReturnType<typeof accountKeyResolver>,
+  environmentId: EnvironmentId,
+  provider: ServerProvider,
+) => resolveKey(nativeReport(provider)) ?? `${environmentId}:${provider.instanceId}`;
+
+const hubRowKey = (
+  resolveKey: ReturnType<typeof accountKeyResolver>,
+  environmentId: EnvironmentId,
+  source: UsageLimitSourceSnapshot,
+  account: UsageLimitSourceAccount,
+) =>
+  resolveKey(account) ??
+  `${hubIdentity(environmentId, source)}:${account.id}${account.workspaceId ? `:${account.workspaceId}` : ""}`;
+
 // Source ids are environment-local, so only a remote endpoint names the same hub across environments.
 function hubIdentity(environmentId: EnvironmentId, source: UsageLimitSourceSnapshot): string {
   // The server supplies canonical endpoints; native URL polyfills can misparse IPv6 hosts.
@@ -527,24 +817,14 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
       },
     });
   };
-  const resolveKey = accountKeyResolver(
-    [...presentations.values()].flatMap((presentation) => [
-      ...(presentation.serverConfig?.providers ?? [])
-        .filter((provider) => provider.enabled)
-        .map(nativeReport),
-      ...(presentation.serverConfig?.providers ?? []).flatMap((provider) =>
-        (provider.usageSources ?? []).map(usageSourceReport),
-      ),
-      ...(presentation.serverConfig?.usageLimitSources ?? []).flatMap((source) => source.accounts),
-    ]),
-  );
+  const resolveKey = limitAccountKeyResolver(presentations);
   for (const [environmentId, presentation] of presentations) {
     const label = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
       if (provider.usageLimits && limitsNotice(provider.usageLimits) === null) {
-        merge(resolveKey(nativeReport(provider)) ?? `${environmentId}:${provider.instanceId}`, {
+        merge(nativeRowKey(resolveKey, environmentId, provider), {
           key: `${environmentId}:${provider.instanceId}`,
-          driver: provider.driver,
+          driver: provider.usageLimits.ownerDriver ?? provider.driver,
           displayName: provider.displayName?.trim() || null,
           email: provider.auth.email,
           workspaceId: provider.auth.workspaceId,
@@ -593,7 +873,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
         // A resolved account already has an identity; its public key must stay distinct from others'.
         const hub = resolved ? `${environmentId}:${source.id}` : hubIdentity(environmentId, source);
         const key = `${hub}:${account.id}${account.workspaceId ? `:${account.workspaceId}` : ""}`;
-        merge(resolved ?? key, {
+        merge(hubRowKey(resolveKey, environmentId, source, account), {
           key,
           driver: account.driver,
           displayName: account.email ? null : hubAccountName(account),
@@ -619,6 +899,47 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
     }
   }
   return [...accounts.values()];
+}
+
+/** Hub accounts whose read failed and that no other report shows as a row, with their names. */
+export function unshownFailedHubAccounts(
+  presentations: LimitPresentations,
+): ReadonlyMap<UsageLimitSourceAccount, string> {
+  const resolveKey = limitAccountKeyResolver(presentations);
+  const shownRows = new Set<string>();
+  for (const [environmentId, presentation] of presentations) {
+    for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
+      if (provider.usageLimits && limitsNotice(provider.usageLimits) === null) {
+        shownRows.add(nativeRowKey(resolveKey, environmentId, provider));
+      }
+      for (const source of provider.usageSources ?? []) {
+        if (limitsNotice(source.limits) === null) {
+          shownRows.add(
+            resolveKey(usageSourceReport(source)) ??
+              `${environmentId}:${provider.instanceId}:${source.id}`,
+          );
+        }
+      }
+    }
+    for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
+      for (const account of source.accounts) {
+        if (limitsNotice(account.usageLimits) === null) {
+          shownRows.add(hubRowKey(resolveKey, environmentId, source, account));
+        }
+      }
+    }
+  }
+  const failed = new Map<UsageLimitSourceAccount, string>();
+  for (const [environmentId, presentation] of presentations) {
+    for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
+      for (const account of source.accounts) {
+        if (account.usageLimits.unavailable?.reason !== "probeFailed") continue;
+        if (shownRows.has(hubRowKey(resolveKey, environmentId, source, account))) continue;
+        failed.set(account, account.email ?? hubAccountName(account));
+      }
+    }
+  }
+  return failed;
 }
 
 export interface LimitPoolMember {
@@ -1087,7 +1408,19 @@ export function hasProviderUsageLimits(
   sources: UsageLimitSourceSnapshots,
 ): boolean {
   return (
-    providersWithLimits(providers).some((provider) => provider.driver === driver) ||
+    providersWithLimits(providers).some(
+      (provider) => provider.driver === driver || provider.usageLimits?.ownerDriver === driver,
+    ) ||
+    providers.some(
+      (provider) =>
+        provider.enabled &&
+        (provider.usageSources ?? []).some(
+          (source) =>
+            source.driver === driver &&
+            limitsNotice(source.limits) === null &&
+            source.limits.windows.length > 0,
+        ),
+    ) ||
     sources.some(
       (source) =>
         source.accounts.some((account) => account.driver === driver) ||
@@ -1119,14 +1452,23 @@ export function withUsageLimitsCommands(
   sources: UsageLimitSourceSnapshots,
 ): ServerProvider[] {
   const supportedDrivers = new Set([
-    ...providersWithLimits(providers).map((provider) => provider.driver),
+    ...providersWithLimits(providers).flatMap((provider) => [
+      provider.driver,
+      ...(provider.usageLimits?.ownerDriver ? [provider.usageLimits.ownerDriver] : []),
+      ...(provider.usageSources ?? []).map((source) => source.driver),
+    ]),
     ...sources.flatMap((source) => source.accounts.map((account) => account.driver)),
   ]);
   const unreadableSource = sources.some(
     (source) => source.error !== undefined && source.accounts.length === 0,
   );
   return providers.map((provider) => {
-    if (!unreadableSource && !supportedDrivers.has(provider.driver)) return provider;
+    const providerRouteSupported =
+      provider.enabled &&
+      (provider.usageRoutes ?? []).some((route) => supportedDrivers.has(route.driver));
+    if (!unreadableSource && !providerRouteSupported && !supportedDrivers.has(provider.driver)) {
+      return provider;
+    }
     const commands = (items: readonly ServerProviderSlashCommand[]) => [
       ...items.filter((command) => command.name !== USAGE_LIMITS_COMMAND.name),
       USAGE_LIMITS_COMMAND,
@@ -1146,28 +1488,192 @@ export function withUsageLimitsCommands(
   });
 }
 
+/**
+ * Model-aware hub routing for an instance: matches its `auth.endpoint` plus per-driver
+ * `usageRoutes` (normalizing loopback hosts like `127.0.0.1` and `localhost`), and excludes
+ * CLIProxyAPI hubs for direct non-hub Pi models.
+ */
+export function resolveInstanceHubRoutes(
+  provider: Pick<ServerProvider, "driver" | "auth" | "usageRoutes">,
+  sources: UsageLimitSourceSnapshots,
+  model?: string | null,
+): {
+  readonly driver: ServerProvider["driver"];
+  readonly hubs: UsageLimitSourceSnapshots;
+  readonly origins: readonly string[];
+  readonly driversByOrigin: ReadonlyMap<string, ReadonlySet<ServerProvider["driver"]>>;
+  readonly directOnly: boolean;
+} {
+  const driver = quotaDriverForModel(provider.driver, model);
+  const modelProvider = model?.split(/[/:]/)[0];
+  const isPiHubModel = provider.driver === "pi" && isPiHubModelProvider(modelProvider);
+  if (provider.driver === "pi" && model != null && !isPiHubModel) {
+    return { driver, hubs: [], origins: [], driversByOrigin: new Map(), directOnly: true };
+  }
+  const driversByOrigin = new Map<string, Set<ServerProvider["driver"]>>();
+  const addOriginDriver = (raw: string, routeDriver: ServerProvider["driver"]) => {
+    const origin = usageOrigin(raw);
+    if (!origin) return;
+    const set = driversByOrigin.get(origin) ?? new Set<ServerProvider["driver"]>();
+    set.add(routeDriver);
+    driversByOrigin.set(origin, set);
+  };
+  if (provider.auth.endpoint) {
+    addOriginDriver(provider.auth.endpoint, provider.driver);
+    if (driver !== provider.driver) addOriginDriver(provider.auth.endpoint, driver);
+  }
+  // Non-Claude/non-Codex CLIProxyAPI models on Pi (e.g. v8 OpenRouter/Gemini slugs) resolve with
+  // driver === "pi", so include all configured hub routes and let hubRoutes match by model slug.
+  const matchAllPiHubRoutes = isPiHubModel && driver === provider.driver;
+  for (const route of provider.usageRoutes ?? []) {
+    if (model != null && !matchAllPiHubRoutes && route.driver !== driver) continue;
+    addOriginDriver(route.origin, route.driver);
+  }
+  if (driversByOrigin.size === 0) {
+    return { driver, hubs: [], origins: [], driversByOrigin, directOnly: false };
+  }
+  const hubs = sources.filter((source) => {
+    const rawOrigin = source.origin ?? source.endpoint;
+    const origin = rawOrigin ? usageOrigin(rawOrigin) : null;
+    return origin !== null && driversByOrigin.has(origin);
+  });
+  return { driver, hubs, origins: [...driversByOrigin.keys()], driversByOrigin, directOnly: false };
+}
+
+/** Matches hub accounts for a resolved instance route, including null-model Pi routes and v8 model slugs. */
+function matchRoutedHubAccount(
+  route: Pick<ReturnType<typeof resolveInstanceHubRoutes>, "driver" | "driversByOrigin">,
+  hubs: UsageLimitSourceSnapshots,
+  providerDriver: ServerProvider["driver"],
+  model: string | null,
+): (account: UsageLimitSourceAccount, hub?: UsageLimitSourceSnapshots[number]) => boolean {
+  if (model == null && route.driver === providerDriver && route.driversByOrigin.size > 0) {
+    const allRoutedDrivers = new Set(
+      [...route.driversByOrigin.values()].flatMap((set) => [...set]),
+    );
+    return (account, hub) => {
+      const rawOrigin = hub ? (hub.origin ?? hub.endpoint) : undefined;
+      const origin = rawOrigin ? usageOrigin(rawOrigin) : null;
+      const allowed = origin ? route.driversByOrigin.get(origin) : undefined;
+      return (allowed ?? allRoutedDrivers).has(account.driver);
+    };
+  }
+  const byModel = hubRoutes(hubs, route.driver, model);
+  return (account) => byModel(account);
+}
+
+/** The hub accounts that serve a model: those that list it, else every account of the driver. */
+export function hubRoutes(
+  sources: UsageLimitSourceSnapshots,
+  driver: ServerProvider["driver"],
+  model: string | null,
+): (account: UsageLimitSourceAccount) => boolean {
+  // Claude Code's 1M-context suffix is not part of the model id a hub routes.
+  const full = model?.replace(/\[1m\]$/i, "");
+  // The hub routes a thinking suffix such as "gpt-5.2(high)" by its base model when one lists it.
+  const withoutParen = full?.replace(/\([^)]*\)$/, "");
+  const withoutFast = withoutParen?.replace(/:fast$/i, "");
+  // Pi prefixes routed slugs with its provider id (e.g. "cliproxyapi/z-ai/glm-5.3-flash" -> "z-ai/glm-5.3-flash").
+  const stripFirst = (value: string | undefined) =>
+    value?.includes("/") ? value.slice(value.indexOf("/") + 1) : undefined;
+  const stripLast = (value: string | undefined) =>
+    value?.includes("/") ? value.slice(value.lastIndexOf("/") + 1) : undefined;
+  const lists = (id: string | undefined) =>
+    id !== undefined &&
+    sources.some((source) => source.accounts.some((account) => account.models?.includes(id)));
+  const slug =
+    [
+      withoutParen,
+      full,
+      withoutFast,
+      stripFirst(withoutParen),
+      stripFirst(withoutFast),
+      stripLast(withoutFast),
+    ].find((candidate) => lists(candidate)) ?? full;
+  const listed = (account: UsageLimitSourceAccount) =>
+    slug !== undefined && account.models?.includes(slug) === true;
+  const serving = new Set(
+    sources.flatMap((source) => source.accounts.filter(listed).map((account) => account.driver)),
+  );
+  // Model ids such as "opus" are aliases no hub lists, so no listing falls back to the driver.
+  if (serving.size === 0)
+    return (account) => account.driver === driver && account.models?.length !== 0;
+  // An account whose model list was unreadable may serve the model too.
+  return (account) =>
+    account.models ? listed(account) : serving.has(account.driver) || account.driver === driver;
+}
+
+/** A hub returns a usage limit only when every account it routes the model to is spent. */
+export function hubPoolResetAt(
+  sources: UsageLimitSourceSnapshots,
+  driver: ServerProvider["driver"],
+  model: string | null,
+  now: number,
+  matchesAccount?: (
+    account: UsageLimitSourceAccount,
+    hub?: UsageLimitSourceSnapshots[number],
+  ) => boolean,
+): string | null {
+  const routes = matchesAccount ?? hubRoutes(sources, driver, model);
+  const matched = sources.flatMap((source) =>
+    source.accounts.filter((entry) => routes(entry, source)),
+  );
+  return earliestHubAccountResetAt(matched, now, model);
+}
+
 export function collectProviderUsageLimits(
   instanceId: ProviderInstanceId,
   providers: readonly ServerProvider[],
   sources: UsageLimitSourceSnapshots,
   now: number,
+  model: string | null = null,
 ): UsageLimitsReport | null {
   const selected = providers.find((provider) => provider.instanceId === instanceId);
-  if (!selected || !hasProviderUsageLimits(selected.driver, providers, sources)) return null;
+  if (!selected) return null;
+  // Only an instance sent to a hub is known to reach the accounts that hub routes its model to.
+  const route = resolveInstanceHubRoutes(selected, sources, model);
+  const { driver: quotaDriver, hubs, origins, directOnly } = route;
+  const routes =
+    hubs.length > 0
+      ? matchRoutedHubAccount(route, hubs, selected.driver, model)
+      : (account: UsageLimitSourceAccount) => account.driver === quotaDriver;
+  const shownHubs = directOnly || origins.length > 0 ? hubs : sources;
+  const drivers = new Set(
+    shownHubs.flatMap((source) =>
+      source.accounts.filter((account) => routes(account, source)).map((account) => account.driver),
+    ),
+  );
+  if (drivers.size === 0) drivers.add(quotaDriver);
+  if (![...drivers].some((driver) => hasProviderUsageLimits(driver, providers, shownHubs))) {
+    return null;
+  }
   const resolveKey = accountKeyResolver([
     ...providers.filter((provider) => provider.enabled).map(nativeReport),
     ...providers.flatMap((provider) => (provider.usageSources ?? []).map(usageSourceReport)),
     ...sources.flatMap((source) => source.accounts),
   ]);
+  // Behind a hub, a local login counts only when it is one of the accounts the hub routes to.
+  const routedKeys =
+    hubs.length > 0
+      ? new Set(
+          hubs.flatMap((source) =>
+            source.accounts.filter((account) => routes(account, source)).map(resolveKey),
+          ),
+        )
+      : null;
   type NativeSnapshot = { provider: ServerProvider; limits: ServerProviderUsageLimits };
   const nativeByAccount = new Map<
     string,
     { usage: NativeSnapshot; credits: NativeSnapshot | null }
   >();
   for (const provider of providersWithLimits(providers)) {
-    if (provider.driver !== selected.driver || !provider.usageLimits) continue;
+    if (!provider.usageLimits) continue;
+    const effectiveDriver = provider.usageLimits.ownerDriver ?? provider.driver;
+    if (!drivers.has(effectiveDriver)) continue;
+    const accountKey = resolveKey(nativeReport(provider));
+    if (routedKeys && (accountKey === null || !routedKeys.has(accountKey))) continue;
     const snapshot = { provider, limits: provider.usageLimits };
-    const key = resolveKey(nativeReport(provider)) ?? `instance:${provider.instanceId}`;
+    const key = accountKey ?? `instance:${provider.instanceId}`;
     const previous = nativeByAccount.get(key);
     const previousUsable = previous ? limitsNotice(previous.usage.limits) === null : false;
     const usable = limitsNotice(snapshot.limits) === null;
@@ -1211,7 +1717,8 @@ export function collectProviderUsageLimits(
     credits,
   } of native) {
     const key = resolveKey(nativeReport(provider));
-    const hubCredits = sources
+    // Only a hub this instance reaches may redeem a credit for its thread.
+    const hubCredits = shownHubs
       .flatMap((source) => source.accounts.map((account) => ({ source, account })))
       .filter(
         ({ account }) =>
@@ -1235,7 +1742,7 @@ export function collectProviderUsageLimits(
       : credits?.limits.resetCredits;
     accounts.push({
       id: provider.instanceId,
-      driver: provider.driver,
+      driver: limits.ownerDriver ?? provider.driver,
       label: `${provider.displayName?.trim() || String(provider.driver)} [${provider.instanceId}]`,
       ...(provider.auth.label ? { plan: provider.auth.label } : {}),
       instanceId: provider.instanceId,
@@ -1256,6 +1763,12 @@ export function collectProviderUsageLimits(
   for (const source of selected.usageSources ?? []) {
     // Quota windows only; a money-only login is not part of the agent-facing limits report.
     if (limitsNotice(source.limits) !== null || source.limits.windows.length === 0) continue;
+    if (routedKeys) {
+      const accountKey = resolveKey(usageSourceReport(source));
+      if (accountKey === null || !routedKeys.has(accountKey)) continue;
+    } else if (!drivers.has(source.driver)) {
+      continue;
+    }
     accounts.push({
       id: `${selected.instanceId}:${source.id}`,
       driver: source.driver,
@@ -1267,12 +1780,8 @@ export function collectProviderUsageLimits(
       limits: source.limits,
     });
   }
-  const routeOrigins = usageRoutesByOrigin(selected);
-  for (const source of sources) {
-    const routeDrivers = hubRouteDrivers(selected, routeOrigins, source);
-    const matching = source.accounts.filter((account) =>
-      routeDrivers ? routeDrivers.has(String(account.driver)) : account.driver === selected.driver,
-    );
+  for (const source of shownHubs) {
+    const matching = source.accounts.filter((account) => routes(account, source));
     for (const account of matching) {
       const key = resolveKey(account);
       if (key && nativeAccountKeys.has(key)) continue;
@@ -1397,7 +1906,7 @@ export function summarizeProviderLimits(
         [
           {
             key: `instance:${provider.instanceId}`,
-            driver: provider.driver,
+            driver: ownLimits.ownerDriver ?? provider.driver,
             displayName: provider.displayName?.trim() || null,
             email: provider.auth.email,
             workspaceId: provider.auth.workspaceId,
@@ -1425,7 +1934,7 @@ export function summarizeProviderLimits(
       });
     }),
   );
-  const routesByOrigin = usageRoutesByOrigin(provider);
+  const { hubs, origins, driversByOrigin } = resolveInstanceHubRoutes(provider, sources);
   const localSources = (provider.usageSources ?? []).flatMap((source) => {
     // The picker shows bars, so a windowless money-only login has nothing to draw there.
     if (!usable(source.limits) || source.limits.windows.length === 0) return [];
@@ -1451,12 +1960,16 @@ export function summarizeProviderLimits(
       ? [{ id: `provider:${source.id}`, label: source.label, windows: summarizePool(pool, now) }]
       : [];
   });
-  const pooled = sources.flatMap((source) => {
-    const routeDrivers = hubRouteDrivers(provider, routesByOrigin, source);
-    const drivers = routeDrivers ?? new Set([String(provider.driver)]);
+  const reachableSources =
+    origins.length > 0 ? hubs : sources.filter((source) => !(source.origin ?? source.endpoint));
+  const pooled = reachableSources.flatMap((source) => {
+    const rawOrigin = source.origin ?? source.endpoint;
+    const sourceOrigin = rawOrigin ? usageOrigin(rawOrigin) : null;
+    const drivers =
+      (sourceOrigin ? driversByOrigin.get(sourceOrigin) : undefined) ?? new Set([provider.driver]);
     const groups = new Map<string, LimitAccount[]>();
     for (const account of source.accounts) {
-      if (!drivers.has(String(account.driver)) || !usable(account.usageLimits)) continue;
+      if (!drivers.has(account.driver) || !usable(account.usageLimits)) continue;
       const key = resolveKey(account);
       if (key !== null && nativeKeys.has(key)) continue;
       const group = groups.get(String(account.driver)) ?? [];
@@ -1490,9 +2003,18 @@ export function summarizeProviderLimits(
     });
   });
   if (!own && localSources.length === 0 && pooled.length === 0) return null;
+  const ownExhausted = exhaustedUsageWindow(provider, now) !== undefined;
+  const isGeneralPoolWindow = (window: ProviderLimitWindow) =>
+    !window.key.slice(window.key.indexOf(":") + 1).startsWith(CLAUDE_SCOPED_WINDOW_PREFIX);
+  const allSources = [...localSources, ...pooled];
+  const allSourcesExhausted =
+    allSources.length > 0 &&
+    allSources.every((entry) =>
+      entry.windows.some((window) => isGeneralPoolWindow(window) && window.remainingPercent <= 0),
+    );
   return {
     windows: own ? summarizePool(own, now) : [],
-    sources: [...localSources, ...pooled],
-    exhausted: exhaustedUsageWindow(provider, now) !== undefined,
+    sources: allSources,
+    exhausted: own ? ownExhausted : allSourcesExhausted,
   };
 }

@@ -55,6 +55,13 @@ interface RunningServer {
   readonly scope: Scope.Closeable;
 }
 
+export interface ExternalMcpPushNotification {
+  readonly serverId: string;
+  readonly serverName: string;
+  readonly method: string;
+  readonly params: unknown;
+}
+
 export interface ExternalMcpServerState {
   readonly name: string;
   readonly toolName: string;
@@ -90,6 +97,8 @@ export class ExternalMcpServers extends Context.Service<
     ) => Effect.Effect<ExternalMcpToolResult, ExternalMcpServerError>;
     /** Emits after each change to what is running, including a crash. */
     readonly changes: Stream.Stream<void>;
+    /** Stream of JSON-RPC push notifications emitted by running registered MCP servers. */
+    readonly notifications: Stream.Stream<ExternalMcpPushNotification>;
   }
 >()("t3/mcp/ExternalMcpServers") {}
 
@@ -178,6 +187,7 @@ const connect = Effect.fn("ExternalMcpServers.connect")(function* (
     readonly env: Readonly<Record<string, string>>;
     readonly cwd?: string | undefined;
   },
+  onNotification?: (method: string, params: unknown) => Effect.Effect<void>,
 ) {
   // Windows npm shims such as `npx.cmd` need shell dispatch, as for every other spawned tool.
   const resolved = yield* resolveSpawnCommand(launch.command, launch.args, {
@@ -265,7 +275,16 @@ const connect = Effect.fn("ExternalMcpServers.connect")(function* (
     Stream.runForEach((line) =>
       Effect.suspend(() => {
         const message = decodeJsonLine(line);
-        if (!isJsonRpcReply(message) || message.id === undefined) return Effect.void;
+        if (!isJsonRpcReply(message)) return Effect.void;
+        if (message.id === undefined) {
+          if (typeof message.method === "string" && onNotification !== undefined) {
+            return onNotification(
+              message.method,
+              (message as { readonly params?: unknown }).params,
+            );
+          }
+          return Effect.void;
+        }
         if (message.method !== undefined) {
           // T3 offers no client capabilities, so every request but `ping` is answered as unknown
           // rather than left to hang the server's call. Its id is whatever the server chose.
@@ -388,6 +407,7 @@ const make = Effect.gen(function* () {
   const runtimeStates = yield* Ref.make<ReadonlyMap<string, ServerRuntimeState>>(new Map());
   const changes = yield* PubSub.unbounded<void>();
   const starts = yield* FiberMap.make<string>();
+  const pushNotifications = yield* PubSub.sliding<ExternalMcpPushNotification>(128);
 
   const setState = (id: string, state: ServerRuntimeState) =>
     Ref.update(runtimeStates, (current) => new Map(current).set(id, state));
@@ -431,7 +451,14 @@ const make = Effect.gen(function* () {
     // One deadline covers the handshake and every page of the listing. Until the child is
     // recorded as running, any way out, an interrupting reconcile included, closes its scope.
     const { connection, running } = yield* Effect.gen(function* () {
-      const connection = yield* connect(spawner, launch.launch);
+      const connection = yield* connect(spawner, launch.launch, (method, params) =>
+        PubSub.publish(pushNotifications, {
+          serverId: entry.id,
+          serverName: entry.name,
+          method,
+          params,
+        }).pipe(Effect.asVoid),
+      );
       return { connection, tools: yield* connection.listTools };
     }).pipe(
       Effect.timeoutOrElse({
@@ -587,6 +614,7 @@ const make = Effect.gen(function* () {
       } satisfies ExternalMcpToolResult;
     }),
     changes: Stream.fromPubSub(changes),
+    notifications: Stream.fromPubSub(pushNotifications),
   });
 });
 

@@ -26,6 +26,9 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [ORCHESTRATION_V2_WS_METHODS.exportMachineHandoff]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.importMachineHandoff]: AuthOrchestrationOperateScope,
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,
+  // An MCP sign-in stores a credential for the agent, as an account sign-in does.
+  [WS_METHODS.providerMcpSignInStart]: AuthProvidersManageScope,
+  [WS_METHODS.providerMcpSignInComplete]: AuthProvidersManageScope,
   [WS_METHODS.previewClose]: AuthPreviewOperateScope,
   // Stopping a server signals its processes, as closing a terminal does.
   [WS_METHODS.previewStopLocalServer]: AuthTerminalOperateScope,
@@ -77,6 +80,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.gitRestackThreads]: AuthSourceControlWriteScope,
   [WS_METHODS.vcsCreateWorktree]: AuthSourceControlWriteScope,
   [WS_METHODS.vcsRemoveWorktree]: AuthSourceControlWriteScope,
+  [WS_METHODS.workspaceAddTaskFolderRepository]: AuthSourceControlWriteScope,
   [WS_METHODS.vcsCreateRef]: AuthSourceControlWriteScope,
   [WS_METHODS.vcsSwitchRef]: AuthSourceControlWriteScope,
   [WS_METHODS.vcsInit]: AuthSourceControlWriteScope,
@@ -88,8 +92,44 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.scheduledTasksDelete]: AuthOrchestrationOperateScope,
   [WS_METHODS.scheduledTasksRunNow]: AuthOrchestrationOperateScope,
   [WS_METHODS.scheduledTasksRotateWebhookToken]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botsUpsert]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botsDelete]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botsCategoriesUpsert]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botsCategoriesDelete]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botsRoomsUpsert]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botsRoomsDelete]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botsSendMessage]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botsMarkRead]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botsResetContext]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botsUpdateMemory]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botsReflectNow]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botsAssignThread]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botsExtendThreadLifetime]: AuthOrchestrationOperateScope,
+  [WS_METHODS.botsPushEvent]: AuthOrchestrationOperateScope,
+  [WS_METHODS.eventsSourcesUpsert]: AuthOrchestrationOperateScope,
+  [WS_METHODS.eventsSourcesSetEnabled]: AuthOrchestrationOperateScope,
+  [WS_METHODS.eventsSourcesDelete]: AuthOrchestrationOperateScope,
+  [WS_METHODS.eventsSourcesRotateWebhookToken]: AuthOrchestrationOperateScope,
+  [WS_METHODS.eventsListenersUpsert]: AuthOrchestrationOperateScope,
+  [WS_METHODS.eventsListenersSetEnabled]: AuthOrchestrationOperateScope,
+  [WS_METHODS.eventsListenersDelete]: AuthOrchestrationOperateScope,
+  [WS_METHODS.eventsEmit]: AuthOrchestrationOperateScope,
+  [WS_METHODS.eventsCancel]: AuthOrchestrationOperateScope,
+  [WS_METHODS.eventsAttachHeartbeatPreset]: AuthOrchestrationOperateScope,
+  [WS_METHODS.eventsAttachDreamingPreset]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: AuthOrchestrationOperateScope,
   [WS_METHODS.emailAnswerRequest]: AuthOrchestrationOperateScope,
+  // An answer, a resume and a cancel each decide what a run's agents do next.
+  [WS_METHODS.workflowsAnswer]: AuthOrchestrationOperateScope,
+  [WS_METHODS.workflowsResume]: AuthOrchestrationOperateScope,
+  [WS_METHODS.workflowsCancel]: AuthOrchestrationOperateScope,
+  // The server runs this file: saving it is running code there, as a terminal does.
+  [WS_METHODS.workflowsSaveDefinition]: AuthTerminalOperateScope,
+  [WS_METHODS.workflowsDeleteDefinition]: AuthTerminalOperateScope,
+  [WS_METHODS.scratchSave]: AuthOrchestrationOperateScope,
+  [WS_METHODS.scratchSetCursor]: AuthOrchestrationOperateScope,
+  [WS_METHODS.scratchConsumeChunk]: AuthOrchestrationOperateScope,
+  [WS_METHODS.scratchCreateImageUploadUrl]: AuthOrchestrationOperateScope,
   // Force stop kills agent processes, as Stop on a terminal does.
   [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: AuthOrchestrationOperateScope,
   // A guest link hands thread access to someone outside, like a pairing link.
@@ -101,6 +141,10 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.peerLinksUnlink]: AuthAccessWriteScope,
   // A link lets every agent here reach the other environment: Settings' bar.
   [WS_METHODS.peerLinksAnswerRequest]: AuthAccessWriteScope,
+  [WS_METHODS.peerLinksPairClient]: AuthAccessWriteScope,
+  [WS_METHODS.peerLinksPairLink]: AuthAccessWriteScope,
+  // Send stores and sends a report from a thread's turn: the bar of running that thread.
+  [WS_METHODS.agentFeedbackAnswerRequest]: AuthOrchestrationOperateScope,
 } as const;
 export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 

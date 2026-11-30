@@ -38,10 +38,12 @@ import {
   deriveThreadRuntime,
   followOutputFileCommand,
   formatModelSelectionEffort,
+  formatSubagentEffort,
   isBackgroundWorkStopPending,
   presentPendingBackgroundWork,
   presentProviderGoal,
   presentRunStop,
+  readSelectedEffortValue,
   threadRuntimeHasInterruptibleRun,
   withoutStallNoticeRows,
 } from "./threadExecution.ts";
@@ -238,7 +240,7 @@ describe("thread execution presentation", () => {
     expect(source({ runs: starting, providerSessions: [session("Plan limit reached")] })).toBe(
       "limit-error@2026-07-28T10:00:00.000Z",
     );
-    expect(deriveResumableRunId(projection, deriveThreadRuntime(projection))).toBe(failed.id);
+    expect(deriveResumableRunId(projection)).toBe(failed.id);
     expect(
       deriveThreadRuntime({
         ...projection,
@@ -254,54 +256,6 @@ describe("thread execution presentation", () => {
     expect(
       deriveThreadRuntime({ ...projection, runs: [failed, run("new", 2, "running")] }),
     ).toMatchObject({ status: "running", lastError: null, lastErrorClass: null });
-  });
-
-  it("presents a consumption cap hit as limited after the stop interrupts the run", () => {
-    const stopped = {
-      ...run("cap-stop", 1, "interrupted"),
-      rootNodeId: NodeId.make("root"),
-      completedAt: now,
-    };
-    const projection = {
-      ...v2Projection,
-      runs: [stopped],
-      thread: {
-        ...v2Projection.thread,
-        consumptionCapHit: {
-          at: DateTime.formatIso(now),
-          reason: "Thread API spend $5.00 reached $5.00 cap.",
-          runId: stopped.id,
-        },
-      },
-    };
-    expect(deriveThreadRuntime(projection)).toMatchObject({
-      status: "failed",
-      lastError: "Thread API spend $5.00 reached $5.00 cap.",
-      lastErrorClass: "usage_limit",
-      lastErrorCode: "consumption_cap",
-      usageLimitResetAt: null,
-    });
-  });
-
-  it("presents a cap hit before the first run", () => {
-    const projection = {
-      ...v2Projection,
-      runs: [],
-      thread: {
-        ...v2Projection.thread,
-        activeProviderThreadId: null,
-        consumptionCapHit: {
-          at: DateTime.formatIso(now),
-          reason: "5h usage 90% reached 80% cap.",
-        },
-      },
-    };
-    expect(deriveThreadRuntime(projection)).toMatchObject({
-      status: "failed",
-      lastError: "5h usage 90% reached 80% cap.",
-      lastErrorClass: "usage_limit",
-      lastErrorCode: "consumption_cap",
-    });
   });
 
   it.each([
@@ -334,7 +288,7 @@ describe("thread execution presentation", () => {
         { id: sessionId, capabilities: { turns: { supportsNativeResume: nativeResume } } },
       ],
     } as unknown as typeof v2Projection;
-    expect(deriveResumableRunId(projection, null)).toBe(resumes ? stopped.id : null);
+    expect(deriveResumableRunId(projection)).toBe(resumes ? stopped.id : null);
   });
 
   // regression: #15029 working timers no longer reset on every background wake
@@ -390,7 +344,7 @@ describe("thread execution presentation", () => {
       lastError: "Plan limit reached",
       lastErrorClass: "usage_limit",
     });
-    expect(deriveResumableRunId(projection, deriveThreadRuntime(projection))).toBe(failed.id);
+    expect(deriveResumableRunId(projection)).toBe(failed.id);
     const cancelledQueued = {
       ...run("cancelled-queued", 3, "cancelled"),
       startedAt: null,
@@ -410,7 +364,7 @@ describe("thread execution presentation", () => {
       status: "queued",
       lastErrorClass: null,
     });
-    expect(deriveResumableRunId(providerError, deriveThreadRuntime(providerError))).toBe(failed.id);
+    expect(deriveResumableRunId(providerError)).toBe(failed.id);
   });
 
   it("keeps live activity attached to an executing run when a newer run is queued", () => {
@@ -514,7 +468,7 @@ describe("thread execution presentation", () => {
       status: "interrupted",
       activeRunId: null,
     });
-    expect(deriveResumableRunId(projection, deriveThreadRuntime(projection))).toBe(interrupted.id);
+    expect(deriveResumableRunId(projection)).toBe(interrupted.id);
 
     const resumed = { ...projection, runs: [interrupted, { ...held, queueHeld: false }] };
     expect(deriveThreadRuntime(resumed)).toMatchObject({ status: "queued" });
@@ -1280,6 +1234,74 @@ describe("formatModelSelectionEffort", () => {
     );
 
     expect(formatModelSelectionEffort(selection, models)).toBe("Extra High");
+  });
+
+  it("reads ACP thought_level and role: reasoning controls for cataloged and uncataloged models", () => {
+    const models = [
+      {
+        slug: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        isCustom: false,
+        capabilities: createModelCapabilities({
+          optionDescriptors: [
+            {
+              id: "thought_level",
+              label: "Thinking",
+              type: "select",
+              role: "reasoning",
+              options: [
+                { id: "medium", label: "Medium", isDefault: true },
+                { id: "high", label: "High" },
+              ],
+            },
+          ],
+        }),
+      },
+      {
+        slug: "acp-custom-agent",
+        name: "ACP Custom Agent",
+        isCustom: false,
+        capabilities: createModelCapabilities({
+          optionDescriptors: [
+            {
+              id: "custom_thinking_mode",
+              label: "Thinking",
+              type: "select",
+              role: "reasoning",
+              options: [{ id: "deep", label: "Deep" }],
+            },
+          ],
+        }),
+      },
+    ];
+    const antigravitySelection = createModelSelection(
+      ProviderInstanceId.make("antigravity"),
+      "gemini-4-neon",
+      [{ id: "thought_level", value: "high" }],
+    );
+    const customSelection = createModelSelection(
+      ProviderInstanceId.make("acpRegistry"),
+      "acp-custom-agent",
+      [{ id: "custom_thinking_mode", value: "deep" }],
+    );
+    const uncatalogedSelection = createModelSelection(
+      ProviderInstanceId.make("antigravity"),
+      "gemini-4-neon-preview",
+      [{ id: "thought_level", value: "high" }],
+    );
+
+    expect(formatModelSelectionEffort(antigravitySelection, models)).toBe("High");
+    expect(formatModelSelectionEffort(customSelection, models)).toBe("Deep");
+    expect(
+      formatSubagentEffort({
+        modelSlug: "gemini-4-neon-preview",
+        modelSelection: uncatalogedSelection,
+        provider: { driver: ProviderDriverKind.make("antigravity"), models },
+      }),
+    ).toBe("high");
+    expect(
+      readSelectedEffortValue(customSelection, models[1]?.capabilities?.optionDescriptors),
+    ).toBe("deep");
   });
 });
 

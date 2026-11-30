@@ -110,23 +110,6 @@ const writesThread = <P extends { readonly threadId?: ThreadId | undefined }, A,
 ) => McpToolAccess.writesThreads((params: P) => [params.threadId], handle);
 
 export const layer = McpToolAccess.toLayer(ThreadToolkit, {
-  notify_voice: McpToolAccess.writesThreads(
-    () => [undefined],
-    (input) =>
-      Effect.gen(function* () {
-        const { threads, projection } = yield* readThread(undefined);
-        yield* threads
-          .dispatch({
-            type: "thread.notify-voice",
-            commandId: yield* newCommandId(),
-            threadId: projection.thread.id,
-            message: input.message,
-            urgency: input.urgency,
-          })
-          .pipe(Effect.mapError(dispatchFailure));
-        return { recorded: true as const };
-      }),
-  ),
   run_scheduled_task_now: McpToolAccess.writesEnvironment((input) =>
     Effect.gen(function* () {
       const scheduler = yield* ScheduledTasks.ScheduledTaskService;
@@ -318,6 +301,32 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       }),
     ),
   ),
+  t3_submit_output: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const { scope, threads } = yield* readCaller();
+      if (scope.thread === undefined) return yield* unavailable();
+      return yield* threads
+        .submitRunOutput({
+          threadId: scope.thread.threadId,
+          commandId: yield* newCommandId(),
+          json: input.json,
+        })
+        .pipe(
+          Effect.mapError((error) =>
+            error._tag === "ThreadManagementRunOutputRejectedError"
+              ? new OrchestratorMcpFailure({
+                  code: "invalid_request",
+                  // The agent wrote the value, so it is told what in it did not fit.
+                  message:
+                    error.cause instanceof Error
+                      ? `${error.message}\n${error.cause.message.slice(0, 2000)}`
+                      : error.message,
+                })
+              : unavailable(),
+          ),
+        );
+    }),
+  ),
   t3_queue: McpToolAccess.either(
     (input) => input.action === "list" || input.action === "read",
     McpToolAccess.reads((input) =>
@@ -408,28 +417,6 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         }
       }),
     ),
-  ),
-  t3_goal: writesThread((input) =>
-    Effect.gen(function* () {
-      const { projection, caller } = yield* readThread(input.threadId);
-      if (projection.thread.goal == null)
-        return yield* new OrchestratorMcpFailure({
-          code: "invalid_request",
-          message: "This thread has no goal.",
-        });
-      // The agent working on a goal reports what blocks it; only the review closes the goal.
-      if (input.action === "complete" && caller?.id === projection.thread.id)
-        return yield* new OrchestratorMcpFailure({
-          code: "invalid_request",
-          message:
-            'A goal is closed by its review, not by the agent working on it. Report what is missing with action "blocked" instead.',
-        });
-      return yield* dispatch(input.threadId, (common) => ({
-        ...common,
-        type: "thread.goal.update",
-        goal: { status: input.action === "complete" ? "complete" : "blocked" },
-      }));
-    }),
   ),
   t3_thread_organize: writesThread((input) =>
     Effect.gen(function* () {

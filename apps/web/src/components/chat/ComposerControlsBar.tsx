@@ -32,6 +32,7 @@ import {
 } from "./ComposerModelEffort";
 import type { useComposerProviderModel } from "./useComposerProviderModel";
 import { resolveComposerControlsOwnership } from "./composerControlsOwnership";
+import { ComposerBotPicker } from "../bots/ComposerBotPicker";
 
 /**
  * The composer footer controls: the model picker (which also holds effort, speed and
@@ -329,6 +330,13 @@ export function ComposerControlsBar(props: {
     <>
       {props.contextMeter}
       {composerModelPicker}
+      <ComposerBotPicker
+        environmentId={environmentId}
+        threadId={routeKind === "server" ? routeThreadRef.threadId : null}
+        disabled={providerCatalogPending || isSendBusy}
+        compact={composerControlsCollapsed}
+        onApplyBotModel={(instanceId, model) => onProviderModelSelect(instanceId, model)}
+      />
 
       {restingBlocks}
     </>

@@ -94,11 +94,18 @@ export const OmittedWhenNull = <Value extends Schema.Top>(value: Value) => {
   );
 };
 
+const UnknownArrayElement = Schema.Unknown.pipe(
+  Schema.decodeTo(Schema.Undefined, {
+    decode: SchemaGetter.succeed(undefined),
+    encode: SchemaGetter.passthrough(),
+  }),
+);
+
 /** Prefer {@link ForwardCompatibleUnion} for tagged unions so malformed known members still fail. */
 export const ForwardCompatibleArray = <Element extends Schema.Top>(element: Element) =>
+  // Exit derives its wire codec from the encoded shape, which keeps the union but drops recovery middleware.
   Schema.Array(
-    Schema.UndefinedOr(element).pipe(
-      Schema.catchDecoding(() => Effect.succeedSome(undefined)),
+    Schema.Union([element, UnknownArrayElement]).pipe(
       Schema.catchEncoding(() => Effect.succeedSome(undefined)),
     ),
   ).pipe(
@@ -331,5 +338,21 @@ export const ContextTransferId = makeEntityId("ContextTransferId");
 export type ContextTransferId = typeof ContextTransferId.Type;
 export const RawEventId = makeEntityId("RawEventId");
 export type RawEventId = typeof RawEventId.Type;
+export const BotId = makeEntityId("BotId");
+export type BotId = typeof BotId.Type;
+export const BotCategoryId = makeEntityId("BotCategoryId");
+export type BotCategoryId = typeof BotCategoryId.Type;
+export const BotRoomId = makeEntityId("BotRoomId");
+export type BotRoomId = typeof BotRoomId.Type;
+export const BotMessageId = makeEntityId("BotMessageId");
+export type BotMessageId = typeof BotMessageId.Type;
+export const BotEventId = makeEntityId("BotEventId");
+export type BotEventId = typeof BotEventId.Type;
+export const EventSourceId = makeEntityId("EventSourceId");
+export type EventSourceId = typeof EventSourceId.Type;
+export const StreamEventId = makeEntityId("StreamEventId");
+export type StreamEventId = typeof StreamEventId.Type;
+export const EventListenerId = makeEntityId("EventListenerId");
+export type EventListenerId = typeof EventListenerId.Type;
 export const PlanId = makeEntityId("PlanId");
 export type PlanId = typeof PlanId.Type;

@@ -1,4 +1,4 @@
-import { RefreshCwIcon } from "lucide-react";
+import { CircleAlertIcon, RefreshCwIcon } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { useExitTransition } from "../../hooks/useExitTransition";
@@ -76,12 +76,12 @@ function ThreadSyncLine({
   return (
     <div
       className={lineClassName}
-      role="status"
+      role={phase === "failed" ? "alert" : "status"}
       data-composer-sync-status={phase}
       data-side="top"
       {...exitProps}
     >
-      <RefreshCwIcon aria-hidden />
+      {phase === "failed" ? <CircleAlertIcon aria-hidden /> : <RefreshCwIcon aria-hidden />}
       <span className="truncate">{threadSyncLabel(phase, m)}</span>
     </div>
   );

@@ -131,7 +131,7 @@ export const make = Effect.gen(function* () {
           .listPullRequests({
             cwd: input.cwd,
             ...remoteOf(input),
-            ...(input.targetRepository ? { targetRepository: input.targetRepository } : {}),
+            ...(input.repository ? { repository: input.repository } : {}),
             headSelector: input.headSelector,
             ...(source !== undefined ? { source } : {}),
             state: input.state,
@@ -179,6 +179,7 @@ export const make = Effect.gen(function* () {
           );
       },
     ),
+    createsDraftChangeRequests: true,
     createChangeRequest: Effect.fn("AzureDevOpsSourceControlProvider.createChangeRequest")(
       function (input) {
         const source = SourceControlProvider.sourceControlRefFromInput(input);
@@ -192,6 +193,7 @@ export const make = Effect.gen(function* () {
             ...(input.target !== undefined ? { target: input.target } : {}),
             title: input.title,
             bodyFile: input.bodyFile,
+            ...(input.draft === true ? { draft: true } : {}),
           })
           .pipe(
             Effect.mapError(

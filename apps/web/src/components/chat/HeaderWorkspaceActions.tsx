@@ -126,6 +126,7 @@ export function HeaderWorkspaceActions({
             showActions={detailsVisible.gitActions}
             showChanges={detailsVisible.changes}
             gitCwd={gitCwd}
+            name={project?.title ?? ""}
             activeThreadRef={threadRef}
             workspaceMutationId={workspaceMutationId}
             {...(draftId !== undefined ? { draftId } : {})}
