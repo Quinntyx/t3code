@@ -51,12 +51,7 @@ const makeHarness = Effect.fn(function* (options: {
 }) {
   const listeners = new Set<(event: TerminalEvent) => Effect.Effect<void>>();
   const opens: TerminalOpenInput[] = [];
-<<<<<<< HEAD
-=======
   const closed: Array<string | undefined> = [];
-  const openedSessions: TerminalSessionSnapshot[] = [];
-  let session = options.previousSession;
->>>>>>> c042549955 (fix(server): a successful settle script's terminal no longer stays open in the worktree (#44351))
   const writes = yield* Queue.unbounded<string>();
   const outputLines = yield* Queue.unbounded<string>();
   const terminals = Layer.mock(TerminalManager.TerminalManager)({
@@ -79,12 +74,9 @@ const makeHarness = Effect.fn(function* (options: {
         return () => listeners.delete(listener);
       }),
     write: (input) => Queue.offer(writes, input.data).pipe(Effect.asVoid),
-<<<<<<< HEAD
-=======
     close: (input) =>
       Effect.sync(() => {
         closed.push(input.terminalId);
-        session = undefined;
       }).pipe(
         Effect.andThen(
           Effect.forEach([...listeners], (listener) => listener({ ...event, type: "closed" }), {
@@ -93,7 +85,6 @@ const makeHarness = Effect.fn(function* (options: {
         ),
       ),
     // As if a prompt hook were still running: the idle check keeps the shell.
->>>>>>> c042549955 (fix(server): a successful settle script's terminal no longer stays open in the worktree (#44351))
     closeIdle: () => Effect.void,
     closeOnSettle: () => Effect.void,
   });
@@ -132,11 +123,7 @@ const makeHarness = Effect.fn(function* (options: {
   });
   const emit = (terminalEvent: TerminalEvent) =>
     Effect.forEach([...listeners], (listener) => listener(terminalEvent), { discard: true });
-<<<<<<< HEAD
-  return { start, listeners, writes, outputLines, emit, opens };
-=======
-  return { start, listeners, writes, outputLines, emit, openedSessions, opens, closed };
->>>>>>> c042549955 (fix(server): a successful settle script's terminal no longer stays open in the worktree (#44351))
+  return { start, listeners, writes, outputLines, emit, opens, closed };
 });
 
 const setup = Effect.fn(function* (
@@ -252,11 +239,26 @@ describe("ProjectSetupScriptRunner", () => {
     }),
   );
 
-  it.effect("types into a quiet shell that has no line editor", () =>
+  it.effect("types into a quiet shell that has no line editor and completes at its prompt", () =>
     Effect.gen(function* () {
-      const { writes } = yield* setup();
+      const { writes, emit, completion } = yield* setup({
+        command: "printf '%s\\n' 'setup-ready'\n".repeat(120),
+      });
       yield* TestClock.adjust("3 seconds");
-      expect(yield* Queue.take(writes)).toContain("vp i");
+      const submitted = yield* Queue.take(writes);
+      expect(submitted).toContain("setup-ready");
+      expect(submitted).not.toContain("\x1b[200~");
+
+      // A program the script ran left bracketed paste off; this shell's prompt never turns it on.
+      const sentinel = submitted.match(/__T3_SETUP_DONE___[a-f0-9]+:/)?.[0];
+      yield* emit({
+        ...event,
+        type: "output",
+        data: `\x1b[?2004h\x1b[?2004l\r\n${sentinel}0\r\n$ `,
+      });
+      const done = yield* completion.pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("999 millis");
+      expect(done.pollUnsafe()).toBeDefined();
     }),
   );
 

@@ -446,14 +446,7 @@ export function ThreadDetailsPrRow({
                     method: mergeMethodKey,
                   },
                 ),
-<<<<<<< HEAD
                 onClick: () => void perform("merge", selectedMergeMethod),
-=======
-                onClick: () => {
-                  setArmedMergeHead(detail?.headSha);
-                  setConfirmingMerge(true);
-                },
->>>>>>> 78cffe29ec (fix: a merge or review stays on the commit you opened the pull request on (#41761))
               }
             : null;
 
