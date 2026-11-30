@@ -8714,7 +8714,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           stream({
             type: "content_block_start",
             index: 0,
-            content_block: { type: "thinking", thinking: "Partial thought" },
+            content_block: { type: "thinking", thinking: "" },
+          }),
+          stream({
+            type: "content_block_delta",
+            index: 0,
+            delta: { type: "thinking_delta", thinking: "Partial thought" },
           }),
           makeResultFrame({
             uuid: "reasoning-result",
@@ -8737,6 +8742,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ["Authoritative first thought", "Second thought", "Completion only", "Partial thought"],
         );
         assert.equal(new Set([...latest.values()].map((item) => item.ordinal)).size, 4);
+        assert.deepEqual(
+          [...latest.values()].map((item) => item.status),
+          ["completed", "completed", "completed", status],
+        );
         for (const item of latest.values()) {
           assert.equal(item.streaming, false);
           assert.isNotNull(item.completedAt);
@@ -9368,6 +9377,28 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         cache_read_input_tokens: 2000,
       };
       const partialText = "The audit covers the `integ";
+      const thinkingFrame = (event: unknown) =>
+        claudeSdkFrame({
+          type: "stream_event",
+          event,
+          parent_tool_use_id: null,
+          session_id: WAKE_NATIVE_SESSION,
+          uuid: "steering-thinking-frame",
+        });
+      if (!queryExits)
+        yield* Queue.offerAll(harness.sdkMessages, [
+          thinkingFrame({ type: "message_start", message: { id: "steering-thinking" } }),
+          thinkingFrame({
+            type: "content_block_start",
+            index: 0,
+            content_block: { type: "thinking", thinking: "" },
+          }),
+          thinkingFrame({
+            type: "content_block_delta",
+            index: 0,
+            delta: { type: "thinking_delta", thinking: "Weighing the mock" },
+          }),
+        ]);
       if (steered) {
         yield* harness.offerAndWait(
           usageSnapshotFrame(
@@ -9432,6 +9463,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           partial?.type === "turn_item.updated" ? partial.turnItem.status : undefined,
           "interrupted",
         );
+      }
+      if (!queryExits && terminalReason === "aborted_streaming") {
+        const thought = harness.events.findLast(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "reasoning",
+        );
+        assert.deepInclude(thought?.type === "turn_item.updated" ? thought.turnItem : undefined, {
+          text: "Weighing the mock",
+          status: "interrupted",
+          streaming: false,
+        });
       }
       if (steered) {
         assert.isTrue(
