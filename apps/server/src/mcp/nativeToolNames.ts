@@ -16,6 +16,7 @@ import { MessageToolkit } from "./toolkits/message/tools.ts";
 import { ToolSearchToolkit } from "./toolkits/toolSearch/tools.ts";
 import { WorkflowToolkit } from "./toolkits/workflow/tools.ts";
 import { FeedbackToolkit } from "./toolkits/feedback/tools.ts";
+import { BotToolkit } from "./toolkits/bot/tools.ts";
 
 /** Every name the toolkits register, read without building them: a proxy must not take one. */
 export const nativeToolNames: ReadonlySet<string> = new Set(
@@ -41,5 +42,6 @@ export const nativeToolNames: ReadonlySet<string> = new Set(
     ToolSearchToolkit,
     WorkflowToolkit,
     FeedbackToolkit,
+    BotToolkit,
   ].flatMap((toolkit) => Object.keys(toolkit.tools)),
 );

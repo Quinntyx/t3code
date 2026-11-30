@@ -66,6 +66,9 @@ import * as MachineHandoffService from "./MachineHandoffService.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as BotDatabase from "../bots/BotDatabase.ts";
+import * as EventBusService from "../bots/EventBusService.ts";
+import * as BotService from "../bots/BotService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as EmailRequests from "../email/EmailRequests.ts";
 import * as Mailer from "../email/Mailer.ts";
@@ -165,6 +168,7 @@ const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
       layerProviderEventIngestorProvided,
       ProjectionStore.layer,
       ProviderInstallationGate.layer,
+      BotDatabase.layer,
     ),
   ),
 );
@@ -354,6 +358,33 @@ const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
     ),
   ),
 );
+const layerEventBusProvided = EventBusService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      BotDatabase.layer,
+      layerThreadLaunchProvided,
+      layerThreadManagementProvided,
+      layerManagedProjectFoldersProvided,
+      layerSecretRequestsProvided,
+    ),
+  ),
+);
+const layerBotServiceProvided = BotService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      BotDatabase.layer,
+      layerEventBusProvided,
+      layerEventSink,
+      layerThreadLaunchProvided,
+      layerThreadManagementProvided,
+      layerManagedProjectFoldersProvided,
+      layerSecretRequestsProvided,
+      layerEmailRequestsProvided,
+      ProjectionStore.layer,
+      ProjectStore.layer,
+    ),
+  ),
+);
 const layerScratchThreadPromotionProvided = ScratchThreadPromotion.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -458,6 +489,9 @@ export const layerProduction = Layer.mergeAll(
     ),
   ),
   layerScheduledTaskProvided,
+  BotDatabase.layer,
+  layerEventBusProvided,
+  layerBotServiceProvided,
   layerWorkflowsProvided,
   layerScratchThreadPromotionProvided,
   layerSecretRequestsProvided,

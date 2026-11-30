@@ -148,10 +148,6 @@ export function useRightPanelSurfaceClose(input: {
 
   const closeSurface = useStableCallback((surface: RightPanelSurface) => {
     if (!threadRef) return;
-    if (surface.kind === "voice") {
-      useRightPanelStore.getState().setVoiceOpen(false);
-      return;
-    }
     if (surface.kind === "preview") {
       closeSurfaces([surface]);
       return;

@@ -271,6 +271,7 @@ interface MessagesTimelineProps {
   runningRunId?: RunId | null;
   turnDiffSummaries: ReadonlyArray<TurnDiffSummary>;
   routeThreadKey: string;
+  deferredWorkThreadRef?: TimelineRowSharedState["deferredWorkThreadRef"];
   displayThreadKey?: string;
   /** Off where another region already speaks the thread's status, like a subagent's bar. */
   announceTurnStatus?: boolean;
@@ -283,6 +284,7 @@ interface MessagesTimelineProps {
     intent?: SideThreadOpenIntent,
   ) => void;
   renderHtmlRender?: TimelineRowSharedState["renderHtmlRender"];
+  renderSentMessage?: TimelineRowSharedState["renderSentMessage"];
   turnItemSource?: TimelineRowSharedState["turnItemSource"];
   /**
    * The thread this one is a subagent or side chat of; `open` is absent when it cannot be
@@ -398,12 +400,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
   runningRunId = null,
   turnDiffSummaries,
   routeThreadKey,
+  deferredWorkThreadRef,
   displayThreadKey,
   announceTurnStatus = true,
   onOpenToolDiff,
   onOpenTurnDiff,
   onOpenThread,
   renderHtmlRender,
+  renderSentMessage,
   turnItemSource,
   parentThreadLink = null,
   workflowOpening = null,
@@ -1133,6 +1137,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     listRef,
     timestampFormat,
     routeThreadKey,
+    deferredWorkThreadRef,
     threadRef: citationThreadRef,
     markdownCwd,
     resolvedTheme,
@@ -1154,6 +1159,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     onOpenTurnDiff,
     onOpenThread,
     renderHtmlRender,
+    renderSentMessage,
     turnItemSource,
     workflowOpening,
     onForkFromRun,
@@ -1849,7 +1855,7 @@ function useDeferredWorkLoading(
   const gt = useGT();
   const ctx = use(TimelineRowCtx);
   const loadWork = useAtomCommand(threadEnvironment.loadEarlierHistory, { reportFailure: false });
-  const ref = parseScopedThreadKey(ctx.routeThreadKey);
+  const ref = ctx.deferredWorkThreadRef ?? parseScopedThreadKey(ctx.routeThreadKey);
   const environmentId = ref?.environmentId;
   const threadId = ref?.threadId;
   const anchorsKey = row.deferredWorkItemIds?.join("\n") ?? "";

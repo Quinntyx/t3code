@@ -180,6 +180,7 @@ function RootRouteBranch() {
   }
 
   const isWelcome = pathname === "/welcome";
+  const isBotsRoute = pathname === "/bots" || pathname.startsWith("/bots/");
   if (authGateState.status !== "authenticated" && authGateState.status !== "hosted-static") {
     return <Outlet />;
   }
@@ -213,8 +214,8 @@ function RootRouteBranch() {
   );
   const appShell = (
     <CommandPalette>
-      {/* Setup starts with an empty workspace, so the Welcome page has no thread list. */}
-      <AppSidebarLayout showSidebar={!isWelcome}>
+      {/* Setup starts with an empty workspace and Bots owns its own Discord-style sidebar. */}
+      <AppSidebarLayout showSidebar={!isWelcome && !isBotsRoute}>
         <Outlet />
       </AppSidebarLayout>
     </CommandPalette>

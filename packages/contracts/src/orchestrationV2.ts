@@ -195,17 +195,19 @@ export const OrchestrationV2AppThreadLineage = Schema.Struct({
   sideChat: Schema.optional(Schema.Boolean),
   /** An agent step of a workflow run, which the thread's `workflowRun` names. */
   workflowStep: Schema.optional(Schema.Boolean),
+  /** A persistent internal session owned by a Bot, hidden from the flat Threads sidebar. */
+  botSession: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2AppThreadLineage = typeof OrchestrationV2AppThreadLineage.Type;
 
 /**
- * Subagents and side chats live inside their parent's view, and a workflow run's agent steps
- * inside the run's, never in thread lists.
+ * Subagents, side chats, workflow steps, and internal bot sessions live outside thread lists.
  */
 export const isListedThreadLineage = (lineage: OrchestrationV2AppThreadLineage): boolean =>
   lineage.relationshipToParent !== "subagent" &&
   lineage.sideChat !== true &&
-  lineage.workflowStep !== true;
+  lineage.workflowStep !== true &&
+  lineage.botSession !== true;
 
 export const OrchestrationV2ContextTransferType = Schema.Literals([
   "fork",
@@ -2144,9 +2146,6 @@ export const OrchestrationV2TurnItem = Schema.Union([
     type: Schema.Literal("system_notice"),
     message: Schema.String,
     level: Schema.optional(OrchestrationV2SystemNoticeLevel),
-    voiceNotification: Schema.optional(
-      Schema.Struct({ urgency: Schema.Literals(["interrupt", "when_idle", "silent"]) }),
-    ),
     mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),
   }),
   Schema.Struct({
@@ -2668,29 +2667,11 @@ export const OrchestrationV2OlderSettledThreads = Schema.Struct({
 });
 export type OrchestrationV2OlderSettledThreads = typeof OrchestrationV2OlderSettledThreads.Type;
 
-export const VOICE_NOTIFICATION_LIMIT = 50;
-
-export const OrchestrationV2VoiceNotification = Schema.Struct({
-  id: TurnItemId,
-  message: Schema.String,
-  urgency: Schema.Literals(["interrupt", "when_idle", "silent"]),
-  occurredAt: IsoDateTime,
-});
-export type OrchestrationV2VoiceNotification = typeof OrchestrationV2VoiceNotification.Type;
-
-export const OrchestrationV2VoiceNotificationEntry = Schema.Struct({
-  threadId: ThreadId,
-  notification: OrchestrationV2VoiceNotification,
-});
-export type OrchestrationV2VoiceNotificationEntry =
-  typeof OrchestrationV2VoiceNotificationEntry.Type;
-
 export const OrchestrationV2ThreadShellSnapshot = Schema.Struct({
   schemaVersion: PositiveInt,
   snapshotSequence: NonNegativeInt,
   threads: Schema.Array(OrchestrationV2ThreadShell),
   archivedThreads: Schema.Array(OrchestrationV2ThreadShell),
-  recentVoiceNotifications: Schema.optionalKey(Schema.Array(OrchestrationV2VoiceNotificationEntry)),
 });
 export type OrchestrationV2ThreadShellSnapshot = typeof OrchestrationV2ThreadShellSnapshot.Type;
 
@@ -2732,11 +2713,6 @@ export const OrchestrationV2ShellStreamItem = Schema.Union([
     kind: Schema.Literal("snapshot"),
     snapshot: OrchestrationV2ShellSnapshot,
     resolvedRepositoryIdentityRoots: Schema.optionalKey(Schema.Array(Schema.String)),
-  }),
-  Schema.Struct({
-    kind: Schema.Literal("voice.notification"),
-    sequence: NonNegativeInt,
-    ...OrchestrationV2VoiceNotificationEntry.fields,
   }),
   Schema.Struct({
     kind: Schema.Literal("project.updated"),
@@ -3075,9 +3051,6 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     type: Schema.Literal("system_notice"),
     message: Schema.String,
     level: Schema.optional(OrchestrationV2SystemNoticeLevel),
-    voiceNotification: Schema.optional(
-      Schema.Struct({ urgency: Schema.Literals(["interrupt", "when_idle", "silent"]) }),
-    ),
     mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),
   }),
   Schema.Struct({
@@ -3476,6 +3449,8 @@ export const OrchestrationV2Command = Schema.Union([
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
     /** Only the server sets this, for a thread that is a workflow run's agent step. */
     workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
+    /** Only the server sets this, for a bot's persistent DM or room session thread. */
+    botSession: Schema.optional(Schema.Boolean),
     importedNativeThread: Schema.optional(
       Schema.Struct({
         ref: Schema.Struct({
@@ -3996,13 +3971,6 @@ export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
 
 // Excluded from dispatchCommand so only the server can send these.
 const OrchestrationV2InternalCommand = Schema.Union([
-  Schema.Struct({
-    type: Schema.Literal("thread.notify-voice"),
-    commandId: CommandId,
-    threadId: ThreadId,
-    message: TrimmedNonEmptyString.check(Schema.isMaxLength(16000)),
-    urgency: Schema.Literals(["interrupt", "when_idle", "silent"]),
-  }),
   Schema.Struct({
     type: Schema.Literal("thread.machine-import"),
     ...OrchestrationV2CreationFields,

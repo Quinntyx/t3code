@@ -64,7 +64,6 @@ import {
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
   ArrowLeftIcon,
-  AudioLinesIcon,
   BugIcon,
   ChartNoAxesColumnIcon,
   CheckIcon,
@@ -73,6 +72,7 @@ import {
   FileSearchIcon,
   FolderGit2Icon,
   FolderIcon,
+  BotIcon,
   FolderPlusIcon,
   GitBranchIcon,
   MessageSquareDashedIcon,
@@ -91,7 +91,6 @@ import {
   WorkflowIcon,
 } from "lucide-react";
 import { openThreadFind } from "./chat/threadFindStore";
-import { toggleVoice } from "../voice/controller";
 import { dispatchPreviewAction } from "./preview/previewActionBus";
 import { previewBridge } from "./preview/previewBridge";
 import {
@@ -1708,6 +1707,16 @@ function OpenCommandPaletteDialog(props: {
   if (environments.some((environment) => environment.serverConfig !== null)) {
     actionItems.push({
       kind: "action",
+      value: "action:bots",
+      searchTerms: ["bots", "channels", "rooms", "events", "automation"],
+      title: gt("Open Bots"),
+      icon: <BotIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        await navigate({ to: "/bots" });
+      },
+    });
+    actionItems.push({
+      kind: "action",
       value: "action:pull-requests",
       searchTerms: [
         ...new Set(
@@ -1819,17 +1828,6 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  if (activeThread)
-    actionItems.push({
-      kind: "action",
-      value: "action:voice",
-      searchTerms: ["voice", "assistant", "talk", "microphone"],
-      title: gt("Toggle Voice"),
-      icon: <AudioLinesIcon className={ITEM_ICON_CLASS} />,
-      run: async () => {
-        toggleVoice();
-      },
-    });
   actionItems.push({
     kind: "action",
     value: "action:settings",

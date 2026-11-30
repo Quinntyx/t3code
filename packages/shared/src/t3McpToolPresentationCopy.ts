@@ -119,6 +119,18 @@ const DISPLAY_NAMES: ReadonlyMap<string, string> = new Map([
   ["Preview an HTML page", msg("Preview an HTML page")],
   ["Render an HTML page", msg("Render an HTML page")],
   ["Send a message", msg("Send a message")],
+  ["Send a bot message", msg("Send a bot message")],
+  ["Update bot memory", msg("Update bot memory")],
+  ["Spawn a worker thread", msg("Spawn a worker thread")],
+  ["Extend a worker thread lifetime", msg("Extend a worker thread lifetime")],
+  ["Decline a pending request", msg("Decline a pending request")],
+  ["List bot worker threads", msg("List bot worker threads")],
+  ["Reset bot chat context", msg("Reset bot chat context")],
+  ["Notify the owning bot", msg("Notify the owning bot")],
+  ["Emit a stream event", msg("Emit a stream event")],
+  ["Subscribe to stream events", msg("Subscribe to stream events")],
+  ["List upcoming events", msg("List upcoming events")],
+  ["Cancel an event listener", msg("Cancel an event listener")],
 ]);
 
 /** @public */

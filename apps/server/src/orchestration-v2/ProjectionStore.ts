@@ -65,8 +65,6 @@ import type {
 import {
   OrchestrationV2PreviousAgentsPage as PreviousAgentsPageSchema,
   IDLE_COMPACTION_TEXT,
-  VOICE_NOTIFICATION_LIMIT,
-  OrchestrationV2VoiceNotificationEntry,
   idleCompactionOf,
   isQueuedProviderThreadPlaceholder,
   OrchestrationV2AppThreadJson as OrchestrationV2AppThreadJsonSchema,
@@ -1572,9 +1570,6 @@ const decodePullRequestThread = Schema.decodeUnknownEffect(
   Schema.fromJsonString(PullRequestThread),
 );
 
-const decodeVoiceNotificationEntry = Schema.decodeEffect(
-  Schema.fromJsonString(OrchestrationV2VoiceNotificationEntry),
-);
 const decodePreviousAgentsPage = Schema.decodeUnknownEffect(
   Schema.fromJsonString(PreviousAgentsPageSchema),
 );
@@ -9824,25 +9819,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     const readShellSnapshotRows = Effect.fn("ProjectionStore.readShellSnapshotRows")(function* (
       options: ShellSnapshotOptions | undefined,
     ) {
-      const recentVoiceNotificationRows = yield* sql<PayloadRow>`
-        SELECT json_object(
-          'threadId', item.thread_id,
-          'notification', json_object(
-            'id', item.turn_item_id,
-            'message', json_extract(item.payload_json, '$.message'),
-            'urgency', json_extract(item.payload_json, '$.voiceNotification.urgency'),
-            'occurredAt', item.updated_at
-          )
-        ) AS payload_json
-        FROM orchestration_v2_projection_turn_items item
-        JOIN orchestration_v2_projection_threads thread ON thread.thread_id = item.thread_id
-        WHERE item.type = 'system_notice'
-          AND json_valid(item.payload_json)
-          AND json_type(item.payload_json, '$.voiceNotification') = 'object'
-          AND thread.deleted_at IS NULL
-        ORDER BY item.updated_at DESC, item.ordinal DESC, item.turn_item_id DESC
-        LIMIT ${VOICE_NOTIFICATION_LIMIT}
-      `;
       const worktreeKey =
         options?.worktreePath === undefined
           ? undefined
@@ -9909,7 +9885,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         ),
       ]);
       return {
-        recentVoiceNotificationRows,
         targetThreadIds,
         threadRows,
         runRows,
@@ -9922,7 +9897,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     });
 
     const decodeShellSnapshot = Effect.fn("ProjectionStore.decodeShellSnapshot")(function* ({
-      recentVoiceNotificationRows,
       targetThreadIds,
       threadRows,
       runRows,
@@ -9968,10 +9942,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         snapshotSequence: sequenceRows[0]?.snapshot_sequence ?? 0,
         threads: shells.filter((thread) => thread.archivedAt === null),
         archivedThreads: shells.filter((thread) => thread.archivedAt !== null),
-        recentVoiceNotifications: yield* Effect.forEach(
-          recentVoiceNotificationRows.toReversed(),
-          (row) => decodeVoiceNotificationEntry(row.payload_json),
-        ),
       };
     }, Effect.mapError(shellSnapshotReadError));
 
@@ -10285,6 +10255,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         readonly root_thread_id: string;
         readonly side_chat: number | null;
         readonly workflow_step: number | null;
+        readonly bot_session: number | null;
         readonly delegated_from_environment_id: string | null;
         readonly delegated_from_thread_id: string | null;
         readonly delegated_from_title: string | null;
@@ -10302,6 +10273,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           json_extract(t.payload_json, '$.lineage.rootThreadId') AS root_thread_id,
           json_extract(t.payload_json, '$.lineage.sideChat') AS side_chat,
           json_extract(t.payload_json, '$.lineage.workflowStep') AS workflow_step,
+          json_extract(t.payload_json, '$.lineage.botSession') AS bot_session,
           json_extract(t.payload_json, '$.delegatedFrom.environmentId') AS delegated_from_environment_id,
           json_extract(t.payload_json, '$.delegatedFrom.threadId') AS delegated_from_thread_id,
           json_extract(t.payload_json, '$.delegatedFrom.title') AS delegated_from_title,
@@ -10319,6 +10291,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         lineage: {
           ...shellIndexLineage(row),
           ...(row.workflow_step === 1 ? { workflowStep: true } : {}),
+          ...(row.bot_session === 1 ? { botSession: true } : {}),
         },
         ...(row.delegated_from_environment_id === null || row.delegated_from_thread_id === null
           ? {}
@@ -10483,6 +10456,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           AND t.archived_at IS NULL
           AND json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
           AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
+          AND json_extract(t.payload_json, '$.lineage.workflowStep') IS NOT 1
+          AND json_extract(t.payload_json, '$.lineage.botSession') IS NOT 1
           AND json_extract(t.payload_json, '$.settledOverride') = 'settled'
           AND json_extract(t.payload_json, '$.settledAt') IS NOT NULL${
             projectIds === undefined ? sql`` : sql` AND t.project_id IN ${sql.in(projectIds)}`

@@ -42,6 +42,8 @@ export interface MarkdownExtensions {
   };
   /** Expand GitHub `:alias:` emoji shortcodes in prose outside code. */
   readonly githubEmoji?: boolean;
+  /** Canonical bot handles to autolink as `t3-context://v1/bot-mention/<handle>` outside code and links. */
+  readonly botMentionHandles?: ReadonlyArray<string>;
 }
 
 export interface WordsHastOptions {
@@ -563,7 +565,78 @@ const link = (href: string, label: string, properties: Element["properties"] = {
   children: [{ type: "text", value: label }],
 });
 
-/** Links in text: absolute file paths (remarkLinkAbsoluteFilePaths), then a change request's references. */
+const BOT_MENTION_URL_PREFIX = "t3-context://v1/bot-mention/";
+const BOT_MENTION_BOUNDARY = /[\s([{"'“‘:,;!>—–]/;
+const BOT_MENTION_HANDLE_CHAR = /[A-Za-z0-9_-]/;
+const PLAIN_URL_RE = /https?:\/\/[^\s<>()]+/g;
+const botMentionHandleMapCache = new WeakMap<ReadonlyArray<string>, ReadonlyMap<string, string>>();
+
+function getBotMentionHandleMap(handles: ReadonlyArray<string>): ReadonlyMap<string, string> {
+  let cached = botMentionHandleMapCache.get(handles);
+  if (cached === undefined) {
+    const map = new Map<string, string>();
+    for (const handle of handles) {
+      map.set(handle.toLowerCase(), handle);
+    }
+    botMentionHandleMapCache.set(handles, map);
+    cached = map;
+  }
+  return cached;
+}
+
+function linkBotMentionsInText(
+  text: string,
+  handles: ReadonlyMap<string, string>,
+): ElementContent[] | null {
+  if (!text.includes("@") || handles.size === 0) return null;
+  // Skip bare http(s) URLs that were not autolinked so query/path `@handle` segments stay untouched.
+  const urlRanges: Array<{ readonly start: number; readonly end: number }> = [];
+  PLAIN_URL_RE.lastIndex = 0;
+  let urlMatch: RegExpExecArray | null;
+  while ((urlMatch = PLAIN_URL_RE.exec(text)) !== null) {
+    urlRanges.push({ start: urlMatch.index, end: urlMatch.index + urlMatch[0].length });
+  }
+  const inUrl = (pos: number) => urlRanges.some((range) => pos >= range.start && pos < range.end);
+
+  const out: ElementContent[] = [];
+  let cursor = 0;
+  let index = 0;
+  while (index < text.length) {
+    if (text[index] !== "@") {
+      index += 1;
+      continue;
+    }
+    if (inUrl(index)) {
+      index += 1;
+      continue;
+    }
+    if (index > 0 && !BOT_MENTION_BOUNDARY.test(text[index - 1]!)) {
+      index += 1;
+      continue;
+    }
+    let end = index + 1;
+    while (end < text.length && BOT_MENTION_HANDLE_CHAR.test(text[end]!)) end += 1;
+    const rawHandle = text.slice(index + 1, end);
+    const canonical = rawHandle.length > 0 ? handles.get(rawHandle.toLowerCase()) : undefined;
+    if (!canonical) {
+      index += 1;
+      continue;
+    }
+    if (index > cursor) {
+      out.push({ type: "text", value: text.slice(cursor, index) });
+    }
+    out.push(link(`${BOT_MENTION_URL_PREFIX}${canonical}`, `@${canonical}`));
+    cursor = end;
+    index = end;
+  }
+  if (out.length === 0) return null;
+  if (cursor < text.length) {
+    out.push({ type: "text", value: text.slice(cursor) });
+  }
+  return out;
+}
+
+/** Links in text: absolute file paths (remarkLinkAbsoluteFilePaths), change request references, then bot mentions. */
 function linkText(value: string, walk: Walk): ElementContent[] | null {
   let parts: ElementContent[] = [];
   let offset = 0;
@@ -592,6 +665,14 @@ function linkText(value: string, walk: Walk): ElementContent[] | null {
       }
       if (start < part.value.length) linked.push({ type: "text", value: part.value.slice(start) });
       return linked;
+    });
+  }
+  const botMentionHandles = walk.options.extensions.botMentionHandles;
+  if (botMentionHandles && botMentionHandles.length > 0) {
+    const handleMap = getBotMentionHandleMap(botMentionHandles);
+    parts = parts.flatMap((part) => {
+      if (part.type !== "text") return [part];
+      return linkBotMentionsInText(part.value, handleMap) ?? [part];
     });
   }
   return parts.length === 1 && parts[0]!.type === "text" ? null : parts;

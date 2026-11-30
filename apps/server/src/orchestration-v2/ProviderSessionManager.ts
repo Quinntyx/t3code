@@ -1,3 +1,5 @@
+import * as BotDatabase from "../bots/BotDatabase.ts";
+import { loadBotAppContextEntries } from "../bots/BotContextLookup.ts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
@@ -478,6 +480,7 @@ export const layerWithOptions = (
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
+      const botDatabase = yield* Effect.serviceOption(BotDatabase.BotDatabase);
       const eventSink = yield* EventSink.EventSinkV2;
       const commandOutput = yield* CommandOutputHub.CommandOutputHub;
       const promptSuggestionStore = yield* SubscriptionRef.make<
@@ -639,10 +642,14 @@ export const layerWithOptions = (
                 if (Option.getOrElse(backgroundWait, () => false)) {
                   capabilities.add("background-wait");
                 }
-                const subagent = yield* projectionStore.getThread(threadId).pipe(
-                  Effect.map((thread) => thread.lineage.relationshipToParent === "subagent"),
-                  Effect.orElseSucceed(() => false),
+                const threadLineage = yield* projectionStore.getThread(threadId).pipe(
+                  Effect.map((thread) => ({
+                    subagent: thread.lineage.relationshipToParent === "subagent",
+                    botSession: thread.lineage.botSession === true,
+                  })),
+                  Effect.orElseSucceed(() => ({ subagent: false, botSession: false })),
                 );
+                const { subagent, botSession } = threadLineage;
                 const existing = yield* mcpSessions.read(threadId);
                 if (existing !== undefined) {
                   // Reserve before async validation so release cannot revoke between validation and reservation.
@@ -668,7 +675,8 @@ export const layerWithOptions = (
                     (Option.isNone(backgroundWait) ||
                       resolved.capabilities.has("background-wait") === backgroundWait.value) &&
                     // A credential issued while the lineage read failed is replaced once it works.
-                    (resolved.thread.subagent === true) === subagent
+                    (resolved.thread.subagent === true) === subagent &&
+                    (resolved.thread.botSession === true) === botSession
                   ) {
                     return { mcpCredentialId: existing.providerSessionId, issued: false };
                   }
@@ -681,6 +689,7 @@ export const layerWithOptions = (
                   browserToolsAvailable,
                   capabilities,
                   subagent,
+                  botSession,
                 });
                 yield* mcpSessions.set({
                   ...credential.config,
@@ -2711,7 +2720,23 @@ export const layerWithOptions = (
                   () =>
                     agentFeedbackMode.pipe(
                       Effect.flatMap((agentFeedback) =>
-                        runtime.startTurn({ ...input, agentFeedback }),
+                        Effect.gen(function* () {
+                          let nextAppContext = input.appContext;
+                          if (Option.isSome(botDatabase)) {
+                            const botEntries = yield* loadBotAppContextEntries(
+                              botDatabase.value,
+                              input.threadId,
+                            );
+                            if (botEntries.length > 0) {
+                              nextAppContext = [...(nextAppContext ?? []), ...botEntries];
+                            }
+                          }
+                          return yield* runtime.startTurn({
+                            ...input,
+                            ...(nextAppContext === undefined ? {} : { appContext: nextAppContext }),
+                            agentFeedback,
+                          });
+                        }),
                       ),
                       turnMetrics("send", input.modelSelection.model),
                     ),

@@ -1496,6 +1496,38 @@ describe("HTML renders in the timeline", () => {
     });
     expect(rowsFor(entries, false)).toEqual(["message", "turn-fold", "sent-message", "message"]);
     expect(turn(send("running")).some((entry) => entry.kind === "sent-message")).toBe(false);
+
+    // Completed send_bot_message promotes to top-level sent-message with persisted message metadata,
+    // while running or failed calls stay normal work rows.
+    const botSend = (
+      status: OrchestrationV2TurnItem["status"],
+      output?: unknown,
+    ): OrchestrationV2TurnItem => ({
+      ...base("bot-send", 2),
+      status,
+      type: "dynamic_tool",
+      toolName: "t3-code.send_bot_message",
+      input: { message: "Hello channel" },
+      ...(output === undefined ? {} : { output }),
+    });
+    const botEntries = turn(
+      botSend("completed", {
+        structuredContent: { messageId: "botmsg_1", botId: "bot_1", roomId: "room_1", sent: true },
+        content: [],
+      }),
+    );
+    expect(botEntries.find((entry) => entry.kind === "sent-message")).toMatchObject({
+      id: "bot-send",
+      runId,
+      botMessage: { messageId: "botmsg_1", botId: "bot_1", roomId: "room_1" },
+    });
+    expect(rowsFor(botEntries, false)).toEqual(["message", "turn-fold", "sent-message", "message"]);
+    expect(turn(botSend("running")).some((entry) => entry.kind === "sent-message")).toBe(false);
+    expect(
+      turn(
+        botSend("completed", { isError: true, structuredContent: { messageId: "botmsg_2" } }),
+      ).some((entry) => entry.kind === "sent-message"),
+    ).toBe(false);
   });
 
   it("hosts a captured MCP app after its tool row, from any provider's tool", () => {

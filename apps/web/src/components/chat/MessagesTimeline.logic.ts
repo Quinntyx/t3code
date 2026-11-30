@@ -689,6 +689,7 @@ type MessagesTimelineRowContent =
       id: string;
       createdAt: string;
       text: string;
+      botMessage?: import("@t3tools/shared/toolOutput").BotSentMessageReference;
     }
   | {
       kind: "mcp-app";
@@ -2248,6 +2249,7 @@ export function deriveMessagesTimelineRows(
         id: timelineEntry.id,
         createdAt: timelineEntry.createdAt,
         text: timelineEntry.text,
+        ...(timelineEntry.botMessage === undefined ? {} : { botMessage: timelineEntry.botMessage }),
       });
       continue;
     }
@@ -2872,7 +2874,13 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
 
     case "sent-message": {
       const bs = b as typeof a;
-      return a.createdAt === bs.createdAt && a.text === bs.text;
+      return (
+        a.createdAt === bs.createdAt &&
+        a.text === bs.text &&
+        a.botMessage?.messageId === bs.botMessage?.messageId &&
+        a.botMessage?.roomId === bs.botMessage?.roomId &&
+        a.botMessage?.botId === bs.botMessage?.botId
+      );
     }
 
     case "mcp-app": {

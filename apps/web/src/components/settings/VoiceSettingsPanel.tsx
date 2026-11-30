@@ -147,7 +147,6 @@ import { useSearchableSetting } from "./settingsSearch";
 import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeContext";
 import { useScopedModelDisabledReason } from "./useScopedModelAvailability";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
-import { VoicePanelSettings } from "../../voice/VoiceSettings";
 
 const OFF = "off";
 const DEVICE = "device";
@@ -1902,7 +1901,6 @@ export function VoiceSettingsPanel() {
           />
         ) : null}
       </SettingsSection>
-      <VoicePanelSettings />
     </SettingsPageContainer>
   );
 }

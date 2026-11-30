@@ -18,8 +18,15 @@ import {
 import { resolveT3McpToolId } from "./t3McpToolPresentation.ts";
 
 export const SEND_TO_USER_TOOL_NAME = "send_to_user";
+const SEND_BOT_MESSAGE_TOOL_NAME = "send_bot_message";
 // 4,000 UTF-16 units stay inside MAX_PARSED_BYTES even as 3-byte characters.
 export const SEND_TO_USER_MAX_LENGTH = 4_000;
+
+export interface BotSentMessageReference {
+  readonly messageId: string;
+  readonly botId?: string;
+  readonly roomId?: string | null;
+}
 
 const MAX_PARSED_BYTES = 16_384;
 const MAX_METADATA_BYTES = 8_192;
@@ -47,6 +54,8 @@ interface CompactToolOutput {
   isError?: true;
   threadId?: string;
   messageId?: string;
+  botId?: string;
+  roomId?: string | null;
   taskId?: string;
   scheduledTaskId?: string;
   status?: "rolled_back";
@@ -137,9 +146,15 @@ export function compactDynamicToolOutput(value: unknown): CompactToolOutput | un
   const output: CompactToolOutput = result.failed ? { isError: true } : {};
   const data = budget.exceeded ? undefined : result.data;
   if (data !== undefined) {
-    for (const key of ["threadId", "messageId", "taskId", "scheduledTaskId"] as const) {
+    for (const key of ["threadId", "messageId", "botId", "taskId", "scheduledTaskId"] as const) {
       const id = boundedId(data[key]);
       if (id !== undefined) output[key] = id;
+    }
+    if (data.roomId === null) {
+      output.roomId = null;
+    } else {
+      const roomId = boundedId(data.roomId);
+      if (roomId !== undefined) output.roomId = roomId;
     }
     if (data.status === "rolled_back") output.status = "rolled_back";
     for (const key of ["linkedCount", "unlinkedCount"] as const) {
@@ -236,6 +251,31 @@ export function sentMessageFromToolItem(item: {
   }
   const output = compactDynamicToolOutput(item.output);
   return output?.isError ? undefined : output?.sentMessage;
+}
+
+/** Reference to a persisted chat message created by a completed `send_bot_message` tool call. */
+export function botSentMessageFromToolItem(item: {
+  readonly toolName: string | null | undefined;
+  readonly output?: unknown;
+}): BotSentMessageReference | undefined {
+  if (
+    item.toolName !== OPENCODE_CODE_MODE_TOOL_NAME &&
+    resolveT3McpToolId(item.toolName) !== SEND_BOT_MESSAGE_TOOL_NAME
+  ) {
+    return undefined;
+  }
+  const output = compactDynamicToolOutput(item.output);
+  if (!output || output.isError || output.messageId === undefined) {
+    return undefined;
+  }
+  if (item.toolName === OPENCODE_CODE_MODE_TOOL_NAME && output.botId === undefined) {
+    return undefined;
+  }
+  return {
+    messageId: output.messageId,
+    ...(output.botId === undefined ? {} : { botId: output.botId }),
+    ...(output.roomId === undefined ? {} : { roomId: output.roomId }),
+  };
 }
 
 /** The thread-owned file `preview_recording_stop` stored for the agent. */

@@ -37,6 +37,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthProvidersManageScope,
   type AuthEnvironmentScope,
+  type EventBusSnapshot,
   type ScheduledTaskListResult,
   WorkflowRequestError,
   AuthSessionId,
@@ -130,6 +131,8 @@ import { MachineHandoffError } from "@t3tools/contracts";
 import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
+import * as BotService from "./bots/BotService.ts";
+import * as EventBusService from "./bots/EventBusService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
 import * as WorkflowRuntime from "./workflows/WorkflowRuntime.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
@@ -1404,6 +1407,8 @@ export const layerWsRpc = (
       const threadViewers = yield* ThreadViewers.ThreadViewers;
       const providerSessionManager = yield* ProviderSessionManager.ProviderSessionManagerV2;
       const scheduledTasks = yield* ScheduledTasks.ScheduledTaskService;
+      const bots = yield* BotService.BotService;
+      const eventBus = yield* EventBusService.EventBusService;
       const workflows = yield* Workflows.Workflows;
       const workflowDefinitions = yield* WorkflowRuntime.WorkflowDefinitions;
       // The service's messages are built from its own attributes, so they are safe to send.
@@ -1544,6 +1549,13 @@ export const layerWsRpc = (
           : {
               ...result,
               tasks: result.tasks.map(({ webhook: _webhook, ...task }) => task),
+            };
+      const withVisibleEventSourceWebhookUrls = (snapshot: EventBusSnapshot): EventBusSnapshot =>
+        currentSession.scopes.includes(AuthOrchestrationOperateScope)
+          ? snapshot
+          : {
+              ...snapshot,
+              sources: snapshot.sources.map(({ webhookUrl: _webhookUrl, ...source }) => source),
             };
       const authorizeEffect = <A, E, R>(
         requiredScope: AuthEnvironmentScope,
@@ -2350,6 +2362,37 @@ export const layerWsRpc = (
           Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
             Effect.andThen(scheduledTasks.getWebhookDelivery(input)),
           ),
+        [WS_METHODS.botsSubscribe]: (input) => bots.subscribeList(input),
+        [WS_METHODS.botsUpsert]: (input) => bots.upsert(input),
+        [WS_METHODS.botsDelete]: (input) => bots.delete(input),
+        [WS_METHODS.botsCategoriesUpsert]: (input) => bots.upsertCategory(input),
+        [WS_METHODS.botsCategoriesDelete]: (input) => bots.deleteCategory(input),
+        [WS_METHODS.botsRoomsUpsert]: (input) => bots.upsertRoom(input),
+        [WS_METHODS.botsRoomsDelete]: (input) => bots.deleteRoom(input),
+        [WS_METHODS.botsMessagesList]: (input) => bots.listMessages(input),
+        [WS_METHODS.botsMessagesSubscribe]: (input) => bots.subscribeMessages(input),
+        [WS_METHODS.botsSendMessage]: (input) => bots.sendMessage(input),
+        [WS_METHODS.botsMarkRead]: (input) => bots.markRead(input),
+        [WS_METHODS.botsResetContext]: (input) => bots.resetContext(input),
+        [WS_METHODS.botsUpdateMemory]: (input) => bots.updateMemory(input),
+        [WS_METHODS.botsReflectNow]: (input) => bots.reflectNow(input),
+        [WS_METHODS.botsAssignThread]: (input) => bots.assignThread(input),
+        [WS_METHODS.botsExtendThreadLifetime]: (input) => bots.extendThreadLifetime(input),
+        [WS_METHODS.botsListInbox]: (input) => bots.listInbox(input),
+        [WS_METHODS.botsPushEvent]: (input) => bots.pushEvent(input),
+        [WS_METHODS.eventsSubscribe]: (input) =>
+          eventBus.subscribe(input).pipe(Stream.map(withVisibleEventSourceWebhookUrls)),
+        [WS_METHODS.eventsSourcesUpsert]: (input) => eventBus.upsertSource(input),
+        [WS_METHODS.eventsSourcesSetEnabled]: (input) => eventBus.setSourceEnabled(input),
+        [WS_METHODS.eventsSourcesDelete]: (input) => eventBus.deleteSource(input),
+        [WS_METHODS.eventsSourcesRotateWebhookToken]: (input) => eventBus.rotateWebhookToken(input),
+        [WS_METHODS.eventsListenersUpsert]: (input) => eventBus.upsertListener(input),
+        [WS_METHODS.eventsListenersSetEnabled]: (input) => eventBus.setListenerEnabled(input),
+        [WS_METHODS.eventsListenersDelete]: (input) => eventBus.deleteListener(input),
+        [WS_METHODS.eventsEmit]: (input) => eventBus.emit(input),
+        [WS_METHODS.eventsCancel]: (input) => eventBus.cancelEvent(input),
+        [WS_METHODS.eventsAttachHeartbeatPreset]: (input) => eventBus.attachHeartbeatPreset(input),
+        [WS_METHODS.eventsAttachDreamingPreset]: (input) => eventBus.attachDreamingPreset(input),
         [WS_METHODS.serverProbe]: (_input) =>
           Effect.map(DateTime.now, (now) => ({ serverTime: DateTime.formatIso(now) })),
         [WS_METHODS.serverGetConfig]: (_input) =>

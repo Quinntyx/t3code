@@ -3,6 +3,7 @@ import { asLaunchingThread } from "@t3tools/client-runtime/state/thread-inbox";
 import { ownStackPullRequests } from "@t3tools/client-runtime/threadStacks";
 import { waitingOnAgents } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { ThreadHoverCard, ThreadHoverCardPopup } from "../ThreadHoverCard";
+import { SidebarThreadBotBadge } from "../bots/SidebarThreadBotBadge";
 import { ThreadTerminalStatusButton } from "../ThreadStatusIndicators";
 import { discardComposerDraft } from "../../lib/discardComposerDraft";
 import { formatWorktreePathForDisplay } from "../../worktreeCleanup";
@@ -1455,6 +1456,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
           <span className="flex-1" />
         )}
         {terminalStatusIcon}
+        <SidebarThreadBotBadge environmentId={thread.environmentId} threadId={thread.id} />
         {prBadge}
         {issueBadge}
         {diff ? (

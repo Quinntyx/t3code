@@ -228,25 +228,6 @@ const ScheduledTaskRunTool = Tool.make("run_scheduled_task_now", {
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
 
-const NotifyVoiceTool = Tool.make("notify_voice", {
-  description:
-    "Record a visible notification in this thread for client-side Voice assistants. Recording does not mean anyone heard it. Use interrupt for urgent decisions, when_idle for normal updates, silent for background context.",
-  parameters: Schema.Struct({
-    message: TrimmedNonEmptyString.check(Schema.isMaxLength(16000)),
-    urgency: Schema.Literals(["interrupt", "when_idle", "silent"]),
-  }),
-  success: Schema.Struct({ recorded: Schema.Literal(true) }),
-  failure: OrchestratorMcpFailure,
-  dependencies: [
-    ThreadManagementService.ThreadManagementService,
-    McpInvocationContext.McpInvocationContext,
-    SecureRandom.SecureRandom,
-  ],
-})
-  .annotate(Tool.Destructive, false)
-  .annotate(Tool.OpenWorld, false)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
-
 const SubmitOutputTool = Tool.make("t3_submit_output", {
   ...commandTool,
   description:
@@ -261,7 +242,6 @@ const SubmitOutputTool = Tool.make("t3_submit_output", {
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 export const ThreadToolkit = Toolkit.make(
-  NotifyVoiceTool,
   ScheduledTaskRunTool,
   ThreadSearchTool,
   ThreadConfigureTool,

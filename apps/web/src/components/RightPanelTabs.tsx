@@ -40,7 +40,6 @@ import { restrictToFirstScrollableAncestor, restrictToHorizontalAxis } from "@dn
 import { horizontalListSortingStrategy, SortableContext, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import {
-  AudioLines,
   Bot,
   CircleDotIcon,
   Smartphone,
@@ -164,7 +163,6 @@ export interface RightPanelTabsProps {
   onAddFiles: () => void;
   onAddPullRequest: () => void;
   onAddPullRequests: () => void;
-  onAddVoice?: () => void;
   onAddDevice: () => void;
   /** Absent where side chats are not offered. */
   onAddSideChat?: (() => void) | undefined;
@@ -376,7 +374,6 @@ function RightPanelEmptyState(props: {
   onAddFiles: () => void;
   onAddPullRequest: () => void;
   onAddPullRequests: () => void;
-  onAddVoice?: () => void;
   onAddDevice: () => void;
   /** Absent where side chats are not offered. */
   onAddSideChat?: (() => void) | undefined;
@@ -450,14 +447,6 @@ function RightPanelEmptyState(props: {
       available: props.pullRequestsAvailable,
       disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.pullRequests),
       onClick: props.onAddPullRequests,
-    },
-    {
-      label: msg("Voice"),
-      icon: AudioLines,
-      shortcut: "V",
-      available: props.onAddVoice !== undefined,
-      disabledReason: gt("Open a thread to use Voice."),
-      onClick: props.onAddVoice ?? (() => undefined),
     },
     {
       label: msg("Device"),
@@ -673,8 +662,6 @@ function surfaceTitle(
     case "issue":
       // A git host numbers its issues; a tracker with keys of its own, such as Linear, names them.
       return /^\d+$/.test(surface.key) ? `#${surface.key}` : surface.key;
-    case "voice":
-      return resolve(msg("Voice"));
     case "device":
       return surface.title ?? surface.target?.name ?? resolve(msg("Device"));
     case "thread":
@@ -779,8 +766,6 @@ function SurfaceIcon({
       return <IssueSurfaceIcon surface={surface} environmentId={environmentId} />;
     case "thread":
       return <SideChatTabIcon environmentId={environmentId} threadId={surface.threadId} />;
-    case "voice":
-      return <AudioLines className="size-3 shrink-0" />;
     case "linked-thread":
       return <MessagesSquare className="size-3 shrink-0" />;
     case "device":
@@ -965,11 +950,10 @@ function SortableTabList(props: {
 }) {
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }));
   const { onMove } = props;
-  const sortable = props.surfaces.filter((surface) => surface.kind !== "voice");
-  const surfaceIds = sortable.map((surface) => surface.id);
+  const surfaceIds = props.surfaces.map((surface) => surface.id);
   const handleDragEnd = ({ active, over }: DragEndEvent) => {
     if (!over || active.id === over.id) return;
-    const toIndex = sortable.findIndex((surface) => surface.id === over.id);
+    const toIndex = props.surfaces.findIndex((surface) => surface.id === over.id);
     if (toIndex >= 0) onMove?.(String(active.id), toIndex);
   };
   return (
@@ -1053,7 +1037,7 @@ function RightPanelTab(
     id: surface.id,
     disabled: props.dragDisabled,
   });
-  const dragListeners = surface.kind === "voice" ? {} : listeners;
+  const dragListeners = listeners;
   const sideChatShell = useQuietThreadShell(
     surface.kind === "thread" && props.environmentId !== null
       ? scopeThreadRef(props.environmentId, surface.threadId)
@@ -1344,14 +1328,6 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
       available: props.pullRequestsAvailable,
       disabledReason: messages(SURFACE_DISABLED_REASONS.pullRequests),
       onClick: props.onAddPullRequests,
-    },
-    {
-      label: msg("Voice"),
-      icon: AudioLines,
-      shortcut: "V",
-      available: props.onAddVoice !== undefined,
-      disabledReason: gt("Open a thread to use Voice."),
-      onClick: props.onAddVoice ?? (() => undefined),
     },
     {
       label: msg("Device"),
@@ -1651,11 +1627,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   <RightPanelTab
                     key={surface.id}
                     surface={surface}
-                    dragDisabled={
-                      !props.onMoveSurface ||
-                      renamingDevice === surface.id ||
-                      surface.kind === "voice"
-                    }
+                    dragDisabled={!props.onMoveSurface || renamingDevice === surface.id}
                     active={surface.id === props.activeSurfaceId}
                     pending={props.pendingSurfaceIds.has(surface.id)}
                     title={surfaceTitle(
@@ -1834,7 +1806,6 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
             onAddNotebook={props.onAddNotebook}
             onAddPullRequest={props.onAddPullRequest}
             onAddPullRequests={props.onAddPullRequests}
-            {...(props.onAddVoice ? { onAddVoice: props.onAddVoice } : {})}
             onAddDevice={props.onAddDevice}
             onAddSideChat={props.onAddSideChat}
             browserAvailable={props.browserAvailable}

@@ -172,6 +172,7 @@ import * as ReplayMarkers from "./auth/replayMarkers.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as CodexManagedTokenBroker from "./provider/CodexManagedTokenBroker.ts";
 import * as WebhookRoute from "./scheduledTasks/webhookRoute.ts";
+import * as EventBusService from "./bots/EventBusService.ts";
 import * as RelayDeliveryProof from "./scheduledTasks/RelayDeliveryProof.ts";
 import * as HeldHooksWaker from "./relay/HeldHooksWaker.ts";
 import * as McpOAuth from "./auth/McpOAuth.ts";
@@ -978,6 +979,19 @@ const layerMakeRoutes = Layer.mergeAll(
     PullRequestStackService.PullRequestStackService.pipe(
       Effect.flatMap((stacks) => stacks.start()),
     ),
+  ),
+  // Forwards external MCP push notifications into the unified Event Bus.
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const externalMcp = yield* ExternalMcpServers.ExternalMcpServers;
+      const eventBus = yield* EventBusService.EventBusService;
+      yield* externalMcp.notifications.pipe(
+        Stream.runForEach((notification) =>
+          eventBus.handleMcpPushNotification(notification).pipe(Effect.ignore),
+        ),
+        Effect.forkScoped,
+      );
+    }),
   ),
 ).pipe(
   Layer.provide(

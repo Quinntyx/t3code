@@ -33,6 +33,8 @@ export type SettingsPath =
   | "/settings/devices"
   | "/settings/email"
   | "/settings/capabilities"
+  | "/settings/bots"
+  | "/settings/event-sources"
   | "/settings/scheduled-tasks"
   | "/settings/source-control"
   | "/settings/worktrees"
@@ -113,7 +115,9 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/devices": msg("Devices"),
   "/settings/email": msg("Email"),
   "/settings/capabilities": msg("General"),
-  "/settings/scheduled-tasks": msg("Scheduled tasks"),
+  "/settings/bots": msg("Bots"),
+  "/settings/event-sources": msg("Event sources"),
+  "/settings/scheduled-tasks": msg("Event queue"),
   "/settings/source-control": msg("Source control & issues"),
   "/settings/worktrees": msg("Worktrees"),
   "/settings/connections": msg("Environments"),
@@ -158,13 +162,11 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
   },
   {
     heading: msg("Agents"),
-    paths: [
-      "/settings/providers",
-      "/settings/threads",
-      "/settings/browser",
-      "/settings/devices",
-      "/settings/scheduled-tasks",
-    ],
+    paths: ["/settings/providers", "/settings/threads", "/settings/browser", "/settings/devices"],
+  },
+  {
+    heading: msg("Bots"),
+    paths: ["/settings/bots", "/settings/event-sources", "/settings/scheduled-tasks"],
   },
   {
     heading: msg("Capabilities"),
@@ -743,24 +745,6 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("test voice speech model transcription recognition")],
   },
   {
-    id: "voice-key",
-    title: msg("Device Gemini API key"),
-    to: "/settings/voice",
-    searchTerms: [msg("voice panel assistant gemini local device key save remove privacy")],
-  },
-  {
-    id: "voice-model",
-    title: msg("Live model"),
-    to: "/settings/voice",
-    searchTerms: [msg("voice panel gemini live audio model")],
-  },
-  {
-    id: "voice-shortcuts",
-    title: msg("Voice panel shortcuts"),
-    to: "/settings/voice",
-    searchTerms: [msg("voice keyboard keybindings microphone mute connect disconnect")],
-  },
-  {
     id: "auto-settle-inactive-threads",
     title: msg("Auto-settle inactive threads"),
     to: "/settings/threads",
@@ -1198,9 +1182,22 @@ export const SETTINGS_SEARCH_ITEMS = [
     providerSettingsOnly: true,
   },
   {
+    id: "bots",
+    title: msg("Bots"),
+    to: "/settings/bots",
+    searchTerms: [msg("bot agents channels rooms mentions memory dreaming reactive")],
+  },
+  {
+    id: "event-sources",
+    title: msg("Event sources"),
+    to: "/settings/event-sources",
+    searchTerms: [msg("heartbeat timer webhook mcp push recurring schedule")],
+  },
+  {
     id: "scheduled-tasks",
-    title: msg("Scheduled tasks"),
+    title: msg("Event queue"),
     to: "/settings/scheduled-tasks",
+    searchTerms: [msg("scheduled tasks automations timers upcoming timeline queue")],
   },
   {
     id: "agent-browser-access",
@@ -1717,6 +1714,8 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/connections": "connections",
   "/settings/access": "connections",
   "/settings/secrets": null,
+  "/settings/bots": null,
+  "/settings/event-sources": null,
   "/settings/scheduled-tasks": null,
   "/settings/maintenance": null,
   "/settings/labs": null,

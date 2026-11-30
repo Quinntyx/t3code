@@ -91,7 +91,11 @@ export type T3McpToolSummaryAction =
   | "device"
   | "html-preview"
   | "html-render"
-  | "send-to-user";
+  | "send-to-user"
+  | "bot-memory"
+  | "bot-thread-action"
+  | "notify-bot"
+  | "event-bus";
 
 export interface T3McpToolDefinition {
   readonly displayName: string;
@@ -249,7 +253,6 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   email_tag: tool(["Tag", "Tagging", "Tagged", "emails"], "connectors"),
   email_attachment: tool(["Read", "Reading", "Read", "an email attachment"], "connectors"),
   email_refresh: tool(["Refresh", "Refreshing", "Refreshed", "email inbox"], "connectors"),
-  notify_voice: tool(["Notify", "Notifying", "Notified", "voice assistant"], "thread-update"),
   tool_search: tool(["Search", "Searching", "Searched", "available tools"], "capabilities"),
   t3_feedback: tool(["Send", "Sending", "Sent", "feedback"], "thread-update"),
   create_threads: tool(["Create", "Creating", "Created", "T3 threads"], "thread-create"),
@@ -471,6 +474,27 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   html_preview: tool(["Preview", "Previewing", "Previewed", "an HTML page"], "html-preview"),
   html_render: tool(["Render", "Rendering", "Rendered", "an HTML page"], "html-render"),
   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
+  send_bot_message: tool(["Send", "Sending", "Sent", "a bot message"], "send-to-user"),
+  bot_memory: tool(["Update", "Updating", "Updated", "bot memory"], "bot-memory"),
+  bot_spawn_thread: tool(["Spawn", "Spawning", "Spawned", "a worker thread"], "thread-create"),
+  bot_extend_thread_lifetime: tool(
+    ["Extend", "Extending", "Extended", "a worker thread lifetime"],
+    "bot-thread-action",
+  ),
+  bot_decline_request: tool(
+    ["Decline", "Declining", "Declined", "a pending request"],
+    "bot-thread-action",
+  ),
+  bot_list_threads: tool(["List", "Listing", "Listed", "bot worker threads"], "thread-list"),
+  bot_reset_context: tool(["Reset", "Resetting", "Reset", "bot chat context"], "bot-thread-action"),
+  notify_bot: tool(["Notify", "Notifying", "Notified", "the owning bot"], "notify-bot"),
+  event_emit: tool(["Emit", "Emitting", "Emitted", "a stream event"], "event-bus"),
+  event_listen: tool(["Subscribe", "Subscribing", "Subscribed", "to stream events"], "event-bus"),
+  event_list_upcoming: tool(["List", "Listing", "Listed", "upcoming events"], "event-bus"),
+  event_cancel_listener: tool(
+    ["Cancel", "Cancelling", "Cancelled", "an event listener"],
+    "event-bus",
+  ),
 };
 
 export const T3_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(Object.keys(T3_MCP_TOOLS));

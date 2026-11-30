@@ -126,6 +126,13 @@ export const layer = McpToolAccess.toLayer(ConnectorsToolkit, {
         return yield* new OrchestratorMcpFailure({ code: "capability_denied", message: EMAIL_OFF });
       }
       const thread = yield* McpInvocationContext.requireThreadScope(scope, "compose_email");
+      if (thread.thread.botSession === true) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message:
+            "Persistent bot sessions cannot draft emails directly; delegate to a worker thread.",
+        });
+      }
       const emailRequests = yield* EmailRequests.EmailRequests;
       return yield* emailRequests.draft({
         threadId: thread.thread.threadId,

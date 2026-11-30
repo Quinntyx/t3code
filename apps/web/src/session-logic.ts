@@ -24,6 +24,8 @@ import type { HtmlRenderReference } from "@t3tools/shared/htmlRender";
 import { turnItemDetailRevision } from "@t3tools/client-runtime/work-log/item-detail";
 import type { McpAppReference } from "@t3tools/shared/mcpApp";
 import {
+  botSentMessageFromToolItem,
+  type BotSentMessageReference,
   htmlRenderFromToolItem,
   mcpAppFromToolItem,
   sentMessageFromToolItem,
@@ -132,6 +134,7 @@ export type TimelineEntry = (
       readonly createdAt: string;
       readonly runId: RunId | null;
       readonly text: string;
+      readonly botMessage?: BotSentMessageReference;
     }
   | {
       readonly id: string;
@@ -725,6 +728,30 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
         createdAt,
         runId: item.runId,
         text: sentMessage,
+        ...attemptMetadata,
+      });
+      continue;
+    }
+
+    const botSentMessage =
+      item.type === "dynamic_tool" && item.status === "completed"
+        ? botSentMessageFromToolItem(item)
+        : undefined;
+    if (botSentMessage !== undefined) {
+      const inputMessage =
+        item.type === "dynamic_tool" &&
+        typeof item.input === "object" &&
+        item.input !== null &&
+        typeof (item.input as { readonly message?: unknown }).message === "string"
+          ? (item.input as { readonly message: string }).message
+          : "";
+      entries.push({
+        id: item.id,
+        kind: "sent-message",
+        createdAt,
+        runId: item.runId,
+        text: inputMessage,
+        botMessage: botSentMessage,
         ...attemptMetadata,
       });
       continue;

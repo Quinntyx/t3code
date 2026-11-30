@@ -34,6 +34,8 @@ export interface McpThreadCaller {
   readonly providerInstanceId: ProviderInstanceId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
+  /** A persistent Bot session thread; only these sessions expose bot-only tools. */
+  readonly botSession?: boolean;
 }
 
 export interface McpClientCaller {
@@ -220,6 +222,20 @@ export const hiddenFromThreads = (): boolean => {
   return scope?.thread === undefined;
 };
 
+/** `McpSchema.EnabledWhen` for tools only persistent Bot sessions see. */
+export const onlyInBotSessions = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.thread?.botSession === true;
+};
+
+/** `McpSchema.EnabledWhen` for thread-only tools hidden from persistent Bot sessions (e.g. `request_secret`). */
+export const hiddenFromOutsideClientsAndBotSessions = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope === undefined || (scope.thread !== undefined && scope.thread.botSession !== true);
+};
+
 /** `McpSchema.EnabledWhen` for tools that only serve links, hidden while the beta is off. */
 export const hiddenWhileLinksOff = (): boolean => {
   const fiber = Fiber.getCurrent();
@@ -227,11 +243,14 @@ export const hiddenWhileLinksOff = (): boolean => {
   return scope?.linkedEnvironments !== false;
 };
 
-/** `hiddenFromOutsideClients`, and hidden while agent email is off. */
+/** `hiddenFromOutsideClients`, and hidden while agent email is off or in persistent bot sessions. */
 export const hiddenWhileEmailOff = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
-  return scope === undefined || (scope.thread !== undefined && scope.email !== false);
+  return (
+    scope === undefined ||
+    (scope.thread !== undefined && scope.thread.botSession !== true && scope.email !== false)
+  );
 };
 
 export const hiddenWhileInboxOff = (): boolean => {

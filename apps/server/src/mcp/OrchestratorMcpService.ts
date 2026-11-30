@@ -121,6 +121,8 @@ import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingEr
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as BotService from "../bots/BotService.ts";
+import * as EventBusService from "../bots/EventBusService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   clientModeCeiling,
@@ -1233,6 +1235,8 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
+  const botServiceOption = yield* Effect.serviceOption(BotService.BotService);
+  const eventBusOption = yield* Effect.serviceOption(EventBusService.EventBusService);
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -2320,14 +2324,23 @@ const make = Effect.gen(function* () {
         const scheduled = yield* scheduledTasks
           .awaitTasks({ threadId, taskIds: input.taskIds, awaited })
           .pipe(Effect.mapError((cause) => failure("orchestration_error", cause.message)));
-        if (scheduled.unmatched.length === 0) return scheduled;
+        let matched = [...scheduled.matched];
+        let remaining = [...scheduled.unmatched];
+        if (remaining.length > 0 && eventBusOption._tag === "Some") {
+          const eventMatched = yield* eventBusOption.value
+            .awaitListeners({ threadId, listenerIds: remaining, awaited })
+            .pipe(Effect.mapError((cause) => failure("orchestration_error", cause.message)));
+          matched = [...matched, ...eventMatched.matched];
+          remaining = [...eventMatched.unmatched];
+        }
+        if (remaining.length === 0) return { matched, unmatched: [] };
         const native = yield* threadManagement
-          .awaitBackgroundTasks({ threadId, taskIds: scheduled.unmatched, awaited })
+          .awaitBackgroundTasks({ threadId, taskIds: remaining, awaited })
           .pipe(
             Effect.catch((cause) =>
-              scheduled.matched.length > 0 &&
+              matched.length > 0 &&
               (cause.reason === "unsupported" || cause.reason === "unavailable")
-                ? Effect.succeed({ matched: [], unmatched: scheduled.unmatched })
+                ? Effect.succeed({ matched: [], unmatched: remaining })
                 : Effect.fail(
                     failure(
                       cause.reason === "unsupported" || cause.reason === "unmatched"
@@ -2338,7 +2351,7 @@ const make = Effect.gen(function* () {
                   ),
             ),
           );
-        return { matched: [...scheduled.matched, ...native.matched], unmatched: native.unmatched };
+        return { matched: [...matched, ...native.matched], unmatched: native.unmatched };
       },
     ),
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
@@ -2519,6 +2532,12 @@ const make = Effect.gen(function* () {
     ),
     requestSecret: Effect.fn("OrchestratorMcpService.requestSecret")(function* (scope, input) {
       const { scope: threadScope, parent } = yield* loadThreadCaller(scope, "request_secret");
+      if (threadScope.thread.botSession === true || parent.thread.lineage?.botSession === true) {
+        return yield* failure(
+          "invalid_request",
+          "Persistent bot sessions cannot request or handle secrets directly. Spawn an isolated worker thread or bubble the worker's pending secret card via send_bot_message.",
+        );
+      }
       const threadId = threadScope.thread.threadId;
       const run = ThreadManagementService.latestActiveRun(parent);
       if (
@@ -3289,6 +3308,28 @@ const make = Effect.gen(function* () {
               const resolvedModelSelection = (yield* threadManagement
                 .getThreadRecords(threadId, [])
                 .pipe(Effect.mapError(threadManagementFailure))).thread.modelSelection;
+              // Assign bot ownership BEFORE starting turn 1 so ProviderSessionManager injects <bot_worker_context> on turn 1!
+              if (Option.isSome(botServiceOption)) {
+                const callerBotSession = yield* botServiceOption.value
+                  .getSessionByProviderThreadId(scope.thread.threadId)
+                  .pipe(Effect.orElseSucceed(() => null));
+                if (callerBotSession !== null) {
+                  yield* botServiceOption.value
+                    .assignThread({
+                      threadId,
+                      botId: callerBotSession.bot.id,
+                      originRoomId: callerBotSession.roomId,
+                    })
+                    .pipe(
+                      Effect.mapError((error) =>
+                        failure(
+                          "orchestration_error",
+                          `Unable to assign worker thread ${index + 1} to bot: ${error.message}`,
+                        ),
+                      ),
+                    );
+                }
+              }
               // A replayed creation that carried no prompt has no run yet.
               if (
                 initialMessage !== undefined &&

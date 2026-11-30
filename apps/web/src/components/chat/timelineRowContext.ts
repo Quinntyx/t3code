@@ -58,6 +58,8 @@ export interface TimelineRowSharedState {
   listRef: React.RefObject<LegendListRef | null>;
   timestampFormat: TimestampFormat;
   routeThreadKey: string;
+  /** Optional real scoped thread ref used by deferred-work loading when `routeThreadKey` is synthetic. */
+  deferredWorkThreadRef: ScopedThreadRef | undefined;
   threadRef: ScopedThreadRef | null;
   markdownCwd: string | undefined;
   resolvedTheme: "light" | "dark";
@@ -81,6 +83,10 @@ export interface TimelineRowSharedState {
    * loads it through its own route.
    */
   renderHtmlRender: ((row: Extract<TimelineRow, { kind: "html-render" }>) => ReactNode) | undefined;
+  /** Optional custom renderer for promoted `sent-message` rows (e.g. bot trace message bubbles). */
+  renderSentMessage:
+    | ((row: Extract<TimelineRow, { kind: "sent-message" }>) => ReactNode)
+    | undefined;
   /** Unset, expanded rows read detail and command output from the environment. */
   turnItemSource: TurnItemSource | undefined;
   onOpenThread: (
