@@ -1285,14 +1285,20 @@ function ListenersTab(props: {
                   <SelectTrigger>
                     <SelectValue>
                       {selectedSource
-                        ? formatEventSourceOptionLabel(selectedSource, [bot], rooms, m)
+                        ? formatEventSourceOptionLabel(
+                            selectedSource,
+                            [bot],
+                            rooms,
+                            m,
+                            eligibleSources,
+                          )
                         : gt("Pick an event source")}
                     </SelectValue>
                   </SelectTrigger>
                   <SelectPopup>
                     {eligibleSources.map((source) => (
                       <SelectItem key={source.id} value={source.id}>
-                        {formatEventSourceOptionLabel(source, [bot], rooms, m)}
+                        {formatEventSourceOptionLabel(source, [bot], rooms, m, eligibleSources)}
                       </SelectItem>
                     ))}
                   </SelectPopup>
@@ -1474,10 +1480,13 @@ function ListenersTab(props: {
                   ) : null}
                 </div>
                 <p className="truncate text-3xs text-muted-foreground">
-                  {listener.sourceId === null
-                    ? listener.eventTypePattern
-                    : (sources.find((source) => source.id === listener.sourceId)?.name ??
-                      listener.eventTypePattern)}{" "}
+                  {(() => {
+                    if (listener.sourceId === null) return listener.eventTypePattern;
+                    const matched = sources.find((source) => source.id === listener.sourceId);
+                    return matched
+                      ? formatEventSourceDisplayName(matched, m)
+                      : listener.eventTypePattern;
+                  })()}{" "}
                   · {formatListenerActionLabel(listener.action, m)}
                 </p>
               </div>

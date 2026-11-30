@@ -67,7 +67,6 @@ import { SettingsScopeSentence } from "./SettingsScopeSentence";
 import { useSearchableSetting } from "./settingsSearch";
 
 const FALSE_ATOM = Atom.make(false);
-const MAX_HORIZON_HOURS = 24 * 90;
 
 function QueueEventIcon({
   iconName,
@@ -195,15 +194,23 @@ export function EventQueueSettingsPanel(target: {
 
   const changeZoomTo = (nextId: EventQueueZoomId) => {
     if (nextId === zoomId) return;
+    const nextZoom =
+      EVENT_QUEUE_ZOOM_LEVELS.find((level) => level.id === nextId) ?? EVENT_QUEUE_ZOOM_LEVELS[2];
     const scroller = scrollContainerRef.current;
+    let anchorMs = timelineStartMs;
     if (scroller) {
-      pendingAnchorMsRef.current = computeTimelineCenterTimeMs(
+      anchorMs = computeTimelineCenterTimeMs(
         scroller.scrollTop,
         scroller.clientHeight,
         timelineStartMs,
         zoom.pixelsPerHour,
       );
+      pendingAnchorMsRef.current = anchorMs;
     }
+    const anchorHours = Math.max(0, Math.ceil((anchorMs - timelineStartMs) / 3_600_000));
+    setHorizonHours((prev) =>
+      Math.max(prev, effectiveHorizonHours, anchorHours + nextZoom.extendHours),
+    );
     setZoomId(nextId);
   };
 
@@ -213,7 +220,7 @@ export function EventQueueSettingsPanel(target: {
     if (next) changeZoomTo(next.id);
   };
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs DOM scrollTop to preserve viewport time-center across zoom resolution changes
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs DOM scrollTop and viewport window band to preserve time-center across zoom changes
   useLayoutEffect(() => {
     const anchorMs = pendingAnchorMsRef.current;
     if (anchorMs === null) return;
@@ -251,11 +258,16 @@ export function EventQueueSettingsPanel(target: {
         const next = EVENT_QUEUE_ZOOM_LEVELS[nextIdx];
         if (next && next.id !== current) {
           const curZoom = EVENT_QUEUE_ZOOM_LEVELS[clampedIdx]!;
-          pendingAnchorMsRef.current = computeTimelineCenterTimeMs(
+          const anchorMs = computeTimelineCenterTimeMs(
             scroller.scrollTop,
             scroller.clientHeight,
             timelineStartMs,
             curZoom.pixelsPerHour,
+          );
+          pendingAnchorMsRef.current = anchorMs;
+          const anchorHours = Math.max(0, Math.ceil((anchorMs - timelineStartMs) / 3_600_000));
+          setHorizonHours((prev) =>
+            Math.max(prev, curZoom.extendHours, anchorHours + next.extendHours),
           );
           return next.id;
         }
@@ -380,18 +392,26 @@ export function EventQueueSettingsPanel(target: {
     });
   }
 
-  // Expand recurring timer sources within the bounded visible time window so scrolling weeks ahead
-  // never hits a fixed occurrence cutoff.
+  // Expand recurring timer sources within the bounded visible time window with analytical
+  // zoom-matched bucketing so dense interval timers (e.g. 1m at 1d zoom) never hit a cutoff.
+  const compactWindowPx = zoom.pixelsPerHour < 40 ? 96 : zoom.pixelsPerHour < 120 ? 58 : 30;
+  const compactBucketMs = Math.floor((compactWindowPx / zoom.pixelsPerHour) * 3_600_000);
+  const fullBucketMs = Math.floor((52 / zoom.pixelsPerHour) * 3_600_000);
   for (const source of sources) {
     if (!source.enabled || !source.nextFireAt) continue;
-    const occurrences = expandSourceOccurrences(source, windowStartMs, windowEndMs);
-    if (occurrences.length === 0) continue;
     const eventType =
       source.config.kind === "timer_interval" || source.config.kind === "timer_fixed_time"
         ? (source.config.eventType ?? source.config.kind)
         : source.config.kind;
     const sourceLabel = source.name.trim() ? source.name.trim() : null;
     const isHeartbeat = isHeartbeatEventType(eventType, sourceLabel ?? undefined);
+    const occurrences = expandSourceOccurrences(
+      source,
+      windowStartMs,
+      windowEndMs,
+      isHeartbeat ? compactBucketMs : fullBucketMs,
+    );
+    if (occurrences.length === 0) continue;
     const scopeId =
       source.scope.kind === "bot"
         ? source.scope.botId
@@ -409,7 +429,8 @@ export function EventQueueSettingsPanel(target: {
     const iconName = defaultEventSourceIconName(source);
     const urgency = inferSourceUrgency(source.id);
 
-    for (const fireAtMs of occurrences) {
+    for (const occurrence of occurrences) {
+      const { fireAtMs, count } = occurrence;
       rawItems.push({
         id: `src:${source.id}:${fireAtMs}`,
         kind: "timer_source",
@@ -430,6 +451,7 @@ export function EventQueueSettingsPanel(target: {
         sourceId: source.id,
         targetBotIds: source.targetBotIds ?? null,
         targetBotHandles: targetHandles,
+        ...(count > 1 ? { occurrenceCount: count } : {}),
       });
     }
   }
@@ -530,8 +552,8 @@ export function EventQueueSettingsPanel(target: {
         : { scrollTopPx: bandTop, heightPx: nextHeight },
     );
     const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-    if (distanceFromBottom < 720 && effectiveHorizonHours < MAX_HORIZON_HOURS) {
-      setHorizonHours(Math.min(MAX_HORIZON_HOURS, effectiveHorizonHours + zoom.extendHours));
+    if (distanceFromBottom < 720) {
+      setHorizonHours(effectiveHorizonHours + zoom.extendHours);
     }
   };
 
@@ -574,9 +596,6 @@ export function EventQueueSettingsPanel(target: {
                 "Filter with scope:, type:, urgency:, or source: tokens. Scroll down to browse further ahead, or zoom to adjust time resolution.",
               )}
             />
-            <span className="rounded-full bg-muted px-2 py-0.5 font-mono text-3xs text-muted-foreground tabular-nums">
-              {filteredItems.length}
-            </span>
           </div>
 
           {/* Zoom resolution primitive + Now + Automations */}
@@ -872,14 +891,18 @@ export function EventQueueSettingsPanel(target: {
             {/* Placed timeline events & compact heartbeat strips */}
             {placedRows.map((row) => {
               if (row.kind === "compact_cluster") {
-                // When zoomed out and a cluster coalesces many repeated pulses for the same source/scope,
+                // When zoomed out and a cluster coalesces repeated pulses for the same source/scope,
                 // collapse into a single compact summary chip (e.g. "♥ 4× · @ops") so it never wraps.
                 const first = row.items[0]!;
                 const allSameSource =
-                  row.items.length > 2 &&
+                  row.items.length > 1 &&
                   row.items.every(
                     (it) => it.sourceId === first.sourceId && it.scopeLabel === first.scopeLabel,
                   );
+                const sameSourceTotal = row.items.reduce(
+                  (sum, it) => sum + (it.occurrenceCount ?? 1),
+                  0,
+                );
                 const visibleChips = allSameSource ? [first] : row.items.slice(0, 4);
                 const hiddenCount = allSameSource ? 0 : row.items.length - visibleChips.length;
                 return (
@@ -888,44 +911,53 @@ export function EventQueueSettingsPanel(target: {
                     style={{ top: row.topPx }}
                     className="absolute inset-x-3 z-10 flex flex-wrap items-center gap-1.5"
                   >
-                    {visibleChips.map((item) => (
-                      <Tooltip key={item.id}>
-                        <TooltipTrigger
-                          render={
-                            <button
-                              type="button"
-                              onClick={() => setSelectedItem(item)}
-                              className="inline-flex h-6 items-center gap-1.5 rounded-full border border-border/70 bg-card/95 px-2 text-2xs text-foreground shadow-2xs transition-colors hover:border-foreground/30 hover:bg-accent/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
-                            >
-                              <QueueEventIcon
-                                iconName={item.iconName}
-                                className="size-3 text-info"
-                              />
-                              <span className="font-mono text-3xs text-muted-foreground tabular-nums">
-                                {new Date(item.fireAtMs).toLocaleTimeString(undefined, {
-                                  hour: "2-digit",
-                                  minute: "2-digit",
-                                })}
-                              </span>
-                              {allSameSource ? (
-                                <span className="rounded bg-muted px-1 font-mono text-3xs text-foreground/85">
-                                  {row.items.length}×
+                    {visibleChips.map((item) => {
+                      const chipCount = allSameSource
+                        ? sameSourceTotal
+                        : (item.occurrenceCount ?? 1);
+                      return (
+                        <Tooltip key={item.id}>
+                          <TooltipTrigger
+                            render={
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  allSameSource && row.items.length > 1
+                                    ? setSelectedGroup(row.items)
+                                    : setSelectedItem(item)
+                                }
+                                className="inline-flex h-6 items-center gap-1.5 rounded-full border border-border/70 bg-card/95 px-2 text-2xs text-foreground shadow-2xs transition-colors hover:border-foreground/30 hover:bg-accent/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                              >
+                                <QueueEventIcon
+                                  iconName={item.iconName}
+                                  className="size-3 text-info"
+                                />
+                                <span className="font-mono text-3xs text-muted-foreground tabular-nums">
+                                  {new Date(item.fireAtMs).toLocaleTimeString(undefined, {
+                                    hour: "2-digit",
+                                    minute: "2-digit",
+                                  })}
                                 </span>
-                              ) : null}
-                              <span className="text-3xs text-muted-foreground">
-                                {item.scopeLabel}
-                              </span>
-                              <UrgencyIcon urgency={item.urgency} className="size-2.5" />
-                            </button>
-                          }
-                        />
-                        <TooltipPopup side="top">{item.contentSummary}</TooltipPopup>
-                      </Tooltip>
-                    ))}
+                                {chipCount > 1 ? (
+                                  <span className="rounded bg-muted px-1 font-mono text-3xs text-foreground/85">
+                                    {chipCount}×
+                                  </span>
+                                ) : null}
+                                <span className="text-3xs text-muted-foreground">
+                                  {item.scopeLabel}
+                                </span>
+                                <UrgencyIcon urgency={item.urgency} className="size-2.5" />
+                              </button>
+                            }
+                          />
+                          <TooltipPopup side="top">{item.contentSummary}</TooltipPopup>
+                        </Tooltip>
+                      );
+                    })}
                     {hiddenCount > 0 ? (
                       <button
                         type="button"
-                        onClick={() => setSelectedItem(row.items[4] ?? row.items[0] ?? null)}
+                        onClick={() => setSelectedGroup(row.items)}
                         className="inline-flex h-6 items-center rounded-full border border-border/60 bg-muted/60 px-2 font-mono text-3xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
                       >
                         +{hiddenCount}
@@ -965,8 +997,13 @@ export function EventQueueSettingsPanel(target: {
                     </span>
 
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-xs font-medium text-foreground">
-                        {item.contentSummary}
+                      <p className="flex items-center gap-1.5 truncate text-xs font-medium text-foreground">
+                        <span className="truncate">{item.contentSummary}</span>
+                        {item.occurrenceCount && item.occurrenceCount > 1 ? (
+                          <span className="shrink-0 rounded bg-muted px-1 font-mono text-3xs text-foreground/85">
+                            {item.occurrenceCount}×
+                          </span>
+                        ) : null}
                       </p>
                       <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-3xs text-muted-foreground">
                         <span className="font-mono tabular-nums">{exactClock}</span>

@@ -478,14 +478,20 @@ function ChannelListenersEditor(props: {
                     <SelectTrigger>
                       <SelectValue>
                         {selectedSource
-                          ? formatEventSourceOptionLabel(selectedSource, [], [room], m)
+                          ? formatEventSourceOptionLabel(
+                              selectedSource,
+                              [],
+                              [room],
+                              m,
+                              eligibleSources,
+                            )
                           : gt("Select a source")}
                       </SelectValue>
                     </SelectTrigger>
                     <SelectPopup>
                       {eligibleSources.map((source) => (
                         <SelectItem key={source.id} value={source.id}>
-                          {formatEventSourceOptionLabel(source, [], [room], m)}
+                          {formatEventSourceOptionLabel(source, [], [room], m, eligibleSources)}
                         </SelectItem>
                       ))}
                     </SelectPopup>

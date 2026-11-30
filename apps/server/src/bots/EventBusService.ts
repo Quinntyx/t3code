@@ -1448,7 +1448,7 @@ export const layer = Layer.effect(
         }
       }
 
-      const sourceName = (input.name ?? "").trim();
+      const sourceName = input.name !== undefined ? input.name.trim() : (existing?.name ?? "");
       const icon = input.icon !== undefined ? input.icon : (existing?.icon ?? null);
       if (existing === null) {
         yield* sql`

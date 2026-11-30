@@ -597,7 +597,7 @@ describe("bots.logic", () => {
         .map((i) => i.id),
     ).toEqual(["far"]);
 
-    // Bounded visible window expansion at day 10 (no 96-occurrence or 600-tick truncation)
+    // Bounded visible window expansion at day 10 + analytical bucketing for dense 1-minute timers
     const day10Start = nowMs + 10 * 24 * 3_600_000;
     const day10WindowEnd = day10Start + 6 * 3_600_000;
     const expandedDay10 = expandSourceOccurrences(
@@ -610,7 +610,22 @@ describe("bots.logic", () => {
       day10WindowEnd,
     );
     expect(expandedDay10).toHaveLength(25);
-    expect(expandedDay10[0]).toBe(day10Start);
+    expect(expandedDay10[0]).toEqual({ fireAtMs: day10Start, count: 1 });
+
+    // Dense 1-minute timer across a 64h window at 1d zoom: exact total occurrences, zero cutoff
+    const dense1dBuckets = expandSourceOccurrences(
+      {
+        enabled: true,
+        nextFireAt: new Date(nowMs).toISOString(),
+        config: { kind: "timer_interval", everyMs: 60_000, eventType: "timer.heartbeat" },
+      },
+      nowMs,
+      nowMs + 64 * 3_600_000,
+      3 * 3_600_000,
+    );
+    const totalDenseFirings = dense1dBuckets.reduce((sum, entry) => sum + entry.count, 0);
+    expect(totalDenseFirings).toBe(64 * 60 + 1);
+    expect(dense1dBuckets.length).toBeLessThanOrEqual(24);
 
     // Fixed-time UTC projection matches server Schedule.ts regardless of local TZ
     const fixedFirst = "2026-11-30T03:00:00.000Z";
@@ -629,7 +644,7 @@ describe("bots.logic", () => {
       nowMs,
       fixedWindowEnd,
     );
-    expect(fixedRuns.map((ms) => new Date(ms).toISOString())).toEqual([
+    expect(fixedRuns.map((entry) => new Date(entry.fireAtMs).toISOString())).toEqual([
       "2026-11-30T03:00:00.000Z", // Mon
       "2026-12-02T03:00:00.000Z", // Wed
     ]);
@@ -646,43 +661,83 @@ describe("bots.logic", () => {
       nowMs + 3_600_000,
     );
 
-    // 10 simultaneous non-compact events stay anchored at their exact timestamp without vertical drift
-    const simultaneous = Array.from({ length: 10 }, (_, idx) => ({
-      ...items[2]!,
-      id: `sim:${idx}`,
-      fireAtMs: nowMs + 2 * 3_600_000,
-      fireAtIso: new Date(nowMs + 2 * 3_600_000).toISOString(),
-    }));
+    // 10 simultaneous non-compact events + 1 coincident compact heartbeat merge into ONE anchored stack
+    const simultaneous = [
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        ...items[2]!,
+        id: `sim:${idx}`,
+        fireAtMs: nowMs + 2 * 3_600_000,
+        fireAtIso: new Date(nowMs + 2 * 3_600_000).toISOString(),
+      })),
+      {
+        ...items[1]!,
+        id: "sim:hb",
+        fireAtMs: nowMs + 2 * 3_600_000,
+        fireAtIso: new Date(nowMs + 2 * 3_600_000).toISOString(),
+      },
+    ];
     const placedSim = layoutTimelineItems(simultaneous, nowMs, 64);
     expect(placedSim).toHaveLength(1);
     expect(placedSim[0]!.kind).toBe("event_group");
     expect(placedSim[0]!.topPx).toBe(TIMELINE_TOP_PADDING_PX + 128);
     if (placedSim[0]!.kind === "event_group") {
-      expect(placedSim[0]!.items).toHaveLength(10);
+      expect(placedSim[0]!.items).toHaveLength(11);
+      expect(placedSim[0]!.items.some((entry) => entry.id === "sim:hb")).toBe(true);
     }
 
     const placed = layoutTimelineItems(items, nowMs, 180);
     expect(placed.some((row) => row.kind === "compact_cluster")).toBe(true);
     expect(placed.filter((row) => row.kind === "event")).toHaveLength(2);
 
-    // Unnamed source display name & distinguishable dropdown option labels
+    // Unnamed source display name & distinguishable dropdown option labels (audience + collision suffix)
     expect(
       formatEventSourceDisplayName({
         name: "",
         config: { kind: "timer_interval", everyMs: 900_000, eventType: "timer.heartbeat" },
       }),
     ).toBe("timer.heartbeat");
-    expect(
-      formatEventSourceOptionLabel(
-        {
-          name: "",
-          scope: { kind: "bot", botId: BotId.make("bot:1") },
-          config: { kind: "timer_interval", everyMs: 900_000, eventType: "timer.heartbeat" },
-        },
-        [{ id: BotId.make("bot:1"), handle: "ops" }],
-        [],
-      ),
-    ).toBe("timer.heartbeat (Every 15m · @ops)");
+    const bot1 = { id: BotId.make("bot:1"), handle: "ops" };
+    const bot2 = { id: BotId.make("bot:2"), handle: "sec" };
+    const hookA = {
+      id: EventSourceId.make("evtsrc:aaa1"),
+      name: "",
+      scope: { kind: "global" as const },
+      targetBotIds: [bot1.id],
+      config: { kind: "webhook" as const, eventType: "deploy" },
+    };
+    const hookB = {
+      id: EventSourceId.make("evtsrc:bbb2"),
+      name: "",
+      scope: { kind: "global" as const },
+      targetBotIds: [bot2.id],
+      config: { kind: "webhook" as const, eventType: "deploy" },
+    };
+    const hookDup1 = {
+      id: EventSourceId.make("evtsrc:ccc3"),
+      name: "",
+      scope: { kind: "global" as const },
+      targetBotIds: null,
+      config: { kind: "webhook" as const, eventType: "deploy" },
+    };
+    const hookDup2 = {
+      id: EventSourceId.make("evtsrc:ddd4"),
+      name: "",
+      scope: { kind: "global" as const },
+      targetBotIds: null,
+      config: { kind: "webhook" as const, eventType: "deploy" },
+    };
+    expect(formatEventSourceOptionLabel(hookA, [bot1, bot2], [], m, [hookA, hookB])).toBe(
+      "deploy (Global · @ops)",
+    );
+    expect(formatEventSourceOptionLabel(hookB, [bot1, bot2], [], m, [hookA, hookB])).toBe(
+      "deploy (Global · @sec)",
+    );
+    expect(formatEventSourceOptionLabel(hookDup1, [bot1, bot2], [], m, [hookDup1, hookDup2])).toBe(
+      "deploy (Global) · #ccc3",
+    );
+    expect(formatEventSourceOptionLabel(hookDup2, [bot1, bot2], [], m, [hookDup1, hookDup2])).toBe(
+      "deploy (Global) · #ddd4",
+    );
 
     // Content summary & custom hex colors & project activity summaries ("Working on", never "Active on")
     expect(

@@ -1090,6 +1090,22 @@ it.effect(
       })).source;
       expect(iconSource.icon).toBe("rocket");
 
+      // Omitting name on update preserves the existing name; passing "" explicitly clears it.
+      const updatedWithoutName = (yield* bus.upsertSource({
+        id: iconSource.id,
+        scope: { kind: "global" },
+        config: { kind: "timer_interval", everyMs: 900_000, eventType: "release.ping" },
+      })).source;
+      expect(updatedWithoutName.name).toBe("Custom Icon Feed");
+
+      const clearedName = (yield* bus.upsertSource({
+        id: iconSource.id,
+        name: "",
+        scope: { kind: "global" },
+        config: { kind: "timer_interval", everyMs: 900_000, eventType: "release.ping" },
+      })).source;
+      expect(clearedName.name).toBe("");
+
       const unnamedSource = (yield* bus.upsertSource({
         name: "",
         icon: "heart-pulse",

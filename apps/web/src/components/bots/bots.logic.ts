@@ -848,12 +848,8 @@ export function formatEventSourceDisplayName(
   return source.config.eventType?.trim() || resolve(msg("Worker thread"));
 }
 
-/**
- * Formats an unambiguous label for source dropdowns so multiple unnamed sources
- * (for example two bots' unnamed 15m heartbeats) remain distinguishable.
- */
-export function formatEventSourceOptionLabel(
-  source: Pick<EventSource, "name" | "config" | "scope">,
+function buildBaseEventSourceOptionLabel(
+  source: Pick<EventSource, "name" | "config" | "scope" | "targetBotIds">,
   bots: ReadonlyArray<Pick<Bot, "id" | "handle">>,
   rooms: ReadonlyArray<Pick<BotRoom, "id" | "slug">>,
   resolve: MessageResolver = m,
@@ -883,7 +879,43 @@ export function formatEventSourceOptionLabel(
   } else {
     details.push(resolve(msg("Global")));
   }
+  if (source.targetBotIds && source.targetBotIds.length > 0) {
+    const handles = source.targetBotIds
+      .map((id) => bots.find((candidate) => candidate.id === id)?.handle)
+      .filter((handle): handle is string => Boolean(handle))
+      .map((handle) => `@${handle}`);
+    if (handles.length > 0) {
+      details.push(handles.join(", "));
+    } else {
+      details.push(resolve(msg("{count} bots"), { count: source.targetBotIds.length }));
+    }
+  }
   return details.length > 0 ? `${base} (${details.join(" · ")})` : base;
+}
+
+/**
+ * Formats an unambiguous label for source dropdowns so multiple unnamed sources
+ * (including same-scope webhooks targeting different bots or identical configs) stay distinguishable.
+ */
+export function formatEventSourceOptionLabel(
+  source: Pick<EventSource, "id" | "name" | "config" | "scope" | "targetBotIds">,
+  bots: ReadonlyArray<Pick<Bot, "id" | "handle">>,
+  rooms: ReadonlyArray<Pick<BotRoom, "id" | "slug">>,
+  resolve: MessageResolver = m,
+  allSources?: ReadonlyArray<
+    Pick<EventSource, "id" | "name" | "config" | "scope" | "targetBotIds">
+  >,
+): string {
+  const label = buildBaseEventSourceOptionLabel(source, bots, rooms, resolve);
+  if (!allSources || allSources.length <= 1) return label;
+  const collides = allSources.some(
+    (other) =>
+      other.id !== source.id &&
+      buildBaseEventSourceOptionLabel(other, bots, rooms, resolve) === label,
+  );
+  if (!collides) return label;
+  const suffix = source.id.slice(-4);
+  return `${label} · #${suffix}`;
 }
 
 export function defaultEventSourceIconName(source: Pick<EventSource, "icon" | "config">): string {
@@ -974,6 +1006,7 @@ export interface EventQueueTimelineItem {
   readonly targetBotIds?: ReadonlyArray<string> | null | undefined;
   readonly targetBotHandles?: ReadonlyArray<string> | undefined;
   readonly payload?: Readonly<Record<string, unknown>> | undefined;
+  readonly occurrenceCount?: number | undefined;
 }
 
 export interface EventQueueFilterToken {
@@ -1098,31 +1131,51 @@ export function computeTimelineCenterTimeMs(
   return timelineStartMs + (centerPx / pixelsPerHour) * 3_600_000;
 }
 
+export interface ExpandedSourceOccurrence {
+  readonly fireAtMs: number;
+  readonly count: number;
+}
+
 /**
- * Expands recurring timer sources within the bounded visible time window `[windowStartMs, windowEndMs]`.
- * Preserves the server's authoritative `nextFireAt` first occurrence and projects subsequent
- * fixed-time runs in UTC to match `apps/server/src/scheduledTasks/Schedule.ts` (`DateTime.Utc`).
+ * Projects timer occurrences in `[windowStartMs, windowEndMs]` using UTC fixed-time math (`Schedule.ts`)
+ * and analytical bucketing when `everyMs < coalesceBucketMs` so dense intervals never truncate.
  */
 export function expandSourceOccurrences(
   source: Pick<EventSource, "enabled" | "nextFireAt" | "config">,
   windowStartMs: number,
   windowEndMs: number,
-  maxOccurrences = 400,
-): ReadonlyArray<number> {
+  coalesceBucketMs = 0,
+): ReadonlyArray<ExpandedSourceOccurrence> {
   if (!source.enabled || !source.nextFireAt || windowEndMs < windowStartMs) return [];
   const firstMs = Date.parse(source.nextFireAt);
   if (!Number.isFinite(firstMs) || firstMs > windowEndMs) return [];
 
   if (source.config.kind === "timer_interval") {
     const stepMs = Math.max(60_000, source.config.everyMs);
-    const results: Array<number> = [];
-    let cursor = firstMs;
-    if (cursor < windowStartMs) {
-      const stepsBehind = Math.ceil((windowStartMs - cursor) / stepMs);
-      cursor += stepsBehind * stepMs;
+    let firstInWindow = firstMs;
+    if (firstInWindow < windowStartMs) {
+      const stepsBehind = Math.ceil((windowStartMs - firstInWindow) / stepMs);
+      firstInWindow += stepsBehind * stepMs;
     }
-    while (cursor <= windowEndMs && results.length < maxOccurrences) {
-      results.push(cursor);
+    if (firstInWindow > windowEndMs) return [];
+
+    // Analytical bucketing when firing period is denser than the visual bucket width.
+    if (coalesceBucketMs > stepMs) {
+      const results: Array<ExpandedSourceOccurrence> = [];
+      let cursor = firstInWindow;
+      while (cursor <= windowEndMs) {
+        const bucketEnd = Math.min(windowEndMs, cursor + coalesceBucketMs - 1);
+        const count = Math.floor((bucketEnd - cursor) / stepMs) + 1;
+        results.push({ fireAtMs: cursor, count });
+        cursor += count * stepMs;
+      }
+      return results;
+    }
+
+    const results: Array<ExpandedSourceOccurrence> = [];
+    let cursor = firstInWindow;
+    while (cursor <= windowEndMs) {
+      results.push({ fireAtMs: cursor, count: 1 });
       cursor += stepMs;
     }
     return results;
@@ -1137,33 +1190,35 @@ export function expandSourceOccurrences(
     const hours = Number(hoursStr);
     const minutes = Number(minutesStr);
     if (!Number.isFinite(hours) || !Number.isFinite(minutes)) {
-      return firstMs >= windowStartMs && firstMs <= windowEndMs ? [firstMs] : [];
+      return firstMs >= windowStartMs && firstMs <= windowEndMs
+        ? [{ fireAtMs: firstMs, count: 1 }]
+        : [];
     }
 
-    const results: Array<number> = [];
-    // Always preserve the server's authoritative first occurrence verbatim when it falls in window.
+    const results: Array<ExpandedSourceOccurrence> = [];
     if (firstMs >= windowStartMs && firstMs <= windowEndMs) {
-      results.push(firstMs);
+      results.push({ fireAtMs: firstMs, count: 1 });
     }
 
-    // Subsequent occurrences step by UTC calendar day matching server Schedule.ts (DateTime.Utc).
     const startAfterFirstMs = Math.max(firstMs + 60_000, windowStartMs);
     const cursor = new Date(startAfterFirstMs);
     cursor.setUTCHours(hours, minutes, 0, 0);
     if (cursor.getTime() < startAfterFirstMs) {
       cursor.setUTCDate(cursor.getUTCDate() + 1);
     }
-    while (cursor.getTime() <= windowEndMs && results.length < maxOccurrences) {
+    while (cursor.getTime() <= windowEndMs) {
       const ts = cursor.getTime();
       if (ts > firstMs && (!allowedDays || allowedDays.has(cursor.getUTCDay()))) {
-        results.push(ts);
+        results.push({ fireAtMs: ts, count: 1 });
       }
       cursor.setUTCDate(cursor.getUTCDate() + 1);
     }
     return results;
   }
 
-  return firstMs >= windowStartMs && firstMs <= windowEndMs ? [firstMs] : [];
+  return firstMs >= windowStartMs && firstMs <= windowEndMs
+    ? [{ fireAtMs: firstMs, count: 1 }]
+    : [];
 }
 
 /**
@@ -1293,6 +1348,7 @@ export function layoutTimelineItems(
 
   // 1. Place non-compact events strictly at their true ruler timestamp, grouping collisions.
   const EVENT_GROUP_WINDOW_PX = 52;
+  const fullGroups: Array<{ topPx: number; items: Array<EventQueueTimelineItem> }> = [];
   let fullIdx = 0;
   while (fullIdx < fullItems.length) {
     const lead = fullItems[fullIdx]!;
@@ -1305,42 +1361,57 @@ export function layoutTimelineItems(
       group.push(candidate);
       nextIdx += 1;
     }
-    if (group.length === 1) {
+    fullGroups.push({ topPx: leadTop, items: group });
+    fullIdx = nextIdx;
+  }
+
+  // 2. Attach any compact heartbeat colliding with a full card's vertical band into that card's
+  // timestamp-anchored stack so no heartbeat is ever obscured behind a full-width card.
+  const freeCompactItems: Array<EventQueueTimelineItem> = [];
+  for (const compactItem of compactItems) {
+    const compactTop = toTopPx(compactItem.fireAtMs);
+    const overlappingFull = fullGroups.find(
+      (group) => compactTop >= group.topPx - 20 && compactTop < group.topPx + EVENT_GROUP_WINDOW_PX,
+    );
+    if (overlappingFull) {
+      overlappingFull.items.push(compactItem);
+    } else {
+      freeCompactItems.push(compactItem);
+    }
+  }
+
+  for (const group of fullGroups) {
+    if (group.items.length === 1) {
       rows.push({
         kind: "event",
-        key: lead.id,
-        topPx: leadTop,
-        item: lead,
+        key: group.items[0]!.id,
+        topPx: group.topPx,
+        item: group.items[0]!,
       });
     } else {
       rows.push({
         kind: "event_group",
-        key: `group:${lead.id}:${group.length}`,
-        topPx: leadTop,
-        items: group,
+        key: `group:${group.items[0]!.id}:${group.items.length}`,
+        topPx: group.topPx,
+        items: group.items,
       });
     }
-    fullIdx = nextIdx;
   }
 
-  // 2. Place compact heartbeats strictly at their true ruler timestamp, coalescing proximate pulses.
+  // 3. Place remaining non-overlapping compact heartbeats strictly at their true ruler timestamp.
   const compactWindowPx = pixelsPerHour < 40 ? 96 : pixelsPerHour < 120 ? 58 : 30;
   let compactIdx = 0;
-  while (compactIdx < compactItems.length) {
-    const lead = compactItems[compactIdx]!;
+  while (compactIdx < freeCompactItems.length) {
+    const lead = freeCompactItems[compactIdx]!;
     const leadTop = toTopPx(lead.fireAtMs);
     const cluster: Array<EventQueueTimelineItem> = [lead];
     let nextIdx = compactIdx + 1;
-    while (nextIdx < compactItems.length) {
-      const candidate = compactItems[nextIdx]!;
+    while (nextIdx < freeCompactItems.length) {
+      const candidate = freeCompactItems[nextIdx]!;
       if (toTopPx(candidate.fireAtMs) - leadTop >= compactWindowPx) break;
       cluster.push(candidate);
       nextIdx += 1;
     }
-    // Skip rendering a compact strip directly on top of a full event card; nudge visually only if
-    // the full card is literally occupying the same pixel band? Actually, place compact strips on
-    // the right-hand pill lane or keep their exact timestamp: keeping exact timestamp with subtle
-    // z-ordering ensures zero timestamp falsification.
     rows.push({
       kind: "compact_cluster",
       key: `cluster:${lead.id}:${cluster.length}`,
