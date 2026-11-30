@@ -213,7 +213,7 @@ export function BotMiniProfileDialog({
       className="fixed z-50 flex max-h-[min(38rem,calc(100vh-24px))] flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover shadow-2xl"
     >
       {/* Banner */}
-      <div className="relative h-[84px] shrink-0" style={accentStyle.bannerSolidStyle}>
+      <div className="relative h-16 shrink-0" style={accentStyle.bannerSolidStyle}>
         <Button
           type="button"
           size="icon-xs"
@@ -227,7 +227,7 @@ export function BotMiniProfileDialog({
       </div>
 
       {/* Overlapping avatar + thought-bubble status */}
-      <div className="-mt-10 flex items-end gap-2 px-4">
+      <div className="-mt-8 flex items-end gap-2 px-4">
         <div className="relative shrink-0 rounded-full ring-4 ring-popover">
           <BotAvatar bot={bot} size="lg" ringClassName="ring-popover" />
         </div>
@@ -238,23 +238,7 @@ export function BotMiniProfileDialog({
       <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-4 pt-2.5 pb-3">
         <div className="space-y-1">
           <h2 className="truncate text-lg leading-tight font-bold text-foreground">{bot.name}</h2>
-          <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-            <span>@{bot.handle}</span>
-            <span aria-hidden="true">·</span>
-            <span className="rounded-md bg-muted/90 px-1.5 py-0.5 text-3xs font-medium text-foreground/85">
-              {bot.modelSelection.model}
-            </span>
-            {bot.hasActiveHeartbeat ? (
-              <span className="rounded-md border border-success/30 bg-success/10 px-1.5 py-0.5 text-3xs font-medium text-success">
-                <T>Heartbeat</T>
-              </span>
-            ) : null}
-            {bot.hasActiveDreaming ? (
-              <span className="rounded-md border border-border bg-muted/80 px-1.5 py-0.5 text-3xs font-medium text-foreground/80">
-                <T>Dreaming</T>
-              </span>
-            ) : null}
-          </div>
+          <p className="truncate text-xs text-muted-foreground">@{bot.handle}</p>
           {bot.description ? (
             <p className="pt-1 text-xs leading-relaxed text-foreground/90">{bot.description}</p>
           ) : null}

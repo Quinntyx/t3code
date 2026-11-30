@@ -11,16 +11,17 @@ import { T, useGT, useMessages } from "gt-react";
 import {
   ArrowUpRightIcon,
   BellOffIcon,
-  ChevronDownIcon,
-  ChevronRightIcon,
+  CalendarClockIcon,
   CircleDashedIcon,
   ClockIcon,
   FilterIcon,
   RadioIcon,
   XIcon,
   ZapIcon,
+  ZoomInIcon,
+  ZoomOutIcon,
 } from "lucide-react";
-import { createElement, useState } from "react";
+import { createElement, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { lucideIconByName } from "../../lib/lucideIconByName";
@@ -30,13 +31,18 @@ import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
-  buildEventQueueHourSlots,
+  buildTimelineRulerTicks,
   defaultEventSourceIconName,
+  EVENT_QUEUE_ZOOM_LEVELS,
   type EventQueueTimelineItem,
+  type EventQueueZoomId,
+  expandSourceOccurrences,
   formatRelativeFutureTime,
   isHeartbeatEventType,
+  layoutTimelineItems,
   matchesEventQueueFilterDsl,
   parseEventQueueFilterDsl,
+  TIMELINE_TOP_PADDING_PX,
   parseNowMinuteMs,
   summarizeEventContent,
   unwrapBotCommandResult,
@@ -56,10 +62,11 @@ import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ScheduledTasksSettings } from "./ScheduledTasksSettings";
 import { useSettingsScope } from "./SettingsScopeContext";
-import { SettingsPageContainer, SettingsSection } from "./settingsLayout";
+import { SettingsScopeSentence } from "./SettingsScopeSentence";
 import { useSearchableSetting } from "./settingsSearch";
 
 const FALSE_ATOM = Atom.make(false);
+const MAX_HORIZON_HOURS = 24 * 90;
 
 function QueueEventIcon({
   iconName,
@@ -105,9 +112,8 @@ function UrgencyIcon({
 }
 
 /**
- * Real-time chronological Event Queue with a single DSL filter combo bar,
- * left hour-increment ruler, flush stacked queue rows, collapsed high-frequency heartbeats,
- * and click-to-inspect detail cards.
+ * Full-height zoomable real-time Event Queue with infinite forward scroll over time,
+ * a single DSL filter combo bar, generous hour spacing, and click-to-inspect detail cards.
  */
 export function EventQueueSettingsPanel(target: {
   readonly environmentId?: EnvironmentId | undefined;
@@ -142,15 +148,100 @@ export function EventQueueSettingsPanel(target: {
   const [filterInput, setFilterInput] = useState("");
   const [filterMenuOpen, setFilterMenuOpen] = useState(false);
   const [selectedItem, setSelectedItem] = useState<EventQueueTimelineItem | null>(null);
-  const [showTaskManager, setShowTaskManager] = useState(target.taskId !== undefined);
-  const isTaskManagerOpen = showTaskManager || target.taskId !== undefined;
+  const [automationsOpen, setAutomationsOpen] = useState(target.taskId !== undefined);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
+
+  const [zoomId, setZoomId] = useState<EventQueueZoomId>("1h");
+  const [horizonHours, setHorizonHours] = useState<number>(48);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const pendingAnchorMsRef = useRef<number | null>(null);
+
+  const zoomIndex = Math.max(
+    0,
+    EVENT_QUEUE_ZOOM_LEVELS.findIndex((level) => level.id === zoomId),
+  );
+  const zoom = EVENT_QUEUE_ZOOM_LEVELS[zoomIndex] ?? EVENT_QUEUE_ZOOM_LEVELS[2];
+  const effectiveHorizonHours = Math.max(horizonHours, zoom.extendHours);
+  const timelineStartMs = nowMs;
+  const timelineEndMs = timelineStartMs + effectiveHorizonHours * 3_600_000;
+
+  const isAutomationsDialogOpen = automationsOpen || target.taskId !== undefined;
+
+  const changeZoomTo = (nextId: EventQueueZoomId) => {
+    if (nextId === zoomId) return;
+    const scroller = scrollContainerRef.current;
+    if (scroller) {
+      const centerPx = Math.max(
+        0,
+        scroller.scrollTop + scroller.clientHeight / 2 - TIMELINE_TOP_PADDING_PX,
+      );
+      pendingAnchorMsRef.current = timelineStartMs + (centerPx / zoom.pixelsPerHour) * 3_600_000;
+    }
+    setZoomId(nextId);
+  };
+
+  const stepZoom = (delta: -1 | 1) => {
+    const nextIdx = Math.max(0, Math.min(EVENT_QUEUE_ZOOM_LEVELS.length - 1, zoomIndex + delta));
+    const next = EVENT_QUEUE_ZOOM_LEVELS[nextIdx];
+    if (next) changeZoomTo(next.id);
+  };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs DOM scrollTop to preserve viewport time-center across zoom resolution changes
+  useLayoutEffect(() => {
+    const anchorMs = pendingAnchorMsRef.current;
+    if (anchorMs === null) return;
+    pendingAnchorMsRef.current = null;
+    const scroller = scrollContainerRef.current;
+    if (!scroller) return;
+    const anchorPx =
+      TIMELINE_TOP_PADDING_PX + ((anchorMs - timelineStartMs) / 3_600_000) * zoom.pixelsPerHour;
+    scroller.scrollTop = Math.max(0, Math.round(anchorPx - scroller.clientHeight / 2));
+  }, [zoom.pixelsPerHour, timelineStartMs]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- attaches a non-passive DOM wheel listener for Ctrl/Cmd + wheel timeline zoom
+  useEffect(() => {
+    const scroller = scrollContainerRef.current;
+    if (!scroller) return;
+    const handleWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      if (event.deltaY < 0) {
+        setZoomId((current) => {
+          const idx = EVENT_QUEUE_ZOOM_LEVELS.findIndex((level) => level.id === current);
+          const next = EVENT_QUEUE_ZOOM_LEVELS[Math.max(0, idx - 1)];
+          if (next && next.id !== current) {
+            const centerPx = scroller.scrollTop + scroller.clientHeight / 2;
+            const curZoom = EVENT_QUEUE_ZOOM_LEVELS[Math.max(0, idx)]!;
+            pendingAnchorMsRef.current =
+              timelineStartMs + (centerPx / curZoom.pixelsPerHour) * 3_600_000;
+            return next.id;
+          }
+          return current;
+        });
+      } else if (event.deltaY > 0) {
+        setZoomId((current) => {
+          const idx = EVENT_QUEUE_ZOOM_LEVELS.findIndex((level) => level.id === current);
+          const next =
+            EVENT_QUEUE_ZOOM_LEVELS[Math.min(EVENT_QUEUE_ZOOM_LEVELS.length - 1, idx + 1)];
+          if (next && next.id !== current) {
+            const centerPx = scroller.scrollTop + scroller.clientHeight / 2;
+            const curZoom = EVENT_QUEUE_ZOOM_LEVELS[Math.max(0, idx)]!;
+            pendingAnchorMsRef.current =
+              timelineStartMs + (centerPx / curZoom.pixelsPerHour) * 3_600_000;
+            return next.id;
+          }
+          return current;
+        });
+      }
+    };
+    scroller.addEventListener("wheel", handleWheel, { passive: false });
+    return () => scroller.removeEventListener("wheel", handleWheel);
+  }, [timelineStartMs]);
 
   const botsById = new Map(bots.map((b) => [b.id, b]));
   const roomsById = new Map(rooms.map((r) => [r.id, r]));
   const sourcesById = new Map(sources.map((s) => [s.id, s]));
 
-  // Derive representative urgency & prompt preview for a source from its enabled listeners.
   const inferSourceUrgency = (sourceId: EventSourceId): BotNotificationUrgency => {
     let best: BotNotificationUrgency = "silent";
     for (const listener of listeners) {
@@ -212,9 +303,10 @@ export function EventQueueSettingsPanel(target: {
 
   for (const evt of upcomingEvents) {
     const fireAtMs = Date.parse(evt.deliverAt);
-    if (!Number.isFinite(fireAtMs)) continue;
+    if (!Number.isFinite(fireAtMs) || fireAtMs > timelineEndMs) continue;
     const source = evt.sourceId ? (sourcesById.get(evt.sourceId) ?? null) : null;
-    const isHeartbeat = isHeartbeatEventType(evt.eventType, source?.name);
+    const sourceLabel = source?.name.trim() ? source.name.trim() : null;
+    const isHeartbeat = isHeartbeatEventType(evt.eventType, sourceLabel ?? undefined);
     const scopeId =
       evt.scope.kind === "bot"
         ? evt.scope.botId
@@ -227,6 +319,7 @@ export function EventQueueSettingsPanel(target: {
     const targetHandles = source?.targetBotIds
       ?.map((id) => botsById.get(id)?.handle)
       .filter((h): h is string => Boolean(h));
+    const content = summarizeEventContent(evt, sourceLabel);
 
     rawItems.push({
       id: `evt:${evt.id}`,
@@ -238,8 +331,8 @@ export function EventQueueSettingsPanel(target: {
           : "queued",
       fireAtIso: evt.deliverAt,
       fireAtMs,
-      title: evt.title || evt.eventType,
-      contentSummary: summarizeEventContent(evt),
+      title: evt.eventType,
+      contentSummary: content,
       subtitle: evt.eventType,
       iconName: source ? defaultEventSourceIconName(source) : isHeartbeat ? "heart-pulse" : "zap",
       compact: isHeartbeat,
@@ -247,7 +340,7 @@ export function EventQueueSettingsPanel(target: {
       scopeId,
       scopeToken: scopeInfo.token,
       scopeLabel: scopeInfo.label,
-      sourceName: source?.name ?? null,
+      sourceName: sourceLabel,
       urgency: evt.urgency ?? (source ? inferSourceUrgency(source.id) : "when_idle"),
       eventId: evt.id,
       sourceId: evt.sourceId ?? undefined,
@@ -257,15 +350,17 @@ export function EventQueueSettingsPanel(target: {
     });
   }
 
+  // Expand recurring timer sources across the currently loaded scroll horizon.
   for (const source of sources) {
     if (!source.enabled || !source.nextFireAt) continue;
-    const fireAtMs = Date.parse(source.nextFireAt);
-    if (!Number.isFinite(fireAtMs)) continue;
+    const occurrences = expandSourceOccurrences(source, timelineStartMs, timelineEndMs, 96);
+    if (occurrences.length === 0) continue;
     const eventType =
       source.config.kind === "timer_interval" || source.config.kind === "timer_fixed_time"
         ? (source.config.eventType ?? source.config.kind)
         : source.config.kind;
-    const isHeartbeat = isHeartbeatEventType(eventType, source.name);
+    const sourceLabel = source.name.trim() ? source.name.trim() : null;
+    const isHeartbeat = isHeartbeatEventType(eventType, sourceLabel ?? undefined);
     const scopeId =
       source.scope.kind === "bot"
         ? source.scope.botId
@@ -276,37 +371,42 @@ export function EventQueueSettingsPanel(target: {
     const targetHandles = source.targetBotIds
       ?.map((id) => botsById.get(id)?.handle)
       .filter((h): h is string => Boolean(h));
+    const content = inferSourceContentSummary(
+      source.id,
+      isHeartbeat ? gt("Check inbox and open threads") : eventType,
+    );
+    const iconName = defaultEventSourceIconName(source);
+    const urgency = inferSourceUrgency(source.id);
 
-    rawItems.push({
-      id: `src:${source.id}`,
-      kind: "timer_source",
-      eventCategory: isHeartbeat ? "heartbeat" : "timer",
-      fireAtIso: source.nextFireAt,
-      fireAtMs,
-      title: source.name,
-      contentSummary: inferSourceContentSummary(
-        source.id,
-        isHeartbeat ? gt("Check inbox and open threads") : eventType,
-      ),
-      subtitle: eventType,
-      iconName: defaultEventSourceIconName(source),
-      compact: isHeartbeat,
-      scopeKind: source.scope.kind,
-      scopeId,
-      scopeToken: scopeInfo.token,
-      scopeLabel: scopeInfo.label,
-      sourceName: source.name,
-      urgency: inferSourceUrgency(source.id),
-      sourceId: source.id,
-      targetBotIds: source.targetBotIds ?? null,
-      targetBotHandles: targetHandles,
-    });
+    for (const fireAtMs of occurrences) {
+      rawItems.push({
+        id: `src:${source.id}:${fireAtMs}`,
+        kind: "timer_source",
+        eventCategory: isHeartbeat ? "heartbeat" : "timer",
+        fireAtIso: new Date(fireAtMs).toISOString(),
+        fireAtMs,
+        title: eventType,
+        contentSummary: content,
+        subtitle: eventType,
+        iconName,
+        compact: isHeartbeat,
+        scopeKind: source.scope.kind,
+        scopeId,
+        scopeToken: scopeInfo.token,
+        scopeLabel: scopeInfo.label,
+        sourceName: sourceLabel,
+        urgency,
+        sourceId: source.id,
+        targetBotIds: source.targetBotIds ?? null,
+        targetBotHandles: targetHandles,
+      });
+    }
   }
 
   for (const task of scheduledTasks) {
     if (!task.enabled || !task.nextRunAt) continue;
     const fireAtMs = Date.parse(task.nextRunAt);
-    if (!Number.isFinite(fireAtMs)) continue;
+    if (!Number.isFinite(fireAtMs) || fireAtMs > timelineEndMs) continue;
     const scopeKind = task.threadId ? "thread" : "global";
     const scopeInfo = resolveScopeDisplay(scopeKind, task.threadId);
     rawItems.push({
@@ -333,7 +433,20 @@ export function EventQueueSettingsPanel(target: {
   const combinedQuery = [...filterTokens, filterInput].join(" ").trim();
   const parsedFilters = parseEventQueueFilterDsl(combinedQuery);
   const filteredItems = rawItems.filter((item) => matchesEventQueueFilterDsl(item, parsedFilters));
-  const hourSlots = buildEventQueueHourSlots(filteredItems, nowMs);
+  const rulerTicks = buildTimelineRulerTicks(
+    timelineStartMs,
+    timelineEndMs,
+    zoom.pixelsPerHour,
+    zoom.tickMinutes,
+  );
+  const placedRows = layoutTimelineItems(filteredItems, timelineStartMs, zoom.pixelsPerHour);
+  const lastPlacedBottom =
+    placedRows.length > 0 ? placedRows[placedRows.length - 1]!.topPx + 96 : 0;
+  const totalCanvasHeight = Math.max(
+    640,
+    Math.round(effectiveHorizonHours * zoom.pixelsPerHour) + 80,
+    lastPlacedBottom,
+  );
 
   const addFilterToken = (token: string) => {
     const trimmed = token.trim();
@@ -350,27 +463,24 @@ export function EventQueueSettingsPanel(target: {
     setSelectedItem(null);
     void navigate({
       to: "/settings/event-sources",
-      search: {
-        ...(activeEnvironmentId ? { machine: activeEnvironmentId } : {}),
+      search: (prev) => ({
+        ...prev,
         sourceId,
-      },
+      }),
     });
   };
 
   const handleCancelQueuedEvent = (item: EventQueueTimelineItem) => {
-    if (!activeEnvironmentId || !item.eventId) return;
+    if (!activeEnvironmentId || !item.eventId || !canCancelEvents) return;
     setCancellingId(item.id);
     void cancelEvent({
       environmentId: activeEnvironmentId,
       input: { eventId: item.eventId },
     })
       .then((result) => {
-        if (unwrapBotCommandResult(result, gt("Could not cancel event"), m) !== null) {
+        if (unwrapBotCommandResult(result, gt("Could not cancel queued event"), m) !== null) {
           toastManager.add(
-            stackedThreadToast({
-              type: "success",
-              title: gt("Queued event cancelled"),
-            }),
+            stackedThreadToast({ type: "success", title: gt("Queued event cancelled") }),
           );
           if (selectedItem?.id === item.id) setSelectedItem(null);
         }
@@ -378,117 +488,194 @@ export function EventQueueSettingsPanel(target: {
       .finally(() => setCancellingId(null));
   };
 
+  const handleTimelineScroll = () => {
+    const scroller = scrollContainerRef.current;
+    if (!scroller) return;
+    const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    if (distanceFromBottom < 720 && effectiveHorizonHours < MAX_HORIZON_HOURS) {
+      setHorizonHours(Math.min(MAX_HORIZON_HOURS, effectiveHorizonHours + zoom.extendHours));
+    }
+  };
+
+  const scrollToNow = () => {
+    scrollContainerRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
   const suggestedScopeTokens = [
     "scope:global",
+    ...bots.map((bot) => `scope:${bot.handle}`),
+    ...rooms.filter((r) => !r.archived).map((room) => `scope:#${room.slug}`),
     "scope:thread",
-    ...bots.slice(0, 6).map((b) => `scope:${b.handle}`),
-    ...rooms.slice(0, 4).map((r) => `scope:#${r.slug}`),
   ];
-  const suggestedTypeTokens = ["type:queued", "type:timer", "type:heartbeat", "type:scheduled"];
+  const suggestedTypeTokens = [
+    "type:queued",
+    "type:timer",
+    "type:heartbeat",
+    "type:webhook",
+    "type:scheduled",
+  ];
   const suggestedUrgencyTokens = ["urgency:interrupt", "urgency:when_idle", "urgency:silent"];
 
   return (
-    <SettingsPageContainer>
-      <SettingsSection
-        {...setting("scheduled-tasks")}
-        variant="plain"
-        title={gt("Event queue")}
-        headerAction={
-          <div className="flex items-center gap-1.5">
+    <div
+      {...setting("scheduled-tasks")}
+      className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background"
+    >
+      {/* Pinned top controls: never changes viewport box height on zoom */}
+      <div className="shrink-0 space-y-2.5 border-b border-border/70 bg-background/95 px-5 py-3 backdrop-blur-xs">
+        <SettingsScopeSentence />
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h1 className="text-sm font-semibold text-foreground">
+              <T>Event queue</T>
+            </h1>
             <BotInfoTooltip
+              ariaLabel={gt("Event queue filters")}
               text={gt(
-                "Filter with tokens like scope:ops, scope:#channel, type:heartbeat, type:scheduled, urgency:interrupt, or source:ephemeral.",
+                "Filter with scope:, type:, urgency:, or source: tokens. Scroll down to browse further ahead, or zoom to adjust time resolution.",
               )}
             />
-            <Button
-              size="xs"
-              variant="outline"
-              onClick={() => {
-                void navigate({
-                  to: "/settings/event-sources",
-                  search: activeEnvironmentId ? { machine: activeEnvironmentId } : {},
-                });
-              }}
-            >
-              <RadioIcon className="mr-1 size-3" />
-              <T>Event sources</T>
-            </Button>
+            <span className="rounded-full bg-muted px-2 py-0.5 font-mono text-3xs text-muted-foreground tabular-nums">
+              {filteredItems.length}
+            </span>
           </div>
-        }
-      >
-        {/* Single DSL Combo Filter Bar */}
-        <div className="mb-3 flex items-center gap-2">
-          <Popover open={filterMenuOpen} onOpenChange={setFilterMenuOpen}>
-            <div className="flex min-h-9 min-w-0 flex-1 flex-wrap items-center gap-1.5 rounded-lg border border-input bg-background px-2.5 py-1 focus-within:border-ring">
-              <PopoverTrigger
-                render={
+
+          {/* Zoom resolution primitive + Now + Automations */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div
+              role="group"
+              aria-label={gt("Timeline zoom")}
+              className="inline-flex items-center rounded-lg border border-border/70 bg-muted/35 p-0.5"
+            >
+              <Button
+                type="button"
+                size="icon-micro"
+                variant="ghost"
+                aria-label={gt("Zoom out")}
+                disabled={zoomIndex >= EVENT_QUEUE_ZOOM_LEVELS.length - 1}
+                onClick={() => stepZoom(1)}
+              >
+                <ZoomOutIcon className="size-3.5" />
+              </Button>
+              {EVENT_QUEUE_ZOOM_LEVELS.map((level) => {
+                const active = level.id === zoom.id;
+                return (
                   <button
+                    key={level.id}
                     type="button"
-                    aria-label={gt("Add filter")}
-                    className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                    aria-pressed={active}
+                    onClick={() => changeZoomTo(level.id)}
+                    className={cn(
+                      "rounded-md px-2 py-0.5 font-mono text-2xs transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none",
+                      active
+                        ? "bg-background font-semibold text-foreground shadow-2xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
                   >
-                    <FilterIcon className="size-3.5" />
+                    {level.label}
                   </button>
-                }
-              />
-              {filterTokens.map((token) => (
-                <span
-                  key={token}
-                  className="inline-flex items-center gap-1 rounded-md border border-border/80 bg-muted/70 px-1.5 py-0.5 font-mono text-2xs text-foreground"
-                >
-                  <span>{token}</span>
-                  <button
-                    type="button"
-                    aria-label={gt("Remove filter {token}", { token })}
-                    onClick={() => removeFilterToken(token)}
-                    className="rounded text-muted-foreground hover:text-foreground"
-                  >
-                    <XIcon className="size-2.5" />
-                  </button>
-                </span>
-              ))}
-              <input
-                type="text"
-                value={filterInput}
-                onFocus={() => setFilterMenuOpen(true)}
-                onChange={(event) => setFilterInput(event.currentTarget.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && filterInput.trim()) {
-                    event.preventDefault();
-                    addFilterToken(filterInput);
-                  } else if (
-                    event.key === "Backspace" &&
-                    filterInput.length === 0 &&
-                    filterTokens.length > 0
-                  ) {
-                    setFilterTokens((prev) => prev.slice(0, -1));
-                  }
-                }}
-                placeholder={
-                  filterTokens.length === 0
-                    ? gt("Filter queue (scope:ops, type:heartbeat, urgency:interrupt)…")
-                    : ""
-                }
-                aria-label={gt("Filter event queue")}
-                className="min-w-28 flex-1 bg-transparent font-mono text-xs text-foreground outline-none placeholder:font-sans placeholder:text-muted-foreground/70"
-              />
-              {filterTokens.length > 0 || filterInput.length > 0 ? (
-                <button
-                  type="button"
-                  aria-label={gt("Clear filters")}
-                  onClick={() => {
-                    setFilterTokens([]);
-                    setFilterInput("");
-                  }}
-                  className="text-2xs text-muted-foreground hover:text-foreground"
-                >
-                  <XIcon className="size-3.5" />
-                </button>
-              ) : null}
+                );
+              })}
+              <Button
+                type="button"
+                size="icon-micro"
+                variant="ghost"
+                aria-label={gt("Zoom in")}
+                disabled={zoomIndex <= 0}
+                onClick={() => stepZoom(-1)}
+              >
+                <ZoomInIcon className="size-3.5" />
+              </Button>
             </div>
 
-            <PopoverPopup side="bottom" align="start" sideOffset={6} padding="none">
-              <div className="w-[min(32rem,90vw)] space-y-2.5 p-3 text-xs">
+            <Button type="button" size="xs" variant="outline" onClick={scrollToNow}>
+              <T>Now</T>
+            </Button>
+
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => setAutomationsOpen(true)}
+            >
+              <CalendarClockIcon className="mr-1 size-3.5" />
+              <T>Automations</T>
+              {scheduledTasks.length > 0 ? (
+                <span className="ml-1 rounded-full bg-muted px-1.5 font-mono text-3xs text-muted-foreground">
+                  {scheduledTasks.length}
+                </span>
+              ) : null}
+            </Button>
+          </div>
+        </div>
+
+        {/* Single GitHub/Linear-style DSL filter combo bar */}
+        <div className="flex items-center gap-1.5 rounded-xl border border-input bg-card/70 px-2.5 py-1.5 focus-within:ring-2 focus-within:ring-ring/50 focus-within:ring-inset">
+          <FilterIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+            {filterTokens.map((token) => (
+              <span
+                key={token}
+                className="inline-flex items-center gap-1 rounded-md border border-border/80 bg-muted/70 px-1.5 py-0.5 font-mono text-2xs text-foreground"
+              >
+                <span>{token}</span>
+                <button
+                  type="button"
+                  aria-label={gt("Remove filter {token}", { token })}
+                  onClick={() => removeFilterToken(token)}
+                  className="rounded text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                >
+                  <XIcon className="size-3" />
+                </button>
+              </span>
+            ))}
+            <input
+              aria-label={gt("Filter event queue")}
+              value={filterInput}
+              onChange={(e) => setFilterInput(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.key === "Enter" || e.key === "Tab") && filterInput.trim()) {
+                  e.preventDefault();
+                  addFilterToken(filterInput);
+                } else if (e.key === "Backspace" && !filterInput && filterTokens.length > 0) {
+                  setFilterTokens((prev) => prev.slice(0, -1));
+                }
+              }}
+              placeholder={
+                filterTokens.length === 0
+                  ? gt("Filter: scope:ops type:heartbeat urgency:interrupt…")
+                  : gt("Add filter…")
+              }
+              className="h-6 min-w-36 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
+            />
+          </div>
+
+          {filterTokens.length > 0 || filterInput.trim() ? (
+            <Button
+              type="button"
+              size="icon-micro"
+              variant="ghost"
+              aria-label={gt("Clear filters")}
+              onClick={() => {
+                setFilterTokens([]);
+                setFilterInput("");
+              }}
+            >
+              <XIcon className="size-3" />
+            </Button>
+          ) : null}
+
+          <Popover open={filterMenuOpen} onOpenChange={setFilterMenuOpen}>
+            <PopoverTrigger
+              render={
+                <Button type="button" size="xs" variant="ghost">
+                  <T>Filters</T>
+                </Button>
+              }
+            />
+            <PopoverPopup side="bottom" align="end" sideOffset={6} padding="none">
+              <div className="w-72 space-y-2.5 p-2.5 text-xs">
                 <div className="space-y-1">
                   <p className="text-3xs font-semibold tracking-wide text-muted-foreground uppercase">
                     <T>Scope</T>
@@ -562,219 +749,273 @@ export function EventQueueSettingsPanel(target: {
               </div>
             </PopoverPopup>
           </Popover>
+        </div>
+      </div>
 
-          <span className="shrink-0 font-mono text-2xs text-muted-foreground">
-            {filteredItems.length}
+      {/* Full-height Infinite-Scroll Real-Time Timeline Viewport */}
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleTimelineScroll}
+        className="scrollbar-gutter-both relative min-h-0 flex-1 overflow-y-auto bg-muted/15"
+      >
+        {/* Sticky "Now" top ruler bar */}
+        <div className="sticky top-0 z-20 flex items-center gap-2 border-b border-primary/40 bg-background/95 px-4 py-1 text-2xs font-medium text-primary backdrop-blur-xs">
+          <span aria-hidden="true" className="size-1.5 rounded-full bg-primary" />
+          <span>
+            <T>Now</T>
+          </span>
+          <span className="font-mono text-muted-foreground tabular-nums">
+            {new Date(nowMs).toLocaleTimeString(undefined, {
+              hour: "2-digit",
+              minute: "2-digit",
+            })}
+          </span>
+          <span className="ml-auto font-mono text-3xs text-muted-foreground">
+            {gt("{hours}h window · {resolution} grid", {
+              hours: effectiveHorizonHours,
+              resolution: zoom.label,
+            })}
           </span>
         </div>
 
-        {/* Real-Time Queue Container Region with Left Hour Ruler */}
-        <div className="overflow-hidden rounded-xl border border-border/70 bg-muted/20">
-          {/* Live "Now" header edge */}
-          <div className="flex items-center gap-2 border-b border-primary/40 bg-primary/8 px-3 py-1.5 text-2xs font-medium text-primary">
-            <span aria-hidden="true" className="size-1.5 rounded-full bg-primary" />
-            <span>
-              <T>Now</T>
-            </span>
-            <span className="font-mono text-muted-foreground">
-              {new Date(nowMs).toLocaleTimeString(undefined, {
-                hour: "2-digit",
-                minute: "2-digit",
-              })}
-            </span>
+        {/* Continuous virtual time canvas */}
+        <div className="relative flex" style={{ height: totalCanvasHeight }}>
+          {/* Left time ruler column */}
+          <div className="relative w-24 shrink-0 border-r border-border/60 bg-background/50 select-none">
+            {rulerTicks.map((tick) => (
+              <div
+                key={tick.key}
+                style={{ top: tick.offsetPx }}
+                className="pointer-events-none absolute inset-x-0 -translate-y-1/2 pr-2.5 text-right"
+              >
+                {tick.dayLabel ? (
+                  <div className="mb-0.5 text-3xs font-semibold tracking-wide text-primary uppercase">
+                    {tick.dayLabel}
+                  </div>
+                ) : null}
+                <span
+                  className={cn(
+                    "font-mono tabular-nums",
+                    tick.isMajor
+                      ? "text-2xs font-medium text-muted-foreground"
+                      : "text-3xs text-muted-foreground/55",
+                  )}
+                >
+                  {tick.label}
+                </span>
+              </div>
+            ))}
           </div>
 
-          {hourSlots.length === 0 ? (
-            <div className="p-8 text-center text-xs text-muted-foreground">
-              <T>Queue empty</T>
-            </div>
-          ) : (
-            <div className="max-h-[30rem] divide-y divide-border/50 overflow-y-auto">
-              {hourSlots.map((slot) => {
-                const compactEvents = slot.items.filter((item) => item.compact);
-                const fullEvents = slot.items.filter((item) => !item.compact);
+          {/* Right event track */}
+          <div className="relative min-w-0 flex-1">
+            {filteredItems.length === 0 ? (
+              <div className="pointer-events-none sticky top-14 z-10 mx-auto mt-8 w-fit rounded-lg border border-border/60 bg-background/85 px-3 py-1.5 text-xs text-muted-foreground backdrop-blur-xs">
+                <T>No upcoming events</T>
+              </div>
+            ) : null}
 
+            {/* Horizontal gridlines + day boundary highlights */}
+            {rulerTicks.map((tick) => (
+              <div
+                key={`line:${tick.key}`}
+                style={{ top: tick.offsetPx }}
+                className={cn(
+                  "pointer-events-none absolute inset-x-0 border-t",
+                  tick.dayLabel
+                    ? "border-primary/40"
+                    : tick.isMajor
+                      ? "border-border/55"
+                      : "border-border/25 border-dashed",
+                )}
+              />
+            ))}
+
+            {/* Placed timeline events & compact heartbeat strips */}
+            {placedRows.map((row) => {
+              if (row.kind === "compact_cluster") {
+                // When zoomed out and a cluster coalesces many repeated pulses for the same source/scope,
+                // collapse into a single compact summary chip (e.g. "♥ 4× · @ops") so it never wraps.
+                const first = row.items[0]!;
+                const allSameSource =
+                  row.items.length > 2 &&
+                  row.items.every(
+                    (it) => it.sourceId === first.sourceId && it.scopeLabel === first.scopeLabel,
+                  );
+                const visibleChips = allSameSource ? [first] : row.items.slice(0, 4);
+                const hiddenCount = allSameSource ? 0 : row.items.length - visibleChips.length;
                 return (
-                  <div key={slot.key}>
-                    {slot.dayLabel ? (
-                      <div className="border-b border-border/50 bg-muted/40 px-3 py-1 text-3xs font-semibold tracking-wide text-muted-foreground uppercase">
-                        {slot.dayLabel}
-                      </div>
-                    ) : null}
-
-                    <div className="grid grid-cols-[4.75rem_1fr]">
-                      {/* Left real-time hour increment ruler */}
-                      <div className="border-r border-border/50 bg-background/40 px-2.5 py-2 text-right font-mono text-2xs text-muted-foreground">
-                        {slot.label}
-                      </div>
-
-                      {/* Stacked queue rows inside this hour slot */}
-                      <div className="min-w-0 divide-y divide-border/40 bg-card/55">
-                        {/* Collapsed icons-only strip for high-frequency heartbeats */}
-                        {compactEvents.length > 0 ? (
-                          <div className="flex flex-wrap items-center gap-1.5 bg-muted/25 px-3 py-1.5">
-                            {compactEvents.map((item) => (
-                              <Tooltip key={item.id}>
-                                <TooltipTrigger
-                                  render={
-                                    <button
-                                      type="button"
-                                      onClick={() => setSelectedItem(item)}
-                                      className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-background/80 px-1.5 py-0.5 text-2xs text-foreground transition-colors hover:border-foreground/30 hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
-                                    >
-                                      <QueueEventIcon
-                                        iconName={item.iconName}
-                                        className="size-3 text-info"
-                                      />
-                                      <span className="font-mono text-3xs text-muted-foreground">
-                                        {new Date(item.fireAtMs).toLocaleTimeString(undefined, {
-                                          hour: "2-digit",
-                                          minute: "2-digit",
-                                        })}
-                                      </span>
-                                      <span className="text-3xs text-muted-foreground">
-                                        {item.scopeLabel}
-                                      </span>
-                                      <UrgencyIcon urgency={item.urgency} className="size-2.5" />
-                                    </button>
-                                  }
-                                />
-                                <TooltipPopup side="top">
-                                  {item.sourceName
-                                    ? `${item.sourceName}: ${item.contentSummary}`
-                                    : item.contentSummary}
-                                </TooltipPopup>
-                              </Tooltip>
-                            ))}
-                          </div>
-                        ) : null}
-
-                        {/* Full stacked queue rows */}
-                        {fullEvents.map((item) => {
-                          const relative = formatRelativeFutureTime(item.fireAtMs, nowMs, m);
-                          const exactClock = new Date(item.fireAtMs).toLocaleTimeString(undefined, {
-                            hour: "2-digit",
-                            minute: "2-digit",
-                          });
-                          return (
-                            <div
-                              key={item.id}
-                              className="group flex items-center gap-2.5 px-3 py-2 transition-colors hover:bg-accent/40"
+                  <div
+                    key={row.key}
+                    style={{ top: row.topPx }}
+                    className="absolute inset-x-3 z-10 flex flex-wrap items-center gap-1.5"
+                  >
+                    {visibleChips.map((item) => (
+                      <Tooltip key={item.id}>
+                        <TooltipTrigger
+                          render={
+                            <button
+                              type="button"
+                              onClick={() => setSelectedItem(item)}
+                              className="inline-flex h-6 items-center gap-1.5 rounded-full border border-border/70 bg-card/95 px-2 text-2xs text-foreground shadow-2xs transition-colors hover:border-foreground/30 hover:bg-accent/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
                             >
-                              <button
-                                type="button"
-                                onClick={() => setSelectedItem(item)}
-                                className="flex min-w-0 flex-1 items-center gap-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
-                              >
-                                <span
-                                  aria-hidden="true"
-                                  className="flex size-6 shrink-0 items-center justify-center rounded-md border border-border/60 bg-muted/60 text-foreground/85"
-                                >
-                                  <QueueEventIcon iconName={item.iconName} />
+                              <QueueEventIcon
+                                iconName={item.iconName}
+                                className="size-3 text-info"
+                              />
+                              <span className="font-mono text-3xs text-muted-foreground tabular-nums">
+                                {new Date(item.fireAtMs).toLocaleTimeString(undefined, {
+                                  hour: "2-digit",
+                                  minute: "2-digit",
+                                })}
+                              </span>
+                              {allSameSource ? (
+                                <span className="rounded bg-muted px-1 font-mono text-3xs text-foreground/85">
+                                  {row.items.length}×
                                 </span>
-
-                                <div className="min-w-0 flex-1">
-                                  <p className="truncate text-xs font-medium text-foreground">
-                                    {item.contentSummary}
-                                  </p>
-                                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-3xs text-muted-foreground">
-                                    <span className="font-mono">{exactClock}</span>
-                                    <span>·</span>
-                                    <span>{relative}</span>
-                                    <span>·</span>
-                                    <span>{item.scopeLabel}</span>
-                                  </div>
-                                </div>
-                              </button>
-
-                              {/* Interrupt behavior icon */}
-                              <UrgencyIcon urgency={item.urgency} />
-
-                              {/* Owning Event Source + Jump button (or empty dashed icon for ephemeral) */}
-                              {item.sourceId && item.sourceName ? (
-                                <Tooltip>
-                                  <TooltipTrigger
-                                    render={
-                                      <Button
-                                        type="button"
-                                        size="xs"
-                                        variant="ghost"
-                                        onClick={() => jumpToSource(item.sourceId!)}
-                                      >
-                                        <span className="max-w-28 truncate text-2xs">
-                                          {item.sourceName}
-                                        </span>
-                                        <ArrowUpRightIcon className="ml-0.5 size-3" />
-                                      </Button>
-                                    }
-                                  />
-                                  <TooltipPopup side="top">
-                                    <T>Open event source</T>
-                                  </TooltipPopup>
-                                </Tooltip>
-                              ) : (
-                                <Tooltip>
-                                  <TooltipTrigger
-                                    render={
-                                      <span
-                                        className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/60"
-                                        tabIndex={0}
-                                      >
-                                        <CircleDashedIcon className="size-3.5" />
-                                      </span>
-                                    }
-                                  />
-                                  <TooltipPopup side="top">
-                                    <T>Ephemeral event</T>
-                                  </TooltipPopup>
-                                </Tooltip>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
+                              ) : null}
+                              <span className="text-3xs text-muted-foreground">
+                                {item.scopeLabel}
+                              </span>
+                              <UrgencyIcon urgency={item.urgency} className="size-2.5" />
+                            </button>
+                          }
+                        />
+                        <TooltipPopup side="top">{item.contentSummary}</TooltipPopup>
+                      </Tooltip>
+                    ))}
+                    {hiddenCount > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedItem(row.items[4] ?? row.items[0] ?? null)}
+                        className="inline-flex h-6 items-center rounded-full border border-border/60 bg-muted/60 px-2 font-mono text-3xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                      >
+                        +{hiddenCount}
+                      </button>
+                    ) : null}
                   </div>
                 );
-              })}
-            </div>
-          )}
-        </div>
-      </SettingsSection>
+              }
 
-      {/* Collapsible Scheduled Automations */}
-      <div className="overflow-hidden rounded-xl border border-border/70 bg-card/50">
-        <button
-          type="button"
-          aria-expanded={isTaskManagerOpen}
-          onClick={() => setShowTaskManager((prev) => !prev)}
-          className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-accent/40"
-        >
-          <div className="flex items-center gap-2">
-            <p className="text-sm font-semibold text-foreground">
-              <T>Scheduled automations</T>
-            </p>
-            <span className="rounded-full bg-muted px-2 py-0.5 font-mono text-3xs text-muted-foreground">
-              {scheduledTasks.length}
-            </span>
+              const item = row.item;
+              const relative = formatRelativeFutureTime(item.fireAtMs, nowMs, m);
+              const exactClock = new Date(item.fireAtMs).toLocaleTimeString(undefined, {
+                hour: "2-digit",
+                minute: "2-digit",
+              });
+
+              return (
+                <div
+                  key={row.key}
+                  style={{ top: row.topPx }}
+                  className="absolute inset-x-3 z-10 flex items-center gap-2.5 rounded-xl border border-border/70 bg-card/95 px-3 py-2 shadow-2xs backdrop-blur-xs transition-colors hover:border-foreground/25 hover:bg-accent/35"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setSelectedItem(item)}
+                    className="flex min-w-0 flex-1 items-center gap-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="flex size-6 shrink-0 items-center justify-center rounded-md border border-border/60 bg-muted/60 text-foreground/85"
+                    >
+                      <QueueEventIcon iconName={item.iconName} />
+                    </span>
+
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-xs font-medium text-foreground">
+                        {item.contentSummary}
+                      </p>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-3xs text-muted-foreground">
+                        <span className="font-mono tabular-nums">{exactClock}</span>
+                        <span>·</span>
+                        <span>{relative}</span>
+                        <span>·</span>
+                        <span>{item.scopeLabel}</span>
+                      </div>
+                    </div>
+                  </button>
+
+                  <UrgencyIcon urgency={item.urgency} />
+
+                  {/* Source jump link: named source shows name + arrow; unnamed source shows icon-only arrow; ephemeral shows dashed icon */}
+                  {item.sourceId ? (
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            type="button"
+                            size={item.sourceName ? "xs" : "icon-micro"}
+                            variant="ghost"
+                            aria-label={
+                              item.sourceName
+                                ? gt("Open source {name}", { name: item.sourceName })
+                                : gt("Open event source")
+                            }
+                            onClick={() => jumpToSource(item.sourceId!)}
+                          >
+                            {item.sourceName ? (
+                              <span className="max-w-28 truncate text-2xs">{item.sourceName}</span>
+                            ) : null}
+                            <ArrowUpRightIcon
+                              className={cn("size-3", item.sourceName && "ml-0.5")}
+                            />
+                          </Button>
+                        }
+                      />
+                      <TooltipPopup side="top">
+                        <T>Open event source</T>
+                      </TooltipPopup>
+                    </Tooltip>
+                  ) : (
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <span
+                            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/60"
+                            tabIndex={0}
+                          >
+                            <CircleDashedIcon className="size-3.5" />
+                          </span>
+                        }
+                      />
+                      <TooltipPopup side="top">
+                        <T>Ephemeral event</T>
+                      </TooltipPopup>
+                    </Tooltip>
+                  )}
+                </div>
+              );
+            })}
           </div>
-          {isTaskManagerOpen ? (
-            <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground" />
-          ) : (
-            <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
-          )}
-        </button>
-        {isTaskManagerOpen ? (
-          <div className="border-t border-border/60 p-2">
-            <ScheduledTasksSettings
-              {...(target.environmentId !== undefined
-                ? { environmentId: target.environmentId }
-                : {})}
-              taskId={target.taskId}
-            />
-          </div>
-        ) : null}
+        </div>
       </div>
+
+      {/* Scheduled Automations Dialog (keeps main Event Queue 100% full-height) */}
+      <Dialog
+        open={isAutomationsDialogOpen}
+        onOpenChange={(open) => {
+          setAutomationsOpen(open);
+        }}
+      >
+        <DialogPopup className="max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>
+              <T>Scheduled automations</T>
+            </DialogTitle>
+          </DialogHeader>
+          <DialogPanel>
+            <div className="max-h-[70vh] overflow-y-auto">
+              <ScheduledTasksSettings
+                {...(target.environmentId !== undefined
+                  ? { environmentId: target.environmentId }
+                  : {})}
+                taskId={target.taskId}
+              />
+            </div>
+          </DialogPanel>
+        </DialogPopup>
+      </Dialog>
 
       {/* Click-to-inspect Event Detail Card */}
       <Dialog
@@ -792,7 +1033,7 @@ export function EventQueueSettingsPanel(target: {
                     <span className="flex size-7 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-muted/60">
                       <QueueEventIcon iconName={selectedItem.iconName} className="size-4" />
                     </span>
-                    <span className="truncate">{selectedItem.title}</span>
+                    <span className="truncate font-mono text-sm">{selectedItem.title}</span>
                   </span>
                 </DialogTitle>
               </DialogHeader>
@@ -830,14 +1071,14 @@ export function EventQueueSettingsPanel(target: {
                     <span className="text-muted-foreground">
                       <T>Source</T>
                     </span>
-                    {selectedItem.sourceId && selectedItem.sourceName ? (
+                    {selectedItem.sourceId ? (
                       <Button
                         type="button"
                         size="xs"
                         variant="ghost"
                         onClick={() => jumpToSource(selectedItem.sourceId!)}
                       >
-                        <span>{selectedItem.sourceName}</span>
+                        <span>{selectedItem.sourceName ?? gt("Unnamed source")}</span>
                         <ArrowUpRightIcon className="ml-1 size-3" />
                       </Button>
                     ) : (
@@ -873,7 +1114,7 @@ export function EventQueueSettingsPanel(target: {
                     variant="outline"
                     onClick={() => {
                       setSelectedItem(null);
-                      setShowTaskManager(true);
+                      setAutomationsOpen(true);
                     }}
                   >
                     <T>Manage automation</T>
@@ -887,6 +1128,6 @@ export function EventQueueSettingsPanel(target: {
           ) : null}
         </DialogPopup>
       </Dialog>
-    </SettingsPageContainer>
+    </div>
   );
 }

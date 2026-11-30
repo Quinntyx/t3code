@@ -1090,6 +1090,15 @@ it.effect(
       })).source;
       expect(iconSource.icon).toBe("rocket");
 
+      const unnamedSource = (yield* bus.upsertSource({
+        name: "",
+        icon: "heart-pulse",
+        scope: { kind: "bot", botId: ops.id },
+        config: { kind: "timer_interval", everyMs: 900_000, eventType: "timer.heartbeat" },
+      })).source;
+      expect(unnamedSource.name).toBe("");
+      expect(unnamedSource.icon).toBe("heart-pulse");
+
       // Deleting the bot cleans up its scoped sources, listeners, and pending events via EventBusService.
       yield* bots.delete({ botId: ops.id });
       const busSnapAfterDelete = yield* bus.snapshot({ botId: ops.id });

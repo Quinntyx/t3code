@@ -2,6 +2,7 @@ import {
   BotCategoryId,
   BotId,
   BotRoomId,
+  EventSourceId,
   ProviderInstanceId,
   type Bot,
   type BotCategory,
@@ -18,21 +19,24 @@ import {
   botAccentClasses,
   botAccentInlineStyles,
   botMentionMarkdownExtensions,
-  buildEventQueueHourSlots,
+  buildTimelineRulerTicks,
   computePopoverPosition,
   defaultEventPatternForSource,
   deriveBotInlineStatus,
   detectActiveMentionQuery,
+  expandSourceOccurrences,
   filterVisibleBotMessages,
   formatAutoListenerName,
   formatBotLifetimeDisplay,
   formatBotThoughtBubble,
   formatContextReleaseCountdown,
+  formatEventSourceDisplayName,
   formatProjectActivitySummary,
   formatRelativeFutureTime,
   formatThinkingIndicatorLabel,
   groupBotsAndRoomsByCategory,
   insertMentionHandle,
+  layoutTimelineItems,
   matchesEventQueueFilterDsl,
   matchesEventQueueScope,
   parseEventQueueFilterDsl,
@@ -518,7 +522,7 @@ describe("bots.logic", () => {
         eventCategory: "heartbeat",
         fireAtIso: "2026-11-29T12:05:00.000Z",
         fireAtMs: nowMs + 5 * 60_000,
-        title: "Heartbeat",
+        title: "timer.heartbeat",
         contentSummary: "Check inbox",
         subtitle: "timer.heartbeat",
         iconName: "heart-pulse",
@@ -527,7 +531,8 @@ describe("bots.logic", () => {
         scopeId: "bot:1",
         scopeToken: "ops",
         scopeLabel: "@ops",
-        sourceName: "Ops Heartbeat",
+        sourceId: EventSourceId.make("evtsrc:heartbeat:bot:1"),
+        sourceName: null,
         urgency: "silent",
       },
       {
@@ -536,7 +541,7 @@ describe("bots.logic", () => {
         eventCategory: "timer",
         fireAtIso: "2026-11-29T13:00:00.000Z",
         fireAtMs: nowMs + 60 * 60_000,
-        title: "Channel digest",
+        title: "deploy.digest",
         contentSummary: "Post staging summary",
         subtitle: "deploy.digest",
         iconName: "timer",
@@ -545,6 +550,7 @@ describe("bots.logic", () => {
         scopeId: "room:1",
         scopeToken: "#prod-alerts",
         scopeLabel: "#prod-alerts",
+        sourceId: EventSourceId.make("evtsrc:deploy"),
         sourceName: "GitHub Deploy",
         urgency: "interrupt",
         targetBotIds: ["bot:1"],
@@ -562,7 +568,7 @@ describe("bots.logic", () => {
         .map((i) => i.id),
     ).toEqual(["soon", "mid"]);
 
-    // DSL filter queries
+    // DSL filter queries (unnamed persistent source must NOT match source:ephemeral)
     expect(
       items
         .filter((item) =>
@@ -588,14 +594,35 @@ describe("bots.logic", () => {
         .map((i) => i.id),
     ).toEqual(["far"]);
 
-    // Hour-increment buckets
-    const slots = buildEventQueueHourSlots(items, nowMs);
-    expect(slots).toHaveLength(3);
-    expect(slots[0]!.items.map((i) => i.id)).toEqual(["soon"]);
-    expect(slots[1]!.items.map((i) => i.id)).toEqual(["mid"]);
-    expect(slots[2]!.dayLabel).toBeTruthy();
+    // Infinite-scroll timeline expansion, ruler ticks, and non-overlapping layout
+    const expanded = expandSourceOccurrences(
+      {
+        enabled: true,
+        nextFireAt: new Date(nowMs + 15 * 60_000).toISOString(),
+        config: { kind: "timer_interval", everyMs: 15 * 60_000, eventType: "timer.heartbeat" },
+      },
+      nowMs,
+      nowMs + 60 * 60_000,
+    );
+    expect(expanded).toHaveLength(4);
 
-    // Content summary & custom hex colors & project activity summaries
+    const ticks = buildTimelineRulerTicks(nowMs, nowMs + 26 * 3_600_000, 140, 60);
+    expect(ticks.length).toBeGreaterThan(24);
+    expect(ticks.some((tick) => tick.dayLabel !== null)).toBe(true);
+
+    const placed = layoutTimelineItems(items, nowMs, 140);
+    expect(placed.some((row) => row.kind === "compact_cluster")).toBe(true);
+    expect(placed.filter((row) => row.kind === "event")).toHaveLength(2);
+
+    // Unnamed source display name fallback
+    expect(
+      formatEventSourceDisplayName({
+        name: "",
+        config: { kind: "timer_interval", everyMs: 900_000, eventType: "timer.heartbeat" },
+      }),
+    ).toBe("timer.heartbeat");
+
+    // Content summary & custom hex colors & project activity summaries ("Working on", never "Active on")
     expect(
       summarizeEventContent({
         title: "Webhook",
@@ -606,8 +633,11 @@ describe("bots.logic", () => {
     expect(resolveBotAccentHex("#A1B2C3")).toBe("#a1b2c3");
     expect(botAccentInlineStyles("#ff0088").dotStyle).toEqual({ backgroundColor: "#ff0088" });
     expect(
-      formatProjectActivitySummary([{ projectName: "t3code", isRunning: true, isWaiting: false }]),
+      formatProjectActivitySummary([{ projectName: "t3code", isRunning: false, isWaiting: false }]),
     ).toBe("Working on t3code");
+    expect(
+      formatProjectActivitySummary([{ projectName: "t3code", isRunning: false, isWaiting: true }]),
+    ).toBe("Waiting on t3code");
     expect(
       formatProjectActivitySummary([
         { projectName: "schooner", isRunning: false, isWaiting: false },

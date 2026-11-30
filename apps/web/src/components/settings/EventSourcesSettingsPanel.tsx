@@ -13,7 +13,7 @@ import type {
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { useNavigate } from "@tanstack/react-router";
 import { Atom } from "effect/reactivity";
-import { T, useGT } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -38,6 +38,7 @@ import { BotInfoTooltip } from "../bots/BotInfoTooltip";
 import {
   defaultEventSourceIconName,
   EVENT_SOURCE_ICON_PRESETS,
+  formatEventSourceDisplayName,
   unwrapBotCommandResult,
 } from "../bots/bots.logic";
 import { Badge } from "../ui/badge";
@@ -227,6 +228,7 @@ export function EventSourcesSettingsPanel(target: {
   readonly sourceId?: string | undefined;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const navigate = useNavigate();
   const setting = useSearchableSetting();
   const { environment, connectedEnvironments } = useSettingsScope();
@@ -368,7 +370,7 @@ export function EventSourcesSettingsPanel(target: {
 
   const handleSaveSource = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeEnvironmentId || !sourceName.trim()) return;
+    if (!activeEnvironmentId) return;
     const scope: EventSourceScope =
       sourceScopeValue === "__global__"
         ? { kind: "global" }
@@ -556,6 +558,7 @@ export function EventSourcesSettingsPanel(target: {
                     ? "thread.*"
                     : (source.config.eventType ?? gt("Built-in default"));
               const resolvedIconName = defaultEventSourceIconName(source);
+              const displayName = formatEventSourceDisplayName(source, m);
 
               return (
                 <div
@@ -586,8 +589,15 @@ export function EventSourcesSettingsPanel(target: {
                       </span>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="truncate text-sm font-semibold text-foreground">
-                            {source.name}
+                          <span
+                            className={cn(
+                              "truncate text-sm font-semibold",
+                              source.name.trim()
+                                ? "text-foreground"
+                                : "font-mono text-xs text-muted-foreground",
+                            )}
+                          >
+                            {displayName}
                           </span>
                           {!source.enabled ? (
                             <Badge size="sm" variant="outline">
@@ -609,8 +619,8 @@ export function EventSourcesSettingsPanel(target: {
                         disabled={busy || !activeEnvironmentId || !canManageEvents}
                         aria-label={
                           source.enabled
-                            ? gt("Pause {name}", { name: source.name })
-                            : gt("Enable {name}", { name: source.name })
+                            ? gt("Pause {name}", { name: displayName })
+                            : gt("Enable {name}", { name: displayName })
                         }
                         onCheckedChange={(checked) => {
                           if (!activeEnvironmentId) return;
@@ -628,8 +638,8 @@ export function EventSourcesSettingsPanel(target: {
                         variant="ghost"
                         aria-label={
                           isExpanded
-                            ? gt("Collapse {name}", { name: source.name })
-                            : gt("Expand {name}", { name: source.name })
+                            ? gt("Collapse {name}", { name: displayName })
+                            : gt("Expand {name}", { name: displayName })
                         }
                         onClick={() => toggleExpanded(source.id)}
                       >
@@ -894,14 +904,13 @@ export function EventSourcesSettingsPanel(target: {
                 </div>
                 <div className="min-w-0 flex-1 space-y-1">
                   <Label htmlFor="evtsrc-name">
-                    <T>Name</T>
+                    <T>Name (optional)</T>
                   </Label>
                   <Input
                     id="evtsrc-name"
-                    required
                     value={sourceName}
                     onChange={(e) => setSourceName(e.target.value)}
-                    placeholder={gt("Ops Heartbeat")}
+                    placeholder={gt("Optional name")}
                   />
                 </div>
               </div>
@@ -1188,7 +1197,6 @@ export function EventSourcesSettingsPanel(target: {
                   disabled={
                     busy ||
                     !canManageEvents ||
-                    !sourceName.trim() ||
                     ((sourceScopeValue === "__global__" || sourceScopeValue.startsWith("room:")) &&
                       sourceAudienceMode === "specific" &&
                       (sourceScopeValue.startsWith("room:")

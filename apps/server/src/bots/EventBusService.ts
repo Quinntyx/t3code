@@ -1448,6 +1448,7 @@ export const layer = Layer.effect(
         }
       }
 
+      const sourceName = (input.name ?? "").trim();
       const icon = input.icon !== undefined ? input.icon : (existing?.icon ?? null);
       if (existing === null) {
         yield* sql`
@@ -1456,7 +1457,7 @@ export const layer = Layer.effect(
             target_bot_ids_json, webhook_token_hash, webhook_secret, next_fire_at,
             last_fired_at, fire_count, created_at, updated_at
           ) VALUES (
-            ${sourceId}, ${input.config.kind}, ${input.name}, ${icon}, ${enabled ? 1 : 0},
+            ${sourceId}, ${input.config.kind}, ${sourceName}, ${icon}, ${enabled ? 1 : 0},
             ${scopeCols.scopeKind}, ${scopeCols.scopeId}, ${configJson},
             ${targetBotIdsJson}, ${webhookTokenHash}, ${webhookSecret}, ${nextFireAt},
             NULL, 0, ${now}, ${now}
@@ -1466,7 +1467,7 @@ export const layer = Layer.effect(
         yield* sql`
           UPDATE event_sources
           SET kind = ${input.config.kind},
-              name = ${input.name},
+              name = ${sourceName},
               icon = ${icon},
               enabled = ${enabled ? 1 : 0},
               scope_kind = ${scopeCols.scopeKind},
@@ -2490,7 +2491,7 @@ export const layer = Layer.effect(
       const existed = existedRows.length > 0;
       const { source } = yield* upsertSource({
         id: sourceId,
-        name: `Heartbeat (every ${input.everyMinutes}m)`,
+        name: "",
         enabled: true,
         scope: { kind: "bot", botId: input.botId },
         config: {
@@ -3045,7 +3046,7 @@ export const layer = Layer.effect(
                   ) VALUES (
                     ${eventId}, ${row.source_id}, ${eventType},
                     ${scopeCols.scopeKind}, ${scopeCols.scopeId},
-                    ${""}, ${claimedRow.target_bot_ids_json}, ${row.name}, ${payloadJson}, ${now}, 'pending', ${now}, NULL
+                    ${""}, ${claimedRow.target_bot_ids_json}, ${""}, ${payloadJson}, ${now}, 'pending', ${now}, NULL
                   )
                 `;
                 return {
@@ -3053,7 +3054,7 @@ export const layer = Layer.effect(
                   sourceId: EventSourceId.make(row.source_id),
                   eventType,
                   scope,
-                  title: row.name,
+                  title: "",
                   payload,
                   deliverAt: now,
                   status: "pending",

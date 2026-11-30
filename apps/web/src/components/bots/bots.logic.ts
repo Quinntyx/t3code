@@ -752,26 +752,19 @@ export function formatProjectActivitySummary(
   const otherProjectCount = sortedProjects.length - 1;
 
   if (otherProjectCount > 0) {
-    return anyRunning
-      ? resolve(msg("Working on {project} and {count} more"), {
+    return anyWaiting && !anyRunning
+      ? resolve(msg("Waiting on {project} and {count} more"), {
           project: topProject,
           count: otherProjectCount,
         })
-      : anyWaiting
-        ? resolve(msg("Waiting on {project} and {count} more"), {
-            project: topProject,
-            count: otherProjectCount,
-          })
-        : resolve(msg("Active on {project} and {count} more"), {
-            project: topProject,
-            count: otherProjectCount,
-          });
+      : resolve(msg("Working on {project} and {count} more"), {
+          project: topProject,
+          count: otherProjectCount,
+        });
   }
-  return anyRunning
-    ? resolve(msg("Working on {project}"), { project: topProject })
-    : anyWaiting
-      ? resolve(msg("Waiting on {project}"), { project: topProject })
-      : resolve(msg("Active on {project}"), { project: topProject });
+  return anyWaiting && !anyRunning
+    ? resolve(msg("Waiting on {project}"), { project: topProject })
+    : resolve(msg("Working on {project}"), { project: topProject });
 }
 
 export function formatBotThoughtBubble(
@@ -834,6 +827,27 @@ export const EVENT_SOURCE_ICON_PRESETS = [
   "activity",
 ] as const;
 
+export function formatEventSourceDisplayName(
+  source: Pick<EventSource, "name" | "config">,
+  resolve: MessageResolver = m,
+): string {
+  const trimmed = source.name.trim();
+  if (trimmed.length > 0) return trimmed;
+  if (source.config.kind === "timer_interval") {
+    return source.config.eventType?.trim() || resolve(msg("Interval timer"));
+  }
+  if (source.config.kind === "timer_fixed_time") {
+    return source.config.eventType?.trim() || resolve(msg("Daily timer"));
+  }
+  if (source.config.kind === "webhook") {
+    return source.config.eventType?.trim() || resolve(msg("Webhook"));
+  }
+  if (source.config.kind === "mcp_push") {
+    return source.config.eventType?.trim() || source.config.methodPattern;
+  }
+  return source.config.eventType?.trim() || resolve(msg("Worker thread"));
+}
+
 export function defaultEventSourceIconName(source: Pick<EventSource, "icon" | "config">): string {
   if (source.icon) return source.icon;
   if (source.config.kind === "timer_interval") {
@@ -860,6 +874,7 @@ export function isHeartbeatEventType(eventType: string | null | undefined, name?
 
 export function summarizeEventContent(
   event: Pick<StreamEvent, "title" | "eventType" | "payload">,
+  sourceName?: string | null,
 ): string {
   const payload = event.payload;
   const candidateKeys = ["summary", "message", "body", "prompt", "text", "description"] as const;
@@ -870,12 +885,25 @@ export function summarizeEventContent(
     }
   }
   const title = event.title.trim();
-  if (title.length > 0 && title.toLowerCase() !== event.eventType.toLowerCase()) {
+  const normalizedSource = sourceName?.trim().toLowerCase() ?? "";
+  if (
+    title.length > 0 &&
+    title.toLowerCase() !== event.eventType.toLowerCase() &&
+    title.toLowerCase() !== normalizedSource
+  ) {
     return title;
   }
   const compactPairs: Array<string> = [];
   for (const [k, v] of Object.entries(payload)) {
-    if (v === null || v === undefined) continue;
+    if (
+      v === null ||
+      v === undefined ||
+      k === "sourceId" ||
+      k === "sourceKind" ||
+      k === "firedAt"
+    ) {
+      continue;
+    }
     if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
       compactPairs.push(`${k}=${String(v)}`);
     }
@@ -945,6 +973,7 @@ export function matchesEventQueueFilterDsl(
     | "kind"
     | "eventCategory"
     | "urgency"
+    | "sourceId"
     | "sourceName"
     | "title"
     | "contentSummary"
@@ -987,7 +1016,7 @@ export function matchesEventQueueFilterDsl(
     if (token.key === "source") {
       const want = token.value;
       if (want === "ephemeral" || want === "none") {
-        if (item.sourceName !== null) return false;
+        if (item.sourceId !== undefined) return false;
       } else if (!(item.sourceName?.toLowerCase().includes(want) ?? false)) {
         return false;
       }
@@ -1000,40 +1029,130 @@ export function matchesEventQueueFilterDsl(
   return true;
 }
 
-export interface EventQueueHourSlot {
+export const TIMELINE_TOP_PADDING_PX = 18;
+
+export const EVENT_QUEUE_ZOOM_LEVELS = [
+  { id: "15m", label: "15m", pixelsPerHour: 440, tickMinutes: 15, extendHours: 24 },
+  { id: "30m", label: "30m", pixelsPerHour: 260, tickMinutes: 30, extendHours: 36 },
+  { id: "1h", label: "1h", pixelsPerHour: 180, tickMinutes: 60, extendHours: 48 },
+  { id: "4h", label: "4h", pixelsPerHour: 64, tickMinutes: 240, extendHours: 120 },
+  { id: "1d", label: "1d", pixelsPerHour: 28, tickMinutes: 720, extendHours: 336 },
+] as const;
+
+export type EventQueueZoomId = (typeof EVENT_QUEUE_ZOOM_LEVELS)[number]["id"];
+
+export interface EventQueueRulerTick {
   readonly key: string;
-  readonly hourStartMs: number;
+  readonly timestampMs: number;
+  readonly offsetPx: number;
   readonly label: string;
+  readonly isMajor: boolean;
   readonly dayLabel: string | null;
-  readonly items: ReadonlyArray<EventQueueTimelineItem>;
 }
 
-export function buildEventQueueHourSlots(
-  items: ReadonlyArray<EventQueueTimelineItem>,
+/**
+ * Expands recurring timer sources across `[nowMs, horizonEndMs]` so infinite scroll over time
+ * projects future occurrences smoothly without mutating server state.
+ */
+export function expandSourceOccurrences(
+  source: Pick<EventSource, "enabled" | "nextFireAt" | "config">,
   nowMs: number,
-): ReadonlyArray<EventQueueHourSlot> {
-  const sorted = [...items].toSorted((a, b) => a.fireAtMs - b.fireAtMs);
-  const buckets = new Map<number, Array<EventQueueTimelineItem>>();
-  const nowDate = new Date(nowMs);
-  const startOfToday = new Date(
-    nowDate.getFullYear(),
-    nowDate.getMonth(),
-    nowDate.getDate(),
-  ).getTime();
+  horizonEndMs: number,
+  maxOccurrences = 96,
+): ReadonlyArray<number> {
+  if (!source.enabled || !source.nextFireAt || horizonEndMs <= nowMs) return [];
+  const firstMs = Date.parse(source.nextFireAt);
+  if (!Number.isFinite(firstMs) || firstMs > horizonEndMs) return [];
 
-  for (const item of sorted) {
-    const clampedMs = Math.max(nowMs, item.fireAtMs);
-    const d = new Date(clampedMs);
-    const hourStart = new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours()).getTime();
-    const list = buckets.get(hourStart) ?? [];
-    list.push(item);
-    buckets.set(hourStart, list);
+  if (source.config.kind === "timer_interval") {
+    const stepMs = Math.max(60_000, source.config.everyMs);
+    const results: Array<number> = [];
+    let cursor = firstMs;
+    if (cursor < nowMs) {
+      const stepsBehind = Math.ceil((nowMs - cursor) / stepMs);
+      cursor += stepsBehind * stepMs;
+    }
+    while (cursor <= horizonEndMs && results.length < maxOccurrences) {
+      results.push(cursor);
+      cursor += stepMs;
+    }
+    return results;
   }
 
-  const sortedHours = [...buckets.keys()].toSorted((a, b) => a - b);
-  let lastDayKey = "";
-  return sortedHours.map((hourStartMs) => {
-    const d = new Date(hourStartMs);
+  if (source.config.kind === "timer_fixed_time") {
+    const allowedDays =
+      source.config.weekdays && source.config.weekdays.length > 0
+        ? new Set(source.config.weekdays)
+        : null;
+    const [hoursStr, minutesStr] = source.config.timeOfDay.split(":");
+    const hours = Number(hoursStr);
+    const minutes = Number(minutesStr);
+    if (!Number.isFinite(hours) || !Number.isFinite(minutes)) {
+      return firstMs >= nowMs ? [firstMs] : [];
+    }
+    const results: Array<number> = [];
+    const cursor = new Date(Math.max(nowMs, firstMs));
+    cursor.setSeconds(0, 0);
+    cursor.setHours(hours, minutes, 0, 0);
+    if (cursor.getTime() < Math.max(nowMs, firstMs)) {
+      cursor.setDate(cursor.getDate() + 1);
+    }
+    let guard = 0;
+    while (cursor.getTime() <= horizonEndMs && results.length < maxOccurrences && guard < 400) {
+      guard += 1;
+      if (!allowedDays || allowedDays.has(cursor.getDay())) {
+        results.push(cursor.getTime());
+      }
+      cursor.setDate(cursor.getDate() + 1);
+    }
+    return results;
+  }
+
+  return firstMs >= nowMs ? [firstMs] : [];
+}
+
+/**
+ * Builds evenly spaced left-ruler ticks (with midnight day separators) across `[startMs, endMs]`.
+ */
+export function buildTimelineRulerTicks(
+  timelineStartMs: number,
+  timelineEndMs: number,
+  pixelsPerHour: number,
+  tickMinutes: number,
+): ReadonlyArray<EventQueueRulerTick> {
+  const stepMs = Math.max(15, tickMinutes) * 60_000;
+  const startDate = new Date(timelineStartMs);
+  const startOfToday = new Date(
+    startDate.getFullYear(),
+    startDate.getMonth(),
+    startDate.getDate(),
+  ).getTime();
+
+  // Align the first tick to the next clean tick boundary (or exact start).
+  const firstTick = new Date(timelineStartMs);
+  firstTick.setSeconds(0, 0);
+  const mins = firstTick.getMinutes();
+  if (tickMinutes < 60) {
+    const rem = mins % tickMinutes;
+    if (rem !== 0) firstTick.setMinutes(mins + (tickMinutes - rem));
+  } else {
+    const hourStep = Math.max(1, Math.round(tickMinutes / 60));
+    if (mins > 0) {
+      firstTick.setMinutes(0);
+      firstTick.setHours(firstTick.getHours() + 1);
+    }
+    const remH = firstTick.getHours() % hourStep;
+    if (remH !== 0) firstTick.setHours(firstTick.getHours() + (hourStep - remH));
+  }
+
+  const ticks: Array<EventQueueRulerTick> = [];
+  let cursorMs = firstTick.getTime();
+  let lastDayKey = `${startDate.getFullYear()}-${startDate.getMonth()}-${startDate.getDate()}`;
+  let guard = 0;
+
+  while (cursorMs <= timelineEndMs && guard < 600) {
+    guard += 1;
+    const d = new Date(cursorMs);
     const dayKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
     let dayLabel: string | null = null;
     if (dayKey !== lastDayKey) {
@@ -1050,15 +1169,107 @@ export function buildEventQueueHourSlots(
         });
       }
     }
-    const label = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-    return {
-      key: String(hourStartMs),
-      hourStartMs,
+    const isHourBoundary = d.getMinutes() === 0;
+    const label = isHourBoundary
+      ? d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
+      : `:${String(d.getMinutes()).padStart(2, "0")}`;
+    ticks.push({
+      key: String(cursorMs),
+      timestampMs: cursorMs,
+      offsetPx:
+        TIMELINE_TOP_PADDING_PX +
+        Math.round(((cursorMs - timelineStartMs) / 3_600_000) * pixelsPerHour),
       label,
+      isMajor: isHourBoundary,
       dayLabel,
-      items: buckets.get(hourStartMs) ?? [],
+    });
+    cursorMs += stepMs;
+  }
+  return ticks;
+}
+
+export type PlacedTimelineRow =
+  | {
+      readonly kind: "event";
+      readonly key: string;
+      readonly topPx: number;
+      readonly item: EventQueueTimelineItem;
+    }
+  | {
+      readonly kind: "compact_cluster";
+      readonly key: string;
+      readonly topPx: number;
+      readonly items: ReadonlyArray<EventQueueTimelineItem>;
     };
-  });
+
+/**
+ * Positions events along the vertical time axis, grouping proximate compact heartbeats into
+ * inline chip strips (expanding the bucket window when zoomed out so dense heartbeats never
+ * push real events off their ruler timestamps) and nudging overlapping full cards cleanly.
+ */
+export function layoutTimelineItems(
+  items: ReadonlyArray<EventQueueTimelineItem>,
+  timelineStartMs: number,
+  pixelsPerHour: number,
+): ReadonlyArray<PlacedTimelineRow> {
+  const sorted = [...items].toSorted((a, b) => a.fireAtMs - b.fireAtMs);
+  const rows: Array<PlacedTimelineRow> = [];
+  const COMPACT_HEIGHT = 28;
+  const EVENT_HEIGHT = 50;
+  // When zoomed out (< 120 px/hr), coalesce compact heartbeats across a full 56px vertical band
+  // so repeated 15m pulses compress into a single summary chip and never cause timestamp drift.
+  const clusterWindowPx = pixelsPerHour < 40 ? 96 : pixelsPerHour < 120 ? 58 : 26;
+  let lastBottomPx = -Infinity;
+
+  let index = 0;
+  while (index < sorted.length) {
+    const item = sorted[index]!;
+    const rawTop =
+      TIMELINE_TOP_PADDING_PX +
+      Math.round(
+        ((Math.max(timelineStartMs, item.fireAtMs) - timelineStartMs) / 3_600_000) * pixelsPerHour,
+      );
+
+    if (item.compact) {
+      const cluster: Array<EventQueueTimelineItem> = [item];
+      let nextIdx = index + 1;
+      while (nextIdx < sorted.length) {
+        const candidate = sorted[nextIdx]!;
+        if (!candidate.compact) break;
+        const candTop =
+          TIMELINE_TOP_PADDING_PX +
+          Math.round(
+            ((Math.max(timelineStartMs, candidate.fireAtMs) - timelineStartMs) / 3_600_000) *
+              pixelsPerHour,
+          );
+        if (candTop - rawTop > clusterWindowPx) break;
+        cluster.push(candidate);
+        nextIdx += 1;
+      }
+      const topPx = Math.max(rawTop, lastBottomPx + 4);
+      rows.push({
+        kind: "compact_cluster",
+        key: `cluster:${cluster[0]!.id}:${cluster.length}`,
+        topPx,
+        items: cluster,
+      });
+      lastBottomPx = topPx + COMPACT_HEIGHT;
+      index = nextIdx;
+      continue;
+    }
+
+    const topPx = Math.max(rawTop, lastBottomPx + 6);
+    rows.push({
+      kind: "event",
+      key: item.id,
+      topPx,
+      item,
+    });
+    lastBottomPx = topPx + EVENT_HEIGHT;
+    index += 1;
+  }
+
+  return rows;
 }
 
 export function formatRelativeFutureTime(
