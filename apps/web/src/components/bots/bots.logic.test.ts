@@ -16,12 +16,13 @@ import { describe, expect, it } from "vite-plus/test";
 import { m } from "../../i18n/messages";
 import { wordsHast } from "../../markdown/wordsHast";
 import {
+  applyTimelineWheelZoom,
   botAccentClasses,
   botAccentInlineStyles,
   botMentionMarkdownExtensions,
   buildTimelineRulerTicks,
   computePopoverPosition,
-  computeTimelineCenterTimeMs,
+  computeTimelineAnchorTimeMs,
   computeZoomTargetScrollTop,
   defaultEventPatternForSource,
   deriveBotInlineStatus,
@@ -46,12 +47,15 @@ import {
   matchesEventQueueScope,
   parseEventQueueFilterDsl,
   parseNowMinuteMs,
-  planTimelineZoomStep,
+  planContinuousTimelineZoom,
   resolveBotAccentHex,
   resolveBotPresenceStatus,
+  resolveTimelineRuleScale,
   selectNextMissingTraceMessageIds,
   sortEventQueueTimeline,
   summarizeEventContent,
+  TIMELINE_MAX_PIXELS_PER_HOUR,
+  TIMELINE_MIN_PIXELS_PER_HOUR,
   TIMELINE_PAST_BUFFER_HOURS,
   TIMELINE_TOP_PADDING_PX,
   type EventQueueTimelineItem,
@@ -705,61 +709,94 @@ describe("bots.logic", () => {
     const day10Ticks = buildTimelineRulerTicks(nowMs, day10Start, day10WindowEnd, 480, 5, 15);
     expect(day10Ticks.length).toBeGreaterThanOrEqual(72);
 
-    // Shared center-time anchor math + past buffer preserves center time near Now from 15m -> 1d -> 15m
-    expect(computeTimelineCenterTimeMs(0, 2 * TIMELINE_TOP_PADDING_PX, nowMs, 180)).toBe(nowMs);
-    expect(computeTimelineCenterTimeMs(180, 2 * TIMELINE_TOP_PADDING_PX, nowMs, 180)).toBe(
+    // Fixed-threshold rule pop-in ladder: finer rules appear smoothly as pixelsPerHour crosses thresholds
+    expect(resolveTimelineRuleScale(20).tickMinutes).toBe(120);
+    expect(resolveTimelineRuleScale(32).tickMinutes).toBe(60);
+    expect(resolveTimelineRuleScale(72).tickMinutes).toBe(30);
+    expect(resolveTimelineRuleScale(180).tickMinutes).toBe(15);
+    expect(resolveTimelineRuleScale(400).tickMinutes).toBe(5);
+    expect(resolveTimelineRuleScale(900).tickMinutes).toBe(1);
+    const minuteTicks = buildTimelineRulerTicks(nowMs, nowMs, nowMs + 10 * 60_000, 960, 1, 5);
+    expect(minuteTicks).toHaveLength(11);
+    expect(minuteTicks.some((tick) => !tick.isMajor && tick.label === ":01")).toBe(true);
+
+    // Smooth continuous Ctrl+scroll zoom ramps exponentially and clamps cleanly
+    expect(applyTimelineWheelZoom(180, -40)).toBeGreaterThan(180);
+    expect(applyTimelineWheelZoom(180, 40)).toBeLessThan(180);
+    expect(applyTimelineWheelZoom(TIMELINE_MAX_PIXELS_PER_HOUR, -120)).toBe(
+      TIMELINE_MAX_PIXELS_PER_HOUR,
+    );
+    expect(applyTimelineWheelZoom(TIMELINE_MIN_PIXELS_PER_HOUR, 120)).toBe(
+      TIMELINE_MIN_PIXELS_PER_HOUR,
+    );
+
+    // Cursor-anchored smooth zoom + past buffer preserves exact timestamp under pointer across wide zooms
+    expect(computeTimelineAnchorTimeMs(0, TIMELINE_TOP_PADDING_PX, nowMs, 180)).toBe(nowMs);
+    expect(computeTimelineAnchorTimeMs(180, TIMELINE_TOP_PADDING_PX, nowMs, 180)).toBe(
       nowMs + 3_600_000,
     );
     const bufferedStartMs = nowMs - TIMELINE_PAST_BUFFER_HOURS * 3_600_000;
-    const initialNowScroll15m = TIMELINE_PAST_BUFFER_HOURS * 440;
-    const centerAt15m = computeTimelineCenterTimeMs(initialNowScroll15m, 600, bufferedStartMs, 440);
-    const scrollAt1d = computeZoomTargetScrollTop(centerAt15m, bufferedStartMs, 28, 600);
-    expect(scrollAt1d).toBeGreaterThan(0);
-    const centerAt1d = computeTimelineCenterTimeMs(scrollAt1d, 600, bufferedStartMs, 28);
-    expect(Math.abs(centerAt1d - centerAt15m)).toBeLessThan(3 * 60_000);
+    const initialNowScroll15m = TIMELINE_PAST_BUFFER_HOURS * 480;
+    const anchorY = 220;
+    const anchorAt480 = computeTimelineAnchorTimeMs(
+      initialNowScroll15m,
+      anchorY,
+      bufferedStartMs,
+      480,
+    );
+    const scrollAt28 = computeZoomTargetScrollTop(anchorAt480, bufferedStartMs, 28, anchorY);
+    expect(scrollAt28).toBeGreaterThan(0);
+    const anchorAt28 = computeTimelineAnchorTimeMs(scrollAt28, anchorY, bufferedStartMs, 28);
+    expect(Math.abs(anchorAt28 - anchorAt480)).toBeLessThan(3 * 60_000);
 
-    // Batched wheel burst before commit reuses the first captured anchor against the rendered scale
+    // Batched wheel burst before commit reuses the first captured cursor anchor against the rendered scale
     const initialZoomState = {
       renderedPixelsPerHour: 180,
-      targetZoomIndex: 2,
+      targetPixelsPerHour: 180,
       pendingAnchorMs: null,
+      pendingAnchorViewportY: null,
     };
-    const burstScrollTop = TIMELINE_PAST_BUFFER_HOURS * 180 + 180; // ~2.6h after Now at 1h zoom
-    const burstStep1 = planTimelineZoomStep(
+    const burstScrollTop = TIMELINE_PAST_BUFFER_HOURS * 180 + 180;
+    const burstStep1 = planContinuousTimelineZoom(
       initialZoomState,
-      3,
+      240,
       burstScrollTop,
       600,
+      anchorY,
       bufferedStartMs,
       nowMs,
     );
     expect(burstStep1).not.toBeNull();
-    const burstStep2 = planTimelineZoomStep(
+    const burstStep2 = planContinuousTimelineZoom(
       burstStep1!.nextState,
-      4,
+      360,
       burstScrollTop,
       600,
+      anchorY + 30,
       bufferedStartMs,
       nowMs,
     );
     expect(burstStep2).not.toBeNull();
     expect(burstStep2!.nextState.pendingAnchorMs).toBe(burstStep1!.nextState.pendingAnchorMs);
-    expect(burstStep2!.nextZoom.id).toBe("1d");
+    expect(burstStep2!.nextState.pendingAnchorViewportY).toBe(anchorY);
+    expect(burstStep2!.nextPixelsPerHour).toBe(360);
 
     // Reversing a wheel burst back to the rendered scale clears pendingAnchorMs
-    const revStep1 = planTimelineZoomStep(
+    const revStep1 = planContinuousTimelineZoom(
       initialZoomState,
-      1,
+      240,
       burstScrollTop,
       600,
+      anchorY,
       bufferedStartMs,
       nowMs,
     );
-    const revStep2 = planTimelineZoomStep(
+    const revStep2 = planContinuousTimelineZoom(
       revStep1!.nextState,
-      2,
+      180,
       burstScrollTop,
       600,
+      anchorY,
       bufferedStartMs,
       nowMs,
     );

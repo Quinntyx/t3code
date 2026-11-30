@@ -1133,53 +1133,110 @@ export function matchesEventQueueFilterDsl(
 
 export const TIMELINE_TOP_PADDING_PX = 18;
 export const TIMELINE_PAST_BUFFER_HOURS = 24;
+export const TIMELINE_MIN_PIXELS_PER_HOUR = 18;
+export const TIMELINE_DEFAULT_PIXELS_PER_HOUR = 180;
+export const TIMELINE_MAX_PIXELS_PER_HOUR = 1200;
 const TIMELINE_EVENT_ROW_HEIGHT_PX = 36;
 const TIMELINE_HEARTBEAT_RULE_HEIGHT_PX = 18;
 
-export const EVENT_QUEUE_ZOOM_LEVELS = [
-  {
-    id: "15m",
-    label: "15m",
-    pixelsPerHour: 480,
-    tickMinutes: 5,
-    majorTickMinutes: 15,
-    extendHours: 24,
-  },
-  {
-    id: "30m",
-    label: "30m",
-    pixelsPerHour: 288,
-    tickMinutes: 10,
-    majorTickMinutes: 30,
-    extendHours: 36,
-  },
-  {
-    id: "1h",
-    label: "1h",
-    pixelsPerHour: 180,
-    tickMinutes: 15,
-    majorTickMinutes: 60,
-    extendHours: 48,
-  },
-  {
-    id: "4h",
-    label: "4h",
-    pixelsPerHour: 72,
-    tickMinutes: 30,
-    majorTickMinutes: 120,
-    extendHours: 120,
-  },
-  {
-    id: "1d",
-    label: "1d",
-    pixelsPerHour: 32,
-    tickMinutes: 60,
-    majorTickMinutes: 360,
-    extendHours: 336,
-  },
+export const EVENT_QUEUE_ZOOM_PRESETS = [
+  { id: "15m", label: "15m", pixelsPerHour: 480 },
+  { id: "30m", label: "30m", pixelsPerHour: 288 },
+  { id: "1h", label: "1h", pixelsPerHour: 180 },
+  { id: "4h", label: "4h", pixelsPerHour: 72 },
+  { id: "1d", label: "1d", pixelsPerHour: 32 },
 ] as const;
 
-export type EventQueueZoomId = (typeof EVENT_QUEUE_ZOOM_LEVELS)[number]["id"];
+export interface TimelineRuleScale {
+  readonly label: string;
+  readonly tickMinutes: number;
+  readonly majorTickMinutes: number;
+  readonly extendHours: number;
+  readonly minorRuleOpacity: number;
+}
+
+function clampTimelinePixelsPerHour(pixelsPerHour: number): number {
+  if (!Number.isFinite(pixelsPerHour)) return TIMELINE_DEFAULT_PIXELS_PER_HOUR;
+  return Math.max(
+    TIMELINE_MIN_PIXELS_PER_HOUR,
+    Math.min(TIMELINE_MAX_PIXELS_PER_HOUR, pixelsPerHour),
+  );
+}
+
+/**
+ * Computes the next continuous timeline scale from a Ctrl/Cmd+wheel or trackpad pinch delta.
+ */
+export function applyTimelineWheelZoom(currentPixelsPerHour: number, deltaY: number): number {
+  if (!Number.isFinite(deltaY) || deltaY === 0) {
+    return clampTimelinePixelsPerHour(currentPixelsPerHour);
+  }
+  const clampedDelta = Math.max(-120, Math.min(120, deltaY));
+  const factor = Math.exp(-clampedDelta * 0.0028);
+  return clampTimelinePixelsPerHour(currentPixelsPerHour * factor);
+}
+
+/**
+ * Resolves which horizontal rule tier is active at a continuous zoom depth (`pixelsPerHour`).
+ * New finer rules pop in cleanly at fixed zoom thresholds (`28`, `64`, `140`, `320`, `720` px/h)
+ * with a short opacity ramp so transitions feel crisp while scrolling.
+ */
+export function resolveTimelineRuleScale(pixelsPerHour: number): TimelineRuleScale {
+  const px = clampTimelinePixelsPerHour(pixelsPerHour);
+  const ramp = (threshold: number, span: number) =>
+    Math.max(0.45, Math.min(1, 0.45 + ((px - threshold) / span) * 0.55));
+  if (px >= 720) {
+    return {
+      label: "1m",
+      tickMinutes: 1,
+      majorTickMinutes: 5,
+      extendHours: 12,
+      minorRuleOpacity: ramp(720, 140),
+    };
+  }
+  if (px >= 320) {
+    return {
+      label: "5m",
+      tickMinutes: 5,
+      majorTickMinutes: 15,
+      extendHours: 24,
+      minorRuleOpacity: ramp(320, 80),
+    };
+  }
+  if (px >= 140) {
+    return {
+      label: "15m",
+      tickMinutes: 15,
+      majorTickMinutes: 60,
+      extendHours: 48,
+      minorRuleOpacity: ramp(140, 40),
+    };
+  }
+  if (px >= 64) {
+    return {
+      label: "30m",
+      tickMinutes: 30,
+      majorTickMinutes: 120,
+      extendHours: 120,
+      minorRuleOpacity: ramp(64, 24),
+    };
+  }
+  if (px >= 28) {
+    return {
+      label: "1h",
+      tickMinutes: 60,
+      majorTickMinutes: 360,
+      extendHours: 240,
+      minorRuleOpacity: ramp(28, 12),
+    };
+  }
+  return {
+    label: "2h",
+    tickMinutes: 120,
+    majorTickMinutes: 360,
+    extendHours: 336,
+    minorRuleOpacity: 1,
+  };
+}
 
 export interface EventQueueRulerTick {
   readonly key: string;
@@ -1190,99 +1247,102 @@ export interface EventQueueRulerTick {
   readonly dayLabel: string | null;
 }
 
-export function computeTimelineCenterTimeMs(
+export function computeTimelineAnchorTimeMs(
   scrollTop: number,
-  clientHeight: number,
+  anchorViewportY: number,
   timelineStartMs: number,
   pixelsPerHour: number,
 ): number {
-  const centerPx = Math.max(0, scrollTop + clientHeight / 2 - TIMELINE_TOP_PADDING_PX);
-  return timelineStartMs + (centerPx / pixelsPerHour) * 3_600_000;
+  const anchorPx = Math.max(0, scrollTop + anchorViewportY - TIMELINE_TOP_PADDING_PX);
+  return timelineStartMs + (anchorPx / pixelsPerHour) * 3_600_000;
 }
 
 export function computeZoomTargetScrollTop(
   anchorMs: number,
   timelineStartMs: number,
   pixelsPerHour: number,
-  clientHeight: number,
+  anchorViewportY: number,
 ): number {
   const anchorPx =
     TIMELINE_TOP_PADDING_PX + ((anchorMs - timelineStartMs) / 3_600_000) * pixelsPerHour;
-  return Math.max(0, Math.round(anchorPx - clientHeight / 2));
+  return Math.max(0, Math.round(anchorPx - anchorViewportY));
 }
 
 interface TimelineZoomTransitionState {
   readonly renderedPixelsPerHour: number;
-  readonly targetZoomIndex: number;
+  readonly targetPixelsPerHour: number;
   readonly pendingAnchorMs: number | null;
+  readonly pendingAnchorViewportY: number | null;
 }
 
 /**
- * Plans a zoom step against the actually rendered scale so queued wheel bursts reuse the
- * first captured anchor instead of recomputing against a stale scrollTop.
+ * Plans a continuous zoom change anchored to `anchorViewportY` against the actually rendered scale
+ * so rapid Ctrl+wheel / trackpad pinch bursts reuse the first captured anchor without drifting.
  */
-export function planTimelineZoomStep(
+export function planContinuousTimelineZoom(
   state: TimelineZoomTransitionState,
-  nextZoomIndex: number,
+  nextPixelsPerHour: number,
   scrollTop: number,
   clientHeight: number,
+  anchorViewportY: number,
   timelineStartMs: number,
   originNowMs: number,
 ): {
   readonly nextState: TimelineZoomTransitionState;
-  readonly nextZoom: (typeof EVENT_QUEUE_ZOOM_LEVELS)[number];
+  readonly nextPixelsPerHour: number;
   readonly requiredHorizonHours: number;
 } | null {
-  const clampedIdx = Math.max(0, Math.min(EVENT_QUEUE_ZOOM_LEVELS.length - 1, nextZoomIndex));
-  if (clampedIdx === state.targetZoomIndex) return null;
-  const nextZoom = EVENT_QUEUE_ZOOM_LEVELS[clampedIdx]!;
+  const clampedNext = clampTimelinePixelsPerHour(nextPixelsPerHour);
+  if (Math.abs(clampedNext - state.targetPixelsPerHour) < 0.05) return null;
+  const effectiveAnchorY = state.pendingAnchorViewportY ?? anchorViewportY;
   const anchorMs =
     state.pendingAnchorMs ??
-    computeTimelineCenterTimeMs(
+    computeTimelineAnchorTimeMs(
       scrollTop,
-      clientHeight,
+      effectiveAnchorY,
       timelineStartMs,
       state.renderedPixelsPerHour,
     );
   const anchorHours = Math.max(0, Math.ceil((anchorMs - originNowMs) / 3_600_000));
-  const revertedToRenderedScale = nextZoom.pixelsPerHour === state.renderedPixelsPerHour;
+  const ruleScale = resolveTimelineRuleScale(clampedNext);
+  const viewportHours = Math.ceil((Math.max(clientHeight, 600) / clampedNext) * 3);
+  const revertedToRenderedScale = Math.abs(clampedNext - state.renderedPixelsPerHour) < 0.05;
   return {
     nextState: {
       renderedPixelsPerHour: state.renderedPixelsPerHour,
-      targetZoomIndex: clampedIdx,
+      targetPixelsPerHour: clampedNext,
       pendingAnchorMs: revertedToRenderedScale ? null : anchorMs,
+      pendingAnchorViewportY: revertedToRenderedScale ? null : effectiveAnchorY,
     },
-    nextZoom,
-    requiredHorizonHours: anchorHours + nextZoom.extendHours,
+    nextPixelsPerHour: clampedNext,
+    requiredHorizonHours: anchorHours + Math.max(ruleScale.extendHours, viewportHours),
   };
 }
 
 /**
  * Returns epoch-aligned slot durations for side-by-side event rows (>= 36px) and
- * thin heartbeat monitor rules (>= 18px) so grouping stays invariant across scroll windows.
+ * thin heartbeat monitor rules (>= 18px) aligned to the fixed rule pop-in thresholds.
  */
 export function timelineSlotDurationsMs(pixelsPerHour: number): {
   readonly fullSlotMs: number;
   readonly compactSlotMs: number;
 } {
-  if (pixelsPerHour >= 400) {
-    // 15m (480 px/h): 5m = 40px, 2.5m = 20px
+  if (pixelsPerHour >= 720) {
+    return { fullSlotMs: 180_000, compactSlotMs: 60_000 };
+  }
+  if (pixelsPerHour >= 320) {
     return { fullSlotMs: 300_000, compactSlotMs: 150_000 };
   }
-  if (pixelsPerHour >= 220) {
-    // 30m (288 px/h): 10m = 48px, 5m = 24px
-    return { fullSlotMs: 600_000, compactSlotMs: 300_000 };
-  }
-  if (pixelsPerHour >= 120) {
-    // 1h (180 px/h): 15m = 45px, 10m = 30px
+  if (pixelsPerHour >= 140) {
     return { fullSlotMs: 900_000, compactSlotMs: 600_000 };
   }
-  if (pixelsPerHour >= 40) {
-    // 4h (72 px/h): 30m = 36px, 30m = 36px
+  if (pixelsPerHour >= 64) {
     return { fullSlotMs: 1_800_000, compactSlotMs: 1_800_000 };
   }
-  // 1d (32 px/h): 2h = 64px, 1h = 32px
-  return { fullSlotMs: 7_200_000, compactSlotMs: 3_600_000 };
+  if (pixelsPerHour >= 28) {
+    return { fullSlotMs: 3_600_000, compactSlotMs: 3_600_000 };
+  }
+  return { fullSlotMs: 7_200_000, compactSlotMs: 7_200_000 };
 }
 
 export interface ExpandedSourceOccurrence {
@@ -1440,7 +1500,7 @@ export function buildTimelineRulerTicks(
     });
 
   if (tickMinutes <= 60) {
-    const stepMs = Math.max(5, tickMinutes) * 60_000;
+    const stepMs = Math.max(1, tickMinutes) * 60_000;
     let cursorMs: number;
     if (tickMinutes === 60) {
       const startMs = Math.ceil(clampedStartMs / 60_000) * 60_000;
@@ -1459,6 +1519,7 @@ export function buildTimelineRulerTicks(
       cursorMs = firstTick.getTime();
     }
 
+    const tickSpacingPx = (tickMinutes / 60) * pixelsPerHour;
     while (cursorMs <= windowEndMs && ticks.length < 2000) {
       const d = new Date(cursorMs);
       const minsOfDay = d.getHours() * 60 + d.getMinutes();
@@ -1468,16 +1529,16 @@ export function buildTimelineRulerTicks(
       if (isMajor) {
         label = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
       } else if (tickMinutes < 30) {
-        // 5m / 10m / 15m zooms show crisp sub-hour labels (:05, :15, :30, :45)
-        label = `:${String(d.getMinutes()).padStart(2, "0")}`;
+        // Sub-half-hour rules (:01, :05, :15, :30, :45) show labels once spacing >= 16px
+        label = tickSpacingPx >= 16 ? `:${String(d.getMinutes()).padStart(2, "0")}` : null;
       } else if (tickMinutes === 30) {
-        // 4h zoom: label on full hours, clean hairline on :30
+        // 30m rules: label on full hours, clean hairline on :30
         label =
           d.getMinutes() === 0
             ? d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
             : null;
       } else {
-        // 1d zoom (60m rules): label every 2h, clean hairline on odd hours
+        // 1h rules: label every 2h, clean hairline on odd hours
         label =
           d.getHours() % 2 === 0
             ? d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
@@ -1504,6 +1565,7 @@ export function buildTimelineRulerTicks(
   }
 
   const hourStep = Math.max(1, Math.round(tickMinutes / 60));
+  const majorHourStep = Math.max(hourStep, Math.round(majorTickMinutes / 60));
   const firstTick = new Date(clampedStartMs);
   firstTick.setSeconds(0, 0);
   if (firstTick.getMinutes() > 0) {
@@ -1526,14 +1588,17 @@ export function buildTimelineRulerTicks(
     if (ts >= clampedStartMs && ts > lastEmittedMs) {
       lastEmittedMs = ts;
       const isMidnight = d.getHours() === 0 && d.getMinutes() === 0;
+      const isMajor = isMidnight || d.getHours() % majorHourStep === 0;
       ticks.push({
         key: String(ts),
         timestampMs: ts,
         offsetPx:
           TIMELINE_TOP_PADDING_PX +
           Math.round(((ts - timelineStartMs) / 3_600_000) * pixelsPerHour),
-        label: d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }),
-        isMajor: true,
+        label: isMajor
+          ? d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
+          : null,
+        isMajor,
         dayLabel: isMidnight ? formatDayLabel(d) : null,
       });
     }

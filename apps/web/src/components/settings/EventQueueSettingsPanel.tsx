@@ -31,12 +31,12 @@ import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
+  applyTimelineWheelZoom,
   buildTimelineRulerTicks,
   computeZoomTargetScrollTop,
   defaultEventSourceIconName,
-  EVENT_QUEUE_ZOOM_LEVELS,
+  EVENT_QUEUE_ZOOM_PRESETS,
   type EventQueueTimelineItem,
-  type EventQueueZoomId,
   expandSourceOccurrences,
   expandTimelineGroupItems,
   formatEventSourceDisplayName,
@@ -47,8 +47,12 @@ import {
   matchesEventQueueFilterDsl,
   parseEventQueueFilterDsl,
   parseNowMinuteMs,
-  planTimelineZoomStep,
+  planContinuousTimelineZoom,
+  resolveTimelineRuleScale,
   summarizeEventContent,
+  TIMELINE_DEFAULT_PIXELS_PER_HOUR,
+  TIMELINE_MAX_PIXELS_PER_HOUR,
+  TIMELINE_MIN_PIXELS_PER_HOUR,
   TIMELINE_PAST_BUFFER_HOURS,
   TIMELINE_TOP_PADDING_PX,
   timelineSlotDurationsMs,
@@ -161,38 +165,33 @@ export function EventQueueSettingsPanel(target: {
   const [cancellingId, setCancellingId] = useState<string | null>(null);
 
   const [originNowMs] = useState<number>(() => nowMs);
-  const [zoomId, setZoomId] = useState<EventQueueZoomId>("1h");
+  const [pixelsPerHour, setPixelsPerHour] = useState<number>(TIMELINE_DEFAULT_PIXELS_PER_HOUR);
   const [horizonHours, setHorizonHours] = useState<number>(48);
   const [viewportBand, setViewportBand] = useState<{
     readonly scrollTopPx: number;
     readonly heightPx: number;
   }>(() => ({
     scrollTopPx:
-      Math.floor((TIMELINE_PAST_BUFFER_HOURS * EVENT_QUEUE_ZOOM_LEVELS[2].pixelsPerHour) / 240) *
-      240,
+      Math.floor((TIMELINE_PAST_BUFFER_HOURS * TIMELINE_DEFAULT_PIXELS_PER_HOUR) / 240) * 240,
     heightPx: 900,
   }));
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const didInitScrollRef = useRef(false);
-  const renderedPixelsPerHourRef = useRef<number>(EVENT_QUEUE_ZOOM_LEVELS[2].pixelsPerHour);
-  const targetZoomIndexRef = useRef<number>(2);
+  const renderedPixelsPerHourRef = useRef<number>(TIMELINE_DEFAULT_PIXELS_PER_HOUR);
+  const targetPixelsPerHourRef = useRef<number>(TIMELINE_DEFAULT_PIXELS_PER_HOUR);
   const pendingAnchorMsRef = useRef<number | null>(null);
+  const pendingAnchorViewportYRef = useRef<number | null>(null);
 
-  const zoomIndex = Math.max(
-    0,
-    EVENT_QUEUE_ZOOM_LEVELS.findIndex((level) => level.id === zoomId),
-  );
-  const zoom = EVENT_QUEUE_ZOOM_LEVELS[zoomIndex] ?? EVENT_QUEUE_ZOOM_LEVELS[2];
-  const effectiveHorizonHours = Math.max(horizonHours, zoom.extendHours);
+  const ruleScale = resolveTimelineRuleScale(pixelsPerHour);
+  const effectiveHorizonHours = Math.max(horizonHours, ruleScale.extendHours);
   const timelineStartMs = originNowMs - TIMELINE_PAST_BUFFER_HOURS * 3_600_000;
   const timelineEndMs = originNowMs + effectiveHorizonHours * 3_600_000;
   const nowOffsetPx =
-    TIMELINE_TOP_PADDING_PX +
-    Math.round(((nowMs - timelineStartMs) / 3_600_000) * zoom.pixelsPerHour);
+    TIMELINE_TOP_PADDING_PX + Math.round(((nowMs - timelineStartMs) / 3_600_000) * pixelsPerHour);
   const nowScrollTop = Math.max(0, nowOffsetPx - TIMELINE_TOP_PADDING_PX);
 
   // Bounded visible time window (with +/- 1200px overscan) so infinite scroll stays fast and
-  // never truncates occurrences or ruler ticks even days or weeks ahead.
+  // never truncates occurrences or ruler ticks even at 1m zoom or weeks ahead.
   const OVERSCAN_PX = 1200;
   const windowStartPx = Math.max(
     0,
@@ -202,57 +201,50 @@ export function EventQueueSettingsPanel(target: {
     viewportBand.heightPx + OVERSCAN_PX,
     viewportBand.scrollTopPx + viewportBand.heightPx + OVERSCAN_PX - TIMELINE_TOP_PADDING_PX,
   );
-  const windowStartMs =
-    timelineStartMs + Math.floor((windowStartPx / zoom.pixelsPerHour) * 3_600_000);
+  const windowStartMs = timelineStartMs + Math.floor((windowStartPx / pixelsPerHour) * 3_600_000);
   const windowEndMs = Math.min(
     timelineEndMs,
-    timelineStartMs + Math.ceil((windowEndPx / zoom.pixelsPerHour) * 3_600_000),
+    timelineStartMs + Math.ceil((windowEndPx / pixelsPerHour) * 3_600_000),
   );
 
   const isAutomationsDialogOpen = automationsOpen || target.taskId !== undefined;
 
-  const changeZoomTo = (nextId: EventQueueZoomId) => {
-    const nextIdx = EVENT_QUEUE_ZOOM_LEVELS.findIndex((level) => level.id === nextId);
-    if (nextIdx < 0) return;
+  const zoomToPixelsPerHour = (nextPx: number) => {
     const scroller = scrollContainerRef.current;
-    const planned = planTimelineZoomStep(
+    const clientHeight = scroller?.clientHeight ?? viewportBand.heightPx;
+    const planned = planContinuousTimelineZoom(
       {
         renderedPixelsPerHour: renderedPixelsPerHourRef.current,
-        targetZoomIndex: targetZoomIndexRef.current,
+        targetPixelsPerHour: targetPixelsPerHourRef.current,
         pendingAnchorMs: pendingAnchorMsRef.current,
+        pendingAnchorViewportY: pendingAnchorViewportYRef.current,
       },
-      nextIdx,
+      nextPx,
       scroller?.scrollTop ?? nowScrollTop,
-      scroller?.clientHeight ?? viewportBand.heightPx,
+      clientHeight,
+      clientHeight / 2,
       timelineStartMs,
       originNowMs,
     );
     if (!planned) return;
-    targetZoomIndexRef.current = planned.nextState.targetZoomIndex;
+    targetPixelsPerHourRef.current = planned.nextState.targetPixelsPerHour;
     pendingAnchorMsRef.current = planned.nextState.pendingAnchorMs;
+    pendingAnchorViewportYRef.current = planned.nextState.pendingAnchorViewportY;
     setHorizonHours((prev) => Math.max(prev, planned.requiredHorizonHours));
-    setZoomId(planned.nextZoom.id);
+    setPixelsPerHour(planned.nextPixelsPerHour);
   };
 
-  const stepZoom = (delta: -1 | 1) => {
-    const nextIdx = Math.max(
-      0,
-      Math.min(EVENT_QUEUE_ZOOM_LEVELS.length - 1, targetZoomIndexRef.current + delta),
-    );
-    const next = EVENT_QUEUE_ZOOM_LEVELS[nextIdx];
-    if (next) changeZoomTo(next.id);
-  };
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- positions the timeline at Now on initial mount and preserves time-center across zoom transitions
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- positions the timeline at Now on initial mount and preserves cursor-anchored time across smooth zoom
   useLayoutEffect(() => {
     const scroller = scrollContainerRef.current;
     if (!scroller) return;
     if (!didInitScrollRef.current) {
       didInitScrollRef.current = true;
       scroller.scrollTop = nowScrollTop;
-      renderedPixelsPerHourRef.current = zoom.pixelsPerHour;
-      targetZoomIndexRef.current = zoomIndex;
+      renderedPixelsPerHourRef.current = pixelsPerHour;
+      targetPixelsPerHourRef.current = pixelsPerHour;
       pendingAnchorMsRef.current = null;
+      pendingAnchorViewportYRef.current = null;
       const bandTop = Math.floor(nowScrollTop / 240) * 240;
       const measuredHeight = scroller.clientHeight || 900;
       setViewportBand((prev) =>
@@ -263,15 +255,17 @@ export function EventQueueSettingsPanel(target: {
       return;
     }
     const anchorMs = pendingAnchorMsRef.current;
-    renderedPixelsPerHourRef.current = zoom.pixelsPerHour;
-    targetZoomIndexRef.current = zoomIndex;
+    const anchorViewportY = pendingAnchorViewportYRef.current ?? scroller.clientHeight / 2;
+    renderedPixelsPerHourRef.current = pixelsPerHour;
+    targetPixelsPerHourRef.current = pixelsPerHour;
     pendingAnchorMsRef.current = null;
+    pendingAnchorViewportYRef.current = null;
     if (anchorMs === null) return;
     const nextScrollTop = computeZoomTargetScrollTop(
       anchorMs,
       timelineStartMs,
-      zoom.pixelsPerHour,
-      scroller.clientHeight,
+      pixelsPerHour,
+      anchorViewportY,
     );
     scroller.scrollTop = nextScrollTop;
     const bandTop = Math.floor(nextScrollTop / 240) * 240;
@@ -280,9 +274,9 @@ export function EventQueueSettingsPanel(target: {
         ? prev
         : { scrollTopPx: bandTop, heightPx: scroller.clientHeight || prev.heightPx },
     );
-  }, [zoom.pixelsPerHour, zoomIndex, timelineStartMs, nowScrollTop]);
+  }, [pixelsPerHour, timelineStartMs, nowScrollTop]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- attaches a non-passive DOM wheel listener for Ctrl/Cmd + wheel timeline zoom
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- attaches a non-passive DOM wheel listener for smooth cursor-anchored Ctrl/Cmd + scroll zoom
   useEffect(() => {
     const scroller = scrollContainerRef.current;
     if (!scroller) return;
@@ -290,24 +284,32 @@ export function EventQueueSettingsPanel(target: {
       if (!event.ctrlKey && !event.metaKey) return;
       event.preventDefault();
       if (event.deltaY === 0) return;
-      const step = event.deltaY < 0 ? -1 : 1;
-      const planned = planTimelineZoomStep(
+      const rect = scroller.getBoundingClientRect();
+      const anchorViewportY = Math.max(
+        0,
+        Math.min(scroller.clientHeight, event.clientY - rect.top),
+      );
+      const nextPx = applyTimelineWheelZoom(targetPixelsPerHourRef.current, event.deltaY);
+      const planned = planContinuousTimelineZoom(
         {
           renderedPixelsPerHour: renderedPixelsPerHourRef.current,
-          targetZoomIndex: targetZoomIndexRef.current,
+          targetPixelsPerHour: targetPixelsPerHourRef.current,
           pendingAnchorMs: pendingAnchorMsRef.current,
+          pendingAnchorViewportY: pendingAnchorViewportYRef.current,
         },
-        targetZoomIndexRef.current + step,
+        nextPx,
         scroller.scrollTop,
         scroller.clientHeight,
+        anchorViewportY,
         timelineStartMs,
         originNowMs,
       );
       if (!planned) return;
-      targetZoomIndexRef.current = planned.nextState.targetZoomIndex;
+      targetPixelsPerHourRef.current = planned.nextState.targetPixelsPerHour;
       pendingAnchorMsRef.current = planned.nextState.pendingAnchorMs;
+      pendingAnchorViewportYRef.current = planned.nextState.pendingAnchorViewportY;
       setHorizonHours((prev) => Math.max(prev, planned.requiredHorizonHours));
-      setZoomId(planned.nextZoom.id);
+      setPixelsPerHour(planned.nextPixelsPerHour);
     };
     scroller.addEventListener("wheel", handleWheel, { passive: false });
     return () => scroller.removeEventListener("wheel", handleWheel);
@@ -434,7 +436,7 @@ export function EventQueueSettingsPanel(target: {
 
   // Expand recurring timer sources within the bounded visible time window with schedule-anchored
   // analytical bucketing aligned to the layout slot grid.
-  const { fullSlotMs, compactSlotMs } = timelineSlotDurationsMs(zoom.pixelsPerHour);
+  const { fullSlotMs, compactSlotMs } = timelineSlotDurationsMs(pixelsPerHour);
   const compactBucketMs = compactSlotMs;
   const fullBucketMs = fullSlotMs;
   for (const source of sources) {
@@ -558,15 +560,15 @@ export function EventQueueSettingsPanel(target: {
     timelineStartMs,
     windowStartMs,
     windowEndMs,
-    zoom.pixelsPerHour,
-    zoom.tickMinutes,
-    zoom.majorTickMinutes,
+    pixelsPerHour,
+    ruleScale.tickMinutes,
+    ruleScale.majorTickMinutes,
   );
-  const placedRows = layoutTimelineItems(filteredItems, timelineStartMs, zoom.pixelsPerHour, nowMs);
+  const placedRows = layoutTimelineItems(filteredItems, timelineStartMs, pixelsPerHour, nowMs);
   const totalCanvasHeight = Math.max(
     640,
     TIMELINE_TOP_PADDING_PX +
-      Math.round((TIMELINE_PAST_BUFFER_HOURS + effectiveHorizonHours) * zoom.pixelsPerHour) +
+      Math.round((TIMELINE_PAST_BUFFER_HOURS + effectiveHorizonHours) * pixelsPerHour) +
       80,
   );
 
@@ -622,7 +624,7 @@ export function EventQueueSettingsPanel(target: {
     );
     const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
     if (distanceFromBottom < 720) {
-      setHorizonHours(effectiveHorizonHours + zoom.extendHours);
+      setHorizonHours(effectiveHorizonHours + ruleScale.extendHours);
     }
   };
 
@@ -679,19 +681,19 @@ export function EventQueueSettingsPanel(target: {
                 size="icon-micro"
                 variant="ghost"
                 aria-label={gt("Zoom out")}
-                disabled={zoomIndex >= EVENT_QUEUE_ZOOM_LEVELS.length - 1}
-                onClick={() => stepZoom(1)}
+                disabled={pixelsPerHour <= TIMELINE_MIN_PIXELS_PER_HOUR + 0.1}
+                onClick={() => zoomToPixelsPerHour(pixelsPerHour * 0.72)}
               >
                 <ZoomOutIcon className="size-3.5" />
               </Button>
-              {EVENT_QUEUE_ZOOM_LEVELS.map((level) => {
-                const active = level.id === zoom.id;
+              {EVENT_QUEUE_ZOOM_PRESETS.map((preset) => {
+                const active = Math.abs(pixelsPerHour - preset.pixelsPerHour) <= 6;
                 return (
                   <button
-                    key={level.id}
+                    key={preset.id}
                     type="button"
                     aria-pressed={active}
-                    onClick={() => changeZoomTo(level.id)}
+                    onClick={() => zoomToPixelsPerHour(preset.pixelsPerHour)}
                     className={cn(
                       "rounded-md px-2 py-0.5 font-mono text-2xs transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none",
                       active
@@ -699,7 +701,7 @@ export function EventQueueSettingsPanel(target: {
                         : "text-muted-foreground hover:text-foreground",
                     )}
                   >
-                    {level.label}
+                    {preset.label}
                   </button>
                 );
               })}
@@ -708,8 +710,8 @@ export function EventQueueSettingsPanel(target: {
                 size="icon-micro"
                 variant="ghost"
                 aria-label={gt("Zoom in")}
-                disabled={zoomIndex <= 0}
-                onClick={() => stepZoom(-1)}
+                disabled={pixelsPerHour >= TIMELINE_MAX_PIXELS_PER_HOUR - 0.1}
+                onClick={() => zoomToPixelsPerHour(pixelsPerHour * 1.38)}
               >
                 <ZoomInIcon className="size-3.5" />
               </Button>
@@ -890,11 +892,14 @@ export function EventQueueSettingsPanel(target: {
             minute: "2-digit",
           })}
         </span>
-        <span className="ml-auto font-mono text-3xs text-muted-foreground">
+        <span className="ml-auto font-mono text-3xs text-muted-foreground tabular-nums">
           {gt("{hours}h window · {resolution} grid", {
             hours: effectiveHorizonHours,
-            resolution: zoom.label,
+            resolution: ruleScale.label,
           })}
+          {Math.abs(pixelsPerHour - TIMELINE_DEFAULT_PIXELS_PER_HOUR) > 4
+            ? ` · ${(pixelsPerHour / TIMELINE_DEFAULT_PIXELS_PER_HOUR).toFixed(1)}×`
+            : ""}
         </span>
       </div>
 
@@ -926,7 +931,10 @@ export function EventQueueSettingsPanel(target: {
               return (
                 <div
                   key={tick.key}
-                  style={{ top: tick.offsetPx }}
+                  style={{
+                    top: tick.offsetPx,
+                    opacity: tick.isMajor || tick.dayLabel ? 1 : ruleScale.minorRuleOpacity,
+                  }}
                   className="pointer-events-none absolute inset-x-0 -translate-y-1/2 pr-2.5 text-right"
                 >
                   {tick.dayLabel ? (
@@ -976,7 +984,10 @@ export function EventQueueSettingsPanel(target: {
             {rulerTicks.map((tick) => (
               <div
                 key={`line:${tick.key}`}
-                style={{ top: tick.offsetPx }}
+                style={{
+                  top: tick.offsetPx,
+                  opacity: tick.isMajor || tick.dayLabel ? 1 : ruleScale.minorRuleOpacity,
+                }}
                 className={cn(
                   "pointer-events-none absolute inset-x-0 border-t",
                   tick.dayLabel
