@@ -42,6 +42,7 @@ import {
   formatEventSourceDisplayName,
   formatRelativeFutureTime,
   isHeartbeatEventType,
+  isSourceDerivedEventTitle,
   layoutTimelineItems,
   matchesEventQueueFilterDsl,
   parseEventQueueFilterDsl,
@@ -397,6 +398,9 @@ export function EventQueueSettingsPanel(target: {
       ?.map((id) => botsById.get(id)?.handle)
       .filter((h): h is string => Boolean(h));
     const content = summarizeEventContent(evt, sourceLabel);
+    const displayTitle = isSourceDerivedEventTitle(evt.title, evt.eventType, sourceLabel)
+      ? evt.eventType
+      : evt.title.trim();
 
     rawItems.push({
       id: `evt:${evt.id}`,
@@ -408,7 +412,7 @@ export function EventQueueSettingsPanel(target: {
           : "queued",
       fireAtIso: evt.deliverAt,
       fireAtMs,
-      title: evt.eventType,
+      title: displayTitle,
       contentSummary: content,
       subtitle: evt.eventType,
       iconName: source ? defaultEventSourceIconName(source) : isHeartbeat ? "heart-pulse" : "zap",
@@ -940,7 +944,7 @@ export function EventQueueSettingsPanel(target: {
 
             {filteredItems.length === 0 ? (
               <div className="pointer-events-none sticky top-14 z-10 mx-auto mt-8 w-fit rounded-lg border border-border/60 bg-background/85 px-3 py-1.5 text-xs text-muted-foreground backdrop-blur-xs">
-                <T>No upcoming events</T>
+                <T>No matching events in this window</T>
               </div>
             ) : null}
 

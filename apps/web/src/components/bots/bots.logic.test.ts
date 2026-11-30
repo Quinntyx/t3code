@@ -40,6 +40,7 @@ import {
   formatThinkingIndicatorLabel,
   groupBotsAndRoomsByCategory,
   insertMentionHandle,
+  isSourceDerivedEventTitle,
   layoutTimelineItems,
   matchesEventQueueFilterDsl,
   matchesEventQueueScope,
@@ -752,6 +753,36 @@ describe("bots.logic", () => {
     expect(burstStep2!.nextState.pendingAnchorMs).toBe(burstStep1!.nextState.pendingAnchorMs);
     expect(burstStep2!.nextZoom.id).toBe("1d");
 
+    // Reversing a wheel burst back to the rendered scale clears pendingAnchorMs
+    const revStep1 = planTimelineZoomStep(
+      initialZoomState,
+      1,
+      burstScrollTop,
+      600,
+      bufferedStartMs,
+      nowMs,
+    );
+    const revStep2 = planTimelineZoomStep(
+      revStep1!.nextState,
+      2,
+      burstScrollTop,
+      600,
+      bufferedStartMs,
+      nowMs,
+    );
+    expect(revStep2!.nextState.pendingAnchorMs).toBeNull();
+
+    // Isolated future event 59m out in 4h view plots at its real 59m offset, not Now
+    const isolated59m = {
+      ...items[2]!,
+      id: "iso:59m",
+      fireAtMs: nowMs + 59 * 60_000,
+      fireAtIso: new Date(nowMs + 59 * 60_000).toISOString(),
+    };
+    const placedIsolated = layoutTimelineItems([isolated59m], nowMs, 64, nowMs);
+    expect(placedIsolated).toHaveLength(1);
+    expect(placedIsolated[0]!.topPx).toBe(TIMELINE_TOP_PADDING_PX + Math.round((59 / 60) * 64));
+
     // Local wall-clock ruler ticks land on exact 00:00 midnight across spring DST AND keep
     // both repeated 01:00 hours on 1h zoom across fall-back DST
     const springStart = Date.parse("2026-03-07T06:00:00.000Z");
@@ -945,10 +976,27 @@ describe("bots.logic", () => {
         payload: { body: "staging-eu-west failed healthcheck" },
       }),
     ).toBe("staging-eu-west failed healthcheck");
+    expect(
+      summarizeEventContent(
+        {
+          title: "Webhook: GitHub Deploy Hook",
+          eventType: "webhook.deploy",
+          payload: {},
+        },
+        "GitHub Deploy Hook",
+      ),
+    ).toBe("webhook.deploy");
+    expect(isSourceDerivedEventTitle("Deploy rollback requested", "deploy.alert", "Deploy")).toBe(
+      false,
+    );
+    expect(isSourceDerivedEventTitle("Webhook: Deploy", "webhook.deploy", "Deploy")).toBe(true);
     expect(resolveBotAccentHex("#A1B2C3")).toBe("#a1b2c3");
     expect(botAccentInlineStyles("#ff0088").dotStyle).toEqual({ backgroundColor: "#ff0088" });
     expect(
       formatProjectActivitySummary([{ projectName: "t3code", isRunning: false, isWaiting: false }]),
+    ).toBe("Open on t3code");
+    expect(
+      formatProjectActivitySummary([{ projectName: "t3code", isRunning: true, isWaiting: false }]),
     ).toBe("Working on t3code");
     expect(
       formatProjectActivitySummary([{ projectName: "t3code", isRunning: false, isWaiting: true }]),

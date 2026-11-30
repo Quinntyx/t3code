@@ -748,22 +748,34 @@ export function formatProjectActivitySummary(
   });
   const topProject = sortedProjects[0]![0];
   const anyWaiting = entries.some((entry) => entry.isWaiting);
+  const anyRunning = entries.some((entry) => entry.isRunning);
   const otherProjectCount = sortedProjects.length - 1;
 
   if (otherProjectCount > 0) {
-    return anyWaiting
-      ? resolve(msg("Waiting on {project} and {count} more"), {
-          project: topProject,
-          count: otherProjectCount,
-        })
-      : resolve(msg("Working on {project} and {count} more"), {
-          project: topProject,
-          count: otherProjectCount,
-        });
+    if (anyWaiting) {
+      return resolve(msg("Waiting on {project} and {count} more"), {
+        project: topProject,
+        count: otherProjectCount,
+      });
+    }
+    if (anyRunning) {
+      return resolve(msg("Working on {project} and {count} more"), {
+        project: topProject,
+        count: otherProjectCount,
+      });
+    }
+    return resolve(msg("Open on {project} and {count} more"), {
+      project: topProject,
+      count: otherProjectCount,
+    });
   }
-  return anyWaiting
-    ? resolve(msg("Waiting on {project}"), { project: topProject })
-    : resolve(msg("Working on {project}"), { project: topProject });
+  if (anyWaiting) {
+    return resolve(msg("Waiting on {project}"), { project: topProject });
+  }
+  if (anyRunning) {
+    return resolve(msg("Working on {project}"), { project: topProject });
+  }
+  return resolve(msg("Open on {project}"), { project: topProject });
 }
 
 export function formatBotThoughtBubble(
@@ -941,6 +953,25 @@ export function isHeartbeatEventType(eventType: string | null | undefined, name?
   return false;
 }
 
+export function isSourceDerivedEventTitle(
+  title: string,
+  eventType: string,
+  sourceName?: string | null,
+): boolean {
+  const trimmed = title.trim();
+  if (trimmed.length === 0) return true;
+  const lower = trimmed.toLowerCase();
+  if (lower === eventType.toLowerCase()) return true;
+  const normalizedSource = sourceName?.trim().toLowerCase() ?? "";
+  if (
+    normalizedSource.length > 0 &&
+    (lower === normalizedSource || lower === `webhook: ${normalizedSource}`)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function summarizeEventContent(
   event: Pick<StreamEvent, "title" | "eventType" | "payload">,
   sourceName?: string | null,
@@ -954,12 +985,7 @@ export function summarizeEventContent(
     }
   }
   const title = event.title.trim();
-  const normalizedSource = sourceName?.trim().toLowerCase() ?? "";
-  if (
-    title.length > 0 &&
-    title.toLowerCase() !== event.eventType.toLowerCase() &&
-    title.toLowerCase() !== normalizedSource
-  ) {
+  if (!isSourceDerivedEventTitle(title, event.eventType, sourceName)) {
     return title;
   }
   const compactPairs: Array<string> = [];
@@ -1186,11 +1212,12 @@ export function planTimelineZoomStep(
       state.renderedPixelsPerHour,
     );
   const anchorHours = Math.max(0, Math.ceil((anchorMs - originNowMs) / 3_600_000));
+  const revertedToRenderedScale = nextZoom.pixelsPerHour === state.renderedPixelsPerHour;
   return {
     nextState: {
       renderedPixelsPerHour: state.renderedPixelsPerHour,
       targetZoomIndex: clampedIdx,
-      pendingAnchorMs: anchorMs,
+      pendingAnchorMs: revertedToRenderedScale ? null : anchorMs,
     },
     nextZoom,
     requiredHorizonHours: anchorHours + nextZoom.extendHours,
@@ -1375,20 +1402,25 @@ export function buildTimelineRulerTicks(
 
   if (tickMinutes <= 60) {
     const stepMs = Math.max(15, tickMinutes) * 60_000;
-    const firstTick = new Date(clampedStartMs);
-    firstTick.setSeconds(0, 0);
-    const mins = firstTick.getMinutes();
+    let cursorMs: number;
     if (tickMinutes === 60) {
-      if (mins > 0) {
-        firstTick.setMinutes(0);
-        firstTick.setTime(firstTick.getTime() + 3_600_000);
+      const startMs = Math.ceil(clampedStartMs / 60_000) * 60_000;
+      const probe = new Date(startMs);
+      const mins = probe.getMinutes();
+      cursorMs = mins === 0 ? startMs : startMs + (60 - mins) * 60_000;
+      // Align past half-hour DST transitions (e.g. Australia/Lord_Howe 02:00 -> 02:30).
+      while (new Date(cursorMs).getMinutes() !== 0) {
+        cursorMs += 30 * 60_000;
       }
     } else {
+      const firstTick = new Date(clampedStartMs);
+      firstTick.setSeconds(0, 0);
+      const mins = firstTick.getMinutes();
       const rem = mins % tickMinutes;
       if (rem !== 0) firstTick.setMinutes(mins + (tickMinutes - rem));
+      cursorMs = firstTick.getTime();
     }
 
-    let cursorMs = firstTick.getTime();
     while (cursorMs <= windowEndMs && ticks.length < 2000) {
       const d = new Date(cursorMs);
       const isHourBoundary = d.getMinutes() === 0;
@@ -1406,17 +1438,12 @@ export function buildTimelineRulerTicks(
         isMajor: isHourBoundary,
         dayLabel: isMidnight ? formatDayLabel(d) : null,
       });
-      const nextMs = cursorMs + stepMs;
+      cursorMs += stepMs;
       if (tickMinutes === 60) {
-        const nextDate = new Date(nextMs);
-        if (nextDate.getMinutes() !== 0) {
-          nextDate.setMinutes(0, 0, 0);
-          if (nextDate.getTime() <= cursorMs) nextDate.setHours(nextDate.getHours() + 1);
-          cursorMs = nextDate.getTime();
-          continue;
+        while (new Date(cursorMs).getMinutes() !== 0) {
+          cursorMs += 30 * 60_000;
         }
       }
-      cursorMs = nextMs;
     }
     return ticks;
   }
@@ -1536,7 +1563,26 @@ export function layoutTimelineItems(
       });
     }
   }
-  const fullGroups = [...fullSlotMap.values()].toSorted((a, b) => a.topPx - b.topPx);
+  const fullGroups = [...fullSlotMap.values()]
+    .toSorted((a, b) => a.slotIdx - b.slotIdx)
+    .map((group) => {
+      group.items.sort((a, b) => a.fireAtMs - b.fireAtMs);
+      return {
+        slotIdx: group.slotIdx,
+        slotTopPx: group.topPx,
+        topPx: toTopPx(group.items[0]!.fireAtMs),
+        items: group.items,
+      };
+    });
+  // Preserve exact timestamp placement for isolated events, pulling back to slotTopPx only
+  // when an adjacent occupied slot would otherwise overlap within TIMELINE_FULL_ROW_HEIGHT_PX.
+  for (let i = fullGroups.length - 2; i >= 0; i -= 1) {
+    const cur = fullGroups[i]!;
+    const next = fullGroups[i + 1]!;
+    if (next.topPx - cur.topPx < TIMELINE_FULL_ROW_HEIGHT_PX) {
+      cur.topPx = Math.max(cur.slotTopPx, next.topPx - TIMELINE_FULL_ROW_HEIGHT_PX);
+    }
+  }
 
   const firstCompactSlot = Math.floor(clampMs / compactSlotMs);
   const firstCompactTop = toTopPx(clampMs);
@@ -1570,7 +1616,26 @@ export function layoutTimelineItems(
     }
   }
 
-  for (const cluster of [...compactSlotMap.values()].toSorted((a, b) => a.topPx - b.topPx)) {
+  const compactGroups = [...compactSlotMap.values()]
+    .toSorted((a, b) => a.slotIdx - b.slotIdx)
+    .map((cluster) => {
+      cluster.items.sort((a, b) => a.fireAtMs - b.fireAtMs);
+      return {
+        slotIdx: cluster.slotIdx,
+        slotTopPx: cluster.topPx,
+        topPx: toTopPx(cluster.items[0]!.fireAtMs),
+        items: cluster.items,
+      };
+    });
+  for (let i = compactGroups.length - 2; i >= 0; i -= 1) {
+    const cur = compactGroups[i]!;
+    const next = compactGroups[i + 1]!;
+    if (next.topPx - cur.topPx < TIMELINE_COMPACT_ROW_HEIGHT_PX) {
+      cur.topPx = Math.max(cur.slotTopPx, next.topPx - TIMELINE_COMPACT_ROW_HEIGHT_PX);
+    }
+  }
+
+  for (const cluster of compactGroups) {
     const overlappingFull = fullGroups.find(
       (group) =>
         cluster.topPx < group.topPx + TIMELINE_FULL_ROW_HEIGHT_PX &&
