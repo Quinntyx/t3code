@@ -100,18 +100,18 @@ export function threadPullRequests(
 
 // Awaited background work keeps a thread live after its turn ends, as auto-settle and the sidebar treat it.
 export function threadStatus(
-  activeStatus: OrchestratorMcpThreadListItem["status"] | null | undefined,
-  settledStatus: OrchestratorMcpThreadListItem["status"],
-  pendingBackgroundTasks: OrchestrationV2ThreadShell["pendingBackgroundTasks"],
-) {
-  if (activeStatus != null) return activeStatus;
-  if (settledStatus === "failed") return settledStatus;
-  return backgroundWorkHoldsCompletion(pendingBackgroundTasks ?? []) ? "waiting" : settledStatus;
+  shell: OrchestrationV2ThreadShell,
+): OrchestratorMcpThreadListItem["status"] {
+  if (shell.activityRunStatus != null) return shell.activityRunStatus;
+  if (shell.status === "failed") return shell.status;
+  return backgroundWorkHoldsCompletion(shell.pendingBackgroundTasks ?? [])
+    ? "waiting"
+    : shell.status;
 }
 
 export function listedThreadStatus(shell: OrchestrationV2ThreadShell) {
   return agentVisibleThreadStatus({
-    status: threadStatus(shell.activityRunStatus, shell.status, shell.pendingBackgroundTasks),
+    status: threadStatus(shell),
     stalled: shell.stalled,
   });
 }
