@@ -3550,8 +3550,7 @@
     ". Mentionnez d’autres @handles pour les inclure."
   ],
   "973682d79bac2acb": "Mentionnez @handle pour réveiller un bot (3 sauts bot à bot maximum par tour).",
-  "623f700e2f057e31": "Saturation et valeur",
-  "257c95e971ee65cb": "Utilisez les touches fléchées pour ajuster la saturation et la luminosité",
+  "425873ae2c3e3404": "Luminosité",
   "6b265cd91dcc9197": "Teinte",
   "9980b570c8744343": "Couleur hex",
   "3b267654d508ec4f": "Couleur du thème {color}",
@@ -3674,6 +3673,7 @@
   "efc48b9736a534bc": "maintenant",
   "cf5032dfea4c5510": "espace de travail",
   "1e5280f099ea420f": "En attente sur {project}",
+  "558e376bb9d9edab": "Terminé sur {project}",
   "c51cb130524c6141": "Travaille sur {project}",
   "23b9211673b42955": "Ouvrir le fil de travail",
   "10d07d9031414168": "En attente de saisie",

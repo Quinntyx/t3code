@@ -2491,7 +2491,6 @@ export const layer = Layer.effect(
       const existed = existedRows.length > 0;
       const { source } = yield* upsertSource({
         id: sourceId,
-        name: "",
         enabled: true,
         scope: { kind: "bot", botId: input.botId },
         config: {
@@ -2536,7 +2535,7 @@ export const layer = Layer.effect(
       const existed = existedRows.length > 0;
       const { source } = yield* upsertSource({
         id: sourceId,
-        name: `Daily Dreaming (${input.timeOfDay})`,
+        ...(existed ? {} : { name: `Daily Dreaming (${input.timeOfDay})` }),
         enabled: true,
         scope: { kind: "bot", botId: input.botId },
         config: {
@@ -2659,7 +2658,8 @@ export const layer = Layer.effect(
       const eventType = config.eventType ?? "webhook.received";
       const scope = decodeSourceScopeColumns(row.scope_kind, row.scope_id);
       const scopeCols = encodeScopeColumns(scope);
-      const title = `Webhook: ${row.name}`;
+      const trimmedSourceName = row.name.trim();
+      const title = trimmedSourceName ? `Webhook: ${trimmedSourceName}` : eventType;
       const payload = {
         ...parsedBody,
         method: request.method,

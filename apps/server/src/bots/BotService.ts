@@ -4265,7 +4265,7 @@ export const layer = Layer.effect(
             urgency: resolvedUrgency,
             threadId: verifiedThreadId,
             projectId: verifiedProjectId,
-            title: event.title,
+            title: event.title.trim() || event.eventType,
             body: action.promptPrefix ? `${action.promptPrefix}\n\n${body}` : body,
             eventStreamId: event.id,
             dedupeKey: trustedDedupeKey,
@@ -4285,9 +4285,10 @@ export const layer = Layer.effect(
             typeof event.payload.body === "string"
               ? event.payload.body
               : safeJsonPreview(event.payload, 1_500);
+          const eventHeading = event.title.trim() || event.eventType;
           const renderedText = action.messageTemplate
-            ? `${action.messageTemplate}\n\n${event.title}${body && body !== "{}" ? `\n${body}` : ""}`
-            : `**${event.title}**${body && body !== "{}" ? `\n${body}` : ""}`;
+            ? `${action.messageTemplate}\n\n${eventHeading}${body && body !== "{}" ? `\n${body}` : ""}`
+            : `**${eventHeading}**${body && body !== "{}" ? `\n${body}` : ""}`;
           const now = yield* nowIso;
           const inserted = yield* insertMessage({
             botId: null,
@@ -4364,11 +4365,12 @@ export const layer = Layer.effect(
           let spawnedThreadId = claimRows[0] ? ThreadId.make(claimRows[0].thread_id) : null;
 
           if (spawnedThreadId === null) {
+            const threadTitle = action.title?.trim() || event.title.trim() || event.eventType;
             const launched = yield* threadLaunchOption.value
               .launch({
                 commandId: CommandId.make(`evt-spawn:${event.id}:${listener.id}`),
                 projectId,
-                title: action.title ?? event.title,
+                title: threadTitle,
                 modelSelection: action.modelSelection ?? bot.modelSelection,
                 runtimeMode: action.runtimeMode,
                 interactionMode: "default",

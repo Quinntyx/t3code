@@ -91,7 +91,9 @@ export function BotThreadActivityCard({
   const headerText =
     isWaiting && !isRunning
       ? gt("Waiting on {project}", { project: projectName })
-      : gt("Working on {project}", { project: projectName });
+      : isSettled && !isRunning
+        ? gt("Finished on {project}", { project: projectName })
+        : gt("Working on {project}", { project: projectName });
 
   const activityTimestamp =
     shell?.latestRun?.completedAt ??

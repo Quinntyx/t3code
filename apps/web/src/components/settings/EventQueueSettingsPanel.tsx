@@ -33,19 +33,24 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import {
   buildTimelineRulerTicks,
   computeTimelineCenterTimeMs,
+  computeZoomTargetScrollTop,
   defaultEventSourceIconName,
   EVENT_QUEUE_ZOOM_LEVELS,
   type EventQueueTimelineItem,
   type EventQueueZoomId,
   expandSourceOccurrences,
+  expandTimelineGroupItems,
+  formatEventSourceDisplayName,
   formatRelativeFutureTime,
   isHeartbeatEventType,
   layoutTimelineItems,
   matchesEventQueueFilterDsl,
   parseEventQueueFilterDsl,
-  TIMELINE_TOP_PADDING_PX,
   parseNowMinuteMs,
   summarizeEventContent,
+  TIMELINE_FULL_ROW_HEIGHT_PX,
+  TIMELINE_PAST_BUFFER_HOURS,
+  TIMELINE_TOP_PADDING_PX,
   unwrapBotCommandResult,
 } from "../bots/bots.logic";
 import { BotInfoTooltip } from "../bots/BotInfoTooltip";
@@ -154,13 +159,20 @@ export function EventQueueSettingsPanel(target: {
   const [automationsOpen, setAutomationsOpen] = useState(target.taskId !== undefined);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
 
+  const [originNowMs] = useState<number>(() => nowMs);
   const [zoomId, setZoomId] = useState<EventQueueZoomId>("1h");
   const [horizonHours, setHorizonHours] = useState<number>(48);
   const [viewportBand, setViewportBand] = useState<{
     readonly scrollTopPx: number;
     readonly heightPx: number;
-  }>({ scrollTopPx: 0, heightPx: 900 });
+  }>(() => ({
+    scrollTopPx:
+      Math.floor((TIMELINE_PAST_BUFFER_HOURS * EVENT_QUEUE_ZOOM_LEVELS[2].pixelsPerHour) / 240) *
+      240,
+    heightPx: 900,
+  }));
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const didInitScrollRef = useRef(false);
   const pendingAnchorMsRef = useRef<number | null>(null);
 
   const zoomIndex = Math.max(
@@ -169,8 +181,12 @@ export function EventQueueSettingsPanel(target: {
   );
   const zoom = EVENT_QUEUE_ZOOM_LEVELS[zoomIndex] ?? EVENT_QUEUE_ZOOM_LEVELS[2];
   const effectiveHorizonHours = Math.max(horizonHours, zoom.extendHours);
-  const timelineStartMs = nowMs;
-  const timelineEndMs = timelineStartMs + effectiveHorizonHours * 3_600_000;
+  const timelineStartMs = originNowMs - TIMELINE_PAST_BUFFER_HOURS * 3_600_000;
+  const timelineEndMs = originNowMs + effectiveHorizonHours * 3_600_000;
+  const nowOffsetPx =
+    TIMELINE_TOP_PADDING_PX +
+    Math.round(((nowMs - timelineStartMs) / 3_600_000) * zoom.pixelsPerHour);
+  const nowScrollTop = Math.max(0, nowOffsetPx - TIMELINE_TOP_PADDING_PX);
 
   // Bounded visible time window (with +/- 1200px overscan) so infinite scroll stays fast and
   // never truncates occurrences or ruler ticks even days or weeks ahead.
@@ -197,7 +213,7 @@ export function EventQueueSettingsPanel(target: {
     const nextZoom =
       EVENT_QUEUE_ZOOM_LEVELS.find((level) => level.id === nextId) ?? EVENT_QUEUE_ZOOM_LEVELS[2];
     const scroller = scrollContainerRef.current;
-    let anchorMs = timelineStartMs;
+    let anchorMs = nowMs;
     if (scroller) {
       anchorMs = computeTimelineCenterTimeMs(
         scroller.scrollTop,
@@ -207,7 +223,7 @@ export function EventQueueSettingsPanel(target: {
       );
       pendingAnchorMsRef.current = anchorMs;
     }
-    const anchorHours = Math.max(0, Math.ceil((anchorMs - timelineStartMs) / 3_600_000));
+    const anchorHours = Math.max(0, Math.ceil((anchorMs - originNowMs) / 3_600_000));
     setHorizonHours((prev) =>
       Math.max(prev, effectiveHorizonHours, anchorHours + nextZoom.extendHours),
     );
@@ -220,16 +236,31 @@ export function EventQueueSettingsPanel(target: {
     if (next) changeZoomTo(next.id);
   };
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs DOM scrollTop and viewport window band to preserve time-center across zoom changes
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- positions the timeline at Now on initial mount and preserves time-center across zoom transitions
   useLayoutEffect(() => {
+    const scroller = scrollContainerRef.current;
+    if (!scroller) return;
+    if (!didInitScrollRef.current) {
+      didInitScrollRef.current = true;
+      scroller.scrollTop = nowScrollTop;
+      const bandTop = Math.floor(nowScrollTop / 240) * 240;
+      const measuredHeight = scroller.clientHeight || 900;
+      setViewportBand((prev) =>
+        prev.scrollTopPx === bandTop && prev.heightPx === measuredHeight
+          ? prev
+          : { scrollTopPx: bandTop, heightPx: measuredHeight },
+      );
+      return;
+    }
     const anchorMs = pendingAnchorMsRef.current;
     if (anchorMs === null) return;
     pendingAnchorMsRef.current = null;
-    const scroller = scrollContainerRef.current;
-    if (!scroller) return;
-    const anchorPx =
-      TIMELINE_TOP_PADDING_PX + ((anchorMs - timelineStartMs) / 3_600_000) * zoom.pixelsPerHour;
-    const nextScrollTop = Math.max(0, Math.round(anchorPx - scroller.clientHeight / 2));
+    const nextScrollTop = computeZoomTargetScrollTop(
+      anchorMs,
+      timelineStartMs,
+      zoom.pixelsPerHour,
+      scroller.clientHeight,
+    );
     scroller.scrollTop = nextScrollTop;
     const bandTop = Math.floor(nextScrollTop / 240) * 240;
     setViewportBand((prev) =>
@@ -237,7 +268,7 @@ export function EventQueueSettingsPanel(target: {
         ? prev
         : { scrollTopPx: bandTop, heightPx: scroller.clientHeight || prev.heightPx },
     );
-  }, [zoom.pixelsPerHour, timelineStartMs]);
+  }, [zoom.pixelsPerHour, timelineStartMs, nowScrollTop]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- attaches a non-passive DOM wheel listener for Ctrl/Cmd + wheel timeline zoom
   useEffect(() => {
@@ -265,7 +296,7 @@ export function EventQueueSettingsPanel(target: {
             curZoom.pixelsPerHour,
           );
           pendingAnchorMsRef.current = anchorMs;
-          const anchorHours = Math.max(0, Math.ceil((anchorMs - timelineStartMs) / 3_600_000));
+          const anchorHours = Math.max(0, Math.ceil((anchorMs - originNowMs) / 3_600_000));
           setHorizonHours((prev) =>
             Math.max(prev, curZoom.extendHours, anchorHours + next.extendHours),
           );
@@ -276,7 +307,7 @@ export function EventQueueSettingsPanel(target: {
     };
     scroller.addEventListener("wheel", handleWheel, { passive: false });
     return () => scroller.removeEventListener("wheel", handleWheel);
-  }, [timelineStartMs]);
+  }, [timelineStartMs, originNowMs]);
 
   const botsById = new Map(bots.map((b) => [b.id, b]));
   const roomsById = new Map(rooms.map((r) => [r.id, r]));
@@ -344,10 +375,11 @@ export function EventQueueSettingsPanel(target: {
   for (const evt of upcomingEvents) {
     const fireAtMs = Date.parse(evt.deliverAt);
     if (!Number.isFinite(fireAtMs)) continue;
-    const clampedMs = Math.max(timelineStartMs, fireAtMs);
+    const clampedMs = Math.max(nowMs, fireAtMs);
     if (clampedMs < windowStartMs || clampedMs > windowEndMs) continue;
     const source = evt.sourceId ? (sourcesById.get(evt.sourceId) ?? null) : null;
     const sourceLabel = source?.name.trim() ? source.name.trim() : null;
+    const sourceDisplayName = source ? formatEventSourceDisplayName(source, m) : null;
     const isHeartbeat = isHeartbeatEventType(evt.eventType, sourceLabel ?? undefined);
     const scopeId =
       evt.scope.kind === "bot"
@@ -372,7 +404,7 @@ export function EventQueueSettingsPanel(target: {
           ? "webhook"
           : "queued",
       fireAtIso: evt.deliverAt,
-      fireAtMs,
+      fireAtMs: clampedMs,
       title: evt.eventType,
       contentSummary: content,
       subtitle: evt.eventType,
@@ -383,6 +415,7 @@ export function EventQueueSettingsPanel(target: {
       scopeToken: scopeInfo.token,
       scopeLabel: scopeInfo.label,
       sourceName: sourceLabel,
+      sourceDisplayName,
       urgency: evt.urgency ?? (source ? inferSourceUrgency(source.id) : "when_idle"),
       eventId: evt.id,
       sourceId: evt.sourceId ?? undefined,
@@ -392,11 +425,11 @@ export function EventQueueSettingsPanel(target: {
     });
   }
 
-  // Expand recurring timer sources within the bounded visible time window with analytical
-  // zoom-matched bucketing so dense interval timers (e.g. 1m at 1d zoom) never hit a cutoff.
+  // Expand recurring timer sources within the bounded visible time window with schedule-anchored
+  // analytical bucketing so dense interval timers (e.g. 1m at 1d zoom) stay stable and never truncate.
   const compactWindowPx = zoom.pixelsPerHour < 40 ? 96 : zoom.pixelsPerHour < 120 ? 58 : 30;
   const compactBucketMs = Math.floor((compactWindowPx / zoom.pixelsPerHour) * 3_600_000);
-  const fullBucketMs = Math.floor((52 / zoom.pixelsPerHour) * 3_600_000);
+  const fullBucketMs = Math.floor((TIMELINE_FULL_ROW_HEIGHT_PX / zoom.pixelsPerHour) * 3_600_000);
   for (const source of sources) {
     if (!source.enabled || !source.nextFireAt) continue;
     const eventType =
@@ -404,6 +437,7 @@ export function EventQueueSettingsPanel(target: {
         ? (source.config.eventType ?? source.config.kind)
         : source.config.kind;
     const sourceLabel = source.name.trim() ? source.name.trim() : null;
+    const sourceDisplayName = formatEventSourceDisplayName(source, m);
     const isHeartbeat = isHeartbeatEventType(eventType, sourceLabel ?? undefined);
     const occurrences = expandSourceOccurrences(
       source,
@@ -430,7 +464,7 @@ export function EventQueueSettingsPanel(target: {
     const urgency = inferSourceUrgency(source.id);
 
     for (const occurrence of occurrences) {
-      const { fireAtMs, count } = occurrence;
+      const { fireAtMs, count, stepMs } = occurrence;
       rawItems.push({
         id: `src:${source.id}:${fireAtMs}`,
         kind: "timer_source",
@@ -447,11 +481,12 @@ export function EventQueueSettingsPanel(target: {
         scopeToken: scopeInfo.token,
         scopeLabel: scopeInfo.label,
         sourceName: sourceLabel,
+        sourceDisplayName,
         urgency,
         sourceId: source.id,
         targetBotIds: source.targetBotIds ?? null,
         targetBotHandles: targetHandles,
-        ...(count > 1 ? { occurrenceCount: count } : {}),
+        ...(count > 1 ? { occurrenceCount: count, occurrenceStepMs: stepMs } : {}),
       });
     }
   }
@@ -460,7 +495,7 @@ export function EventQueueSettingsPanel(target: {
     if (!task.enabled || !task.nextRunAt) continue;
     const fireAtMs = Date.parse(task.nextRunAt);
     if (!Number.isFinite(fireAtMs)) continue;
-    const clampedMs = Math.max(timelineStartMs, fireAtMs);
+    const clampedMs = Math.max(nowMs, fireAtMs);
     if (clampedMs < windowStartMs || clampedMs > windowEndMs) continue;
     const scopeKind = task.threadId ? "thread" : "global";
     const scopeInfo = resolveScopeDisplay(scopeKind, task.threadId);
@@ -469,7 +504,7 @@ export function EventQueueSettingsPanel(target: {
       kind: "scheduled_task",
       eventCategory: "scheduled",
       fireAtIso: task.nextRunAt,
-      fireAtMs,
+      fireAtMs: clampedMs,
       title: task.title,
       contentSummary: task.prompt.trim() || task.title,
       subtitle: task.title,
@@ -498,7 +533,9 @@ export function EventQueueSettingsPanel(target: {
   const placedRows = layoutTimelineItems(filteredItems, timelineStartMs, zoom.pixelsPerHour);
   const totalCanvasHeight = Math.max(
     640,
-    TIMELINE_TOP_PADDING_PX + Math.round(effectiveHorizonHours * zoom.pixelsPerHour) + 80,
+    TIMELINE_TOP_PADDING_PX +
+      Math.round((TIMELINE_PAST_BUFFER_HOURS + effectiveHorizonHours) * zoom.pixelsPerHour) +
+      80,
   );
 
   const addFilterToken = (token: string) => {
@@ -558,7 +595,7 @@ export function EventQueueSettingsPanel(target: {
   };
 
   const scrollToNow = () => {
-    scrollContainerRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+    scrollContainerRef.current?.scrollTo({ top: nowScrollTop, behavior: "smooth" });
   };
 
   const suggestedScopeTokens = [
@@ -801,6 +838,16 @@ export function EventQueueSettingsPanel(target: {
                     >
                       source:ephemeral
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        addFilterToken("source:unnamed");
+                        setFilterMenuOpen(false);
+                      }}
+                      className="rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 font-mono text-2xs text-foreground transition-colors hover:bg-accent"
+                    >
+                      source:unnamed
+                    </button>
                   </div>
                 </div>
               </div>
@@ -809,36 +856,45 @@ export function EventQueueSettingsPanel(target: {
         </div>
       </div>
 
+      {/* Fixed "Now" status strip above scroll viewport so scrollTop maps 1:1 to canvas pixels */}
+      <div className="flex shrink-0 items-center gap-2 border-b border-primary/40 bg-background/95 px-4 py-1 text-2xs font-medium text-primary backdrop-blur-xs">
+        <span aria-hidden="true" className="size-1.5 rounded-full bg-primary" />
+        <span>
+          <T>Now</T>
+        </span>
+        <span className="font-mono text-muted-foreground tabular-nums">
+          {new Date(nowMs).toLocaleTimeString(undefined, {
+            hour: "2-digit",
+            minute: "2-digit",
+          })}
+        </span>
+        <span className="ml-auto font-mono text-3xs text-muted-foreground">
+          {gt("{hours}h window · {resolution} grid", {
+            hours: effectiveHorizonHours,
+            resolution: zoom.label,
+          })}
+        </span>
+      </div>
+
       {/* Full-height Infinite-Scroll Real-Time Timeline Viewport */}
       <div
         ref={scrollContainerRef}
         onScroll={handleTimelineScroll}
         className="scrollbar-gutter-both relative min-h-0 flex-1 overflow-y-auto bg-muted/15"
       >
-        {/* Sticky "Now" top ruler bar */}
-        <div className="sticky top-0 z-20 flex items-center gap-2 border-b border-primary/40 bg-background/95 px-4 py-1 text-2xs font-medium text-primary backdrop-blur-xs">
-          <span aria-hidden="true" className="size-1.5 rounded-full bg-primary" />
-          <span>
-            <T>Now</T>
-          </span>
-          <span className="font-mono text-muted-foreground tabular-nums">
-            {new Date(nowMs).toLocaleTimeString(undefined, {
-              hour: "2-digit",
-              minute: "2-digit",
-            })}
-          </span>
-          <span className="ml-auto font-mono text-3xs text-muted-foreground">
-            {gt("{hours}h window · {resolution} grid", {
-              hours: effectiveHorizonHours,
-              resolution: zoom.label,
-            })}
-          </span>
-        </div>
-
         {/* Continuous virtual time canvas */}
         <div className="relative flex" style={{ height: totalCanvasHeight }}>
           {/* Left time ruler column */}
           <div className="relative w-24 shrink-0 border-r border-border/60 bg-background/50 select-none">
+            {/* Live Now pill marker on left ruler */}
+            <div
+              style={{ top: nowOffsetPx }}
+              className="pointer-events-none absolute inset-x-0 z-10 -translate-y-1/2 pr-2 text-right"
+            >
+              <span className="inline-flex items-center rounded bg-primary px-1.5 py-0.5 font-mono text-3xs font-semibold text-primary-foreground">
+                <T>Now</T>
+              </span>
+            </div>
             {rulerTicks.map((tick) => (
               <div
                 key={tick.key}
@@ -866,6 +922,19 @@ export function EventQueueSettingsPanel(target: {
 
           {/* Right event track */}
           <div className="relative min-w-0 flex-1">
+            {/* Subtle dimmed region for the past buffer above Now */}
+            <div
+              aria-hidden="true"
+              style={{ height: nowOffsetPx }}
+              className="pointer-events-none absolute inset-x-0 top-0 bg-muted/25"
+            />
+            {/* Live Now horizontal guide */}
+            <div
+              aria-hidden="true"
+              style={{ top: nowOffsetPx }}
+              className="pointer-events-none absolute inset-x-0 z-10 border-t border-primary/70"
+            />
+
             {filteredItems.length === 0 ? (
               <div className="pointer-events-none sticky top-14 z-10 mx-auto mt-8 w-fit rounded-lg border border-border/60 bg-background/85 px-3 py-1.5 text-xs text-muted-foreground backdrop-blur-xs">
                 <T>No upcoming events</T>
@@ -891,8 +960,8 @@ export function EventQueueSettingsPanel(target: {
             {/* Placed timeline events & compact heartbeat strips */}
             {placedRows.map((row) => {
               if (row.kind === "compact_cluster") {
-                // When zoomed out and a cluster coalesces repeated pulses for the same source/scope,
-                // collapse into a single compact summary chip (e.g. "♥ 4× · @ops") so it never wraps.
+                // Single-line compact row (strictly h-6 = 24px, never wraps) matching
+                // TIMELINE_COMPACT_ROW_HEIGHT_PX so collision geometry stays exact.
                 const first = row.items[0]!;
                 const allSameSource =
                   row.items.length > 1 &&
@@ -903,18 +972,19 @@ export function EventQueueSettingsPanel(target: {
                   (sum, it) => sum + (it.occurrenceCount ?? 1),
                   0,
                 );
-                const visibleChips = allSameSource ? [first] : row.items.slice(0, 4);
+                const visibleChips = allSameSource ? [first] : row.items.slice(0, 3);
                 const hiddenCount = allSameSource ? 0 : row.items.length - visibleChips.length;
                 return (
                   <div
                     key={row.key}
                     style={{ top: row.topPx }}
-                    className="absolute inset-x-3 z-10 flex flex-wrap items-center gap-1.5"
+                    className="absolute inset-x-3 z-10 flex h-6 flex-nowrap items-center gap-1.5 overflow-hidden"
                   >
                     {visibleChips.map((item) => {
                       const chipCount = allSameSource
                         ? sameSourceTotal
                         : (item.occurrenceCount ?? 1);
+                      const opensPicker = (allSameSource && row.items.length > 1) || chipCount > 1;
                       return (
                         <Tooltip key={item.id}>
                           <TooltipTrigger
@@ -922,11 +992,15 @@ export function EventQueueSettingsPanel(target: {
                               <button
                                 type="button"
                                 onClick={() =>
-                                  allSameSource && row.items.length > 1
-                                    ? setSelectedGroup(row.items)
+                                  opensPicker
+                                    ? setSelectedGroup(
+                                        expandTimelineGroupItems(
+                                          allSameSource ? row.items : [item],
+                                        ),
+                                      )
                                     : setSelectedItem(item)
                                 }
-                                className="inline-flex h-6 items-center gap-1.5 rounded-full border border-border/70 bg-card/95 px-2 text-2xs text-foreground shadow-2xs transition-colors hover:border-foreground/30 hover:bg-accent/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                                className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full border border-border/70 bg-card/95 px-2 text-2xs text-foreground shadow-2xs transition-colors hover:border-foreground/30 hover:bg-accent/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
                               >
                                 <QueueEventIcon
                                   iconName={item.iconName}
@@ -957,8 +1031,8 @@ export function EventQueueSettingsPanel(target: {
                     {hiddenCount > 0 ? (
                       <button
                         type="button"
-                        onClick={() => setSelectedGroup(row.items)}
-                        className="inline-flex h-6 items-center rounded-full border border-border/60 bg-muted/60 px-2 font-mono text-3xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                        onClick={() => setSelectedGroup(expandTimelineGroupItems(row.items))}
+                        className="inline-flex h-6 shrink-0 items-center rounded-full border border-border/60 bg-muted/60 px-2 font-mono text-3xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
                       >
                         +{hiddenCount}
                       </button>
@@ -967,8 +1041,16 @@ export function EventQueueSettingsPanel(target: {
                 );
               }
 
-              const item = row.kind === "event_group" ? row.items[0]! : row.item;
-              const groupExtraCount = row.kind === "event_group" ? row.items.length - 1 : 0;
+              const rowItems = row.kind === "event_group" ? row.items : [row.item];
+              const item =
+                row.kind === "event_group"
+                  ? (row.items.find((entry) => !entry.compact) ?? row.items[0]!)
+                  : row.item;
+              const totalCount = rowItems.reduce(
+                (sum, entry) => sum + (entry.occurrenceCount ?? 1),
+                0,
+              );
+              const groupExtraCount = totalCount - 1;
               const relative = formatRelativeFutureTime(item.fireAtMs, nowMs, m);
               const exactClock = new Date(item.fireAtMs).toLocaleTimeString(undefined, {
                 hour: "2-digit",
@@ -1005,22 +1087,22 @@ export function EventQueueSettingsPanel(target: {
                           </span>
                         ) : null}
                       </p>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-3xs text-muted-foreground">
+                      <div className="mt-0.5 flex flex-nowrap items-center gap-1.5 overflow-hidden whitespace-nowrap text-3xs text-muted-foreground">
                         <span className="font-mono tabular-nums">{exactClock}</span>
                         <span>·</span>
                         <span>{relative}</span>
                         <span>·</span>
-                        <span>{item.scopeLabel}</span>
+                        <span className="truncate">{item.scopeLabel}</span>
                       </div>
                     </div>
                   </button>
 
-                  {row.kind === "event_group" ? (
+                  {groupExtraCount > 0 ? (
                     <Button
                       type="button"
                       size="xs"
                       variant="outline"
-                      onClick={() => setSelectedGroup(row.items)}
+                      onClick={() => setSelectedGroup(expandTimelineGroupItems(rowItems))}
                     >
                       {gt("+{count} more", { count: groupExtraCount })}
                     </Button>

@@ -999,6 +999,7 @@ export interface EventQueueTimelineItem {
   readonly scopeToken: string;
   readonly scopeLabel: string;
   readonly sourceName: string | null;
+  readonly sourceDisplayName?: string | null | undefined;
   readonly urgency: BotNotificationUrgency;
   readonly eventId?: import("@t3tools/contracts").StreamEventId | undefined;
   readonly sourceId?: import("@t3tools/contracts").EventSourceId | undefined;
@@ -1007,6 +1008,7 @@ export interface EventQueueTimelineItem {
   readonly targetBotHandles?: ReadonlyArray<string> | undefined;
   readonly payload?: Readonly<Record<string, unknown>> | undefined;
   readonly occurrenceCount?: number | undefined;
+  readonly occurrenceStepMs?: number | undefined;
 }
 
 export interface EventQueueFilterToken {
@@ -1046,6 +1048,7 @@ export function matchesEventQueueFilterDsl(
     | "urgency"
     | "sourceId"
     | "sourceName"
+    | "sourceDisplayName"
     | "title"
     | "contentSummary"
     | "targetBotHandles"
@@ -1088,19 +1091,27 @@ export function matchesEventQueueFilterDsl(
       const want = token.value;
       if (want === "ephemeral" || want === "none") {
         if (item.sourceId !== undefined) return false;
-      } else if (!(item.sourceName?.toLowerCase().includes(want) ?? false)) {
-        return false;
+      } else if (want === "unnamed") {
+        if (item.sourceId === undefined || Boolean(item.sourceName?.trim())) return false;
+      } else {
+        const matchesName = item.sourceName?.toLowerCase().includes(want) ?? false;
+        const matchesDisplay = item.sourceDisplayName?.toLowerCase().includes(want) ?? false;
+        const matchesId = item.sourceId?.toLowerCase().includes(want) ?? false;
+        if (!matchesName && !matchesDisplay && !matchesId) return false;
       }
       continue;
     }
     const haystack =
-      `${item.title} ${item.contentSummary} ${item.sourceName ?? ""} ${item.scopeLabel}`.toLowerCase();
+      `${item.title} ${item.contentSummary} ${item.sourceName ?? ""} ${item.sourceDisplayName ?? ""} ${item.sourceId ?? ""} ${item.scopeLabel}`.toLowerCase();
     if (!haystack.includes(token.value)) return false;
   }
   return true;
 }
 
 export const TIMELINE_TOP_PADDING_PX = 18;
+export const TIMELINE_PAST_BUFFER_HOURS = 24;
+export const TIMELINE_FULL_ROW_HEIGHT_PX = 52;
+const TIMELINE_COMPACT_ROW_HEIGHT_PX = 28;
 
 export const EVENT_QUEUE_ZOOM_LEVELS = [
   { id: "15m", label: "15m", pixelsPerHour: 440, tickMinutes: 15, extendHours: 24 },
@@ -1131,14 +1142,26 @@ export function computeTimelineCenterTimeMs(
   return timelineStartMs + (centerPx / pixelsPerHour) * 3_600_000;
 }
 
+export function computeZoomTargetScrollTop(
+  anchorMs: number,
+  timelineStartMs: number,
+  pixelsPerHour: number,
+  clientHeight: number,
+): number {
+  const anchorPx =
+    TIMELINE_TOP_PADDING_PX + ((anchorMs - timelineStartMs) / 3_600_000) * pixelsPerHour;
+  return Math.max(0, Math.round(anchorPx - clientHeight / 2));
+}
+
 export interface ExpandedSourceOccurrence {
   readonly fireAtMs: number;
   readonly count: number;
+  readonly stepMs?: number | undefined;
 }
 
 /**
  * Projects timer occurrences in `[windowStartMs, windowEndMs]` using UTC fixed-time math (`Schedule.ts`)
- * and analytical bucketing when `everyMs < coalesceBucketMs` so dense intervals never truncate.
+ * and schedule-anchored analytical bucketing so dense intervals never shift or truncate on scroll.
  */
 export function expandSourceOccurrences(
   source: Pick<EventSource, "enabled" | "nextFireAt" | "config">,
@@ -1152,25 +1175,34 @@ export function expandSourceOccurrences(
 
   if (source.config.kind === "timer_interval") {
     const stepMs = Math.max(60_000, source.config.everyMs);
+
+    // Schedule-anchored analytical bucketing: every bucket index `b` has a fixed start time
+    // and fixed count independent of the visible scroll window boundaries.
+    if (coalesceBucketMs > stepMs) {
+      const occurrencesPerBucket = Math.max(1, Math.ceil(coalesceBucketMs / stepMs));
+      const bucketSpanMs = occurrencesPerBucket * stepMs;
+      const lastOffsetInBucket = (occurrencesPerBucket - 1) * stepMs;
+      const firstBucket =
+        windowStartMs <= firstMs
+          ? 0
+          : Math.max(0, Math.ceil((windowStartMs - firstMs - lastOffsetInBucket) / bucketSpanMs));
+      const results: Array<ExpandedSourceOccurrence> = [];
+      for (let bucket = firstBucket; ; bucket += 1) {
+        const bucketStartMs = firstMs + bucket * bucketSpanMs;
+        if (bucketStartMs > windowEndMs) break;
+        if (bucketStartMs + lastOffsetInBucket >= windowStartMs) {
+          results.push({ fireAtMs: bucketStartMs, count: occurrencesPerBucket, stepMs });
+        }
+      }
+      return results;
+    }
+
     let firstInWindow = firstMs;
     if (firstInWindow < windowStartMs) {
       const stepsBehind = Math.ceil((windowStartMs - firstInWindow) / stepMs);
       firstInWindow += stepsBehind * stepMs;
     }
     if (firstInWindow > windowEndMs) return [];
-
-    // Analytical bucketing when firing period is denser than the visual bucket width.
-    if (coalesceBucketMs > stepMs) {
-      const results: Array<ExpandedSourceOccurrence> = [];
-      let cursor = firstInWindow;
-      while (cursor <= windowEndMs) {
-        const bucketEnd = Math.min(windowEndMs, cursor + coalesceBucketMs - 1);
-        const count = Math.floor((bucketEnd - cursor) / stepMs) + 1;
-        results.push({ fireAtMs: cursor, count });
-        cursor += count * stepMs;
-      }
-      return results;
-    }
 
     const results: Array<ExpandedSourceOccurrence> = [];
     let cursor = firstInWindow;
@@ -1222,8 +1254,38 @@ export function expandSourceOccurrences(
 }
 
 /**
- * Builds left-ruler ticks only across the bounded visible window `[windowStartMs, windowEndMs]`
- * while positioning each tick accurately relative to `timelineStartMs`.
+ * Expands any analytically bucketed timeline items into individual inspectable occurrences
+ * for the stack picker dialog while keeping non-bucketed items untouched.
+ */
+export function expandTimelineGroupItems(
+  items: ReadonlyArray<EventQueueTimelineItem>,
+  maxPerBucket = 250,
+): ReadonlyArray<EventQueueTimelineItem> {
+  const expanded: Array<EventQueueTimelineItem> = [];
+  for (const item of items) {
+    if (item.occurrenceCount && item.occurrenceCount > 1 && item.occurrenceStepMs) {
+      const limit = Math.min(item.occurrenceCount, maxPerBucket);
+      for (let idx = 0; idx < limit; idx += 1) {
+        const ts = item.fireAtMs + idx * item.occurrenceStepMs;
+        expanded.push({
+          ...item,
+          id: `${item.id}:occ:${idx}`,
+          fireAtMs: ts,
+          fireAtIso: new Date(ts).toISOString(),
+          occurrenceCount: 1,
+          occurrenceStepMs: undefined,
+        });
+      }
+    } else {
+      expanded.push(item);
+    }
+  }
+  return expanded.toSorted((a, b) => a.fireAtMs - b.fireAtMs);
+}
+
+/**
+ * Builds local-clock left-ruler ticks across `[windowStartMs, windowEndMs]` using calendar wall-clock
+ * stepping for hourly+ grids so DST transitions never drift midnight day boundaries.
  */
 export function buildTimelineRulerTicks(
   timelineStartMs: number,
@@ -1232,74 +1294,87 @@ export function buildTimelineRulerTicks(
   pixelsPerHour: number,
   tickMinutes: number,
 ): ReadonlyArray<EventQueueRulerTick> {
-  const stepMs = Math.max(15, tickMinutes) * 60_000;
   const clampedStartMs = Math.max(timelineStartMs, windowStartMs);
   if (windowEndMs < clampedStartMs) return [];
 
-  const originDate = new Date(timelineStartMs);
-  const startOfToday = new Date(
-    originDate.getFullYear(),
-    originDate.getMonth(),
-    originDate.getDate(),
-  ).getTime();
+  const ticks: Array<EventQueueRulerTick> = [];
+  const formatDayLabel = (d: Date) =>
+    d.toLocaleDateString(undefined, {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+    });
 
-  // Align the first tick to the next clean local-clock tick boundary >= clampedStartMs.
-  const firstTick = new Date(clampedStartMs);
-  firstTick.setSeconds(0, 0);
-  const mins = firstTick.getMinutes();
   if (tickMinutes < 60) {
+    const stepMs = Math.max(15, tickMinutes) * 60_000;
+    const firstTick = new Date(clampedStartMs);
+    firstTick.setSeconds(0, 0);
+    const mins = firstTick.getMinutes();
     const rem = mins % tickMinutes;
     if (rem !== 0) firstTick.setMinutes(mins + (tickMinutes - rem));
-  } else {
-    const hourStep = Math.max(1, Math.round(tickMinutes / 60));
-    if (mins > 0) {
-      firstTick.setMinutes(0);
-      firstTick.setHours(firstTick.getHours() + 1);
+
+    let cursorMs = firstTick.getTime();
+    while (cursorMs <= windowEndMs && ticks.length < 400) {
+      const d = new Date(cursorMs);
+      const isHourBoundary = d.getMinutes() === 0;
+      const isMidnight = isHourBoundary && d.getHours() === 0;
+      const label = isHourBoundary
+        ? d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
+        : `:${String(d.getMinutes()).padStart(2, "0")}`;
+      ticks.push({
+        key: String(cursorMs),
+        timestampMs: cursorMs,
+        offsetPx:
+          TIMELINE_TOP_PADDING_PX +
+          Math.round(((cursorMs - timelineStartMs) / 3_600_000) * pixelsPerHour),
+        label,
+        isMajor: isHourBoundary,
+        dayLabel: isMidnight ? formatDayLabel(d) : null,
+      });
+      cursorMs += stepMs;
     }
-    const remH = firstTick.getHours() % hourStep;
-    if (remH !== 0) firstTick.setHours(firstTick.getHours() + (hourStep - remH));
+    return ticks;
   }
 
-  const ticks: Array<EventQueueRulerTick> = [];
-  let cursorMs = firstTick.getTime();
-  // Seed lastDayKey from the tick immediately preceding cursorMs so a midnight boundary at the
-  // start of the visible window still gets its dayLabel reliably.
-  const prevTickDate = new Date(Math.max(timelineStartMs, cursorMs - stepMs));
-  let lastDayKey = `${prevTickDate.getFullYear()}-${prevTickDate.getMonth()}-${prevTickDate.getDate()}`;
+  const hourStep = Math.max(1, Math.round(tickMinutes / 60));
+  const firstTick = new Date(clampedStartMs);
+  firstTick.setSeconds(0, 0);
+  if (firstTick.getMinutes() > 0) {
+    firstTick.setMinutes(0);
+    firstTick.setHours(firstTick.getHours() + 1);
+  }
+  const remH = firstTick.getHours() % hourStep;
+  if (remH !== 0) firstTick.setHours(firstTick.getHours() + (hourStep - remH));
 
-  while (cursorMs <= windowEndMs && ticks.length < 400) {
-    const d = new Date(cursorMs);
-    const dayKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
-    let dayLabel: string | null = null;
-    if (dayKey !== lastDayKey) {
-      lastDayKey = dayKey;
-      const dayDiff = Math.floor(
-        (new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() - startOfToday) /
-          (24 * 60 * 60_000),
-      );
-      if (dayDiff > 0) {
-        dayLabel = d.toLocaleDateString(undefined, {
-          weekday: "short",
-          month: "short",
-          day: "numeric",
-        });
-      }
+  const year = firstTick.getFullYear();
+  const month = firstTick.getMonth();
+  let day = firstTick.getDate();
+  let hour = firstTick.getHours();
+  let lastEmittedMs = -Infinity;
+
+  while (ticks.length < 400) {
+    const d = new Date(year, month, day, hour, 0, 0, 0);
+    const ts = d.getTime();
+    if (ts > windowEndMs) break;
+    if (ts >= clampedStartMs && ts > lastEmittedMs) {
+      lastEmittedMs = ts;
+      const isMidnight = d.getHours() === 0 && d.getMinutes() === 0;
+      ticks.push({
+        key: String(ts),
+        timestampMs: ts,
+        offsetPx:
+          TIMELINE_TOP_PADDING_PX +
+          Math.round(((ts - timelineStartMs) / 3_600_000) * pixelsPerHour),
+        label: d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }),
+        isMajor: true,
+        dayLabel: isMidnight ? formatDayLabel(d) : null,
+      });
     }
-    const isHourBoundary = d.getMinutes() === 0;
-    const label = isHourBoundary
-      ? d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
-      : `:${String(d.getMinutes()).padStart(2, "0")}`;
-    ticks.push({
-      key: String(cursorMs),
-      timestampMs: cursorMs,
-      offsetPx:
-        TIMELINE_TOP_PADDING_PX +
-        Math.round(((cursorMs - timelineStartMs) / 3_600_000) * pixelsPerHour),
-      label,
-      isMajor: isHourBoundary,
-      dayLabel,
-    });
-    cursorMs += stepMs;
+    hour += hourStep;
+    if (hour >= 24) {
+      day += Math.floor(hour / 24);
+      hour %= 24;
+    }
   }
   return ticks;
 }
@@ -1326,9 +1401,7 @@ export type PlacedTimelineRow =
 
 /**
  * Anchors every event and heartbeat strip at its true ruler timestamp without pushing later
- * events off their timestamps. Overlapping non-compact events within the same card height band
- * collapse into a timestamp-anchored expandable stack (`event_group`), and dense heartbeats
- * coalesce into a timestamp-anchored compact cluster (`compact_cluster`).
+ * events off their timestamps. Collisions use rendered row geometry so no row is hidden.
  */
 export function layoutTimelineItems(
   items: ReadonlyArray<EventQueueTimelineItem>,
@@ -1347,7 +1420,6 @@ export function layoutTimelineItems(
     );
 
   // 1. Place non-compact events strictly at their true ruler timestamp, grouping collisions.
-  const EVENT_GROUP_WINDOW_PX = 52;
   const fullGroups: Array<{ topPx: number; items: Array<EventQueueTimelineItem> }> = [];
   let fullIdx = 0;
   while (fullIdx < fullItems.length) {
@@ -1357,7 +1429,7 @@ export function layoutTimelineItems(
     let nextIdx = fullIdx + 1;
     while (nextIdx < fullItems.length) {
       const candidate = fullItems[nextIdx]!;
-      if (toTopPx(candidate.fireAtMs) - leadTop >= EVENT_GROUP_WINDOW_PX) break;
+      if (toTopPx(candidate.fireAtMs) - leadTop >= TIMELINE_FULL_ROW_HEIGHT_PX) break;
       group.push(candidate);
       nextIdx += 1;
     }
@@ -1365,13 +1437,15 @@ export function layoutTimelineItems(
     fullIdx = nextIdx;
   }
 
-  // 2. Attach any compact heartbeat colliding with a full card's vertical band into that card's
-  // timestamp-anchored stack so no heartbeat is ever obscured behind a full-width card.
+  // 2. Attach any compact heartbeat whose rendered vertical span overlaps a full card's span
+  // into that card's stack so no heartbeat is ever hidden behind a full-width card.
   const freeCompactItems: Array<EventQueueTimelineItem> = [];
   for (const compactItem of compactItems) {
     const compactTop = toTopPx(compactItem.fireAtMs);
     const overlappingFull = fullGroups.find(
-      (group) => compactTop >= group.topPx - 20 && compactTop < group.topPx + EVENT_GROUP_WINDOW_PX,
+      (group) =>
+        compactTop < group.topPx + TIMELINE_FULL_ROW_HEIGHT_PX &&
+        group.topPx < compactTop + TIMELINE_COMPACT_ROW_HEIGHT_PX,
     );
     if (overlappingFull) {
       overlappingFull.items.push(compactItem);
@@ -1381,6 +1455,7 @@ export function layoutTimelineItems(
   }
 
   for (const group of fullGroups) {
+    group.items.sort((a, b) => a.fireAtMs - b.fireAtMs);
     if (group.items.length === 1) {
       rows.push({
         kind: "event",

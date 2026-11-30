@@ -360,6 +360,31 @@ it.effect(
       expect(dream.source.config.kind).toBe("timer_fixed_time");
       expect(dream.listener.action.kind).toBe("bot_dream");
 
+      // Unnamed webhook delivers eventType as title instead of a dangling "Webhook: ".
+      const unnamedHook = yield* bus.upsertSource({
+        name: "",
+        scope: { kind: "global" },
+        config: { kind: "webhook", eventType: "webhook.unnamed_ping" },
+      });
+      yield* bus.upsertListener({
+        name: "unnamed-hook-listener",
+        owner: { kind: "bot", botId },
+        scope: { kind: "global" },
+        sourceId: unnamedHook.source.id,
+        eventTypePattern: "webhook.*",
+        action: { kind: "bot_inbox", botId, urgency: "when_idle" },
+      });
+      const unnamedHookToken = tokenFromWebhookUrl(unnamedHook.webhookUrl);
+      const unnamedHookResp = yield* bus.handleWebhook({
+        sourceId: unnamedHook.source.id,
+        token: unnamedHookToken,
+        method: "POST",
+        headers: {},
+        rawBody: new TextEncoder().encode('{"ok":true}'),
+      });
+      expect(unnamedHookResp.ok).toBe(true);
+      expect(deliveredTitles).toContain("webhook.unnamed_ping:webhook.unnamed_ping");
+
       expect(yield* bus.hasWebhookSource(EventSourceId.make("evtsrc:missing"))).toBe(false);
     }).pipe(Effect.provide(makeTestLayer())),
 );

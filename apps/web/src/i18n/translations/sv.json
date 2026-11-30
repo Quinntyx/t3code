@@ -3550,8 +3550,7 @@
     ". Nämn andra @handles för att ta in dem."
   ],
   "973682d79bac2acb": "Nämn @handle för att väcka en bot (högst 3 bot-till-bot-hopp per tur).",
-  "623f700e2f057e31": "Mättnad och ljusstyrka",
-  "257c95e971ee65cb": "Använd piltangenterna för att justera mättnad och ljusstyrka",
+  "425873ae2c3e3404": "Ljusstyrka",
   "6b265cd91dcc9197": "Nyans",
   "9980b570c8744343": "Hex-färg",
   "3b267654d508ec4f": "Temafärg {color}",
@@ -3674,6 +3673,7 @@
   "efc48b9736a534bc": "nu",
   "cf5032dfea4c5510": "arbetsyta",
   "1e5280f099ea420f": "Väntar på {project}",
+  "558e376bb9d9edab": "Slutförd i {project}",
   "c51cb130524c6141": "Arbetar med {project}",
   "23b9211673b42955": "Öppna arbetartråd",
   "10d07d9031414168": "Väntar på inmatning",

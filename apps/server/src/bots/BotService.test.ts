@@ -19,6 +19,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import { ProjectService } from "../project/ProjectService.ts";
+import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import * as BotDatabase from "./BotDatabase.ts";
 import * as BotService from "./BotService.ts";
@@ -194,6 +195,36 @@ const makeTestLayer = () => {
       } as never),
   });
 
+  const launchedTitlesRef = Ref.makeUnsafe<ReadonlyArray<string>>([]);
+  let launchSeq = 0;
+  const mockThreadLaunch = Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+    launch: (input) =>
+      Effect.gen(function* () {
+        if (!input.title || input.title.trim().length === 0) {
+          return yield* Effect.fail("Expected a non-blank string" as never);
+        }
+        launchSeq += 1;
+        const threadId = ThreadId.make(`thread:spawned-${launchSeq}`);
+        yield* Ref.update(launchedTitlesRef, (list) => [...list, input.title]);
+        yield* Ref.update(threadsRef, (map) => {
+          const next = new Map(map);
+          next.set(threadId, {
+            id: threadId,
+            projectId: input.projectId,
+            title: input.title,
+            activeRunId: null,
+            deletedAt: null,
+            settledAt: null,
+            updatedAt: mockNow,
+            createdAt: mockNow,
+            status: "idle",
+          });
+          return next;
+        });
+        return { threadId } as never;
+      }),
+  });
+
   const dbLayer = BotDatabase.layerMemory;
   const eventBusLayer = EventBusService.layer.pipe(
     Layer.provideMerge(dbLayer),
@@ -204,12 +235,20 @@ const makeTestLayer = () => {
     Layer.provideMerge(eventBusLayer),
     Layer.provideMerge(dbLayer),
     Layer.provide(mockThreadManagement),
+    Layer.provide(mockThreadLaunch),
     Layer.provide(mockManagedFolders),
     Layer.provide(mockProjects),
     Layer.provide(NodeCrypto.layer),
   );
 
-  return { botLayer, dispatchedRef, threadsRef, scratchProjectId, awaitedByThread };
+  return {
+    botLayer,
+    dispatchedRef,
+    launchedTitlesRef,
+    threadsRef,
+    scratchProjectId,
+    awaitedByThread,
+  };
 };
 
 it.effect(
@@ -309,8 +348,14 @@ it.effect(
 it.effect(
   "enforces deferred brainstorm context release, explicit reset, worker context lookup, and actionRef ownership security",
   () => {
-    const { botLayer, dispatchedRef, threadsRef, scratchProjectId, awaitedByThread } =
-      makeTestLayer();
+    const {
+      botLayer,
+      dispatchedRef,
+      launchedTitlesRef,
+      threadsRef,
+      scratchProjectId,
+      awaitedByThread,
+    } = makeTestLayer();
     return Effect.gen(function* () {
       const bots = yield* BotService.BotService;
       const bus = yield* EventBusService.EventBusService;
@@ -1114,6 +1159,42 @@ it.effect(
       })).source;
       expect(unnamedSource.name).toBe("");
       expect(unnamedSource.icon).toBe("heart-pulse");
+
+      // Reapplying heartbeat preset preserves a custom source name instead of wiping it.
+      const hbSourceId = EventSourceId.make(`evtsrc:heartbeat:${ops.id}`);
+      yield* bus.upsertSource({
+        id: hbSourceId,
+        name: "Ops Custom Pulse",
+        scope: { kind: "bot", botId: ops.id },
+        config: { kind: "timer_interval", everyMs: 900_000, eventType: "timer.heartbeat" },
+      });
+      const updatedPreset = yield* bus.attachHeartbeatPreset({ botId: ops.id, everyMinutes: 30 });
+      expect(updatedPreset.source.name).toBe("Ops Custom Pulse");
+
+      // Recurring timer emitting empty title still spawns a worker thread via eventType fallback.
+      const spawnTimer = (yield* bus.upsertSource({
+        name: "",
+        scope: { kind: "bot", botId: ops.id },
+        config: { kind: "timer_interval", everyMs: 60_000, eventType: "deploy.sweep" },
+      })).source;
+      yield* bus.upsertListener({
+        name: "Spawn worker without explicit title",
+        owner: { kind: "bot", botId: ops.id },
+        scope: { kind: "bot", botId: ops.id },
+        sourceId: spawnTimer.id,
+        eventTypePattern: "deploy.sweep",
+        action: {
+          kind: "bot_spawn_thread",
+          botId: ops.id,
+          projectId: scratchProjectId,
+          promptTemplate: "Run sweep checks.",
+          runtimeMode: "full-access",
+        },
+      });
+      yield* TestClock.adjust(Duration.minutes(2));
+      yield* bus.runDueWork();
+      const launchedTitles = yield* Ref.get(launchedTitlesRef);
+      expect(launchedTitles).toContain("deploy.sweep");
 
       // Deleting the bot cleans up its scoped sources, listeners, and pending events via EventBusService.
       yield* bots.delete({ botId: ops.id });

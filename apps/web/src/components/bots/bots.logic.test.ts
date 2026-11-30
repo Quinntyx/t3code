@@ -22,10 +22,12 @@ import {
   buildTimelineRulerTicks,
   computePopoverPosition,
   computeTimelineCenterTimeMs,
+  computeZoomTargetScrollTop,
   defaultEventPatternForSource,
   deriveBotInlineStatus,
   detectActiveMentionQuery,
   expandSourceOccurrences,
+  expandTimelineGroupItems,
   filterVisibleBotMessages,
   formatAutoListenerName,
   formatBotLifetimeDisplay,
@@ -48,6 +50,7 @@ import {
   selectNextMissingTraceMessageIds,
   sortEventQueueTimeline,
   summarizeEventContent,
+  TIMELINE_PAST_BUFFER_HOURS,
   TIMELINE_TOP_PADDING_PX,
   type EventQueueTimelineItem,
 } from "./bots.logic";
@@ -536,6 +539,7 @@ describe("bots.logic", () => {
         scopeLabel: "@ops",
         sourceId: EventSourceId.make("evtsrc:heartbeat:bot:1"),
         sourceName: null,
+        sourceDisplayName: "timer.heartbeat",
         urgency: "silent",
       },
       {
@@ -596,8 +600,33 @@ describe("bots.logic", () => {
         )
         .map((i) => i.id),
     ).toEqual(["far"]);
+    // Unnamed persistent sources are filterable via source:unnamed, source:<id>, and source:<displayName>
+    expect(
+      items
+        .filter((item) =>
+          matchesEventQueueFilterDsl(item, parseEventQueueFilterDsl("source:unnamed")),
+        )
+        .map((i) => i.id),
+    ).toEqual(["soon"]);
+    expect(
+      items
+        .filter((item) =>
+          matchesEventQueueFilterDsl(
+            item,
+            parseEventQueueFilterDsl("source:evtsrc:heartbeat:bot:1"),
+          ),
+        )
+        .map((i) => i.id),
+    ).toEqual(["soon"]);
+    expect(
+      items
+        .filter((item) =>
+          matchesEventQueueFilterDsl(item, parseEventQueueFilterDsl("source:timer.heartbeat")),
+        )
+        .map((i) => i.id),
+    ).toEqual(["soon"]);
 
-    // Bounded visible window expansion at day 10 + analytical bucketing for dense 1-minute timers
+    // Bounded visible window expansion at day 10 + schedule-anchored analytical bucketing
     const day10Start = nowMs + 10 * 24 * 3_600_000;
     const day10WindowEnd = day10Start + 6 * 3_600_000;
     const expandedDay10 = expandSourceOccurrences(
@@ -612,20 +641,46 @@ describe("bots.logic", () => {
     expect(expandedDay10).toHaveLength(25);
     expect(expandedDay10[0]).toEqual({ fireAtMs: day10Start, count: 1 });
 
-    // Dense 1-minute timer across a 64h window at 1d zoom: exact total occurrences, zero cutoff
-    const dense1dBuckets = expandSourceOccurrences(
-      {
-        enabled: true,
-        nextFireAt: new Date(nowMs).toISOString(),
-        config: { kind: "timer_interval", everyMs: 60_000, eventType: "timer.heartbeat" },
-      },
+    // Dense 1-minute timer across overlapping scrolled windows at 1d zoom: buckets stay fixed
+    const denseSource = {
+      enabled: true,
+      nextFireAt: new Date(nowMs).toISOString(),
+      config: { kind: "timer_interval" as const, everyMs: 60_000, eventType: "timer.heartbeat" },
+    };
+    const bucketWidthMs = Math.floor((96 / 28) * 3_600_000);
+    const windowA = expandSourceOccurrences(
+      denseSource,
       nowMs,
       nowMs + 64 * 3_600_000,
-      3 * 3_600_000,
+      bucketWidthMs,
     );
-    const totalDenseFirings = dense1dBuckets.reduce((sum, entry) => sum + entry.count, 0);
-    expect(totalDenseFirings).toBe(64 * 60 + 1);
-    expect(dense1dBuckets.length).toBeLessThanOrEqual(24);
+    const shiftMs = Math.floor((240 / 28) * 3_600_000);
+    const windowB = expandSourceOccurrences(
+      denseSource,
+      nowMs + shiftMs,
+      nowMs + shiftMs + 64 * 3_600_000,
+      bucketWidthMs,
+    );
+    const overlapA = windowA.filter((b) => b.fireAtMs >= nowMs + shiftMs);
+    const overlapB = windowB.filter(
+      (b) => b.fireAtMs <= nowMs + 64 * 3_600_000 && b.fireAtMs >= nowMs + shiftMs,
+    );
+    expect(overlapA.length).toBeGreaterThan(10);
+    expect(overlapA).toEqual(overlapB);
+    expect(windowA[0]!.count).toBeGreaterThan(200);
+    expect(windowA[0]!.stepMs).toBe(60_000);
+
+    // Expanding a counted bucket produces every individual inspectable occurrence
+    const expandedBucketItems = expandTimelineGroupItems([
+      {
+        ...items[1]!,
+        fireAtMs: windowA[0]!.fireAtMs,
+        occurrenceCount: windowA[0]!.count,
+        occurrenceStepMs: windowA[0]!.stepMs,
+      },
+    ]);
+    expect(expandedBucketItems).toHaveLength(windowA[0]!.count);
+    expect(expandedBucketItems[1]!.fireAtMs - expandedBucketItems[0]!.fireAtMs).toBe(60_000);
 
     // Fixed-time UTC projection matches server Schedule.ts regardless of local TZ
     const fixedFirst = "2026-11-30T03:00:00.000Z";
@@ -655,11 +710,63 @@ describe("bots.logic", () => {
     const day10Ticks = buildTimelineRulerTicks(nowMs, day10Start, day10WindowEnd, 440, 15);
     expect(day10Ticks.length).toBeGreaterThanOrEqual(24);
 
-    // Shared center-time anchor math accounts for TIMELINE_TOP_PADDING_PX
+    // Shared center-time anchor math + past buffer preserves center time near Now from 15m -> 1d -> 15m
     expect(computeTimelineCenterTimeMs(0, 2 * TIMELINE_TOP_PADDING_PX, nowMs, 180)).toBe(nowMs);
     expect(computeTimelineCenterTimeMs(180, 2 * TIMELINE_TOP_PADDING_PX, nowMs, 180)).toBe(
       nowMs + 3_600_000,
     );
+    const bufferedStartMs = nowMs - TIMELINE_PAST_BUFFER_HOURS * 3_600_000;
+    const initialNowScroll15m = TIMELINE_PAST_BUFFER_HOURS * 440;
+    const centerAt15m = computeTimelineCenterTimeMs(initialNowScroll15m, 600, bufferedStartMs, 440);
+    const scrollAt1d = computeZoomTargetScrollTop(centerAt15m, bufferedStartMs, 28, 600);
+    expect(scrollAt1d).toBeGreaterThan(0);
+    const centerAt1d = computeTimelineCenterTimeMs(scrollAt1d, 600, bufferedStartMs, 28);
+    expect(Math.abs(centerAt1d - centerAt15m)).toBeLessThan(3 * 60_000);
+
+    // Local wall-clock ruler ticks land on exact 00:00 midnight even across DST transition weeks
+    const springStart = Date.parse("2026-03-07T06:00:00.000Z");
+    const springEnd = Date.parse("2026-03-10T06:00:00.000Z");
+    const spring4hTicks = buildTimelineRulerTicks(springStart, springStart, springEnd, 64, 240);
+    const springDayTicks = spring4hTicks.filter((tick) => tick.dayLabel !== null);
+    expect(springDayTicks.length).toBeGreaterThanOrEqual(2);
+    for (const dayTick of springDayTicks) {
+      const local = new Date(dayTick.timestampMs);
+      expect(local.getHours()).toBe(0);
+      expect(local.getMinutes()).toBe(0);
+    }
+
+    // Compact heartbeat 22px above a full card (inside 24px pill height) merges into the stack;
+    // one 32px above stays cleanly separate.
+    const fullAt100 = {
+      ...items[2]!,
+      id: "col:full",
+      fireAtMs: nowMs + 60 * 60_000, // 180px at 1h zoom
+      fireAtIso: new Date(nowMs + 60 * 60_000).toISOString(),
+    };
+    const hb22Above = {
+      ...items[1]!,
+      id: "col:hb-22",
+      fireAtMs: nowMs + Math.round((158 / 180) * 3_600_000), // 22px before full card
+      fireAtIso: new Date(nowMs + Math.round((158 / 180) * 3_600_000)).toISOString(),
+    };
+    const hb32Above = {
+      ...items[1]!,
+      id: "col:hb-32",
+      fireAtMs: nowMs + Math.round((148 / 180) * 3_600_000), // 32px before full card
+      fireAtIso: new Date(nowMs + Math.round((148 / 180) * 3_600_000)).toISOString(),
+    };
+    const placedCollisions = layoutTimelineItems([fullAt100, hb22Above, hb32Above], nowMs, 180);
+    expect(placedCollisions).toHaveLength(2);
+    const groupedRow = placedCollisions.find((r) => r.kind === "event_group");
+    const freeRow = placedCollisions.find((r) => r.kind === "compact_cluster");
+    expect(groupedRow?.kind).toBe("event_group");
+    if (groupedRow?.kind === "event_group") {
+      expect(groupedRow.items.map((e) => e.id)).toEqual(["col:hb-22", "col:full"]);
+    }
+    expect(freeRow?.kind).toBe("compact_cluster");
+    if (freeRow?.kind === "compact_cluster") {
+      expect(freeRow.items.map((e) => e.id)).toEqual(["col:hb-32"]);
+    }
 
     // 10 simultaneous non-compact events + 1 coincident compact heartbeat merge into ONE anchored stack
     const simultaneous = [

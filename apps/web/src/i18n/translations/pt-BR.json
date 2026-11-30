@@ -3550,8 +3550,7 @@
     ". Mencione outros @handles para trazê-los."
   ],
   "973682d79bac2acb": "Mencione @handle para acordar um bot (máximo de 3 saltos de bot para bot por turno).",
-  "623f700e2f057e31": "Saturação e valor",
-  "257c95e971ee65cb": "Use as setas para ajustar saturação e brilho",
+  "425873ae2c3e3404": "Brilho",
   "6b265cd91dcc9197": "Matiz",
   "9980b570c8744343": "Cor hex",
   "3b267654d508ec4f": "Cor do tema {color}",
@@ -3674,6 +3673,7 @@
   "efc48b9736a534bc": "agora",
   "cf5032dfea4c5510": "espaço de trabalho",
   "1e5280f099ea420f": "Aguardando em {project}",
+  "558e376bb9d9edab": "Concluído em {project}",
   "c51cb130524c6141": "Trabalhando em {project}",
   "23b9211673b42955": "Abrir thread de worker",
   "10d07d9031414168": "Aguardando entrada",

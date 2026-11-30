@@ -1,7 +1,7 @@
 import type { BotAccentColor } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import { PipetteIcon } from "lucide-react";
-import { useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useState, type PointerEvent } from "react";
 
 import { hexToHsv, hsvToHex, type HsvColor } from "../../lib/color";
 import { cn } from "../../lib/utils";
@@ -63,67 +63,65 @@ function BotHsvPickerPanel({
     commitHsv({ h: hsv.h, s, v });
   };
 
-  const handleSvKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const step = event.shiftKey ? 0.1 : 0.03;
-    if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      commitHsv({ ...hsv, s: clamp01(hsv.s - step) });
-    } else if (event.key === "ArrowRight") {
-      event.preventDefault();
-      commitHsv({ ...hsv, s: clamp01(hsv.s + step) });
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      commitHsv({ ...hsv, v: clamp01(hsv.v + step) });
-    } else if (event.key === "ArrowDown") {
-      event.preventDefault();
-      commitHsv({ ...hsv, v: clamp01(hsv.v - step) });
-    }
-  };
-
   const pureHueHex = hsvToHex(hsv.h, 1, 1);
 
   return (
     <div className="w-60 space-y-2.5 p-3">
-      {/* 2D Saturation x Value plane */}
-      <div
-        role="slider"
-        aria-label={gt("Saturation and value")}
-        aria-description={gt("Use arrow keys to adjust saturation and brightness")}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={Math.round(hsv.s * 100)}
-        aria-valuetext={`${currentHex} (H ${Math.round(hsv.h)}° S ${Math.round(hsv.s * 100)}% V ${Math.round(hsv.v * 100)}%)`}
-        tabIndex={0}
-        onPointerDown={(event) => {
-          event.currentTarget.setPointerCapture(event.pointerId);
-          pickSvFromPointer(event);
-        }}
-        onPointerMove={(event) => {
-          if ((event.buttons & 1) === 0) return;
-          pickSvFromPointer(event);
-        }}
-        onKeyDown={handleSvKeyDown}
-        style={{ backgroundColor: pureHueHex }}
-        className="relative h-36 w-full cursor-crosshair touch-none select-none overflow-hidden rounded-lg border border-border/60 shadow-inner focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
-      >
+      {/* 2D Saturation x Value plane for pointer use, paired with separate accessible sliders */}
+      <div className="group/sv relative">
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-0"
-          style={{ background: "linear-gradient(to right, #ffffff, transparent)" }}
-        />
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0"
-          style={{ background: "linear-gradient(to top, #000000, transparent)" }}
-        />
-        <span
-          aria-hidden="true"
-          style={{
-            left: `${hsv.s * 100}%`,
-            top: `${(1 - hsv.v) * 100}%`,
-            backgroundColor: currentHex,
+          onPointerDown={(event) => {
+            event.currentTarget.setPointerCapture(event.pointerId);
+            pickSvFromPointer(event);
           }}
-          className="pointer-events-none absolute size-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-foreground shadow-md ring-1 ring-background"
+          onPointerMove={(event) => {
+            if ((event.buttons & 1) === 0) return;
+            pickSvFromPointer(event);
+          }}
+          style={{ backgroundColor: pureHueHex }}
+          className="relative h-36 w-full cursor-crosshair touch-none select-none overflow-hidden rounded-lg border border-border/60 shadow-inner group-focus-within/sv:ring-2 group-focus-within/sv:ring-ring group-focus-within/sv:ring-inset"
+        >
+          <div
+            className="pointer-events-none absolute inset-0"
+            style={{ background: "linear-gradient(to right, #ffffff, transparent)" }}
+          />
+          <div
+            className="pointer-events-none absolute inset-0"
+            style={{ background: "linear-gradient(to top, #000000, transparent)" }}
+          />
+          <span
+            style={{
+              left: `${hsv.s * 100}%`,
+              top: `${(1 - hsv.v) * 100}%`,
+              backgroundColor: currentHex,
+            }}
+            className="pointer-events-none absolute size-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-foreground shadow-md ring-1 ring-background"
+          />
+        </div>
+        <input
+          type="range"
+          min={0}
+          max={100}
+          step={1}
+          aria-label={gt("Saturation")}
+          value={Math.round(hsv.s * 100)}
+          onChange={(event) =>
+            commitHsv({ ...hsv, s: clamp01(Number(event.currentTarget.value) / 100) })
+          }
+          className="sr-only"
+        />
+        <input
+          type="range"
+          min={0}
+          max={100}
+          step={1}
+          aria-label={gt("Brightness")}
+          value={Math.round(hsv.v * 100)}
+          onChange={(event) =>
+            commitHsv({ ...hsv, v: clamp01(Number(event.currentTarget.value) / 100) })
+          }
+          className="sr-only"
         />
       </div>
 

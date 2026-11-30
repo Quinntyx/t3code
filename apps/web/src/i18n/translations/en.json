@@ -3550,8 +3550,7 @@
     ". Mention other @handles to bring them in."
   ],
   "973682d79bac2acb": "Mention @handle to wake a bot (max 3 bot-to-bot hops per turn).",
-  "623f700e2f057e31": "Saturation and value",
-  "257c95e971ee65cb": "Use arrow keys to adjust saturation and brightness",
+  "425873ae2c3e3404": "Brightness",
   "6b265cd91dcc9197": "Hue",
   "9980b570c8744343": "Hex color",
   "3b267654d508ec4f": "Theme color {color}",
@@ -3674,6 +3673,7 @@
   "efc48b9736a534bc": "now",
   "cf5032dfea4c5510": "workspace",
   "1e5280f099ea420f": "Waiting on {project}",
+  "558e376bb9d9edab": "Finished on {project}",
   "c51cb130524c6141": "Working on {project}",
   "23b9211673b42955": "Open worker thread",
   "10d07d9031414168": "Waiting for input",
