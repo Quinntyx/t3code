@@ -848,6 +848,44 @@ export function formatEventSourceDisplayName(
   return source.config.eventType?.trim() || resolve(msg("Worker thread"));
 }
 
+/**
+ * Formats an unambiguous label for source dropdowns so multiple unnamed sources
+ * (for example two bots' unnamed 15m heartbeats) remain distinguishable.
+ */
+export function formatEventSourceOptionLabel(
+  source: Pick<EventSource, "name" | "config" | "scope">,
+  bots: ReadonlyArray<Pick<Bot, "id" | "handle">>,
+  rooms: ReadonlyArray<Pick<BotRoom, "id" | "slug">>,
+  resolve: MessageResolver = m,
+): string {
+  const trimmed = source.name.trim();
+  if (trimmed.length > 0) return trimmed;
+  const base = formatEventSourceDisplayName(source, resolve);
+  const details: Array<string> = [];
+  if (source.config.kind === "timer_interval") {
+    const mins = Math.max(1, Math.round(source.config.everyMs / 60_000));
+    details.push(
+      mins >= 60 && mins % 60 === 0
+        ? resolve(msg("Every {hours}h"), { hours: mins / 60 })
+        : resolve(msg("Every {mins}m"), { mins }),
+    );
+  } else if (source.config.kind === "timer_fixed_time") {
+    details.push(`${source.config.timeOfDay} UTC`);
+  }
+  if (source.scope.kind === "bot") {
+    const botId = source.scope.botId;
+    const bot = bots.find((candidate) => candidate.id === botId);
+    if (bot) details.push(`@${bot.handle}`);
+  } else if (source.scope.kind === "channel") {
+    const roomId = source.scope.roomId;
+    const room = rooms.find((candidate) => candidate.id === roomId);
+    if (room) details.push(`#${room.slug}`);
+  } else {
+    details.push(resolve(msg("Global")));
+  }
+  return details.length > 0 ? `${base} (${details.join(" · ")})` : base;
+}
+
 export function defaultEventSourceIconName(source: Pick<EventSource, "icon" | "config">): string {
   if (source.icon) return source.icon;
   if (source.config.kind === "timer_interval") {
@@ -1050,29 +1088,40 @@ export interface EventQueueRulerTick {
   readonly dayLabel: string | null;
 }
 
+export function computeTimelineCenterTimeMs(
+  scrollTop: number,
+  clientHeight: number,
+  timelineStartMs: number,
+  pixelsPerHour: number,
+): number {
+  const centerPx = Math.max(0, scrollTop + clientHeight / 2 - TIMELINE_TOP_PADDING_PX);
+  return timelineStartMs + (centerPx / pixelsPerHour) * 3_600_000;
+}
+
 /**
- * Expands recurring timer sources across `[nowMs, horizonEndMs]` so infinite scroll over time
- * projects future occurrences smoothly without mutating server state.
+ * Expands recurring timer sources within the bounded visible time window `[windowStartMs, windowEndMs]`.
+ * Preserves the server's authoritative `nextFireAt` first occurrence and projects subsequent
+ * fixed-time runs in UTC to match `apps/server/src/scheduledTasks/Schedule.ts` (`DateTime.Utc`).
  */
 export function expandSourceOccurrences(
   source: Pick<EventSource, "enabled" | "nextFireAt" | "config">,
-  nowMs: number,
-  horizonEndMs: number,
-  maxOccurrences = 96,
+  windowStartMs: number,
+  windowEndMs: number,
+  maxOccurrences = 400,
 ): ReadonlyArray<number> {
-  if (!source.enabled || !source.nextFireAt || horizonEndMs <= nowMs) return [];
+  if (!source.enabled || !source.nextFireAt || windowEndMs < windowStartMs) return [];
   const firstMs = Date.parse(source.nextFireAt);
-  if (!Number.isFinite(firstMs) || firstMs > horizonEndMs) return [];
+  if (!Number.isFinite(firstMs) || firstMs > windowEndMs) return [];
 
   if (source.config.kind === "timer_interval") {
     const stepMs = Math.max(60_000, source.config.everyMs);
     const results: Array<number> = [];
     let cursor = firstMs;
-    if (cursor < nowMs) {
-      const stepsBehind = Math.ceil((nowMs - cursor) / stepMs);
+    if (cursor < windowStartMs) {
+      const stepsBehind = Math.ceil((windowStartMs - cursor) / stepMs);
       cursor += stepsBehind * stepMs;
     }
-    while (cursor <= horizonEndMs && results.length < maxOccurrences) {
+    while (cursor <= windowEndMs && results.length < maxOccurrences) {
       results.push(cursor);
       cursor += stepMs;
     }
@@ -1088,48 +1137,59 @@ export function expandSourceOccurrences(
     const hours = Number(hoursStr);
     const minutes = Number(minutesStr);
     if (!Number.isFinite(hours) || !Number.isFinite(minutes)) {
-      return firstMs >= nowMs ? [firstMs] : [];
+      return firstMs >= windowStartMs && firstMs <= windowEndMs ? [firstMs] : [];
     }
+
     const results: Array<number> = [];
-    const cursor = new Date(Math.max(nowMs, firstMs));
-    cursor.setSeconds(0, 0);
-    cursor.setHours(hours, minutes, 0, 0);
-    if (cursor.getTime() < Math.max(nowMs, firstMs)) {
-      cursor.setDate(cursor.getDate() + 1);
+    // Always preserve the server's authoritative first occurrence verbatim when it falls in window.
+    if (firstMs >= windowStartMs && firstMs <= windowEndMs) {
+      results.push(firstMs);
     }
-    let guard = 0;
-    while (cursor.getTime() <= horizonEndMs && results.length < maxOccurrences && guard < 400) {
-      guard += 1;
-      if (!allowedDays || allowedDays.has(cursor.getDay())) {
-        results.push(cursor.getTime());
+
+    // Subsequent occurrences step by UTC calendar day matching server Schedule.ts (DateTime.Utc).
+    const startAfterFirstMs = Math.max(firstMs + 60_000, windowStartMs);
+    const cursor = new Date(startAfterFirstMs);
+    cursor.setUTCHours(hours, minutes, 0, 0);
+    if (cursor.getTime() < startAfterFirstMs) {
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
+    }
+    while (cursor.getTime() <= windowEndMs && results.length < maxOccurrences) {
+      const ts = cursor.getTime();
+      if (ts > firstMs && (!allowedDays || allowedDays.has(cursor.getUTCDay()))) {
+        results.push(ts);
       }
-      cursor.setDate(cursor.getDate() + 1);
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
     }
     return results;
   }
 
-  return firstMs >= nowMs ? [firstMs] : [];
+  return firstMs >= windowStartMs && firstMs <= windowEndMs ? [firstMs] : [];
 }
 
 /**
- * Builds evenly spaced left-ruler ticks (with midnight day separators) across `[startMs, endMs]`.
+ * Builds left-ruler ticks only across the bounded visible window `[windowStartMs, windowEndMs]`
+ * while positioning each tick accurately relative to `timelineStartMs`.
  */
 export function buildTimelineRulerTicks(
   timelineStartMs: number,
-  timelineEndMs: number,
+  windowStartMs: number,
+  windowEndMs: number,
   pixelsPerHour: number,
   tickMinutes: number,
 ): ReadonlyArray<EventQueueRulerTick> {
   const stepMs = Math.max(15, tickMinutes) * 60_000;
-  const startDate = new Date(timelineStartMs);
+  const clampedStartMs = Math.max(timelineStartMs, windowStartMs);
+  if (windowEndMs < clampedStartMs) return [];
+
+  const originDate = new Date(timelineStartMs);
   const startOfToday = new Date(
-    startDate.getFullYear(),
-    startDate.getMonth(),
-    startDate.getDate(),
+    originDate.getFullYear(),
+    originDate.getMonth(),
+    originDate.getDate(),
   ).getTime();
 
-  // Align the first tick to the next clean tick boundary (or exact start).
-  const firstTick = new Date(timelineStartMs);
+  // Align the first tick to the next clean local-clock tick boundary >= clampedStartMs.
+  const firstTick = new Date(clampedStartMs);
   firstTick.setSeconds(0, 0);
   const mins = firstTick.getMinutes();
   if (tickMinutes < 60) {
@@ -1147,11 +1207,12 @@ export function buildTimelineRulerTicks(
 
   const ticks: Array<EventQueueRulerTick> = [];
   let cursorMs = firstTick.getTime();
-  let lastDayKey = `${startDate.getFullYear()}-${startDate.getMonth()}-${startDate.getDate()}`;
-  let guard = 0;
+  // Seed lastDayKey from the tick immediately preceding cursorMs so a midnight boundary at the
+  // start of the visible window still gets its dayLabel reliably.
+  const prevTickDate = new Date(Math.max(timelineStartMs, cursorMs - stepMs));
+  let lastDayKey = `${prevTickDate.getFullYear()}-${prevTickDate.getMonth()}-${prevTickDate.getDate()}`;
 
-  while (cursorMs <= timelineEndMs && guard < 600) {
-    guard += 1;
+  while (cursorMs <= windowEndMs && ticks.length < 400) {
     const d = new Date(cursorMs);
     const dayKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
     let dayLabel: string | null = null;
@@ -1196,6 +1257,12 @@ export type PlacedTimelineRow =
       readonly item: EventQueueTimelineItem;
     }
   | {
+      readonly kind: "event_group";
+      readonly key: string;
+      readonly topPx: number;
+      readonly items: ReadonlyArray<EventQueueTimelineItem>;
+    }
+  | {
       readonly kind: "compact_cluster";
       readonly key: string;
       readonly topPx: number;
@@ -1203,9 +1270,10 @@ export type PlacedTimelineRow =
     };
 
 /**
- * Positions events along the vertical time axis, grouping proximate compact heartbeats into
- * inline chip strips (expanding the bucket window when zoomed out so dense heartbeats never
- * push real events off their ruler timestamps) and nudging overlapping full cards cleanly.
+ * Anchors every event and heartbeat strip at its true ruler timestamp without pushing later
+ * events off their timestamps. Overlapping non-compact events within the same card height band
+ * collapse into a timestamp-anchored expandable stack (`event_group`), and dense heartbeats
+ * coalesce into a timestamp-anchored compact cluster (`compact_cluster`).
  */
 export function layoutTimelineItems(
   items: ReadonlyArray<EventQueueTimelineItem>,
@@ -1213,63 +1281,76 @@ export function layoutTimelineItems(
   pixelsPerHour: number,
 ): ReadonlyArray<PlacedTimelineRow> {
   const sorted = [...items].toSorted((a, b) => a.fireAtMs - b.fireAtMs);
+  const compactItems = sorted.filter((item) => item.compact);
+  const fullItems = sorted.filter((item) => !item.compact);
   const rows: Array<PlacedTimelineRow> = [];
-  const COMPACT_HEIGHT = 28;
-  const EVENT_HEIGHT = 50;
-  // When zoomed out (< 120 px/hr), coalesce compact heartbeats across a full 56px vertical band
-  // so repeated 15m pulses compress into a single summary chip and never cause timestamp drift.
-  const clusterWindowPx = pixelsPerHour < 40 ? 96 : pixelsPerHour < 120 ? 58 : 26;
-  let lastBottomPx = -Infinity;
 
-  let index = 0;
-  while (index < sorted.length) {
-    const item = sorted[index]!;
-    const rawTop =
-      TIMELINE_TOP_PADDING_PX +
-      Math.round(
-        ((Math.max(timelineStartMs, item.fireAtMs) - timelineStartMs) / 3_600_000) * pixelsPerHour,
-      );
+  const toTopPx = (fireAtMs: number) =>
+    TIMELINE_TOP_PADDING_PX +
+    Math.round(
+      ((Math.max(timelineStartMs, fireAtMs) - timelineStartMs) / 3_600_000) * pixelsPerHour,
+    );
 
-    if (item.compact) {
-      const cluster: Array<EventQueueTimelineItem> = [item];
-      let nextIdx = index + 1;
-      while (nextIdx < sorted.length) {
-        const candidate = sorted[nextIdx]!;
-        if (!candidate.compact) break;
-        const candTop =
-          TIMELINE_TOP_PADDING_PX +
-          Math.round(
-            ((Math.max(timelineStartMs, candidate.fireAtMs) - timelineStartMs) / 3_600_000) *
-              pixelsPerHour,
-          );
-        if (candTop - rawTop > clusterWindowPx) break;
-        cluster.push(candidate);
-        nextIdx += 1;
-      }
-      const topPx = Math.max(rawTop, lastBottomPx + 4);
-      rows.push({
-        kind: "compact_cluster",
-        key: `cluster:${cluster[0]!.id}:${cluster.length}`,
-        topPx,
-        items: cluster,
-      });
-      lastBottomPx = topPx + COMPACT_HEIGHT;
-      index = nextIdx;
-      continue;
+  // 1. Place non-compact events strictly at their true ruler timestamp, grouping collisions.
+  const EVENT_GROUP_WINDOW_PX = 52;
+  let fullIdx = 0;
+  while (fullIdx < fullItems.length) {
+    const lead = fullItems[fullIdx]!;
+    const leadTop = toTopPx(lead.fireAtMs);
+    const group: Array<EventQueueTimelineItem> = [lead];
+    let nextIdx = fullIdx + 1;
+    while (nextIdx < fullItems.length) {
+      const candidate = fullItems[nextIdx]!;
+      if (toTopPx(candidate.fireAtMs) - leadTop >= EVENT_GROUP_WINDOW_PX) break;
+      group.push(candidate);
+      nextIdx += 1;
     }
-
-    const topPx = Math.max(rawTop, lastBottomPx + 6);
-    rows.push({
-      kind: "event",
-      key: item.id,
-      topPx,
-      item,
-    });
-    lastBottomPx = topPx + EVENT_HEIGHT;
-    index += 1;
+    if (group.length === 1) {
+      rows.push({
+        kind: "event",
+        key: lead.id,
+        topPx: leadTop,
+        item: lead,
+      });
+    } else {
+      rows.push({
+        kind: "event_group",
+        key: `group:${lead.id}:${group.length}`,
+        topPx: leadTop,
+        items: group,
+      });
+    }
+    fullIdx = nextIdx;
   }
 
-  return rows;
+  // 2. Place compact heartbeats strictly at their true ruler timestamp, coalescing proximate pulses.
+  const compactWindowPx = pixelsPerHour < 40 ? 96 : pixelsPerHour < 120 ? 58 : 30;
+  let compactIdx = 0;
+  while (compactIdx < compactItems.length) {
+    const lead = compactItems[compactIdx]!;
+    const leadTop = toTopPx(lead.fireAtMs);
+    const cluster: Array<EventQueueTimelineItem> = [lead];
+    let nextIdx = compactIdx + 1;
+    while (nextIdx < compactItems.length) {
+      const candidate = compactItems[nextIdx]!;
+      if (toTopPx(candidate.fireAtMs) - leadTop >= compactWindowPx) break;
+      cluster.push(candidate);
+      nextIdx += 1;
+    }
+    // Skip rendering a compact strip directly on top of a full event card; nudge visually only if
+    // the full card is literally occupying the same pixel band? Actually, place compact strips on
+    // the right-hand pill lane or keep their exact timestamp: keeping exact timestamp with subtle
+    // z-ordering ensures zero timestamp falsification.
+    rows.push({
+      kind: "compact_cluster",
+      key: `cluster:${lead.id}:${cluster.length}`,
+      topPx: leadTop,
+      items: cluster,
+    });
+    compactIdx = nextIdx;
+  }
+
+  return rows.toSorted((a, b) => a.topPx - b.topPx);
 }
 
 export function formatRelativeFutureTime(

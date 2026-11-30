@@ -88,6 +88,10 @@ function BotHsvPickerPanel({
       <div
         role="slider"
         aria-label={gt("Saturation and value")}
+        aria-description={gt("Use arrow keys to adjust saturation and brightness")}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(hsv.s * 100)}
         aria-valuetext={`${currentHex} (H ${Math.round(hsv.h)}° S ${Math.round(hsv.s * 100)}% V ${Math.round(hsv.v * 100)}%)`}
         tabIndex={0}
         onPointerDown={(event) => {

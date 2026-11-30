@@ -45,6 +45,8 @@ import {
   botAccentInlineStyles,
   defaultEventPatternForSource,
   formatAutoListenerName,
+  formatEventSourceDisplayName,
+  formatEventSourceOptionLabel,
   unwrapBotCommandResult,
 } from "./bots.logic";
 
@@ -390,11 +392,11 @@ function ChannelListenersEditor(props: {
   const defaultPattern = defaultEventPatternForSource(selectedSource);
   const pattern = eventTypePattern.trim() || defaultPattern;
 
-  const sourceName = (listener: EventListener) =>
-    listener.sourceId === null
-      ? gt("Any source")
-      : (sources.find((source) => source.id === listener.sourceId)?.name ??
-        gt("Deleted event source"));
+  const sourceName = (listener: EventListener) => {
+    if (listener.sourceId === null) return gt("Any source");
+    const matched = sources.find((source) => source.id === listener.sourceId);
+    return matched ? formatEventSourceDisplayName(matched, m) : gt("Deleted event source");
+  };
 
   const addListener = async () => {
     if (!selectedSource) return;
@@ -407,7 +409,10 @@ function ChannelListenersEditor(props: {
         ]
       : [];
     const input: EventListenerUpsertInput = {
-      name: formatAutoListenerName(selectedSource.name, `#${room.slug}`),
+      name: formatAutoListenerName(
+        formatEventSourceDisplayName(selectedSource, m),
+        `#${room.slug}`,
+      ),
       owner: { kind: "room", roomId: room.id },
       scope: selectedSource.scope,
       sourceId: selectedSource.id,
@@ -471,12 +476,16 @@ function ChannelListenersEditor(props: {
                     }}
                   >
                     <SelectTrigger>
-                      <SelectValue>{selectedSource?.name ?? gt("Select a source")}</SelectValue>
+                      <SelectValue>
+                        {selectedSource
+                          ? formatEventSourceOptionLabel(selectedSource, [], [room], m)
+                          : gt("Select a source")}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectPopup>
                       {eligibleSources.map((source) => (
                         <SelectItem key={source.id} value={source.id}>
-                          {source.name}
+                          {formatEventSourceOptionLabel(source, [], [room], m)}
                         </SelectItem>
                       ))}
                     </SelectPopup>

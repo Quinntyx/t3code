@@ -70,6 +70,8 @@ import {
   defaultEventPatternForSource,
   formatAutoListenerName,
   formatBotThoughtBubble,
+  formatEventSourceDisplayName,
+  formatEventSourceOptionLabel,
   formatListenerActionLabel,
   formatProjectActivitySummary,
   reorderFallbackModels,
@@ -1281,12 +1283,16 @@ function ListenersTab(props: {
                   }}
                 >
                   <SelectTrigger>
-                    <SelectValue>{selectedSource?.name ?? gt("Pick an event source")}</SelectValue>
+                    <SelectValue>
+                      {selectedSource
+                        ? formatEventSourceOptionLabel(selectedSource, [bot], rooms, m)
+                        : gt("Pick an event source")}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectPopup>
                     {eligibleSources.map((source) => (
                       <SelectItem key={source.id} value={source.id}>
-                        {source.name}
+                        {formatEventSourceOptionLabel(source, [bot], rooms, m)}
                       </SelectItem>
                     ))}
                   </SelectPopup>
@@ -1413,7 +1419,10 @@ function ListenersTab(props: {
                       : [];
                     void props
                       .onUpsert({
-                        name: formatAutoListenerName(selectedSource.name, bot.handle),
+                        name: formatAutoListenerName(
+                          formatEventSourceDisplayName(selectedSource, m),
+                          bot.handle,
+                        ),
                         owner: { kind: "bot", botId: bot.id },
                         scope: selectedSource.scope,
                         sourceId: selectedSource.id,

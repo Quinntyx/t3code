@@ -21,6 +21,7 @@ import {
   botMentionMarkdownExtensions,
   buildTimelineRulerTicks,
   computePopoverPosition,
+  computeTimelineCenterTimeMs,
   defaultEventPatternForSource,
   deriveBotInlineStatus,
   detectActiveMentionQuery,
@@ -31,6 +32,7 @@ import {
   formatBotThoughtBubble,
   formatContextReleaseCountdown,
   formatEventSourceDisplayName,
+  formatEventSourceOptionLabel,
   formatProjectActivitySummary,
   formatRelativeFutureTime,
   formatThinkingIndicatorLabel,
@@ -46,6 +48,7 @@ import {
   selectNextMissingTraceMessageIds,
   sortEventQueueTimeline,
   summarizeEventContent,
+  TIMELINE_TOP_PADDING_PX,
   type EventQueueTimelineItem,
 } from "./bots.logic";
 
@@ -594,33 +597,92 @@ describe("bots.logic", () => {
         .map((i) => i.id),
     ).toEqual(["far"]);
 
-    // Infinite-scroll timeline expansion, ruler ticks, and non-overlapping layout
-    const expanded = expandSourceOccurrences(
+    // Bounded visible window expansion at day 10 (no 96-occurrence or 600-tick truncation)
+    const day10Start = nowMs + 10 * 24 * 3_600_000;
+    const day10WindowEnd = day10Start + 6 * 3_600_000;
+    const expandedDay10 = expandSourceOccurrences(
       {
         enabled: true,
         nextFireAt: new Date(nowMs + 15 * 60_000).toISOString(),
         config: { kind: "timer_interval", everyMs: 15 * 60_000, eventType: "timer.heartbeat" },
       },
-      nowMs,
-      nowMs + 60 * 60_000,
+      day10Start,
+      day10WindowEnd,
     );
-    expect(expanded).toHaveLength(4);
+    expect(expandedDay10).toHaveLength(25);
+    expect(expandedDay10[0]).toBe(day10Start);
 
-    const ticks = buildTimelineRulerTicks(nowMs, nowMs + 26 * 3_600_000, 140, 60);
+    // Fixed-time UTC projection matches server Schedule.ts regardless of local TZ
+    const fixedFirst = "2026-11-30T03:00:00.000Z";
+    const fixedWindowEnd = Date.parse("2026-12-03T04:00:00.000Z");
+    const fixedRuns = expandSourceOccurrences(
+      {
+        enabled: true,
+        nextFireAt: fixedFirst,
+        config: {
+          kind: "timer_fixed_time",
+          timeOfDay: "03:00",
+          weekdays: [1, 3], // Mon & Wed UTC
+          eventType: "security.audit",
+        },
+      },
+      nowMs,
+      fixedWindowEnd,
+    );
+    expect(fixedRuns.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-11-30T03:00:00.000Z", // Mon
+      "2026-12-02T03:00:00.000Z", // Wed
+    ]);
+
+    const ticks = buildTimelineRulerTicks(nowMs, nowMs, nowMs + 26 * 3_600_000, 180, 60);
     expect(ticks.length).toBeGreaterThan(24);
     expect(ticks.some((tick) => tick.dayLabel !== null)).toBe(true);
+    const day10Ticks = buildTimelineRulerTicks(nowMs, day10Start, day10WindowEnd, 440, 15);
+    expect(day10Ticks.length).toBeGreaterThanOrEqual(24);
 
-    const placed = layoutTimelineItems(items, nowMs, 140);
+    // Shared center-time anchor math accounts for TIMELINE_TOP_PADDING_PX
+    expect(computeTimelineCenterTimeMs(0, 2 * TIMELINE_TOP_PADDING_PX, nowMs, 180)).toBe(nowMs);
+    expect(computeTimelineCenterTimeMs(180, 2 * TIMELINE_TOP_PADDING_PX, nowMs, 180)).toBe(
+      nowMs + 3_600_000,
+    );
+
+    // 10 simultaneous non-compact events stay anchored at their exact timestamp without vertical drift
+    const simultaneous = Array.from({ length: 10 }, (_, idx) => ({
+      ...items[2]!,
+      id: `sim:${idx}`,
+      fireAtMs: nowMs + 2 * 3_600_000,
+      fireAtIso: new Date(nowMs + 2 * 3_600_000).toISOString(),
+    }));
+    const placedSim = layoutTimelineItems(simultaneous, nowMs, 64);
+    expect(placedSim).toHaveLength(1);
+    expect(placedSim[0]!.kind).toBe("event_group");
+    expect(placedSim[0]!.topPx).toBe(TIMELINE_TOP_PADDING_PX + 128);
+    if (placedSim[0]!.kind === "event_group") {
+      expect(placedSim[0]!.items).toHaveLength(10);
+    }
+
+    const placed = layoutTimelineItems(items, nowMs, 180);
     expect(placed.some((row) => row.kind === "compact_cluster")).toBe(true);
     expect(placed.filter((row) => row.kind === "event")).toHaveLength(2);
 
-    // Unnamed source display name fallback
+    // Unnamed source display name & distinguishable dropdown option labels
     expect(
       formatEventSourceDisplayName({
         name: "",
         config: { kind: "timer_interval", everyMs: 900_000, eventType: "timer.heartbeat" },
       }),
     ).toBe("timer.heartbeat");
+    expect(
+      formatEventSourceOptionLabel(
+        {
+          name: "",
+          scope: { kind: "bot", botId: BotId.make("bot:1") },
+          config: { kind: "timer_interval", everyMs: 900_000, eventType: "timer.heartbeat" },
+        },
+        [{ id: BotId.make("bot:1"), handle: "ops" }],
+        [],
+      ),
+    ).toBe("timer.heartbeat (Every 15m · @ops)");
 
     // Content summary & custom hex colors & project activity summaries ("Working on", never "Active on")
     expect(

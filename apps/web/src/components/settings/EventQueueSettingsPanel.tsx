@@ -32,6 +32,7 @@ import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
   buildTimelineRulerTicks,
+  computeTimelineCenterTimeMs,
   defaultEventSourceIconName,
   EVENT_QUEUE_ZOOM_LEVELS,
   type EventQueueTimelineItem,
@@ -148,11 +149,18 @@ export function EventQueueSettingsPanel(target: {
   const [filterInput, setFilterInput] = useState("");
   const [filterMenuOpen, setFilterMenuOpen] = useState(false);
   const [selectedItem, setSelectedItem] = useState<EventQueueTimelineItem | null>(null);
+  const [selectedGroup, setSelectedGroup] = useState<ReadonlyArray<EventQueueTimelineItem> | null>(
+    null,
+  );
   const [automationsOpen, setAutomationsOpen] = useState(target.taskId !== undefined);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
 
   const [zoomId, setZoomId] = useState<EventQueueZoomId>("1h");
   const [horizonHours, setHorizonHours] = useState<number>(48);
+  const [viewportBand, setViewportBand] = useState<{
+    readonly scrollTopPx: number;
+    readonly heightPx: number;
+  }>({ scrollTopPx: 0, heightPx: 900 });
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const pendingAnchorMsRef = useRef<number | null>(null);
 
@@ -165,17 +173,36 @@ export function EventQueueSettingsPanel(target: {
   const timelineStartMs = nowMs;
   const timelineEndMs = timelineStartMs + effectiveHorizonHours * 3_600_000;
 
+  // Bounded visible time window (with +/- 1200px overscan) so infinite scroll stays fast and
+  // never truncates occurrences or ruler ticks even days or weeks ahead.
+  const OVERSCAN_PX = 1200;
+  const windowStartPx = Math.max(
+    0,
+    viewportBand.scrollTopPx - OVERSCAN_PX - TIMELINE_TOP_PADDING_PX,
+  );
+  const windowEndPx = Math.max(
+    viewportBand.heightPx + OVERSCAN_PX,
+    viewportBand.scrollTopPx + viewportBand.heightPx + OVERSCAN_PX - TIMELINE_TOP_PADDING_PX,
+  );
+  const windowStartMs =
+    timelineStartMs + Math.floor((windowStartPx / zoom.pixelsPerHour) * 3_600_000);
+  const windowEndMs = Math.min(
+    timelineEndMs,
+    timelineStartMs + Math.ceil((windowEndPx / zoom.pixelsPerHour) * 3_600_000),
+  );
+
   const isAutomationsDialogOpen = automationsOpen || target.taskId !== undefined;
 
   const changeZoomTo = (nextId: EventQueueZoomId) => {
     if (nextId === zoomId) return;
     const scroller = scrollContainerRef.current;
     if (scroller) {
-      const centerPx = Math.max(
-        0,
-        scroller.scrollTop + scroller.clientHeight / 2 - TIMELINE_TOP_PADDING_PX,
+      pendingAnchorMsRef.current = computeTimelineCenterTimeMs(
+        scroller.scrollTop,
+        scroller.clientHeight,
+        timelineStartMs,
+        zoom.pixelsPerHour,
       );
-      pendingAnchorMsRef.current = timelineStartMs + (centerPx / zoom.pixelsPerHour) * 3_600_000;
     }
     setZoomId(nextId);
   };
@@ -195,7 +222,14 @@ export function EventQueueSettingsPanel(target: {
     if (!scroller) return;
     const anchorPx =
       TIMELINE_TOP_PADDING_PX + ((anchorMs - timelineStartMs) / 3_600_000) * zoom.pixelsPerHour;
-    scroller.scrollTop = Math.max(0, Math.round(anchorPx - scroller.clientHeight / 2));
+    const nextScrollTop = Math.max(0, Math.round(anchorPx - scroller.clientHeight / 2));
+    scroller.scrollTop = nextScrollTop;
+    const bandTop = Math.floor(nextScrollTop / 240) * 240;
+    setViewportBand((prev) =>
+      prev.scrollTopPx === bandTop && prev.heightPx === (scroller.clientHeight || prev.heightPx)
+        ? prev
+        : { scrollTopPx: bandTop, heightPx: scroller.clientHeight || prev.heightPx },
+    );
   }, [zoom.pixelsPerHour, timelineStartMs]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- attaches a non-passive DOM wheel listener for Ctrl/Cmd + wheel timeline zoom
@@ -205,34 +239,28 @@ export function EventQueueSettingsPanel(target: {
     const handleWheel = (event: WheelEvent) => {
       if (!event.ctrlKey && !event.metaKey) return;
       event.preventDefault();
-      if (event.deltaY < 0) {
-        setZoomId((current) => {
-          const idx = EVENT_QUEUE_ZOOM_LEVELS.findIndex((level) => level.id === current);
-          const next = EVENT_QUEUE_ZOOM_LEVELS[Math.max(0, idx - 1)];
-          if (next && next.id !== current) {
-            const centerPx = scroller.scrollTop + scroller.clientHeight / 2;
-            const curZoom = EVENT_QUEUE_ZOOM_LEVELS[Math.max(0, idx)]!;
-            pendingAnchorMsRef.current =
-              timelineStartMs + (centerPx / curZoom.pixelsPerHour) * 3_600_000;
-            return next.id;
-          }
-          return current;
-        });
-      } else if (event.deltaY > 0) {
-        setZoomId((current) => {
-          const idx = EVENT_QUEUE_ZOOM_LEVELS.findIndex((level) => level.id === current);
-          const next =
-            EVENT_QUEUE_ZOOM_LEVELS[Math.min(EVENT_QUEUE_ZOOM_LEVELS.length - 1, idx + 1)];
-          if (next && next.id !== current) {
-            const centerPx = scroller.scrollTop + scroller.clientHeight / 2;
-            const curZoom = EVENT_QUEUE_ZOOM_LEVELS[Math.max(0, idx)]!;
-            pendingAnchorMsRef.current =
-              timelineStartMs + (centerPx / curZoom.pixelsPerHour) * 3_600_000;
-            return next.id;
-          }
-          return current;
-        });
-      }
+      if (event.deltaY === 0) return;
+      const step = event.deltaY < 0 ? -1 : 1;
+      setZoomId((current) => {
+        const idx = EVENT_QUEUE_ZOOM_LEVELS.findIndex((level) => level.id === current);
+        const clampedIdx = Math.max(0, idx);
+        const nextIdx = Math.max(
+          0,
+          Math.min(EVENT_QUEUE_ZOOM_LEVELS.length - 1, clampedIdx + step),
+        );
+        const next = EVENT_QUEUE_ZOOM_LEVELS[nextIdx];
+        if (next && next.id !== current) {
+          const curZoom = EVENT_QUEUE_ZOOM_LEVELS[clampedIdx]!;
+          pendingAnchorMsRef.current = computeTimelineCenterTimeMs(
+            scroller.scrollTop,
+            scroller.clientHeight,
+            timelineStartMs,
+            curZoom.pixelsPerHour,
+          );
+          return next.id;
+        }
+        return current;
+      });
     };
     scroller.addEventListener("wheel", handleWheel, { passive: false });
     return () => scroller.removeEventListener("wheel", handleWheel);
@@ -303,7 +331,9 @@ export function EventQueueSettingsPanel(target: {
 
   for (const evt of upcomingEvents) {
     const fireAtMs = Date.parse(evt.deliverAt);
-    if (!Number.isFinite(fireAtMs) || fireAtMs > timelineEndMs) continue;
+    if (!Number.isFinite(fireAtMs)) continue;
+    const clampedMs = Math.max(timelineStartMs, fireAtMs);
+    if (clampedMs < windowStartMs || clampedMs > windowEndMs) continue;
     const source = evt.sourceId ? (sourcesById.get(evt.sourceId) ?? null) : null;
     const sourceLabel = source?.name.trim() ? source.name.trim() : null;
     const isHeartbeat = isHeartbeatEventType(evt.eventType, sourceLabel ?? undefined);
@@ -350,10 +380,11 @@ export function EventQueueSettingsPanel(target: {
     });
   }
 
-  // Expand recurring timer sources across the currently loaded scroll horizon.
+  // Expand recurring timer sources within the bounded visible time window so scrolling weeks ahead
+  // never hits a fixed occurrence cutoff.
   for (const source of sources) {
     if (!source.enabled || !source.nextFireAt) continue;
-    const occurrences = expandSourceOccurrences(source, timelineStartMs, timelineEndMs, 96);
+    const occurrences = expandSourceOccurrences(source, windowStartMs, windowEndMs);
     if (occurrences.length === 0) continue;
     const eventType =
       source.config.kind === "timer_interval" || source.config.kind === "timer_fixed_time"
@@ -406,7 +437,9 @@ export function EventQueueSettingsPanel(target: {
   for (const task of scheduledTasks) {
     if (!task.enabled || !task.nextRunAt) continue;
     const fireAtMs = Date.parse(task.nextRunAt);
-    if (!Number.isFinite(fireAtMs) || fireAtMs > timelineEndMs) continue;
+    if (!Number.isFinite(fireAtMs)) continue;
+    const clampedMs = Math.max(timelineStartMs, fireAtMs);
+    if (clampedMs < windowStartMs || clampedMs > windowEndMs) continue;
     const scopeKind = task.threadId ? "thread" : "global";
     const scopeInfo = resolveScopeDisplay(scopeKind, task.threadId);
     rawItems.push({
@@ -435,17 +468,15 @@ export function EventQueueSettingsPanel(target: {
   const filteredItems = rawItems.filter((item) => matchesEventQueueFilterDsl(item, parsedFilters));
   const rulerTicks = buildTimelineRulerTicks(
     timelineStartMs,
-    timelineEndMs,
+    windowStartMs,
+    windowEndMs,
     zoom.pixelsPerHour,
     zoom.tickMinutes,
   );
   const placedRows = layoutTimelineItems(filteredItems, timelineStartMs, zoom.pixelsPerHour);
-  const lastPlacedBottom =
-    placedRows.length > 0 ? placedRows[placedRows.length - 1]!.topPx + 96 : 0;
   const totalCanvasHeight = Math.max(
     640,
-    Math.round(effectiveHorizonHours * zoom.pixelsPerHour) + 80,
-    lastPlacedBottom,
+    TIMELINE_TOP_PADDING_PX + Math.round(effectiveHorizonHours * zoom.pixelsPerHour) + 80,
   );
 
   const addFilterToken = (token: string) => {
@@ -491,6 +522,13 @@ export function EventQueueSettingsPanel(target: {
   const handleTimelineScroll = () => {
     const scroller = scrollContainerRef.current;
     if (!scroller) return;
+    const bandTop = Math.floor(scroller.scrollTop / 240) * 240;
+    const nextHeight = scroller.clientHeight || 900;
+    setViewportBand((prev) =>
+      prev.scrollTopPx === bandTop && prev.heightPx === nextHeight
+        ? prev
+        : { scrollTopPx: bandTop, heightPx: nextHeight },
+    );
     const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
     if (distanceFromBottom < 720 && effectiveHorizonHours < MAX_HORIZON_HOURS) {
       setHorizonHours(Math.min(MAX_HORIZON_HOURS, effectiveHorizonHours + zoom.extendHours));
@@ -897,7 +935,8 @@ export function EventQueueSettingsPanel(target: {
                 );
               }
 
-              const item = row.item;
+              const item = row.kind === "event_group" ? row.items[0]! : row.item;
+              const groupExtraCount = row.kind === "event_group" ? row.items.length - 1 : 0;
               const relative = formatRelativeFutureTime(item.fireAtMs, nowMs, m);
               const exactClock = new Date(item.fireAtMs).toLocaleTimeString(undefined, {
                 hour: "2-digit",
@@ -908,7 +947,10 @@ export function EventQueueSettingsPanel(target: {
                 <div
                   key={row.key}
                   style={{ top: row.topPx }}
-                  className="absolute inset-x-3 z-10 flex items-center gap-2.5 rounded-xl border border-border/70 bg-card/95 px-3 py-2 shadow-2xs backdrop-blur-xs transition-colors hover:border-foreground/25 hover:bg-accent/35"
+                  className={cn(
+                    "absolute inset-x-3 z-20 flex items-center gap-2.5 rounded-xl border border-border/70 bg-card/95 px-3 py-2 shadow-2xs backdrop-blur-xs transition-colors hover:border-foreground/25 hover:bg-accent/35",
+                    groupExtraCount > 0 && "ring-1 ring-border/70",
+                  )}
                 >
                   <button
                     type="button"
@@ -935,6 +977,17 @@ export function EventQueueSettingsPanel(target: {
                       </div>
                     </div>
                   </button>
+
+                  {row.kind === "event_group" ? (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => setSelectedGroup(row.items)}
+                    >
+                      {gt("+{count} more", { count: groupExtraCount })}
+                    </Button>
+                  ) : null}
 
                   <UrgencyIcon urgency={item.urgency} />
 
@@ -996,6 +1049,16 @@ export function EventQueueSettingsPanel(target: {
         open={isAutomationsDialogOpen}
         onOpenChange={(open) => {
           setAutomationsOpen(open);
+          if (!open && target.taskId !== undefined) {
+            void navigate({
+              to: "/settings/scheduled-tasks",
+              search: (prev) => {
+                const { taskId: _removed, ...rest } = prev;
+                return rest;
+              },
+              replace: true,
+            });
+          }
         }}
       >
         <DialogPopup className="max-w-3xl">
@@ -1014,6 +1077,74 @@ export function EventQueueSettingsPanel(target: {
               />
             </div>
           </DialogPanel>
+        </DialogPopup>
+      </Dialog>
+
+      {/* Timestamp-Anchored Stack Picker Dialog for Overlapping Events */}
+      <Dialog
+        open={selectedGroup !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelectedGroup(null);
+        }}
+      >
+        <DialogPopup className="max-w-md">
+          {selectedGroup ? (
+            <>
+              <DialogHeader>
+                <DialogTitle>
+                  {gt("{count} events near {time}", {
+                    count: selectedGroup.length,
+                    time: new Date(selectedGroup[0]!.fireAtMs).toLocaleTimeString(undefined, {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    }),
+                  })}
+                </DialogTitle>
+              </DialogHeader>
+              <DialogPanel>
+                <ul className="max-h-[60vh] space-y-1.5 overflow-y-auto">
+                  {selectedGroup.map((item) => (
+                    <li key={item.id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedGroup(null);
+                          setSelectedItem(item);
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl border border-border/70 bg-card/80 px-3 py-2 text-left transition-colors hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="flex size-6 shrink-0 items-center justify-center rounded-md border border-border/60 bg-muted/60"
+                        >
+                          <QueueEventIcon iconName={item.iconName} />
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-xs font-medium text-foreground">
+                            {item.contentSummary}
+                          </p>
+                          <p className="truncate text-3xs text-muted-foreground">
+                            {new Date(item.fireAtMs).toLocaleTimeString(undefined, {
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
+                            {" · "}
+                            {item.scopeLabel}
+                          </p>
+                        </div>
+                        <UrgencyIcon urgency={item.urgency} />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </DialogPanel>
+              <DialogFooter>
+                <Button type="button" size="sm" onClick={() => setSelectedGroup(null)}>
+                  <T>Close</T>
+                </Button>
+              </DialogFooter>
+            </>
+          ) : null}
         </DialogPopup>
       </Dialog>
 

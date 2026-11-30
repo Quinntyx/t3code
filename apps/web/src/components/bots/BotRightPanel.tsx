@@ -33,6 +33,7 @@ import {
   botAccentInlineStyles,
   type BotProfileAnchor,
   deriveBotInlineStatus,
+  formatEventSourceDisplayName,
   formatListenerActionLabel,
   formatProjectActivitySummary,
   resolveBotPresenceStatus,
@@ -367,10 +368,13 @@ function ChannelPanel(props: {
                     ) : null}
                   </span>
                   <span className="block truncate text-2xs text-muted-foreground">
-                    {listener.sourceId === null
-                      ? listener.eventTypePattern
-                      : (sources.find((source) => source.id === listener.sourceId)?.name ??
-                        listener.eventTypePattern)}
+                    {(() => {
+                      if (listener.sourceId === null) return listener.eventTypePattern;
+                      const matched = sources.find((source) => source.id === listener.sourceId);
+                      return matched
+                        ? formatEventSourceDisplayName(matched, m)
+                        : listener.eventTypePattern;
+                    })()}
                     {" · "}
                     {formatListenerActionLabel(listener.action, m)}
                   </span>
