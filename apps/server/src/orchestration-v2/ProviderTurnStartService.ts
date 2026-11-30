@@ -9,6 +9,7 @@ import {
   withMessageSenderNote,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
+  type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
@@ -21,6 +22,7 @@ import {
   RunAttemptId,
   NodeId,
   ThreadId,
+  type MessageId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -248,6 +250,50 @@ const startFailureMessage = (error: Error): string => {
         : error.message)
   );
 };
+
+const RECENT_HUMAN_MESSAGE_LIMIT = 5;
+const RECENT_HUMAN_MESSAGE_CHARS = 600;
+const RECENT_HUMAN_MESSAGES_TOTAL_CHARS = 3_000;
+
+const truncateForRecap = (text: string, max: number): string => {
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max - 1);
+  const last = cut.charCodeAt(cut.length - 1);
+  // Never split a surrogate pair into a lone code unit.
+  return `${last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut}…`;
+};
+
+/**
+ * A silent compaction can drop the thread from the agent's own history. The newest human
+ * words ride with the first prompt after it, so the agent still knows what it is working on.
+ */
+function recentHumanMessagesBefore(
+  messages: ReadonlyArray<OrchestrationV2ConversationMessage>,
+  currentMessageId: MessageId,
+): ReadonlyArray<string> {
+  const currentIndex = messages.findIndex((candidate) => candidate.id === currentMessageId);
+  const prior = currentIndex === -1 ? messages : messages.slice(0, currentIndex);
+  const recent = prior
+    .filter(
+      (candidate) =>
+        candidate.role === "user" &&
+        candidate.createdBy === "user" &&
+        candidate.delegatedCompletion === undefined &&
+        candidate.notification === undefined &&
+        candidate.text.trim().length > 0,
+    )
+    .slice(-RECENT_HUMAN_MESSAGE_LIMIT)
+    .map((candidate) => truncateForRecap(candidate.text.trim(), RECENT_HUMAN_MESSAGE_CHARS));
+  const kept: Array<string> = [];
+  let total = 0;
+  // Newest first, so a budget cut only ever drops the oldest message.
+  for (const text of recent.toReversed()) {
+    if (total + text.length > RECENT_HUMAN_MESSAGES_TOTAL_CHARS) break;
+    total += text.length;
+    kept.unshift(text);
+  }
+  return kept;
+}
 
 export interface ProviderTurnStartServiceV2Shape {
   readonly start: (input: {
@@ -2236,6 +2282,7 @@ export const layer: Layer.Layer<
       const deliverySession = carriesPendingContext
         ? makeDeliverySession(session, startWithHandoffs)
         : session;
+      const recentHumanMessages = recentHumanMessagesBefore(projection.messages, message.id);
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
@@ -2262,6 +2309,7 @@ export const layer: Layer.Layer<
               .filter((turn) => turn.providerThreadId === providerThread.id)
               .map((turn) => turn.ordinal),
           ) + 1,
+        ...(recentHumanMessages.length === 0 ? {} : { recentHumanMessages }),
         resume: manualResume && unsentResumeMessage === undefined,
         nativeThreadHasTurns:
           nativeInputRunIds.size > 0 ||

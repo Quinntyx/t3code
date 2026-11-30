@@ -371,11 +371,14 @@ export function acpPerTurnPromptUsage(
   };
 }
 
-interface AcpPromptOutcomeFailure {
-  readonly failure: OrchestrationV2ProviderFailure;
-  readonly threadDisposition: "reusable" | "broken";
+interface AcpPromptOutcome {
+  /** A failure the clean stop hid; absent when the turn only compacted. */
+  readonly failure?: OrchestrationV2ProviderFailure;
+  readonly threadDisposition?: "reusable" | "broken";
   /** The native session can carry on: the turn resends this prompt once before failing. */
   readonly resumeWith?: string;
+  /** The agent compacted without an ACP notification; the next prompt resends T3's notes. */
+  readonly compactedId?: string;
 }
 
 export interface AcpAdapterV2Flavor {
@@ -399,7 +402,7 @@ export interface AcpAdapterV2Flavor {
     (
       result: EffectAcpSchema.PromptResponse,
       options?: { readonly retired?: boolean },
-    ) => Effect.Effect<AcpPromptOutcomeFailure | undefined>
+    ) => Effect.Effect<AcpPromptOutcome | undefined>
   >;
   readonly requiresSignIn?: (cause: unknown) => boolean;
   /**
@@ -965,6 +968,15 @@ function isCompactionMessage(message: ProviderAdapter.ProviderAdapterV2TurnMessa
 /** `/compact`, optionally followed by preservation instructions that some agents accept. */
 function isCompactCommand(message: ProviderAdapter.ProviderAdapterV2TurnMessage): boolean {
   return /^\/compact(?:\s|$)/.test(message.text.trim()) && message.attachments.length === 0;
+}
+
+/**
+ * A compacted history loses T3's notes, and a summary can drop the user's own latest words.
+ * Restate them so the agent works from the thread rather than from the summary alone.
+ */
+function recentHumanMessagesRecap(messages: ReadonlyArray<string>): string {
+  const lines = messages.map((message, index) => `${index + 1}. ${message.trim()}`);
+  return `<recent_human_messages>\nThis session recently compacted. Most recent human messages in this thread (call t3_thread_read with view="human_messages" and no threadId for full history):\n${lines.join("\n")}\n</recent_human_messages>`;
 }
 
 function negotiatedCapabilities(
@@ -8623,6 +8635,50 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           });
         });
 
+        /**
+         * An agent can compact without an ACP notification; its native checkpoint is the only
+         * evidence. Run this after the turn cleared its marker so the next prompt resends notes.
+         */
+        const recordSilentCompaction = Effect.fnUntraced(function* (
+          context: ActiveAcpTurn,
+          compactedId: string | undefined,
+        ) {
+          if (compactedId === undefined) return;
+          context.contextUsage = null;
+          yield* Ref.update(contextUsageBySessionId, (current) => {
+            const updated = new Map(current);
+            updated.delete(context.nativeThreadId);
+            return updated;
+          });
+          if (!context.tools.keys().some((id) => id.startsWith("acp-compaction:"))) {
+            const now = yield* DateTime.now;
+            const nativeItemId = `${context.nativeTurnId}:compaction:${compactedId}`;
+            yield* emitProviderEvent({
+              type: "turn_item.updated",
+              driver,
+              turnItem: {
+                id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
+                threadId: context.input.threadId,
+                runId: context.input.runId,
+                nodeId: context.input.rootNodeId,
+                providerThreadId: context.input.providerThread.id,
+                providerTurnId: context.providerTurnId,
+                nativeItemRef: { driver, nativeId: nativeItemId, strength: "weak" },
+                parentItemId: null,
+                ordinal: yield* resolveItemOrdinal(context, nativeItemId),
+                type: "compaction",
+                driver,
+                status: "completed",
+                title: "Context compacted",
+                startedAt: context.startedAt,
+                completedAt: now,
+                updatedAt: now,
+              },
+            });
+          }
+          yield* markSessionCompacted(context.nativeThreadId, compactedId);
+        });
+
         const finalizeTurn = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
           status: "completed" | "interrupted" | "failed" | "cancelled",
@@ -8952,6 +9008,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       ),
                     );
               const minutes = Math.max(1, Math.round(timeoutMillis / 60_000));
+              yield* recordSilentCompaction(context, recorded?.compactedId);
               yield* finalizeTurn(
                 context,
                 "failed",
@@ -8960,7 +9017,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     class: "provider_error",
                     message: `${flavor.runtimeHarness ?? driver} sent nothing for ${minutes} ${minutes === 1 ? "minute" : "minutes"}, so T3 Code stopped the turn and restarted the agent. Send a message to continue.`,
                   }),
-                recorded === undefined
+                recorded?.threadDisposition === undefined
                   ? undefined
                   : { threadDisposition: recorded.threadDisposition },
               );
@@ -9110,8 +9167,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           // while the prompt is prepared still resends the notes in this prompt.
           const previousInstructionState = (yield* Ref.get(promptInstructionStates)).get(sessionId);
           const compactionMarker = (yield* Ref.get(compactionMarkers)).get(sessionId);
+          const recentHumanMessages = turnInput.recentHumanMessages ?? [];
+          // Rides inside <user_request> with the re-injected notes, so both arrive together.
+          const recap =
+            compactionMarker === undefined ||
+            isNativeSlashCommand ||
+            recentHumanMessages.length === 0
+              ? undefined
+              : recentHumanMessagesRecap(recentHumanMessages);
           const text = t3AcpPromptWithInstructions({
-            prompt: messageText,
+            prompt: recap === undefined ? messageText : `${recap}\n\n${messageText}`,
             state: instructionState,
             ...(previousInstructionState === undefined || compactionMarker !== undefined
               ? {}
@@ -9247,14 +9312,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   }
                   if (context.finalized || followsAgentWorkState || superseded()) return;
                   // ACP v2 reports a failed prompt through its idle stop reason, not an RPC error.
-                  const hiddenFailure =
+                  const hiddenOutcome =
                     settle.checkPromptOutcome === undefined ||
                     context.interrupted ||
                     result.stopReason === "error" ||
                     result.stopReason === "cancelled"
                       ? undefined
                       : yield* settle.checkPromptOutcome(result);
-                  const resumeWith = hiddenFailure?.resumeWith;
+                  // After the marker clearing above, so a compaction that landed with this
+                  // prompt leaves its marker set for the next one.
+                  yield* recordSilentCompaction(context, hiddenOutcome?.compactedId);
+                  const hiddenFailure =
+                    hiddenOutcome?.failure === undefined ? undefined : hiddenOutcome.failure;
+                  const resumeWith =
+                    hiddenFailure === undefined ? undefined : hiddenOutcome?.resumeWith;
                   if (
                     hiddenFailure !== undefined &&
                     resumeWith !== undefined &&
@@ -9264,7 +9335,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     context.outcomeResumed = true;
                     yield* reportProviderRetry({
                       sessionId: context.nativeThreadId,
-                      failure: hiddenFailure.failure,
+                      failure: hiddenFailure,
                     });
                     yield* steerWithPrompt({
                       threadId: context.input.threadId,
@@ -9280,9 +9351,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                             if (context.finalized || context.interrupted) return;
                             yield* Ref.set(runtimeRestartRequired, true);
                             yield* terminalizeOpenForegroundTools(context, "failed");
-                            yield* finalizeTurn(context, "failed", hiddenFailure.failure, {
+                            yield* finalizeTurn(context, "failed", hiddenFailure, {
                               childTurnsContinue: hasSurvivingBackgroundWork(context),
-                              threadDisposition: hiddenFailure.threadDisposition,
+                              ...(hiddenOutcome?.threadDisposition === undefined
+                                ? {}
+                                : { threadDisposition: hiddenOutcome.threadDisposition }),
                             });
                           }),
                         ),
@@ -9295,7 +9368,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     yield* Ref.set(runtimeRestartRequired, true);
                   }
                   const failure =
-                    hiddenFailure?.failure ??
+                    hiddenFailure ??
                     (context.interrupted
                       ? undefined
                       : stopReasonFailure(result.stopReason, result.error));
@@ -9321,9 +9394,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     // background tools and subagents keep reporting to this run.
                     yield* finalizeTurn(context, "failed", failure, {
                       childTurnsContinue: hasSurvivingBackgroundWork(context),
-                      ...(hiddenFailure === undefined
+                      ...(hiddenOutcome?.threadDisposition === undefined
                         ? {}
-                        : { threadDisposition: hiddenFailure.threadDisposition }),
+                        : { threadDisposition: hiddenOutcome.threadDisposition }),
                     });
                     return;
                   }

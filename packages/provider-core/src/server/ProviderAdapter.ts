@@ -602,6 +602,8 @@ export interface ProviderAdapterV2TurnInput {
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
   readonly appContext?: ReadonlyArray<{ readonly key: string; readonly text: string }>;
+  /** Recent human-authored user messages prior to this turn, used for post-compaction recovery. */
+  readonly recentHumanMessages?: ReadonlyArray<string>;
 }
 
 export type ProviderAdapterV2ResumeTurnInput = Omit<

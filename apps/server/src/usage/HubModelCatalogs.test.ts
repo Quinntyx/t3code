@@ -1,0 +1,160 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { assert, it } from "@effect/vitest";
+import { UsageLimitSourceId } from "@t3tools/contracts";
+import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
+import { HttpClient, HttpClientResponse } from "effect/http";
+
+import * as ServerSettings from "../serverSettings.ts";
+import { makeHubModelCatalogs } from "./HubModelCatalogs.ts";
+
+const HUB = "https://hub.test";
+const OTHER_HUB = "https://other-hub.test";
+
+const hubConfig = (url: string, enabled = true) => ({
+  kind: "cliproxy" as const,
+  url,
+  managementKey: "secret",
+  enabled,
+});
+
+const sourceId = (id: string) => UsageLimitSourceId.make(id);
+
+const layerSecrets = Layer.succeed(SecretResolver.SecretResolver, {
+  label: (provider) => Effect.succeed(provider),
+  read: (references) => Effect.succeed(references.map(() => undefined)),
+  invalidate: () => Effect.void,
+});
+
+/** A hub answers with its current models, or 503 while it is recorded as failing. */
+type HubAnswer = { readonly models: ReadonlyArray<string> } | "failing";
+
+const makeHubHttp = (answers: Map<string, HubAnswer>) => {
+  const reads: Array<string> = [];
+  const http = HttpClient.make((request) =>
+    Effect.sync(() => {
+      const origin = new URL(request.url).origin;
+      reads.push(origin);
+      const answer = answers.get(origin);
+      return answer === undefined || answer === "failing"
+        ? HttpClientResponse.fromWeb(request, Response.json({}, { status: 503 }))
+        : HttpClientResponse.fromWeb(
+            request,
+            Response.json({ data: answer.models.map((id) => ({ id })) }),
+          );
+    }),
+  );
+  return { http, reads };
+};
+
+const runtimeLayer = (
+  sources: Record<string, ReturnType<typeof hubConfig>>,
+  http: HttpClient.HttpClient,
+) =>
+  Layer.mergeAll(
+    ServerSettings.layerTest({
+      usageLimitSources: Object.fromEntries(
+        Object.entries(sources).map(([id, config]) => [sourceId(id), config]),
+      ),
+    }),
+    layerSecrets,
+    NodeCrypto.layer,
+    Layer.succeed(HttpClient.HttpClient, http),
+    Layer.succeed(HostProcess.Platform, "linux"),
+    Layer.succeed(HostProcess.Architecture, "x64"),
+  );
+
+const modelsOnly = (catalogs: ReadonlyArray<{ readonly models: ReadonlyArray<string> }>) =>
+  catalogs.map((catalog) => catalog.models);
+
+const setup = (
+  sources: Record<string, ReturnType<typeof hubConfig>>,
+  initialAnswers: ReadonlyArray<readonly [string, HubAnswer]>,
+) => {
+  const answers = new Map(initialAnswers);
+  const { http, reads } = makeHubHttp(answers);
+  return { answers, reads, layer: runtimeLayer(sources, http) };
+};
+
+it.effect("caches a successful catalog for a minute and keeps it when a refresh fails", () => {
+  const hub = setup({ hub: hubConfig(HUB) }, [[HUB, { models: ["cliproxyapi/gpt-6.2-sol"] }]]);
+  return Effect.gen(function* () {
+    const catalogs = yield* makeHubModelCatalogs;
+
+    assert.deepEqual(yield* catalogs, [{ url: HUB, models: ["cliproxyapi/gpt-6.2-sol"] }]);
+    assert.equal(hub.reads.length, 1);
+
+    // Inside the minute the cache answers without reading the hub again.
+    yield* TestClock.adjust(Duration.seconds(59));
+    assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/gpt-6.2-sol"]]);
+    assert.equal(hub.reads.length, 1);
+
+    // The TTL expires while the hub is down: the last known good catalog survives.
+    hub.answers.set(HUB, "failing");
+    yield* TestClock.adjust(Duration.seconds(1));
+    assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/gpt-6.2-sol"]]);
+    assert.equal(hub.reads.length, 2);
+    yield* TestClock.adjust(Duration.seconds(1));
+    assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/gpt-6.2-sol"]]);
+    assert.equal(hub.reads.length, 2);
+  }).pipe(Effect.provide(hub.layer));
+});
+
+it.effect("retries a failed refresh after 15 seconds and picks up recovered models", () => {
+  const hub = setup({ hub: hubConfig(HUB) }, [[HUB, { models: ["cliproxyapi/first"] }]]);
+  return Effect.gen(function* () {
+    const catalogs = yield* makeHubModelCatalogs;
+
+    assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/first"]]);
+    assert.equal(hub.reads.length, 1);
+
+    hub.answers.set(HUB, "failing");
+    yield* TestClock.adjust(Duration.seconds(60));
+    assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/first"]]);
+    assert.equal(hub.reads.length, 2);
+
+    // A failed refresh retries on the short window, not the success TTL.
+    yield* TestClock.adjust(Duration.seconds(14));
+    assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/first"]]);
+    assert.equal(hub.reads.length, 2);
+
+    hub.answers.set(HUB, { models: ["cliproxyapi/recovered"] });
+    yield* TestClock.adjust(Duration.seconds(1));
+    assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/recovered"]]);
+    assert.equal(hub.reads.length, 3);
+    yield* TestClock.adjust(Duration.seconds(1));
+    assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/recovered"]]);
+    assert.equal(hub.reads.length, 3);
+  }).pipe(Effect.provide(hub.layer));
+});
+
+it.effect("drops a cached catalog as soon as its hub is removed or disabled", () => {
+  const hub = setup({ hub: hubConfig(HUB), other: hubConfig(OTHER_HUB) }, [
+    [HUB, { models: ["cliproxyapi/gpt-6.2-sol"] }],
+    [OTHER_HUB, { models: ["cliproxyapi/other"] }],
+  ]);
+  return Effect.gen(function* () {
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const catalogs = yield* makeHubModelCatalogs;
+
+    assert.deepEqual(modelsOnly(yield* catalogs), [
+      ["cliproxyapi/gpt-6.2-sol"],
+      ["cliproxyapi/other"],
+    ]);
+    assert.equal(hub.reads.length, 2);
+
+    yield* settings.updateSettings({ usageLimitSources: { [sourceId("other")]: null } });
+    assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/gpt-6.2-sol"]]);
+    assert.equal(hub.reads.length, 2);
+
+    yield* settings.updateSettings({
+      usageLimitSources: { [sourceId("hub")]: hubConfig(HUB, false) },
+    });
+    assert.deepEqual(modelsOnly(yield* catalogs), []);
+    assert.equal(hub.reads.length, 2);
+  }).pipe(Effect.provide(hub.layer));
+});

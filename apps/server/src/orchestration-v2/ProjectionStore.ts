@@ -568,7 +568,7 @@ export interface ProjectionTimelinePageOptions {
   readonly beforePosition?: number;
   readonly itemId?: TurnItemId;
   readonly attachmentId?: string;
-  readonly view?: "messages" | "activity";
+  readonly view?: "messages" | "activity" | "human_messages";
   readonly limit: number;
 }
 export interface ProjectionTimelinePage {
@@ -8452,17 +8452,30 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       if (start === undefined) return { matching: [], totalItems, hasEarlier: false };
       const base = yield* local.visibleBefore(start);
       const hiddenAfter = local.hidden.filter((row) => row.ordinal >= start).length;
-      const messagesOnly = options.view !== "activity";
+      const filteredView = options.view !== "activity";
+      const humanMessagesOnly = options.view === "human_messages";
+      const viewPredicate = humanMessagesOnly
+        ? sql`AND item.type = 'user_message'
+            AND json_extract(item.payload_json, '$.createdBy') = 'user'
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_messages msg
+              WHERE msg.thread_id = item.thread_id
+                AND msg.message_id = json_extract(item.payload_json, '$.messageId')
+                AND (
+                  json_extract(msg.payload_json, '$.delegatedCompletion') IS NOT NULL
+                  OR json_extract(msg.payload_json, '$.notification') IS NOT NULL
+                )
+            )`
+        : filteredView
+          ? sql`AND item.type IN ('user_message', 'assistant_message', 'proposed_plan')`
+          : sql``;
       const candidates = (yield* local.read(
-        messagesOnly
-          ? sql`AND item.ordinal >= ${start}
-              AND item.type IN ('user_message', 'assistant_message', 'proposed_plan')`
-          : sql`AND item.ordinal >= ${start}`,
+        sql`AND item.ordinal >= ${start} ${viewPredicate}`,
         sql`LIMIT ${firstPosition - base + Math.min(options.limit, totalItems) + 1 + hiddenAfter}`,
       )).filter(local.isVisible);
       const positions = new Map<string, number>();
       const last = candidates.at(-1);
-      if (messagesOnly && last !== undefined) {
+      if (filteredView && last !== undefined) {
         const hiddenIds = new Set(local.hidden.map((row) => row.turn_item_id));
         const span = yield* sql<{ turn_item_id: string }>`
           SELECT turn_item_id FROM orchestration_v2_projection_turn_items
@@ -8475,17 +8488,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       }
       const rows = candidates.map((item, offset) => ({
         ...localTimelineRow(item),
-        position: messagesOnly ? (positions.get(item.id) ?? -1) : base + offset,
+        position: filteredView ? (positions.get(item.id) ?? -1) : base + offset,
       }));
       const matching = rows.filter((row) => row.position > afterPosition);
       // At most `hidden.length` of the first matches before the start are hidden.
       const hasEarlier =
         matching.length < rows.length ||
         (base > 0 &&
-          (!messagesOnly ||
+          (!filteredView ||
             (yield* local.read(
-              sql`AND item.ordinal < ${start}
-                AND item.type IN ('user_message', 'assistant_message', 'proposed_plan')`,
+              sql`AND item.ordinal < ${start} ${viewPredicate}`,
               sql`LIMIT ${local.hidden.length + 1}`,
             )).some(local.isVisible)));
       return { matching, totalItems, hasEarlier };
@@ -8568,12 +8580,39 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                         (row) => `${row.thread_id}:${row.turn_item_id}`,
                       ),
                     );
+              const nonHumanThreadIds =
+                options.view !== "human_messages" || options.itemId !== undefined
+                  ? []
+                  : [...new Set(index.visible.map((row) => row.sourceThreadId))];
+              const nonHumanUserMessages =
+                nonHumanThreadIds.length === 0
+                  ? undefined
+                  : new Set(
+                      (yield* sql<{ thread_id: string; message_id: string }>`
+          SELECT msg.thread_id, msg.message_id
+          FROM orchestration_v2_projection_messages AS msg
+          WHERE msg.thread_id IN ${sql.in(nonHumanThreadIds)}
+            AND (
+              json_extract(msg.payload_json, '$.delegatedCompletion') IS NOT NULL
+              OR json_extract(msg.payload_json, '$.notification') IS NOT NULL
+            )`).map((row) => `${row.thread_id}:${row.message_id}`),
+                    );
               const inView = index.visible
                 .map((row, position) => ({ ...row, position }))
                 .filter((row) =>
                   options.itemId === undefined
-                    ? options.view === "activity" ||
-                      ["user_message", "assistant_message", "proposed_plan"].includes(row.item.type)
+                    ? options.view === "activity"
+                      ? true
+                      : options.view === "human_messages"
+                        ? row.item.type === "user_message" &&
+                          row.item.createdBy === "user" &&
+                          !(
+                            row.item.messageId !== undefined &&
+                            nonHumanUserMessages?.has(`${row.sourceThreadId}:${row.item.messageId}`)
+                          )
+                        : ["user_message", "assistant_message", "proposed_plan"].includes(
+                            row.item.type,
+                          )
                     : row.sourceItemId === options.itemId,
                 )
                 .filter(

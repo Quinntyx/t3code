@@ -16,6 +16,7 @@ const USER_INPUT = 14;
 const PLANNER_RESPONSE = 15;
 const TOOL = 8;
 const ERROR_MESSAGE = 17;
+const CHECKPOINT = 23;
 
 // Error-step payloads trimmed from Antigravity 1.4.5 against a local Gemini endpoint.
 const errorPayload = (error: string) =>
@@ -182,7 +183,7 @@ describe("watchAntigravityPromptOutcome", () => {
           ],
           undefined,
           { retired: true },
-        ))?.failure.resetAt,
+        ))?.failure?.resetAt,
         undefined,
       );
       assert.equal(
@@ -193,7 +194,7 @@ describe("watchAntigravityPromptOutcome", () => {
           ],
           undefined,
           { retired: true },
-        ))?.failure.resetAt,
+        ))?.failure?.resetAt,
         "2026-11-09T01:05:00.000Z",
       );
       // A 404 after the turn already reached the model is a transient edge error, not a bad model.
@@ -221,7 +222,7 @@ describe("watchAntigravityPromptOutcome", () => {
         (yield* turn([
           [USER_INPUT, input],
           [ERROR_MESSAGE, STATUS_NOT_FOUND_ERROR],
-        ]))?.failure.retryable,
+        ]))?.failure?.retryable,
         false,
       );
       // A saved thinking block without a valid signature fails every later prompt.
@@ -230,7 +231,7 @@ describe("watchAntigravityPromptOutcome", () => {
           [USER_INPUT, input],
           [ERROR_MESSAGE, error],
         ]);
-        assert.equal(outcome?.failure.code, "INVALID_THINKING_SIGNATURE");
+        assert.equal(outcome?.failure?.code, "INVALID_THINKING_SIGNATURE");
         assert.equal(outcome?.threadDisposition, "broken");
       }
       // A completed tool keeps its usage, and the turn still fails.
@@ -246,7 +247,7 @@ describe("watchAntigravityPromptOutcome", () => {
             stopReason: "end_turn",
             usage: { inputTokens: 40, outputTokens: 5, totalTokens: 45 },
           },
-        ))?.failure.class,
+        ))?.failure?.class,
         "usage_limit",
       );
       assert.isUndefined(
@@ -266,6 +267,74 @@ describe("watchAntigravityPromptOutcome", () => {
         }),
       );
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "reports the checkpoint an automatic compaction wrote, which no ACP update mentions",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profileDirectory = yield* fs.makeTempDirectoryScoped();
+        const sessionId = "d5aba774-5472-4277-b6ee-27b2e05570a8";
+        const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(conversations, { recursive: true });
+        let nextIndex = 0;
+        const appendSteps = (steps: ReadonlyArray<readonly [number, Uint8Array]>) => {
+          const database = new NodeSqlite.DatabaseSync(path.join(conversations, `${sessionId}.db`));
+          try {
+            database.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+            );
+            const insert = database.prepare("INSERT INTO steps VALUES (?, ?, ?)");
+            for (const [type, payload] of steps) insert.run(nextIndex++, type, payload);
+          } finally {
+            database.close();
+          }
+        };
+        const turn = (steps: ReadonlyArray<readonly [number, Uint8Array]>) =>
+          Effect.gen(function* () {
+            const check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+            appendSteps(steps);
+            return yield* check({ stopReason: "end_turn" });
+          });
+        const input = Buffer.from("Run the fixture.");
+        const reply = Buffer.from("FIXTURE_OK");
+
+        // A clean turn that only wrote a checkpoint compacted its conversation silently.
+        assert.deepEqual(
+          yield* turn([
+            [USER_INPUT, input],
+            [CHECKPOINT, new Uint8Array()],
+          ]),
+          { compactedId: "checkpoint:1" },
+        );
+        // That checkpoint is before this prompt, so it is not new evidence of compaction.
+        assert.isUndefined(
+          yield* turn([
+            [USER_INPUT, input],
+            [PLANNER_RESPONSE, reply],
+          ]),
+        );
+        // An error step and a checkpoint in the same turn report both.
+        assert.deepEqual(
+          yield* turn([
+            [USER_INPUT, input],
+            [CHECKPOINT, new Uint8Array()],
+            [ERROR_MESSAGE, QUOTA_ERROR],
+          ]),
+          {
+            ...reusable({
+              class: "usage_limit",
+              message: "You have reached your Antigravity quota for this period.",
+              code: "RESOURCE_EXHAUSTED",
+              retryable: true,
+              resetAt: "1970-01-01T01:00:00.000Z",
+            }),
+            compactedId: "checkpoint:5",
+          },
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("ignores stale or equal quotaResetTimeStamp and falls back to quotaResetDelay", () =>
@@ -301,25 +370,25 @@ describe("watchAntigravityPromptOutcome", () => {
       const staleWithDelay = yield* runErrorTurn(
         "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com metadata:map[quotaResetDelay:1h13m quotaResetTimeStamp:2026-11-19T23:19:00Z] reason:QUOTA_EXHAUSTED]]",
       );
-      assert.strictEqual(staleWithDelay?.failure.resetAt, "2026-11-20T09:27:00.000Z");
+      assert.strictEqual(staleWithDelay?.failure?.resetAt, "2026-11-20T09:27:00.000Z");
 
       // Timestamp equal to now is not a future reset time and falls back to retryDelay.
       const equalWithRetry = yield* runErrorTurn(
         `Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.RetryInfo retryDelay:90s] map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com metadata:map[quotaResetTimeStamp:${nowIso}] reason:QUOTA_EXHAUSTED]]`,
       );
-      assert.strictEqual(equalWithRetry?.failure.resetAt, "2026-11-20T08:15:30.000Z");
+      assert.strictEqual(equalWithRetry?.failure?.resetAt, "2026-11-20T08:15:30.000Z");
 
       // Stale timestamp with no delay leaves resetAt omitted rather than reporting the past.
       const staleWithoutDelay = yield* runErrorTurn(
         "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com metadata:map[quotaResetTimeStamp:2026-11-19T23:19:00Z] reason:QUOTA_EXHAUSTED]]",
       );
-      assert.isUndefined(staleWithoutDelay?.failure.resetAt);
+      assert.isUndefined(staleWithoutDelay?.failure?.resetAt);
 
       // Strictly future timestamp is preserved over delay.
       const futureWithDelay = yield* runErrorTurn(
         "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com metadata:map[quotaResetDelay:1h quotaResetTimeStamp:2026-11-20T10:00:00Z] reason:QUOTA_EXHAUSTED]]",
       );
-      assert.strictEqual(futureWithDelay?.failure.resetAt, "2026-11-20T10:00:00.000Z");
+      assert.strictEqual(futureWithDelay?.failure?.resetAt, "2026-11-20T10:00:00.000Z");
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -355,7 +424,7 @@ describe("watchAntigravityPromptOutcome", () => {
       const linked = yield* watchAntigravityPromptOutcome(profileDirectory, own);
       append(peer, ERROR_MESSAGE, QUOTA_ERROR);
       assert.isUndefined(yield* linked({ stopReason: "end_turn" }));
-      assert.equal((yield* linked({ stopReason: "refusal" }))?.failure.class, "usage_limit");
+      assert.equal((yield* linked({ stopReason: "refusal" }))?.failure?.class, "usage_limit");
 
       // An unreadable log gives no evidence, but the agent's typed refusal still fails the turn.
       yield* fs.remove(path.join(conversations, `${own}.db`));

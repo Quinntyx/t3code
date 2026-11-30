@@ -41,6 +41,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -72,6 +73,7 @@ const decodeUserInputQuestions = Schema.decodeUnknownSync(
 );
 
 const isProviderProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
+const isProviderTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
 const decodeJsonLine = Schema.decodeSync(Schema.fromJsonString(Schema.Unknown));
 const encodeJsonLine = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
@@ -179,6 +181,8 @@ interface FakePi {
   readonly deferNextModelSelection: () => void;
   readonly queueModels: (models: ReadonlyArray<unknown>) => void;
   readonly vetoNextNewSession: () => void;
+  /** Next set_model fails with this Pi error text, like a disabled or unauthenticated model. */
+  readonly failNextModelSelection: (error: string) => void;
   readonly allRequests: () => ReadonlyArray<PiRpcRecord>;
   readonly promptThinkingLevels: ReadonlyArray<string>;
   readonly promptModels: ReadonlyArray<string>;
@@ -256,6 +260,7 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
   let serviceTier: string | null = null;
   let promptDisposition = true;
   let currentModel = "default";
+  let modelSelectionError: string | null = null;
   const serviceTierCommand = `/${PI_T3_SERVICE_TIER_COMMAND}`;
 
   const emit = (record: PiRpcRecord, chunkBytes?: number) =>
@@ -303,6 +308,11 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
           },
         };
       case "set_model":
+        if (modelSelectionError !== null) {
+          const error = modelSelectionError;
+          modelSelectionError = null;
+          return { ...base, success: false, error };
+        }
         // Pi reapplies the target model's configured thinking default.
         thinkingLevel = "low";
         currentModel = `${String(record["provider"])}/${String(record["modelId"])}`;
@@ -507,6 +517,9 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
     },
     failNextFork: () => {
       failFork = true;
+    },
+    failNextModelSelection: (error) => {
+      modelSelectionError = error;
     },
     queueState: (data) => stateQueue.push(data),
     setStreaming: (streaming) => {
@@ -7647,4 +7660,72 @@ process.stdout.write('{"type":"ready"}\\n');
         assert.isTrue(closedBeforeGrace);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  describe("model selection failures", () => {
+    const startSelectionFailure = Effect.fnUntraced(function* (model: string, error?: string) {
+      const fake = yield* makeFakePi;
+      const { runtime } = yield* openRuntime(fake, model);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection(model),
+        runtimePolicy,
+      });
+      if (error !== undefined) fake.failNextModelSelection(error);
+      const failure = yield* startTurn(runtime, providerThread, model).pipe(Effect.flip);
+      return yield* isProviderTurnStartError(failure)
+        ? Effect.succeed(failure)
+        : Effect.die(failure);
+    });
+
+    const curatedMessage = (failure: ProviderAdapter.ProviderAdapterTurnStartError) =>
+      makeProviderFailure({ cause: failure }).message;
+
+    const cases = [
+      {
+        label: "a disabled model",
+        model: "anthropic/claude-haiku",
+        error: "Model disabled for this provider",
+        message:
+          'Pi cannot run the model "anthropic/claude-haiku" because its provider or model is disabled.',
+      },
+      {
+        label: "an unknown model",
+        model: "anthropic/claude-haiku",
+        error: "Unknown model: anthropic/claude-haiku",
+        message:
+          'Pi could not find the model "anthropic/claude-haiku". Choose an advertised model for this provider, then retry.',
+      },
+      {
+        label: "a provider without credentials",
+        model: "anthropic/claude-haiku",
+        error: "API key missing for provider anthropic",
+        message:
+          'Pi cannot run the model "anthropic/claude-haiku" because its provider is not signed in or lacks credentials.',
+      },
+      {
+        label: "a rejection Pi does not explain",
+        model: "anthropic/claude-haiku",
+        error: "model is not permitted here",
+        message:
+          'Pi did not accept the model "anthropic/claude-haiku". Choose another model for this provider, then retry.',
+      },
+    ];
+
+    it.effect.each(cases)("reports $label with its curated Pi message", (entry) =>
+      Effect.gen(function* () {
+        const failure = yield* startSelectionFailure(entry.model, entry.error);
+        assert.equal(curatedMessage(failure), entry.message);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+    );
+
+    it.effect("reports a malformed model slug", () =>
+      Effect.gen(function* () {
+        const failure = yield* startSelectionFailure("no-provider-prefix");
+        assert.equal(
+          curatedMessage(failure),
+          'Pi model "no-provider-prefix" must use provider/model format.',
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+    );
+  });
 });

@@ -30,6 +30,8 @@ import {
   type OrchestrationV2StoredEvent,
   type OrchestrationV2ThreadProjection,
   type ServerProvider,
+  UsageLimitSourceId,
+  type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
@@ -72,6 +74,7 @@ import { buildUnavailableProviderSnapshot } from "../provider/unavailableProvide
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
@@ -2527,6 +2530,265 @@ describe("OrchestratorMcpService provider resolution", () => {
           { id: "gpt-3" },
           { id: "my-alpha" },
         ]);
+      }),
+    );
+
+    it.effect(
+      "annotates exhausted local and hub-routed models with quotaExhausted and quotaResetsAt",
+      () =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-08-04T12:00:00.000Z"));
+          const piInstanceId = ProviderInstanceId.make("pi");
+          const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+          const hubOrigin = "http://hub.local:8317";
+          const exhaustedProviders: ReadonlyArray<ServerProvider> = [
+            {
+              ...providerSnapshot({
+                instanceId: claudeInstanceId,
+                driver: ProviderDriverKind.make("claudeAgent"),
+              }),
+              models: [model("claude-opus-5-5"), model("claude-sonnet-5-5")],
+              usageLimits: {
+                checkedAt: "2026-08-04T11:59:00.000Z",
+                windows: [
+                  {
+                    id: "seven_day_opus",
+                    kind: "weekly",
+                    label: "Opus weekly",
+                    usedPercent: 100,
+                    resetsAt: "2026-08-05T12:00:00.000Z",
+                  },
+                ],
+              },
+            },
+            {
+              ...providerSnapshot({
+                instanceId: piInstanceId,
+                driver: ProviderDriverKind.make("pi"),
+              }),
+              models: [model("cliproxyapi/claude-opus-5-5"), model("cliproxyapi/gpt-6.2-sol")],
+              usageRoutes: [
+                { driver: ProviderDriverKind.make("claudeAgent"), origin: hubOrigin },
+                { driver: ProviderDriverKind.make("codex"), origin: hubOrigin },
+              ],
+            },
+          ];
+          const hubSnapshots: ReadonlyArray<UsageLimitSourceSnapshot> = [
+            {
+              id: UsageLimitSourceId.make("hub-1"),
+              kind: "cliproxy",
+              label: "Hub",
+              origin: hubOrigin,
+              checkedAt: "2026-08-04T11:59:00.000Z",
+              accounts: [
+                {
+                  id: "claude-a",
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  models: ["claude-opus-5-5"],
+                  usageLimits: {
+                    checkedAt: "2026-08-04T11:59:00.000Z",
+                    windows: [
+                      {
+                        id: "five_hour",
+                        kind: "session",
+                        label: "5h",
+                        usedPercent: 100,
+                        resetsAt: "2026-08-04T15:00:00.000Z",
+                      },
+                    ],
+                  },
+                },
+                {
+                  id: "claude-b",
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  models: ["claude-opus-5-5"],
+                  usageLimits: {
+                    checkedAt: "2026-08-04T11:59:00.000Z",
+                    windows: [
+                      {
+                        id: "five_hour",
+                        kind: "session",
+                        label: "5h",
+                        usedPercent: 100,
+                        resetsAt: "2026-08-04T13:30:00.000Z",
+                      },
+                    ],
+                  },
+                },
+                {
+                  id: "codex-a",
+                  driver: ProviderDriverKind.make("codex"),
+                  models: ["gpt-6.2-sol"],
+                  usageLimits: {
+                    checkedAt: "2026-08-04T11:59:00.000Z",
+                    windows: [
+                      {
+                        id: "primary",
+                        kind: "session",
+                        label: "5h",
+                        usedPercent: 100,
+                        resetsAt: "2026-08-04T14:00:00.000Z",
+                      },
+                    ],
+                  },
+                },
+                {
+                  id: "codex-b",
+                  driver: ProviderDriverKind.make("codex"),
+                  models: ["gpt-6.2-sol"],
+                  usageLimits: {
+                    checkedAt: "2026-08-04T11:59:00.000Z",
+                    windows: [
+                      {
+                        id: "primary",
+                        kind: "session",
+                        label: "5h",
+                        usedPercent: 40,
+                        resetsAt: "2026-08-04T14:00:00.000Z",
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          ];
+          const caps = yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            return yield* service.capabilities(scope, {});
+          }).pipe(
+            Effect.provide(
+              layerOrchestratorService.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    NodeServices.layer,
+                    NodeCrypto.layer,
+                    Layer.mock(ThreadManagementService.ThreadManagementService)({
+                      getThreadRecords: () =>
+                        Effect.succeed(
+                          parentProjection([], {
+                            instanceId: claudeInstanceId,
+                            model: "claude-sonnet-5-5",
+                          }),
+                        ),
+                    }),
+                    ServerSettings.layerTest({
+                      providerInstances: {
+                        [piInstanceId]: {
+                          driver: ProviderDriverKind.make("pi"),
+                          enabled: true,
+                        },
+                      },
+                    }),
+                    providerRegistryLayer(exhaustedProviders),
+                    adapterRegistryLayer([claudeInstanceId, piInstanceId]),
+                    Layer.mock(UsageLimitSources.UsageLimitSources)({
+                      current: Effect.succeed(hubSnapshots),
+                    }),
+                    Layer.mock(ProjectService.ProjectService)({
+                      getById: () => Effect.succeedNone,
+                    }),
+                    Layer.mock(SecretRequests.SecretRequests)({}),
+                    Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+                    Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+                  ),
+                ),
+              ),
+            ),
+          );
+          const claudeModels = caps.providers.find(
+            (provider) => provider.providerInstanceId === claudeInstanceId,
+          )?.models;
+          assert.deepEqual(claudeModels, [
+            {
+              id: "claude-opus-5-5",
+              quotaExhausted: true,
+              quotaResetsAt: "2026-08-05T12:00:00.000Z",
+            },
+            { id: "claude-sonnet-5-5" },
+          ]);
+          const piModels = caps.providers.find(
+            (provider) => provider.providerInstanceId === piInstanceId,
+          )?.models;
+          // All Claude hub accounts are exhausted (earliest reset wins); one Codex account still has quota.
+          assert.deepEqual(piModels, [
+            {
+              id: "cliproxyapi/claude-opus-5-5",
+              quotaExhausted: true,
+              quotaResetsAt: "2026-08-04T13:30:00.000Z",
+            },
+            { id: "cliproxyapi/gpt-6.2-sol" },
+          ]);
+        }),
+    );
+
+    it.effect("returns structured failure metadata from taskStatus on a failed child task", () =>
+      Effect.gen(function* () {
+        const failedTaskId = NodeId.make("node:mcp-failed-task-structured");
+        const failedChildId = ThreadId.make("thread:mcp-failed-child-structured");
+        const failedRunId = RunId.make("run:mcp-failed-run-structured");
+        const failureMeta = {
+          class: "usage_limit" as const,
+          code: "api_error_429",
+          retryable: true,
+          resetAt: "2026-08-05T12:00:00.000Z",
+        };
+        const parent = parentProjection([
+          {
+            id: failedTaskId,
+            threadId: parentThreadId,
+            origin: "app_owned",
+            childThreadId: failedChildId,
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+            driver: "claudeAgent",
+            model: "claude-opus-5-5",
+            status: "failed",
+            result: "Rate limit exceeded",
+            failure: failureMeta,
+            completionDelivery: { state: "delivered", observedByRunId: null },
+          },
+        ]);
+        const child = {
+          thread: { id: failedChildId, title: "Failed child" },
+          runs: [{ id: failedRunId, status: "failed", ordinal: 1 }],
+          contextTransfers: [],
+          messages: [],
+          turnItems: [],
+          subagents: [],
+          providerThreads: [],
+          providerTurns: [],
+          runtimeRequests: [],
+        } as unknown as OrchestrationV2ThreadProjection;
+        const result = yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          return yield* service.taskStatus(scope, failedTaskId);
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorService.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  NodeServices.layer,
+                  NodeCrypto.layer,
+                  Layer.mock(ThreadManagementService.ThreadManagementService)({
+                    getThreadRecords: (id) =>
+                      Effect.succeed(id === parentThreadId ? parent : child),
+                    getThreadShell: (id) => Effect.succeed(liveThreadShell(id)),
+                    listAppOwnedChildThreadIds: () => Effect.succeed([]),
+                    dispatch: () => Effect.succeed({} as never),
+                  }),
+                  ServerSettings.layerTest(),
+                  providerRegistryLayer([]),
+                  adapterRegistryLayer([]),
+                  Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+                  Layer.mock(SecretRequests.SecretRequests)({}),
+                  Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+                  Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+                ),
+              ),
+            ),
+          ),
+        );
+        assert.equal(result.status, "failed");
+        assert.deepEqual(result.failure, failureMeta);
       }),
     );
   });

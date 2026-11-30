@@ -1,5 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqlite from "node:sqlite";
 import { assert, describe, it } from "@effect/vitest";
 import {
   ChatFileAttachment,
@@ -2621,6 +2622,218 @@ describe("AntigravityAdapterV2 session system prompt", () => {
         assert.include(sent, "through the Antigravity harness, as gemini-test-low");
         assert.notInclude(append, "systemPrompt");
         assert.include(sent, "<pull_request_linking>");
+      }).pipe(Effect.provide(layerSession)),
+  );
+});
+
+describe("AntigravityAdapterV2 silent compaction", () => {
+  it.effect(
+    "recaps recent human messages only on the prompts after a checkpoint the agent never announced",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const crypto = yield* SecureRandom.SecureRandom;
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        const logs = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ag-silent-" });
+        const profileDirectory = path.join(logs, "gemini");
+        const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const requestLog = path.join(logs, "requests.ndjson");
+        const instanceId = ProviderInstanceId.make("antigravity-silent-compaction-test");
+        type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        let nativeSessionId = "";
+        let promptsSeen = 0;
+        const writeCheckpoint = () => {
+          const database = new NodeSqlite.DatabaseSync(
+            path.join(conversations, `${nativeSessionId}.db`),
+          );
+          try {
+            database.exec(
+              "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, step_format integer NOT NULL DEFAULT 0, step_payload blob)",
+            );
+            const insert = database.prepare(
+              "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)",
+            );
+            insert.run(0, 14, Buffer.from("Fix the flaky adapter test."));
+            // 23 is CORTEX_STEP_TYPE_CHECKPOINT: agy compacted without an ACP notification.
+            insert.run(1, 23, Buffer.alloc(0));
+          } finally {
+            database.close();
+          }
+        };
+        const adapter = yield* makeAntigravityAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          profileDirectory,
+          makeRuntime: (input) =>
+            makeAntigravityAcpRuntime({
+              ...input,
+              childProcessSpawner,
+              spawn: {
+                command: process.execPath,
+                args: [mockAgentPath],
+                cwd: input.cwd,
+                env: { T3_ACP_ANTIGRAVITY: "1", T3_ACP_REQUEST_LOG_PATH: requestLog },
+              },
+            }).pipe(
+              Effect.provideService(SecureRandom.SecureRandom, crypto),
+              Effect.map((runtime): RuntimeService => ({
+                ...runtime,
+                // The native log gains its checkpoint while the prompt runs, as agy writes it.
+                prompt: (...args) =>
+                  Effect.suspend(() => {
+                    promptsSeen += 1;
+                    if (promptsSeen === 1) writeCheckpoint();
+                    return runtime.prompt(...args);
+                  }),
+              })),
+            ),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+        });
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ag-silent-ws-" });
+        const threadId = ThreadId.make("thread-antigravity-silent-compaction");
+        const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        });
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-antigravity-silent"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        nativeSessionId = providerThread.nativeThreadRef?.nativeId ?? "";
+        assert.isTrue(/^[\w-]+$/.test(nativeSessionId));
+
+        const runTurn = (input: {
+          readonly ordinal: number;
+          readonly text: string;
+          readonly recentHumanMessages?: ReadonlyArray<string>;
+        }) =>
+          Effect.gen(function* () {
+            const now = yield* DateTime.now;
+            const suffix = `antigravity-silent-${input.ordinal}`;
+            yield* session.startTurn({
+              appThread: {
+                createdBy: "user",
+                creationSource: "web",
+                id: threadId,
+                projectId: ProjectId.make("project-antigravity-silent"),
+                title: "Antigravity silent compaction",
+                providerInstanceId: instanceId,
+                modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+                activeProviderThreadId: providerThread.id,
+                lineage: {
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                  rootThreadId: threadId,
+                },
+                forkedFrom: null,
+                createdAt: now,
+                updatedAt: now,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                lastVisitedAt: null,
+                deletedAt: null,
+              },
+              threadId,
+              runId: RunId.make(`run-${suffix}`),
+              runOrdinal: input.ordinal,
+              providerTurnOrdinal: input.ordinal,
+              attemptId: RunAttemptId.make(`attempt-${suffix}`),
+              rootNodeId: NodeId.make(`node-${suffix}`),
+              providerThread,
+              message: {
+                createdBy: "user",
+                creationSource: "web",
+                messageId: MessageId.make(`message-${suffix}`),
+                text: input.text,
+                attachments: [],
+              },
+              ...(input.recentHumanMessages === undefined
+                ? {}
+                : { recentHumanMessages: input.recentHumanMessages }),
+              modelSelection,
+              runtimePolicy,
+            });
+            return yield* session.events.pipe(
+              Stream.takeUntil((event) => event.type === "turn.terminal"),
+              Stream.runCollect,
+            );
+          });
+
+        const first = yield* runTurn({ ordinal: 1, text: "Fix the flaky adapter test." });
+        const firstTerminal = first.find((event) => event.type === "turn.terminal");
+        // A silent compaction is not a failure: the turn completes and the agent keeps running.
+        assert.equal(
+          firstTerminal?.type === "turn.terminal" ? firstTerminal.status : undefined,
+          "completed",
+        );
+        assert.isTrue(
+          first.some(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "compaction" &&
+              event.turnItem.status === "completed",
+          ),
+        );
+
+        yield* runTurn({
+          ordinal: 2,
+          text: "Now run the whole suite.",
+          recentHumanMessages: ["Fix the flaky adapter test.", "Also check the mobile build."],
+        });
+        yield* runTurn({
+          ordinal: 3,
+          text: "Thanks, ship it.",
+          recentHumanMessages: ["Fix the flaky adapter test.", "Also check the mobile build."],
+        });
+
+        const prompts = (yield* fileSystem.readFileString(requestLog))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { method?: string; params?: { prompt?: unknown } })
+          .filter((request) => request.method === "session/prompt")
+          .map((request) => request.params?.prompt);
+        const promptText = (prompt: unknown) =>
+          Array.isArray(prompt)
+            ? prompt
+                .map((block) =>
+                  typeof block === "object" && block !== null && "text" in block
+                    ? String(block.text)
+                    : "",
+                )
+                .join("\n")
+            : "";
+        assert.lengthOf(prompts, 3);
+        const secondPrompt = promptText(prompts[1]);
+        assert.include(secondPrompt, "<t3_code_instructions>");
+        assert.include(secondPrompt, "<recent_human_messages>");
+        assert.include(secondPrompt, "1. Fix the flaky adapter test.");
+        assert.include(secondPrompt, "2. Also check the mobile build.");
+        assert.include(secondPrompt, "Now run the whole suite.");
+        // No new checkpoint before the third prompt, so neither block comes back.
+        const thirdPrompt = promptText(prompts[2]);
+        assert.notInclude(thirdPrompt, "<t3_code_instructions>");
+        assert.notInclude(thirdPrompt, "<recent_human_messages>");
+        assert.equal(thirdPrompt, "Thanks, ship it.");
       }).pipe(Effect.provide(layerSession)),
   );
 });

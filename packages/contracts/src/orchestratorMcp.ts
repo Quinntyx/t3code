@@ -40,8 +40,10 @@ import {
   OrchestrationV2Actor,
   OrchestrationV2CreationSource,
   OrchestrationV2DelegatedFrom,
+  OrchestrationV2DelegatedTaskWakePolicy,
   OrchestrationV2EmailEditedField,
   OrchestrationV2RunStatus,
+  OrchestrationV2SubagentFailure,
   OrchestrationV2TurnItemStatus,
 } from "./orchestrationV2.ts";
 import { ProviderOptionSelection, ProviderOptionSelectionValue } from "./model.ts";
@@ -190,6 +192,12 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
         "Default 'async'. 'wait' only if this turn needs the result. A question or approval ends the wait.",
     }),
   ),
+  wakePolicy: Schema.optional(
+    OrchestrationV2DelegatedTaskWakePolicy.annotate({
+      description:
+        "Default 'each'. 'cohort': hold idle completion wakes until every 'cohort' child from this turn settles.",
+    }),
+  ),
   timeoutMs: Schema.optional(Schema.Finite).annotate({
     description: "Mode 'wait' only. At most 45 s. A timeout does not cancel the child.",
   }),
@@ -246,6 +254,7 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   executedModel: Schema.optional(OrchestratorMcpExecutedModel),
   options: Schema.optional(Schema.Array(ProviderOptionSelection)),
   summary: Schema.NullOr(Schema.String),
+  failure: Schema.optional(Schema.NullOr(OrchestrationV2SubagentFailure)),
   resultContextTransferId: Schema.NullOr(ContextTransferId),
   hasPendingQuestion: Schema.Boolean.annotate({
     description:
@@ -466,10 +475,10 @@ export type OrchestratorMcpThreadSearchResult = typeof OrchestratorMcpThreadSear
 
 export const OrchestratorMcpThreadReadInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
-  threadId: ThreadId,
+  threadId: Schema.optional(ThreadId),
   itemId: Schema.optional(TurnItemId),
   textOffset: Schema.optional(NonNegativeInt),
-  view: Schema.optional(Schema.Literals(["messages", "activity"])),
+  view: Schema.optional(Schema.Literals(["messages", "activity", "human_messages"])),
   afterPosition: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(-1))),
   beforePosition: Schema.optional(NonNegativeInt),
   limit: Schema.optional(clampedPositiveInt(100)).annotate({ description: "Max 100." }),
@@ -689,6 +698,10 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
       /** Omitted when it only restates the id. */
       label: Schema.optional(Schema.String),
       options: Schema.optional(Schema.Array(OrchestratorMcpModelOption)),
+      /** Set only when every routed quota pool for this model is currently exhausted. */
+      quotaExhausted: Schema.optional(Schema.Literal(true)),
+      /** Earliest known quota reset when `quotaExhausted` is set. */
+      quotaResetsAt: Schema.optional(IsoDateTime),
     }),
   ),
   /** Models left out of `models`: unlisted visible models, or matches past the cap with `search`. */

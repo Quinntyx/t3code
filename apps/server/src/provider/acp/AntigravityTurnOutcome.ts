@@ -15,6 +15,8 @@ import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityPro
 
 // CORTEX_STEP_TYPE_ERROR_MESSAGE in the native trajectory.
 const ERROR_STEP_TYPE = 17;
+// CORTEX_STEP_TYPE_CHECKPOINT: Antigravity compacted its conversation without an ACP update.
+const CHECKPOINT_STEP_TYPE = 23;
 // CORTEX_STEP_TYPE_PLANNER_RESPONSE: the model answered within this turn.
 const PLANNER_RESPONSE_STEP_TYPE = 15;
 // The harness error text leads the payload; a Go stack trace follows it.
@@ -52,6 +54,16 @@ interface LastStep {
   readonly type: number;
   readonly payload: Uint8Array | null;
   readonly reachedModel: boolean;
+  readonly compactionStepIdx: number | undefined;
+}
+
+/** A hidden failure, a silent compaction, or both when the same turn did each. */
+interface AntigravityPromptOutcome {
+  readonly failure?: OrchestrationV2ProviderFailure;
+  readonly threadDisposition?: "reusable" | "broken";
+  readonly resumeWith?: string;
+  /** The native checkpoint this turn wrote, absent when Antigravity did not compact. */
+  readonly compactedId?: string;
 }
 
 class AntigravitySessionLogError extends Schema.TaggedError<AntigravitySessionLogError>()(
@@ -102,10 +114,14 @@ const lastStepAfter =
       database
         .prepare("SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1")
         .get(index, PLANNER_RESPONSE_STEP_TYPE) !== undefined;
+    const compactionStepIdx = database
+      .prepare("SELECT max(idx) AS idx FROM steps WHERE idx > ? AND step_type = ?")
+      .get(index, CHECKPOINT_STEP_TYPE)?.idx;
     return {
       type: row.type,
       payload: row.payload instanceof Uint8Array ? row.payload : null,
       reachedModel,
+      compactionStepIdx: typeof compactionStepIdx === "number" ? compactionStepIdx : undefined,
     };
   };
 
@@ -202,6 +218,20 @@ function turnFailure(
     : reusable(failure);
 }
 
+function turnOutcome(
+  stopReason: EffectAcpSchema.StopReason,
+  step: LastStep | undefined,
+  now: DateTime.Utc | undefined,
+): AntigravityPromptOutcome | undefined {
+  const failure = turnFailure(stopReason, step, now);
+  const compactionStepIdx = step?.compactionStepIdx;
+  if (failure === undefined && compactionStepIdx === undefined) return undefined;
+  return {
+    ...failure,
+    ...(compactionStepIdx === undefined ? {} : { compactedId: `checkpoint:${compactionStepIdx}` }),
+  };
+}
+
 const conversationSegments = ["antigravity-acp", "conversations"];
 
 /**
@@ -215,7 +245,7 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
   sessionId: string,
 ) {
   const typedOnly = (result: EffectAcpSchema.PromptResponse) =>
-    DateTime.now.pipe(Effect.map((now) => turnFailure(result.stopReason, undefined, now)));
+    DateTime.now.pipe(Effect.map((now) => turnOutcome(result.stopReason, undefined, now)));
   if (!NATIVE_SESSION_ID.test(sessionId)) return typedOnly;
   const segments = [...conversationSegments, `${sessionId}.db`];
   const before = yield* Effect.tryPromise({
@@ -275,6 +305,6 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
       : undefined;
     // A retired prompt's check runs long after the error, so a relative delay has no anchor.
     const now = options?.retired === true ? undefined : yield* DateTime.now;
-    return turnFailure(result.stopReason, step, now);
+    return turnOutcome(result.stopReason, step, now);
   });
 });
