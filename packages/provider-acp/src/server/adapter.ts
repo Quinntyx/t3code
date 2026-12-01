@@ -1731,6 +1731,7 @@ interface ActiveAcpTurn {
   >;
   interrupted: boolean;
   finalized: boolean;
+  compactionEmitted: boolean;
   finalizedStatus: "completed" | "interrupted" | "failed" | "cancelled" | null;
   promptSettled: boolean;
   promptSettledStatus: "completed" | "interrupted" | "failed" | "cancelled" | null;
@@ -8650,7 +8651,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             updated.delete(context.nativeThreadId);
             return updated;
           });
-          if (!context.tools.keys().some((id) => id.startsWith("acp-compaction:"))) {
+          if (
+            !context.compactionEmitted &&
+            !context.tools.keys().some((id) => id.startsWith("acp-compaction:"))
+          ) {
+            context.compactionEmitted = true;
             const now = yield* DateTime.now;
             const nativeItemId = `${context.nativeTurnId}:compaction:${compactedId}`;
             yield* emitProviderEvent({
@@ -8742,8 +8747,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             compactsContext &&
             isCompactionMessage(context.input.message) &&
             settledStatus === "completed" &&
+            !context.compactionEmitted &&
             !context.tools.keys().some((id) => id.startsWith("acp-compaction:"))
           ) {
+            context.compactionEmitted = true;
             context.contextUsage = null;
             yield* Ref.update(contextUsageBySessionId, (current) => {
               const updated = new Map(current);
@@ -9279,6 +9286,22 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               runRuntimeCallbackAtGeneration(
                 settle.generation,
                 Effect.gen(function* () {
+                  // ACP v2 reports a failed prompt through its idle stop reason, not an RPC error.
+                  // Inspect the native outcome before clearing compactionMarkers so a failed
+                  // post-compaction retry preserves the recap for the next turn.
+                  const canInspectOutcome =
+                    !context.finalized && !followsAgentWorkState && !superseded();
+                  const hiddenOutcome =
+                    !canInspectOutcome || settle.checkPromptOutcome === undefined
+                      ? undefined
+                      : yield* settle.checkPromptOutcome(result);
+                  const hiddenFailure =
+                    !canInspectOutcome ||
+                    context.interrupted ||
+                    result.stopReason === "error" ||
+                    result.stopReason === "cancelled"
+                      ? undefined
+                      : hiddenOutcome?.failure;
                   // Record delivery only for this runtime: a replacement can reuse the session id.
                   // Grok cancels locally, refusals discard the prompt, and errors need a retry.
                   // Native compaction sends no prompt, and the compacted session needs the notes.
@@ -9287,7 +9310,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   } else if (
                     result.stopReason !== "cancelled" &&
                     result.stopReason !== "refusal" &&
-                    result.stopReason !== "error"
+                    result.stopReason !== "error" &&
+                    hiddenFailure === undefined
                   ) {
                     const promptParts = settle.promptParts;
                     yield* Ref.update(promptInstructionStates, (current) => {
@@ -9315,23 +9339,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       return updated;
                     });
                   }
-                  if (context.finalized || followsAgentWorkState || superseded()) return;
-                  // ACP v2 reports a failed prompt through its idle stop reason, not an RPC error.
-                  // Still check compactedId on error/cancelled/interrupted prompts so a silent
-                  // compaction written before termination still triggers the next-turn recap.
-                  const hiddenOutcome =
-                    settle.checkPromptOutcome === undefined
-                      ? undefined
-                      : yield* settle.checkPromptOutcome(result);
+                  if (!canInspectOutcome) return;
                   // After the marker clearing above, so a compaction that landed with this
                   // prompt leaves its marker set for the next one.
                   yield* recordSilentCompaction(context, hiddenOutcome?.compactedId);
-                  const hiddenFailure =
-                    context.interrupted ||
-                    result.stopReason === "error" ||
-                    result.stopReason === "cancelled"
-                      ? undefined
-                      : hiddenOutcome?.failure;
                   const resumeWith =
                     hiddenFailure === undefined ? undefined : hiddenOutcome?.resumeWith;
                   if (
@@ -9670,6 +9681,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               plans: new Map(),
               interrupted: false,
               finalized: false,
+              compactionEmitted: false,
               finalizedStatus: null,
               promptSettled: false,
               promptSettledStatus: null,

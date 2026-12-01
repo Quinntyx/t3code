@@ -2179,7 +2179,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const {
         thread,
         runs: [parentRun],
-        subagents: cohortSubagents = [],
+        subagents: initialCohortSubagents = [],
       } = yield* projectionStore.getThreadRecords(
         parentThreadId,
         loadCohort ? ["runs", "subagents"] : ["runs"],
@@ -2188,6 +2188,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...(loadCohort ? { subagentRunIds: [task.runId] } : {}),
         },
       );
+      // An "each" sibling on a parent with parked cohort siblings must see the cohort so it does
+      // not wipe cohortPending when planning its own delivery.
+      const cohortSubagents =
+        !loadCohort && parentRun?.delegatedCompletion?.cohortPending === true && task.runId !== null
+          ? (yield* projectionStore.getThreadRecords(parentThreadId, ["subagents"], {
+              subagentRunIds: [task.runId],
+            })).subagents
+          : initialCohortSubagents;
       const delivery = parentRun?.delegatedCompletion?.delivery;
       if (delivery == null)
         return { thread, parentRun, runs: [], messages: [], subagents: cohortSubagents };
@@ -7912,10 +7920,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           run.status === "queued" ||
           isActiveRun(run) ||
           (run.delegatedCompletion?.disposition === "open" &&
-            run.delegatedCompletion.delivery !== null &&
-            !projection.messages.some(
-              (message) => message.id === run.delegatedCompletion?.delivery?.messageId,
-            )),
+            (run.delegatedCompletion.cohortPending === true ||
+              (run.delegatedCompletion.delivery !== null &&
+                !projection.messages.some(
+                  (message) => message.id === run.delegatedCompletion?.delivery?.messageId,
+                )))),
       )
     ) {
       yield* emit(
@@ -16827,24 +16836,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   /** Releases pending `wakePolicy: "cohort"` tasks once their spawning run ends and no cohort sibling remains active. */
   const releasePendingCohortDeliveries = Effect.fn("Orchestrator.releasePendingCohortDeliveries")(
     function* (threadId: ThreadId, parentRunId: RunId) {
-      const projection = yield* projectionStore.getThreadRecords(threadId, ["runs", "subagents"], {
+      const {
+        thread,
+        runs: [parentRun],
+      } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
         runIds: [parentRunId],
-        subagentRunIds: [parentRunId],
       });
-      const parentRun = projection.runs.find((candidate) => candidate.id === parentRunId);
       const cohort = parentRun?.delegatedCompletion;
       if (
         parentRun === undefined ||
         cohort === undefined ||
         cohort.cohortPending !== true ||
         cohort.disposition !== "open" ||
-        projection.thread.archivedAt !== null ||
-        projection.thread.deletedAt !== null ||
-        cohortBlocked(projection.subagents, parentRun)
+        thread.archivedAt !== null ||
+        thread.deletedAt !== null ||
+        hasLiveRun({ runs: [parentRun] })
       ) {
         return;
       }
-      const waiting = pendingCohortSiblings(projection.subagents, parentRun.id);
+      const { subagents } = yield* projectionStore.getThreadRecords(threadId, ["subagents"], {
+        subagentRunIds: [parentRunId],
+      });
+      if (cohortBlocked(subagents, parentRun)) {
+        return;
+      }
+      const waiting = pendingCohortSiblings(subagents, parentRun.id);
       const now = yield* DateTime.now;
       if (waiting.length === 0) {
         yield* writeSystemEvents([
@@ -17986,9 +18002,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           );
         }
-        yield* threadDispatch
-          .withLock(threadId, finalizeDelegatedCompletionDelivery(threadId, run.id))
-          .pipe(
+        yield* threadDispatch.withLock(
+          threadId,
+          finalizeDelegatedCompletionDelivery(threadId, run.id).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("Failed to settle a delegated completion delivery", {
                 threadId,
@@ -17996,23 +18012,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 cause,
               }),
             ),
-          );
-        if (
-          run.delegatedCompletion?.cohortPending === true &&
-          run.delegatedCompletion.disposition === "open"
-        ) {
-          yield* threadDispatch
-            .withLock(threadId, releasePendingCohortDeliveries(threadId, run.id))
-            .pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("Failed to release pending cohort deliveries", {
-                  threadId,
-                  runId: run.id,
-                  cause,
-                }),
-              ),
-            );
-        }
+            Effect.andThen(
+              // CheckpointCaptureService and RunExecutionService omit delegatedCompletion from
+              // run.updated so ProjectionStore preserves concurrent cohort updates; check the
+              // stored run row by PK when the event omits it or explicitly carries cohortPending.
+              run.delegatedCompletion === undefined ||
+                (run.delegatedCompletion.cohortPending === true &&
+                  run.delegatedCompletion.disposition === "open")
+                ? releasePendingCohortDeliveries(threadId, run.id).pipe(
+                    Effect.catchCause((cause) =>
+                      Effect.logWarning("Failed to release pending cohort deliveries", {
+                        threadId,
+                        runId: run.id,
+                        cause,
+                      }),
+                    ),
+                  )
+                : Effect.void,
+            ),
+          ),
+        );
         yield* threadDispatch
           .withLock(
             threadId,
@@ -18375,13 +18394,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           threadId,
           Effect.gen(function* () {
             const message = yield* projectionStore.getRunMessage(threadId, completedRunId);
-            if (message?.delegatedCompletion === undefined) return;
-            // A prior attempt may have committed the next generation before offering its wake.
-            yield* offerDelegatedCompletionDelivery(
-              threadId,
-              message.delegatedCompletion.parentRunId,
-            );
-            yield* finalizeDelegatedCompletionDelivery(threadId, completedRunId);
+            if (message?.delegatedCompletion !== undefined) {
+              // A prior attempt may have committed the next generation before offering its wake.
+              yield* offerDelegatedCompletionDelivery(
+                threadId,
+                message.delegatedCompletion.parentRunId,
+              );
+              yield* finalizeDelegatedCompletionDelivery(threadId, completedRunId);
+            }
+            yield* releasePendingCohortDeliveries(threadId, completedRunId);
           }),
         );
       }

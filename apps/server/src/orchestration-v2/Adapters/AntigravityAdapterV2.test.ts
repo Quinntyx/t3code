@@ -2685,6 +2685,38 @@ describe("AntigravityAdapterV2 silent compaction", () => {
             database.close();
           }
         };
+        const writeErrorOnly = () => {
+          const database = new NodeSqlite.DatabaseSync(
+            path.join(conversations, `${nativeSessionId}.db`),
+          );
+          try {
+            const insert = database.prepare(
+              "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)",
+            );
+            insert.run(
+              4,
+              17,
+              Buffer.from(
+                "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com metadata:map[quotaResetDelay:1h] reason:QUOTA_EXHAUSTED]]",
+              ),
+            );
+          } finally {
+            database.close();
+          }
+        };
+        const writeExplicitCompactCheckpoint = () => {
+          const database = new NodeSqlite.DatabaseSync(
+            path.join(conversations, `${nativeSessionId}.db`),
+          );
+          try {
+            const insert = database.prepare(
+              "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)",
+            );
+            insert.run(5, 23, Buffer.alloc(0));
+          } finally {
+            database.close();
+          }
+        };
         const adapter = yield* makeAntigravityAdapterV2({
           instanceId,
           selfInvocation: yield* resolveSelfInvocation(),
@@ -2697,7 +2729,11 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                 command: process.execPath,
                 args: [mockAgentPath],
                 cwd: input.cwd,
-                env: { T3_ACP_ANTIGRAVITY: "1", T3_ACP_REQUEST_LOG_PATH: requestLog },
+                env: {
+                  T3_ACP_ANTIGRAVITY: "1",
+                  T3_ACP_AVAILABLE_COMMANDS: "compact",
+                  T3_ACP_REQUEST_LOG_PATH: requestLog,
+                },
               },
             }).pipe(
               Effect.provideService(SecureRandom.SecureRandom, crypto),
@@ -2709,6 +2745,8 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                     promptsSeen += 1;
                     if (promptsSeen === 1) writeCheckpoint();
                     if (promptsSeen === 4) writeCheckpointAndError();
+                    if (promptsSeen === 5) writeErrorOnly();
+                    if (promptsSeen === 7) writeExplicitCompactCheckpoint();
                     return runtime.prompt(...args);
                   }),
               })),
@@ -2861,13 +2899,38 @@ describe("AntigravityAdapterV2 silent compaction", () => {
           ),
         );
 
-        // Turn 5 runs on the restarted runtime and still gets the post-compaction recap.
-        yield* runTurn({
+        // Turn 5 runs on the restarted runtime, sends the recap, and fails with a hidden 429
+        // WITHOUT writing a new checkpoint -> must preserve the compaction marker for Turn 6.
+        const fifth = yield* runTurn({
           ordinal: 5,
-          text: "Continue after quota reset.",
+          text: "Attempt after first quota reset.",
           recentHumanMessages: ["Fix the flaky adapter test.", "Now run the whole suite."],
         });
         assert.equal(recapLoads, 2);
+        const fifthTerminal = fifth.find((event) => event.type === "turn.terminal");
+        assert.equal(
+          fifthTerminal?.type === "turn.terminal" ? fifthTerminal.status : undefined,
+          "failed",
+        );
+
+        // Turn 6 runs after Turn 5's failed retry and STILL receives the post-compaction recap.
+        yield* runTurn({
+          ordinal: 6,
+          text: "Continue after second quota reset.",
+          recentHumanMessages: ["Fix the flaky adapter test.", "Now run the whole suite."],
+        });
+        assert.equal(recapLoads, 3);
+
+        // Turn 7 runs an explicit /compact whose SQLite log writes a checkpoint step -> must emit
+        // only ONE compaction turn item, not two.
+        const seventh = yield* runTurn({
+          ordinal: 7,
+          text: "/compact",
+        });
+        const seventhCompactions = seventh.filter(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
+        );
+        assert.lengthOf(seventhCompactions, 1);
 
         const prompts = (yield* fileSystem.readFileString(requestLog))
           .trim()
@@ -2885,7 +2948,7 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                 )
                 .join("\n")
             : "";
-        assert.lengthOf(prompts, 5);
+        assert.lengthOf(prompts, 7);
         const secondPrompt = promptText(prompts[1]);
         assert.include(secondPrompt, "<t3_code_instructions>");
         assert.include(secondPrompt, "<recent_human_messages>");
@@ -2900,9 +2963,13 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         const fifthPrompt = promptText(prompts[4]);
         assert.include(fifthPrompt, "<t3_code_instructions>");
         assert.include(fifthPrompt, "<recent_human_messages>");
-        assert.include(fifthPrompt, "1. Fix the flaky adapter test.");
-        assert.include(fifthPrompt, "2. Now run the whole suite.");
-        assert.include(fifthPrompt, "Continue after quota reset.");
+        assert.include(fifthPrompt, "Attempt after first quota reset.");
+        const sixthPrompt = promptText(prompts[5]);
+        assert.include(sixthPrompt, "<t3_code_instructions>");
+        assert.include(sixthPrompt, "<recent_human_messages>");
+        assert.include(sixthPrompt, "1. Fix the flaky adapter test.");
+        assert.include(sixthPrompt, "2. Now run the whole suite.");
+        assert.include(sixthPrompt, "Continue after second quota reset.");
       }).pipe(Effect.provide(layerSession)),
   );
 });

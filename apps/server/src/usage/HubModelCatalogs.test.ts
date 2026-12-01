@@ -200,7 +200,7 @@ it.effect(
       assert.deepEqual(yield* catalogs, []);
       assert.equal(reads.length, 2);
 
-      // Re-populate, then clear the management key: drops cached models immediately on refresh.
+      // Re-populate, then clear the management key: drops cached models immediately without waiting TTL.
       answers.set(HUB, { models: ["cliproxyapi/fresh"] });
       yield* TestClock.adjust(Duration.seconds(60));
       assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/fresh"]]);
@@ -210,13 +210,38 @@ it.effect(
           [sourceId("duplicate")]: null,
         },
       });
-      yield* TestClock.adjust(Duration.seconds(60));
       assert.deepEqual(yield* catalogs, []);
 
-      // Re-enable with a key, then disable the hub while a refresh is in flight.
+      // Re-enable with key-a, cache models, then switch to key-b while failing: must NOT retain key-a's models.
       yield* settings.updateSettings({
-        usageLimitSources: { [sourceId("primary")]: hubConfig(HUB) },
+        usageLimitSources: { [sourceId("primary")]: { ...hubConfig(HUB), managementKey: "key-a" } },
       });
+      assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/fresh"]]);
+      answers.set(HUB, "failing");
+      yield* settings.updateSettings({
+        usageLimitSources: { [sourceId("primary")]: { ...hubConfig(HUB), managementKey: "key-b" } },
+      });
+      assert.deepEqual(yield* catalogs, []);
+
+      // Rekeying mid-refresh discards the stale in-flight response from the previous key.
+      answers.set(HUB, { models: ["cliproxyapi/from-key-c"] });
+      yield* settings.updateSettings({
+        usageLimitSources: { [sourceId("primary")]: { ...hubConfig(HUB), managementKey: "key-c" } },
+      });
+      onRead = () =>
+        settings
+          .updateSettings({
+            usageLimitSources: {
+              [sourceId("primary")]: { ...hubConfig(HUB), managementKey: "key-d" },
+            },
+          })
+          .pipe(Effect.asVoid, Effect.orDie);
+      assert.deepEqual(yield* catalogs, []);
+      onRead = undefined;
+      assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/from-key-c"]]);
+
+      // Disable the hub while a refresh is in flight -> dropped immediately.
+      yield* TestClock.adjust(Duration.seconds(60));
       onRead = () =>
         settings
           .updateSettings({

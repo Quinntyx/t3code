@@ -5590,6 +5590,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 WHERE CASE WHEN json_valid(payload_json)
                   THEN json_type(payload_json, '$.delegatedCompletion.delivery') = 'object'
                   ELSE 0 END
+                UNION
+                SELECT thread_id FROM orchestration_v2_projection_runs
+                WHERE CASE WHEN json_valid(payload_json)
+                  THEN json_extract(payload_json, '$.delegatedCompletion.cohortPending') = 1
+                    AND json_extract(payload_json, '$.delegatedCompletion.disposition') = 'open'
+                  ELSE 0 END
               `;
             case "subagent-results":
               return sql`
@@ -7233,7 +7239,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           AND (json_extract(task.payload_json, '$.result') IS NULL
             OR (task.completion_delivery_state = 'claimed'
               AND json_extract(owner.payload_json, '$.delegatedCompletion.disposition') = 'open'
-              AND json_type(owner.payload_json, '$.delegatedCompletion.delivery') = 'object'))
+              AND json_type(owner.payload_json, '$.delegatedCompletion.delivery') = 'object')
+            OR (task.completion_delivery_state = 'pending'
+              AND json_extract(owner.payload_json, '$.delegatedCompletion.disposition') = 'open'
+              AND json_extract(owner.payload_json, '$.delegatedCompletion.cohortPending') = 1))
         LIMIT 1`.pipe(
           Effect.map((rows) => rows.length > 0),
           Effect.mapError(controlReadError(childThreadId)),

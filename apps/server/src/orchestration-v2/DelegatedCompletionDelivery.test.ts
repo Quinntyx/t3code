@@ -7306,6 +7306,10 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
         const eachDelivery = afterEach.runs.find((r) => r.id === runId)?.delegatedCompletion
           ?.delivery;
         assert.deepEqual(eachDelivery?.taskIds, [eachTaskId]);
+        // Completing an "each" sibling must preserve cohortPending while cohort siblings remain.
+        assert.isTrue(
+          afterEach.runs.find((r) => r.id === runId)?.delegatedCompletion?.cohortPending,
+        );
         assert.equal(
           afterEach.subagents.find((t) => t.id === cohortAId)?.completionDelivery?.state,
           "pending",
@@ -7500,13 +7504,16 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
         assert.isNull(parentBeforeEnd.delegatedCompletion?.delivery ?? null);
         assert.isTrue(parentBeforeEnd.delegatedCompletion?.cohortPending);
 
-        // Parent run completes -> held cohort child is automatically claimed and cohortPending clears.
+        // Parent run completes via a stripped run.updated (matching CheckpointCaptureService and
+        // RunExecutionService, which omit delegatedCompletion) -> held cohort child is still
+        // automatically claimed and cohortPending clears.
         const beforeParentEnd = yield* sink.latestSequence();
+        const { delegatedCompletion: _omitted, ...parentWithoutCohort } = parentBeforeEnd;
         yield* sink.write({
           events: [
             {
               ...runEvent({ threadId, runId, ordinal: 1, status: "completed", now }),
-              payload: { ...parentBeforeEnd, status: "completed", completedAt: now },
+              payload: { ...parentWithoutCohort, status: "completed", completedAt: now },
             },
           ],
         });
@@ -7524,6 +7531,74 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
         const finalCohort = final.runs.find((r) => r.id === runId)?.delegatedCompletion;
         assert.deepEqual(finalCohort?.delivery?.taskIds, [taskId]);
         assert.isUndefined(finalCohort?.cohortPending);
+      }),
+  );
+
+  it.effect(
+    "startup recovery finds and releases a terminal run with cohortPending and delivery null",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:cohort-recovery-null-delivery");
+        const projectId = ProjectId.make("project:cohort-recovery-null-delivery");
+        const runId = RunId.make("run:cohort-recovery-null-delivery");
+        const rootNodeId = NodeId.make("node:cohort-recovery-root");
+        const taskId = NodeId.make("node:cohort-recovery-task");
+
+        yield* seedParentWithTerminalTask({
+          threadId,
+          projectId,
+          runId,
+          rootNodeId,
+          taskId,
+          deliveryState: "pending",
+          parentRunStatus: "completed",
+          now,
+        });
+        const seeded = yield* orchestrator.getThreadProjection(threadId);
+        const parentRun = seeded.runs.find((r) => r.id === runId)!;
+        const task = seeded.subagents.find((t) => t.id === taskId)!;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("event:cohort-recovery:task-policy"),
+              type: "subagent.updated",
+              threadId,
+              runId,
+              nodeId: taskId,
+              occurredAt: now,
+              payload: { ...task, wakePolicy: "cohort" },
+            },
+            {
+              id: EventId.make("event:cohort-recovery:parent-cohort-pending"),
+              type: "run.updated",
+              threadId,
+              runId,
+              occurredAt: now,
+              payload: {
+                ...parentRun,
+                delegatedCompletion: {
+                  disposition: "open",
+                  nextGeneration: 1,
+                  delivery: null,
+                  cohortPending: true,
+                },
+              },
+            },
+          ],
+        });
+
+        yield* orchestrator.recoverDelegatedTasks;
+        const recovered = yield* orchestrator.getThreadProjection(threadId);
+        const recoveredCohort = recovered.runs.find((r) => r.id === runId)?.delegatedCompletion;
+        assert.deepEqual(recoveredCohort?.delivery?.taskIds, [taskId]);
+        assert.isUndefined(recoveredCohort?.cohortPending);
+        assert.equal(
+          recovered.subagents.find((t) => t.id === taskId)?.completionDelivery?.state,
+          "claimed",
+        );
       }),
   );
 });

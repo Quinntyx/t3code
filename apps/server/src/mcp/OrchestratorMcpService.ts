@@ -84,6 +84,7 @@ import {
   exhaustedUsageWindow,
   resolveProviderUsageTarget,
   usageLimitResetAt,
+  usageOrigin,
 } from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -443,9 +444,19 @@ function modelQuotaAnnotation(
   const target = resolveProviderUsageTarget(sources, provider, modelSlug);
   if (target.kind === "none") return undefined;
   if (target.kind === "hub") {
-    // If any routed hub is errored/unreadable, its accounts' availability is unknown.
-    const exhausted =
+    // If any routed hub origin is missing a snapshot or errored, its availability is unknown.
+    const healthyOrigins = new Set(
+      target.hubs.flatMap((hub) => {
+        const raw = hub.origin ?? hub.endpoint;
+        const origin = raw ? usageOrigin(raw) : null;
+        return origin ? [origin] : [];
+      }),
+    );
+    const allRoutedOriginsHealthy =
       target.hubs.length === target.route.hubs.length &&
+      target.route.origins.every((origin) => healthyOrigins.has(origin));
+    const exhausted =
+      allRoutedOriginsHealthy &&
       target.accounts.length > 0 &&
       target.accounts.every(
         (account) =>
@@ -463,15 +474,19 @@ function modelQuotaAnnotation(
     };
   }
   if (target.unmatchedEndpoint) return undefined;
+  const hasOwn = target.ownLimits !== null;
+  const hasNative = target.nativeSources.length > 0;
+  if (!hasOwn && !hasNative) return undefined;
   const ownExhausted =
-    target.ownLimits !== null &&
+    hasOwn &&
+    !target.ownLimits.unavailable &&
     exhaustedUsageWindow(
       { driver: provider.driver, usageLimits: target.ownLimits },
       now,
       modelSlug,
     ) !== undefined;
   const nativeExhausted =
-    target.nativeSources.length > 0 &&
+    hasNative &&
     target.nativeSources.every(
       (source) =>
         !source.limits.unavailable &&
@@ -481,7 +496,7 @@ function modelQuotaAnnotation(
           modelSlug,
         ) !== undefined,
     );
-  if (!ownExhausted && !nativeExhausted) return undefined;
+  if ((hasOwn && !ownExhausted) || (hasNative && !nativeExhausted)) return undefined;
   const resetCandidates: Array<string | null> = [];
   if (ownExhausted && target.ownLimits !== null) {
     resetCandidates.push(

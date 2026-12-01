@@ -20,8 +20,12 @@ const READ_TIMEOUT = Duration.seconds(4);
 
 interface CachedCatalog {
   readonly models: ReadonlyArray<string>;
+  readonly credentialFingerprint: string;
   readonly expiresAtMs: number;
 }
+
+const credentialFingerprint = (config: UsageLimitSourceConfig): string =>
+  JSON.stringify(config.managementKey);
 
 const catalogsFor = (
   entries: ReadonlyMap<string, CachedCatalog>,
@@ -85,8 +89,10 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
       sources,
       (config) =>
         Effect.gen(function* () {
+          const fingerprint = credentialFingerprint(config);
           const entry = previous.get(config.url);
-          if (entry !== undefined && startedAt < entry.expiresAtMs) {
+          const sameCredential = entry !== undefined && entry.credentialFingerprint === fingerprint;
+          if (sameCredential && startedAt < entry.expiresAtMs) {
             return [config.url, entry] as const;
           }
           const result = yield* readCatalog(config);
@@ -97,27 +103,38 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
             case "Loaded":
               return [
                 config.url,
-                { models: result.models, expiresAtMs: finishedAt + CATALOG_TTL_MS },
+                {
+                  models: result.models,
+                  credentialFingerprint: fingerprint,
+                  expiresAtMs: finishedAt + CATALOG_TTL_MS,
+                },
               ] as const;
             case "Failed":
               return [
                 config.url,
-                { models: entry?.models ?? [], expiresAtMs: finishedAt + RETRY_TTL_MS },
+                {
+                  models: sameCredential ? entry.models : [],
+                  credentialFingerprint: fingerprint,
+                  expiresAtMs: finishedAt + RETRY_TTL_MS,
+                },
               ] as const;
           }
         }),
       { concurrency: 4 },
     );
 
-    // Re-read enabled hubs after network I/O so a hub disabled mid-refresh is dropped immediately.
+    // Re-read enabled hubs after network I/O so a hub disabled or rekeyed mid-refresh is dropped.
     const latestSettings = yield* settingsService.getSettings.pipe(
       Effect.orElseSucceed(() => settings),
     );
-    const activeUrls = uniqueEnabledSources(latestSettings).map((config) => config.url);
-    const activeUrlSet = new Set(activeUrls);
+    const latestSources = uniqueEnabledSources(latestSettings);
+    const activeUrls = latestSources.map((config) => config.url);
+    const latestFingerprints = new Map(
+      latestSources.map((config) => [config.url, credentialFingerprint(config)]),
+    );
     const next = new Map<string, CachedCatalog>();
     for (const pair of entries) {
-      if (pair !== undefined && activeUrlSet.has(pair[0])) {
+      if (pair !== undefined && latestFingerprints.get(pair[0]) === pair[1].credentialFingerprint) {
         next.set(pair[0], pair[1]);
       }
     }

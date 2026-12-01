@@ -680,7 +680,34 @@ function makeLocalCommandHarness(input: {
     providerTurns: [],
     contextHandoffs: [],
     contextTransfers: [],
-    turnItems: [],
+    turnItems:
+      input.getTimelinePage === undefined
+        ? []
+        : [
+            {
+              id: TurnItemId.make("item-current"),
+              threadId,
+              runId,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 7,
+              status: "completed" as const,
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "user_message" as const,
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+              inputIntent: "turn_start" as const,
+              messageId,
+              text: input.text,
+              attachments: [],
+            },
+          ],
     visibleTurnItems: [],
     runtimeRequests: [],
     subagents: [],
@@ -3462,52 +3489,97 @@ effectIt.effect(
     Effect.gen(function* () {
       const now = DateTime.makeUnsafe("2026-08-04T12:00:00.000Z");
       const currentMsgId = MessageId.make("message-native-account-command");
+      const currentTurnItemId = TurnItemId.make("item-current");
       const longWithEmoji = `${"a".repeat(598)}🚀tail`;
       const timelineItems = [
-        { id: MessageId.make("m-1"), text: "First human prompt" },
-        { id: MessageId.make("m-2"), text: "Second human prompt" },
-        { id: MessageId.make("m-3"), text: "Third human prompt" },
-        { id: MessageId.make("m-4"), text: "Fourth human prompt" },
-        { id: MessageId.make("m-5"), text: "Fifth human prompt" },
-        { id: MessageId.make("m-6"), text: longWithEmoji },
-        { id: currentMsgId, text: "Current prompt" },
-        { id: MessageId.make("m-queued"), text: "Queued future prompt" },
+        {
+          id: MessageId.make("m-1"),
+          itemId: TurnItemId.make("item-0"),
+          text: "First human prompt",
+        },
+        {
+          id: MessageId.make("m-2"),
+          itemId: TurnItemId.make("item-1"),
+          text: "Second human prompt",
+        },
+        {
+          id: MessageId.make("m-3"),
+          itemId: TurnItemId.make("item-2"),
+          text: "Third human prompt",
+        },
+        {
+          id: MessageId.make("m-4"),
+          itemId: TurnItemId.make("item-3"),
+          text: "Fourth human prompt",
+        },
+        {
+          id: MessageId.make("m-5"),
+          itemId: TurnItemId.make("item-4"),
+          text: "Fifth human prompt",
+        },
+        { id: MessageId.make("m-6"), itemId: TurnItemId.make("item-5"), text: longWithEmoji },
+        { id: currentMsgId, itemId: currentTurnItemId, text: "Current prompt" },
+        // More than 15 queued future human prompts after the current prompt.
+        ...Array.from({ length: 20 }, (_, i) => ({
+          id: MessageId.make(`m-queued-${i}`),
+          itemId: TurnItemId.make(`item-queued-${i}`),
+          text: `Queued future prompt ${i}`,
+        })),
       ];
-      const getTimelinePage = vi.fn(() =>
-        Effect.succeed({
-          items: timelineItems.map((entry, idx) => ({
-            position: idx,
-            visibility: "local" as const,
-            sourceThreadId: ThreadId.make("thread-native-account-command"),
-            sourceItemId: TurnItemId.make(`item-${idx}`),
-            item: {
-              id: TurnItemId.make(`item-${idx}`),
-              threadId: ThreadId.make("thread-native-account-command"),
-              runId: null,
-              nodeId: null,
-              providerThreadId: null,
-              providerTurnId: null,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: idx + 1,
-              status: "completed" as const,
-              title: null,
-              startedAt: now,
-              completedAt: now,
-              updatedAt: now,
-              type: "user_message" as const,
-              createdBy: "user" as const,
-              creationSource: "web" as const,
-              inputIntent: "turn_start" as const,
-              messageId: entry.id,
-              text: entry.text,
-              attachments: [],
-            },
-          })),
-          totalItems: timelineItems.length,
-          hasMore: false,
-          hasEarlier: false,
-        }),
+      const toRow = (entry: (typeof timelineItems)[number], idx: number) => ({
+        position: idx,
+        visibility: "local" as const,
+        sourceThreadId: ThreadId.make("thread-native-account-command"),
+        sourceItemId: entry.itemId,
+        item: {
+          id: entry.itemId,
+          threadId: ThreadId.make("thread-native-account-command"),
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: idx + 1,
+          status: "completed" as const,
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "user_message" as const,
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          inputIntent: "turn_start" as const,
+          messageId: entry.id,
+          text: entry.text,
+          attachments: [],
+        },
+      });
+      const getTimelinePage = vi.fn<ProjectionStore.ProjectionStoreV2Shape["getTimelinePage"]>(
+        (_threadId, options) => {
+          const rows = timelineItems.map(toRow);
+          if (options.itemId !== undefined) {
+            const matched = rows.filter((row) => row.item.id === options.itemId);
+            return Effect.succeed({
+              items: matched,
+              totalItems: rows.length,
+              hasMore: false,
+              hasEarlier: false,
+            });
+          }
+          const before = options.beforePosition ?? Number.POSITIVE_INFINITY;
+          const eligible = rows.filter((row) => row.position < before);
+          const page =
+            options.beforePosition === undefined
+              ? eligible.slice(0, options.limit)
+              : eligible.slice(Math.max(0, eligible.length - options.limit));
+          return Effect.succeed({
+            items: page,
+            totalItems: rows.length,
+            hasMore: false,
+            hasEarlier: false,
+          });
+        },
       );
       const harness = makeLocalCommandHarness({
         text: "Current prompt",
@@ -3519,12 +3591,24 @@ effectIt.effect(
       const startInput = harness.startRootRun.mock.calls[0]?.[0];
       expect(startInput?.loadRecentHumanMessages).toBeDefined();
       const loaded = yield* startInput!.loadRecentHumanMessages!;
-      expect(getTimelinePage).toHaveBeenCalledTimes(1);
-      expect(getTimelinePage).toHaveBeenCalledWith(ThreadId.make("thread-native-account-command"), {
-        view: "human_messages",
-        beforePosition: Number.POSITIVE_INFINITY,
-        limit: 15,
-      });
+      expect(getTimelinePage).toHaveBeenNthCalledWith(
+        1,
+        ThreadId.make("thread-native-account-command"),
+        {
+          view: "activity",
+          itemId: currentTurnItemId,
+          limit: 1,
+        },
+      );
+      expect(getTimelinePage).toHaveBeenNthCalledWith(
+        2,
+        ThreadId.make("thread-native-account-command"),
+        {
+          view: "human_messages",
+          beforePosition: 6,
+          limit: 15,
+        },
+      );
       expect(loaded).toHaveLength(5);
       expect(loaded.slice(0, 4)).toEqual([
         "Second human prompt",

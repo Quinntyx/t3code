@@ -5,6 +5,7 @@ import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCi
 import {
   CommandId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  idleCompactionOf,
   latestProviderTurnForAttempt,
   withMessageSenderNote,
   type OrchestrationV2DomainEvent,
@@ -298,7 +299,8 @@ function recentHumanMessagesBefore(
           candidate.role === "user" &&
           candidate.createdBy === "user" &&
           candidate.delegatedCompletion === undefined &&
-          candidate.notification === undefined,
+          candidate.notification === undefined &&
+          idleCompactionOf(candidate) === undefined,
       )
       .map((candidate) => candidate.text),
   );
@@ -2291,14 +2293,28 @@ export const layer: Layer.Layer<
       const deliverySession = carriesPendingContext
         ? makeDeliverySession(session, startWithHandoffs)
         : session;
+      const currentTurnItemId = projection.turnItems.find(
+        (item) => item.type === "user_message" && item.messageId === message.id,
+      )?.id;
       const loadRecentHumanMessages: Effect.Effect<ReadonlyArray<string>> = Effect.suspend(() =>
-        projectionStore.getTimelinePage(projection.thread.id, {
-          view: "human_messages",
-          beforePosition: Number.POSITIVE_INFINITY,
-          limit: RECENT_HUMAN_MESSAGE_PAGE_LIMIT,
-        }),
-      ).pipe(
-        Effect.map((page) => {
+        Effect.gen(function* () {
+          let beforePosition = Number.POSITIVE_INFINITY;
+          if (currentTurnItemId !== undefined) {
+            const current = yield* projectionStore.getTimelinePage(projection.thread.id, {
+              view: "activity",
+              itemId: currentTurnItemId,
+              limit: 1,
+            });
+            const position = current.items[0]?.position;
+            if (position !== undefined) {
+              beforePosition = position;
+            }
+          }
+          const page = yield* projectionStore.getTimelinePage(projection.thread.id, {
+            view: "human_messages",
+            beforePosition,
+            limit: RECENT_HUMAN_MESSAGE_PAGE_LIMIT,
+          });
           const userItems = page.items.filter((row) => row.item.type === "user_message");
           const currentIndex = userItems.findIndex(
             (row) => row.item.type === "user_message" && row.item.messageId === message.id,
@@ -2308,6 +2324,7 @@ export const layer: Layer.Layer<
             prior.map((row) => (row.item.type === "user_message" ? row.item.text : "")),
           );
         }),
+      ).pipe(
         Effect.catchCause(() =>
           Effect.succeed(recentHumanMessagesBefore(projection.messages, message.id)),
         ),

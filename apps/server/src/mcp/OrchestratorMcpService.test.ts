@@ -2719,20 +2719,66 @@ describe("OrchestratorMcpService provider resolution", () => {
             { id: "cliproxyapi/gpt-6.2-sol" },
           ]);
 
-          // Multi-hub route where one hub has an error must not claim exhaustion, and an exhausted
-          // hub where one account lacks resetsAt still reports the other account's known reset.
+          // Multi-hub route where one hub has an error or missing snapshot must not claim
+          // exhaustion, an exhausted hub where one account lacks resetsAt still reports the other
+          // account's known reset, and a local provider with both exhausted ownLimits and a healthy
+          // native source must not claim exhaustion.
           const secondHubOrigin = "http://hub-b.local:8317";
+          const missingHubOrigin = "http://hub-missing.local:8317";
           const edgeProviders: ReadonlyArray<ServerProvider> = [
             {
               ...providerSnapshot({
                 instanceId: piInstanceId,
                 driver: ProviderDriverKind.make("pi"),
               }),
-              models: [model("cliproxyapi/claude-opus-5-5"), model("cliproxyapi/gpt-6.2-sol")],
+              models: [
+                model("cliproxyapi/claude-opus-5-5"),
+                model("cliproxyapi/gpt-6.2-sol"),
+                model("cliproxyapi/gemini-4-neon"),
+              ],
               usageRoutes: [
                 { driver: ProviderDriverKind.make("claudeAgent"), origin: hubOrigin },
                 { driver: ProviderDriverKind.make("codex"), origin: hubOrigin },
                 { driver: ProviderDriverKind.make("codex"), origin: secondHubOrigin },
+                { driver: ProviderDriverKind.make("antigravity"), origin: hubOrigin },
+                { driver: ProviderDriverKind.make("antigravity"), origin: missingHubOrigin },
+              ],
+            },
+            {
+              ...providerSnapshot({
+                instanceId: claudeInstanceId,
+                driver: ProviderDriverKind.make("claudeAgent"),
+              }),
+              models: [model("claude-sonnet-5-5")],
+              usageLimits: {
+                checkedAt: "2026-08-04T11:59:00.000Z",
+                windows: [
+                  {
+                    id: "five_hour",
+                    kind: "session",
+                    label: "5h",
+                    usedPercent: 100,
+                    resetsAt: "2026-08-04T14:00:00.000Z",
+                  },
+                ],
+              },
+              usageSources: [
+                {
+                  id: "native-healthy",
+                  label: "Secondary Claude",
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  limits: {
+                    checkedAt: "2026-08-04T11:59:00.000Z",
+                    windows: [
+                      {
+                        id: "five_hour",
+                        kind: "session",
+                        label: "5h",
+                        usedPercent: 25,
+                      },
+                    ],
+                  },
+                },
               ],
             },
           ];
@@ -2794,6 +2840,23 @@ describe("OrchestratorMcpService provider resolution", () => {
                     ],
                   },
                 },
+                {
+                  id: "antigravity-exhausted",
+                  driver: ProviderDriverKind.make("antigravity"),
+                  models: ["gemini-4-neon"],
+                  usageLimits: {
+                    checkedAt: "2026-08-04T11:59:00.000Z",
+                    windows: [
+                      {
+                        id: "primary",
+                        kind: "session",
+                        label: "5h",
+                        usedPercent: 100,
+                        resetsAt: "2026-08-04T14:00:00.000Z",
+                      },
+                    ],
+                  },
+                },
               ],
             },
             {
@@ -2831,10 +2894,14 @@ describe("OrchestratorMcpService provider resolution", () => {
                           driver: ProviderDriverKind.make("pi"),
                           enabled: true,
                         },
+                        [claudeInstanceId]: {
+                          driver: ProviderDriverKind.make("claudeAgent"),
+                          enabled: true,
+                        },
                       },
                     }),
                     providerRegistryLayer(edgeProviders),
-                    adapterRegistryLayer([piInstanceId]),
+                    adapterRegistryLayer([piInstanceId, claudeInstanceId]),
                     Layer.mock(UsageLimitSources.UsageLimitSources)({
                       current: Effect.succeed(edgeHubSnapshots),
                     }),
@@ -2859,7 +2926,13 @@ describe("OrchestratorMcpService provider resolution", () => {
                 quotaResetsAt: "2026-08-04T14:15:00.000Z",
               },
               { id: "cliproxyapi/gpt-6.2-sol" },
+              { id: "cliproxyapi/gemini-4-neon" },
             ],
+          );
+          assert.deepEqual(
+            edgeCaps.providers.find((provider) => provider.providerInstanceId === claudeInstanceId)
+              ?.models,
+            [{ id: "claude-sonnet-5-5" }],
           );
         }),
     );
