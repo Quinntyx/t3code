@@ -127,6 +127,13 @@ export const UsageLimitSourceAccount = Schema.Struct({
 });
 export type UsageLimitSourceAccount = typeof UsageLimitSourceAccount.Type;
 
+export const UsageLimitSourceUnmeteredProvider = Schema.Struct({
+  driver: ProviderDriverKind,
+  /** Models routed to this unmetered provider; omitted when the hub did not list them. */
+  models: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+});
+export type UsageLimitSourceUnmeteredProvider = typeof UsageLimitSourceUnmeteredProvider.Type;
+
 export const UsageLimitSourceSnapshot = Schema.Struct({
   id: UsageLimitSourceId,
   kind: Schema.Literal("cliproxy"),
@@ -137,6 +144,8 @@ export const UsageLimitSourceSnapshot = Schema.Struct({
   endpoint: Schema.optional(TrimmedNonEmptyString),
   checkedAt: IsoDateTime,
   accounts: ForwardCompatibleArray(UsageLimitSourceAccount),
+  /** Enabled hub providers without metered usage data; their routed models have unknown quota. */
+  unmeteredProviders: Schema.optional(ForwardCompatibleArray(UsageLimitSourceUnmeteredProvider)),
   error: Schema.optional(TrimmedNonEmptyString),
 });
 export type UsageLimitSourceSnapshot = typeof UsageLimitSourceSnapshot.Type;

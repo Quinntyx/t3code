@@ -82,6 +82,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import {
   exhaustedUsageWindow,
+  hubHasUnmeteredRoute,
   resolveProviderUsageTarget,
   usageLimitResetAt,
   usageOrigin,
@@ -457,6 +458,7 @@ function modelQuotaAnnotation(
       target.route.origins.every((origin) => healthyOrigins.has(origin));
     const exhausted =
       allRoutedOriginsHealthy &&
+      !hubHasUnmeteredRoute(target.hubs, target.route.driver, modelSlug) &&
       target.accounts.length > 0 &&
       target.accounts.every(
         (account) =>

@@ -124,9 +124,61 @@ const make = Effect.gen(function* () {
           const transcript = yield* threads
             .getThreadTranscript(input.threadId)
             .pipe(Effect.provideService(ServerEnvironment.ServerEnvironmentIdentity, environment));
+          const messagesByKey = new Map(
+            projection.messages.map((msg) => [`${input.threadId}:${msg.id}`, msg] as const),
+          );
+          const ancestorMessageIdsByThread = new Map<
+            typeof input.threadId,
+            Array<(typeof projection.messages)[number]["id"]>
+          >();
+          for (const row of transcript.items) {
+            if (
+              row.item.type === "user_message" &&
+              row.item.createdBy === "user" &&
+              row.sourceThreadId !== input.threadId
+            ) {
+              const ids = ancestorMessageIdsByThread.get(row.sourceThreadId) ?? [];
+              ids.push(row.item.messageId);
+              ancestorMessageIdsByThread.set(row.sourceThreadId, ids);
+            }
+          }
+          for (const [sourceThreadId, messageIds] of ancestorMessageIdsByThread) {
+            const { messages } = yield* threads.getThreadRecords(sourceThreadId, ["messages"], {
+              messageIds,
+            });
+            for (const msg of messages) {
+              messagesByKey.set(`${sourceThreadId}:${msg.id}`, msg);
+            }
+          }
           const context = transcript.items.flatMap((row) => {
             const message = historicalMessage(row.item);
-            return message === null ? [] : [{ role: message.role, text: message.text }];
+            if (message === null) return [];
+            if (row.item.type !== "user_message") {
+              return [{ role: message.role, text: message.text }];
+            }
+            const backingMessage = messagesByKey.get(`${row.sourceThreadId}:${row.item.messageId}`);
+            const isLegacyMachineImport =
+              (row.sourceItemId.startsWith("machine:") || row.item.id.startsWith("machine:")) &&
+              backingMessage?.humanAuthored !== true;
+            const isVerifiedHuman =
+              row.item.createdBy === "user" &&
+              row.item.idleCompaction === undefined &&
+              !isLegacyMachineImport &&
+              backingMessage?.delegatedCompletion === undefined &&
+              backingMessage?.notification === undefined &&
+              backingMessage?.idleCompaction === undefined;
+            return [
+              {
+                role: message.role,
+                text: message.text,
+                createdBy: isVerifiedHuman
+                  ? ("user" as const)
+                  : row.item.createdBy === "user"
+                    ? ("system" as const)
+                    : row.item.createdBy,
+                creationSource: row.item.creationSource,
+              },
+            ];
           });
           const snapshot: MachineHandoffSnapshot = {
             version: 1,

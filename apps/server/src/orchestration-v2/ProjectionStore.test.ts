@@ -13505,6 +13505,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             readonly summary: string;
           };
           readonly idleCompaction?: "onReturn" | "beforeCacheExpires";
+          readonly itemId?: TurnItemId;
+          readonly humanAuthored?: true;
         }) =>
           Effect.gen(function* () {
             const messageId = MessageId.make(`msg:${input.id}`);
@@ -13525,6 +13527,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
                 text: input.text,
                 attachments: [],
                 streaming: false,
+                ...(input.humanAuthored === true ? { humanAuthored: true as const } : {}),
                 ...(input.delegatedCompletion === undefined
                   ? {}
                   : { delegatedCompletion: input.delegatedCompletion }),
@@ -13545,7 +13548,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
               payload:
                 input.role === "user"
                   ? {
-                      id: TurnItemId.make(`item:${input.id}`),
+                      id: input.itemId ?? TurnItemId.make(`item:${input.id}`),
                       threadId,
                       runId,
                       nodeId: null,
@@ -13645,6 +13648,25 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           createdBy: "user",
           text: "Second real human directive",
         });
+        // Older machine-handoff imports wrote createdBy: "user" with no humanAuthored proof -> excluded.
+        yield* addMessage({
+          id: "machine-legacy",
+          itemId: TurnItemId.make("machine:legacy-cmd:0"),
+          ordinal: 8,
+          role: "user",
+          createdBy: "user",
+          text: "Legacy machine handoff with unknown provenance",
+        });
+        // Newer machine-handoff imports mark verified human messages with humanAuthored: true -> included.
+        yield* addMessage({
+          id: "machine-verified",
+          itemId: TurnItemId.make("machine:verified-cmd:0"),
+          ordinal: 9,
+          role: "user",
+          createdBy: "user",
+          humanAuthored: true,
+          text: "Verified machine-handoff human directive",
+        });
 
         const page = yield* store.getTimelinePage(threadId, {
           view: "human_messages",
@@ -13654,7 +13676,11 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           page.items.map((row) =>
             row.item.type === "user_message" ? row.item.text : row.item.type,
           ),
-          ["First real human directive", "Second real human directive"],
+          [
+            "First real human directive",
+            "Second real human directive",
+            "Verified machine-handoff human directive",
+          ],
         );
         const newestOne = yield* store.getTimelinePage(threadId, {
           view: "human_messages",
@@ -13663,11 +13689,23 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         });
         assert.deepEqual(
           newestOne.items.map((row) => (row.item.type === "user_message" ? row.item.text : "")),
-          ["Second real human directive"],
+          ["Verified machine-handoff human directive"],
         );
         assert.isTrue(newestOne.hasEarlier);
 
         // Exact itemId lookup under view: "human_messages" still enforces the human-message filter.
+        const exactLegacyMachine = yield* store.getTimelinePage(threadId, {
+          view: "human_messages",
+          itemId: TurnItemId.make("machine:legacy-cmd:0"),
+          limit: 1,
+        });
+        assert.equal(exactLegacyMachine.items.length, 0);
+        const exactVerifiedMachine = yield* store.getTimelinePage(threadId, {
+          view: "human_messages",
+          itemId: TurnItemId.make("machine:verified-cmd:0"),
+          limit: 1,
+        });
+        assert.equal(exactVerifiedMachine.items.length, 1);
         const exactHuman = yield* store.getTimelinePage(threadId, {
           view: "human_messages",
           itemId: TurnItemId.make("item:human-1"),
@@ -13780,9 +13818,16 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           [
             "First real human directive",
             "Second real human directive",
+            "Verified machine-handoff human directive",
             "Third human directive in fork",
           ],
         );
+        const forkExactLegacyMachine = yield* store.getTimelinePage(forkId, {
+          view: "human_messages",
+          itemId: TurnItemId.make("machine:legacy-cmd:0"),
+          limit: 1,
+        });
+        assert.equal(forkExactLegacyMachine.items.length, 0);
         const forkExactWake = yield* store.getTimelinePage(forkId, {
           view: "human_messages",
           itemId: TurnItemId.make("item:wake-1"),

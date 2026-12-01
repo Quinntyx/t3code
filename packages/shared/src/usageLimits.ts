@@ -1573,34 +1573,78 @@ function matchRoutedHubAccount(
   return (account) => byModel(account);
 }
 
+function hubModelSlugCandidates(model: string | null): ReadonlyArray<string> {
+  if (model == null) return [];
+  // Claude Code's 1M-context suffix is not part of the model id a hub routes.
+  const full = model.replace(/\[1m\]$/i, "");
+  // The hub routes a thinking suffix such as "gpt-5.2(high)" by its base model when one lists it.
+  const withoutParen = full.replace(/\([^)]*\)$/, "");
+  const withoutFast = withoutParen.replace(/:fast$/i, "");
+  // Pi prefixes routed slugs with its provider id (e.g. "cliproxyapi/z-ai/glm-5.3-flash" -> "z-ai/glm-5.3-flash").
+  const stripFirst = (value: string) =>
+    value.includes("/") ? value.slice(value.indexOf("/") + 1) : undefined;
+  const stripLast = (value: string) =>
+    value.includes("/") ? value.slice(value.lastIndexOf("/") + 1) : undefined;
+  return [
+    ...new Set(
+      [
+        withoutParen,
+        full,
+        withoutFast,
+        stripFirst(withoutParen),
+        stripFirst(withoutFast),
+        stripLast(withoutFast),
+      ].filter((candidate): candidate is string => candidate !== undefined && candidate.length > 0),
+    ),
+  ];
+}
+
+/** True when any routed hub has an enabled unmetered provider that may serve the model. */
+export function hubHasUnmeteredRoute(
+  sources: UsageLimitSourceSnapshots,
+  driver: ServerProvider["driver"],
+  model: string | null,
+): boolean {
+  const candidates = hubModelSlugCandidates(model);
+  const anyExplicitListing =
+    candidates.length > 0 &&
+    sources.some(
+      (source) =>
+        source.accounts.some((account) =>
+          candidates.some((candidate) => account.models?.includes(candidate) === true),
+        ) ||
+        (source.unmeteredProviders ?? []).some((provider) =>
+          candidates.some((candidate) => provider.models?.includes(candidate) === true),
+        ),
+    );
+  return sources.some((source) =>
+    (source.unmeteredProviders ?? []).some((provider) => {
+      // Without a model list, an unmetered provider on this hub may serve any model routed to it.
+      if (provider.models === undefined) return true;
+      if (provider.models.length === 0) return false;
+      if (candidates.length === 0) return provider.driver === driver;
+      if (candidates.some((candidate) => provider.models!.includes(candidate))) return true;
+      // Unlisted aliases (e.g. "opus") fall back to driver matching when no hub route lists them.
+      return (
+        !anyExplicitListing &&
+        (provider.driver === driver ||
+          provider.models.some((listed) => quotaDriverForModel(provider.driver, listed) === driver))
+      );
+    }),
+  );
+}
+
 /** The hub accounts that serve a model: those that list it, else every account of the driver. */
 export function hubRoutes(
   sources: UsageLimitSourceSnapshots,
   driver: ServerProvider["driver"],
   model: string | null,
 ): (account: UsageLimitSourceAccount) => boolean {
-  // Claude Code's 1M-context suffix is not part of the model id a hub routes.
   const full = model?.replace(/\[1m\]$/i, "");
-  // The hub routes a thinking suffix such as "gpt-5.2(high)" by its base model when one lists it.
-  const withoutParen = full?.replace(/\([^)]*\)$/, "");
-  const withoutFast = withoutParen?.replace(/:fast$/i, "");
-  // Pi prefixes routed slugs with its provider id (e.g. "cliproxyapi/z-ai/glm-5.3-flash" -> "z-ai/glm-5.3-flash").
-  const stripFirst = (value: string | undefined) =>
-    value?.includes("/") ? value.slice(value.indexOf("/") + 1) : undefined;
-  const stripLast = (value: string | undefined) =>
-    value?.includes("/") ? value.slice(value.lastIndexOf("/") + 1) : undefined;
-  const lists = (id: string | undefined) =>
-    id !== undefined &&
+  const candidates = hubModelSlugCandidates(model);
+  const lists = (id: string) =>
     sources.some((source) => source.accounts.some((account) => account.models?.includes(id)));
-  const slug =
-    [
-      withoutParen,
-      full,
-      withoutFast,
-      stripFirst(withoutParen),
-      stripFirst(withoutFast),
-      stripLast(withoutFast),
-    ].find((candidate) => lists(candidate)) ?? full;
+  const slug = candidates.find(lists) ?? full;
   const listed = (account: UsageLimitSourceAccount) =>
     slug !== undefined && account.models?.includes(slug) === true;
   const serving = new Set(
@@ -1625,6 +1669,7 @@ export function hubPoolResetAt(
     hub?: UsageLimitSourceSnapshots[number],
   ) => boolean,
 ): string | null {
+  if (hubHasUnmeteredRoute(sources, driver, model)) return null;
   const routes = matchesAccount ?? hubRoutes(sources, driver, model);
   const matched = sources.flatMap((source) =>
     source.accounts.filter((entry) => routes(entry, source)),

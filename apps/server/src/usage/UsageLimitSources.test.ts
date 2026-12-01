@@ -550,10 +550,45 @@ it.each([
     model: "gemini-4-argon-high",
     expected: at(2),
   },
-])("hub pool reset: $name", ({ accounts, model, expected }) => {
+  {
+    name: "an unmetered provider serving the model keeps the hub reset unknown",
+    accounts: [{ models: ["claude-opus-5-5"], windows: [spent("five_hour", 2)] }],
+    unmeteredProviders: [{ driver: "openai-compat", models: ["claude-opus-5-5"] }],
+    model: "claude-opus-5-5",
+    expected: null,
+  },
+  {
+    name: "an unmetered provider listing only unrelated models does not hide exhaustion",
+    accounts: [{ models: ["claude-opus-5-5"], windows: [spent("five_hour", 2)] }],
+    unmeteredProviders: [{ driver: "deepseek", models: ["deepseek-chat"] }],
+    model: "claude-opus-5-5",
+    expected: at(2),
+  },
+  {
+    name: "an unmetered provider without a model list keeps the hub reset unknown",
+    accounts: [{ models: ["claude-opus-5-5"], windows: [spent("five_hour", 2)] }],
+    unmeteredProviders: [{ driver: "custom-proxy" }],
+    model: "claude-opus-5-5",
+    expected: null,
+  },
+])("hub pool reset: $name", ({ accounts, unmeteredProviders, model, expected }) => {
   expect(
     UsageLimitSources.hubPoolResetAt(
-      [hub(accounts)],
+      [
+        {
+          ...hub(accounts),
+          ...(unmeteredProviders === undefined
+            ? {}
+            : {
+                unmeteredProviders: unmeteredProviders.map((provider) => ({
+                  driver: ProviderDriverKind.make(provider.driver),
+                  ...("models" in provider && provider.models !== undefined
+                    ? { models: provider.models }
+                    : {}),
+                })),
+              }),
+        },
+      ],
       ProviderDriverKind.make("claudeAgent"),
       model,
       NOW,

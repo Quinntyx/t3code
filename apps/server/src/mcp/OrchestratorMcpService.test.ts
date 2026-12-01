@@ -3028,6 +3028,79 @@ describe("OrchestratorMcpService provider resolution", () => {
               },
             ],
           );
+
+          // An enabled unmetered provider on the same hub serving claude-opus-5-5 keeps its
+          // availability unknown while unrelated exhausted models (gpt-6.2-sol) stay exhausted.
+          const unmeteredHubSnapshots: ReadonlyArray<UsageLimitSourceSnapshot> =
+            edgeHubSnapshots.map((snapshot) =>
+              snapshot.id === UsageLimitSourceId.make("hub-1")
+                ? {
+                    ...snapshot,
+                    unmeteredProviders: [
+                      {
+                        driver: ProviderDriverKind.make("openai-compat"),
+                        models: ["claude-opus-5-5"],
+                      },
+                    ],
+                  }
+                : snapshot,
+            );
+          const unmeteredCaps = yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            return yield* service.capabilities(scope, {});
+          }).pipe(
+            Effect.provide(
+              layerOrchestratorService.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    NodeServices.layer,
+                    NodeCrypto.layer,
+                    Layer.mock(ThreadManagementService.ThreadManagementService)({
+                      getThreadRecords: () =>
+                        Effect.succeed(
+                          parentProjection([], {
+                            instanceId: piInstanceId,
+                            model: "cliproxyapi/gpt-6.2-sol",
+                          }),
+                        ),
+                    }),
+                    ServerSettings.layerTest({
+                      providerInstances: {
+                        [piInstanceId]: {
+                          driver: ProviderDriverKind.make("pi"),
+                          enabled: true,
+                        },
+                      },
+                    }),
+                    providerRegistryLayer(subProviderPi),
+                    adapterRegistryLayer([piInstanceId]),
+                    Layer.mock(UsageLimitSources.UsageLimitSources)({
+                      current: Effect.succeed(unmeteredHubSnapshots),
+                    }),
+                    Layer.mock(ProjectService.ProjectService)({
+                      getById: () => Effect.succeedNone,
+                    }),
+                    Layer.mock(SecretRequests.SecretRequests)({}),
+                    Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+                    Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+                  ),
+                ),
+              ),
+            ),
+          );
+          assert.deepEqual(
+            unmeteredCaps.providers.find((provider) => provider.providerInstanceId === piInstanceId)
+              ?.models,
+            [
+              {
+                id: "cliproxyapi/gpt-6.2-sol",
+                quotaExhausted: true,
+                quotaResetsAt: "2026-08-04T14:00:00.000Z",
+              },
+              { id: "cliproxyapi-backup/gpt-6.2-sol" },
+              { id: "t3-discover-hub/claude-opus-5-5" },
+            ],
+          );
         }),
     );
 

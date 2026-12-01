@@ -8,6 +8,7 @@ import {
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
+import { OrchestrationV2Actor, OrchestrationV2CreationSource } from "./orchestrationV2.ts";
 import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
 
 export const MACHINE_HANDOFF_MAX_BYTES = 8 * 1024 * 1024;
@@ -15,6 +16,8 @@ export const MachineHandoffContext = Schema.Array(
   Schema.Struct({
     role: Schema.Literals(["user", "assistant"]),
     text: Schema.String.check(Schema.isMaxLength(MACHINE_HANDOFF_MAX_BYTES)),
+    createdBy: Schema.optional(OrchestrationV2Actor),
+    creationSource: Schema.optional(OrchestrationV2CreationSource),
   }),
 ).check(Schema.isMaxLength(10_000));
 export const MachineHandoffGitSnapshot = Schema.Struct({

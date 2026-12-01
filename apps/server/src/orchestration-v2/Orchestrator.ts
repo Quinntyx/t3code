@@ -17169,6 +17169,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
         for (const [ordinal, message] of command.context.entries()) {
           const messageId = MessageId.make(`machine:${command.commandId}:${ordinal}`);
+          // Preserve verified provenance from newer snapshots; older snapshots without createdBy
+          // have unknown authorship and must not be treated as verified human prompts.
+          const importedCreatedBy =
+            message.role === "user" ? (message.createdBy ?? "system") : "agent";
+          const importedCreationSource =
+            message.role === "user" ? (message.creationSource ?? "server") : "server";
+          const verifiedHuman = message.role === "user" && message.createdBy === "user";
           yield* emitEvent({
             type: "message.updated",
             threadId: command.threadId,
@@ -17178,9 +17185,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               threadId: command.threadId,
               runId: null,
               nodeId: null,
-              createdBy: message.role === "user" ? "user" : "agent",
-              creationSource: "server",
-              ...message,
+              createdBy: importedCreatedBy,
+              creationSource: importedCreationSource,
+              role: message.role,
+              text: message.text,
+              ...(verifiedHuman ? { humanAuthored: true as const } : {}),
               attachments: [],
               streaming: false,
               createdAt: now,
@@ -17214,8 +17223,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ? {
                     ...base,
                     type: "user_message",
-                    createdBy: "user",
-                    creationSource: "server",
+                    createdBy: importedCreatedBy,
+                    creationSource: importedCreationSource,
                     inputIntent: "turn_start",
                     attachments: [],
                   }

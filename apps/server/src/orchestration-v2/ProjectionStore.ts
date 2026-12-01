@@ -8486,6 +8486,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       const humanMessagesOnly = options.view === "human_messages";
       const humanMessagePredicate = sql`AND item.type = 'user_message'
             AND json_extract(item.payload_json, '$.createdBy') = 'user'
+            AND json_extract(item.payload_json, '$.idleCompaction') IS NULL
             AND NOT EXISTS (
               SELECT 1 FROM orchestration_v2_projection_messages msg
               WHERE msg.thread_id = item.thread_id
@@ -8495,6 +8496,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   OR json_extract(msg.payload_json, '$.notification') IS NOT NULL
                   OR json_extract(msg.payload_json, '$.idleCompaction') IS NOT NULL
                 )
+            )
+            AND (
+              item.turn_item_id NOT LIKE 'machine:%'
+              OR EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_messages msg
+                WHERE msg.thread_id = item.thread_id
+                  AND msg.message_id = json_extract(item.payload_json, '$.messageId')
+                  AND json_extract(msg.payload_json, '$.humanAuthored') = 1
+              )
             )`;
       if (options.itemId !== undefined) {
         const found = (yield* local.read(
@@ -8642,27 +8652,48 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 options.view !== "human_messages"
                   ? []
                   : [...new Set(index.visible.map((row) => row.sourceThreadId))];
-              const nonHumanUserMessages =
-                nonHumanThreadIds.length === 0
-                  ? undefined
-                  : new Set(
-                      (yield* sql<{ thread_id: string; message_id: string }>`
-          SELECT msg.thread_id, msg.message_id
+              const nonHumanUserMessages = new Set<string>();
+              const verifiedMachineHumanMessages = new Set<string>();
+              if (nonHumanThreadIds.length > 0) {
+                const flaggedMessages = yield* sql<{
+                  thread_id: string;
+                  message_id: string;
+                  is_non_human: number;
+                  is_verified_human: number;
+                }>`
+          SELECT msg.thread_id, msg.message_id,
+            CASE WHEN (
+              json_extract(msg.payload_json, '$.delegatedCompletion') IS NOT NULL
+              OR json_extract(msg.payload_json, '$.notification') IS NOT NULL
+              OR json_extract(msg.payload_json, '$.idleCompaction') IS NOT NULL
+            ) THEN 1 ELSE 0 END AS is_non_human,
+            CASE WHEN json_extract(msg.payload_json, '$.humanAuthored') = 1 THEN 1 ELSE 0 END AS is_verified_human
           FROM orchestration_v2_projection_messages AS msg
           WHERE msg.thread_id IN ${sql.in(nonHumanThreadIds)}
             AND (
               json_extract(msg.payload_json, '$.delegatedCompletion') IS NOT NULL
               OR json_extract(msg.payload_json, '$.notification') IS NOT NULL
               OR json_extract(msg.payload_json, '$.idleCompaction') IS NOT NULL
-            )`).map((row) => `${row.thread_id}:${row.message_id}`),
-                    );
+              OR json_extract(msg.payload_json, '$.humanAuthored') = 1
+            )`;
+                for (const row of flaggedMessages) {
+                  const key = `${row.thread_id}:${row.message_id}`;
+                  if (row.is_non_human === 1) nonHumanUserMessages.add(key);
+                  if (row.is_verified_human === 1) verifiedMachineHumanMessages.add(key);
+                }
+              }
               const isHumanMessageRow = (row: (typeof index.visible)[number]) =>
                 row.item.type === "user_message" &&
                 row.item.createdBy === "user" &&
                 !(
                   row.item.messageId !== undefined &&
-                  nonHumanUserMessages?.has(`${row.sourceThreadId}:${row.item.messageId}`)
-                );
+                  nonHumanUserMessages.has(`${row.sourceThreadId}:${row.item.messageId}`)
+                ) &&
+                (!row.sourceItemId.startsWith("machine:") ||
+                  (row.item.messageId !== undefined &&
+                    verifiedMachineHumanMessages.has(
+                      `${row.sourceThreadId}:${row.item.messageId}`,
+                    )));
               const inView = index.visible
                 .map((row, position) => ({ ...row, position }))
                 .filter((row) =>

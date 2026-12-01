@@ -852,9 +852,36 @@ describe("CLIProxyAPI v8 provider discovery", () => {
     model_ids: [],
     usage_supported: true,
   };
+  const unmeteredListedProvider = {
+    id: "openai-compat",
+    name: "OpenAI Compat",
+    disabled: false,
+    model_ids: ["claude-opus-5-5"],
+    usage_supported: false,
+  };
+  const unmeteredUnlistedProvider = {
+    id: "custom-proxy",
+    name: "Custom Proxy",
+    disabled: false,
+    usage_supported: false,
+  };
+  const disabledUnmeteredProvider = {
+    id: "disabled-proxy",
+    name: "Disabled Proxy",
+    disabled: true,
+    model_ids: ["gpt-6.2-sol"],
+    usage_supported: false,
+  };
   const v8 = {
     providers: {
-      providers: [...v8Management.providers.providers, codexProvider, disabledProvider],
+      providers: [
+        ...v8Management.providers.providers,
+        codexProvider,
+        disabledProvider,
+        unmeteredListedProvider,
+        unmeteredUnlistedProvider,
+        disabledUnmeteredProvider,
+      ],
     },
     usage: v8Management.usage,
   };
@@ -864,8 +891,15 @@ describe("CLIProxyAPI v8 provider discovery", () => {
       yield* TestClock.setTime(1788710400000);
       const test = fixture({ v8 });
       const api = yield* test.api;
-      const result = yield* api.readAccounts(config);
+      const reading = yield* api.readSourceUsage(config);
+      const result = reading.accounts;
       const byId = new Map(result.map((account) => [account.id, account]));
+
+      expect(reading.unmeteredProviders).toEqual([
+        { driver: "inco", models: ["deepseek-v4.1-flash:fast", "my-custom-model:fast"] },
+        { driver: "openai-compat", models: ["claude-opus-5-5"] },
+        { driver: "custom-proxy" },
+      ]);
 
       expect(
         test.requests.map((request) => request.path).filter((path) => path.includes("/v8/")),

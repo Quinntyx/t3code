@@ -3284,3 +3284,54 @@ it.each([
     assert.isAtMost(reads.count, 2 * (size + size));
   },
 );
+
+it.effect(
+  "thread.machine-import preserves human provenance and keeps older or synthetic entries out of human_messages",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:machine-import-provenance");
+      yield* orchestrator.dispatch({
+        type: "thread.machine-import",
+        commandId: CommandId.make("command:machine-import-provenance"),
+        threadId,
+        projectId: ProjectId.make("project:machine-import-provenance"),
+        title: "Imported provenance",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "server",
+        context: [
+          { role: "user", text: "Verified human prompt", createdBy: "user", creationSource: "web" },
+          { role: "assistant", text: "Working on it." },
+          {
+            role: "user",
+            text: "Delegated task finished",
+            createdBy: "agent",
+            creationSource: "server",
+          },
+          { role: "user", text: "Legacy snapshot prompt without provenance" },
+        ],
+      });
+      const page = yield* projections.getTimelinePage(threadId, {
+        view: "human_messages",
+        limit: 10,
+      });
+      assert.deepEqual(
+        page.items.map((row) => (row.item.type === "user_message" ? row.item.text : row.item.type)),
+        ["Verified human prompt"],
+      );
+      const { messages } = yield* projections.getThreadRecords(threadId, ["messages"]);
+      const byText = new Map(messages.map((message) => [message.text, message]));
+      assert.equal(byText.get("Verified human prompt")?.createdBy, "user");
+      assert.equal(byText.get("Verified human prompt")?.humanAuthored, true);
+      assert.equal(byText.get("Delegated task finished")?.createdBy, "agent");
+      assert.isUndefined(byText.get("Delegated task finished")?.humanAuthored);
+      assert.equal(byText.get("Legacy snapshot prompt without provenance")?.createdBy, "system");
+      assert.isUndefined(byText.get("Legacy snapshot prompt without provenance")?.humanAuthored);
+    }).pipe(Effect.provide(layerTest)),
+);

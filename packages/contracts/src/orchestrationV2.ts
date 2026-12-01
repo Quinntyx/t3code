@@ -1625,6 +1625,8 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
   streaming: Schema.Boolean,
   createdAt: Schema.DateTimeUtc,
   updatedAt: Schema.DateTimeUtc,
+  /** Set on machine-handoff user messages whose source provenance was verified as human-authored. */
+  humanAuthored: Schema.optional(Schema.Literal(true)),
   delegatedCompletion: Schema.optional(
     Schema.Struct({
       parentRunId: RunId,
@@ -4003,7 +4005,12 @@ const OrchestrationV2InternalCommand = Schema.Union([
     branch: Schema.NullOr(TrimmedNonEmptyString),
     worktreePath: Schema.NullOr(TrimmedNonEmptyString),
     context: Schema.Array(
-      Schema.Struct({ role: Schema.Literals(["user", "assistant"]), text: Schema.String }),
+      Schema.Struct({
+        role: Schema.Literals(["user", "assistant"]),
+        text: Schema.String,
+        createdBy: Schema.optional(OrchestrationV2Actor),
+        creationSource: Schema.optional(OrchestrationV2CreationSource),
+      }),
     ),
   }),
   // The server issues this after checking the value against the run's declared schema.

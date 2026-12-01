@@ -516,3 +516,246 @@ it.effect.each([
       expect(git(destination, "status", "--porcelain=v1")).toBe("");
     }),
 );
+
+it.effect("preserves human vs synthetic user-message provenance on machine handoff export", () =>
+  Effect.gen(function* () {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-machine-provenance-"));
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true })),
+    );
+    const repo = NodePath.join(root, "repo");
+    NodeFS.mkdirSync(repo, { recursive: true });
+    const git = (...args: ReadonlyArray<string>) =>
+      NodeChildProcess.execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+    git("init", "-b", "main");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    NodeFS.writeFileSync(NodePath.join(repo, "README.md"), "hello\n");
+    git("add", "README.md");
+    git("commit", "-m", "init");
+
+    const threadId = ThreadId.make("provenance-export-thread");
+    const projectId = ProjectId.make("provenance-export-project");
+    const runId = RunId.make("provenance-export-run");
+    const providerInstanceId = ProviderInstanceId.make("source");
+    const now = DateTime.makeUnsafe("2026-10-01T00:00:00Z");
+    const base = emptyProjection({
+      id: EventId.make("provenance-export-created"),
+      type: "thread.created",
+      threadId,
+      occurredAt: now,
+      payload: {
+        createdBy: "user",
+        creationSource: "web",
+        id: threadId,
+        projectId,
+        title: "Provenance export",
+        providerInstanceId,
+        modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "main",
+        worktreePath: null,
+        activeProviderThreadId: null,
+        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        lastVisitedAt: null,
+        deletedAt: null,
+      },
+    });
+    const humanMsgId = MessageId.make("msg-human");
+    const wakeMsgId = MessageId.make("msg-wake");
+    const idleMsgId = MessageId.make("msg-idle");
+    const legacyMachineMsgId = MessageId.make("msg-legacy-machine");
+    const messages: OrchestrationV2ThreadProjection["messages"] = [
+      {
+        id: humanMsgId,
+        threadId,
+        runId,
+        nodeId: null,
+        role: "user",
+        createdBy: "user",
+        creationSource: "web",
+        text: "Real human request",
+        attachments: [],
+        streaming: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: wakeMsgId,
+        threadId,
+        runId,
+        nodeId: null,
+        role: "user",
+        createdBy: "agent",
+        creationSource: "server",
+        text: "Delegated task finished",
+        delegatedCompletion: { parentRunId: runId, generation: 1, taskIds: [] },
+        attachments: [],
+        streaming: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: idleMsgId,
+        threadId,
+        runId,
+        nodeId: null,
+        role: "user",
+        createdBy: "user",
+        creationSource: "server",
+        text: "/compact",
+        idleCompaction: "onReturn",
+        attachments: [],
+        streaming: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: legacyMachineMsgId,
+        threadId,
+        runId: null,
+        nodeId: null,
+        role: "user",
+        createdBy: "user",
+        creationSource: "server",
+        text: "Old machine import without provenance",
+        attachments: [],
+        streaming: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ];
+    const makeItem = (
+      id: string,
+      ordinal: number,
+      messageId: MessageId,
+      createdBy: "user" | "agent",
+      creationSource: "web" | "server",
+      text: string,
+    ) => ({
+      position: ordinal,
+      visibility: "local" as const,
+      sourceThreadId: threadId,
+      sourceItemId: TurnItemId.make(id),
+      item: {
+        id: TurnItemId.make(id),
+        threadId,
+        runId,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal,
+        status: "completed" as const,
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "user_message" as const,
+        createdBy,
+        creationSource,
+        inputIntent: "turn_start" as const,
+        messageId,
+        text,
+        attachments: [],
+      },
+    });
+    const visibleTurnItems = [
+      makeItem("item-human", 0, humanMsgId, "user", "web", "Real human request"),
+      makeItem("item-wake", 1, wakeMsgId, "agent", "server", "Delegated task finished"),
+      makeItem("item-idle", 2, idleMsgId, "user", "server", "/compact"),
+      makeItem(
+        "machine:old-cmd:0",
+        3,
+        legacyMachineMsgId,
+        "user",
+        "server",
+        "Old machine import without provenance",
+      ),
+    ];
+    const projection: OrchestrationV2ThreadProjection = {
+      ...base,
+      messages,
+      turnItems: visibleTurnItems.map((row) => row.item),
+      visibleTurnItems,
+    };
+    const dependencies = Layer.mergeAll(
+      ServerConfig.layerTest(root, NodePath.join(root, "state")),
+      ServerSettings.layerTest(),
+      ThreadCommandExecutor.layer,
+      Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+        getEnvironmentId: Effect.succeed(EnvironmentId.make("source")),
+      }),
+      Layer.mock(GitManager.GitManager)({}),
+      Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+      Layer.mock(CommandReceiptStore.CommandReceiptStoreV2)({}),
+      Layer.mock(ProjectStore.ProjectStoreV2)({
+        get: () =>
+          Effect.succeedSome({
+            projectId,
+            title: "Repo",
+            hasCustomTitle: false,
+            workspaceRoot: repo,
+            defaultModelSelection: null,
+            defaultThreadEnvMode: null,
+            autoPull: false,
+            faviconPath: null,
+            projectIcon: null,
+            scripts: [],
+            trackedFolders: [],
+            pinnedAt: null,
+            archivedAt: null,
+            createdAt: "2026-10-01T00:00:00Z",
+            updatedAt: "2026-10-01T00:00:00Z",
+            deletedAt: null,
+          }),
+      }),
+      Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadSnapshot: () =>
+          Effect.succeed({ schemaVersion: 2, snapshotSequence: 1, projection }),
+        getThreadTranscript: () =>
+          Effect.succeed({
+            threadId,
+            title: "Provenance export",
+            updatedAt: now,
+            items: visibleTurnItems,
+          }),
+      }),
+    );
+    const snapshot = yield* Effect.gen(function* () {
+      const service = yield* MachineHandoffService.MachineHandoffService;
+      return yield* service.exportSnapshot({ threadId });
+    }).pipe(
+      Effect.provide(
+        MachineHandoffService.layer.pipe(
+          Layer.provide(dependencies),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    );
+    expect(snapshot.context).toEqual([
+      { role: "user", text: "Real human request", createdBy: "user", creationSource: "web" },
+      {
+        role: "user",
+        text: "Delegated task finished",
+        createdBy: "agent",
+        creationSource: "server",
+      },
+      { role: "user", text: "/compact", createdBy: "system", creationSource: "server" },
+      {
+        role: "user",
+        text: "Old machine import without provenance",
+        createdBy: "system",
+        creationSource: "server",
+      },
+    ]);
+  }),
+);
