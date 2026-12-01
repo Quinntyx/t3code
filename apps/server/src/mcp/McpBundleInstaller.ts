@@ -101,7 +101,7 @@ const extractArchiveInto = Effect.fn("McpBundleInstaller.extractArchive")(functi
         const kind = (entry.externalFileAttributes >>> 16) & 0o170000;
         if (kind !== 0 && kind !== 0o100000 && kind !== 0o040000) {
           return yield* failure(
-            "unsafe-archive",
+            "unsupported",
             "The archive contains a link or device file instead of a plain file.",
           );
         }
@@ -111,10 +111,7 @@ const extractArchiveInto = Effect.fn("McpBundleInstaller.extractArchive")(functi
         if (relative === null) continue;
         const target = path.resolve(path.join(root, relative));
         if (!target.startsWith(`${root}${path.sep}`)) {
-          return yield* failure(
-            "unsafe-archive",
-            "The archive contains a path outside its bundle.",
-          );
+          return yield* failure("unsupported", "The archive contains a path outside its bundle.");
         }
         if (isDirectory) {
           yield* fs.makeDirectory(target, { recursive: true });
@@ -155,7 +152,7 @@ const findManifest = Effect.fn("McpBundleInstaller.findManifest")(function* (
   path: Path.Path,
 ) {
   const direct = path.join(stagingDir, "manifest.json");
-  if (yield* fs.exists(direct)) {
+  if (yield* fs.exists(direct).pipe(Effect.orElseSucceed(() => false))) {
     return { manifest: yield* readManifestJson(direct, fs), rootDir: stagingDir };
   }
   const children = (yield* fs
@@ -168,7 +165,7 @@ const findManifest = Effect.fn("McpBundleInstaller.findManifest")(function* (
     return yield* failure("unsupported", "The bundle has no manifest.json at its root.");
   }
   const nested = path.join(stagingDir, only, "manifest.json");
-  if (!(yield* fs.exists(nested))) {
+  if (!(yield* fs.exists(nested).pipe(Effect.orElseSucceed(() => false)))) {
     return yield* failure("unsupported", "The bundle has no manifest.json at its root.");
   }
   // Publishing the wrapper's contents, not the wrapper, keeps the bundle root where tools expect it.

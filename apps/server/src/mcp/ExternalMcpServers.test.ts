@@ -485,3 +485,44 @@ it.live("stops its child when the service scope closes", () =>
     expect(isRunning(pid)).toBe(false);
   }),
 );
+
+it.live("releases a removed server's bundle and sign-in, and keeps them across an edit", () =>
+  Effect.gen(function* () {
+    released.discarded.length = 0;
+    released.forgotten.length = 0;
+    const remote = entry({
+      id: "remote",
+      toolName: "remote",
+      enabled: false,
+      source: {
+        kind: "server.json",
+        document: {
+          name: "acme/remote",
+          remotes: [{ type: "streamable-http", url: "https://mcp.acme.dev/mcp" }],
+        },
+      },
+    });
+    const bundled = entry({
+      id: "bundled",
+      toolName: "bundled",
+      enabled: false,
+      source: { kind: "mcpb", manifest: {}, bundleDir: "/bundles/bundled" },
+    });
+    yield* runTest([remote, bundled], (servers) =>
+      Effect.gen(function* () {
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const edited = yield* watch(servers);
+        yield* settings.updateSettings({
+          registeredMcpServers: { remote: { toolName: "renamed" }, bundled: { toolName: "b2" } },
+        });
+        yield* Fiber.join(edited);
+        expect(released).toEqual({ discarded: [], forgotten: [] });
+
+        const removed = yield* watch(servers);
+        yield* settings.updateSettings({ registeredMcpServers: { remote: null, bundled: null } });
+        yield* Fiber.join(removed);
+        expect(released).toEqual({ discarded: ["/bundles/bundled"], forgotten: ["remote"] });
+      }),
+    );
+  }),
+);

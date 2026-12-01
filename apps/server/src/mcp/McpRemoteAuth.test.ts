@@ -1,0 +1,141 @@
+// @effect-diagnostics nodeBuiltinImport:off -- The fixture is a real HTTP authorization server and MCP endpoint.
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeHttp from "node:http";
+import type * as NodeNet from "node:net";
+import { expect, it } from "@effect/vitest";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as McpRemoteAuth from "./McpRemoteAuth.ts";
+import { connectRemote } from "./RemoteMcpConnection.ts";
+
+const CALLBACK = "http://127.0.0.1:33418/callback";
+
+/** An authorization server with dynamic registration, and an MCP endpoint it protects. */
+const startFixture = Effect.acquireRelease(
+  Effect.promise(
+    () =>
+      new Promise<{ readonly origin: string; readonly server: NodeHttp.Server }>((resolve) => {
+        let origin = "";
+        const json = (res: NodeHttp.ServerResponse, body: unknown, status = 200) => {
+          res.writeHead(status, { "content-type": "application/json" });
+          res.end(JSON.stringify(body));
+        };
+        const server = NodeHttp.createServer((req, res) => {
+          const url = new URL(req.url ?? "/", origin);
+          if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+            return json(res, { resource: `${origin}/mcp`, authorization_servers: [origin] });
+          }
+          if (url.pathname === "/.well-known/oauth-authorization-server") {
+            return json(res, {
+              issuer: origin,
+              authorization_endpoint: `${origin}/authorize`,
+              token_endpoint: `${origin}/token`,
+              registration_endpoint: `${origin}/register`,
+              response_types_supported: ["code"],
+              code_challenge_methods_supported: ["S256"],
+            });
+          }
+          if (url.pathname === "/register") {
+            return json(res, { client_id: "t3-client", redirect_uris: [CALLBACK] }, 201);
+          }
+          if (url.pathname === "/token") {
+            let body = "";
+            req.on("data", (chunk: Buffer) => (body += chunk.toString()));
+            req.on("end", () => {
+              const form = new URLSearchParams(body);
+              return form.get("code") === "approved" && form.get("code_verifier")
+                ? json(res, { access_token: "good-token", token_type: "Bearer" })
+                : json(res, { error: "invalid_grant" }, 400);
+            });
+            return;
+          }
+          if (url.pathname === "/mcp") {
+            if (req.headers.authorization !== "Bearer good-token") {
+              res.writeHead(401, {
+                "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+              });
+              return res.end();
+            }
+            const mcp = new McpServer({ name: "fixture", version: "1" });
+            mcp.registerTool("echo", { description: "Echoes." }, () => ({
+              content: [{ type: "text", text: "echoed" }],
+            }));
+            const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+            void mcp.connect(transport).then(() => transport.handleRequest(req, res));
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+        server.listen(0, "127.0.0.1", () => {
+          origin = `http://127.0.0.1:${(server.address() as NodeNet.AddressInfo).port}`;
+          resolve({ origin, server });
+        });
+      }),
+  ),
+  ({ server }) => Effect.promise(() => new Promise<void>((done) => server.close(() => done()))),
+);
+
+const layerMemorySecrets = Layer.sync(ServerSecretStore.ServerSecretStore, () => {
+  const values = new Map<string, Uint8Array>();
+  return ServerSecretStore.ServerSecretStore.of({
+    get: (name) => Effect.sync(() => Option.fromNullishOr(values.get(name))),
+    set: (name, value) => Effect.sync(() => void values.set(name, value)),
+    create: (name, value) => Effect.sync(() => void values.set(name, value)),
+    getOrCreateRandom: () => Effect.succeed(new Uint8Array()),
+    remove: (name) => Effect.sync(() => void values.delete(name)),
+  });
+});
+
+const layer = McpRemoteAuth.layer.pipe(
+  Layer.provide(Layer.merge(layerMemorySecrets, NodeCrypto.layer)),
+);
+
+const listTools = (url: string, auth: McpRemoteAuth.McpRemoteAuth["Service"]) =>
+  Effect.gen(function* () {
+    const connection = yield* connectRemote({
+      url,
+      headers: {},
+      authProvider: yield* auth.connectionProvider("notes", url),
+      onNotification: () => Effect.void,
+    });
+    return (yield* connection.listTools).map((tool) => tool.name);
+  }).pipe(Effect.scoped);
+
+it.live("signs a remote server in with a pasted callback and connects with its token", () =>
+  Effect.gen(function* () {
+    const { origin } = yield* startFixture;
+    const url = `${origin}/mcp`;
+    const auth = yield* McpRemoteAuth.McpRemoteAuth;
+
+    const refused = yield* Effect.flip(listTools(url, auth));
+    expect(refused.needsSignIn).toBe(true);
+
+    const approval = new URL((yield* auth.start("notes", url)) ?? "");
+    expect(approval.origin + approval.pathname).toBe(`${origin}/authorize`);
+    expect(approval.searchParams.get("redirect_uri")).toBe(CALLBACK);
+    const state = approval.searchParams.get("state") ?? "";
+
+    // An address from another sign-in is refused and leaves this one waiting.
+    const forged = yield* Effect.flip(
+      auth.complete("notes", url, `${CALLBACK}?code=approved&state=someone-else`),
+    );
+    expect(forged.message).toContain("does not belong");
+
+    yield* auth.complete("notes", url, `${CALLBACK}?code=approved&state=${state}`);
+    expect(yield* auth.signedIn("notes", url)).toBe(true);
+    expect(yield* listTools(url, auth)).toEqual(["echo"]);
+
+    // The sign-in belongs to the endpoint it was made for.
+    expect(yield* auth.signedIn("notes", `${origin}/other`)).toBe(false);
+
+    yield* auth.forget("notes");
+    expect(yield* auth.signedIn("notes", url)).toBe(false);
+    expect((yield* Effect.flip(listTools(url, auth))).needsSignIn).toBe(true);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);

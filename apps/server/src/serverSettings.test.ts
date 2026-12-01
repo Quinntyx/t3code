@@ -1516,6 +1516,28 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
               },
               config: { NOTES_TOKEN: "notes-secret" },
             },
+            // Its only package is one T3 cannot run; its secret is still kept out of settings.
+            unrunnable: {
+              id: "unrunnable",
+              name: "Unrunnable",
+              toolName: "unrunnable",
+              enabled: false,
+              source: {
+                kind: "server.json",
+                document: {
+                  name: "acme/unrunnable",
+                  packages: [
+                    {
+                      registryType: "npm",
+                      identifier: "@acme/unrunnable",
+                      transport: { type: "sse" },
+                      environmentVariables: [{ name: "UNRUNNABLE_TOKEN", isSecret: true }],
+                    },
+                  ],
+                },
+              },
+              config: { UNRUNNABLE_TOKEN: "unrunnable-secret" },
+            },
           },
         });
         const values = [
@@ -1527,6 +1549,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           "quota-secret",
           "expo-secret",
           "notes-secret",
+          "unrunnable-secret",
         ];
         const client = ServerSettingsModule.redactServerSettingsForClient(saved, {
           secretReferences: true,

@@ -735,6 +735,37 @@ describe("serverSettings helpers", () => {
     ]);
   });
 
+  it("stores a written server's document without its secret defaults, keeping them as config", () => {
+    const written = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      registeredMcpServers: {
+        notes: {
+          id: "notes",
+          name: "Notes",
+          toolName: "notes",
+          enabled: true,
+          source: {
+            kind: "server.json",
+            document: {
+              name: "acme/notes",
+              packages: [
+                {
+                  registryType: "npm",
+                  identifier: "@acme/notes",
+                  transport: { type: "stdio" },
+                  environmentVariables: [{ name: "TOKEN", isSecret: true, default: "s3cret" }],
+                },
+              ],
+            },
+          },
+          config: {},
+        },
+      },
+    });
+    const [entry] = written.registeredMcpServers;
+    expect(JSON.stringify(entry?.source)).not.toContain("s3cret");
+    expect(entry?.config).toEqual({ TOKEN: "s3cret" });
+  });
+
   it("upserts and removes secretProviders per entry so concurrent edits cannot clobber", () => {
     const personal = SecretProviderId.make("personal");
     const work = SecretProviderId.make("work");
