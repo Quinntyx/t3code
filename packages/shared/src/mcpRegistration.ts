@@ -3,8 +3,9 @@ import * as Predicate from "effect/Predicate";
 
 /**
  * Parsing for MCP server definitions: the MCP Registry `server.json` and the MCPB manifest.
- * Both are untrusted JSON pasted by the user, so every read is checked here and the server
- * owns launching the process. Only local stdio servers are supported.
+ * Both are untrusted JSON, so every read is checked here and the server owns launching the
+ * process or opening the connection. A `server.json` offers variants (each package, each remote);
+ * a registration keeps one, and everything else is derived from the stored document.
  */
 
 export type McpConfigValue = string | number | boolean | ReadonlyArray<string>;
@@ -26,10 +27,24 @@ export interface McpConfigField {
   readonly max?: number | undefined;
 }
 
+/** One way to run a `server.json` server: a package T3 launches, a bundle, or a remote endpoint. */
+export interface McpVariant {
+  readonly kind: "package" | "bundle" | "remote";
+  /** Position in `packages` (package and bundle) or `remotes` (remote). */
+  readonly index: number;
+  readonly label: string;
+  /** Why T3 cannot use this variant; absent when it can. */
+  readonly unsupported?: string | undefined;
+}
+
+export type McpVariantRef = Pick<McpVariant, "kind" | "index">;
+
 export interface ParsedMcpRegistration {
   readonly name: string;
   readonly description?: string | undefined;
   readonly sourceKind: "server.json" | "mcpb";
+  /** The variant the fields belong to; absent for an MCPB manifest. */
+  readonly variant?: McpVariant | undefined;
   readonly fields: ReadonlyArray<McpConfigField>;
 }
 
@@ -50,8 +65,16 @@ export interface McpLaunch {
   readonly cwd?: string;
 }
 
-export type McpLaunchResult =
-  | { readonly ok: true; readonly launch: McpLaunch }
+export type McpConnection =
+  | { readonly kind: "stdio"; readonly launch: McpLaunch }
+  | {
+      readonly kind: "http";
+      readonly url: string;
+      readonly headers: Readonly<Record<string, string>>;
+    };
+
+export type McpConnectionResult =
+  | { readonly ok: true; readonly connection: McpConnection }
   | McpRegistrationFailure;
 
 const failure = (message: string): McpRegistrationFailure => ({ ok: false, message });
@@ -84,15 +107,23 @@ const placeholderKeys = (template: string) => [
   ...new Set([...template.matchAll(PLACEHOLDER)].map((match) => match[1]!)),
 ];
 
-const substitute = (template: string, values: ReadonlyMap<string, string>) =>
-  template.replaceAll(PLACEHOLDER, (match, key: string) => values.get(key) ?? match);
+const substitute = (
+  template: string,
+  values: ReadonlyMap<string, string>,
+  encode: (value: string) => string = (value) => value,
+) =>
+  template.replaceAll(PLACEHOLDER, (match, key: string) => {
+    const value = values.get(key);
+    return value === undefined ? match : encode(value);
+  });
 
-/** One server.json input: an environment variable, an argument, or a template variable. */
+/** One server.json input: an environment variable, a header, an argument, or a template variable. */
 const readInputField = (
   key: string,
   input: Readonly<Record<string, unknown>> | undefined,
   label: string,
 ): McpConfigField => {
+  const secret = asBoolean(input?.isSecret) ?? false;
   const format = asString(input?.format);
   const choices = asStrings(input?.choices);
   const description = asString(input?.description);
@@ -118,13 +149,25 @@ const readInputField = (
         : type === "boolean"
           ? text === "true"
           : text;
+  // A secret is stored as one string, so a secret input is always a single string field.
+  if (secret) {
+    return {
+      key,
+      label,
+      ...(description === undefined ? {} : { description }),
+      type: "string",
+      required: asBoolean(input?.isRequired) ?? false,
+      secret: true,
+      ...(text === undefined ? {} : { default: text }),
+    };
+  }
   return {
     key,
     label,
     ...(description === undefined ? {} : { description }),
     type,
     required: asBoolean(input?.isRequired) ?? false,
-    secret: asBoolean(input?.isSecret) ?? false,
+    secret: false,
     ...(defaultValue === undefined ? {} : { default: defaultValue }),
     ...(choices.length === 0 ? {} : { choices }),
     ...(asBoolean(input?.isRepeated) === true ? { multiple: true } : {}),
@@ -207,11 +250,12 @@ const argumentArgs = (argument: ServerJsonArgument, values: ConfiguredValues) =>
   return value === "" ? [] : [...flag, value];
 };
 
-interface ServerJsonEnvironmentVariable extends ServerJsonValue {
+interface ServerJsonKeyValue extends ServerJsonValue {
   readonly name: string;
 }
 
-const readEnvironmentVariables = (raw: unknown): ReadonlyArray<ServerJsonEnvironmentVariable> =>
+/** Environment variables and remote headers share one shape: a name and a value input. */
+const readKeyValues = (raw: unknown): ReadonlyArray<ServerJsonKeyValue> =>
   asArray(raw).flatMap((item) => {
     const input = asRecord(item);
     const name = asString(input?.name)?.trim();
@@ -232,18 +276,27 @@ const dedupeFields = (fields: ReadonlyArray<McpConfigField>): ReadonlyArray<McpC
   const byKey = new Map<string, McpConfigField>();
   for (const field of fields) {
     const seen = byKey.get(field.key);
+    if (seen === undefined) {
+      byKey.set(field.key, field);
+      continue;
+    }
+    const secret = seen.secret || field.secret;
+    const merged = { ...seen, secret, required: seen.required || field.required };
     byKey.set(
       field.key,
-      seen === undefined
-        ? field
-        : {
-            ...seen,
-            secret: seen.secret || field.secret,
-            required: seen.required || field.required,
-          },
+      secret && !seen.secret
+        ? { ...merged, type: "string", choices: undefined, multiple: undefined }
+        : merged,
     );
   }
   return [...byKey.values()];
+};
+
+// The runner's own options a listing may set; anything else in `runtimeArguments` would be
+// read by the runner instead of reaching the server, so such a package is not supported.
+const RUNNER_OPTIONS: Readonly<Record<string, ReadonlyArray<string>>> = {
+  npx: ["-y", "--yes", "-p", "--package"],
+  uvx: ["--from", "--with", "--python"],
 };
 
 interface ServerJsonPackage {
@@ -254,89 +307,207 @@ interface ServerJsonPackage {
   readonly container: boolean;
   readonly runtimeArguments: ReadonlyArray<ServerJsonArgument>;
   readonly packageArguments: ReadonlyArray<ServerJsonArgument>;
-  readonly environmentVariables: ReadonlyArray<ServerJsonEnvironmentVariable>;
+  readonly environmentVariables: ReadonlyArray<ServerJsonKeyValue>;
 }
+
+const RUNNERS: Readonly<Record<string, string>> = { npm: "npx", pypi: "uvx", oci: "docker" };
 
 const readServerJsonPackage = (
   raw: unknown,
 ): { readonly ok: true; readonly value: ServerJsonPackage } | McpRegistrationFailure => {
   const entry = asRecord(raw);
-  if (entry === undefined) return failure("A package in server.json is not an object.");
+  if (entry === undefined) return failure("This package is not an object.");
   const transportType = asString(asRecord(entry.transport)?.type);
   if (transportType !== "stdio") {
-    return failure(
-      "T3 Code runs MCP servers itself, so only a stdio package is supported. This package uses " +
-        `${transportType ?? "no declared transport"}.`,
-    );
+    return failure(`This package uses ${transportType ?? "no declared transport"}, not stdio.`);
   }
-  const registryType = asString(entry.registryType);
+  const registryType = asString(entry.registryType) ?? "(missing)";
+  const runtimeHint = asString(entry.runtimeHint);
+  const command =
+    RUNNERS[registryType] === undefined ? undefined : (runtimeHint ?? RUNNERS[registryType]);
+  if (command === undefined) {
+    return failure(`Packages from ${registryType} are not supported. Supported: npm, pypi, oci.`);
+  }
   const identifier = asString(entry.identifier)?.trim();
   if (identifier === undefined || identifier === "") {
     return failure("The package has no identifier.");
   }
-  const version = asString(entry.version)?.trim() ?? "";
-  const runtimeHint = asString(entry.runtimeHint);
-  let command: string;
-  let baseArgs: ReadonlyArray<string>;
-  switch (registryType) {
-    case "npm":
-      command = runtimeHint ?? "npx";
-      baseArgs = [
-        ...(runtimeHint === undefined ? ["-y"] : []),
-        version === "" ? identifier : `${identifier}@${version}`,
-      ];
-      break;
-    case "pypi":
-      command = runtimeHint ?? "uvx";
-      baseArgs = [version === "" ? identifier : `${identifier}==${version}`];
-      break;
-    case "oci":
-      command = runtimeHint ?? "docker";
-      baseArgs = ["run", "-i", "--rm", identifier];
-      break;
-    default:
-      return failure(
-        `Unsupported package registryType ${registryType ?? "(missing)"}. Supported: npm, pypi, oci.`,
-      );
+  const runtimeArguments = readArguments(entry.runtimeArguments, "runtime_argument");
+  const runnerOptions = RUNNER_OPTIONS[command];
+  if (
+    runnerOptions !== undefined &&
+    runtimeArguments.some((argument) => !runnerOptions.includes(argument.flag ?? ""))
+  ) {
+    return failure(`This package passes arguments ${command} itself does not accept.`);
   }
+  const packageArguments = readArguments(entry.packageArguments, "argument");
+  const first = packageArguments[0];
+  if (
+    first?.flag === undefined &&
+    (first?.template === identifier || first?.template === command)
+  ) {
+    return failure("This package repeats its own launch command in its arguments.");
+  }
+  // A registry tag such as `latest` is not a version a runner can pin.
+  const version = asString(entry.version)?.trim() ?? "";
+  const pinned = version !== "" && version !== "latest";
+  const baseArgs =
+    registryType === "npm"
+      ? [
+          ...(runtimeHint === undefined ? ["-y"] : []),
+          pinned ? `${identifier}@${version}` : identifier,
+        ]
+      : registryType === "pypi"
+        ? [pinned ? `${identifier}==${version}` : identifier]
+        : ["run", "-i", "--rm", identifier];
   return {
     ok: true,
     value: {
       command,
       baseArgs,
       container: registryType === "oci",
-      runtimeArguments: readArguments(entry.runtimeArguments, "runtime_argument"),
-      packageArguments: readArguments(entry.packageArguments, "argument"),
-      environmentVariables: readEnvironmentVariables(entry.environmentVariables),
+      runtimeArguments,
+      packageArguments,
+      environmentVariables: readKeyValues(entry.environmentVariables),
     },
   };
 };
 
-/** The first package T3 can run, or why none can be. */
-const firstServerJsonPackage = (
-  document: Readonly<Record<string, unknown>>,
-): { readonly ok: true; readonly value: ServerJsonPackage } | McpRegistrationFailure => {
-  const packages = asArray(document.packages);
-  if (packages.length === 0) {
-    return failure(
-      "server.json has no packages to run. T3 Code runs MCP servers itself, so remote servers are not supported.",
-    );
+const packageFields = (
+  value: Pick<ServerJsonPackage, "runtimeArguments" | "packageArguments" | "environmentVariables">,
+) =>
+  dedupeFields([
+    ...value.environmentVariables.flatMap((variable) => valueFields(variable, variable.name)),
+    ...value.runtimeArguments.flatMap(argumentFields),
+    ...value.packageArguments.flatMap(argumentFields),
+  ]);
+
+interface ServerJsonRemote {
+  readonly url: ServerJsonValue;
+  readonly headers: ReadonlyArray<ServerJsonKeyValue>;
+}
+
+const isLoopbackHost = (host: string) =>
+  host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+
+const readServerJsonRemote = (
+  raw: unknown,
+): { readonly ok: true; readonly value: ServerJsonRemote } | McpRegistrationFailure => {
+  const entry = asRecord(raw);
+  if (entry === undefined) return failure("This remote is not an object.");
+  const type = asString(entry.type);
+  if (type !== "streamable-http") {
+    return failure(`This remote uses ${type ?? "no declared transport"}, not streamable-http.`);
   }
-  let firstFailure: McpRegistrationFailure | undefined;
-  for (const candidate of packages) {
-    const parsed = readServerJsonPackage(candidate);
-    if (parsed.ok) return parsed;
-    firstFailure ??= parsed;
+  const template = asString(entry.url)?.trim() ?? "";
+  // Credentials go wherever the URL points, so only its path and query may be filled in.
+  const authority = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/iu.exec(template)?.[0];
+  if (authority === undefined || authority.includes("{")) {
+    return failure("This remote's address is missing or leaves its host to be filled in.");
   }
-  return firstFailure!;
+  const origin = URL.canParse(authority) ? new URL(authority) : undefined;
+  if (
+    origin === undefined ||
+    !(
+      origin.protocol === "https:" ||
+      (origin.protocol === "http:" && isLoopbackHost(origin.hostname))
+    )
+  ) {
+    return failure("A remote must use https, or http on this machine.");
+  }
+  return {
+    ok: true,
+    value: {
+      url: { key: "url", input: {}, template, variables: asRecord(entry.variables) ?? {} },
+      headers: readKeyValues(entry.headers),
+    },
+  };
 };
 
-const parseServerJson = (document: Readonly<Record<string, unknown>>): McpRegistrationResult => {
+const remoteFields = (value: ServerJsonRemote) =>
+  dedupeFields([
+    ...valueFields(value.url, "URL"),
+    ...value.headers.flatMap((header) => valueFields(header, header.name)),
+  ]);
+
+const packageLabel = (raw: unknown) => {
+  const entry = asRecord(raw);
+  return `${asString(entry?.registryType) ?? "package"} ${asString(entry?.identifier) ?? ""}`.trim();
+};
+
+/** Every way `document` can be run, in order: packages, then remotes. */
+export function listMcpVariants(document: unknown): ReadonlyArray<McpVariant> {
+  const record = asRecord(document) ?? {};
+  const packages = asArray(record.packages).map((raw, index): McpVariant => {
+    const entry = asRecord(raw);
+    const label = packageLabel(raw);
+    if (asString(entry?.registryType) === "mcpb") {
+      const transport = asString(asRecord(entry?.transport)?.type);
+      return transport === "stdio"
+        ? { kind: "bundle", index, label }
+        : { kind: "bundle", index, label, unsupported: "This bundle does not use stdio." };
+    }
+    const parsed = readServerJsonPackage(raw);
+    return parsed.ok
+      ? { kind: "package", index, label }
+      : { kind: "package", index, label, unsupported: parsed.message };
+  });
+  const remotes = asArray(record.remotes).map((raw, index): McpVariant => {
+    const label = asString(asRecord(raw)?.url) ?? "remote";
+    const parsed = readServerJsonRemote(raw);
+    return parsed.ok
+      ? { kind: "remote", index, label }
+      : { kind: "remote", index, label, unsupported: parsed.message };
+  });
+  return [...packages, ...remotes];
+}
+
+const pickVariant = (
+  document: Readonly<Record<string, unknown>>,
+  ref: McpVariantRef | undefined,
+): McpVariant | McpRegistrationFailure => {
+  const variants = listMcpVariants(document);
+  if (variants.length === 0) return failure("server.json has no packages or remotes.");
+  const chosen =
+    ref === undefined
+      ? (variants.find((variant) => variant.unsupported === undefined) ?? variants[0]!)
+      : variants.find((variant) => variant.kind === ref.kind && variant.index === ref.index);
+  if (chosen === undefined) return failure("server.json has no such package or remote.");
+  return chosen.unsupported === undefined ? chosen : failure(chosen.unsupported);
+};
+
+const variantRaw = (document: Readonly<Record<string, unknown>>, variant: McpVariantRef) =>
+  asArray(variant.kind === "remote" ? document.remotes : document.packages)[variant.index];
+
+/** Read from the raw entry, not its validated form, so an unusable variant still declares its secrets. */
+const variantFields = (
+  document: Readonly<Record<string, unknown>>,
+  variant: McpVariantRef,
+): ReadonlyArray<McpConfigField> => {
+  const raw = asRecord(variantRaw(document, variant)) ?? {};
+  if (variant.kind === "bundle") return [];
+  if (variant.kind === "remote") {
+    const template = asString(raw.url) ?? "";
+    return remoteFields({
+      url: { key: "url", input: {}, template, variables: asRecord(raw.variables) ?? {} },
+      headers: readKeyValues(raw.headers),
+    });
+  }
+  return packageFields({
+    runtimeArguments: readArguments(raw.runtimeArguments, "runtime_argument"),
+    packageArguments: readArguments(raw.packageArguments, "argument"),
+    environmentVariables: readKeyValues(raw.environmentVariables),
+  });
+};
+
+const parseServerJson = (
+  document: Readonly<Record<string, unknown>>,
+  ref: McpVariantRef | undefined,
+): McpRegistrationResult => {
   const name = asString(document.name)?.trim();
   if (name === undefined || name === "") return failure("server.json has no name.");
-  const parsed = firstServerJsonPackage(document);
-  if (!parsed.ok) return parsed;
-  const { value } = parsed;
+  const variant = pickVariant(document, ref);
+  if ("ok" in variant) return variant;
   const description = asString(document.description)?.trim();
   return {
     ok: true,
@@ -344,11 +515,8 @@ const parseServerJson = (document: Readonly<Record<string, unknown>>): McpRegist
       name,
       ...(description === undefined || description === "" ? {} : { description }),
       sourceKind: "server.json",
-      fields: dedupeFields([
-        ...value.environmentVariables.flatMap((variable) => valueFields(variable, variable.name)),
-        ...value.runtimeArguments.flatMap(argumentFields),
-        ...value.packageArguments.flatMap(argumentFields),
-      ]),
+      variant,
+      fields: variantFields(document, variant),
     },
   };
 };
@@ -421,14 +589,143 @@ const isMcpb = (value: Readonly<Record<string, unknown>>) => {
   );
 };
 
-/** Detects the format and returns the server's identity plus the settings it needs from the user. */
-export function parseMcpRegistration(json: unknown): McpRegistrationResult {
+/**
+ * Detects the format and returns the server's identity plus the settings it needs from the user.
+ * For a `server.json`, `variant` picks the package or remote; by default the first T3 can use.
+ */
+export function parseMcpRegistration(
+  json: unknown,
+  variant?: McpVariantRef,
+): McpRegistrationResult {
   const document = asRecord(json);
   if (document === undefined) {
-    return failure("Paste a server.json document or an MCPB manifest.json object.");
+    return failure("Paste a server.json document, an MCPB manifest.json object, or a URL.");
   }
-  return isMcpb(document) ? parseMcpb(document) : parseServerJson(document);
+  return isMcpb(document) ? parseMcpb(document) : parseServerJson(document, variant);
 }
+
+/**
+ * Every config key any part of `json` marks secret. It never fails: a document that cannot be
+ * parsed or launched still has its secret values kept out of plain settings.
+ */
+export function mcpSecretKeys(json: unknown): ReadonlySet<string> {
+  const document = asRecord(json) ?? {};
+  const fields = isMcpb(document)
+    ? readMcpbFields(document.user_config)
+    : listMcpVariants(document).flatMap((variant) => variantFields(document, variant));
+  return new Set(fields.flatMap((field) => (field.secret ? [field.key] : [])));
+}
+
+const SECRET_FLAGS = ["isSecret", "sensitive"] as const;
+const isSecretInput = (input: Readonly<Record<string, unknown>>) =>
+  SECRET_FLAGS.some((flag) => input[flag] === true);
+
+/** `input` without the default and choices a secret input may carry; recurses into variables. */
+const withoutSecretDefaults = (value: unknown, inheritedSecret: boolean): unknown => {
+  if (Array.isArray(value)) return value.map((item) => withoutSecretDefaults(item, false));
+  const record = asRecord(value);
+  if (record === undefined) return value;
+  const secret = inheritedSecret || isSecretInput(record);
+  return Object.fromEntries(
+    Object.entries(record).flatMap(([key, child]) => {
+      if (secret && (key === "default" || key === "choices")) return [];
+      const variables = key === "variables" ? asRecord(child) : undefined;
+      // A template's secrecy covers each of its variables.
+      return [
+        [
+          key,
+          variables === undefined
+            ? withoutSecretDefaults(child, false)
+            : Object.fromEntries(
+                Object.entries(variables).map(([name, variable]) => [
+                  name,
+                  withoutSecretDefaults(variable, secret),
+                ]),
+              ),
+        ],
+      ];
+    }),
+  );
+};
+
+/**
+ * `json` as T3 stores and shows it: for a `server.json`, only the chosen variant; and no secret
+ * input carrying a default or choices. Removed secret defaults are returned so they can be kept
+ * as the server's configured values instead.
+ */
+export function sanitizeMcpDocument(
+  json: unknown,
+  variant?: McpVariantRef,
+): { readonly document: unknown; readonly secretDefaults: Readonly<Record<string, string>> } {
+  const document = asRecord(json);
+  if (document === undefined) return { document: json, secretDefaults: {} };
+  const parsed = parseMcpRegistration(document, variant);
+  const secretDefaults = Object.fromEntries(
+    (parsed.ok ? parsed.registration.fields : []).flatMap((field) =>
+      field.secret && typeof field.default === "string" ? [[field.key, field.default]] : [],
+    ),
+  );
+  const chosen = parsed.ok ? parsed.registration.variant : undefined;
+  const trimmed =
+    chosen === undefined
+      ? document
+      : {
+          ...document,
+          packages: chosen.kind === "remote" ? [] : [variantRaw(document, chosen)],
+          remotes: chosen.kind === "remote" ? [variantRaw(document, chosen)] : [],
+        };
+  return { document: withoutSecretDefaults(trimmed, false), secretDefaults };
+}
+
+/** The document T3 stores for a server added by its endpoint address alone. */
+export function remoteMcpDocument(url: string, name: string) {
+  return { name, remotes: [{ type: "streamable-http", url }] };
+}
+
+/** Whether `value` is one the field accepts, by type, choices and bounds. */
+export const mcpConfigValueFits = (value: unknown, field: McpConfigField): boolean => {
+  // The form enters every secret as text and the secret store keeps only strings.
+  if (field.secret) return typeof value === "string";
+  if (field.multiple === true) {
+    return (
+      Array.isArray(value) &&
+      value.every(
+        (item: unknown) =>
+          typeof item === "string" &&
+          (field.type !== "choice" || field.choices === undefined || field.choices.includes(item)),
+      )
+    );
+  }
+  switch (field.type) {
+    case "boolean":
+      return typeof value === "boolean";
+    case "number":
+      return (
+        typeof value === "number" &&
+        Number.isFinite(value) &&
+        (field.min === undefined || value >= field.min) &&
+        (field.max === undefined || value <= field.max)
+      );
+    case "choice":
+      return (
+        typeof value === "string" && (field.choices === undefined || field.choices.includes(value))
+      );
+    case "string":
+    case "path":
+      return typeof value === "string";
+  }
+};
+
+/** The required fields `config` leaves without a value or default. */
+export const missingMcpFields = (
+  fields: ReadonlyArray<McpConfigField>,
+  config: Readonly<Record<string, McpConfigValue>>,
+) =>
+  fields.filter((field) => {
+    if (!field.required) return false;
+    const value = config[field.key] ?? field.default;
+    return value === undefined || value === "" || (Array.isArray(value) && value.length === 0);
+  });
 
 interface ConfiguredValues {
   readonly text: ReadonlyMap<string, string>;
@@ -441,6 +738,10 @@ const configuredValues = (
   fields: ReadonlyArray<McpConfigField>,
   config: Readonly<Record<string, McpConfigValue>>,
 ): ({ readonly ok: true } & ConfiguredValues) | McpRegistrationFailure => {
+  const missing = missingMcpFields(fields, config)[0];
+  if (missing !== undefined) {
+    return failure(`Set ${missing.label} before this MCP server can start.`);
+  }
   const text = new Map<string, string>();
   const lists = new Map<string, ReadonlyArray<string>>();
   for (const field of fields) {
@@ -448,17 +749,15 @@ const configuredValues = (
     const value =
       config[field.key] ?? field.default ?? (field.type === "boolean" ? false : undefined);
     if (Array.isArray(value)) lists.set(field.key, value);
-    const joined =
-      value === undefined ? "" : Array.isArray(value) ? value.join(",") : String(value);
-    if (joined === "" && field.required) {
-      return failure(`Set ${field.label} before this MCP server can start.`);
-    }
-    text.set(field.key, joined);
+    text.set(
+      field.key,
+      value === undefined ? "" : Array.isArray(value) ? value.join(",") : String(value),
+    );
   }
   return { ok: true, text, lists };
 };
 
-interface LaunchEntry {
+interface ConnectionEntry {
   readonly source:
     | { readonly kind: "server.json"; readonly document: unknown }
     | { readonly kind: "mcpb"; readonly manifest: unknown; readonly bundleDir: string };
@@ -470,12 +769,12 @@ const MCPB_SUBSTITUTION = /\$\{([A-Za-z0-9_./-]+)\}/gu;
 const MCPB_LIST_ARGUMENT = /^\$\{user_config\.([A-Za-z0-9_./-]+)\}$/u;
 
 const resolveMcpbLaunch = (
-  source: Extract<LaunchEntry["source"], { kind: "mcpb" }>,
+  source: Extract<ConnectionEntry["source"], { kind: "mcpb" }>,
   fields: ReadonlyArray<McpConfigField>,
   config: Readonly<Record<string, McpConfigValue>>,
   values: ReadonlyMap<string, string>,
-  { home, platform }: LaunchOptions,
-): McpLaunchResult => {
+  { home, platform }: ConnectionOptions,
+): McpLaunch => {
   const base = asRecord(asRecord(asRecord(source.manifest)?.server)?.mcp_config) ?? {};
   // A bundle can replace a launch field for one platform, such as a binary's path; env merges.
   const override = asRecord(asRecord(base.platform_overrides)?.[platform]);
@@ -516,21 +815,10 @@ const resolveMcpbLaunch = (
       typeof value === "string" ? [[key, fill(value)] as const] : [],
     ),
   );
-  return {
-    ok: true,
-    launch: {
-      command: fill(asString(mcpConfig.command) ?? ""),
-      args,
-      env,
-      cwd: source.bundleDir,
-    },
-  };
+  return { command: fill(asString(mcpConfig.command) ?? ""), args, env, cwd: source.bundleDir };
 };
 
-const resolveServerJsonLaunch = (document: unknown, values: ConfiguredValues): McpLaunchResult => {
-  const parsed = firstServerJsonPackage(asRecord(document) ?? {});
-  if (!parsed.ok) return parsed;
-  const { value } = parsed;
+const resolvePackageLaunch = (value: ServerJsonPackage, values: ConfiguredValues): McpLaunch => {
   const env = Object.fromEntries(
     value.environmentVariables.flatMap((variable) => {
       const resolved = resolveValue(variable, values.text);
@@ -546,27 +834,56 @@ const resolveServerJsonLaunch = (document: unknown, values: ConfiguredValues): M
     ...value.baseArgs.slice(-1),
     ...value.packageArguments.flatMap((argument) => argumentArgs(argument, values)),
   ];
-  return { ok: true, launch: { command: value.command, args, env } };
+  return { command: value.command, args, env };
 };
 
-interface LaunchOptions {
+const resolveRemote = (value: ServerJsonRemote, values: ConfiguredValues): McpConnection => ({
+  kind: "http",
+  url: substitute(value.url.template ?? "", values.text, encodeURIComponent),
+  headers: Object.fromEntries(
+    value.headers.flatMap((header) => {
+      const resolved = resolveValue(header, values.text);
+      return resolved === "" ? [] : [[header.name, resolved] as const];
+    }),
+  ),
+});
+
+interface ConnectionOptions {
   readonly home: string;
   /** `process.platform`, which picks an MCPB bundle's `platform_overrides` entry. */
   readonly platform: string;
 }
 
-/** The process to launch for a registered server, with the user's values substituted in. */
-export function resolveMcpLaunch(entry: LaunchEntry, options: LaunchOptions) {
+/** How to reach a registered server, with the user's values substituted in. */
+export function resolveMcpConnection(
+  entry: ConnectionEntry,
+  options: ConnectionOptions,
+): McpConnectionResult {
   const parsed = parseMcpRegistration(
     entry.source.kind === "server.json" ? entry.source.document : entry.source.manifest,
   );
   if (!parsed.ok) return parsed;
-  const { fields } = parsed.registration;
+  const { fields, variant } = parsed.registration;
   const resolved = configuredValues(fields, entry.config);
   if (!resolved.ok) return resolved;
-  return entry.source.kind === "mcpb"
-    ? resolveMcpbLaunch(entry.source, fields, entry.config, resolved.text, options)
-    : resolveServerJsonLaunch(entry.source.document, resolved);
+  if (entry.source.kind === "mcpb") {
+    const launch = resolveMcpbLaunch(entry.source, fields, entry.config, resolved.text, options);
+    return { ok: true, connection: { kind: "stdio", launch } };
+  }
+  const document = asRecord(entry.source.document) ?? {};
+  if (variant === undefined || variant.kind === "bundle") {
+    return failure("This server is a bundle; install it from the directory.");
+  }
+  if (variant.kind === "remote") {
+    const remote = readServerJsonRemote(variantRaw(document, variant));
+    return remote.ok
+      ? { ok: true, connection: resolveRemote(remote.value, resolved) }
+      : failure(remote.message);
+  }
+  const pkg = readServerJsonPackage(variantRaw(document, variant));
+  return pkg.ok
+    ? { ok: true, connection: { kind: "stdio", launch: resolvePackageLaunch(pkg.value, resolved) } }
+    : failure(pkg.message);
 }
 
 const MCP_TOOL_NAME_PATTERN = /^[a-z][a-z0-9_-]*$/u;

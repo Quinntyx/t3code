@@ -3,7 +3,11 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   isValidMcpToolName,
   parseMcpRegistration,
-  resolveMcpLaunch,
+  listMcpVariants,
+  mcpSecretKeys,
+  remoteMcpDocument,
+  resolveMcpConnection,
+  sanitizeMcpDocument,
   type McpConfigValue,
 } from "./mcpRegistration.ts";
 
@@ -179,6 +183,8 @@ describe("parseMcpRegistration", () => {
       label: "unhinted runtime and package arguments, kept apart, and a secret flag",
       document: serverJson([
         stdioPackage({
+          registryType: "oci",
+          identifier: "ghcr.io/acme/notes:1",
           runtimeArguments: [{ type: "positional" }],
           packageArguments: [
             { type: "positional" },
@@ -262,19 +268,48 @@ describe("parseMcpRegistration", () => {
       message: "no name",
     },
     {
-      label: "a remote-only server.json",
-      document: { name: "acme/remote", remotes: [{ type: "streamable-http", url: "https://x" }] },
-      message: "remote servers are not supported",
+      label: "a remote whose host is a template",
+      document: remoteMcpDocument("https://{tenant}.acme.dev/mcp", "acme/remote"),
+      message: "leaves its host to be filled in",
+    },
+    {
+      label: "an SSE remote",
+      document: { name: "acme/remote", remotes: [{ type: "sse", url: "https://acme.dev/sse" }] },
+      message: "uses sse, not streamable-http",
+    },
+    {
+      label: "a plain http remote on another machine",
+      document: remoteMcpDocument("http://acme.dev/mcp", "acme/remote"),
+      message: "must use https",
     },
     {
       label: "a non-stdio package",
       document: serverJson([stdioPackage({ transport: { type: "streamable-http" } })]),
-      message: "only a stdio package",
+      message: "uses streamable-http, not stdio",
     },
     {
       label: "an unknown registry",
       document: serverJson([stdioPackage({ registryType: "nuget" })]),
-      message: "Unsupported package registryType nuget",
+      message: "Packages from nuget are not supported",
+    },
+    {
+      // npx would read `--read-only` itself, so the server would never see it.
+      label: "server flags passed to the runner",
+      document: serverJson([
+        stdioPackage({ runtimeArguments: [{ type: "named", name: "--read-only" }] }),
+      ]),
+      message: "npx itself does not accept",
+    },
+    {
+      label: "a package that repeats its own launch command",
+      document: serverJson([
+        stdioPackage({
+          registryType: "pypi",
+          identifier: "serena",
+          packageArguments: [{ type: "positional", value: "uvx" }],
+        }),
+      ]),
+      message: "repeats its own launch command",
     },
     {
       label: "a package without an identifier",
@@ -293,9 +328,9 @@ describe("parseMcpRegistration", () => {
   });
 });
 
-describe("resolveMcpLaunch", () => {
+describe("resolveMcpConnection", () => {
   const launch = (document: unknown, config: Record<string, McpConfigValue> = {}) =>
-    resolveMcpLaunch(
+    resolveMcpConnection(
       { source: { kind: "server.json", document }, config },
       { home: "/home/me", platform: "linux" },
     );
@@ -387,13 +422,53 @@ describe("resolveMcpLaunch", () => {
       config: {},
       expected: { command: "bunx", args: ["@acme/notes-mcp@1.4.2"], env: {} },
     },
+    {
+      label: "a PyPI package whose version is the latest tag, unpinned",
+      document: serverJson([
+        stdioPackage({ registryType: "pypi", identifier: "acme-notes", version: "latest" }),
+      ]),
+      config: {},
+      expected: { command: "uvx", args: ["acme-notes"], env: {} },
+    },
   ])("launches $label", ({ document, config, expected }) => {
-    expect(launch(document, config)).toEqual({ ok: true, launch: expected });
+    expect(launch(document, config)).toEqual({
+      ok: true,
+      connection: { kind: "stdio", launch: expected },
+    });
+  });
+
+  it("connects to a remote with its URL and header templates filled", () => {
+    const document = {
+      name: "io.acme/notes",
+      remotes: [
+        {
+          type: "streamable-http",
+          url: "https://mcp.acme.dev/{team}/mcp",
+          variables: { team: { isRequired: true } },
+          headers: [
+            {
+              name: "Authorization",
+              value: "Bearer {api_key}",
+              variables: { api_key: { isSecret: true, isRequired: true } },
+            },
+            { name: "X-Optional" },
+          ],
+        },
+      ],
+    };
+    expect(launch(document, { team: "a b", api_key: "k" })).toEqual({
+      ok: true,
+      connection: {
+        kind: "http",
+        url: "https://mcp.acme.dev/a%20b/mcp",
+        headers: { Authorization: "Bearer k" },
+      },
+    });
   });
 
   it("launches an MCPB manifest from its bundle directory", () => {
     expect(
-      resolveMcpLaunch(
+      resolveMcpConnection(
         {
           source: { kind: "mcpb", manifest: mcpbManifest, bundleDir: "/bundles/notes" },
           // A secret is passed exactly as typed, even when it looks like a substitution.
@@ -401,22 +476,25 @@ describe("resolveMcpLaunch", () => {
         },
         { home: "/home/me", platform: "linux" },
       ),
-    ).toEqual({
+    ).toMatchObject({
       ok: true,
-      launch: {
-        command: "/usr/bin/node",
-        // The list default expands to one argument per item, with `${HOME}` resolved.
-        // An unset switch launches as off, as the form shows it.
-        args: [
-          "/bundles/notes/dist/index.js",
-          "--data",
-          "/home/me/notes",
-          "/home/me/Desktop",
-          "--verbose=false",
-        ],
-        // The platform's env adds to the base env rather than replacing it.
-        env: { ACME_TOKEN: "${HOME}-token", ACME_HOME: "/home/me", LD_LIBRARY_PATH: "./lib" },
-        cwd: "/bundles/notes",
+      connection: {
+        kind: "stdio",
+        launch: {
+          command: "/usr/bin/node",
+          // The list default expands to one argument per item, with `${HOME}` resolved.
+          // An unset switch launches as off, as the form shows it.
+          args: [
+            "/bundles/notes/dist/index.js",
+            "--data",
+            "/home/me/notes",
+            "/home/me/Desktop",
+            "--verbose=false",
+          ],
+          // The platform's env adds to the base env rather than replacing it.
+          env: { ACME_TOKEN: "${HOME}-token", ACME_HOME: "/home/me", LD_LIBRARY_PATH: "./lib" },
+          cwd: "/bundles/notes",
+        },
       },
     });
   });
@@ -426,6 +504,91 @@ describe("resolveMcpLaunch", () => {
       ok: false,
       message: "Set TEAM_NOTES_TOKEN before this MCP server can start.",
     });
+  });
+});
+
+describe("variants", () => {
+  const mixed = {
+    name: "io.acme/notes",
+    packages: [
+      stdioPackage({ transport: { type: "sse" } }),
+      {
+        registryType: "mcpb",
+        identifier: "https://acme.dev/notes.mcpb",
+        fileSha256: "ab".repeat(32),
+        transport: { type: "stdio" },
+      },
+    ],
+    remotes: [{ type: "streamable-http", url: "https://mcp.acme.dev/mcp" }],
+  };
+
+  it("lists every package and remote, with why T3 cannot use one", () => {
+    expect(listMcpVariants(mixed)).toEqual([
+      {
+        kind: "package",
+        index: 0,
+        label: "npm @acme/notes-mcp",
+        unsupported: "This package uses sse, not stdio.",
+      },
+      { kind: "bundle", index: 1, label: "mcpb https://acme.dev/notes.mcpb" },
+      { kind: "remote", index: 0, label: "https://mcp.acme.dev/mcp" },
+    ]);
+  });
+
+  it("keeps only the chosen variant in the stored document", () => {
+    const { document } = sanitizeMcpDocument(mixed, { kind: "remote", index: 0 });
+    expect(document).toMatchObject({ packages: [], remotes: mixed.remotes });
+    expect(parseMcpRegistration(document)).toMatchObject({
+      ok: true,
+      registration: { variant: { kind: "remote", index: 0 } },
+    });
+  });
+});
+
+describe("secrets", () => {
+  const withSecretDefault = serverJson([
+    stdioPackage({ transport: { type: "sse" } }),
+    stdioPackage({
+      environmentVariables: [
+        { name: "TOKEN", isSecret: true, default: "published-token", choices: ["a", "b"] },
+        {
+          name: "AUTH",
+          value: "Bearer {key}",
+          isSecret: true,
+          variables: { key: { default: "variable-default" } },
+        },
+        { name: "REGION", default: "us" },
+      ],
+    }),
+  ]);
+
+  it("finds secret keys in every variant, even one T3 cannot run", () => {
+    expect(
+      mcpSecretKeys(
+        serverJson([
+          stdioPackage({
+            transport: { type: "sse" },
+            environmentVariables: [{ name: "UNRUNNABLE_TOKEN", isSecret: true }],
+          }),
+        ]),
+      ),
+    ).toEqual(new Set(["UNRUNNABLE_TOKEN"]));
+    expect(mcpSecretKeys(mcpbManifest)).toEqual(new Set(["token"]));
+    expect(mcpSecretKeys("not a document")).toEqual(new Set());
+  });
+
+  it("strips secret defaults and choices from the stored document and returns the defaults", () => {
+    const { document, secretDefaults } = sanitizeMcpDocument(withSecretDefault);
+    expect(secretDefaults).toEqual({ TOKEN: "published-token", key: "variable-default" });
+    const text = JSON.stringify(document);
+    expect(text).not.toContain("published-token");
+    expect(text).not.toContain("variable-default");
+    expect(text).toContain('"default":"us"');
+    expect(fieldsOf(document).map((field) => [field.key, field.secret])).toEqual([
+      ["TOKEN", true],
+      ["key", true],
+      ["REGION", false],
+    ]);
   });
 });
 

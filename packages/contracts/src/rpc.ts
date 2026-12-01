@@ -76,6 +76,18 @@ import {
   McpAppToolInfoInput,
   McpAppUpdateModelContextInput,
 } from "./mcpApps.ts";
+import {
+  McpCatalogError,
+  McpCatalogInstallInput,
+  McpCatalogInstallResult,
+  McpCatalogSearchInput,
+  McpCatalogSearchResult,
+  McpServerIdInput,
+  McpServerRuntimeStates,
+  McpServerSignInCompleteInput,
+  McpServerSignInError,
+  McpServerSignInStartResult,
+} from "./mcpCatalog.ts";
 import { DiscoverError, DiscoverHostConfiguration, DiscoverHostStatus } from "./discover.ts";
 import {
   PeerLink,
@@ -726,6 +738,13 @@ export const WS_METHODS = {
   serverPrepareAcpRegistryAgent: "server.prepareAcpRegistryAgent",
   serverUninstallAcpRegistryManagedBinary: "server.uninstallAcpRegistryManagedBinary",
   serverAcceptAcpRegistryUrlAuth: "server.acceptAcpRegistryUrlAuth",
+  serverSearchMcpCatalog: "server.searchMcpCatalog",
+  serverInstallMcpServer: "server.installMcpServer",
+  serverRestartMcpServer: "server.restartMcpServer",
+  serverSubscribeMcpServerStates: "server.subscribeMcpServerStates",
+  serverMcpServerSignInStart: "server.mcpServerSignInStart",
+  serverMcpServerSignInComplete: "server.mcpServerSignInComplete",
+  serverMcpServerSignOut: "server.mcpServerSignOut",
   serverListAcpRegistrySessions: "server.listAcpRegistrySessions",
   serverImportAcpRegistrySession: "server.importAcpRegistrySession",
   serverDeleteAcpRegistrySession: "server.deleteAcpRegistrySession",
@@ -1229,6 +1248,49 @@ const WsServerUninstallAcpRegistryManagedBinaryRpc = Rpc.make(
     error: Schema.Union([AcpRegistryOperationError, EnvironmentAuthorizationError]),
   },
 );
+
+const WsServerSearchMcpCatalogRpc = Rpc.make(WS_METHODS.serverSearchMcpCatalog, {
+  payload: McpCatalogSearchInput,
+  success: McpCatalogSearchResult,
+  error: Schema.Union([McpCatalogError, EnvironmentAuthorizationError]),
+});
+
+const WsServerInstallMcpServerRpc = Rpc.make(WS_METHODS.serverInstallMcpServer, {
+  payload: McpCatalogInstallInput,
+  success: McpCatalogInstallResult,
+  error: Schema.Union([McpCatalogError, EnvironmentAuthorizationError]),
+});
+
+const WsServerRestartMcpServerRpc = Rpc.make(WS_METHODS.serverRestartMcpServer, {
+  payload: McpServerIdInput,
+  success: Schema.Struct({}),
+  error: EnvironmentAuthorizationError,
+});
+
+const WsServerSubscribeMcpServerStatesRpc = Rpc.make(WS_METHODS.serverSubscribeMcpServerStates, {
+  payload: Schema.Struct({}),
+  success: McpServerRuntimeStates,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
+const WsServerMcpServerSignInStartRpc = Rpc.make(WS_METHODS.serverMcpServerSignInStart, {
+  payload: McpServerIdInput,
+  success: McpServerSignInStartResult,
+  error: Schema.Union([McpServerSignInError, EnvironmentAuthorizationError]),
+});
+
+const WsServerMcpServerSignInCompleteRpc = Rpc.make(WS_METHODS.serverMcpServerSignInComplete, {
+  payload: McpServerSignInCompleteInput,
+  success: Schema.Struct({}),
+  error: Schema.Union([McpServerSignInError, EnvironmentAuthorizationError]),
+});
+
+const WsServerMcpServerSignOutRpc = Rpc.make(WS_METHODS.serverMcpServerSignOut, {
+  payload: McpServerIdInput,
+  success: Schema.Struct({}),
+  error: Schema.Union([McpServerSignInError, EnvironmentAuthorizationError]),
+});
 
 const WsServerAcceptAcpRegistryUrlAuthRpc = Rpc.make(WS_METHODS.serverAcceptAcpRegistryUrlAuth, {
   payload: AcpRegistryAcceptUrlAuthInput,
@@ -3204,6 +3266,13 @@ export const WsRpcGroup = RpcGroup.make(
   WsSubscribeDeviceStateRpc,
   WsSubscribeServerConfigRpc,
   WsSubscribeServerLifecycleRpc,
+  WsServerSearchMcpCatalogRpc,
+  WsServerInstallMcpServerRpc,
+  WsServerRestartMcpServerRpc,
+  WsServerSubscribeMcpServerStatesRpc,
+  WsServerMcpServerSignInStartRpc,
+  WsServerMcpServerSignInCompleteRpc,
+  WsServerMcpServerSignOutRpc,
   WsSubscribeAuthAccessRpc,
   WsSubscribeResourceTelemetryRpc,
   WsOrchestrationV2DispatchCommandRpc,

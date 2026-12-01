@@ -1764,6 +1764,16 @@ export function createServerEnvironmentAtoms<R, E>(
       // server again, which reuses a Registry index fetched in the last five minutes.
       staleTimeMs: 5 * 60_000,
     }),
+    searchMcpCatalog: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:mcp-catalog:search",
+      tag: WS_METHODS.serverSearchMcpCatalog,
+      staleTimeMs: 2 * 60_000,
+    }),
+    mcpServerStates: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+      label: "environment-data:server:mcp-server-states",
+      tag: WS_METHODS.serverSubscribeMcpServerStates,
+      idleTtlMs: 0,
+    }),
     configProjection,
     welcome,
     legacyThreadMigration: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
@@ -1901,6 +1911,46 @@ export function createServerEnvironmentAtoms<R, E>(
         mode: "singleFlight",
         key: ({ environmentId, input }) =>
           `${environmentId}:${input.instanceId}:${input.elicitationId}`,
+      },
+    }),
+    installMcpServer: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:mcp-catalog:install",
+      tag: WS_METHODS.serverInstallMcpServer,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => `${environmentId}:${input.id}`,
+      },
+    }),
+    restartMcpServer: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:mcp-servers:restart",
+      tag: WS_METHODS.serverRestartMcpServer,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => `${environmentId}:${input.id}`,
+      },
+    }),
+    mcpServerSignInStart: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:mcp-servers:sign-in-start",
+      tag: WS_METHODS.serverMcpServerSignInStart,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => `${environmentId}:${input.id}`,
+      },
+    }),
+    mcpServerSignInComplete: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:mcp-servers:sign-in-complete",
+      tag: WS_METHODS.serverMcpServerSignInComplete,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => `${environmentId}:${input.id}`,
+      },
+    }),
+    mcpServerSignOut: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:mcp-servers:sign-out",
+      tag: WS_METHODS.serverMcpServerSignOut,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => `${environmentId}:${input.id}`,
       },
     }),
     listAcpRegistrySessions: createEnvironmentRpcCommand(runtime, {

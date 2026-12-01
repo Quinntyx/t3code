@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { SourceControlProviderKind } from "./sourceControl.ts";
 
 /** A config value a registered MCP server accepts from the user. */
 export const RegisteredMcpServerConfigValue = Schema.Union([
@@ -11,6 +12,45 @@ export const RegisteredMcpServerConfigValue = Schema.Union([
   Schema.Array(Schema.String),
 ]);
 export type RegisteredMcpServerConfigValue = typeof RegisteredMcpServerConfigValue.Type;
+
+/** What a destination environment fetches to install a listing, resolved there with its own access. */
+export const McpCatalogRef = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("registry"),
+    registry: Schema.Literals(["official", "github"]),
+    name: TrimmedNonEmptyString,
+    version: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("repository"),
+    provider: SourceControlProviderKind,
+    host: TrimmedNonEmptyString,
+    repository: TrimmedNonEmptyString,
+    /** The commit the listing was read at; a repository file installs from exactly this. */
+    commit: TrimmedNonEmptyString,
+    artifact: Schema.Union([
+      Schema.Struct({ kind: Schema.Literal("server-json") }),
+      Schema.Struct({ kind: Schema.Literal("manifest") }),
+      Schema.Struct({
+        kind: Schema.Literal("release-asset"),
+        tag: TrimmedNonEmptyString,
+        assetName: TrimmedNonEmptyString,
+      }),
+    ]),
+  }),
+]);
+export type McpCatalogRef = typeof McpCatalogRef.Type;
+
+/** Display details and where a directory install came from; absent on pasted servers. */
+export const RegisteredMcpServerMetadata = Schema.Struct({
+  displayName: Schema.optionalKey(TrimmedNonEmptyString),
+  description: Schema.optionalKey(Schema.String),
+  iconUrl: Schema.optionalKey(TrimmedNonEmptyString),
+  repositoryUrl: Schema.optionalKey(TrimmedNonEmptyString),
+  websiteUrl: Schema.optionalKey(TrimmedNonEmptyString),
+  origin: Schema.optionalKey(McpCatalogRef),
+});
+export type RegisteredMcpServerMetadata = typeof RegisteredMcpServerMetadata.Type;
 
 /** The pasted document verbatim, so the launch command can be re-derived without the registry. */
 export const RegisteredMcpServerSource = Schema.Union([
@@ -36,6 +76,7 @@ export const RegisteredMcpServerEntry = Schema.Struct({
   enabled: Schema.Boolean,
   source: RegisteredMcpServerSource,
   config: Schema.Record(Schema.String, RegisteredMcpServerConfigValue),
+  metadata: Schema.optionalKey(RegisteredMcpServerMetadata),
 });
 export type RegisteredMcpServerEntry = typeof RegisteredMcpServerEntry.Type;
 

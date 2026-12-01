@@ -20,6 +20,8 @@ import * as Stream from "effect/Stream";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 
 import * as ExternalMcpServers from "./ExternalMcpServers.ts";
+import * as McpBundleInstaller from "./McpBundleInstaller.ts";
+import * as McpRemoteAuth from "./McpRemoteAuth.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
 const fixture = new URL("./fixtures/fixtureMcpServer.cjs", import.meta.url).pathname;
@@ -105,6 +107,32 @@ const layerTestSettings = (initial: ReadonlyArray<Entry>) =>
     }),
   );
 
+/** Sign-ins and bundles each have their own tests; these record what the reconciler asks of them. */
+const released: { discarded: Array<string>; forgotten: Array<string> } = {
+  discarded: [],
+  forgotten: [],
+};
+const layerLifecycleStubs = Layer.mergeAll(
+  Layer.succeed(
+    McpRemoteAuth.McpRemoteAuth,
+    McpRemoteAuth.McpRemoteAuth.of({
+      connectionProvider: () => Effect.succeed(undefined),
+      signedIn: () => Effect.succeed(false),
+      start: () => Effect.succeed(null),
+      complete: () => Effect.void,
+      forget: (id) => Effect.sync(() => void released.forgotten.push(id)),
+    }),
+  ),
+  Layer.succeed(
+    McpBundleInstaller.McpBundleInstaller,
+    McpBundleInstaller.McpBundleInstaller.of({
+      root: "/bundles",
+      install: () => Effect.die("unused"),
+      discard: (dir) => Effect.sync(() => void released.discarded.push(dir)),
+    }),
+  ),
+);
+
 // The builder's inferred output includes request-scoped MCP markers this suite never uses, so
 // the layer is declared as what the tests actually consume.
 const layerTest = (
@@ -113,7 +141,9 @@ const layerTest = (
   // One settings instance, so a test's write is the change the reconciler sees.
   const settings = layerTestSettings(initial);
   return Layer.merge(
-    ExternalMcpServers.layer.pipe(Layer.provide(Layer.merge(settings, NodeServices.layer))),
+    ExternalMcpServers.layer.pipe(
+      Layer.provide(Layer.mergeAll(settings, NodeServices.layer, layerLifecycleStubs)),
+    ),
     settings,
   ).pipe(
     Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),

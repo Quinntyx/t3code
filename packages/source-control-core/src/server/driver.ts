@@ -1,4 +1,5 @@
 import type {
+  McpCatalogError,
   SourceControlAppAccess,
   SourceControlProviderKind,
   SourceControlSignInError,
@@ -50,6 +51,65 @@ export interface SourceControlSignIn {
   ) => Effect.Effect<SourceControlAppAccess["status"]>;
 }
 
+/** A repository with an MCP server that the environment's own forge account can read. */
+export interface SourceControlMcpRepository {
+  readonly host: string;
+  /** `owner/name`, or the forge's own full path. */
+  readonly repository: string;
+  readonly url: string;
+  readonly description?: string | undefined;
+  readonly isPrivate: boolean;
+  /** The default branch's head commit, which the root files were read at. */
+  readonly commit: string;
+  /** Root `server.json`, parsed, when present. */
+  readonly serverJson?: unknown;
+  /** Root `manifest.json`, parsed, when present. */
+  readonly manifest?: unknown;
+  /** The latest release, when it has `.mcpb` assets. */
+  readonly release?:
+    | { readonly tag: string; readonly assetNames: ReadonlyArray<string> }
+    | undefined;
+}
+
+export type SourceControlMcpArtifact =
+  | { readonly kind: "release-asset"; readonly tag: string; readonly assetName: string }
+  /** The repository's files at a commit, as a zip archive. */
+  | { readonly kind: "archive"; readonly commit: string };
+
+/** Finds and fetches MCP servers in repositories, with this environment's forge credentials. */
+export interface SourceControlMcpDiscovery {
+  /**
+   * One page of repositories whose name or description matches `query` (all when empty) and
+   * that have a root `server.json`, a root `manifest.json`, or `.mcpb` assets on their latest
+   * release. A host that cannot be read is reported in `unavailable` rather than failing the page.
+   */
+  readonly listRepositories: (input: {
+    readonly query: string;
+    readonly cursor?: string | undefined;
+  }) => Effect.Effect<
+    {
+      readonly repositories: ReadonlyArray<SourceControlMcpRepository>;
+      readonly nextCursor: string | null;
+      readonly unavailable: ReadonlyArray<{ readonly host: string; readonly message: string }>;
+    },
+    McpCatalogError
+  >;
+  /** A root file of `repository` at `commit`, parsed as JSON. */
+  readonly readRootFile: (input: {
+    readonly host: string;
+    readonly repository: string;
+    readonly commit: string;
+    readonly path: "server.json" | "manifest.json";
+  }) => Effect.Effect<unknown, McpCatalogError>;
+  /** The artifact's bytes, at most `maxBytes`. Credentials go only to the forge's own origin. */
+  readonly download: (input: {
+    readonly host: string;
+    readonly repository: string;
+    readonly artifact: SourceControlMcpArtifact;
+    readonly maxBytes: number;
+  }) => Effect.Effect<Uint8Array, McpCatalogError>;
+}
+
 export interface SourceControlDriverInstance {
   readonly sourceControl: SourceControlProvider.SourceControlProvider["Service"];
   readonly discovery: SourceControlProviderDiscoverySpec;
@@ -57,6 +117,8 @@ export interface SourceControlDriverInstance {
   readonly pullRequests: PullRequestProviderApi | null;
   /** Absent for a host whose issues this build cannot read. */
   readonly issues?: IssueTrackerApi;
+  /** Absent for a forge whose repositories this build does not search for MCP servers. */
+  readonly mcpDiscovery?: SourceControlMcpDiscovery;
   /**
    * Fetches media the definition's `mediaUrl` claimed, with the credential the host serves it
    * to. Null when the fetch went nowhere a response could come from, such as a redirect loop.

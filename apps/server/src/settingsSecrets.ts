@@ -27,7 +27,7 @@ import {
   sourceControlHostSecretName,
   writeSecretFieldValues,
 } from "./sourceControl/sourceControlHostSecrets.ts";
-import { parseMcpRegistration } from "@t3tools/shared/mcpRegistration";
+import { mcpSecretKeys } from "@t3tools/shared/mcpRegistration";
 
 export const SECRET_REDACTED = "\u2022\u2022\u2022\u2022\u2022\u2022";
 
@@ -283,12 +283,11 @@ function mapSecretFieldGroups(
 function registeredMcpSecretFields(
   server: Pick<RegisteredMcpServerEntry, "source">,
 ): ReadonlyArray<string> {
-  const parsed = parseMcpRegistration(
-    server.source.kind === "server.json" ? server.source.document : server.source.manifest,
-  );
-  return parsed.ok
-    ? parsed.registration.fields.flatMap((field) => (field.secret ? [field.key] : []))
-    : [];
+  return [
+    ...mcpSecretKeys(
+      server.source.kind === "server.json" ? server.source.document : server.source.manifest,
+    ),
+  ];
 }
 
 /**

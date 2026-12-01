@@ -1044,6 +1044,10 @@ const layerExternalMcpStub = (options: {
     ExternalMcpServers.ExternalMcpServers.of({
       start: Effect.never,
       states: Effect.succeed([]),
+      restart: () => Effect.void,
+      signInStart: () => Effect.succeed(null),
+      signInComplete: () => Effect.void,
+      signOut: () => Effect.void,
       tools: options.tools,
       callTool: (called, args) =>
         Effect.sync(() => {

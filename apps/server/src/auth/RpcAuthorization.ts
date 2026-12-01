@@ -5,6 +5,7 @@ import {
   containsSecretReference,
   authScopeRequiredResponse,
   AssetCreateUrlInput,
+  McpCatalogSearchInput,
   AuthAccessReadScope,
   ServerSettingsPatch,
   ProviderInstanceMutation,
@@ -107,6 +108,13 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.peerLinksThreadItem]: AuthOrchestrationReadScope,
   [WS_METHODS.serverUpdateSettings]: AuthSettingsWriteScope,
   [WS_METHODS.serverSearchAcpRegistry]: AuthOrchestrationReadScope,
+  [WS_METHODS.serverSearchMcpCatalog]: AuthOrchestrationReadScope,
+  [WS_METHODS.serverSubscribeMcpServerStates]: AuthOrchestrationReadScope,
+  [WS_METHODS.serverInstallMcpServer]: AuthSettingsWriteScope,
+  [WS_METHODS.serverRestartMcpServer]: AuthSettingsWriteScope,
+  [WS_METHODS.serverMcpServerSignInStart]: AuthProvidersManageScope,
+  [WS_METHODS.serverMcpServerSignInComplete]: AuthProvidersManageScope,
+  [WS_METHODS.serverMcpServerSignOut]: AuthProvidersManageScope,
   [WS_METHODS.serverPrepareAcpRegistryAgent]: AuthProvidersManageScope,
   [WS_METHODS.serverUninstallAcpRegistryManagedBinary]: AuthProvidersManageScope,
   [WS_METHODS.serverAcceptAcpRegistryUrlAuth]: AuthProvidersManageScope,
@@ -300,6 +308,7 @@ const requiredScopesForSettingsUpdate = (payload: unknown) => {
 
 const decodeProjectMutation = Schema.decodeUnknownSync(ProjectMutation);
 const decodeAssetCreateUrlInput = Schema.decodeUnknownSync(AssetCreateUrlInput);
+const decodeMcpCatalogSearchInput = Schema.decodeUnknownSync(McpCatalogSearchInput);
 
 /**
  * A queued edit that omits `attachments` keeps the queued ones, which a payload cannot show;
@@ -346,6 +355,16 @@ const requiredScopesForRpcCall = (
     ];
   }
   if (method === WS_METHODS.serverUpdateSettings) return requiredScopesForSettingsUpdate(payload);
+  // Linked repositories are read with the environment's forge credentials, so browsing alone is not enough.
+  if (method === WS_METHODS.serverSearchMcpCatalog) {
+    return decodeMcpCatalogSearchInput(payload).source === "linked"
+      ? [AuthOrchestrationReadScope, AuthSettingsWriteScope]
+      : [AuthOrchestrationReadScope];
+  }
+  // A config value may name a stored credential, which installing hands to the server's process.
+  if (method === WS_METHODS.serverInstallMcpServer && containsSecretReference(payload)) {
+    return [AuthSettingsWriteScope, AuthProvidersManageScope];
+  }
   // These send the credential they are given to a URL the caller names, as a saved setting would.
   if (
     (method === WS_METHODS.deviceSimlockIdentity ||

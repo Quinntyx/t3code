@@ -1,7 +1,11 @@
-import { resolveMcpLaunch, type McpConfigValue } from "@t3tools/shared/mcpRegistration";
+import {
+  resolveMcpConnection,
+  type McpConfigValue,
+  type McpConnection,
+} from "@t3tools/shared/mcpRegistration";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
-import { type RegisteredMcpServerEntry } from "@t3tools/contracts";
+import { McpServerSignInError, type RegisteredMcpServerEntry } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 
@@ -23,6 +27,9 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { McpSchema } from "effect/ai";
 
 import * as ServerSettings from "../serverSettings.ts";
+import * as McpBundleInstaller from "./McpBundleInstaller.ts";
+import * as McpRemoteAuth from "./McpRemoteAuth.ts";
+import { connectRemote, RemoteMcpError } from "./RemoteMcpConnection.ts";
 import { nativeToolNames } from "./nativeToolNames.ts";
 
 // Long enough for a first `npx -y`, `uvx` or `docker run` to fetch the package or image.
@@ -63,6 +70,7 @@ export interface ExternalMcpPushNotification {
 }
 
 export interface ExternalMcpServerState {
+  readonly id: string;
   readonly name: string;
   readonly toolName: string;
   readonly enabled: boolean;
@@ -70,6 +78,16 @@ export interface ExternalMcpServerState {
   readonly starting: boolean;
   /** The proxied names agents call, in the server's own order. */
   readonly tools: ReadonlyArray<string>;
+  /** Why the last start failed or the server stopped, until it starts again. */
+  readonly failure?: string | undefined;
+  /** A remote server that refused T3 until the user signs in. */
+  readonly needsSignIn: boolean;
+  readonly signedIn: boolean;
+}
+
+interface ServerFailure {
+  readonly message: string;
+  readonly needsSignIn: boolean;
 }
 
 interface ServerRuntimeState {
@@ -77,12 +95,14 @@ interface ServerRuntimeState {
   readonly starting?: RegisteredMcpServerEntry | undefined;
   /** What last failed, so an edited entry starts again and an unchanged one does not. */
   readonly failedEntry?: RegisteredMcpServerEntry | undefined;
+  readonly failure?: ServerFailure | undefined;
 }
 
 /**
- * The local MCP servers a user registered in Settings → Capabilities. T3 owns their processes:
- * each runs while its entry is enabled, restarts when its settings change, stops when it is
- * disabled, and logs why it failed when it exits. Their tools are proxied into T3's MCP server.
+ * The MCP servers a user registered in Settings → Capabilities, local or remote. T3 owns their
+ * processes and connections: each runs while its entry is enabled, restarts when its settings
+ * change, stops when it is disabled, and records why it failed. Removing an entry also removes
+ * its installed bundle and its sign-in. Their tools are proxied into T3's MCP server.
  */
 export class ExternalMcpServers extends Context.Service<
   ExternalMcpServers,
@@ -90,6 +110,15 @@ export class ExternalMcpServers extends Context.Service<
     /** Reconciles once, then on every settings change, for the layer's lifetime. */
     readonly start: Effect.Effect<never>;
     readonly states: Effect.Effect<ReadonlyArray<ExternalMcpServerState>>;
+    /** Clears a recorded failure and starts the entry again, if it exists and is enabled. */
+    readonly restart: (id: string) => Effect.Effect<void>;
+    /** The approval page for a remote server, or null when its stored sign-in still works. */
+    readonly signInStart: (id: string) => Effect.Effect<string | null, McpServerSignInError>;
+    readonly signInComplete: (
+      id: string,
+      callbackUrl: string,
+    ) => Effect.Effect<void, McpServerSignInError>;
+    readonly signOut: (id: string) => Effect.Effect<void, McpServerSignInError>;
     readonly tools: Effect.Effect<ReadonlyArray<ExternalMcpTool>>;
     readonly callTool: (
       tool: ExternalMcpTool,
@@ -109,6 +138,7 @@ export class ExternalMcpServerError extends Schema.TaggedError<ExternalMcpServer
 ) {}
 
 const isExternalMcpServerError = Schema.is(ExternalMcpServerError);
+const isRemoteMcpError = Schema.is(RemoteMcpError);
 
 const causeText = (cause: Cause.Cause<unknown>): string => {
   const error = Cause.squash(cause);
@@ -117,14 +147,23 @@ const causeText = (cause: Cause.Cause<unknown>): string => {
     : Cause.pretty(cause);
 };
 
-const launchOf = (
+const connectionOf = (
   entry: RegisteredMcpServerEntry,
   host: { readonly home: string; readonly platform: string },
 ) =>
-  resolveMcpLaunch(
+  resolveMcpConnection(
     { source: entry.source, config: entry.config as Readonly<Record<string, McpConfigValue>> },
     host,
   );
+
+/** The remote endpoint `entry` connects to, if it is a remote server whose settings are complete. */
+const remoteUrlOf = (
+  entry: RegisteredMcpServerEntry,
+  host: { readonly home: string; readonly platform: string },
+) => {
+  const resolved = connectionOf(entry, host);
+  return resolved.ok && resolved.connection.kind === "http" ? resolved.connection.url : undefined;
+};
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 /** Decodes the child's wire form, so base64 image and audio data comes back as bytes. */
@@ -390,12 +429,20 @@ const connect = Effect.fn("ExternalMcpServers.connect")(function* (
       ),
     );
 
-  return { listTools, callTool, exited: Deferred.await(exited) };
+  return {
+    listTools,
+    callTool,
+    ended: Deferred.await(exited).pipe(
+      Effect.map((message): ServerFailure => ({ message, needsSignIn: false })),
+    ),
+  };
 });
 
 const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const remoteAuth = yield* McpRemoteAuth.McpRemoteAuth;
+  const bundles = yield* McpBundleInstaller.McpBundleInstaller;
   // A Reference: reading it falls back to its default, so nothing has to provide it.
   const host = {
     home: (yield* HostProcess.HomeDirectory) || HostProcess.HomeDirectory.defaultValue(),
@@ -421,14 +468,24 @@ const make = Effect.gen(function* () {
     const configured = yield* configuredEntries;
     const runtime = yield* Ref.get(runtimeStates);
     const exposed = exposeTools(configured, runtime);
-    return configured.map((entry): ExternalMcpServerState => ({
-      name: entry.name,
-      toolName: entry.toolName,
-      enabled: entry.enabled,
-      running: runtime.get(entry.id)?.running !== undefined,
-      starting: runtime.get(entry.id)?.starting !== undefined,
-      tools: exposed.flatMap((tool) => (tool.serverId === entry.id ? [tool.name] : [])),
-    }));
+    return yield* Effect.forEach(configured, (entry) =>
+      Effect.gen(function* () {
+        const state = runtime.get(entry.id);
+        const url = remoteUrlOf(entry, host);
+        return {
+          id: entry.id,
+          name: entry.name,
+          toolName: entry.toolName,
+          enabled: entry.enabled,
+          running: state?.running !== undefined,
+          starting: state?.starting !== undefined,
+          tools: exposed.flatMap((tool) => (tool.serverId === entry.id ? [tool.name] : [])),
+          failure: state?.failure?.message,
+          needsSignIn: state?.failure?.needsSignIn === true,
+          signedIn: url === undefined ? false : yield* remoteAuth.signedIn(entry.id, url),
+        } satisfies ExternalMcpServerState;
+      }),
+    );
   });
 
   const announce = PubSub.publish(changes, undefined);
@@ -443,29 +500,58 @@ const make = Effect.gen(function* () {
     yield* Effect.logInfo("stopped registered MCP server", { server: running.entry.name });
   });
 
+  const open = (entry: RegisteredMcpServerEntry, connection: McpConnection) => {
+    const onNotification = (method: string, params: unknown) =>
+      PubSub.publish(pushNotifications, {
+        serverId: entry.id,
+        serverName: entry.name,
+        method,
+        params,
+      }).pipe(Effect.asVoid);
+    if (connection.kind === "stdio") return connect(spawner, connection.launch, onNotification);
+    return Effect.gen(function* () {
+      const remote = yield* connectRemote({
+        url: connection.url,
+        headers: connection.headers,
+        authProvider: yield* remoteAuth.connectionProvider(entry.id, connection.url),
+        onNotification,
+      });
+      return {
+        listTools: remote.listTools,
+        callTool: (name: string, args: Readonly<Record<string, unknown>>) =>
+          remote
+            .callTool(name, args)
+            .pipe(
+              Effect.mapError((error) => new ExternalMcpServerError({ message: error.message })),
+            ),
+        ended: remote.ended.pipe(
+          Effect.map((error): ServerFailure => ({
+            message: error.message,
+            needsSignIn: error.needsSignIn,
+          })),
+        ),
+      };
+    });
+  };
+
   const start = Effect.fn("ExternalMcpServers.start")(function* (entry: RegisteredMcpServerEntry) {
-    const launch = launchOf(entry, host);
-    if (!launch.ok) return yield* new ExternalMcpServerError({ message: launch.message });
+    const resolved = connectionOf(entry, host);
+    if (!resolved.ok) return yield* new ExternalMcpServerError({ message: resolved.message });
+    const label =
+      resolved.connection.kind === "stdio" ? resolved.connection.launch.command : entry.name;
 
     const scope = yield* Scope.fork(serviceScope, "sequential");
     // One deadline covers the handshake and every page of the listing. Until the child is
     // recorded as running, any way out, an interrupting reconcile included, closes its scope.
     const { connection, running } = yield* Effect.gen(function* () {
-      const connection = yield* connect(spawner, launch.launch, (method, params) =>
-        PubSub.publish(pushNotifications, {
-          serverId: entry.id,
-          serverName: entry.name,
-          method,
-          params,
-        }).pipe(Effect.asVoid),
-      );
+      const connection = yield* open(entry, resolved.connection);
       return { connection, tools: yield* connection.listTools };
     }).pipe(
       Effect.timeoutOrElse({
         duration: START_TIMEOUT,
         orElse: () =>
           new ExternalMcpServerError({
-            message: `${launch.launch.command} did not start in time.`,
+            message: `${label} did not start in time.`,
           }),
       }),
       Effect.map(({ connection, tools }) => ({
@@ -495,13 +581,13 @@ const make = Effect.gen(function* () {
     // A child that exits on its own fails until a toggle or settings change restarts it. Forked
     // after the child's scope, so shutdown interrupts this first and logs no crash. A replacement
     // can start while cleanup yields, so the write re-checks that this child still owns the entry.
-    yield* connection.exited.pipe(
-      Effect.flatMap((message) =>
+    yield* connection.ended.pipe(
+      Effect.flatMap((failure) =>
         Scope.close(scope, Exit.void).pipe(
           Effect.andThen(
             Ref.modify(runtimeStates, (states) =>
               states.get(entry.id)?.running?.scope === scope
-                ? [true, new Map(states).set(entry.id, { failedEntry: entry })]
+                ? [true, new Map(states).set(entry.id, { failedEntry: entry, failure })]
                 : [false, states],
             ),
           ),
@@ -509,7 +595,7 @@ const make = Effect.gen(function* () {
             recorded
               ? Effect.logWarning("registered MCP server stopped unexpectedly", {
                   server: entry.name,
-                  detail: message,
+                  detail: failure.message,
                 })
               : Effect.void,
           ),
@@ -532,7 +618,16 @@ const make = Effect.gen(function* () {
             Effect.catchCauseIf(
               (cause) => !Cause.hasInterruptsOnly(cause),
               (cause) =>
-                setState(entry.id, { failedEntry: entry }).pipe(
+                setState(entry.id, {
+                  failedEntry: entry,
+                  failure: {
+                    message: causeText(cause),
+                    needsSignIn: (() => {
+                      const error = Cause.squash(cause);
+                      return isRemoteMcpError(error) && error.needsSignIn;
+                    })(),
+                  },
+                }).pipe(
                   Effect.andThen(
                     Effect.logWarning("registered MCP server failed to start", {
                       server: entry.name,
@@ -546,6 +641,35 @@ const make = Effect.gen(function* () {
         ),
       ),
     );
+
+  const previousEntries = yield* Ref.make<
+    ReadonlyMap<string, RegisteredMcpServerEntry> | undefined
+  >(undefined);
+
+  /**
+   * After the servers using them stopped: deletes each installed bundle no entry references any
+   * more, and forgets the sign-in of each entry that was removed or now points elsewhere.
+   */
+  const release = Effect.fn("ExternalMcpServers.release")(function* (
+    previous: ReadonlyMap<string, RegisteredMcpServerEntry>,
+    next: ReadonlyArray<RegisteredMcpServerEntry>,
+  ) {
+    const kept = new Set(next.flatMap((entry) => McpBundleInstaller.bundleDirOf(entry) ?? []));
+    const nextById = new Map(next.map((entry) => [entry.id, entry]));
+    for (const [id, entry] of previous) {
+      const dir = McpBundleInstaller.bundleDirOf(entry);
+      // `discard` only removes directories the installer made, never a pasted bundle's.
+      if (dir !== undefined && !kept.has(dir)) yield* bundles.discard(dir);
+      const url = remoteUrlOf(entry, host);
+      const replacement = nextById.get(id);
+      if (
+        url !== undefined &&
+        (replacement === undefined || remoteUrlOf(replacement, host) !== url)
+      ) {
+        yield* remoteAuth.forget(id);
+      }
+    }
+  });
 
   /** Each settings value in turn, so an off-and-on pair is seen as such and retries a failure. */
   const reconcile = Effect.fn("ExternalMcpServers.reconcile")(function* (next: {
@@ -580,8 +704,34 @@ const make = Effect.gen(function* () {
       );
     });
     yield* Effect.forEach(toStart, forkStart, { discard: true });
+    const previous = yield* Ref.getAndSet(previousEntries, desiredById);
+    if (previous !== undefined) yield* release(previous, next.registeredMcpServers);
     // Each start announces itself when it settles.
     if (stopped || toStart.length === 0) yield* announce;
+  });
+
+  const restart = Effect.fn("ExternalMcpServers.restart")(function* (id: string) {
+    yield* FiberMap.remove(starts, id);
+    yield* stop(id);
+    yield* Ref.update(runtimeStates, (states) => {
+      const remaining = new Map(states);
+      remaining.delete(id);
+      return remaining;
+    });
+    const entry = (yield* configuredEntries).find((candidate) => candidate.id === id);
+    if (entry?.enabled === true) yield* forkStart(entry);
+    else yield* announce;
+  });
+
+  const remoteEndpoint = Effect.fn("ExternalMcpServers.remoteEndpoint")(function* (id: string) {
+    const entry = (yield* configuredEntries).find((candidate) => candidate.id === id);
+    const url = entry === undefined ? undefined : remoteUrlOf(entry, host);
+    if (url === undefined) {
+      return yield* new McpServerSignInError({
+        message: "This server is not a remote server with complete settings.",
+      });
+    }
+    return url;
   });
 
   return ExternalMcpServers.of({
@@ -598,6 +748,19 @@ const make = Effect.gen(function* () {
       }),
     ).pipe(Effect.orDie),
     states: snapshot,
+    restart,
+    signInStart: Effect.fn("ExternalMcpServers.signInStart")(function* (id) {
+      return yield* remoteAuth.start(id, yield* remoteEndpoint(id));
+    }),
+    signInComplete: Effect.fn("ExternalMcpServers.signInComplete")(function* (id, callbackUrl) {
+      yield* remoteAuth.complete(id, yield* remoteEndpoint(id), callbackUrl);
+      yield* restart(id);
+    }),
+    signOut: Effect.fn("ExternalMcpServers.signOut")(function* (id) {
+      yield* remoteEndpoint(id);
+      yield* remoteAuth.forget(id);
+      yield* restart(id);
+    }),
     tools: Effect.zipWith(configuredEntries, Ref.get(runtimeStates), exposeTools),
     callTool: Effect.fn("ExternalMcpServers.callTool")(function* (tool, args) {
       const running = (yield* Ref.get(runtimeStates)).get(tool.serverId)?.running;
@@ -621,7 +784,10 @@ const make = Effect.gen(function* () {
 export const layer: Layer.Layer<
   ExternalMcpServers,
   never,
-  ServerSettings.ServerSettingsService | ChildProcessSpawner.ChildProcessSpawner
+  | ServerSettings.ServerSettingsService
+  | ChildProcessSpawner.ChildProcessSpawner
+  | McpRemoteAuth.McpRemoteAuth
+  | McpBundleInstaller.McpBundleInstaller
 > = Layer.effect(ExternalMcpServers, make);
 
 /** Starts the reconciler for the scope's lifetime, over an already built service. */

@@ -53,6 +53,7 @@ import {
   deriveLegacyProjectOverrides,
   fallbackTextGenerationModelSelection,
   isModelSelectionProviderEnabled,
+  sanitizedMcpServerEntry,
 } from "@t3tools/shared/serverSettings";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
@@ -156,7 +157,15 @@ export function redactServerSettingsForClient(
     : mapSettingsSecretValues(redacted, (value) =>
         isSecretReference(value) ? SECRET_REDACTED : value,
       );
-  return { ...shaped, secretProviders: withoutUnknownSecretProviderConfigs(shaped) };
+  return {
+    ...shaped,
+    secretProviders: withoutUnknownSecretProviderConfigs(shaped),
+    // Entries saved before documents were cleaned on write may still carry a secret default.
+    registeredMcpServers: shaped.registeredMcpServers.map((entry) => ({
+      ...entry,
+      source: sanitizedMcpServerEntry({ ...entry, config: {} }).source,
+    })),
+  };
 }
 
 /** A client shown a reference as a saved secret sends that marker back; it keeps the reference. */

@@ -19,6 +19,7 @@ import {
   type AuthEnvironmentScope,
 } from "./auth.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
+import { containsSecretReference } from "./settingsSecretValue.ts";
 import { WS_METHODS } from "./rpc.ts";
 
 /** Incremental client enforcement; the server still authorizes every request. */
@@ -29,6 +30,11 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // An MCP sign-in stores a credential for the agent, as an account sign-in does.
   [WS_METHODS.providerMcpSignInStart]: AuthProvidersManageScope,
   [WS_METHODS.providerMcpSignInComplete]: AuthProvidersManageScope,
+  [WS_METHODS.serverMcpServerSignInStart]: AuthProvidersManageScope,
+  [WS_METHODS.serverMcpServerSignInComplete]: AuthProvidersManageScope,
+  [WS_METHODS.serverMcpServerSignOut]: AuthProvidersManageScope,
+  [WS_METHODS.serverInstallMcpServer]: AuthSettingsWriteScope,
+  [WS_METHODS.serverRestartMcpServer]: AuthSettingsWriteScope,
   [WS_METHODS.previewClose]: AuthPreviewOperateScope,
   // Stopping a server signals its processes, as closing a terminal does.
   [WS_METHODS.previewStopLocalServer]: AuthTerminalOperateScope,
@@ -157,6 +163,10 @@ export function clientRpcRequiredScopes(
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
   if (method === WS_METHODS.discoverConfigure) return AuthStandardClientScopes;
+  // A config value may name a stored credential, which installing hands to the server's process.
+  if (method === WS_METHODS.serverInstallMcpServer && containsSecretReference(input)) {
+    return [AuthSettingsWriteScope, AuthProvidersManageScope];
+  }
   if (
     method === ORCHESTRATION_V2_WS_METHODS.exportMachineHandoff ||
     method === ORCHESTRATION_V2_WS_METHODS.importMachineHandoff
