@@ -977,15 +977,16 @@ function isCompactCommand(message: ProviderAdapter.ProviderAdapterV2TurnMessage)
 function appendRootHumanMessage(
   prior: ReadonlyArray<string>,
   rootMessage: ProviderAdapter.ProviderAdapterV2TurnMessage,
+  inlineContextLength?: number,
 ): ReadonlyArray<string> {
-  if (
-    rootMessage.createdBy !== "user" ||
-    rootMessage.creationSource === "server" ||
-    rootMessage.scheduledTaskId !== undefined
-  ) {
+  if (rootMessage.createdBy !== "user" || rootMessage.creationSource === "server") {
     return prior;
   }
-  const trimmed = rootMessage.text.trim();
+  const userText =
+    inlineContextLength !== undefined && inlineContextLength > 0
+      ? rootMessage.text.slice(inlineContextLength)
+      : rootMessage.text;
+  const trimmed = userText.trim();
   if (trimmed.length === 0 || trimmed.startsWith("/")) return prior;
   let snippet = trimmed;
   if (snippet.length > 600) {
@@ -9499,6 +9500,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               runRuntimeCallbackAtGeneration(
                 settle.generation,
                 Effect.gen(function* () {
+                  if (!context.finalized && !followsAgentWorkState) {
+                    const rejectedCompactedId =
+                      (settle.checkPromptOutcome !== undefined
+                        ? (yield* settle.checkPromptOutcome(
+                            { stopReason: "error" },
+                            { retired: true },
+                          ))?.compactedId
+                        : undefined) ??
+                      (context.initialCheckPromptOutcome !== undefined &&
+                      context.initialCheckPromptOutcome !== settle.checkPromptOutcome
+                        ? (yield* context.initialCheckPromptOutcome(
+                            { stopReason: "error" },
+                            { retired: true },
+                          ))?.compactedId
+                        : undefined);
+                    yield* recordSilentCompaction(context, rejectedCompactedId);
+                  }
                   if (context.finalized || superseded()) return;
                   const error = Cause.findError(cause);
                   // Native close rejects prompts cancelled before insertion with -32800.
@@ -10024,6 +10042,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   let steerPrompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
                   if ((yield* Ref.get(compactionMarkers)).has(context.nativeThreadId)) {
                     const rootMessage = context.input.message;
+                    const inlineContextLength = context.input.inlineContextLength;
                     const resolved = yield* resolvePromptParts(
                       {
                         ...context.input,
@@ -10033,16 +10052,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                               recentHumanMessages: appendRootHumanMessage(
                                 context.input.recentHumanMessages,
                                 rootMessage,
+                                inlineContextLength,
                               ),
                             }
                           : context.input.loadRecentHumanMessages !== undefined
                             ? {
                                 loadRecentHumanMessages: context.input.loadRecentHumanMessages.pipe(
-                                  Effect.map((prior) => appendRootHumanMessage(prior, rootMessage)),
+                                  Effect.map((prior) =>
+                                    appendRootHumanMessage(prior, rootMessage, inlineContextLength),
+                                  ),
                                 ),
                               }
                             : {
-                                recentHumanMessages: appendRootHumanMessage([], rootMessage),
+                                recentHumanMessages: appendRootHumanMessage(
+                                  [],
+                                  rootMessage,
+                                  inlineContextLength,
+                                ),
                               }),
                       },
                       context.nativeThreadId,

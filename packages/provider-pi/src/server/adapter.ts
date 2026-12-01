@@ -149,9 +149,9 @@ class PiModelSelectionError extends Schema.TaggedError<PiModelSelectionError>()(
 // Pi's set_model rejection text is the only signal, so match it and keep it off the message.
 function classifyPiModelSelectionFailure(detail: string): PiModelSelectionError["reason"] {
   if (/disabled/iu.test(detail)) return "disabled";
-  if (/not found|unknown model|does not exist|no such model/iu.test(detail)) return "not_found";
   if (/auth|api key|credential|unauthorized|unauthenticated|sign in|login/iu.test(detail))
     return "unauthenticated";
+  if (/not found|unknown model|does not exist|no such model/iu.test(detail)) return "not_found";
   return "rejected";
 }
 

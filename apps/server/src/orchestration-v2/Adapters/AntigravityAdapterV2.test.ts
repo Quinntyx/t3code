@@ -2749,6 +2749,19 @@ describe("AntigravityAdapterV2 silent compaction", () => {
             database.close();
           }
         };
+        const writeRejectedCheckpoint = () => {
+          const database = new NodeSqlite.DatabaseSync(
+            path.join(conversations, `${nativeSessionId}.db`),
+          );
+          try {
+            const insert = database.prepare(
+              "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)",
+            );
+            insert.run(10, 23, Buffer.alloc(0));
+          } finally {
+            database.close();
+          }
+        };
         const steeredPromptStarted = yield* Deferred.make<void>();
         const releaseSteeredPrompt = yield* Deferred.make<void>();
         const steeredPromptFinished = yield* Deferred.make<void>();
@@ -2799,6 +2812,15 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                         Effect.andThen(runtime.prompt(...args)),
                       );
                     }
+                    if (promptsSeen === 13) {
+                      writeRejectedCheckpoint();
+                      return Effect.fail(
+                        new EffectAcpErrors.AcpRequestError({
+                          code: -32603,
+                          errorMessage: "Transient RPC failure after checkpoint",
+                        }),
+                      );
+                    }
                     return runtime.prompt(...args);
                   }),
               })),
@@ -2832,6 +2854,7 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         const runTurn = (input: {
           readonly ordinal: number;
           readonly text: string;
+          readonly inlineContextLength?: number;
           readonly recentHumanMessages?: ReadonlyArray<string>;
         }) =>
           Effect.gen(function* () {
@@ -2879,6 +2902,9 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                 text: input.text,
                 attachments: [],
               },
+              ...(input.inlineContextLength === undefined
+                ? {}
+                : { inlineContextLength: input.inlineContextLength }),
               ...(input.recentHumanMessages === undefined
                 ? {}
                 : {
@@ -2985,10 +3011,13 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         assert.lengthOf(seventhCompactions, 1);
 
         // Turn 8 compacts silently AND hits a transient 404 that auto-retries via steerWithPrompt
-        // ("continue"). The automatic retry prompt (prompt 9) must receive instructions + recap.
+        // ("continue"). The automatic retry prompt (prompt 9) must receive instructions + recap
+        // with inline handoff context stripped from the root turn's own human message.
+        const inlinePrefix = "<handoff_context>Prior transcript summary</handoff_context>\n\n";
         const eighth = yield* runTurn({
           ordinal: 8,
-          text: "Do the final check.",
+          text: `${inlinePrefix}Do the final check.`,
+          inlineContextLength: inlinePrefix.length,
           recentHumanMessages: [
             "Fix the flaky adapter test.",
             "Continue after second quota reset.",
@@ -3100,6 +3129,26 @@ describe("AntigravityAdapterV2 silent compaction", () => {
           recentHumanMessages: ["Start long turn before steer."],
         });
 
+        // Turn 11 writes checkpoint 10 and then fails with an ACP RPC error -> must still record
+        // the compaction item and marker so Turn 12 receives <t3_code_instructions> + recap.
+        const eleventh = yield* runTurn({
+          ordinal: 11,
+          text: "Reject after checkpoint.",
+        });
+        assert.isTrue(
+          eleventh.some(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "compaction" &&
+              event.turnItem.status === "completed",
+          ),
+        );
+        yield* runTurn({
+          ordinal: 12,
+          text: "Recover after rejected checkpoint.",
+          recentHumanMessages: ["Reject after checkpoint."],
+        });
+
         const prompts = (yield* fileSystem.readFileString(requestLog))
           .trim()
           .split("\n")
@@ -3116,7 +3165,7 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                 )
                 .join("\n")
             : "";
-        assert.lengthOf(prompts, 12);
+        assert.lengthOf(prompts, 13);
         const secondPrompt = promptText(prompts[1]);
         assert.include(secondPrompt, "<t3_code_instructions>");
         assert.include(secondPrompt, "<recent_human_messages>");
@@ -3145,6 +3194,7 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         assert.include(autoRetryPrompt, "1. Fix the flaky adapter test.");
         assert.include(autoRetryPrompt, "2. Continue after second quota reset.");
         assert.include(autoRetryPrompt, "3. Do the final check.");
+        assert.notInclude(autoRetryPrompt, "Prior transcript summary");
         assert.include(autoRetryPrompt, "continue");
         const steerPrompt = prompts
           .map(promptText)
@@ -3157,6 +3207,11 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         assert.notInclude(postSteerPrompt, "<t3_code_instructions>");
         assert.notInclude(postSteerPrompt, "<recent_human_messages>");
         assert.equal(postSteerPrompt, "Confirm recap after steered compaction.");
+        const postRejectPrompt = promptText(prompts[12]);
+        assert.include(postRejectPrompt, "<t3_code_instructions>");
+        assert.include(postRejectPrompt, "<recent_human_messages>");
+        assert.include(postRejectPrompt, "1. Reject after checkpoint.");
+        assert.include(postRejectPrompt, "Recover after rejected checkpoint.");
       }).pipe(Effect.provide(layerSession)),
   );
 });

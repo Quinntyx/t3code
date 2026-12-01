@@ -7699,7 +7699,7 @@ process.stdout.write('{"type":"ready"}\\n');
       {
         label: "a provider without credentials",
         model: "anthropic/claude-haiku",
-        error: "API key missing for provider anthropic",
+        error: "API key not found for provider anthropic",
         message:
           'Pi cannot run the model "anthropic/claude-haiku" because its provider is not signed in or lacks credentials.',
       },
