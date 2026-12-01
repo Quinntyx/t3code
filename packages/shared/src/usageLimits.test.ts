@@ -26,6 +26,7 @@ import {
   paceOf,
   paceRemainingPercent,
   resolveInstanceHubRoutes,
+  resolveProviderUsageTarget,
   resolveUsageLimitResetAt,
   summarizeProviderLimits,
   usesChatGptSharing,
@@ -2446,5 +2447,93 @@ describe("hub routing and pool resets", () => {
       "2026-09-03T14:00:00.000Z",
     );
     expect(resolveUsageLimitResetAt([], piWithCodexSource, now, "openai/gpt-5.4")).toBeNull();
+
+    // Pi-namespaced model variants preserve the variant suffix after stripping the namespace.
+    const codexDriver = ProviderDriverKind.make("codex");
+    const variantHub = {
+      id: UsageLimitSourceId.make("variant-hub"),
+      kind: "cliproxy" as const,
+      label: "Variant Hub",
+      origin: "http://127.0.0.1:8317",
+      checkedAt,
+      accounts: [
+        {
+          id: "spent-base.json",
+          driver: codexDriver,
+          models: ["gpt-5.2"],
+          usageLimits: { checkedAt, windows: [spentWindow] },
+        },
+        {
+          id: "healthy-variant.json",
+          driver: codexDriver,
+          models: ["gpt-5.2(high)"],
+          usageLimits: { checkedAt, windows: [openWindow] },
+        },
+      ],
+    };
+    const piVariantProvider: ServerProvider = {
+      ...piOpenCode,
+      usageLimits: undefined,
+      usageRoutes: [
+        { driver: codexDriver, origin: "http://127.0.0.1:8317", subProvider: "cliproxyapi" },
+      ],
+    };
+    const variantTarget = resolveProviderUsageTarget(
+      [variantHub],
+      piVariantProvider,
+      "cliproxyapi/gpt-5.2(high)",
+    );
+    expect(variantTarget.kind).toBe("hub");
+    if (variantTarget.kind === "hub") {
+      expect(variantTarget.accounts.map((account) => account.id)).toEqual([
+        "spent-base.json",
+        "healthy-variant.json",
+      ]);
+    }
+    expect(
+      resolveUsageLimitResetAt([variantHub], piVariantProvider, now, "cliproxyapi/gpt-5.2(high)"),
+    ).toBeNull();
+
+    // resolveUsageLimitResetAt honors unmetered hub routes and errored/missing sibling hubs.
+    const unmeteredAllSpentHub = {
+      ...allSpentHub,
+      unmeteredProviders: [
+        {
+          driver: ProviderDriverKind.make("openai-compat"),
+          models: ["claude-opus-4-6"],
+        },
+      ],
+    };
+    expect(
+      resolveUsageLimitResetAt([unmeteredAllSpentHub], claudeHubProvider, now, "claude-opus-4-6"),
+    ).toBeNull();
+    const multiHubClaude: ServerProvider = {
+      ...piOpenCode,
+      usageLimits: undefined,
+      usageRoutes: [
+        { driver: claude, origin: "http://127.0.0.1:8317" },
+        { driver: claude, origin: "http://127.0.0.1:8318" },
+      ],
+    };
+    const erroredSecondHub = {
+      ...allSpentHub,
+      id: UsageLimitSourceId.make("hub-2"),
+      origin: "http://127.0.0.1:8318",
+      error: "hub timeout",
+    };
+    expect(
+      resolveUsageLimitResetAt(
+        [allSpentHub, erroredSecondHub],
+        multiHubClaude,
+        now,
+        "cliproxy/claude-opus-4-6",
+      ),
+    ).toBeNull();
+    expect(
+      resolveUsageLimitResetAt([allSpentHub], multiHubClaude, now, "cliproxy/claude-opus-4-6"),
+    ).toBeNull();
+    expect(
+      hubPoolResetAt([allSpentHub, erroredSecondHub], claude, "claude-opus-4-6", now),
+    ).toBeNull();
   });
 });

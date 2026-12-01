@@ -5601,6 +5601,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   THEN json_type(payload_json, '$.delegatedCompletion.delivery') = 'object'
                   ELSE 0 END
                 UNION
+                -- Spelled as in 116_CohortPendingRecoveryIndex so the partial index serves it.
                 SELECT thread_id FROM orchestration_v2_projection_runs
                 WHERE CASE WHEN json_valid(payload_json)
                   THEN json_extract(payload_json, '$.delegatedCompletion.cohortPending') = 1
@@ -8653,6 +8654,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   ? []
                   : [...new Set(index.visible.map((row) => row.sourceThreadId))];
               const nonHumanUserMessages = new Set<string>();
+              const idleCompactionTurnItems = new Set<string>();
               const verifiedMachineHumanMessages = new Set<string>();
               if (nonHumanThreadIds.length > 0) {
                 const flaggedMessages = yield* sql<{
@@ -8681,10 +8683,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   if (row.is_non_human === 1) nonHumanUserMessages.add(key);
                   if (row.is_verified_human === 1) verifiedMachineHumanMessages.add(key);
                 }
+                const idleCompactionItems = yield* sql<{
+                  thread_id: string;
+                  turn_item_id: string;
+                }>`
+          SELECT item.thread_id, item.turn_item_id
+          FROM orchestration_v2_projection_turn_items AS item
+          WHERE item.thread_id IN ${sql.in(nonHumanThreadIds)}
+            AND item.type = 'user_message'
+            AND json_extract(item.payload_json, '$.idleCompaction') IS NOT NULL`;
+                for (const row of idleCompactionItems) {
+                  idleCompactionTurnItems.add(`${row.thread_id}:${row.turn_item_id}`);
+                }
               }
               const isHumanMessageRow = (row: (typeof index.visible)[number]) =>
                 row.item.type === "user_message" &&
                 row.item.createdBy === "user" &&
+                !idleCompactionTurnItems.has(`${row.sourceThreadId}:${row.sourceItemId}`) &&
                 !(
                   row.item.messageId !== undefined &&
                   nonHumanUserMessages.has(`${row.sourceThreadId}:${row.item.messageId}`)

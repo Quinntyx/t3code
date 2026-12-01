@@ -82,10 +82,9 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import {
   exhaustedUsageWindow,
-  hubHasUnmeteredRoute,
+  hubTargetMayHaveCapacity,
   resolveProviderUsageTarget,
   usageLimitResetAt,
-  usageOrigin,
 } from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -445,20 +444,8 @@ function modelQuotaAnnotation(
   const target = resolveProviderUsageTarget(sources, provider, modelSlug);
   if (target.kind === "none") return undefined;
   if (target.kind === "hub") {
-    // If any routed hub origin is missing a snapshot or errored, its availability is unknown.
-    const healthyOrigins = new Set(
-      target.hubs.flatMap((hub) => {
-        const raw = hub.origin ?? hub.endpoint;
-        const origin = raw ? usageOrigin(raw) : null;
-        return origin ? [origin] : [];
-      }),
-    );
-    const allRoutedOriginsHealthy =
-      target.hubs.length === target.route.hubs.length &&
-      target.route.origins.every((origin) => healthyOrigins.has(origin));
     const exhausted =
-      allRoutedOriginsHealthy &&
-      !hubHasUnmeteredRoute(target.hubs, target.route.driver, modelSlug) &&
+      !hubTargetMayHaveCapacity(target, modelSlug) &&
       target.accounts.length > 0 &&
       target.accounts.every(
         (account) =>

@@ -370,6 +370,23 @@ function earliestHubAccountResetAt(
   return earliest === null ? null : DateTime.formatIso(DateTime.makeUnsafe(earliest));
 }
 
+/** True when a routed hub target may still serve the model via an errored/missing hub or an unmetered route. */
+export function hubTargetMayHaveCapacity(
+  target: Extract<ProviderUsageTarget, { readonly kind: "hub" }>,
+  model: string | null,
+): boolean {
+  if (target.hubs.length !== target.route.hubs.length) return true;
+  const healthyOrigins = new Set(
+    target.hubs.flatMap((hub) => {
+      const raw = hub.origin ?? hub.endpoint;
+      const origin = raw ? usageOrigin(raw) : null;
+      return origin ? [origin] : [];
+    }),
+  );
+  if (!target.route.usageRouteOrigins.every((origin) => healthyOrigins.has(origin))) return true;
+  return hubHasUnmeteredRoute(target.hubs, target.route.driver, model);
+}
+
 /**
  * Resolves the reset timestamp for a provider's active model without leaking local CLI limits
  * onto hub-routed instances.
@@ -383,6 +400,7 @@ export function resolveUsageLimitResetAt(
   if (provider === undefined) return null;
   const target = resolveProviderUsageTarget(sources, provider, model ?? null);
   if (target.kind === "hub") {
+    if (hubTargetMayHaveCapacity(target, model ?? null)) return null;
     return earliestHubAccountResetAt(target.accounts, now, model ?? null);
   }
   if (target.kind === "none" || target.unmatchedEndpoint) return null;
@@ -1501,6 +1519,7 @@ export function resolveInstanceHubRoutes(
   readonly driver: ServerProvider["driver"];
   readonly hubs: UsageLimitSourceSnapshots;
   readonly origins: readonly string[];
+  readonly usageRouteOrigins: readonly string[];
   readonly driversByOrigin: ReadonlyMap<string, ReadonlySet<ServerProvider["driver"]>>;
   readonly directOnly: boolean;
 } {
@@ -1508,15 +1527,28 @@ export function resolveInstanceHubRoutes(
   const modelProvider = model?.split(/[/:]/)[0];
   const isPiHubModel = provider.driver === "pi" && isPiHubModelProvider(modelProvider);
   if (provider.driver === "pi" && model != null && !isPiHubModel) {
-    return { driver, hubs: [], origins: [], driversByOrigin: new Map(), directOnly: true };
+    return {
+      driver,
+      hubs: [],
+      origins: [],
+      usageRouteOrigins: [],
+      driversByOrigin: new Map(),
+      directOnly: true,
+    };
   }
   const driversByOrigin = new Map<string, Set<ServerProvider["driver"]>>();
-  const addOriginDriver = (raw: string, routeDriver: ServerProvider["driver"]) => {
+  const usageRouteOrigins = new Set<string>();
+  const addOriginDriver = (
+    raw: string,
+    routeDriver: ServerProvider["driver"],
+    fromUsageRoute = false,
+  ) => {
     const origin = usageOrigin(raw);
     if (!origin) return;
     const set = driversByOrigin.get(origin) ?? new Set<ServerProvider["driver"]>();
     set.add(routeDriver);
     driversByOrigin.set(origin, set);
+    if (fromUsageRoute) usageRouteOrigins.add(origin);
   };
   if (provider.auth.endpoint) {
     addOriginDriver(provider.auth.endpoint, provider.driver);
@@ -1534,21 +1566,35 @@ export function resolveInstanceHubRoutes(
       if (route.subProvider !== modelProvider) continue;
       // An exact Pi subProvider match pins this model to this hub origin even when the wire API
       // differs from the model's inferred driver (e.g. Claude models on an OpenAI-compatible hub).
-      addOriginDriver(route.origin, matchAllPiHubRoutes ? route.driver : driver);
+      addOriginDriver(route.origin, matchAllPiHubRoutes ? route.driver : driver, true);
       continue;
     }
     if (model != null && !matchAllPiHubRoutes && route.driver !== driver) continue;
-    addOriginDriver(route.origin, route.driver);
+    addOriginDriver(route.origin, route.driver, true);
   }
   if (driversByOrigin.size === 0) {
-    return { driver, hubs: [], origins: [], driversByOrigin, directOnly: false };
+    return {
+      driver,
+      hubs: [],
+      origins: [],
+      usageRouteOrigins: [],
+      driversByOrigin,
+      directOnly: false,
+    };
   }
   const hubs = sources.filter((source) => {
     const rawOrigin = source.origin ?? source.endpoint;
     const origin = rawOrigin ? usageOrigin(rawOrigin) : null;
     return origin !== null && driversByOrigin.has(origin);
   });
-  return { driver, hubs, origins: [...driversByOrigin.keys()], driversByOrigin, directOnly: false };
+  return {
+    driver,
+    hubs,
+    origins: [...driversByOrigin.keys()],
+    usageRouteOrigins: [...usageRouteOrigins],
+    driversByOrigin,
+    directOnly: false,
+  };
 }
 
 /** Matches hub accounts for a resolved instance route, including null-model Pi routes and v8 model slugs. */
@@ -1577,30 +1623,29 @@ function hubModelSlugCandidates(model: string | null): ReadonlyArray<string> {
   if (model == null) return [];
   // Claude Code's 1M-context suffix is not part of the model id a hub routes.
   const full = model.replace(/\[1m\]$/i, "");
-  // The hub routes a thinking suffix such as "gpt-5.2(high)" by its base model when one lists it.
-  const withoutParen = full.replace(/\([^)]*\)$/, "");
+  // Strip thinking and :fast suffixes in either order while keeping exact variants for namespace stripping.
+  const withoutFastOnly = full.replace(/:fast$/i, "");
+  const withoutParen = withoutFastOnly.replace(/\([^)]*\)$/, "");
   const withoutFast = withoutParen.replace(/:fast$/i, "");
   // Pi prefixes routed slugs with its provider id (e.g. "cliproxyapi/z-ai/glm-5.3-flash" -> "z-ai/glm-5.3-flash").
   const stripFirst = (value: string) =>
     value.includes("/") ? value.slice(value.indexOf("/") + 1) : undefined;
   const stripLast = (value: string) =>
     value.includes("/") ? value.slice(value.lastIndexOf("/") + 1) : undefined;
+  const forms = [withoutParen, full, withoutFastOnly, withoutFast];
   return [
     ...new Set(
-      [
-        withoutParen,
-        full,
-        withoutFast,
-        stripFirst(withoutParen),
-        stripFirst(withoutFast),
-        stripLast(withoutFast),
-      ].filter((candidate): candidate is string => candidate !== undefined && candidate.length > 0),
+      forms
+        .flatMap((value) => [value, stripFirst(value), stripLast(value)])
+        .filter(
+          (candidate): candidate is string => candidate !== undefined && candidate.length > 0,
+        ),
     ),
   ];
 }
 
 /** True when any routed hub has an enabled unmetered provider that may serve the model. */
-export function hubHasUnmeteredRoute(
+function hubHasUnmeteredRoute(
   sources: UsageLimitSourceSnapshots,
   driver: ServerProvider["driver"],
   model: string | null,
@@ -1667,7 +1712,11 @@ export function hubPoolResetAt(
     hub?: UsageLimitSourceSnapshots[number],
   ) => boolean,
 ): string | null {
-  if (hubHasUnmeteredRoute(sources, driver, model)) return null;
+  if (
+    sources.some((source) => Boolean(source.error)) ||
+    hubHasUnmeteredRoute(sources, driver, model)
+  )
+    return null;
   const routes = matchesAccount ?? hubRoutes(sources, driver, model);
   const matched = sources.flatMap((source) =>
     source.accounts.filter((entry) => routes(entry, source)),
