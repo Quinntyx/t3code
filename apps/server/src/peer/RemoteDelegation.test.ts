@@ -483,7 +483,15 @@ const boxToolkitLayer = (thread: BoxThread) => {
               completedAt: DateTime.makeUnsafe(0),
               updatedAt: DateTime.makeUnsafe(0),
               ...(type === "error"
-                ? { type, failure: { message: text } }
+                ? {
+                    type,
+                    failure: {
+                      class: "usage_limit" as const,
+                      message: text,
+                      code: "quota_exhausted",
+                      retryable: false,
+                    },
+                  }
                 : {
                     type: "assistant_message" as const,
                     messageId: MessageId.make(`message:${id}`),
@@ -1609,6 +1617,11 @@ it.effect.each([null, "Working before the provider failed."])(
           status: "failed",
           summary: error,
           latestTerminalSummary: error,
+          failure: {
+            class: "usage_limit",
+            code: "quota_exhausted",
+            retryable: false,
+          },
         });
         const offered = yield* SubscriptionRef.changes(offers).pipe(
           Stream.filter((seen) => seen.some((offer) => offer.threadId === parentThreadId)),

@@ -1,4 +1,4 @@
-import type { UsageLimitSourceConfig } from "@t3tools/contracts";
+import type { ServerSettings, UsageLimitSourceConfig } from "@t3tools/contracts";
 import type { HubModelCatalog } from "@t3tools/provider-core/server/ProviderHost";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Clock from "effect/Clock";
@@ -32,6 +32,11 @@ const catalogsFor = (
     return entry === undefined || entry.models.length === 0 ? [] : [{ url, models: entry.models }];
   });
 
+type CatalogReadResult =
+  | { readonly _tag: "Loaded"; readonly models: ReadonlyArray<string> }
+  | { readonly _tag: "Cleared" }
+  | { readonly _tag: "Failed" };
+
 /** Reads every enabled usage hub's model catalog through its management key. */
 export const makeHubModelCatalogs = Effect.gen(function* () {
   const api = yield* makeCliproxyApi;
@@ -40,51 +45,84 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
   const cache = yield* Ref.make<ReadonlyMap<string, CachedCatalog>>(new Map());
   const permit = yield* Semaphore.make(1);
 
-  const readCatalog = (config: UsageLimitSourceConfig) =>
+  const readCatalog = (config: UsageLimitSourceConfig): Effect.Effect<CatalogReadResult> =>
     readSourceManagementKey(secrets, config).pipe(
-      Effect.flatMap((managementKey) =>
+      Effect.flatMap((managementKey): Effect.Effect<CatalogReadResult, unknown> =>
         managementKey.length === 0
-          ? Effect.succeed([])
-          : api.readModels({ url: config.url, managementKey }),
+          ? Effect.succeed({ _tag: "Cleared" })
+          : api
+              .readModels({ url: config.url, managementKey })
+              .pipe(Effect.map((models): CatalogReadResult => ({ _tag: "Loaded", models }))),
       ),
       Effect.timeout(READ_TIMEOUT),
       Effect.catchCause((cause) =>
         Effect.logDebug("hub model catalog read failed", { url: config.url, cause }).pipe(
-          Effect.as<ReadonlyArray<string> | null>(null),
+          Effect.as<CatalogReadResult>({ _tag: "Failed" }),
         ),
       ),
     );
+
+  const uniqueEnabledSources = (
+    settings: ServerSettings,
+  ): ReadonlyArray<UsageLimitSourceConfig> => {
+    const byUrl = new Map<string, UsageLimitSourceConfig>();
+    for (const config of Object.values(settings.usageLimitSources)) {
+      if (config.enabled && !byUrl.has(config.url)) {
+        byUrl.set(config.url, config);
+      }
+    }
+    return [...byUrl.values()];
+  };
 
   const read = Effect.fn("HubModelCatalogs.read")(function* () {
     const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => null));
     const previous = yield* Ref.get(cache);
     if (settings === null) return catalogsFor(previous, [...previous.keys()]);
 
-    const sources = Object.values(settings.usageLimitSources).filter((config) => config.enabled);
-    const now = yield* Clock.currentTimeMillis;
+    const sources = uniqueEnabledSources(settings);
+    const startedAt = yield* Clock.currentTimeMillis;
     const entries = yield* Effect.forEach(
       sources,
       (config) =>
         Effect.gen(function* () {
           const entry = previous.get(config.url);
-          if (entry !== undefined && now < entry.expiresAtMs) {
+          if (entry !== undefined && startedAt < entry.expiresAtMs) {
             return [config.url, entry] as const;
           }
-          const models = yield* readCatalog(config);
-          const next: CachedCatalog =
-            models !== null && models.length > 0
-              ? { models, expiresAtMs: now + CATALOG_TTL_MS }
-              : { models: entry?.models ?? [], expiresAtMs: now + RETRY_TTL_MS };
-          return [config.url, next] as const;
+          const result = yield* readCatalog(config);
+          const finishedAt = yield* Clock.currentTimeMillis;
+          switch (result._tag) {
+            case "Cleared":
+              return undefined;
+            case "Loaded":
+              return [
+                config.url,
+                { models: result.models, expiresAtMs: finishedAt + CATALOG_TTL_MS },
+              ] as const;
+            case "Failed":
+              return [
+                config.url,
+                { models: entry?.models ?? [], expiresAtMs: finishedAt + RETRY_TTL_MS },
+              ] as const;
+          }
         }),
       { concurrency: 4 },
     );
-    const next = new Map(entries);
-    yield* Ref.set(cache, next);
-    return catalogsFor(
-      next,
-      sources.map((config) => config.url),
+
+    // Re-read enabled hubs after network I/O so a hub disabled mid-refresh is dropped immediately.
+    const latestSettings = yield* settingsService.getSettings.pipe(
+      Effect.orElseSucceed(() => settings),
     );
+    const activeUrls = uniqueEnabledSources(latestSettings).map((config) => config.url);
+    const activeUrlSet = new Set(activeUrls);
+    const next = new Map<string, CachedCatalog>();
+    for (const pair of entries) {
+      if (pair !== undefined && activeUrlSet.has(pair[0])) {
+        next.set(pair[0], pair[1]);
+      }
+    }
+    yield* Ref.set(cache, next);
+    return catalogsFor(next, activeUrls);
   });
 
   return permit.withPermits(1)(read());

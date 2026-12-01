@@ -5,6 +5,7 @@ import {
   ChatAttachmentId,
   EnvironmentId,
   NodeId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
@@ -56,7 +57,7 @@ import {
   PI_PROVIDER,
   type PiAdapterV2Options,
 } from "./adapter.ts";
-import { makePiRpcConnection, type PiRpcRecord } from "./rpc.ts";
+import { makePiRpcConnection, PiRpcTimeoutError, type PiRpcRecord } from "./rpc.ts";
 import { loadMcpBridge } from "./mcpBridge.testkit.ts";
 import { PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
 import { turnItemOutputText } from "../../../client-runtime/src/work-log/itemDetail.ts";
@@ -7726,6 +7727,45 @@ process.stdout.write('{"type":"ready"}\\n');
           'Pi model "no-provider-prefix" must use provider/model format.',
         );
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
+    );
+
+    it.effect("does not misclassify a Pi exit error during set_model as a model rejection", () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const { runtime } = yield* openRuntime(fake, "anthropic/claude-haiku");
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("anthropic/claude-haiku"),
+          runtimePolicy,
+        });
+        fake.deferNextModelSelection();
+        const turnFiber = yield* Effect.forkScoped(
+          startTurn(runtime, providerThread, "anthropic/claude-haiku").pipe(Effect.flip),
+        );
+        yield* fake.takeRequest("set_model");
+        yield* fake.closeStdout;
+        const failure = yield* Fiber.join(turnFiber);
+        const turnStartError = yield* isProviderTurnStartError(failure)
+          ? Effect.succeed(failure)
+          : Effect.die(failure);
+        assert.notInclude(curatedMessage(turnStartError), "Pi did not accept the model");
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+    );
+
+    it.effect("surfaces PiRpcTimeoutError with its curated timeout message", () =>
+      Effect.sync(() => {
+        const failure = makeProviderFailure({
+          cause: new ProviderAdapter.ProviderAdapterTurnStartError({
+            driver: ProviderDriverKind.make("pi"),
+            threadId: THREAD_ID,
+            providerThreadId: ProviderThreadId.make("provider-thread-timeout"),
+            runId: RunId.make("run-timeout"),
+            cause: new PiRpcTimeoutError({ operation: "set_model", timeoutMs: 5_000 }),
+          }),
+        });
+        assert.include(failure.message, "set_model");
+        assert.include(failure.message, "5000ms");
+      }),
     );
   });
 });

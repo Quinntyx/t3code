@@ -308,7 +308,7 @@ export function subagentResultForRun(
   return result;
 }
 
-function compactSubagentFailure(
+export function compactSubagentFailure(
   failure: OrchestrationV2ProviderFailure | null | undefined,
 ): OrchestrationV2SubagentFailure | null {
   if (failure == null) return null;

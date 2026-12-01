@@ -8429,10 +8429,24 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       totalItems: number,
     ) {
       const threadId = local.records.thread.id;
+      const humanMessagesOnly = options.view === "human_messages";
+      const humanMessagePredicate = sql`AND item.type = 'user_message'
+            AND json_extract(item.payload_json, '$.createdBy') = 'user'
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_messages msg
+              WHERE msg.thread_id = item.thread_id
+                AND msg.message_id = json_extract(item.payload_json, '$.messageId')
+                AND (
+                  json_extract(msg.payload_json, '$.delegatedCompletion') IS NOT NULL
+                  OR json_extract(msg.payload_json, '$.notification') IS NOT NULL
+                )
+            )`;
       if (options.itemId !== undefined) {
-        const found = (yield* local.read(sql`AND item.turn_item_id = ${options.itemId}`)).filter(
-          local.isVisible,
-        );
+        const found = (yield* local.read(
+          humanMessagesOnly
+            ? sql`AND item.turn_item_id = ${options.itemId} ${humanMessagePredicate}`
+            : sql`AND item.turn_item_id = ${options.itemId}`,
+        )).filter(local.isVisible);
         const matching = yield* Effect.forEach(found, (item) =>
           local
             .visibleBefore(item.ordinal, item.id)
@@ -8453,19 +8467,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       const base = yield* local.visibleBefore(start);
       const hiddenAfter = local.hidden.filter((row) => row.ordinal >= start).length;
       const filteredView = options.view !== "activity";
-      const humanMessagesOnly = options.view === "human_messages";
       const viewPredicate = humanMessagesOnly
-        ? sql`AND item.type = 'user_message'
-            AND json_extract(item.payload_json, '$.createdBy') = 'user'
-            AND NOT EXISTS (
-              SELECT 1 FROM orchestration_v2_projection_messages msg
-              WHERE msg.thread_id = item.thread_id
-                AND msg.message_id = json_extract(item.payload_json, '$.messageId')
-                AND (
-                  json_extract(msg.payload_json, '$.delegatedCompletion') IS NOT NULL
-                  OR json_extract(msg.payload_json, '$.notification') IS NOT NULL
-                )
-            )`
+        ? humanMessagePredicate
         : filteredView
           ? sql`AND item.type IN ('user_message', 'assistant_message', 'proposed_plan')`
           : sql``;
@@ -8581,7 +8584,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                       ),
                     );
               const nonHumanThreadIds =
-                options.view !== "human_messages" || options.itemId !== undefined
+                options.view !== "human_messages"
                   ? []
                   : [...new Set(index.visible.map((row) => row.sourceThreadId))];
               const nonHumanUserMessages =
@@ -8597,6 +8600,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               OR json_extract(msg.payload_json, '$.notification') IS NOT NULL
             )`).map((row) => `${row.thread_id}:${row.message_id}`),
                     );
+              const isHumanMessageRow = (row: (typeof index.visible)[number]) =>
+                row.item.type === "user_message" &&
+                row.item.createdBy === "user" &&
+                !(
+                  row.item.messageId !== undefined &&
+                  nonHumanUserMessages?.has(`${row.sourceThreadId}:${row.item.messageId}`)
+                );
               const inView = index.visible
                 .map((row, position) => ({ ...row, position }))
                 .filter((row) =>
@@ -8604,16 +8614,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     ? options.view === "activity"
                       ? true
                       : options.view === "human_messages"
-                        ? row.item.type === "user_message" &&
-                          row.item.createdBy === "user" &&
-                          !(
-                            row.item.messageId !== undefined &&
-                            nonHumanUserMessages?.has(`${row.sourceThreadId}:${row.item.messageId}`)
-                          )
+                        ? isHumanMessageRow(row)
                         : ["user_message", "assistant_message", "proposed_plan"].includes(
                             row.item.type,
                           )
-                    : row.sourceItemId === options.itemId,
+                    : row.sourceItemId === options.itemId &&
+                      (options.view !== "human_messages" || isHumanMessageRow(row)),
                 )
                 .filter(
                   (row) =>

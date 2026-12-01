@@ -565,6 +565,7 @@ export const OrchestratorMcpThreadTimelineItem = Schema.Struct({
   text: Schema.NullOr(Schema.String),
   textTruncated: Schema.Boolean,
   nextTextOffset: Schema.optional(Schema.NullOr(NonNegativeInt)),
+  failure: Schema.optional(Schema.NullOr(OrchestrationV2SubagentFailure)),
   updatedAt: IsoDateTime,
 });
 export type OrchestratorMcpThreadTimelineItem = typeof OrchestratorMcpThreadTimelineItem.Type;

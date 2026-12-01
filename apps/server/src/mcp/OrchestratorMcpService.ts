@@ -83,7 +83,7 @@ import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import {
   exhaustedUsageWindow,
   resolveProviderUsageTarget,
-  resolveUsageLimitResetAt,
+  usageLimitResetAt,
 } from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -101,6 +101,7 @@ import * as Stream from "effect/Stream";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
+  compactSubagentFailure,
   subagentResultForRun,
   subagentStopNotice,
   delegatedTaskProgress,
@@ -417,6 +418,22 @@ function advertisedModelsHint(models: ReadonlyArray<ServerProviderModel>, reques
   }.`;
 }
 
+function earliestKnownResetAt(
+  candidates: ReadonlyArray<string | null>,
+  now: number,
+): IsoDateTime | undefined {
+  let earliest: number | null = null;
+  for (const iso of candidates) {
+    if (iso === null) continue;
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms) || ms <= now) continue;
+    earliest = earliest === null ? ms : Math.min(earliest, ms);
+  }
+  return earliest === null
+    ? undefined
+    : (DateTime.formatIso(DateTime.makeUnsafe(earliest)) as IsoDateTime);
+}
+
 function modelQuotaAnnotation(
   sources: ReadonlyArray<UsageLimitSourceSnapshot>,
   provider: ServerProvider,
@@ -425,41 +442,63 @@ function modelQuotaAnnotation(
 ): { readonly quotaExhausted: true; readonly quotaResetsAt?: IsoDateTime } | undefined {
   const target = resolveProviderUsageTarget(sources, provider, modelSlug);
   if (target.kind === "none") return undefined;
-  let exhausted = false;
   if (target.kind === "hub") {
-    exhausted =
+    // If any routed hub is errored/unreadable, its accounts' availability is unknown.
+    const exhausted =
+      target.hubs.length === target.route.hubs.length &&
       target.accounts.length > 0 &&
       target.accounts.every(
         (account) =>
           !account.usageLimits.unavailable &&
           exhaustedUsageWindow(account, now, modelSlug) !== undefined,
       );
-  } else if (!target.unmatchedEndpoint) {
-    const ownExhausted =
-      target.ownLimits !== null &&
-      exhaustedUsageWindow(
-        { driver: provider.driver, usageLimits: target.ownLimits },
-        now,
-        modelSlug,
-      ) !== undefined;
-    const nativeExhausted =
-      target.nativeSources.length > 0 &&
-      target.nativeSources.every(
-        (source) =>
-          !source.limits.unavailable &&
-          exhaustedUsageWindow(
-            { driver: source.driver, usageLimits: source.limits },
-            now,
-            modelSlug,
-          ) !== undefined,
-      );
-    exhausted = ownExhausted || nativeExhausted;
+    if (!exhausted) return undefined;
+    const resetAt = earliestKnownResetAt(
+      target.accounts.map((account) => usageLimitResetAt(account, now, modelSlug)),
+      now,
+    );
+    return {
+      quotaExhausted: true as const,
+      ...(resetAt === undefined ? {} : { quotaResetsAt: resetAt }),
+    };
   }
-  if (!exhausted) return undefined;
-  const resetAt = resolveUsageLimitResetAt(sources, provider, now, modelSlug);
+  if (target.unmatchedEndpoint) return undefined;
+  const ownExhausted =
+    target.ownLimits !== null &&
+    exhaustedUsageWindow(
+      { driver: provider.driver, usageLimits: target.ownLimits },
+      now,
+      modelSlug,
+    ) !== undefined;
+  const nativeExhausted =
+    target.nativeSources.length > 0 &&
+    target.nativeSources.every(
+      (source) =>
+        !source.limits.unavailable &&
+        exhaustedUsageWindow(
+          { driver: source.driver, usageLimits: source.limits },
+          now,
+          modelSlug,
+        ) !== undefined,
+    );
+  if (!ownExhausted && !nativeExhausted) return undefined;
+  const resetCandidates: Array<string | null> = [];
+  if (ownExhausted && target.ownLimits !== null) {
+    resetCandidates.push(
+      usageLimitResetAt({ driver: provider.driver, usageLimits: target.ownLimits }, now, modelSlug),
+    );
+  }
+  if (nativeExhausted) {
+    for (const source of target.nativeSources) {
+      resetCandidates.push(
+        usageLimitResetAt({ driver: source.driver, usageLimits: source.limits }, now, modelSlug),
+      );
+    }
+  }
+  const resetAt = earliestKnownResetAt(resetCandidates, now);
   return {
     quotaExhausted: true as const,
-    ...(resetAt === null ? {} : { quotaResetsAt: resetAt as IsoDateTime }),
+    ...(resetAt === undefined ? {} : { quotaResetsAt: resetAt }),
   };
 }
 
@@ -1203,6 +1242,12 @@ function timelineItem(input: {
     text: text === null ? null : text.slice(offset, end),
     textTruncated,
     nextTextOffset: textTruncated ? end : null,
+    ...(input.row.item.type === "error"
+      ? (() => {
+          const itemFailure = compactSubagentFailure(input.row.item.failure);
+          return itemFailure === null ? {} : { failure: itemFailure };
+        })()
+      : {}),
     updatedAt: DateTime.formatIso(input.row.item.updatedAt),
   };
 }
@@ -1931,11 +1976,11 @@ const make = Effect.gen(function* () {
         : null;
     const derivedResult = task.result !== null ? task.result : (derivedOutcome?.text ?? null);
     const derivedFailure =
-      task.failure ??
-      (status === "failed"
-        ? (derivedOutcome?.failure ??
+      status === "failed"
+        ? (task.failure ??
+          derivedOutcome?.failure ??
           (taskResultRun !== undefined ? runResult(taskResultRun).failure : null))
-        : null);
+        : null;
     const resultTransfers = childControls.contextTransfers.filter(
       (transfer) =>
         transfer.type === "subagent_result" &&
@@ -2185,7 +2230,7 @@ const make = Effect.gen(function* () {
       model: task.model,
       executedModel: task.executedModel ?? null,
       summary: task.result,
-      ...(task.failure == null ? {} : { failure: task.failure }),
+      ...(status === "failed" && task.failure != null ? { failure: task.failure } : {}),
       resultContextTransferId: null,
       latestTerminalRunId: null,
       latestTerminalStatus: terminal

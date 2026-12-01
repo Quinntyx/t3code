@@ -468,6 +468,7 @@ function makeLocalCommandHarness(input: {
   readonly workspaceRoot?: string;
   readonly gitWorkflow?: GitWorkflow.GitWorkflowService["Service"];
   readonly fileSystem?: FileSystem.FileSystem;
+  readonly getTimelinePage?: ProjectionStore.ProjectionStoreV2Shape["getTimelinePage"];
   readonly previousNativeSession?: boolean;
   readonly previousMessages?: ReadonlyArray<string>;
   readonly createdBy?: "agent" | "system";
@@ -1193,7 +1194,9 @@ function makeLocalCommandHarness(input: {
                     ),
                   ),
                 )
-              : input.failReadsAfterRunning === true || input.previousTurn !== undefined
+              : input.failReadsAfterRunning === true ||
+                  input.previousTurn !== undefined ||
+                  input.getTimelinePage !== undefined
                 ? Effect.succeed({
                     driver: providerThread.driver,
                     providerSession,
@@ -1370,6 +1373,9 @@ function makeLocalCommandHarness(input: {
           getTurnStartContext,
           getRuntimeRecoveryProjection,
           getRun,
+          ...(input.getTimelinePage === undefined
+            ? {}
+            : { getTimelinePage: input.getTimelinePage }),
           getTurnStartHistory: () =>
             input.sideChat !== undefined || input.previousTurn !== undefined
               ? Effect.succeed([])
@@ -3448,4 +3454,85 @@ effectIt.effect("rejects citation expansion before opening a provider session", 
     ]);
     expect(harness.projection().messages[0]?.text).toBe(text);
   }),
+);
+
+effectIt.effect(
+  "loads bounded prior human messages lazily via getTimelinePage without splitting surrogate pairs",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.makeUnsafe("2026-08-04T12:00:00.000Z");
+      const currentMsgId = MessageId.make("message-native-account-command");
+      const longWithEmoji = `${"a".repeat(598)}🚀tail`;
+      const timelineItems = [
+        { id: MessageId.make("m-1"), text: "First human prompt" },
+        { id: MessageId.make("m-2"), text: "Second human prompt" },
+        { id: MessageId.make("m-3"), text: "Third human prompt" },
+        { id: MessageId.make("m-4"), text: "Fourth human prompt" },
+        { id: MessageId.make("m-5"), text: "Fifth human prompt" },
+        { id: MessageId.make("m-6"), text: longWithEmoji },
+        { id: currentMsgId, text: "Current prompt" },
+        { id: MessageId.make("m-queued"), text: "Queued future prompt" },
+      ];
+      const getTimelinePage = vi.fn(() =>
+        Effect.succeed({
+          items: timelineItems.map((entry, idx) => ({
+            position: idx,
+            visibility: "local" as const,
+            sourceThreadId: ThreadId.make("thread-native-account-command"),
+            sourceItemId: TurnItemId.make(`item-${idx}`),
+            item: {
+              id: TurnItemId.make(`item-${idx}`),
+              threadId: ThreadId.make("thread-native-account-command"),
+              runId: null,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: idx + 1,
+              status: "completed" as const,
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "user_message" as const,
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+              inputIntent: "turn_start" as const,
+              messageId: entry.id,
+              text: entry.text,
+              attachments: [],
+            },
+          })),
+          totalItems: timelineItems.length,
+          hasMore: false,
+          hasEarlier: false,
+        }),
+      );
+      const harness = makeLocalCommandHarness({
+        text: "Current prompt",
+        getTimelinePage,
+      });
+      yield* harness.start;
+      // Lazy: getTimelinePage is not called unless the adapter actually requests the recap.
+      expect(getTimelinePage).not.toHaveBeenCalled();
+      const startInput = harness.startRootRun.mock.calls[0]?.[0];
+      expect(startInput?.loadRecentHumanMessages).toBeDefined();
+      const loaded = yield* startInput!.loadRecentHumanMessages!;
+      expect(getTimelinePage).toHaveBeenCalledTimes(1);
+      expect(getTimelinePage).toHaveBeenCalledWith(ThreadId.make("thread-native-account-command"), {
+        view: "human_messages",
+        beforePosition: Number.POSITIVE_INFINITY,
+        limit: 15,
+      });
+      expect(loaded).toHaveLength(5);
+      expect(loaded.slice(0, 4)).toEqual([
+        "Second human prompt",
+        "Third human prompt",
+        "Fourth human prompt",
+        "Fifth human prompt",
+      ]);
+      // 598 'a's + surrogate pair cut cleanly before the high surrogate + ellipsis = 599 chars.
+      expect(loaded[4]).toBe(`${"a".repeat(598)}…`);
+    }),
 );

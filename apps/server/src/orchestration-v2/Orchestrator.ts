@@ -1020,6 +1020,25 @@ function hasActiveCohortSiblings(
   );
 }
 
+function cohortBlocked(
+  subagents: ReadonlyArray<OrchestrationV2Subagent>,
+  parentRun: OrchestrationV2Run,
+  excludeTaskId?: NodeId,
+): boolean {
+  return (
+    hasLiveRun({ runs: [parentRun] }) ||
+    hasActiveCohortSiblings(subagents, parentRun.id, excludeTaskId)
+  );
+}
+
+function withCohortPending(
+  cohort: OrchestrationV2DelegatedCompletionCohort,
+  cohortPending: boolean,
+): OrchestrationV2DelegatedCompletionCohort {
+  const { cohortPending: _prev, ...base } = cohort;
+  return cohortPending ? { ...base, cohortPending: true } : base;
+}
+
 function pendingCohortSiblings(
   subagents: ReadonlyArray<OrchestrationV2Subagent>,
   parentRunId: RunId,
@@ -2329,11 +2348,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               (!parentIsLive || task.completionWake === "always"),
           )
         : [];
-    const cohortHeld =
-      pendingTasks.length > 0 &&
-      pendingTasks.every((task) => task.wakePolicy === "cohort") &&
-      hasActiveCohortSiblings(projection.subagents, parentRun.id);
-    const pendingTaskIds = cohortHeld ? [] : pendingTasks.map((task) => task.id);
+    const cohortIsBlocked = cohortBlocked(projection.subagents, parentRun);
+    const pendingTaskIds = pendingTasks
+      .filter((task) => !cohortIsBlocked || task.wakePolicy !== "cohort")
+      .map((task) => task.id);
+    const stillHasPendingCohort =
+      cohortIsBlocked && pendingTasks.some((task) => task.wakePolicy === "cohort");
     const nextDelivery =
       pendingTaskIds.length === 0
         ? null
@@ -2378,11 +2398,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: {
         ...parentRun,
-        delegatedCompletion: {
-          ...cohort,
-          nextGeneration: cohort.nextGeneration + (nextDelivery === null ? 0 : 1),
-          delivery: nextDelivery,
-        },
+        delegatedCompletion: withCohortPending(
+          {
+            ...cohort,
+            nextGeneration: cohort.nextGeneration + (nextDelivery === null ? 0 : 1),
+            delivery: nextDelivery,
+          },
+          stillHasPendingCohort,
+        ),
       },
     });
     return parentRun.id;
@@ -3912,75 +3935,91 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     const cohort = parentRun?.delegatedCompletion;
     const delivery = cohort?.delivery;
+    const tryReleaseCohortOnDispose = Effect.fnUntraced(function* () {
+      if (
+        state !== "disposed" ||
+        task.wakePolicy !== "cohort" ||
+        parentRun === undefined ||
+        task.runId === null
+      ) {
+        return undefined;
+      }
+      const { subagents: cohortSubagents } = yield* loadProjectionForCommand(
+        command,
+        ["subagents"],
+        { subagentRunIds: [task.runId] },
+      );
+      const projectedSubagents = cohortSubagents.map((candidate) =>
+        candidate.id === updatedTask.id ? updatedTask : candidate,
+      );
+      if (
+        cohortBlocked(projectedSubagents, parentRun, updatedTask.id) ||
+        pendingCohortSiblings(projectedSubagents, parentRun.id, updatedTask.id).length === 0
+      ) {
+        return undefined;
+      }
+      let deliveryMessages: ReadonlyArray<OrchestrationV2ThreadProjection["messages"][number]> = [];
+      let deliveryRuns: ReadonlyArray<OrchestrationV2Run> = [parentRun];
+      let extraSubagents: ReadonlyArray<OrchestrationV2Subagent> = [];
+      if (delivery != null) {
+        const { messages } = yield* loadProjectionForCommand(command, ["messages"], {
+          messageRoles: ["user"],
+          messageIds: [delivery.messageId],
+        });
+        deliveryMessages = messages;
+        const deliveryRunId = completionDeliveryMessage({ messages }, delivery)?.runId ?? null;
+        const cohortIds = new Set(projectedSubagents.map((candidate) => candidate.id));
+        const extraTaskIds = delivery.taskIds.filter((id) => !cohortIds.has(id));
+        const loaded = yield* loadProjectionForCommand(
+          command,
+          extraTaskIds.length === 0 ? ["runs"] : ["runs", "subagents"],
+          {
+            runIds: deliveryRunId === null ? [] : [deliveryRunId],
+            ...(extraTaskIds.length === 0 ? {} : { subagentIds: extraTaskIds }),
+          },
+        );
+        deliveryRuns = [parentRun, ...loaded.runs];
+        extraSubagents = loaded.subagents ?? [];
+      }
+      const plan = yield* planDelegatedCompletionDelivery({
+        parentProjection: {
+          thread: projection.thread,
+          runs: deliveryRuns,
+          messages: deliveryMessages,
+          subagents: [...projectedSubagents, ...extraSubagents],
+        },
+        parentRun,
+        task,
+        updatedTask,
+        now,
+      }).pipe(mapDispatchError(command));
+      if (
+        (plan.claimedSiblings?.length ?? 0) === 0 &&
+        plan.parentRun === undefined &&
+        plan.message === undefined
+      ) {
+        return undefined;
+      }
+      for (const event of delegatedCompletionPlanEvents(
+        command.parentThreadId,
+        plan,
+        projection.thread.providerInstanceId,
+        now,
+      )) {
+        yield* emitEvent(event);
+      }
+      return plan.parentRun?.id;
+    });
     if (
       parentRun === undefined ||
       cohort === undefined ||
       delivery === null ||
       delivery === undefined
     ) {
-      // Disposing the last active sibling in a cohort releases any completed siblings waiting on it.
-      if (
-        state === "disposed" &&
-        task.wakePolicy === "cohort" &&
-        parentRun !== undefined &&
-        task.runId !== null
-      ) {
-        const records = yield* loadProjectionForCommand(command, ["subagents"], {
-          subagentRunIds: [task.runId],
-        });
-        const projectedSubagents = records.subagents.map((candidate) =>
-          candidate.id === updatedTask.id ? updatedTask : candidate,
-        );
-        const parentIsLive = isLiveRun(parentRun);
-        const waitingSiblings = pendingCohortSiblings(
-          projectedSubagents,
-          parentRun.id,
-          updatedTask.id,
-        ).filter((candidate) => !parentIsLive || candidate.completionWake === "always");
-        const firstWaiting = waitingSiblings[0];
-        if (
-          firstWaiting !== undefined &&
-          !hasActiveCohortSiblings(projectedSubagents, parentRun.id, updatedTask.id)
-        ) {
-          const plan = yield* planDelegatedCompletionDelivery({
-            parentProjection: {
-              thread: projection.thread,
-              runs: [parentRun],
-              messages: [],
-              subagents: projectedSubagents,
-            },
-            parentRun,
-            task: firstWaiting,
-            updatedTask: firstWaiting,
-            now,
-          }).pipe(mapDispatchError(command));
-          if (plan.task.completionDelivery?.state !== "pending") {
-            yield* emitEvent({
-              type: "subagent.updated",
-              threadId: command.parentThreadId,
-              ...(firstWaiting.runId === null ? {} : { runId: firstWaiting.runId }),
-              nodeId: firstWaiting.id,
-              driver: firstWaiting.driver,
-              providerInstanceId: firstWaiting.providerInstanceId,
-              occurredAt: now,
-              payload: plan.task,
-            });
-            for (const event of delegatedCompletionPlanEvents(
-              command.parentThreadId,
-              plan,
-              projection.thread.providerInstanceId,
-              now,
-            )) {
-              yield* emitEvent(event);
-            }
-            return plan.parentRun?.id;
-          }
-        }
-      }
-      return;
+      return yield* tryReleaseCohortOnDispose();
     }
     if (!delivery.taskIds.includes(task.id)) {
-      return;
+      return yield* tryReleaseCohortOnDispose();
     }
 
     const { messages } = yield* loadProjectionForCommand(command, ["messages"], {
@@ -3997,15 +4036,77 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const clearDelivery =
       remainingTaskIds.length === 0 &&
       (deliveryRun === undefined || deliveryRun.status === "queued");
-    const updatedCohort: OrchestrationV2DelegatedCompletionCohort = {
-      ...cohort,
-      delivery: clearDelivery
-        ? null
-        : {
-            ...delivery,
-            taskIds: remainingTaskIds,
-          },
-    };
+    // Clearing an unrelated delivery may uncover completed cohort siblings that are now releasable.
+    let followUpCohortSiblings: ReadonlyArray<OrchestrationV2Subagent> = [];
+    let followUpDelivery: OrchestrationV2DelegatedCompletionDelivery | null = null;
+    let nextCohortPending = cohort.cohortPending === true;
+    if (
+      clearDelivery &&
+      cohort.disposition === "open" &&
+      cohort.cohortPending === true &&
+      projection.thread.archivedAt === null &&
+      projection.thread.deletedAt === null
+    ) {
+      const { subagents: cohortSubagents } = yield* loadProjectionForCommand(
+        command,
+        ["subagents"],
+        { subagentRunIds: [parentRun.id] },
+      );
+      const projectedSubagents = cohortSubagents.map((candidate) =>
+        candidate.id === updatedTask.id ? updatedTask : candidate,
+      );
+      const waiting = pendingCohortSiblings(projectedSubagents, parentRun.id);
+      if (waiting.length === 0) {
+        nextCohortPending = false;
+      } else if (!cohortBlocked(projectedSubagents, parentRun)) {
+        followUpCohortSiblings = waiting;
+        const messageId = yield* mapDispatchError(command)(
+          idAllocator.allocate.message({
+            threadId: parentRun.threadId,
+            ordinal:
+              (yield* mapDispatchError(command)(
+                projectionStore.getMessageCount(parentRun.threadId),
+              )) + 1,
+          }),
+        );
+        followUpDelivery = {
+          generation: cohort.nextGeneration,
+          messageId,
+          taskIds: waiting.map((sibling) => sibling.id),
+        };
+        nextCohortPending = false;
+      }
+    }
+    const updatedCohort: OrchestrationV2DelegatedCompletionCohort = withCohortPending(
+      {
+        ...cohort,
+        nextGeneration:
+          followUpDelivery === null ? cohort.nextGeneration : cohort.nextGeneration + 1,
+        delivery: clearDelivery
+          ? followUpDelivery
+          : {
+              ...delivery,
+              taskIds: remainingTaskIds,
+            },
+      },
+      nextCohortPending,
+    );
+    for (const sibling of followUpCohortSiblings) {
+      yield* emitEvent({
+        type: "subagent.updated",
+        threadId: command.parentThreadId,
+        ...(sibling.runId === null ? {} : { runId: sibling.runId }),
+        nodeId: sibling.id,
+        driver: sibling.driver,
+        providerInstanceId: sibling.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...sibling,
+          completionDelivery: { state: "claimed", observedByRunId: null },
+          updatedAt: now,
+        },
+      });
+    }
     yield* emitEvent({
       type: "run.updated",
       threadId: command.parentThreadId,
@@ -10821,8 +10922,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = message.createdAt;
     const adapter = yield* providerAdapters.get(run.providerInstanceId);
     const taskId = idAllocator.derive.delegatedTaskNode({ commandId: command.commandId });
+    const { failure: _prevFailure, wakePolicy: _prevWakePolicy, ...baseOriginal } = original;
     const task: OrchestrationV2Subagent = {
-      ...original,
+      ...baseOriginal,
       createdBy: command.createdBy,
       driver: adapter.driver,
       id: taskId,
@@ -11160,12 +11262,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return;
     }
     const now = yield* DateTime.now;
+    const { failure: _prevFailure, ...baseTask } = task;
     const updatedTask: OrchestrationV2Subagent = {
-      ...task,
+      ...baseTask,
       remoteChild,
       status: command.status,
       result: command.result,
-      ...(command.failure === undefined ? {} : { failure: command.failure }),
+      ...(command.status === "failed" && command.failure !== undefined
+        ? { failure: command.failure }
+        : {}),
       ...(command.executedModel === undefined ? {} : { executedModel: command.executedModel }),
       completedAt: now,
       updatedAt: now,
@@ -15643,33 +15748,110 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   }) {
     const taskDelivery = input.updatedTask.completionDelivery;
     const cohort = input.parentRun?.delegatedCompletion;
+    const projectedSubagents = input.parentProjection.subagents.map((candidate) =>
+      candidate.id === input.updatedTask.id ? input.updatedTask : candidate,
+    );
     if (
       taskDelivery?.state === "acknowledged" ||
       taskDelivery?.state === "delivered" ||
       taskDelivery?.state === "disposed"
     ) {
-      // A disposed/cancelled sibling may be the last active task holding up completed cohort siblings.
+      // A disposed/cancelled cohort sibling may be the last active task holding up completed cohort siblings.
       if (
         taskDelivery.state === "disposed" &&
+        input.updatedTask.wakePolicy === "cohort" &&
         input.parentRun !== undefined &&
         input.parentProjection.thread.archivedAt === null &&
         input.parentProjection.thread.deletedAt === null &&
         (cohort === undefined || cohort.disposition === "open") &&
-        (cohort?.delivery ?? null) === null
+        !cohortBlocked(projectedSubagents, input.parentRun, input.updatedTask.id)
       ) {
-        const projected = input.parentProjection.subagents.map((candidate) =>
-          candidate.id === input.updatedTask.id ? input.updatedTask : candidate,
-        );
-        const parentIsLive = hasLiveRun({ runs: [input.parentRun] });
         const waitingSiblings = pendingCohortSiblings(
-          projected,
+          projectedSubagents,
           input.parentRun.id,
           input.updatedTask.id,
-        ).filter((candidate) => !parentIsLive || candidate.completionWake === "always");
-        if (
-          waitingSiblings.length > 0 &&
-          !hasActiveCohortSiblings(projected, input.parentRun.id, input.updatedTask.id)
-        ) {
+        );
+        if (waitingSiblings.length > 0) {
+          const claimedSiblings: ReadonlyArray<OrchestrationV2Subagent> = waitingSiblings.map(
+            (sibling) => ({
+              ...sibling,
+              completionDelivery: { state: "claimed" as const, observedByRunId: null },
+              updatedAt: input.now,
+            }),
+          );
+          const waitingIds = waitingSiblings.map((sibling) => sibling.id);
+          const delivery = cohort?.delivery ?? null;
+          const deliveryRun = completionDeliveryRun(input.parentProjection, delivery);
+          if (delivery !== null) {
+            if (
+              deliveryRun?.status === "queued" &&
+              deliveryRun.userMessageId === delivery.messageId
+            ) {
+              const taskIds = Array.from(new Set([...delivery.taskIds, ...waitingIds]));
+              const message = completionDeliveryMessage(input.parentProjection, delivery);
+              return {
+                task: input.updatedTask,
+                claimedSiblings,
+                parentRun: {
+                  ...input.parentRun,
+                  delegatedCompletion: withCohortPending(
+                    {
+                      ...cohort!,
+                      delivery: { ...delivery, taskIds },
+                    },
+                    false,
+                  ),
+                },
+                message:
+                  message === undefined
+                    ? undefined
+                    : {
+                        ...message,
+                        text: delegatedCompletionWakeDetail(taskIds, projectedSubagents),
+                        delegatedCompletion: {
+                          parentRunId: input.parentRun.id,
+                          generation: delivery.generation,
+                          taskIds,
+                        },
+                        updatedAt: input.now,
+                      },
+                offer: false,
+              };
+            }
+            if (deliveryRun !== undefined) {
+              // Wake is running; ensure cohortPending is set so finalization releases waitingSiblings.
+              return {
+                task: input.updatedTask,
+                claimedSiblings: [] as ReadonlyArray<OrchestrationV2Subagent>,
+                parentRun:
+                  cohort?.cohortPending === true
+                    ? undefined
+                    : {
+                        ...input.parentRun,
+                        delegatedCompletion: withCohortPending(cohort!, true),
+                      },
+                message: undefined,
+                offer: false,
+              };
+            }
+            const taskIds = Array.from(new Set([...delivery.taskIds, ...waitingIds]));
+            return {
+              task: input.updatedTask,
+              claimedSiblings,
+              parentRun: {
+                ...input.parentRun,
+                delegatedCompletion: withCohortPending(
+                  {
+                    ...cohort!,
+                    delivery: { ...delivery, taskIds },
+                  },
+                  false,
+                ),
+              },
+              message: undefined,
+              offer: true,
+            };
+          }
           const generation = cohort?.nextGeneration ?? 1;
           const messageId = yield* mapDelegatedCompletionError(
             idAllocator.allocate.message({
@@ -15682,11 +15864,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           );
           return {
             task: input.updatedTask,
-            claimedSiblings: waitingSiblings.map((sibling) => ({
-              ...sibling,
-              completionDelivery: { state: "claimed" as const, observedByRunId: null },
-              updatedAt: input.now,
-            })),
+            claimedSiblings,
             parentRun: {
               ...input.parentRun,
               delegatedCompletion: {
@@ -15695,7 +15873,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 delivery: {
                   generation,
                   messageId,
-                  taskIds: waitingSiblings.map((sibling) => sibling.id),
+                  taskIds: waitingIds,
                 },
               },
             },
@@ -15731,11 +15909,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         offer: false,
       };
     }
+    const parentIsLive = hasLiveRun({ runs: [input.parentRun] });
     // settled_only relies on a blocking wait that ends with the spawning turn; later results need another delivery path.
-    if (
-      (input.task.completionWake ?? "settled_only") === "settled_only" &&
-      hasLiveRun({ runs: [input.parentRun] })
-    ) {
+    if ((input.task.completionWake ?? "settled_only") === "settled_only" && parentIsLive) {
       return {
         task: input.updatedTask,
         claimedSiblings: [] as ReadonlyArray<OrchestrationV2Subagent>,
@@ -15745,15 +15921,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       };
     }
 
-    const projectedSubagents = input.parentProjection.subagents.map((candidate) =>
-      candidate.id === input.updatedTask.id ? input.updatedTask : candidate,
+    const isCohortBlocked = cohortBlocked(
+      projectedSubagents,
+      input.parentRun,
+      input.updatedTask.id,
     );
-    const parentIsLive = hasLiveRun({ runs: [input.parentRun] });
-    // Cohort wake policy holds idle completion wakes until every sibling started in this parent run settles.
-    if (
-      input.updatedTask.wakePolicy === "cohort" &&
-      hasActiveCohortSiblings(projectedSubagents, input.parentRun.id, input.updatedTask.id)
-    ) {
+    // Cohort wake policy holds completion wakes while the spawning turn or any cohort sibling is active.
+    if (input.updatedTask.wakePolicy === "cohort" && isCohortBlocked) {
+      const nextCohort: OrchestrationV2DelegatedCompletionCohort = withCohortPending(
+        cohort ?? {
+          disposition: "open" as const,
+          nextGeneration: 1,
+          delivery: null,
+        },
+        true,
+      );
       return {
         task: {
           ...input.updatedTask,
@@ -15763,17 +15945,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
         },
         claimedSiblings: [] as ReadonlyArray<OrchestrationV2Subagent>,
-        parentRun: undefined,
+        parentRun:
+          cohort?.cohortPending === true
+            ? undefined
+            : {
+                ...input.parentRun,
+                delegatedCompletion: nextCohort,
+              },
         message: undefined,
         offer: false,
       };
     }
 
-    const pendingSiblings = pendingCohortSiblings(
-      projectedSubagents,
-      input.parentRun.id,
-      input.updatedTask.id,
-    ).filter((candidate) => !parentIsLive || candidate.completionWake === "always");
+    const pendingSiblings = isCohortBlocked
+      ? []
+      : pendingCohortSiblings(projectedSubagents, input.parentRun.id, input.updatedTask.id);
+    const keepCohortPending = isCohortBlocked && cohort?.cohortPending === true;
     const claimedSiblings: ReadonlyArray<OrchestrationV2Subagent> = pendingSiblings.map(
       (sibling) => ({
         ...sibling,
@@ -15792,13 +15979,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (deliveryRun?.status === "queued" && deliveryRun.userMessageId === delivery.messageId) {
         const taskIds = Array.from(new Set([...delivery.taskIds, ...claimedTaskIds]));
         const message = completionDeliveryMessage(input.parentProjection, delivery);
-        const nextCohort = {
-          ...cohort!,
-          delivery: {
-            ...delivery,
-            taskIds,
+        const nextCohort = withCohortPending(
+          {
+            ...cohort!,
+            delivery: {
+              ...delivery,
+              taskIds,
+            },
           },
-        };
+          keepCohortPending,
+        );
         return {
           task: {
             ...input.updatedTask,
@@ -15830,6 +16020,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       if (deliveryRun !== undefined) {
         // The terminal-run listener reserves successor wakes; keep racing siblings pending to avoid competing deliveries.
+        const markCohortPending =
+          input.updatedTask.wakePolicy === "cohort" && cohort?.cohortPending !== true;
         return {
           task: {
             ...input.updatedTask,
@@ -15839,19 +16031,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             },
           },
           claimedSiblings: [] as ReadonlyArray<OrchestrationV2Subagent>,
-          parentRun: undefined,
+          parentRun: markCohortPending
+            ? {
+                ...input.parentRun,
+                delegatedCompletion: withCohortPending(cohort!, true),
+              }
+            : undefined,
           message: undefined,
           offer: false,
         };
       }
       const taskIds = Array.from(new Set([...delivery.taskIds, ...claimedTaskIds]));
-      const nextCohort = {
-        ...cohort!,
-        delivery: {
-          ...delivery,
-          taskIds,
+      const nextCohort = withCohortPending(
+        {
+          ...cohort!,
+          delivery: {
+            ...delivery,
+            taskIds,
+          },
         },
-      };
+        keepCohortPending,
+      );
       return {
         task: {
           ...input.updatedTask,
@@ -15880,15 +16080,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           )) + 1,
       }),
     );
-    const nextCohort = {
-      disposition: "open" as const,
-      nextGeneration: generation + 1,
-      delivery: {
-        generation,
-        messageId,
-        taskIds: Array.from(new Set(claimedTaskIds)),
+    const nextCohort = withCohortPending(
+      {
+        disposition: "open" as const,
+        nextGeneration: generation + 1,
+        delivery: {
+          generation,
+          messageId,
+          taskIds: Array.from(new Set(claimedTaskIds)),
+        },
       },
-    };
+      keepCohortPending,
+    );
     return {
       task: {
         ...input.updatedTask,
@@ -16214,12 +16417,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const parentTurnItem = parentTask.turnItems.find(
         (candidate) => candidate.type === "subagent" && candidate.subagentId === task.id,
       );
+      const { failure: _prevFailure, ...baseTask } = task;
       const updatedTask: OrchestrationV2Subagent = {
-        ...task,
+        ...baseTask,
         providerThreadId: childRun.providerThreadId,
         status: terminalStatus,
         result: result.text,
-        ...(result.failure === null ? {} : { failure: result.failure }),
+        ...(terminalStatus === "failed" && result.failure !== null
+          ? { failure: result.failure }
+          : {}),
         completedAt: now,
         updatedAt: now,
         // The cancelling parent gets no wake, and the task records the run it settled from.
@@ -16534,11 +16740,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (task.completionDelivery?.state === "pending" ||
           nextTaskStates.get(task.id)?.state === "pending"),
     );
-    const cohortHeld =
-      pendingTasks.length > 0 &&
-      pendingTasks.every((task) => task.wakePolicy === "cohort") &&
-      hasActiveCohortSiblings(projection.subagents, parentRun.id);
-    const pendingTaskIds = cohortHeld ? [] : pendingTasks.map((task) => task.id);
+    const cohortIsBlocked = cohortBlocked(projection.subagents, parentRun);
+    const pendingTaskIds = pendingTasks
+      .filter((task) => !cohortIsBlocked || task.wakePolicy !== "cohort")
+      .map((task) => task.id);
+    const stillHasPendingCohort =
+      cohortIsBlocked && pendingTasks.some((task) => task.wakePolicy === "cohort");
     const canReserveFollowUp =
       cohort.disposition === "open" &&
       projection.thread.archivedAt === null &&
@@ -16569,11 +16776,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const updatedParentRun: OrchestrationV2Run = {
       ...parentRun,
-      delegatedCompletion: {
-        ...cohort,
-        nextGeneration: nextDelivery === null ? cohort.nextGeneration : cohort.nextGeneration + 1,
-        delivery: nextDelivery,
-      },
+      delegatedCompletion: withCohortPending(
+        {
+          ...cohort,
+          nextGeneration: nextDelivery === null ? cohort.nextGeneration : cohort.nextGeneration + 1,
+          delivery: nextDelivery,
+        },
+        stillHasPendingCohort,
+      ),
     };
     const taskEvents = projection.subagents.flatMap((task) => {
       const completionDelivery = nextTaskStates.get(task.id);
@@ -16613,6 +16823,94 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* offerDelegatedCompletionDelivery(threadId, parentRun.id);
     }
   });
+
+  /** Releases pending `wakePolicy: "cohort"` tasks once their spawning run ends and no cohort sibling remains active. */
+  const releasePendingCohortDeliveries = Effect.fn("Orchestrator.releasePendingCohortDeliveries")(
+    function* (threadId: ThreadId, parentRunId: RunId) {
+      const projection = yield* projectionStore.getThreadRecords(threadId, ["runs", "subagents"], {
+        runIds: [parentRunId],
+        subagentRunIds: [parentRunId],
+      });
+      const parentRun = projection.runs.find((candidate) => candidate.id === parentRunId);
+      const cohort = parentRun?.delegatedCompletion;
+      if (
+        parentRun === undefined ||
+        cohort === undefined ||
+        cohort.cohortPending !== true ||
+        cohort.disposition !== "open" ||
+        projection.thread.archivedAt !== null ||
+        projection.thread.deletedAt !== null ||
+        cohortBlocked(projection.subagents, parentRun)
+      ) {
+        return;
+      }
+      const waiting = pendingCohortSiblings(projection.subagents, parentRun.id);
+      const now = yield* DateTime.now;
+      if (waiting.length === 0) {
+        yield* writeSystemEvents([
+          {
+            type: "run.updated",
+            threadId,
+            runId: parentRun.id,
+            ...(parentRun.rootNodeId === null ? {} : { nodeId: parentRun.rootNodeId }),
+            providerInstanceId: parentRun.providerInstanceId,
+            occurredAt: now,
+            payload: { ...parentRun, delegatedCompletion: withCohortPending(cohort, false) },
+          },
+        ]);
+        return;
+      }
+      if (cohort.delivery !== null) {
+        // An existing delivery is active or queued; its acceptance/finalization/disposal will release waiting.
+        return;
+      }
+      const messageId = yield* mapDelegatedCompletionError(
+        idAllocator.allocate.message({
+          threadId,
+          ordinal:
+            (yield* mapDelegatedCompletionError(projectionStore.getMessageCount(threadId))) + 1,
+        }),
+      );
+      const nextCohort = withCohortPending(
+        {
+          ...cohort,
+          nextGeneration: cohort.nextGeneration + 1,
+          delivery: {
+            generation: cohort.nextGeneration,
+            messageId,
+            taskIds: waiting.map((sibling) => sibling.id),
+          },
+        },
+        false,
+      );
+      yield* writeSystemEvents([
+        ...waiting.map((sibling) => ({
+          type: "subagent.updated" as const,
+          threadId,
+          ...(sibling.runId === null ? {} : { runId: sibling.runId }),
+          nodeId: sibling.id,
+          driver: sibling.driver,
+          providerInstanceId: sibling.providerInstanceId,
+          occurredAt: now,
+          payload: {
+            ...sibling,
+            completionDelivery: { state: "claimed" as const, observedByRunId: null },
+            updatedAt: now,
+          },
+        })),
+        {
+          type: "run.updated",
+          threadId,
+          runId: parentRun.id,
+          ...(parentRun.rootNodeId === null ? {} : { nodeId: parentRun.rootNodeId }),
+          providerInstanceId: parentRun.providerInstanceId,
+          occurredAt: now,
+          payload: { ...parentRun, delegatedCompletion: nextCohort },
+        },
+      ]);
+      yield* offerDelegatedCompletionDelivery(threadId, parentRun.id);
+    },
+  );
 
   const dispatchNotificationAccepted = Effect.fn("orchestrationV2.notificationAccepted")(function* (
     command: Extract<OrchestrationV2Command, { type: "notification.delivery.accept" }>,
@@ -17526,7 +17824,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.type === "delegated_task.wake-policy" ||
       command.type === "delegated_task.remote.complete" ||
       command.type === "delegated_task.completion-delivery.dispose" ||
-      isUnobservedAcknowledgement(command)
+      isUnobservedAcknowledgement(command) ||
+      (command.type === "delegated_task.completion-delivery.acknowledge" &&
+        committed.storedEvents.some(
+          ({ event }) =>
+            event.type === "subagent.updated" &&
+            event.payload.completionDelivery?.state === "claimed",
+        ))
     ) {
       yield* mapDispatchError(command)(offerDelegatedCompletionDeliveries(command.parentThreadId));
     }
@@ -17693,6 +17997,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               }),
             ),
           );
+        if (
+          run.delegatedCompletion?.cohortPending === true &&
+          run.delegatedCompletion.disposition === "open"
+        ) {
+          yield* threadDispatch
+            .withLock(threadId, releasePendingCohortDeliveries(threadId, run.id))
+            .pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to release pending cohort deliveries", {
+                  threadId,
+                  runId: run.id,
+                  cause,
+                }),
+              ),
+            );
+        }
         yield* threadDispatch
           .withLock(
             threadId,
@@ -17947,6 +18267,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                       ? projection
                       : yield* projectionStore.getThreadRecords(threadId, ["runs"]);
                   for (const run of refreshed.runs) {
+                    if (
+                      run.delegatedCompletion?.cohortPending === true &&
+                      run.delegatedCompletion.disposition === "open" &&
+                      delegatedTaskTerminalStatus(run.status) !== null
+                    ) {
+                      yield* releasePendingCohortDeliveries(threadId, run.id);
+                    }
                     if (
                       run.delegatedCompletion?.delivery !== null &&
                       run.delegatedCompletion !== undefined

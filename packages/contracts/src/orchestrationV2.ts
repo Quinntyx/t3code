@@ -810,6 +810,8 @@ export const OrchestrationV2DelegatedCompletionCohort = Schema.Struct({
   disposition: Schema.Literals(["open", "stopped", "disposed"]),
   nextGeneration: PositiveInt,
   delivery: Schema.NullOr(OrchestrationV2DelegatedCompletionDelivery),
+  /** True when at least one `wakePolicy: "cohort"` sibling is waiting to be released. */
+  cohortPending: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2DelegatedCompletionCohort =
   typeof OrchestrationV2DelegatedCompletionCohort.Type;

@@ -9167,11 +9167,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           // while the prompt is prepared still resends the notes in this prompt.
           const previousInstructionState = (yield* Ref.get(promptInstructionStates)).get(sessionId);
           const compactionMarker = (yield* Ref.get(compactionMarkers)).get(sessionId);
-          const recentHumanMessages = turnInput.recentHumanMessages ?? [];
+          const recentHumanMessages =
+            compactionMarker === undefined || isNativeSlashCommand
+              ? []
+              : turnInput.recentHumanMessages !== undefined
+                ? turnInput.recentHumanMessages
+                : turnInput.loadRecentHumanMessages === undefined
+                  ? []
+                  : yield* turnInput.loadRecentHumanMessages;
           // Rides inside <user_request> with the re-injected notes, so both arrive together.
           const recap =
-            compactionMarker === undefined ||
-            isNativeSlashCommand ||
             recentHumanMessages.length === 0
               ? undefined
               : recentHumanMessagesRecap(recentHumanMessages);
@@ -9230,10 +9235,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Ref.set(activeSelection, null);
           yield* Ref.set(activeInteractionMode, null);
           // A failed prompt may have been dropped, so the fresh runtime sends T3's notes again.
+          // Keep compactionMarkers/completedCompactionIds keyed by sessionId so a reusable
+          // compacted session reloaded after restart still gets its recent human-message recap.
           yield* Ref.set(promptInstructionStates, new Map());
           yield* Ref.set(promptRuntimeInstructions, new Map());
-          yield* Ref.set(compactionMarkers, new Map());
-          yield* Ref.set(completedCompactionIds, new Set());
           yield* Ref.set(snapshot, emptySnapshotState());
           return true;
         });
@@ -9312,18 +9317,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   }
                   if (context.finalized || followsAgentWorkState || superseded()) return;
                   // ACP v2 reports a failed prompt through its idle stop reason, not an RPC error.
+                  // Still check compactedId on error/cancelled/interrupted prompts so a silent
+                  // compaction written before termination still triggers the next-turn recap.
                   const hiddenOutcome =
-                    settle.checkPromptOutcome === undefined ||
-                    context.interrupted ||
-                    result.stopReason === "error" ||
-                    result.stopReason === "cancelled"
+                    settle.checkPromptOutcome === undefined
                       ? undefined
                       : yield* settle.checkPromptOutcome(result);
                   // After the marker clearing above, so a compaction that landed with this
                   // prompt leaves its marker set for the next one.
                   yield* recordSilentCompaction(context, hiddenOutcome?.compactedId);
                   const hiddenFailure =
-                    hiddenOutcome?.failure === undefined ? undefined : hiddenOutcome.failure;
+                    context.interrupted ||
+                    result.stopReason === "error" ||
+                    result.stopReason === "cancelled"
+                      ? undefined
+                      : hiddenOutcome?.failure;
                   const resumeWith =
                     hiddenFailure === undefined ? undefined : hiddenOutcome?.resumeWith;
                   if (

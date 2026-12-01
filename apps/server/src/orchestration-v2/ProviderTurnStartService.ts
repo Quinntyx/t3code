@@ -252,6 +252,7 @@ const startFailureMessage = (error: Error): string => {
 };
 
 const RECENT_HUMAN_MESSAGE_LIMIT = 5;
+const RECENT_HUMAN_MESSAGE_PAGE_LIMIT = RECENT_HUMAN_MESSAGE_LIMIT + 10;
 const RECENT_HUMAN_MESSAGE_CHARS = 600;
 const RECENT_HUMAN_MESSAGES_TOTAL_CHARS = 3_000;
 
@@ -263,6 +264,23 @@ const truncateForRecap = (text: string, max: number): string => {
   return `${last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut}…`;
 };
 
+function formatRecentHumanMessages(texts: ReadonlyArray<string>): ReadonlyArray<string> {
+  const recent = texts
+    .map((text) => text.trim())
+    .filter((text) => text.length > 0)
+    .slice(-RECENT_HUMAN_MESSAGE_LIMIT)
+    .map((text) => truncateForRecap(text, RECENT_HUMAN_MESSAGE_CHARS));
+  const kept: Array<string> = [];
+  let total = 0;
+  // Newest first, so a budget cut only ever drops the oldest message.
+  for (const text of recent.toReversed()) {
+    if (total + text.length > RECENT_HUMAN_MESSAGES_TOTAL_CHARS) break;
+    total += text.length;
+    kept.unshift(text);
+  }
+  return kept;
+}
+
 /**
  * A silent compaction can drop the thread from the agent's own history. The newest human
  * words ride with the first prompt after it, so the agent still knows what it is working on.
@@ -273,26 +291,17 @@ function recentHumanMessagesBefore(
 ): ReadonlyArray<string> {
   const currentIndex = messages.findIndex((candidate) => candidate.id === currentMessageId);
   const prior = currentIndex === -1 ? messages : messages.slice(0, currentIndex);
-  const recent = prior
-    .filter(
-      (candidate) =>
-        candidate.role === "user" &&
-        candidate.createdBy === "user" &&
-        candidate.delegatedCompletion === undefined &&
-        candidate.notification === undefined &&
-        candidate.text.trim().length > 0,
-    )
-    .slice(-RECENT_HUMAN_MESSAGE_LIMIT)
-    .map((candidate) => truncateForRecap(candidate.text.trim(), RECENT_HUMAN_MESSAGE_CHARS));
-  const kept: Array<string> = [];
-  let total = 0;
-  // Newest first, so a budget cut only ever drops the oldest message.
-  for (const text of recent.toReversed()) {
-    if (total + text.length > RECENT_HUMAN_MESSAGES_TOTAL_CHARS) break;
-    total += text.length;
-    kept.unshift(text);
-  }
-  return kept;
+  return formatRecentHumanMessages(
+    prior
+      .filter(
+        (candidate) =>
+          candidate.role === "user" &&
+          candidate.createdBy === "user" &&
+          candidate.delegatedCompletion === undefined &&
+          candidate.notification === undefined,
+      )
+      .map((candidate) => candidate.text),
+  );
 }
 
 export interface ProviderTurnStartServiceV2Shape {
@@ -2282,7 +2291,27 @@ export const layer: Layer.Layer<
       const deliverySession = carriesPendingContext
         ? makeDeliverySession(session, startWithHandoffs)
         : session;
-      const recentHumanMessages = recentHumanMessagesBefore(projection.messages, message.id);
+      const loadRecentHumanMessages: Effect.Effect<ReadonlyArray<string>> = Effect.suspend(() =>
+        projectionStore.getTimelinePage(projection.thread.id, {
+          view: "human_messages",
+          beforePosition: Number.POSITIVE_INFINITY,
+          limit: RECENT_HUMAN_MESSAGE_PAGE_LIMIT,
+        }),
+      ).pipe(
+        Effect.map((page) => {
+          const userItems = page.items.filter((row) => row.item.type === "user_message");
+          const currentIndex = userItems.findIndex(
+            (row) => row.item.type === "user_message" && row.item.messageId === message.id,
+          );
+          const prior = currentIndex === -1 ? userItems : userItems.slice(0, currentIndex);
+          return formatRecentHumanMessages(
+            prior.map((row) => (row.item.type === "user_message" ? row.item.text : "")),
+          );
+        }),
+        Effect.catchCause(() =>
+          Effect.succeed(recentHumanMessagesBefore(projection.messages, message.id)),
+        ),
+      );
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
@@ -2309,7 +2338,7 @@ export const layer: Layer.Layer<
               .filter((turn) => turn.providerThreadId === providerThread.id)
               .map((turn) => turn.ordinal),
           ) + 1,
-        ...(recentHumanMessages.length === 0 ? {} : { recentHumanMessages }),
+        loadRecentHumanMessages,
         resume: manualResume && unsentResumeMessage === undefined,
         nativeThreadHasTurns:
           nativeInputRunIds.size > 0 ||

@@ -673,6 +673,8 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly message: ProviderAdapter.ProviderAdapterV2TurnMessage;
   /** Recent human messages, for the first prompt after a compaction the agent hid from T3. */
   readonly recentHumanMessages?: ReadonlyArray<string>;
+  /** Lazy loader for prior human messages, run only when a post-compaction recap is needed. */
+  readonly loadRecentHumanMessages?: Effect.Effect<ReadonlyArray<string>>;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
 }
@@ -2242,6 +2244,9 @@ export const layer: Layer.Layer<
           ...(input.recentHumanMessages === undefined
             ? {}
             : { recentHumanMessages: input.recentHumanMessages }),
+          ...(input.loadRecentHumanMessages === undefined
+            ? {}
+            : { loadRecentHumanMessages: input.loadRecentHumanMessages }),
         };
         // Check after the context read: ingestion can settle the run while
         // it awaits. A failed ownership read fails the start below.

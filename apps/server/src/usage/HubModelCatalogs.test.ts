@@ -158,3 +158,72 @@ it.effect("drops a cached catalog as soon as its hub is removed or disabled", ()
     assert.equal(hub.reads.length, 2);
   }).pipe(Effect.provide(hub.layer));
 });
+
+it.effect(
+  "clears cached models on a valid empty catalog or cleared key, deduplicates shared URLs, and drops hubs disabled mid-refresh",
+  () => {
+    const answers = new Map<string, HubAnswer>([[HUB, { models: ["cliproxyapi/gpt-6.2-sol"] }]]);
+    const reads: Array<string> = [];
+    let onRead: (() => Effect.Effect<void>) | undefined;
+    const http = HttpClient.make((request) =>
+      Effect.gen(function* () {
+        const origin = new URL(request.url).origin;
+        reads.push(origin);
+        if (onRead !== undefined) yield* onRead();
+        const answer = answers.get(origin);
+        return answer === undefined || answer === "failing"
+          ? HttpClientResponse.fromWeb(request, Response.json({}, { status: 503 }))
+          : HttpClientResponse.fromWeb(
+              request,
+              Response.json({ data: answer.models.map((id) => ({ id })) }),
+            );
+      }),
+    );
+    const layer = runtimeLayer(
+      {
+        primary: hubConfig(HUB),
+        duplicate: hubConfig(HUB),
+      },
+      http,
+    );
+    return Effect.gen(function* () {
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const catalogs = yield* makeHubModelCatalogs;
+
+      // Two enabled sources pointing at the same URL read once and emit one catalog.
+      assert.deepEqual(yield* catalogs, [{ url: HUB, models: ["cliproxyapi/gpt-6.2-sol"] }]);
+      assert.equal(reads.length, 1);
+
+      // A valid 200 empty list replaces stale models instead of retaining them.
+      answers.set(HUB, { models: [] });
+      yield* TestClock.adjust(Duration.seconds(60));
+      assert.deepEqual(yield* catalogs, []);
+      assert.equal(reads.length, 2);
+
+      // Re-populate, then clear the management key: drops cached models immediately on refresh.
+      answers.set(HUB, { models: ["cliproxyapi/fresh"] });
+      yield* TestClock.adjust(Duration.seconds(60));
+      assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/fresh"]]);
+      yield* settings.updateSettings({
+        usageLimitSources: {
+          [sourceId("primary")]: { ...hubConfig(HUB), managementKey: "" },
+          [sourceId("duplicate")]: null,
+        },
+      });
+      yield* TestClock.adjust(Duration.seconds(60));
+      assert.deepEqual(yield* catalogs, []);
+
+      // Re-enable with a key, then disable the hub while a refresh is in flight.
+      yield* settings.updateSettings({
+        usageLimitSources: { [sourceId("primary")]: hubConfig(HUB) },
+      });
+      onRead = () =>
+        settings
+          .updateSettings({
+            usageLimitSources: { [sourceId("primary")]: hubConfig(HUB, false) },
+          })
+          .pipe(Effect.asVoid, Effect.orDie);
+      assert.deepEqual(yield* catalogs, []);
+    }).pipe(Effect.provide(layer));
+  },
+);

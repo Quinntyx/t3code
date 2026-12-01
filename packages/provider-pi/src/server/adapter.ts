@@ -3619,13 +3619,15 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           }).pipe(
             Effect.catchTags({
               PiRpcError: (error) =>
-                Effect.fail(
-                  new PiModelSelectionError({
-                    model: resolvedModel,
-                    reason: classifyPiModelSelectionFailure(error.detail ?? ""),
-                    cause: error,
-                  }),
-                ),
+                error.operation === "set_model" || error.operation === "request"
+                  ? Effect.fail(
+                      new PiModelSelectionError({
+                        model: resolvedModel,
+                        reason: classifyPiModelSelectionFailure(error.detail ?? ""),
+                        cause: error,
+                      }),
+                    )
+                  : Effect.fail(error),
             }),
           );
           // Pi resets thinking to the target model's configured default on set_model.

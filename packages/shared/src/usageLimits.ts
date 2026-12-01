@@ -208,7 +208,7 @@ export function exhaustedUsageWindow(
   return exhaustedUsageWindows(provider, now, model)[0];
 }
 
-function usageLimitResetAt(
+export function usageLimitResetAt(
   provider: UsageLimitProvider | undefined,
   now: number,
   model?: string | null,

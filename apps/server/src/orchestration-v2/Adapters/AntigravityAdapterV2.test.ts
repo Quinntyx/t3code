@@ -2665,6 +2665,26 @@ describe("AntigravityAdapterV2 silent compaction", () => {
             database.close();
           }
         };
+        const writeCheckpointAndError = () => {
+          const database = new NodeSqlite.DatabaseSync(
+            path.join(conversations, `${nativeSessionId}.db`),
+          );
+          try {
+            const insert = database.prepare(
+              "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)",
+            );
+            insert.run(2, 23, Buffer.alloc(0));
+            insert.run(
+              3,
+              17,
+              Buffer.from(
+                "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com metadata:map[quotaResetDelay:1h] reason:QUOTA_EXHAUSTED]]",
+              ),
+            );
+          } finally {
+            database.close();
+          }
+        };
         const adapter = yield* makeAntigravityAdapterV2({
           instanceId,
           selfInvocation: yield* resolveSelfInvocation(),
@@ -2688,6 +2708,7 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                   Effect.suspend(() => {
                     promptsSeen += 1;
                     if (promptsSeen === 1) writeCheckpoint();
+                    if (promptsSeen === 4) writeCheckpointAndError();
                     return runtime.prompt(...args);
                   }),
               })),
@@ -2717,6 +2738,7 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         nativeSessionId = providerThread.nativeThreadRef?.nativeId ?? "";
         assert.isTrue(/^[\w-]+$/.test(nativeSessionId));
 
+        let recapLoads = 0;
         const runTurn = (input: {
           readonly ordinal: number;
           readonly text: string;
@@ -2769,7 +2791,12 @@ describe("AntigravityAdapterV2 silent compaction", () => {
               },
               ...(input.recentHumanMessages === undefined
                 ? {}
-                : { recentHumanMessages: input.recentHumanMessages }),
+                : {
+                    loadRecentHumanMessages: Effect.sync(() => {
+                      recapLoads += 1;
+                      return input.recentHumanMessages!;
+                    }),
+                  }),
               modelSelection,
               runtimePolicy,
             });
@@ -2779,7 +2806,12 @@ describe("AntigravityAdapterV2 silent compaction", () => {
             );
           });
 
-        const first = yield* runTurn({ ordinal: 1, text: "Fix the flaky adapter test." });
+        const first = yield* runTurn({
+          ordinal: 1,
+          text: "Fix the flaky adapter test.",
+          recentHumanMessages: ["Should not load on turn 1."],
+        });
+        assert.equal(recapLoads, 0);
         const firstTerminal = first.find((event) => event.type === "turn.terminal");
         // A silent compaction is not a failure: the turn completes and the agent keeps running.
         assert.equal(
@@ -2800,11 +2832,42 @@ describe("AntigravityAdapterV2 silent compaction", () => {
           text: "Now run the whole suite.",
           recentHumanMessages: ["Fix the flaky adapter test.", "Also check the mobile build."],
         });
+        assert.equal(recapLoads, 1);
         yield* runTurn({
           ordinal: 3,
           text: "Thanks, ship it.",
           recentHumanMessages: ["Fix the flaky adapter test.", "Also check the mobile build."],
         });
+        assert.equal(recapLoads, 1);
+
+        // Turn 4 compacts silently and also fails with a quota error that restarts the runtime.
+        const fourth = yield* runTurn({
+          ordinal: 4,
+          text: "Trigger another compaction with a quota error.",
+          recentHumanMessages: ["Should not load on turn 4."],
+        });
+        assert.equal(recapLoads, 1);
+        const fourthTerminal = fourth.find((event) => event.type === "turn.terminal");
+        assert.equal(
+          fourthTerminal?.type === "turn.terminal" ? fourthTerminal.status : undefined,
+          "failed",
+        );
+        assert.isTrue(
+          fourth.some(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "compaction" &&
+              event.turnItem.status === "completed",
+          ),
+        );
+
+        // Turn 5 runs on the restarted runtime and still gets the post-compaction recap.
+        yield* runTurn({
+          ordinal: 5,
+          text: "Continue after quota reset.",
+          recentHumanMessages: ["Fix the flaky adapter test.", "Now run the whole suite."],
+        });
+        assert.equal(recapLoads, 2);
 
         const prompts = (yield* fileSystem.readFileString(requestLog))
           .trim()
@@ -2822,7 +2885,7 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                 )
                 .join("\n")
             : "";
-        assert.lengthOf(prompts, 3);
+        assert.lengthOf(prompts, 5);
         const secondPrompt = promptText(prompts[1]);
         assert.include(secondPrompt, "<t3_code_instructions>");
         assert.include(secondPrompt, "<recent_human_messages>");
@@ -2834,6 +2897,12 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         assert.notInclude(thirdPrompt, "<t3_code_instructions>");
         assert.notInclude(thirdPrompt, "<recent_human_messages>");
         assert.equal(thirdPrompt, "Thanks, ship it.");
+        const fifthPrompt = promptText(prompts[4]);
+        assert.include(fifthPrompt, "<t3_code_instructions>");
+        assert.include(fifthPrompt, "<recent_human_messages>");
+        assert.include(fifthPrompt, "1. Fix the flaky adapter test.");
+        assert.include(fifthPrompt, "2. Now run the whole suite.");
+        assert.include(fifthPrompt, "Continue after quota reset.");
       }).pipe(Effect.provide(layerSession)),
   );
 });

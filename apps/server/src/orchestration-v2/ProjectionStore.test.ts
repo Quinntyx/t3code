@@ -13434,33 +13434,58 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         const now = yield* DateTime.now;
         const threadId = ThreadId.make("thread:human-messages-view");
         const runId = RunId.make("run:human-messages-view");
+        const baseThread = {
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: threadId,
+          projectId: ProjectId.make("project:human-messages-view"),
+          title: "Human messages view",
+          providerInstanceId,
+          modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
         yield* store.apply({
           id: EventId.make("event:human-view:thread"),
           type: "thread.created",
           threadId,
           occurredAt: now,
+          payload: baseThread,
+        } as never);
+        yield* store.apply({
+          id: EventId.make("event:human-view:run"),
+          type: "run.created",
+          threadId,
+          runId,
+          occurredAt: now,
           payload: {
-            createdBy: "user",
-            creationSource: "web",
-            id: threadId,
-            projectId: ProjectId.make("project:human-messages-view"),
-            title: "Human messages view",
+            id: runId,
+            threadId,
+            ordinal: 1,
             providerInstanceId,
             modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: null,
-            activeProviderThreadId: null,
-            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
-            forkedFrom: null,
-            createdAt: now,
-            updatedAt: now,
-            archivedAt: null,
-            settledOverride: null,
-            settledAt: null,
-            lastVisitedAt: null,
-            deletedAt: null,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:human-1"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: now,
+            checkpointId: null,
+            contextHandoffId: null,
           },
         } as never);
         const addMessage = (input: {
@@ -13629,6 +13654,123 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           ["Second real human directive"],
         );
         assert.isTrue(newestOne.hasEarlier);
+
+        // Exact itemId lookup under view: "human_messages" still enforces the human-message filter.
+        const exactHuman = yield* store.getTimelinePage(threadId, {
+          view: "human_messages",
+          itemId: TurnItemId.make("item:human-1"),
+          limit: 1,
+        });
+        assert.equal(exactHuman.items.length, 1);
+        const exactAssistant = yield* store.getTimelinePage(threadId, {
+          view: "human_messages",
+          itemId: TurnItemId.make("item:assistant-1"),
+          limit: 1,
+        });
+        assert.equal(exactAssistant.items.length, 0);
+        const exactWake = yield* store.getTimelinePage(threadId, {
+          view: "human_messages",
+          itemId: TurnItemId.make("item:wake-1"),
+          limit: 1,
+        });
+        assert.equal(exactWake.items.length, 0);
+
+        // Forked thread exercises the whole-index (inherited + local) human_messages path.
+        const forkId = ThreadId.make("thread:human-messages-fork");
+        const forkRunId = RunId.make("run:human-messages-fork");
+        yield* store.apply({
+          id: EventId.make("event:human-messages-fork-create"),
+          type: "thread.created",
+          threadId: forkId,
+          occurredAt: now,
+          payload: {
+            ...baseThread,
+            id: forkId,
+            lineage: {
+              parentThreadId: threadId,
+              relationshipToParent: "fork",
+              rootThreadId: threadId,
+            },
+            forkedFrom: {
+              type: "run",
+              threadId,
+              runId,
+            },
+          },
+        });
+        const forkMsgId = MessageId.make("msg:fork-human-3");
+        const forkItemId = TurnItemId.make("item:fork-human-3");
+        yield* store.apply({
+          id: EventId.make("event:human-messages-fork-msg"),
+          type: "message.updated",
+          threadId: forkId,
+          runId: forkRunId,
+          occurredAt: now,
+          payload: {
+            id: forkMsgId,
+            threadId: forkId,
+            runId: forkRunId,
+            nodeId: null,
+            role: "user",
+            text: "Third human directive in fork",
+            attachments: [],
+            streaming: false,
+            createdBy: "user",
+            creationSource: "web",
+            createdAt: now,
+            updatedAt: now,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:human-messages-fork-item"),
+          type: "turn-item.updated",
+          threadId: forkId,
+          runId: forkRunId,
+          occurredAt: now,
+          payload: {
+            id: forkItemId,
+            threadId: forkId,
+            runId: forkRunId,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "user_message",
+            createdBy: "user",
+            creationSource: "web",
+            inputIntent: "turn_start",
+            messageId: forkMsgId,
+            text: "Third human directive in fork",
+            attachments: [],
+          },
+        });
+        const forkPage = yield* store.getTimelinePage(forkId, {
+          view: "human_messages",
+          limit: 10,
+        });
+        assert.deepEqual(
+          forkPage.items.map((row) =>
+            row.item.type === "user_message" ? row.item.text : row.item.type,
+          ),
+          [
+            "First real human directive",
+            "Second real human directive",
+            "Third human directive in fork",
+          ],
+        );
+        const forkExactWake = yield* store.getTimelinePage(forkId, {
+          view: "human_messages",
+          itemId: TurnItemId.make("item:wake-1"),
+          limit: 1,
+        });
+        assert.equal(forkExactWake.items.length, 0);
       }),
   );
 });

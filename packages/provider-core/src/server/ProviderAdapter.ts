@@ -604,6 +604,8 @@ export interface ProviderAdapterV2TurnInput {
   readonly appContext?: ReadonlyArray<{ readonly key: string; readonly text: string }>;
   /** Recent human-authored user messages prior to this turn, used for post-compaction recovery. */
   readonly recentHumanMessages?: ReadonlyArray<string>;
+  /** Lazy loader for prior human-authored user messages, run only when a post-compaction recap is needed. */
+  readonly loadRecentHumanMessages?: Effect.Effect<ReadonlyArray<string>>;
 }
 
 export type ProviderAdapterV2ResumeTurnInput = Omit<
