@@ -1,6 +1,11 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
-import { UsageLimitSourceId } from "@t3tools/contracts";
+import {
+  SecretProviderId,
+  SecretReferencePath,
+  UsageLimitSourceId,
+  type SettingsSecretValue,
+} from "@t3tools/contracts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Duration from "effect/Duration";
@@ -15,10 +20,10 @@ import { makeHubModelCatalogs } from "./HubModelCatalogs.ts";
 const HUB = "https://hub.test";
 const OTHER_HUB = "https://other-hub.test";
 
-const hubConfig = (url: string, enabled = true) => ({
+const hubConfig = (url: string, enabled = true, managementKey: SettingsSecretValue = "secret") => ({
   kind: "cliproxy" as const,
   url,
-  managementKey: "secret",
+  managementKey,
   enabled,
 });
 
@@ -252,3 +257,49 @@ it.effect(
     }).pipe(Effect.provide(layer));
   },
 );
+
+it.effect("keeps last-known-good models on a transient secret lookup failure", () => {
+  const secretRef = {
+    provider: SecretProviderId.make("1password"),
+    reference: SecretReferencePath.make("op://vault/hub/management-key"),
+  };
+  let resolvedSecret: string | undefined = "secret-v1";
+  const answers = new Map<string, HubAnswer>([[HUB, { models: ["cliproxyapi/gpt-6.2-sol"] }]]);
+  const { http, reads } = makeHubHttp(answers);
+  const layer = Layer.mergeAll(
+    ServerSettings.layerTest({
+      usageLimitSources: {
+        [sourceId("secret-hub")]: hubConfig(HUB, true, secretRef),
+      },
+    }),
+    Layer.succeed(SecretResolver.SecretResolver, {
+      label: (provider) => Effect.succeed(provider),
+      read: (references) => Effect.succeed(references.map(() => resolvedSecret)),
+      invalidate: () => Effect.void,
+    }),
+    NodeCrypto.layer,
+    Layer.succeed(HttpClient.HttpClient, http),
+    Layer.succeed(HostProcess.Platform, "linux"),
+    Layer.succeed(HostProcess.Architecture, "x64"),
+  );
+  return Effect.gen(function* () {
+    const catalogs = yield* makeHubModelCatalogs;
+    assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/gpt-6.2-sol"]]);
+    assert.equal(reads.length, 1);
+
+    // Secret provider temporarily fails after TTL expires -> LKG survives with 15s retry window.
+    resolvedSecret = undefined;
+    yield* TestClock.adjust(Duration.seconds(60));
+    assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/gpt-6.2-sol"]]);
+    assert.equal(reads.length, 1);
+
+    // Inside 15s retry TTL no extra refresh runs; once secret recovers after 15s, new catalog loads.
+    yield* TestClock.adjust(Duration.seconds(14));
+    assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/gpt-6.2-sol"]]);
+    resolvedSecret = "secret-v1";
+    answers.set(HUB, { models: ["cliproxyapi/recovered"] });
+    yield* TestClock.adjust(Duration.seconds(1));
+    assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/recovered"]]);
+    assert.equal(reads.length, 2);
+  }).pipe(Effect.provide(layer));
+});

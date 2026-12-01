@@ -97,6 +97,7 @@ export type ProviderUsageLimitsUpdate = typeof ProviderUsageLimitsUpdate.Type;
 export const ServerProviderUsageRoute = Schema.Struct({
   driver: ProviderDriverKind,
   origin: TrimmedNonEmptyString,
+  subProvider: Schema.optional(TrimmedNonEmptyString),
 });
 export type ServerProviderUsageRoute = typeof ServerProviderUsageRoute.Type;
 

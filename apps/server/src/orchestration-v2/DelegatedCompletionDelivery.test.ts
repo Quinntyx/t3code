@@ -7535,69 +7535,126 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
   );
 
   it.effect(
-    "startup recovery finds and releases a terminal run with cohortPending and delivery null",
+    "recovers parked cohortPending runs via startup and child recovery, and clears cohortPending when the last pending sibling is acknowledged",
     () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const sink = yield* EventSink.EventSinkV2;
         const now = yield* DateTime.now;
-        const threadId = ThreadId.make("thread:cohort-recovery-null-delivery");
-        const projectId = ProjectId.make("project:cohort-recovery-null-delivery");
-        const runId = RunId.make("run:cohort-recovery-null-delivery");
-        const rootNodeId = NodeId.make("node:cohort-recovery-root");
-        const taskId = NodeId.make("node:cohort-recovery-task");
 
-        yield* seedParentWithTerminalTask({
-          threadId,
-          projectId,
-          runId,
-          rootNodeId,
-          taskId,
-          deliveryState: "pending",
-          parentRunStatus: "completed",
-          now,
-        });
-        const seeded = yield* orchestrator.getThreadProjection(threadId);
-        const parentRun = seeded.runs.find((r) => r.id === runId)!;
-        const task = seeded.subagents.find((t) => t.id === taskId)!;
-        yield* sink.write({
-          events: [
-            {
-              id: EventId.make("event:cohort-recovery:task-policy"),
-              type: "subagent.updated",
+        const seedParkedCohort = (suffix: string) =>
+          Effect.gen(function* () {
+            const threadId = ThreadId.make(`thread:cohort-recovery-${suffix}`);
+            const projectId = ProjectId.make(`project:cohort-recovery-${suffix}`);
+            const runId = RunId.make(`run:cohort-recovery-${suffix}`);
+            const rootNodeId = NodeId.make(`node:cohort-recovery-root-${suffix}`);
+            const taskId = NodeId.make(`node:cohort-recovery-task-${suffix}`);
+            yield* seedParentWithTerminalTask({
               threadId,
+              projectId,
               runId,
-              nodeId: taskId,
-              occurredAt: now,
-              payload: { ...task, wakePolicy: "cohort" },
-            },
-            {
-              id: EventId.make("event:cohort-recovery:parent-cohort-pending"),
-              type: "run.updated",
-              threadId,
-              runId,
-              occurredAt: now,
-              payload: {
-                ...parentRun,
-                delegatedCompletion: {
-                  disposition: "open",
-                  nextGeneration: 1,
-                  delivery: null,
-                  cohortPending: true,
+              rootNodeId,
+              taskId,
+              deliveryState: "pending",
+              parentRunStatus: "completed",
+              now,
+            });
+            const seeded = yield* orchestrator.getThreadProjection(threadId);
+            const parentRun = seeded.runs.find((r) => r.id === runId)!;
+            const task = seeded.subagents.find((t) => t.id === taskId)!;
+            const childThreadId = ThreadId.make(`thread:cohort-recovery-child-${suffix}`);
+            yield* sink.write({
+              events: [
+                {
+                  id: EventId.make(`event:cohort-recovery:${suffix}:child-thread`),
+                  type: "thread.created",
+                  threadId: childThreadId,
+                  occurredAt: now,
+                  payload: {
+                    ...seeded.thread,
+                    id: childThreadId,
+                    createdBy: "agent",
+                    creationSource: "server",
+                    title: `cohort-child-${suffix}`,
+                    activeProviderThreadId: null,
+                    lineage: {
+                      parentThreadId: threadId,
+                      relationshipToParent: "subagent",
+                      rootThreadId: threadId,
+                    },
+                    forkedFrom: { type: "node", nodeId: taskId },
+                  },
                 },
-              },
-            },
-          ],
-        });
+                {
+                  id: EventId.make(`event:cohort-recovery:${suffix}:task-policy`),
+                  type: "subagent.updated",
+                  threadId,
+                  runId,
+                  nodeId: taskId,
+                  occurredAt: now,
+                  payload: { ...task, childThreadId, wakePolicy: "cohort" },
+                },
+                {
+                  id: EventId.make(`event:cohort-recovery:${suffix}:parent-cohort-pending`),
+                  type: "run.updated",
+                  threadId,
+                  runId,
+                  occurredAt: now,
+                  payload: {
+                    ...parentRun,
+                    delegatedCompletion: {
+                      disposition: "open",
+                      nextGeneration: 1,
+                      delivery: null,
+                      cohortPending: true,
+                    },
+                  },
+                },
+              ],
+            });
+            return { threadId, runId, taskId, childThreadId };
+          });
 
+        // 1. Startup recovery finds and releases a terminal run with cohortPending and delivery null.
+        const startup = yield* seedParkedCohort("startup");
         yield* orchestrator.recoverDelegatedTasks;
-        const recovered = yield* orchestrator.getThreadProjection(threadId);
-        const recoveredCohort = recovered.runs.find((r) => r.id === runId)?.delegatedCompletion;
-        assert.deepEqual(recoveredCohort?.delivery?.taskIds, [taskId]);
+        const recovered = yield* orchestrator.getThreadProjection(startup.threadId);
+        const recoveredCohort = recovered.runs.find(
+          (r) => r.id === startup.runId,
+        )?.delegatedCompletion;
+        assert.deepEqual(recoveredCohort?.delivery?.taskIds, [startup.taskId]);
         assert.isUndefined(recoveredCohort?.cohortPending);
         assert.equal(
-          recovered.subagents.find((t) => t.id === taskId)?.completionDelivery?.state,
+          recovered.subagents.find((t) => t.id === startup.taskId)?.completionDelivery?.state,
           "claimed",
+        );
+
+        // 2. Child-triggered recoverDelegatedTask releases a parked cohortPending run too.
+        const childRec = yield* seedParkedCohort("child");
+        yield* orchestrator.recoverDelegatedTask(childRec.childThreadId);
+        const childRecovered = yield* orchestrator.getThreadProjection(childRec.threadId);
+        const childCohort = childRecovered.runs.find(
+          (r) => r.id === childRec.runId,
+        )?.delegatedCompletion;
+        assert.deepEqual(childCohort?.delivery?.taskIds, [childRec.taskId]);
+        assert.isUndefined(childCohort?.cohortPending);
+
+        // 3. Acknowledging the last pending cohort sibling clears cohortPending without leaving it stuck.
+        const acked = yield* seedParkedCohort("ack");
+        yield* orchestrator.dispatch({
+          type: "delegated_task.completion-delivery.acknowledge",
+          commandId: CommandId.make("command:cohort-recovery:ack-last"),
+          parentThreadId: acked.threadId,
+          taskId: acked.taskId,
+          observedByRunId: acked.runId,
+        });
+        const afterAck = yield* orchestrator.getThreadProjection(acked.threadId);
+        assert.equal(
+          afterAck.subagents.find((t) => t.id === acked.taskId)?.completionDelivery?.state,
+          "acknowledged",
+        );
+        assert.isUndefined(
+          afterAck.runs.find((r) => r.id === acked.runId)?.delegatedCompletion?.cohortPending,
         );
       }),
   );

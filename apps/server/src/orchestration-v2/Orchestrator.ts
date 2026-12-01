@@ -2310,6 +2310,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
       for (const parentRunId of parentRunIds) {
+        yield* releasePendingCohortDeliveries(parentThreadId, parentRunId);
         yield* offerDelegatedCompletionDelivery(parentThreadId, parentRunId);
       }
     });
@@ -3943,13 +3944,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     const cohort = parentRun?.delegatedCompletion;
     const delivery = cohort?.delivery;
-    const tryReleaseCohortOnDispose = Effect.fnUntraced(function* () {
-      if (
-        state !== "disposed" ||
-        task.wakePolicy !== "cohort" ||
-        parentRun === undefined ||
-        task.runId === null
-      ) {
+    const reconcileCohortOnResolution = Effect.fnUntraced(function* () {
+      if (task.wakePolicy !== "cohort" || parentRun === undefined || task.runId === null) {
         return undefined;
       }
       const { subagents: cohortSubagents } = yield* loadProjectionForCommand(
@@ -3960,10 +3956,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const projectedSubagents = cohortSubagents.map((candidate) =>
         candidate.id === updatedTask.id ? updatedTask : candidate,
       );
-      if (
-        cohortBlocked(projectedSubagents, parentRun, updatedTask.id) ||
-        pendingCohortSiblings(projectedSubagents, parentRun.id, updatedTask.id).length === 0
-      ) {
+      const remainingPending = pendingCohortSiblings(
+        projectedSubagents,
+        parentRun.id,
+        updatedTask.id,
+      );
+      if (remainingPending.length === 0) {
+        if (cohort?.cohortPending === true && cohort.disposition === "open") {
+          yield* emitEvent({
+            type: "run.updated",
+            threadId: command.parentThreadId,
+            runId: parentRun.id,
+            ...(parentRun.rootNodeId === null ? {} : { nodeId: parentRun.rootNodeId }),
+            providerInstanceId: parentRun.providerInstanceId,
+            occurredAt: now,
+            payload: { ...parentRun, delegatedCompletion: withCohortPending(cohort, false) },
+          });
+          return parentRun.id;
+        }
+        return undefined;
+      }
+      if (state !== "disposed" || cohortBlocked(projectedSubagents, parentRun, updatedTask.id)) {
         return undefined;
       }
       let deliveryMessages: ReadonlyArray<OrchestrationV2ThreadProjection["messages"][number]> = [];
@@ -4024,10 +4037,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       delivery === null ||
       delivery === undefined
     ) {
-      return yield* tryReleaseCohortOnDispose();
+      return yield* reconcileCohortOnResolution();
     }
     if (!delivery.taskIds.includes(task.id)) {
-      return yield* tryReleaseCohortOnDispose();
+      return yield* reconcileCohortOnResolution();
     }
 
     const { messages } = yield* loadProjectionForCommand(command, ["messages"], {
@@ -11233,7 +11246,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.stoppedThere === "stopped" &&
       (command.stopCount ?? 0) !== (task.remoteChild?.stopCount ?? 0)
     )
-      return;
+      return undefined;
     const remoteChild =
       command.stoppedThere === undefined
         ? task.remoteChild
@@ -11244,7 +11257,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (task.result !== null) {
       // A Stop or cancel here that lost the race to the result still owes its stop.
       if (command.stoppedThere === undefined) {
-        return yield* emitRemoteStopOwed(events, command, task, task.remoteChild!);
+        yield* emitRemoteStopOwed(events, command, task, task.remoteChild!);
+        return undefined;
       }
       const owesStop =
         task.status === "cancelled" ||
@@ -11254,7 +11268,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         task.remoteChild?.stoppedThere === true ||
         (owesStop && command.stoppedThere !== "stopped")
       )
-        return;
+        return undefined;
       const now = yield* DateTime.now;
       yield* emit(
         events,
@@ -11268,7 +11282,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: { ...task, remoteChild, updatedAt: now },
       });
-      return;
+      return undefined;
     }
     const now = yield* DateTime.now;
     const { failure: _prevFailure, ...baseTask } = task;
@@ -11345,6 +11359,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         } as OrchestrationV2TurnItem,
       });
     }
+    return plan.parentRun?.id;
   });
 
   /**
@@ -15891,6 +15906,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           };
         }
       }
+      if (
+        taskDelivery.state === "disposed" &&
+        input.updatedTask.wakePolicy === "cohort" &&
+        input.parentRun !== undefined &&
+        cohort?.cohortPending === true &&
+        cohort.disposition === "open" &&
+        pendingCohortSiblings(projectedSubagents, input.parentRun.id, input.updatedTask.id)
+          .length === 0
+      ) {
+        return {
+          task: input.updatedTask,
+          claimedSiblings: [] as ReadonlyArray<OrchestrationV2Subagent>,
+          parentRun: {
+            ...input.parentRun,
+            delegatedCompletion: withCohortPending(cohort, false),
+          },
+          message: undefined,
+          offer: false,
+        };
+      }
       return {
         task: input.updatedTask,
         claimedSiblings: [] as ReadonlyArray<OrchestrationV2Subagent>,
@@ -17476,7 +17511,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* dispatchRemoteDelegatedTaskRequest(command, events);
         break;
       case "delegated_task.remote.complete":
-        yield* dispatchRemoteDelegatedTaskComplete(command, events);
+        updateDelegatedCompletionOnlyRunId = yield* dispatchRemoteDelegatedTaskComplete(
+          command,
+          events,
+        );
         break;
       case "delegated_task.remote.stop":
         yield* dispatchRemoteDelegatedTaskStop(command, events);

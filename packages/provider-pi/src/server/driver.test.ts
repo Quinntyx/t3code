@@ -361,10 +361,15 @@ it.layer(layerTest)("PiDriver ChatGPT limits and usage routes", (it) => {
       yield* instance.snapshot.refresh;
       const snapshot = yield* instance.snapshot.getSnapshot;
       assert.deepEqual(snapshot.usageRoutes, [
-        { driver: ProviderDriverKind.make("codex"), origin: "http://araveia.example:8317" },
+        {
+          driver: ProviderDriverKind.make("codex"),
+          origin: "http://araveia.example:8317",
+          subProvider: "cliproxyapi",
+        },
         {
           driver: ProviderDriverKind.make("claudeAgent"),
           origin: "http://araveia.example:8317",
+          subProvider: "cliproxyapi",
         },
       ]);
       const source = snapshot.usageSources?.[0];

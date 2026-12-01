@@ -13504,6 +13504,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             readonly outcome: "updated";
             readonly summary: string;
           };
+          readonly idleCompaction?: "onReturn" | "beforeCacheExpires";
         }) =>
           Effect.gen(function* () {
             const messageId = MessageId.make(`msg:${input.id}`);
@@ -13528,6 +13529,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
                   ? {}
                   : { delegatedCompletion: input.delegatedCompletion }),
                 ...(input.notification === undefined ? {} : { notification: input.notification }),
+                ...(input.idleCompaction === undefined
+                  ? {}
+                  : { idleCompaction: input.idleCompaction }),
                 createdAt: now,
                 updatedAt: now,
               },
@@ -13627,8 +13631,16 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           text: "Agent-created prompt",
         });
         yield* addMessage({
-          id: "human-2",
+          id: "idle-compact-1",
           ordinal: 6,
+          role: "user",
+          createdBy: "user",
+          text: "/compact",
+          idleCompaction: "onReturn",
+        });
+        yield* addMessage({
+          id: "human-2",
+          ordinal: 7,
           role: "user",
           createdBy: "user",
           text: "Second real human directive",
@@ -13674,6 +13686,12 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           limit: 1,
         });
         assert.equal(exactWake.items.length, 0);
+        const exactIdleCompact = yield* store.getTimelinePage(threadId, {
+          view: "human_messages",
+          itemId: TurnItemId.make("item:idle-compact-1"),
+          limit: 1,
+        });
+        assert.equal(exactIdleCompact.items.length, 0);
 
         // Forked thread exercises the whole-index (inherited + local) human_messages path.
         const forkId = ThreadId.make("thread:human-messages-fork");
@@ -13771,6 +13789,12 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           limit: 1,
         });
         assert.equal(forkExactWake.items.length, 0);
+        const forkExactIdleCompact = yield* store.getTimelinePage(forkId, {
+          view: "human_messages",
+          itemId: TurnItemId.make("item:idle-compact-1"),
+          limit: 1,
+        });
+        assert.equal(forkExactIdleCompact.items.length, 0);
       }),
   );
 });

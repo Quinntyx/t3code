@@ -2934,6 +2934,86 @@ describe("OrchestratorMcpService provider resolution", () => {
               ?.models,
             [{ id: "claude-sonnet-5-5" }],
           );
+
+          // Two same-driver Pi sub-providers routed to different hubs: an outage on
+          // cliproxyapi-backup must not suppress exhaustion on cliproxyapi/gpt-6.2-sol.
+          const subProviderPi: ReadonlyArray<ServerProvider> = [
+            {
+              ...providerSnapshot({
+                instanceId: piInstanceId,
+                driver: ProviderDriverKind.make("pi"),
+              }),
+              models: [model("cliproxyapi/gpt-6.2-sol"), model("cliproxyapi-backup/gpt-6.2-sol")],
+              usageRoutes: [
+                {
+                  driver: ProviderDriverKind.make("codex"),
+                  origin: hubOrigin,
+                  subProvider: "cliproxyapi",
+                },
+                {
+                  driver: ProviderDriverKind.make("codex"),
+                  origin: secondHubOrigin,
+                  subProvider: "cliproxyapi-backup",
+                },
+              ],
+            },
+          ];
+          const subProviderCaps = yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            return yield* service.capabilities(scope, {});
+          }).pipe(
+            Effect.provide(
+              layerOrchestratorService.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    NodeServices.layer,
+                    NodeCrypto.layer,
+                    Layer.mock(ThreadManagementService.ThreadManagementService)({
+                      getThreadRecords: () =>
+                        Effect.succeed(
+                          parentProjection([], {
+                            instanceId: piInstanceId,
+                            model: "cliproxyapi/gpt-6.2-sol",
+                          }),
+                        ),
+                    }),
+                    ServerSettings.layerTest({
+                      providerInstances: {
+                        [piInstanceId]: {
+                          driver: ProviderDriverKind.make("pi"),
+                          enabled: true,
+                        },
+                      },
+                    }),
+                    providerRegistryLayer(subProviderPi),
+                    adapterRegistryLayer([piInstanceId]),
+                    Layer.mock(UsageLimitSources.UsageLimitSources)({
+                      current: Effect.succeed(edgeHubSnapshots),
+                    }),
+                    Layer.mock(ProjectService.ProjectService)({
+                      getById: () => Effect.succeedNone,
+                    }),
+                    Layer.mock(SecretRequests.SecretRequests)({}),
+                    Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+                    Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+                  ),
+                ),
+              ),
+            ),
+          );
+          assert.deepEqual(
+            subProviderCaps.providers.find(
+              (provider) => provider.providerInstanceId === piInstanceId,
+            )?.models,
+            [
+              {
+                id: "cliproxyapi/gpt-6.2-sol",
+                quotaExhausted: true,
+                quotaResetsAt: "2026-08-04T14:00:00.000Z",
+              },
+              { id: "cliproxyapi-backup/gpt-6.2-sol" },
+            ],
+          );
         }),
     );
 

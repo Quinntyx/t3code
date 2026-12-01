@@ -7,9 +7,9 @@ import * as Effect from "effect/Effect";
 import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 
+import { requireSettingsSecret } from "../secrets/settingsSecretValue.ts";
 import * as Settings from "../serverSettings.ts";
 import { makeCliproxyApi } from "./cliproxyApi.ts";
-import { readSourceManagementKey } from "./UsageLimitSources.ts";
 
 // Pi launches wait on this read. A hub that answered is trusted for a minute, while a failed
 // refresh keeps the last known good catalog and retries on a short window instead of reading as
@@ -50,9 +50,9 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
   const permit = yield* Semaphore.make(1);
 
   const readCatalog = (config: UsageLimitSourceConfig): Effect.Effect<CatalogReadResult> =>
-    readSourceManagementKey(secrets, config).pipe(
+    requireSettingsSecret(secrets, config.managementKey).pipe(
       Effect.flatMap((managementKey): Effect.Effect<CatalogReadResult, unknown> =>
-        managementKey.length === 0
+        managementKey.trim().length === 0
           ? Effect.succeed({ _tag: "Cleared" })
           : api
               .readModels({ url: config.url, managementKey })

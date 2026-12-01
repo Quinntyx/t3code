@@ -1527,6 +1527,14 @@ export function resolveInstanceHubRoutes(
   const matchAllPiHubRoutes = isPiHubModel && driver === provider.driver;
   for (const route of provider.usageRoutes ?? []) {
     if (model != null && !matchAllPiHubRoutes && route.driver !== driver) continue;
+    if (
+      provider.driver === "pi" &&
+      modelProvider !== undefined &&
+      route.subProvider !== undefined &&
+      route.subProvider !== modelProvider
+    ) {
+      continue;
+    }
     addOriginDriver(route.origin, route.driver);
   }
   if (driversByOrigin.size === 0) {

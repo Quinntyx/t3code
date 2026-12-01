@@ -8448,6 +8448,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 AND (
                   json_extract(msg.payload_json, '$.delegatedCompletion') IS NOT NULL
                   OR json_extract(msg.payload_json, '$.notification') IS NOT NULL
+                  OR json_extract(msg.payload_json, '$.idleCompaction') IS NOT NULL
                 )
             )`;
       if (options.itemId !== undefined) {
@@ -8607,6 +8608,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND (
               json_extract(msg.payload_json, '$.delegatedCompletion') IS NOT NULL
               OR json_extract(msg.payload_json, '$.notification') IS NOT NULL
+              OR json_extract(msg.payload_json, '$.idleCompaction') IS NOT NULL
             )`).map((row) => `${row.thread_id}:${row.message_id}`),
                     );
               const isHumanMessageRow = (row: (typeof index.visible)[number]) =>

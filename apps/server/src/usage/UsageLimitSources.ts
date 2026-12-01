@@ -105,7 +105,7 @@ function missingManagementKey(config: UsageLimitSourceConfig): string {
     : "Could not read the management key from its secret provider.";
 }
 
-export const readSourceManagementKey = Effect.fn("UsageLimitSources.readManagementKey")(function* (
+const readSourceManagementKey = Effect.fn("UsageLimitSources.readManagementKey")(function* (
   secrets: SecretResolver.SecretResolver["Service"],
   config: UsageLimitSourceConfig,
 ) {

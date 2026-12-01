@@ -148,10 +148,10 @@ function parseDiscoveredModels(
     const baseUrl = recordString(model, "baseUrl");
     if (usageDriver && baseUrl) {
       const origin = usageOrigin(baseUrl);
-      const key = origin ? `${usageDriver}:${origin}` : null;
+      const key = origin ? `${usageDriver}:${provider}:${origin}` : null;
       if (origin && key && !routeKeys.has(key)) {
         routeKeys.add(key);
-        usageRoutes.push({ driver: usageDriver, origin });
+        usageRoutes.push({ driver: usageDriver, origin, subProvider: provider });
       }
     }
     const slug = `${provider}/${id}`;
