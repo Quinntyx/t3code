@@ -168,6 +168,17 @@ const runDelegation = (input: {
             armed = false;
             return Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }));
           },
+          getRunTerminalDelegation: (threadId, runId) => {
+            if (
+              !armed ||
+              !input.failChildRunMessage ||
+              !IdAllocator.isDelegatedTaskThread(threadId)
+            ) {
+              return store.getRunTerminalDelegation(threadId, runId);
+            }
+            armed = false;
+            return Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }));
+          },
         }),
       },
     );

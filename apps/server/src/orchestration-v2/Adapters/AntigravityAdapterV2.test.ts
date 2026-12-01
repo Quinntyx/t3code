@@ -2717,6 +2717,25 @@ describe("AntigravityAdapterV2 silent compaction", () => {
             database.close();
           }
         };
+        const writeCheckpointAndTransient404 = () => {
+          const database = new NodeSqlite.DatabaseSync(
+            path.join(conversations, `${nativeSessionId}.db`),
+          );
+          try {
+            const insert = database.prepare(
+              "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)",
+            );
+            insert.run(6, 23, Buffer.alloc(0));
+            insert.run(7, 15, Buffer.from("Partial planner reply"));
+            insert.run(
+              8,
+              17,
+              Buffer.from("Error 404, Message: Transient edge not found., Status: NOT_FOUND"),
+            );
+          } finally {
+            database.close();
+          }
+        };
         const adapter = yield* makeAntigravityAdapterV2({
           instanceId,
           selfInvocation: yield* resolveSelfInvocation(),
@@ -2731,6 +2750,7 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                 cwd: input.cwd,
                 env: {
                   T3_ACP_ANTIGRAVITY: "1",
+                  T3_ACP_AGENT_VERSION: "1.5.0",
                   T3_ACP_AVAILABLE_COMMANDS: "compact",
                   T3_ACP_REQUEST_LOG_PATH: requestLog,
                 },
@@ -2747,6 +2767,7 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                     if (promptsSeen === 4) writeCheckpointAndError();
                     if (promptsSeen === 5) writeErrorOnly();
                     if (promptsSeen === 7) writeExplicitCompactCheckpoint();
+                    if (promptsSeen === 8) writeCheckpointAndTransient404();
                     return runtime.prompt(...args);
                   }),
               })),
@@ -2932,6 +2953,22 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         );
         assert.lengthOf(seventhCompactions, 1);
 
+        // Turn 8 compacts silently AND hits a transient 404 that auto-retries via steerWithPrompt
+        // ("continue"). The automatic retry prompt (prompt 9) must receive instructions + recap.
+        const eighth = yield* runTurn({
+          ordinal: 8,
+          text: "Do the final check.",
+          recentHumanMessages: [
+            "Fix the flaky adapter test.",
+            "Continue after second quota reset.",
+          ],
+        });
+        const eighthTerminal = eighth.find((event) => event.type === "turn.terminal");
+        assert.equal(
+          eighthTerminal?.type === "turn.terminal" ? eighthTerminal.status : undefined,
+          "completed",
+        );
+
         const prompts = (yield* fileSystem.readFileString(requestLog))
           .trim()
           .split("\n")
@@ -2948,10 +2985,11 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                 )
                 .join("\n")
             : "";
-        assert.lengthOf(prompts, 7);
+        assert.lengthOf(prompts, 9);
         const secondPrompt = promptText(prompts[1]);
         assert.include(secondPrompt, "<t3_code_instructions>");
         assert.include(secondPrompt, "<recent_human_messages>");
+        assert.notInclude(secondPrompt, "t3_thread_read");
         assert.include(secondPrompt, "1. Fix the flaky adapter test.");
         assert.include(secondPrompt, "2. Also check the mobile build.");
         assert.include(secondPrompt, "Now run the whole suite.");
@@ -2970,6 +3008,12 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         assert.include(sixthPrompt, "1. Fix the flaky adapter test.");
         assert.include(sixthPrompt, "2. Now run the whole suite.");
         assert.include(sixthPrompt, "Continue after second quota reset.");
+        const autoRetryPrompt = promptText(prompts[8]);
+        assert.include(autoRetryPrompt, "<t3_code_instructions>");
+        assert.include(autoRetryPrompt, "<recent_human_messages>");
+        assert.include(autoRetryPrompt, "1. Fix the flaky adapter test.");
+        assert.include(autoRetryPrompt, "2. Continue after second quota reset.");
+        assert.include(autoRetryPrompt, "continue");
       }).pipe(Effect.provide(layerSession)),
   );
 });

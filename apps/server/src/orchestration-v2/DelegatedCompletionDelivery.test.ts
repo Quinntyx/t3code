@@ -7504,16 +7504,22 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
         assert.isNull(parentBeforeEnd.delegatedCompletion?.delivery ?? null);
         assert.isTrue(parentBeforeEnd.delegatedCompletion?.cohortPending);
 
-        // Parent run completes via a stripped run.updated (matching CheckpointCaptureService and
-        // RunExecutionService, which omit delegatedCompletion) -> held cohort child is still
-        // automatically claimed and cohortPending clears.
+        // Parent run completes via a stripped run.updated with a checkpointId (matching
+        // CheckpointCaptureService, which omits delegatedCompletion) -> held cohort child is still
+        // automatically claimed, cohortPending clears, and checkpointId is preserved.
         const beforeParentEnd = yield* sink.latestSequence();
+        const checkpointId = CheckpointId.make("checkpoint:cohort-live-parent");
         const { delegatedCompletion: _omitted, ...parentWithoutCohort } = parentBeforeEnd;
         yield* sink.write({
           events: [
             {
               ...runEvent({ threadId, runId, ordinal: 1, status: "completed", now }),
-              payload: { ...parentWithoutCohort, status: "completed", completedAt: now },
+              payload: {
+                ...parentWithoutCohort,
+                status: "completed",
+                completedAt: now,
+                checkpointId,
+              },
             },
           ],
         });
@@ -7528,9 +7534,11 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
           Stream.runDrain,
         );
         const final = yield* orchestrator.getThreadProjection(threadId);
-        const finalCohort = final.runs.find((r) => r.id === runId)?.delegatedCompletion;
+        const finalParent = final.runs.find((r) => r.id === runId);
+        const finalCohort = finalParent?.delegatedCompletion;
         assert.deepEqual(finalCohort?.delivery?.taskIds, [taskId]);
         assert.isUndefined(finalCohort?.cohortPending);
+        assert.equal(finalParent?.checkpointId, checkpointId);
       }),
   );
 

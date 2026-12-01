@@ -974,9 +974,12 @@ function isCompactCommand(message: ProviderAdapter.ProviderAdapterV2TurnMessage)
  * A compacted history loses T3's notes, and a summary can drop the user's own latest words.
  * Restate them so the agent works from the thread rather than from the summary alone.
  */
-function recentHumanMessagesRecap(messages: ReadonlyArray<string>): string {
+function recentHumanMessagesRecap(messages: ReadonlyArray<string>, hasT3Mcp: boolean): string {
   const lines = messages.map((message, index) => `${index + 1}. ${message.trim()}`);
-  return `<recent_human_messages>\nThis session recently compacted. Most recent human messages in this thread (call t3_thread_read with view="human_messages" and no threadId for full history):\n${lines.join("\n")}\n</recent_human_messages>`;
+  const header = hasT3Mcp
+    ? 'This session recently compacted. Most recent human messages in this thread (call t3_thread_read with view="human_messages" and no threadId for full history):'
+    : "This session recently compacted. Most recent human messages in this thread:";
+  return `<recent_human_messages>\n${header}\n${lines.join("\n")}\n</recent_human_messages>`;
 }
 
 function negotiatedCapabilities(
@@ -9186,7 +9189,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const recap =
             recentHumanMessages.length === 0
               ? undefined
-              : recentHumanMessagesRecap(recentHumanMessages);
+              : recentHumanMessagesRecap(recentHumanMessages, instructionState.hasT3Mcp);
           const text = t3AcpPromptWithInstructions({
             prompt: recap === undefined ? messageText : `${recap}\n\n${messageText}`,
             state: instructionState,
@@ -9969,6 +9972,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     ).pipe(Effect.forkIn(sessionScope));
                   }
                   const releasedForSteer = context.foregroundIdle;
+                  // If the session compacted before this steer or retry prompt, share the root
+                  // prompt builder so <t3_code_instructions> and <recent_human_messages> ride on
+                  // this prompt and clear the compaction marker only if it succeeds.
+                  const steerPromptParts = (yield* Ref.get(compactionMarkers)).has(
+                    context.nativeThreadId,
+                  )
+                    ? yield* resolvePromptParts(
+                        { ...context.input, message: turnInput.message },
+                        context.nativeThreadId,
+                      )
+                    : null;
+                  const steerPrompt =
+                    steerPromptParts !== null
+                      ? steerPromptParts.prompt
+                      : [{ type: "text" as const, text }, ...attachmentBlocks];
                   yield* followPrompt(
                     context,
                     (superseded) =>
@@ -9976,7 +9994,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         context,
                         () =>
                           runtime.prompt(
-                            { prompt: [{ type: "text", text }, ...attachmentBlocks] },
+                            { prompt: steerPrompt },
                             { dispatched, released: releasedForSteer },
                           ),
                         superseded,
@@ -9984,7 +10002,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     {
                       generation,
                       checkPromptOutcome,
-                      promptParts: null,
+                      promptParts: steerPromptParts,
                       compactSession: undefined,
                     },
                   ).pipe(Effect.forkIn(sessionScope));

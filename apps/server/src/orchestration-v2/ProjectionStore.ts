@@ -949,6 +949,16 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     runId: RunId,
   ) => Effect.Effect<OrchestrationV2ConversationMessage | undefined, ProjectionStoreV2Error>;
+  readonly getRunTerminalDelegation: (
+    threadId: ThreadId,
+    runId: RunId,
+  ) => Effect.Effect<
+    {
+      readonly message: OrchestrationV2ConversationMessage | undefined;
+      readonly cohortPending: boolean;
+    },
+    ProjectionStoreV2Error
+  >;
   readonly getRun: (
     threadId: ThreadId,
     runId: RunId,
@@ -7033,6 +7043,41 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    const getRunTerminalDelegation: ProjectionStoreV2Shape["getRunTerminalDelegation"] = (
+      threadId,
+      runId,
+    ) =>
+      sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* requireThread(threadId);
+            const rows = yield* sql<{
+              readonly message_json: string | null;
+              readonly cohort_pending: number;
+            }>`
+          SELECT
+            message.payload_json AS message_json,
+            CASE WHEN json_valid(run.payload_json)
+              AND json_extract(run.payload_json, '$.delegatedCompletion.cohortPending') = 1
+              AND json_extract(run.payload_json, '$.delegatedCompletion.disposition') = 'open'
+              THEN 1 ELSE 0 END AS cohort_pending
+          FROM orchestration_v2_projection_runs AS run
+          LEFT JOIN orchestration_v2_projection_messages AS message
+            ON message.thread_id = run.thread_id
+           AND message.message_id = json_extract(run.payload_json, '$.userMessageId')
+          WHERE run.thread_id = ${threadId} AND run.run_id = ${runId}`;
+            const row = rows[0];
+            return {
+              message:
+                row?.message_json == null
+                  ? undefined
+                  : yield* decodeMessagePayload(row.message_json),
+              cohortPending: row?.cohort_pending === 1,
+            };
+          }),
+        )
+        .pipe(Effect.mapError(controlReadError(threadId)));
+
     const getDelegatedChildControls: ProjectionStoreV2Shape["getDelegatedChildControls"] = (
       threadId,
       { taskIds, windowSize },
@@ -10677,6 +10722,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getCheckpointCaptureContext: readOnReader(getCheckpointCaptureContext),
       getCheckpointRollbackContext: readOnReader(getCheckpointRollbackContext),
       getRunMessage: readOnReader(getRunMessage),
+      getRunTerminalDelegation: readOnReader(getRunTerminalDelegation),
       getDelegatedChildControls: readOnReader(getDelegatedChildControls),
       getRun: readOnReader(getRun),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
