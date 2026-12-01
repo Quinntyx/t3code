@@ -16804,13 +16804,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const pendingTaskIds = pendingTasks
       .filter((task) => !cohortIsBlocked || task.wakePolicy !== "cohort")
       .map((task) => task.id);
-    const stillHasPendingCohort =
-      cohortIsBlocked && pendingTasks.some((task) => task.wakePolicy === "cohort");
-    const canReserveFollowUp =
+    const canContinueCohort =
       cohort.disposition === "open" &&
       projection.thread.archivedAt === null &&
-      projection.thread.deletedAt === null &&
-      pendingTaskIds.length > 0;
+      projection.thread.deletedAt === null;
+    const stillHasPendingCohort =
+      canContinueCohort &&
+      cohortIsBlocked &&
+      pendingTasks.some((task) => task.wakePolicy === "cohort");
+    const canReserveFollowUp = canContinueCohort && pendingTaskIds.length > 0;
     const nextDelivery = canReserveFollowUp
       ? {
           generation: cohort.nextGeneration,

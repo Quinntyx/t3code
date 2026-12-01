@@ -3149,6 +3149,97 @@ describe("AntigravityAdapterV2 silent compaction", () => {
           recentHumanMessages: ["Reject after checkpoint."],
         });
 
+        // Simulate idle session release / server restart: open a fresh session on the same native
+        // session with loadPendingCompaction returning true -> first prompt gets the recap and
+        // clears it so the following prompt does not re-inject.
+        let pendingChecks = 0;
+        const reopened = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-antigravity-reopened"),
+          modelSelection,
+          runtimePolicy,
+          initialNativeThreadId: nativeSessionId,
+        });
+        const runReopenedTurn = (input: {
+          readonly ordinal: number;
+          readonly text: string;
+          readonly pendingCompaction: boolean;
+          readonly recentHumanMessages: ReadonlyArray<string>;
+        }) =>
+          Effect.gen(function* () {
+            const now = yield* DateTime.now;
+            const suffix = `antigravity-reopened-${input.ordinal}`;
+            yield* reopened.startTurn({
+              appThread: {
+                createdBy: "user",
+                creationSource: "web",
+                id: threadId,
+                projectId: ProjectId.make("project-antigravity-silent"),
+                title: "Antigravity silent compaction",
+                providerInstanceId: instanceId,
+                modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+                activeProviderThreadId: providerThread.id,
+                lineage: {
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                  rootThreadId: threadId,
+                },
+                forkedFrom: null,
+                createdAt: now,
+                updatedAt: now,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                lastVisitedAt: null,
+                deletedAt: null,
+              },
+              threadId,
+              runId: RunId.make(`run-${suffix}`),
+              runOrdinal: input.ordinal,
+              providerTurnOrdinal: input.ordinal,
+              attemptId: RunAttemptId.make(`attempt-${suffix}`),
+              rootNodeId: NodeId.make(`node-${suffix}`),
+              providerThread,
+              nativeThreadHasTurns: true,
+              message: {
+                createdBy: "user",
+                creationSource: "web",
+                messageId: MessageId.make(`message-${suffix}`),
+                text: input.text,
+                attachments: [],
+              },
+              loadPendingCompaction: Effect.sync(() => {
+                pendingChecks += 1;
+                return input.pendingCompaction;
+              }),
+              loadRecentHumanMessages: Effect.succeed(input.recentHumanMessages),
+              modelSelection,
+              runtimePolicy,
+            });
+            return yield* reopened.events.pipe(
+              Stream.takeUntil((event) => event.type === "turn.terminal"),
+              Stream.runCollect,
+            );
+          });
+        yield* runReopenedTurn({
+          ordinal: 13,
+          text: "Continue after idle teardown.",
+          pendingCompaction: true,
+          recentHumanMessages: ["Recover after rejected checkpoint."],
+        });
+        yield* runReopenedTurn({
+          ordinal: 14,
+          text: "Second turn after reopen.",
+          pendingCompaction: true,
+          recentHumanMessages: ["Should not re-inject on warm session."],
+        });
+        // Warm turn 14 skips loadPendingCompaction because turn 13 already established session state.
+        assert.equal(pendingChecks, 1);
+
         const prompts = (yield* fileSystem.readFileString(requestLog))
           .trim()
           .split("\n")
@@ -3165,7 +3256,7 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                 )
                 .join("\n")
             : "";
-        assert.lengthOf(prompts, 13);
+        assert.lengthOf(prompts, 15);
         const secondPrompt = promptText(prompts[1]);
         assert.include(secondPrompt, "<t3_code_instructions>");
         assert.include(secondPrompt, "<recent_human_messages>");
@@ -3212,6 +3303,15 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         assert.include(postRejectPrompt, "<recent_human_messages>");
         assert.include(postRejectPrompt, "1. Reject after checkpoint.");
         assert.include(postRejectPrompt, "Recover after rejected checkpoint.");
+        const reopenedFirstPrompt = promptText(prompts[13]);
+        assert.include(reopenedFirstPrompt, "<t3_code_instructions>");
+        assert.include(reopenedFirstPrompt, "<recent_human_messages>");
+        assert.include(reopenedFirstPrompt, "1. Recover after rejected checkpoint.");
+        assert.include(reopenedFirstPrompt, "Continue after idle teardown.");
+        const reopenedSecondPrompt = promptText(prompts[14]);
+        assert.notInclude(reopenedSecondPrompt, "<t3_code_instructions>");
+        assert.notInclude(reopenedSecondPrompt, "<recent_human_messages>");
+        assert.equal(reopenedSecondPrompt, "Second turn after reopen.");
       }).pipe(Effect.provide(layerSession)),
   );
 });

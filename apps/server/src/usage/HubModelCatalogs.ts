@@ -19,6 +19,7 @@ const RETRY_TTL_MS = Duration.toMillis(Duration.seconds(15));
 const READ_TIMEOUT = Duration.seconds(4);
 
 interface CachedCatalog {
+  readonly url: string;
   readonly models: ReadonlyArray<string>;
   readonly credentialFingerprint: string;
   readonly expiresAtMs: number;
@@ -27,14 +28,23 @@ interface CachedCatalog {
 const credentialFingerprint = (config: UsageLimitSourceConfig): string =>
   JSON.stringify(config.managementKey);
 
+const sourceKey = (config: UsageLimitSourceConfig): string =>
+  `${config.url}\0${credentialFingerprint(config)}`;
+
 const catalogsFor = (
   entries: ReadonlyMap<string, CachedCatalog>,
-  urls: ReadonlyArray<string>,
-): ReadonlyArray<HubModelCatalog> =>
-  urls.flatMap((url) => {
-    const entry = entries.get(url);
-    return entry === undefined || entry.models.length === 0 ? [] : [{ url, models: entry.models }];
-  });
+  keys: ReadonlyArray<string>,
+): ReadonlyArray<HubModelCatalog> => {
+  const byUrl = new Map<string, Set<string>>();
+  for (const key of keys) {
+    const entry = entries.get(key);
+    if (entry === undefined || entry.models.length === 0) continue;
+    const models = byUrl.get(entry.url) ?? new Set<string>();
+    for (const model of entry.models) models.add(model);
+    byUrl.set(entry.url, models);
+  }
+  return [...byUrl.entries()].map(([url, models]) => ({ url, models: [...models] }));
+};
 
 type CatalogReadResult =
   | { readonly _tag: "Loaded"; readonly models: ReadonlyArray<string> }
@@ -66,16 +76,18 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
       ),
     );
 
+  // Deduplicate identical (url, credentials) pairs while keeping distinct keys at the same URL
+  // independent so a stale first entry never masks a working second entry.
   const uniqueEnabledSources = (
     settings: ServerSettings,
-  ): ReadonlyArray<UsageLimitSourceConfig> => {
-    const byUrl = new Map<string, UsageLimitSourceConfig>();
+  ): ReadonlyArray<readonly [string, UsageLimitSourceConfig]> => {
+    const byKey = new Map<string, UsageLimitSourceConfig>();
     for (const config of Object.values(settings.usageLimitSources)) {
-      if (config.enabled && !byUrl.has(config.url)) {
-        byUrl.set(config.url, config);
-      }
+      if (!config.enabled) continue;
+      const key = sourceKey(config);
+      if (!byKey.has(key)) byKey.set(key, config);
     }
-    return [...byUrl.values()];
+    return [...byKey.entries()];
   };
 
   const read = Effect.fn("HubModelCatalogs.read")(function* () {
@@ -87,13 +99,12 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
     const startedAt = yield* Clock.currentTimeMillis;
     const entries = yield* Effect.forEach(
       sources,
-      (config) =>
+      ([key, config]) =>
         Effect.gen(function* () {
           const fingerprint = credentialFingerprint(config);
-          const entry = previous.get(config.url);
-          const sameCredential = entry !== undefined && entry.credentialFingerprint === fingerprint;
-          if (sameCredential && startedAt < entry.expiresAtMs) {
-            return [config.url, entry] as const;
+          const entry = previous.get(key);
+          if (entry !== undefined && startedAt < entry.expiresAtMs) {
+            return [key, entry] as const;
           }
           const result = yield* readCatalog(config);
           const finishedAt = yield* Clock.currentTimeMillis;
@@ -102,8 +113,9 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
               return undefined;
             case "Loaded":
               return [
-                config.url,
+                key,
                 {
+                  url: config.url,
                   models: result.models,
                   credentialFingerprint: fingerprint,
                   expiresAtMs: finishedAt + CATALOG_TTL_MS,
@@ -111,9 +123,10 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
               ] as const;
             case "Failed":
               return [
-                config.url,
+                key,
                 {
-                  models: sameCredential ? entry.models : [],
+                  models: entry !== undefined ? entry.models : [],
+                  url: config.url,
                   credentialFingerprint: fingerprint,
                   expiresAtMs: finishedAt + RETRY_TTL_MS,
                 },
@@ -127,19 +140,16 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
     const latestSettings = yield* settingsService.getSettings.pipe(
       Effect.orElseSucceed(() => settings),
     );
-    const latestSources = uniqueEnabledSources(latestSettings);
-    const activeUrls = latestSources.map((config) => config.url);
-    const latestFingerprints = new Map(
-      latestSources.map((config) => [config.url, credentialFingerprint(config)]),
-    );
+    const latestKeys = uniqueEnabledSources(latestSettings).map(([key]) => key);
+    const latestKeySet = new Set(latestKeys);
     const next = new Map<string, CachedCatalog>();
     for (const pair of entries) {
-      if (pair !== undefined && latestFingerprints.get(pair[0]) === pair[1].credentialFingerprint) {
+      if (pair !== undefined && latestKeySet.has(pair[0])) {
         next.set(pair[0], pair[1]);
       }
     }
     yield* Ref.set(cache, next);
-    return catalogsFor(next, activeUrls);
+    return catalogsFor(next, latestKeys);
   });
 
   return permit.withPermits(1)(read());

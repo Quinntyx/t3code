@@ -767,6 +767,32 @@ export function idleCompactionOf(
     : undefined;
 }
 
+/**
+ * True when a user-role message carries verified human authorship: live run-owned prompts with
+ * `createdBy: "user"` (excluding wakes, notifications, and idle compactions), plus imported
+ * run-less history explicitly stamped `humanAuthored: true`.
+ */
+export function isVerifiedHumanMessage(
+  message: Pick<
+    OrchestrationV2ConversationMessage,
+    | "createdBy"
+    | "runId"
+    | "humanAuthored"
+    | "delegatedCompletion"
+    | "notification"
+    | "idleCompaction"
+  > & { readonly role?: OrchestrationV2ConversationMessage["role"] },
+): boolean {
+  return (
+    (message.role === undefined || message.role === "user") &&
+    message.createdBy === "user" &&
+    message.delegatedCompletion === undefined &&
+    message.notification === undefined &&
+    message.idleCompaction === undefined &&
+    (message.runId !== null || message.humanAuthored === true)
+  );
+}
+
 export const OrchestrationV2RunStatus = Schema.Literals([
   "preparing",
   "queued",

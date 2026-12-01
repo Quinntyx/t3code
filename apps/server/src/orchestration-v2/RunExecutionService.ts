@@ -675,6 +675,8 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly recentHumanMessages?: ReadonlyArray<string>;
   /** Lazy loader for prior human messages, run only when a post-compaction recap is needed. */
   readonly loadRecentHumanMessages?: Effect.Effect<ReadonlyArray<string>>;
+  /** Lazy check for an unacknowledged compaction on this provider thread after cold session reopen. */
+  readonly loadPendingCompaction?: Effect.Effect<boolean>;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
 }
@@ -2247,6 +2249,9 @@ export const layer: Layer.Layer<
           ...(input.loadRecentHumanMessages === undefined
             ? {}
             : { loadRecentHumanMessages: input.loadRecentHumanMessages }),
+          ...(input.loadPendingCompaction === undefined
+            ? {}
+            : { loadPendingCompaction: input.loadPendingCompaction }),
         };
         // Check after the context read: ingestion can settle the run while
         // it awaits. A failed ownership read fails the start below.

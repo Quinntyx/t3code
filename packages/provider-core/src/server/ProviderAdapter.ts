@@ -606,6 +606,8 @@ export interface ProviderAdapterV2TurnInput {
   readonly recentHumanMessages?: ReadonlyArray<string>;
   /** Lazy loader for prior human-authored user messages, run only when a post-compaction recap is needed. */
   readonly loadRecentHumanMessages?: Effect.Effect<ReadonlyArray<string>>;
+  /** Lazy check for an unacknowledged compaction on this provider thread after cold session reopen. */
+  readonly loadPendingCompaction?: Effect.Effect<boolean>;
 }
 
 export type ProviderAdapterV2ResumeTurnInput = Omit<

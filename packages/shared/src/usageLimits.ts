@@ -1640,13 +1640,11 @@ export function hubRoutes(
   driver: ServerProvider["driver"],
   model: string | null,
 ): (account: UsageLimitSourceAccount) => boolean {
-  const full = model?.replace(/\[1m\]$/i, "");
   const candidates = hubModelSlugCandidates(model);
-  const lists = (id: string) =>
-    sources.some((source) => source.accounts.some((account) => account.models?.includes(id)));
-  const slug = candidates.find(lists) ?? full;
+  // Match any canonical spelling (e.g. "gpt-5.2" or "gpt-5.2(high)") per account so one hub's
+  // base listing never hides another hub or account listing the exact requested slug.
   const listed = (account: UsageLimitSourceAccount) =>
-    slug !== undefined && account.models?.includes(slug) === true;
+    candidates.some((candidate) => account.models?.includes(candidate) === true);
   const serving = new Set(
     sources.flatMap((source) => source.accounts.filter(listed).map((account) => account.driver)),
   );

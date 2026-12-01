@@ -175,6 +175,9 @@ it.effect(
         const origin = new URL(request.url).origin;
         reads.push(origin);
         if (onRead !== undefined) yield* onRead();
+        if (request.headers["authorization"] === "Bearer stale-key") {
+          return HttpClientResponse.fromWeb(request, Response.json({}, { status: 401 }));
+        }
         const answer = answers.get(origin);
         return answer === undefined || answer === "failing"
           ? HttpClientResponse.fromWeb(request, Response.json({}, { status: 503 }))
@@ -254,6 +257,21 @@ it.effect(
           })
           .pipe(Effect.asVoid, Effect.orDie);
       assert.deepEqual(yield* catalogs, []);
+      onRead = undefined;
+
+      // A stale first source at a URL must not mask a working second source at the same URL.
+      yield* settings.updateSettings({
+        usageLimitSources: {
+          [sourceId("primary")]: { ...hubConfig(HUB), managementKey: "stale-key" },
+          [sourceId("working")]: { ...hubConfig(HUB), managementKey: "good-key" },
+        },
+      });
+      answers.set(HUB, { models: ["cliproxyapi/from-working-key"] });
+      const prevReads = reads.length;
+      const dualResult = yield* catalogs;
+      assert.deepEqual(dualResult, [{ url: HUB, models: ["cliproxyapi/from-working-key"] }]);
+      // Distinct credentials at the same URL are both tried (neither masks the other).
+      assert.equal(reads.length - prevReads, 2);
     }).pipe(Effect.provide(layer));
   },
 );

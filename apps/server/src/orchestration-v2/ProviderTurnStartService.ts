@@ -6,6 +6,7 @@ import {
   CommandId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   idleCompactionOf,
+  isVerifiedHumanMessage,
   latestProviderTurnForAttempt,
   withMessageSenderNote,
   type OrchestrationV2DomainEvent,
@@ -296,11 +297,7 @@ function recentHumanMessagesBefore(
     prior
       .filter(
         (candidate) =>
-          candidate.role === "user" &&
-          candidate.createdBy === "user" &&
-          candidate.delegatedCompletion === undefined &&
-          candidate.notification === undefined &&
-          idleCompactionOf(candidate) === undefined,
+          isVerifiedHumanMessage(candidate) && idleCompactionOf(candidate) === undefined,
       )
       .map((candidate) => candidate.text),
   );
@@ -2329,6 +2326,55 @@ export const layer: Layer.Layer<
           Effect.succeed(recentHumanMessagesBefore(projection.messages, message.id)),
         ),
       );
+      const loadPendingCompaction: Effect.Effect<boolean> = Effect.suspend(() =>
+        projectionStore
+          .getThreadRecords(projection.thread.id, ["turnItems"], {
+            turnItemTypes: ["compaction"],
+          })
+          .pipe(
+            Effect.map(({ turnItems }) => {
+              const runById = new Map(
+                projection.runs.map((candidate) => [candidate.id, candidate]),
+              );
+              const slashMessageIds = new Set(
+                projection.messages
+                  .filter(
+                    (candidate) => candidate.role === "user" && isSlashCommandMessage(candidate),
+                  )
+                  .map((candidate) => candidate.id),
+              );
+              let latestCompactionRunOrdinal: number | null = null;
+              for (const item of turnItems) {
+                if (
+                  item.type !== "compaction" ||
+                  item.status !== "completed" ||
+                  item.providerThreadId !== providerThread.id ||
+                  item.runId === null
+                ) {
+                  continue;
+                }
+                const itemRun = runById.get(item.runId);
+                if (itemRun === undefined || itemRun.ordinal >= run.ordinal) continue;
+                if (
+                  latestCompactionRunOrdinal === null ||
+                  itemRun.ordinal > latestCompactionRunOrdinal
+                ) {
+                  latestCompactionRunOrdinal = itemRun.ordinal;
+                }
+              }
+              if (latestCompactionRunOrdinal === null) return false;
+              return !projection.runs.some(
+                (candidate) =>
+                  candidate.providerThreadId === providerThread.id &&
+                  candidate.ordinal > latestCompactionRunOrdinal &&
+                  candidate.ordinal < run.ordinal &&
+                  candidate.status === "completed" &&
+                  !slashMessageIds.has(candidate.userMessageId),
+              );
+            }),
+            Effect.catchCause(() => Effect.succeed(false)),
+          ),
+      );
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
@@ -2356,6 +2402,7 @@ export const layer: Layer.Layer<
               .map((turn) => turn.ordinal),
           ) + 1,
         loadRecentHumanMessages,
+        loadPendingCompaction,
         resume: manualResume && unsentResumeMessage === undefined,
         nativeThreadHasTurns:
           nativeInputRunIds.size > 0 ||

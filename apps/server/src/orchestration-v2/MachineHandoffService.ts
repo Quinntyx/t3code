@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveAutoFeatureBranchName } from "@t3tools/shared/git";
 import {
+  isVerifiedHumanMessage,
   MACHINE_HANDOFF_MAX_BYTES,
   MachineHandoffError,
   type MachineHandoffExportInput,
@@ -157,16 +158,14 @@ const make = Effect.gen(function* () {
               return [{ role: message.role, text: message.text }];
             }
             const backingMessage = messagesByKey.get(`${row.sourceThreadId}:${row.item.messageId}`);
-            const isLegacyMachineImport =
-              (row.sourceItemId.startsWith("machine:") || row.item.id.startsWith("machine:")) &&
-              backingMessage?.humanAuthored !== true;
-            const isVerifiedHuman =
-              row.item.createdBy === "user" &&
-              row.item.idleCompaction === undefined &&
-              !isLegacyMachineImport &&
-              backingMessage?.delegatedCompletion === undefined &&
-              backingMessage?.notification === undefined &&
-              backingMessage?.idleCompaction === undefined;
+            const isVerifiedHuman = isVerifiedHumanMessage({
+              createdBy: row.item.createdBy,
+              runId: row.item.runId,
+              humanAuthored: backingMessage?.humanAuthored,
+              delegatedCompletion: backingMessage?.delegatedCompletion,
+              notification: backingMessage?.notification,
+              idleCompaction: row.item.idleCompaction ?? backingMessage?.idleCompaction,
+            });
             return [
               {
                 role: message.role,

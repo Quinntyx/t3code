@@ -636,6 +636,7 @@ it.effect("preserves human vs synthetic user-message provenance on machine hando
       id: string,
       ordinal: number,
       messageId: MessageId,
+      itemRunId: RunId | null,
       createdBy: "user" | "agent",
       creationSource: "web" | "server",
       text: string,
@@ -647,7 +648,7 @@ it.effect("preserves human vs synthetic user-message provenance on machine hando
       item: {
         id: TurnItemId.make(id),
         threadId,
-        runId,
+        runId: itemRunId,
         nodeId: null,
         providerThreadId: null,
         providerTurnId: null,
@@ -669,13 +670,14 @@ it.effect("preserves human vs synthetic user-message provenance on machine hando
       },
     });
     const visibleTurnItems = [
-      makeItem("item-human", 0, humanMsgId, "user", "web", "Real human request"),
-      makeItem("item-wake", 1, wakeMsgId, "agent", "server", "Delegated task finished"),
-      makeItem("item-idle", 2, idleMsgId, "user", "server", "/compact"),
+      makeItem("item-human", 0, humanMsgId, runId, "user", "web", "Real human request"),
+      makeItem("item-wake", 1, wakeMsgId, runId, "agent", "server", "Delegated task finished"),
+      makeItem("item-idle", 2, idleMsgId, runId, "user", "server", "/compact"),
       makeItem(
         "machine:old-cmd:0",
         3,
         legacyMachineMsgId,
+        null,
         "user",
         "server",
         "Old machine import without provenance",

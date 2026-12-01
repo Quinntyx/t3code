@@ -9206,7 +9206,26 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           // Read delivery state after the awaits above, so a compaction that lands
           // while the prompt is prepared still resends the notes in this prompt.
           const previousInstructionState = (yield* Ref.get(promptInstructionStates)).get(sessionId);
-          const compactionMarker = (yield* Ref.get(compactionMarkers)).get(sessionId);
+          let compactionMarker = (yield* Ref.get(compactionMarkers)).get(sessionId);
+          if (
+            compactionMarker === undefined &&
+            !isNativeSlashCommand &&
+            previousInstructionState === undefined &&
+            turnInput.nativeThreadHasTurns === true &&
+            turnInput.loadPendingCompaction !== undefined &&
+            (yield* turnInput.loadPendingCompaction.pipe(
+              Effect.catchCause(() => Effect.succeed(false)),
+            ))
+          ) {
+            const reconstructed = Symbol(`persisted:${sessionId}:${turnInput.runId}`);
+            yield* Ref.update(compactionMarkers, (current) => {
+              if (current.has(sessionId)) return current;
+              const updated = new Map(current);
+              updated.set(sessionId, reconstructed);
+              return updated;
+            });
+            compactionMarker = (yield* Ref.get(compactionMarkers)).get(sessionId);
+          }
           const recentHumanMessages =
             compactionMarker === undefined || isNativeSlashCommand
               ? []
@@ -9343,7 +9362,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     result.stopReason !== "cancelled" &&
                     result.stopReason !== "refusal" &&
                     result.stopReason !== "error" &&
-                    hiddenFailure === undefined
+                    hiddenOutcome?.failure === undefined
                   ) {
                     const promptParts = settle.promptParts;
                     yield* Ref.update(promptInstructionStates, (current) => {

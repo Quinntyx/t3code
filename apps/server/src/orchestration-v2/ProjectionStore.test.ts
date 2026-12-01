@@ -13456,6 +13456,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           settledAt: null,
           lastVisitedAt: null,
           deletedAt: null,
+          historyOrigin: "machine_handoff" as const,
         };
         yield* store.apply({
           id: EventId.make("event:human-view:thread"),
@@ -13506,20 +13507,22 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           };
           readonly idleCompaction?: "onReturn" | "beforeCacheExpires";
           readonly itemId?: TurnItemId;
+          readonly runId?: RunId | null;
           readonly humanAuthored?: true;
         }) =>
           Effect.gen(function* () {
             const messageId = MessageId.make(`msg:${input.id}`);
+            const itemRunId = input.runId === undefined ? runId : input.runId;
             yield* store.apply({
               id: EventId.make(`event:msg:${input.id}`),
               type: "message.updated",
               threadId,
-              runId,
+              ...(itemRunId === null ? {} : { runId: itemRunId }),
               occurredAt: now,
               payload: {
                 id: messageId,
                 threadId,
-                runId,
+                runId: itemRunId,
                 nodeId: null,
                 role: input.role,
                 createdBy: input.createdBy,
@@ -13543,14 +13546,14 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
               id: EventId.make(`event:item:${input.id}`),
               type: "turn-item.updated",
               threadId,
-              runId,
+              ...(itemRunId === null ? {} : { runId: itemRunId }),
               occurredAt: now,
               payload:
                 input.role === "user"
                   ? {
                       id: input.itemId ?? TurnItemId.make(`item:${input.id}`),
                       threadId,
-                      runId,
+                      runId: itemRunId,
                       nodeId: null,
                       providerThreadId: null,
                       providerTurnId: null,
@@ -13648,20 +13651,33 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           createdBy: "user",
           text: "Second real human directive",
         });
-        // Older machine-handoff imports wrote createdBy: "user" with no humanAuthored proof -> excluded.
+        // Older machine-handoff imports wrote runId: null, createdBy: "user", no humanAuthored -> excluded.
         yield* addMessage({
           id: "machine-legacy",
           itemId: TurnItemId.make("machine:legacy-cmd:0"),
+          runId: null,
           ordinal: 8,
           role: "user",
           createdBy: "user",
           text: "Legacy machine handoff with unknown provenance",
         });
+        // Native session history imports also have runId: null and unknown author provenance -> excluded
+        // from human_messages while staying visible in the ordinary messages view.
+        yield* addMessage({
+          id: "native-import",
+          itemId: TurnItemId.make("agent-session-import:v2:turn-item:thread:000000"),
+          runId: null,
+          ordinal: 9,
+          role: "user",
+          createdBy: "user",
+          text: "Imported ACP wake without author provenance",
+        });
         // Newer machine-handoff imports mark verified human messages with humanAuthored: true -> included.
         yield* addMessage({
           id: "machine-verified",
           itemId: TurnItemId.make("machine:verified-cmd:0"),
-          ordinal: 9,
+          runId: null,
+          ordinal: 10,
           role: "user",
           createdBy: "user",
           humanAuthored: true,
@@ -13700,6 +13716,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           limit: 1,
         });
         assert.equal(exactLegacyMachine.items.length, 0);
+        const exactNativeImport = yield* store.getTimelinePage(threadId, {
+          view: "human_messages",
+          itemId: TurnItemId.make("agent-session-import:v2:turn-item:thread:000000"),
+          limit: 1,
+        });
+        assert.equal(exactNativeImport.items.length, 0);
+        // Unverified native imports stay visible in ordinary transcript views.
+        const exactNativeImportInMessages = yield* store.getTimelinePage(threadId, {
+          view: "messages",
+          itemId: TurnItemId.make("agent-session-import:v2:turn-item:thread:000000"),
+          limit: 1,
+        });
+        assert.equal(exactNativeImportInMessages.items.length, 1);
         const exactVerifiedMachine = yield* store.getTimelinePage(threadId, {
           view: "human_messages",
           itemId: TurnItemId.make("machine:verified-cmd:0"),

@@ -551,6 +551,23 @@ it.each([
     expected: at(2),
   },
   {
+    name: "a hub thinking suffix matches both base and exact-slug accounts across pools",
+    accounts: [
+      {
+        driver: "codex",
+        models: ["gpt-5.2"],
+        windows: [spent("five_hour", 2)],
+      },
+      {
+        driver: "codex",
+        models: ["gpt-5.2(high)"],
+        windows: [{ ...spent("five_hour", 2), usedPercent: 50 }],
+      },
+    ],
+    model: "gpt-5.2(high)",
+    expected: null,
+  },
+  {
     name: "an unmetered provider serving the model keeps the hub reset unknown",
     accounts: [{ models: ["claude-opus-5-5"], windows: [spent("five_hour", 2)] }],
     unmeteredProviders: [{ driver: "openai-compat", models: ["claude-opus-5-5"] }],

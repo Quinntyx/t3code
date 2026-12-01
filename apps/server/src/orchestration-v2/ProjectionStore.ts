@@ -8498,7 +8498,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 )
             )
             AND (
-              item.turn_item_id NOT LIKE 'machine:%'
+              item.run_id IS NOT NULL
               OR EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_messages msg
                 WHERE msg.thread_id = item.thread_id
@@ -8689,7 +8689,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   row.item.messageId !== undefined &&
                   nonHumanUserMessages.has(`${row.sourceThreadId}:${row.item.messageId}`)
                 ) &&
-                (!row.sourceItemId.startsWith("machine:") ||
+                (row.item.runId !== null ||
                   (row.item.messageId !== undefined &&
                     verifiedMachineHumanMessages.has(
                       `${row.sourceThreadId}:${row.item.messageId}`,
