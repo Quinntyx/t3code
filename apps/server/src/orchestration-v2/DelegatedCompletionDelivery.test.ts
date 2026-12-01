@@ -7664,6 +7664,117 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
         assert.isUndefined(
           afterAck.runs.find((r) => r.id === acked.runId)?.delegatedCompletion?.cohortPending,
         );
+
+        // 4. Releasing a parked cohort while an "each" wake is queued coalesces both into the queued wake.
+        const coalesced = yield* seedParkedCohort("queued-each");
+        const eachTaskId = NodeId.make("node:cohort-recovery-each-task");
+        const queuedMessageId = MessageId.make("message:cohort-recovery-queued-wake");
+        const queuedRunId = RunId.make("run:cohort-recovery-queued-wake");
+        const seededCoalesced = yield* orchestrator.getThreadProjection(coalesced.threadId);
+        const seededParentRun = seededCoalesced.runs.find((r) => r.id === coalesced.runId)!;
+        const seededCohortTask = seededCoalesced.subagents.find((t) => t.id === coalesced.taskId)!;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("event:cohort-recovery:queued-each:each-task"),
+              type: "subagent.updated",
+              threadId: coalesced.threadId,
+              runId: coalesced.runId,
+              nodeId: eachTaskId,
+              occurredAt: now,
+              payload: {
+                ...seededCohortTask,
+                id: eachTaskId,
+                title: "each-sibling",
+                wakePolicy: "each",
+                completionDelivery: { state: "claimed", observedByRunId: null },
+              },
+            },
+            {
+              ...runEvent({
+                threadId: coalesced.threadId,
+                runId: queuedRunId,
+                ordinal: 2,
+                status: "queued",
+                now,
+              }),
+              payload: {
+                ...runEvent({
+                  threadId: coalesced.threadId,
+                  runId: queuedRunId,
+                  ordinal: 2,
+                  status: "queued",
+                  now,
+                }).payload,
+                userMessageId: queuedMessageId,
+              },
+            },
+            {
+              id: EventId.make("event:cohort-recovery:queued-each:message"),
+              type: "message.updated",
+              threadId: coalesced.threadId,
+              runId: queuedRunId,
+              occurredAt: now,
+              payload: {
+                id: queuedMessageId,
+                threadId: coalesced.threadId,
+                runId: queuedRunId,
+                nodeId: null,
+                role: "user",
+                createdBy: "agent",
+                creationSource: "server",
+                text: "Delegated task each-sibling completed.",
+                attachments: [],
+                streaming: false,
+                delegatedCompletion: {
+                  parentRunId: coalesced.runId,
+                  generation: 1,
+                  taskIds: [eachTaskId],
+                },
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+            {
+              id: EventId.make("event:cohort-recovery:queued-each:parent-delivery"),
+              type: "run.updated",
+              threadId: coalesced.threadId,
+              runId: coalesced.runId,
+              occurredAt: now,
+              payload: {
+                ...seededParentRun,
+                delegatedCompletion: {
+                  disposition: "open",
+                  nextGeneration: 2,
+                  delivery: {
+                    generation: 1,
+                    messageId: queuedMessageId,
+                    taskIds: [eachTaskId],
+                  },
+                  cohortPending: true,
+                },
+              },
+            },
+          ],
+        });
+        yield* orchestrator.recoverDelegatedTasks;
+        const afterCoalesce = yield* orchestrator.getThreadProjection(coalesced.threadId);
+        const coalescedCohort = afterCoalesce.runs.find(
+          (r) => r.id === coalesced.runId,
+        )?.delegatedCompletion;
+        assert.deepEqual(coalescedCohort?.delivery?.taskIds, [eachTaskId, coalesced.taskId]);
+        assert.isUndefined(coalescedCohort?.cohortPending);
+        assert.equal(
+          afterCoalesce.subagents.find((t) => t.id === coalesced.taskId)?.completionDelivery?.state,
+          "claimed",
+        );
+        const updatedWakeMessage = afterCoalesce.messages.find((m) => m.id === queuedMessageId);
+        assert.deepEqual(updatedWakeMessage?.delegatedCompletion?.taskIds, [
+          eachTaskId,
+          coalesced.taskId,
+        ]);
+        assert.include(updatedWakeMessage?.text ?? "", "each-sibling");
+        assert.include(updatedWakeMessage?.text ?? "", coalesced.taskId);
       }),
   );
 });

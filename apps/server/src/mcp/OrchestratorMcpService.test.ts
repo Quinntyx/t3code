@@ -2943,7 +2943,11 @@ describe("OrchestratorMcpService provider resolution", () => {
                 instanceId: piInstanceId,
                 driver: ProviderDriverKind.make("pi"),
               }),
-              models: [model("cliproxyapi/gpt-6.2-sol"), model("cliproxyapi-backup/gpt-6.2-sol")],
+              models: [
+                model("cliproxyapi/gpt-6.2-sol"),
+                model("cliproxyapi-backup/gpt-6.2-sol"),
+                model("t3-discover-hub/claude-opus-5-5"),
+              ],
               usageRoutes: [
                 {
                   driver: ProviderDriverKind.make("codex"),
@@ -2954,6 +2958,11 @@ describe("OrchestratorMcpService provider resolution", () => {
                   driver: ProviderDriverKind.make("codex"),
                   origin: secondHubOrigin,
                   subProvider: "cliproxyapi-backup",
+                },
+                {
+                  driver: ProviderDriverKind.make("codex"),
+                  origin: hubOrigin,
+                  subProvider: "t3-discover-hub",
                 },
               ],
             },
@@ -3012,6 +3021,11 @@ describe("OrchestratorMcpService provider resolution", () => {
                 quotaResetsAt: "2026-08-04T14:00:00.000Z",
               },
               { id: "cliproxyapi-backup/gpt-6.2-sol" },
+              {
+                id: "t3-discover-hub/claude-opus-5-5",
+                quotaExhausted: true,
+                quotaResetsAt: "2026-08-04T14:15:00.000Z",
+              },
             ],
           );
         }),

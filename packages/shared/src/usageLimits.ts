@@ -1526,15 +1526,18 @@ export function resolveInstanceHubRoutes(
   // driver === "pi", so include all configured hub routes and let hubRoutes match by model slug.
   const matchAllPiHubRoutes = isPiHubModel && driver === provider.driver;
   for (const route of provider.usageRoutes ?? []) {
-    if (model != null && !matchAllPiHubRoutes && route.driver !== driver) continue;
     if (
       provider.driver === "pi" &&
       modelProvider !== undefined &&
-      route.subProvider !== undefined &&
-      route.subProvider !== modelProvider
+      route.subProvider !== undefined
     ) {
+      if (route.subProvider !== modelProvider) continue;
+      // An exact Pi subProvider match pins this model to this hub origin even when the wire API
+      // differs from the model's inferred driver (e.g. Claude models on an OpenAI-compatible hub).
+      addOriginDriver(route.origin, matchAllPiHubRoutes ? route.driver : driver);
       continue;
     }
+    if (model != null && !matchAllPiHubRoutes && route.driver !== driver) continue;
     addOriginDriver(route.origin, route.driver);
   }
   if (driversByOrigin.size === 0) {

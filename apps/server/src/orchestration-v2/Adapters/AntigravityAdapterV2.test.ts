@@ -2736,6 +2736,22 @@ describe("AntigravityAdapterV2 silent compaction", () => {
             database.close();
           }
         };
+        const writeSteeredCheckpoint = () => {
+          const database = new NodeSqlite.DatabaseSync(
+            path.join(conversations, `${nativeSessionId}.db`),
+          );
+          try {
+            const insert = database.prepare(
+              "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)",
+            );
+            insert.run(9, 23, Buffer.alloc(0));
+          } finally {
+            database.close();
+          }
+        };
+        const steeredPromptStarted = yield* Deferred.make<void>();
+        const releaseSteeredPrompt = yield* Deferred.make<void>();
+        const steeredPromptFinished = yield* Deferred.make<void>();
         const adapter = yield* makeAntigravityAdapterV2({
           instanceId,
           selfInvocation: yield* resolveSelfInvocation(),
@@ -2768,6 +2784,21 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                     if (promptsSeen === 5) writeErrorOnly();
                     if (promptsSeen === 7) writeExplicitCompactCheckpoint();
                     if (promptsSeen === 8) writeCheckpointAndTransient404();
+                    if (promptsSeen === 10) {
+                      writeSteeredCheckpoint();
+                      return runtime.prompt(...args).pipe(
+                        Effect.tap(() => Deferred.succeed(steeredPromptStarted, undefined)),
+                        Effect.tap(() => Deferred.await(releaseSteeredPrompt)),
+                        Effect.ensuring(
+                          Deferred.succeed(steeredPromptFinished, undefined).pipe(Effect.asVoid),
+                        ),
+                      );
+                    }
+                    if (promptsSeen === 11) {
+                      return Deferred.succeed(releaseSteeredPrompt, undefined).pipe(
+                        Effect.andThen(runtime.prompt(...args)),
+                      );
+                    }
                     return runtime.prompt(...args);
                   }),
               })),
@@ -2969,6 +3000,106 @@ describe("AntigravityAdapterV2 silent compaction", () => {
           "completed",
         );
 
+        // Turn 9 writes checkpoint 9 before a mid-turn steer arrives -> steerWithPrompt detects
+        // the silent compaction from the turn's initial baseline, emits the compaction turn item,
+        // and injects <t3_code_instructions> + <recent_human_messages> (including Turn 9's root
+        // message) on the steer prompt itself so Turn 10 does not get a duplicate recap.
+        const ninthTurnIdDeferred =
+          yield* Deferred.make<
+            Extract<
+              ProviderAdapter.ProviderAdapterV2Event,
+              { readonly type: "provider_turn.updated" }
+            >["providerTurn"]["id"]
+          >();
+        const ninthEventsFiber = yield* session.events.pipe(
+          Stream.tap((event) =>
+            event.type === "provider_turn.updated"
+              ? Deferred.succeed(ninthTurnIdDeferred, event.providerTurn.id).pipe(Effect.asVoid)
+              : Effect.void,
+          ),
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        const now9 = yield* DateTime.now;
+        yield* session.startTurn({
+          appThread: {
+            createdBy: "user",
+            creationSource: "web",
+            id: threadId,
+            projectId: ProjectId.make("project-antigravity-silent"),
+            title: "Antigravity silent compaction",
+            providerInstanceId: instanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: providerThread.id,
+            lineage: {
+              parentThreadId: null,
+              relationshipToParent: null,
+              rootThreadId: threadId,
+            },
+            forkedFrom: null,
+            createdAt: now9,
+            updatedAt: now9,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+          threadId,
+          runId: RunId.make("run-antigravity-silent-9"),
+          runOrdinal: 9,
+          providerTurnOrdinal: 9,
+          attemptId: RunAttemptId.make("attempt-antigravity-silent-9"),
+          rootNodeId: NodeId.make("node-antigravity-silent-9"),
+          providerThread,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("message-antigravity-silent-9"),
+            text: "Start long turn before steer.",
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* Deferred.await(steeredPromptStarted);
+        const ninthTurnId = yield* Deferred.await(ninthTurnIdDeferred);
+        yield* session.steerTurn({
+          threadId,
+          runId: RunId.make("run-antigravity-silent-9"),
+          providerThread,
+          providerTurnId: ninthTurnId,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("message-antigravity-silent-9-steer"),
+            text: "Mid-turn steer after checkpoint.",
+            attachments: [],
+          },
+        });
+        const ninth = yield* Fiber.join(ninthEventsFiber);
+        yield* Deferred.await(steeredPromptFinished);
+        assert.isTrue(
+          ninth.some(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "compaction" &&
+              event.turnItem.status === "completed",
+          ),
+        );
+
+        // Turn 10 runs after the steered turn; the steer prompt already delivered the recap.
+        yield* runTurn({
+          ordinal: 10,
+          text: "Confirm recap after steered compaction.",
+          recentHumanMessages: ["Start long turn before steer."],
+        });
+
         const prompts = (yield* fileSystem.readFileString(requestLog))
           .trim()
           .split("\n")
@@ -2985,7 +3116,7 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                 )
                 .join("\n")
             : "";
-        assert.lengthOf(prompts, 9);
+        assert.lengthOf(prompts, 12);
         const secondPrompt = promptText(prompts[1]);
         assert.include(secondPrompt, "<t3_code_instructions>");
         assert.include(secondPrompt, "<recent_human_messages>");
@@ -3013,7 +3144,19 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         assert.include(autoRetryPrompt, "<recent_human_messages>");
         assert.include(autoRetryPrompt, "1. Fix the flaky adapter test.");
         assert.include(autoRetryPrompt, "2. Continue after second quota reset.");
+        assert.include(autoRetryPrompt, "3. Do the final check.");
         assert.include(autoRetryPrompt, "continue");
+        const steerPrompt = prompts
+          .map(promptText)
+          .find((text) => text.includes("Mid-turn steer after checkpoint."));
+        assert.isDefined(steerPrompt);
+        assert.include(steerPrompt!, "<t3_code_instructions>");
+        assert.include(steerPrompt!, "<recent_human_messages>");
+        assert.include(steerPrompt!, "1. Start long turn before steer.");
+        const postSteerPrompt = promptText(prompts[11]);
+        assert.notInclude(postSteerPrompt, "<t3_code_instructions>");
+        assert.notInclude(postSteerPrompt, "<recent_human_messages>");
+        assert.equal(postSteerPrompt, "Confirm recap after steered compaction.");
       }).pipe(Effect.provide(layerSession)),
   );
 });

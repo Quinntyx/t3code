@@ -16936,7 +16936,92 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return;
       }
       if (cohort.delivery !== null) {
-        // An existing delivery is active or queued; its acceptance/finalization/disposal will release waiting.
+        const delivery = cohort.delivery;
+        const { messages } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
+          messageRoles: ["user"],
+          messageIds: [delivery.messageId],
+        });
+        const deliveryMessage = completionDeliveryMessage({ messages }, delivery);
+        const deliveryRunId = deliveryMessage?.runId ?? null;
+        const deliveryRuns =
+          deliveryRunId === null
+            ? []
+            : (yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+                runIds: [deliveryRunId],
+              })).runs;
+        const deliveryRun = deliveryRuns.find((candidate) => candidate.id === deliveryRunId);
+        // Coalesce into a queued or not-yet-dispatched wake; if the wake is already running,
+        // leave cohortPending set so its acceptance/finalization reserves the next wake.
+        if (
+          deliveryRun !== undefined &&
+          !(deliveryRun.status === "queued" && deliveryRun.userMessageId === delivery.messageId)
+        ) {
+          return;
+        }
+        const taskIds = Array.from(
+          new Set([...delivery.taskIds, ...waiting.map((sibling) => sibling.id)]),
+        );
+        const nextCohort = withCohortPending(
+          {
+            ...cohort,
+            delivery: { ...delivery, taskIds },
+          },
+          false,
+        );
+        yield* writeSystemEvents(
+          [
+            ...waiting.map((sibling) => ({
+              type: "subagent.updated" as const,
+              threadId,
+              ...(sibling.runId === null ? {} : { runId: sibling.runId }),
+              nodeId: sibling.id,
+              driver: sibling.driver,
+              providerInstanceId: sibling.providerInstanceId,
+              occurredAt: now,
+              payload: {
+                ...sibling,
+                completionDelivery: { state: "claimed" as const, observedByRunId: null },
+                updatedAt: now,
+              },
+            })),
+            {
+              type: "run.updated",
+              threadId,
+              runId: parentRun.id,
+              ...(parentRun.rootNodeId === null ? {} : { nodeId: parentRun.rootNodeId }),
+              providerInstanceId: parentRun.providerInstanceId,
+              occurredAt: now,
+              payload: { ...parentRun, delegatedCompletion: nextCohort },
+            },
+            ...(deliveryMessage === undefined
+              ? []
+              : [
+                  {
+                    type: "message.updated" as const,
+                    threadId,
+                    ...(deliveryMessage.runId === null ? {} : { runId: deliveryMessage.runId }),
+                    ...(deliveryMessage.nodeId === null ? {} : { nodeId: deliveryMessage.nodeId }),
+                    providerInstanceId: parentRun.providerInstanceId,
+                    occurredAt: now,
+                    payload: {
+                      ...deliveryMessage,
+                      text: delegatedCompletionWakeDetail(taskIds, subagents),
+                      delegatedCompletion: {
+                        parentRunId: parentRun.id,
+                        generation: delivery.generation,
+                        taskIds,
+                      },
+                      updatedAt: now,
+                    },
+                  },
+                ]),
+          ],
+          [],
+          { updateDelegatedCompletionOnly: true },
+        );
+        if (deliveryRun === undefined) {
+          yield* offerDelegatedCompletionDelivery(threadId, parentRun.id);
+        }
         return;
       }
       const messageId = yield* mapDelegatedCompletionError(

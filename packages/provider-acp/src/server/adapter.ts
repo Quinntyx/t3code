@@ -974,6 +974,32 @@ function isCompactCommand(message: ProviderAdapter.ProviderAdapterV2TurnMessage)
  * A compacted history loses T3's notes, and a summary can drop the user's own latest words.
  * Restate them so the agent works from the thread rather than from the summary alone.
  */
+function appendRootHumanMessage(
+  prior: ReadonlyArray<string>,
+  rootMessage: ProviderAdapter.ProviderAdapterV2TurnMessage,
+): ReadonlyArray<string> {
+  if (
+    rootMessage.createdBy !== "user" ||
+    rootMessage.creationSource === "server" ||
+    rootMessage.scheduledTaskId !== undefined
+  ) {
+    return prior;
+  }
+  const trimmed = rootMessage.text.trim();
+  if (trimmed.length === 0 || trimmed.startsWith("/")) return prior;
+  let snippet = trimmed;
+  if (snippet.length > 600) {
+    let end = 599;
+    if (end > 0) {
+      const code = snippet.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    }
+    snippet = `${snippet.slice(0, end)}…`;
+  }
+  if (prior.at(-1) === snippet) return prior;
+  return [...prior, snippet].slice(-5);
+}
+
 function recentHumanMessagesRecap(messages: ReadonlyArray<string>, hasT3Mcp: boolean): string {
   const lines = messages.map((message, index) => `${index + 1}. ${message.trim()}`);
   const header = hasT3Mcp
@@ -1735,6 +1761,8 @@ interface ActiveAcpTurn {
   interrupted: boolean;
   finalized: boolean;
   compactionEmitted: boolean;
+  readonly recordedCompactionIds: Set<string>;
+  initialCheckPromptOutcome: PromptOutcomeCheck | undefined;
   finalizedStatus: "completed" | "interrupted" | "failed" | "cancelled" | null;
   promptSettled: boolean;
   promptSettledStatus: "completed" | "interrupted" | "failed" | "cancelled" | null;
@@ -8647,7 +8675,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           context: ActiveAcpTurn,
           compactedId: string | undefined,
         ) {
-          if (compactedId === undefined) return;
+          if (compactedId === undefined || context.recordedCompactionIds.has(compactedId)) return;
+          context.recordedCompactionIds.add(compactedId);
           context.contextUsage = null;
           yield* Ref.update(contextUsageBySessionId, (current) => {
             const updated = new Map(current);
@@ -9289,13 +9318,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               runRuntimeCallbackAtGeneration(
                 settle.generation,
                 Effect.gen(function* () {
-                  // ACP v2 reports a failed prompt through its idle stop reason, not an RPC error.
-                  // Inspect the native outcome before clearing compactionMarkers so a failed
-                  // post-compaction retry preserves the recap for the next turn.
-                  const canInspectOutcome =
-                    !context.finalized && !followsAgentWorkState && !superseded();
+                  // Inspect the native outcome before clearing compactionMarkers so failed retries
+                  // keep the recap, and let superseded prompts still record any silent compaction.
+                  const canRecordCompaction = !context.finalized && !followsAgentWorkState;
+                  const canInspectOutcome = canRecordCompaction && !superseded();
                   const hiddenOutcome =
-                    !canInspectOutcome || settle.checkPromptOutcome === undefined
+                    !canRecordCompaction || settle.checkPromptOutcome === undefined
                       ? undefined
                       : yield* settle.checkPromptOutcome(result);
                   const hiddenFailure =
@@ -9342,10 +9370,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       return updated;
                     });
                   }
+                  if (canRecordCompaction) {
+                    // After the marker clearing above, so a compaction that landed with this
+                    // prompt leaves its marker set for the next one (even if superseded by a steer).
+                    // Also check the turn's initial baseline when a steer took a newer watcher so a
+                    // checkpoint written in the handoff window is never missed.
+                    const compactedId =
+                      hiddenOutcome?.compactedId ??
+                      (context.initialCheckPromptOutcome !== undefined &&
+                      context.initialCheckPromptOutcome !== settle.checkPromptOutcome
+                        ? (yield* context.initialCheckPromptOutcome(result, { retired: true }))
+                            ?.compactedId
+                        : undefined);
+                    yield* recordSilentCompaction(context, compactedId);
+                  }
                   if (!canInspectOutcome) return;
-                  // After the marker clearing above, so a compaction that landed with this
-                  // prompt leaves its marker set for the next one.
-                  yield* recordSilentCompaction(context, hiddenOutcome?.compactedId);
                   const resumeWith =
                     hiddenFailure === undefined ? undefined : hiddenOutcome?.resumeWith;
                   if (
@@ -9685,6 +9724,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               interrupted: false,
               finalized: false,
               compactionEmitted: false,
+              recordedCompactionIds: new Set(),
+              initialCheckPromptOutcome: undefined,
               finalizedStatus: null,
               promptSettled: false,
               promptSettledStatus: null,
@@ -9854,6 +9895,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               flavor.watchPromptOutcome === undefined
                 ? undefined
                 : yield* flavor.watchPromptOutcome(requestedSessionId);
+            context.initialCheckPromptOutcome = checkPromptOutcome;
             const promptGeneration = yield* Ref.get(runtimeCallbackGeneration);
             const promptOptions = {
               dispatched: context.promptDispatched,
@@ -9913,16 +9955,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const steerWithPrompt = Effect.fn("AcpAdapterV2.steerWithPrompt")(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2SteerInput,
         ) {
-          const text = yield* providerMessageTextWithAttachmentPaths({
-            text: turnInput.message.text,
-            attachments: turnInput.message.attachments,
-            resolveAttachmentPath: host.resolveAttachmentPath,
-            resolveExtractedTextPath: host.resolveExtractedTextPath,
-          });
-          const attachmentBlocks = yield* promptAttachmentBlocks(
-            text,
-            turnInput.message.attachments,
-          );
           const [dispatched, context] = yield* runtimeTransitionPermit.withPermit(
             Effect.gen(function* () {
               const context = yield* Ref.get(activeTurn);
@@ -9972,21 +10004,64 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     ).pipe(Effect.forkIn(sessionScope));
                   }
                   const releasedForSteer = context.foregroundIdle;
+                  // Check the turn's initial outcome watcher before building the steer prompt so a
+                  // silent compaction that landed during the in-flight prompt is recorded and gets
+                  // <t3_code_instructions> + <recent_human_messages> on this steer prompt itself.
+                  if (!followsAgentWorkState && context.initialCheckPromptOutcome !== undefined) {
+                    const priorCompaction = yield* context.initialCheckPromptOutcome(
+                      { stopReason: "end_turn" },
+                      { retired: true },
+                    );
+                    yield* recordSilentCompaction(context, priorCompaction?.compactedId);
+                  }
                   // If the session compacted before this steer or retry prompt, share the root
-                  // prompt builder so <t3_code_instructions> and <recent_human_messages> ride on
-                  // this prompt and clear the compaction marker only if it succeeds.
-                  const steerPromptParts = (yield* Ref.get(compactionMarkers)).has(
-                    context.nativeThreadId,
-                  )
-                    ? yield* resolvePromptParts(
-                        { ...context.input, message: turnInput.message },
-                        context.nativeThreadId,
-                      )
-                    : null;
-                  const steerPrompt =
-                    steerPromptParts !== null
-                      ? steerPromptParts.prompt
-                      : [{ type: "text" as const, text }, ...attachmentBlocks];
+                  // prompt builder so <t3_code_instructions> and <recent_human_messages> (including
+                  // the root turn's own human message) ride on this prompt and clear the marker
+                  // only if it succeeds.
+                  let steerPromptParts: Effect.Success<
+                    ReturnType<typeof resolvePromptParts>
+                  > | null = null;
+                  let steerPrompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
+                  if ((yield* Ref.get(compactionMarkers)).has(context.nativeThreadId)) {
+                    const rootMessage = context.input.message;
+                    const resolved = yield* resolvePromptParts(
+                      {
+                        ...context.input,
+                        message: turnInput.message,
+                        ...(context.input.recentHumanMessages !== undefined
+                          ? {
+                              recentHumanMessages: appendRootHumanMessage(
+                                context.input.recentHumanMessages,
+                                rootMessage,
+                              ),
+                            }
+                          : context.input.loadRecentHumanMessages !== undefined
+                            ? {
+                                loadRecentHumanMessages: context.input.loadRecentHumanMessages.pipe(
+                                  Effect.map((prior) => appendRootHumanMessage(prior, rootMessage)),
+                                ),
+                              }
+                            : {
+                                recentHumanMessages: appendRootHumanMessage([], rootMessage),
+                              }),
+                      },
+                      context.nativeThreadId,
+                    );
+                    steerPromptParts = resolved;
+                    steerPrompt = resolved.prompt;
+                  } else {
+                    const text = yield* providerMessageTextWithAttachmentPaths({
+                      text: turnInput.message.text,
+                      attachments: turnInput.message.attachments,
+                      resolveAttachmentPath: host.resolveAttachmentPath,
+                      resolveExtractedTextPath: host.resolveExtractedTextPath,
+                    });
+                    const attachmentBlocks = yield* promptAttachmentBlocks(
+                      text,
+                      turnInput.message.attachments,
+                    );
+                    steerPrompt = [{ type: "text" as const, text }, ...attachmentBlocks];
+                  }
                   yield* followPrompt(
                     context,
                     (superseded) =>
