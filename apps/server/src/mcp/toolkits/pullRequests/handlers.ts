@@ -419,6 +419,7 @@ const make = Effect.gen(function* () {
 
   const forgeFailure = (error: { readonly message: string }) =>
     new PullRequestForgeError({ detail: error.message, cause: error });
+  const isPullRequestNotOpened = Schema.is(GitManager.GitPullRequestNotOpenedError);
 
   /** A login or org/team, matched to the host's own reviewer id. */
   const reviewerNamed = (ref: PullRequestRef, name: string) =>
@@ -1040,18 +1041,34 @@ const make = Effect.gen(function* () {
             draft: input.draft,
             private: input.private,
           })
-          .pipe(Effect.mapError(forgeFailure));
+          .pipe(
+            Effect.mapError((error) =>
+              isPullRequestNotOpened(error)
+                ? new PullRequestForgeError({
+                    detail: `${error.message} ${error.cause.message}`,
+                    cause: error,
+                  })
+                : forgeFailure(error),
+            ),
+          );
         if (created.url === undefined) {
           return yield* new PullRequestForgeError({
-            detail:
-              "The host accepted the PR but does not list it yet. Find it with pull_request_list.",
+            detail: `The host accepted the PR but does not list it yet. Find it with pull_request_list.${created.notDrafted === undefined ? "" : " It was not made a draft."}`,
           });
         }
         const target = yield* resolveTarget({ url: created.url }, project);
         yield* linkToThread(thread, target);
+        const notes = [
+          ...(created.notDrafted === undefined
+            ? []
+            : [
+                `It is open, and was not made a draft: ${created.notDrafted} Say so, and leave it open.`,
+              ]),
+        ];
         return {
           ...identityOf(target),
           created: created.status === "created",
+          ...(notes.length === 0 ? {} : { note: notes.join(" ") }),
           ...(thread.lineage.relationshipToParent === "subagent"
             ? { next: CHILD_PULL_REQUEST_REPORT_NEXT }
             : {}),

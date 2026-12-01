@@ -15,6 +15,7 @@ import {
   type PullRequestRef,
   type PullRequestReviewGuideResult,
   type ThreadPullRequestLink,
+  SourceControlProviderError,
   SourceControlProviderKind,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
@@ -1477,4 +1478,72 @@ describe("source control tools", () => {
       expect(unknown.message).toContain("No reviewer named nobody");
     }),
   );
+  it.effect("links the PR it opened and says when it could not be made a draft", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        thread: makeThread([]),
+        git: {
+          createPullRequest: (input) =>
+            Effect.succeed({
+              status: "created" as const,
+              url: "https://github.com/t3tools/t3code/pull/43",
+              number: 43,
+              baseBranch: "main",
+              headBranch: "tools",
+              title: input.title,
+              notDrafted: "This host cannot draft a change request.",
+            }),
+        },
+      });
+      const result = yield* harness.call("pull_request_create", {
+        title: "Add tools",
+        body: "Adds tools.",
+        draft: true,
+      });
+      expect(result).toMatchObject({
+        number: 43,
+        url: "https://github.com/t3tools/t3code/pull/43",
+        created: true,
+        note: "It is open, and was not made a draft: This host cannot draft a change request. Say so, and leave it open.",
+      });
+      expect(yield* Ref.get(harness.commands)).toMatchObject([
+        { type: "thread.pull-request.link", number: 43, source: "created" },
+      ]);
+    }),
+  );
+
+  it.effect("says the branch was pushed and why the PR did not open", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        thread: makeThread([]),
+        git: {
+          createPullRequest: () =>
+            Effect.fail(
+              new GitManager.GitPullRequestNotOpenedError({
+                cwd: "/repo",
+                branch: "tools",
+                push: "pushed",
+                pushedTo: "origin/tools",
+                cause: new SourceControlProviderError({
+                  provider: SourceControlProviderKind.make("github"),
+                  operation: "listChangeRequests",
+                  cwd: "/repo",
+                  detail:
+                    "GitHub API rate limit exceeded. Requests resume at 2026-11-30 18:05:00 UTC.",
+                }),
+              }),
+            ),
+        },
+      });
+      const error = yield* Effect.flip(
+        harness.call("pull_request_create", { title: "Add tools", body: "Adds tools." }),
+      );
+      expect(error).toMatchObject({ _tag: "PullRequestForgeError" });
+      expect(error.message).toContain(
+        "Pushed tools to origin/tools, but could not open the pull request.",
+      );
+      expect(error.message).toContain("Requests resume at 2026-11-30 18:05:00 UTC.");
+    }),
+  );
+
 });
