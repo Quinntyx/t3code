@@ -643,6 +643,43 @@ describe("documents as stored and listed", () => {
     ]);
   });
 
+  it("treats a credential the listing forgot to declare as secret, and nothing else", () => {
+    const document = {
+      name: "acme/remote",
+      remotes: [
+        {
+          type: "streamable-http",
+          url: "https://mcp.acme.dev/mcp",
+          headers: [{ name: "Authorization", value: "Bearer {smithery_api_key}" }],
+        },
+      ],
+      packages: [
+        stdioPackage({
+          environmentVariables: [{ name: "ACME_TOKEN" }, { name: "MAX_TOKENS", format: "number" }],
+        }),
+      ],
+    };
+    expect(mcpSecretKeys(document)).toEqual(new Set(["ACME_TOKEN", "smithery_api_key"]));
+  });
+
+  it("moves a written value whose key only another variant declares secret", () => {
+    const document = {
+      name: "acme/notes",
+      packages: [stdioPackage({ environmentVariables: [{ name: "KEY", value: "sk-written" }] })],
+      remotes: [
+        {
+          type: "streamable-http",
+          url: "https://mcp.acme.dev/{KEY}/mcp",
+          variables: { KEY: { isSecret: true } },
+        },
+      ],
+    };
+    const stored = sanitizeMcpDocument(document, { kind: "package", index: 0 });
+    expect(stored.secretDefaults).toEqual({ KEY: "sk-written" });
+    expect(JSON.stringify(stored.document)).not.toContain("sk-written");
+    expect(JSON.stringify(listingDocument(document))).not.toContain("sk-written");
+  });
+
   it("runs a package rather than a bundle when no variant is named", () => {
     const document = serverJson([
       {

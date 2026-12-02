@@ -2416,9 +2416,15 @@ export const layerWsRpc = (
         [WS_METHODS.serverRestartMcpServer]: (input) =>
           externalMcpServers.restart(input.id).pipe(Effect.as({})),
         [WS_METHODS.serverSubscribeMcpServerStates]: () =>
-          Stream.concat(
-            Stream.fromEffect(mcpServerStates),
-            externalMcpServers.changes.pipe(Stream.mapEffect(() => mcpServerStates)),
+          Stream.unwrap(
+            Effect.gen(function* () {
+              const changes = yield* externalMcpServers.subscribeChanges;
+              const initial = yield* mcpServerStates;
+              return Stream.concat(
+                Stream.make(initial),
+                changes.pipe(Stream.mapEffect(() => mcpServerStates)),
+              );
+            }),
           ),
         [WS_METHODS.serverMcpServerSignInStart]: (input) =>
           externalMcpServers

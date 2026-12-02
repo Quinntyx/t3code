@@ -82,17 +82,42 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
   const run = Effect.runPromiseWith(yield* Effect.context<never>());
   const endpoint = new URL(input.url);
 
+  // Every client this connection creates, still connecting or not, closes with its scope; one that
+  // finishes connecting after the scope closed is closed at once instead of left running.
+  const clients = new Set<Client>();
+  let closed = false;
+  yield* Effect.addFinalizer(() =>
+    Effect.promise(async () => {
+      closed = true;
+      await Promise.allSettled([...clients].map((client) => client.close()));
+    }),
+  );
+  const discard = (client: Client) => {
+    clients.delete(client);
+    void client.close().catch(() => undefined);
+  };
+
   const open = async () => {
     const client = new Client({ name: "t3-code", version: "1" }, { capabilities: {} });
     client.fallbackNotificationHandler = async (notification) => {
       await run(input.onNotification(notification.method, notification.params));
     };
-    await client.connect(
-      new StreamableHTTPClientTransport(endpoint, {
-        ...(input.authProvider === undefined ? {} : { authProvider: input.authProvider }),
-        fetch: endpointFetch(endpoint, input.headers),
-      }),
-    );
+    clients.add(client);
+    try {
+      await client.connect(
+        new StreamableHTTPClientTransport(endpoint, {
+          ...(input.authProvider === undefined ? {} : { authProvider: input.authProvider }),
+          fetch: endpointFetch(endpoint, input.headers),
+        }),
+      );
+    } catch (cause) {
+      discard(client);
+      throw cause;
+    }
+    if (closed) {
+      discard(client);
+      throw new Error("The connection was stopped.");
+    }
     return client;
   };
 
@@ -110,7 +135,6 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
     };
   };
   watchClose(current);
-  yield* Effect.addFinalizer(() => Effect.promise(() => current.close()).pipe(Effect.ignore));
 
   // Requests that find the same session gone share one new session rather than opening several.
   let reopening: Promise<Client> | undefined;
@@ -120,7 +144,7 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
       .then((fresh) => {
         current = fresh;
         watchClose(fresh);
-        void stale.close().catch(() => undefined);
+        discard(stale);
         return fresh;
       })
       .finally(() => {

@@ -307,6 +307,10 @@ const make = Effect.gen(function* () {
     });
     if (result !== "AUTHORIZED")
       return yield* signInError("The server did not accept the sign-in.");
+    // A sign-out or removal during the exchange voided it, and its tokens were not kept.
+    if ((yield* generationOf(id)) !== generation) {
+      return yield* signInError("The server was signed out meanwhile. Start the sign-in again.");
+    }
   });
 
   const forget = Effect.fn("McpRemoteAuth.forget")(function* (id: string) {

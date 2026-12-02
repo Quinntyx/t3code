@@ -1060,6 +1060,7 @@ const layerExternalMcpStub = (options: {
           };
         }),
       changes: options.changes,
+      subscribeChanges: Effect.succeed(options.changes),
       notifications: Stream.empty,
     }),
   );

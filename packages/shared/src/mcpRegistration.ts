@@ -117,13 +117,20 @@ const substitute = (
     return value === undefined ? match : encode(value);
   });
 
+// Many listings send a key without declaring it secret, so a credential's name makes it one too.
+// Whole words only: `MAX_TOKENS` is a count, not a token.
+const CREDENTIAL_NAME =
+  /^(proxy-)?authorization$|(^|[^a-z])(token|secret|password|passwd|credentials?|api[-_]?key|access[-_]?key|private[-_]?key)($|[^a-z])/iu;
+const looksLikeCredential = (name: string | undefined) =>
+  name !== undefined && CREDENTIAL_NAME.test(name);
+
 /** One server.json input: an environment variable, a header, an argument, or a template variable. */
 const readInputField = (
   key: string,
   input: Readonly<Record<string, unknown>> | undefined,
   label: string,
 ): McpConfigField => {
-  const secret = asBoolean(input?.isSecret) ?? false;
+  const secret = asBoolean(input?.isSecret) === true || looksLikeCredential(key);
   const format = asString(input?.format);
   const choices = asStrings(input?.choices);
   const description = asString(input?.description);
@@ -190,9 +197,11 @@ const valueFields = (value: ServerJsonValue, label: string): ReadonlyArray<McpCo
         // A template's own secret and required flags cover the variables it is built from.
         const either = (flag: string) =>
           asBoolean(variable?.[flag]) === true || asBoolean(value.input[flag]) === true;
+        // A credential's name, such as `Authorization`, covers the variables it is built from too.
+        const secret = either("isSecret") || looksLikeCredential(value.key);
         return readInputField(
           key,
-          { ...variable, isSecret: either("isSecret"), isRequired: either("isRequired") },
+          { ...variable, isSecret: secret, isRequired: either("isRequired") },
           labelOf(key),
         );
       });
@@ -561,7 +570,7 @@ const readMcpbFields = (raw: unknown): ReadonlyArray<McpConfigField> =>
       ...(defaultValue === undefined ? {} : { default: defaultValue }),
     };
     // A secret is stored as one string, so a sensitive field is always a single string field.
-    if (asBoolean(config.sensitive) === true) {
+    if (asBoolean(config.sensitive) === true || looksLikeCredential(key)) {
       return [{ ...common, type: "string", secret: true }];
     }
     const min = asNumber(config.min);
@@ -741,7 +750,7 @@ const withSecretKeysMarked = (
 
 const SECRET_FLAGS = ["isSecret", "sensitive"] as const;
 const isSecretInput = (input: Readonly<Record<string, unknown>>) =>
-  SECRET_FLAGS.some((flag) => input[flag] === true);
+  SECRET_FLAGS.some((flag) => input[flag] === true) || looksLikeCredential(asString(input.name));
 
 /**
  * A secret written into the document as a fixed `value` is moved to its `default`, so it is handled
@@ -816,9 +825,10 @@ export function sanitizeMcpDocument(
   json: unknown,
   variant?: McpVariantRef,
 ): { readonly document: unknown; readonly secretDefaults: Readonly<Record<string, string>> } {
-  const literalsMoved = asRecord(secretLiteralsAsDefaults(json, false));
-  if (literalsMoved === undefined) return { document: json, secretDefaults: {} };
-  const document = withSecretKeysMarked(literalsMoved);
+  const record = asRecord(json);
+  if (record === undefined) return { document: json, secretDefaults: {} };
+  // Marked first, so a value written where another variant declares the key secret moves too.
+  const document = asRecord(secretLiteralsAsDefaults(withSecretKeysMarked(record), false)) ?? {};
   const parsed = parseMcpRegistration(document, variant);
   const secretDefaults = Object.fromEntries(
     (parsed.ok ? parsed.registration.fields : []).flatMap((field) =>
@@ -841,7 +851,8 @@ export function sanitizeMcpDocument(
  * its index means the same on the server, but no secret input carrying a default or choices.
  */
 export const listingDocument = (json: unknown): unknown => {
-  const document = withSecretKeysMarked(asRecord(secretLiteralsAsDefaults(json, false)) ?? {});
+  const document =
+    asRecord(secretLiteralsAsDefaults(withSecretKeysMarked(asRecord(json) ?? {}), false)) ?? {};
   // Registries add metadata, such as a repository's whole README, that clients never read.
   const kept = isMcpb(document) ? MCPB_LISTING_KEYS : SERVER_JSON_LISTING_KEYS;
   return withoutSecretDefaults(

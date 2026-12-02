@@ -147,6 +147,8 @@ export class ExternalMcpServers extends Context.Service<
     ) => Effect.Effect<ExternalMcpToolResult, ExternalMcpServerError>;
     /** Emits after each change to what is running, including a crash. */
     readonly changes: Stream.Stream<void>;
+    /** Subscribes before the caller reads a snapshot, so no change between the two is missed. */
+    readonly subscribeChanges: Effect.Effect<Stream.Stream<void>, never, Scope.Scope>;
     /** Stream of JSON-RPC push notifications emitted by running registered MCP servers. */
     readonly notifications: Stream.Stream<ExternalMcpPushNotification>;
   }
@@ -799,6 +801,7 @@ const make = Effect.gen(function* () {
       } satisfies ExternalMcpToolResult;
     }),
     changes: Stream.fromPubSub(changes),
+    subscribeChanges: PubSub.subscribe(changes).pipe(Effect.map(Stream.fromSubscription)),
     notifications: Stream.fromPubSub(pushNotifications),
   });
 });

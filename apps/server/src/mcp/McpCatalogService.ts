@@ -118,17 +118,26 @@ const ARCH_NAMES: Readonly<Record<string, ReadonlyArray<string>>> = {
   arm64: ["arm64", "aarch64"],
 };
 
+/** The platforms or architectures `name` names, by the aliases in `table`. */
+const tagsOf = (name: string, table: Readonly<Record<string, ReadonlyArray<string>>>) =>
+  Object.keys(table).filter((key) =>
+    (table[key] ?? []).some((alias) => name.toLowerCase().includes(alias)),
+  );
+
 /**
- * The bundle for this machine: the only one, or the one naming its platform (and architecture,
- * when several do). Undefined when several are offered and none is for this platform.
+ * The bundle for this machine. One that names another platform or architecture never is; of the
+ * rest, one naming this machine's beats one naming nothing. Undefined when none fits.
  */
-const pickBundle = (names: ReadonlyArray<string>, platform: string, arch: string) => {
-  if (names.length === 1) return names[0];
-  const mentions = (name: string, aliases: ReadonlyArray<string> | undefined) =>
-    (aliases ?? []).some((alias) => name.toLowerCase().includes(alias));
-  const forPlatform = names.filter((name) => mentions(name, PLATFORM_NAMES[platform]));
-  return forPlatform.find((name) => mentions(name, ARCH_NAMES[arch])) ?? forPlatform[0];
-};
+const pickBundle = (names: ReadonlyArray<string>, platform: string, arch: string) =>
+  names
+    .flatMap((name) => {
+      const platforms = tagsOf(name, PLATFORM_NAMES);
+      const arches = tagsOf(name, ARCH_NAMES);
+      if (platforms.length > 0 && !platforms.includes(platform)) return [];
+      if (arches.length > 0 && !arches.includes(arch)) return [];
+      return [{ name, specificity: platforms.length + arches.length }];
+    })
+    .toSorted((left, right) => right.specificity - left.specificity)[0]?.name;
 
 const noBundleForHere = (platform: string, arch: string) =>
   failure("unsupported", `This server publishes no bundle for ${platform} ${arch}.`);

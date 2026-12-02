@@ -179,6 +179,8 @@ describe("McpCatalogService", () => {
     { platform: "linux", arch: "x64", downloads: "native-linux-x64.mcpb" },
     { platform: "darwin", arch: "arm64", downloads: "native-darwin-arm64.mcpb" },
     { platform: "win32", arch: "x64", downloads: undefined },
+    // The linux bundle is for x64, so an arm64 machine gets none rather than the wrong binary.
+    { platform: "linux", arch: "arm64", downloads: undefined },
   ] as const)(
     "installs the $platform $arch bundle of a per-platform listing",
     ({ platform, arch, downloads }) =>
@@ -192,7 +194,9 @@ describe("McpCatalogService", () => {
           config: {},
         });
         if (downloads === undefined) {
-          expect((yield* Effect.flip(install)).message).toContain("no bundle for win32 x64");
+          expect((yield* Effect.flip(install)).message).toContain(
+            `no bundle for ${platform} ${arch}`,
+          );
           return;
         }
         yield* install;
