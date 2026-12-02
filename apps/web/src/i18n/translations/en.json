@@ -8627,7 +8627,7 @@
   "e3f4fb775bfe972d": "Add a server",
   "e60849ef074342b5": "Register a server",
   "87b7612cbd3e95ec": "Paste its server.json, an MCPB manifest.json, or its https:// address. It is added to {environments}.",
-  "b1171aaf5ff9ccec": "Paste its server.json, an MCPB manifest.json, or its https:// address. T3 Code runs it from this machine.",
+  "01bea5ab5f0dbea2": "Paste its server.json, an MCPB manifest.json, or a remote server's https:// address.",
   "8e642dad8671169d": "Server document",
   "6ff915e725a23837": "Bundle directory",
   "6dc12ddb44580193": "Directory holding the MCPB manifest and its files",

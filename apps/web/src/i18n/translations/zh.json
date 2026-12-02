@@ -8638,7 +8638,7 @@
   "e3f4fb775bfe972d": "添加服务器",
   "e60849ef074342b5": "注册服务器",
   "87b7612cbd3e95ec": "粘贴它的 server.json、MCPB 的 manifest.json 或 https:// 地址。它会被添加到 {environments}。",
-  "b1171aaf5ff9ccec": "粘贴它的 server.json、MCPB 的 manifest.json 或 https:// 地址。T3 Code 会在这台机器上运行它。",
+  "01bea5ab5f0dbea2": "粘贴其 server.json、MCPB manifest.json，或远程服务器的 https:// 地址。",
   "8e642dad8671169d": "服务器文档",
   "6ff915e725a23837": "捆绑包目录",
   "6dc12ddb44580193": "包含 MCPB 清单及其文件的目录",

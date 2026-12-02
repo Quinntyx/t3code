@@ -8619,7 +8619,7 @@
   "e3f4fb775bfe972d": "Añadir un servidor",
   "e60849ef074342b5": "Registrar un servidor",
   "87b7612cbd3e95ec": "Pega su server.json, un manifest.json de MCPB o su dirección https://. Se añade a {environments}.",
-  "b1171aaf5ff9ccec": "Pega su server.json, un manifest.json de MCPB o su dirección https://. T3 Code lo ejecuta desde esta máquina.",
+  "01bea5ab5f0dbea2": "Pega su server.json, un manifest.json de MCPB o la dirección https:// de un servidor remoto.",
   "8e642dad8671169d": "Documento del servidor",
   "6ff915e725a23837": "Directorio del paquete",
   "6dc12ddb44580193": "Directorio que contiene el manifiesto MCPB y sus archivos",

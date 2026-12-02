@@ -8620,7 +8620,7 @@
   "e3f4fb775bfe972d": "Ajouter un serveur",
   "e60849ef074342b5": "Enregistrer un serveur",
   "87b7612cbd3e95ec": "Collez son server.json, un manifest.json MCPB ou son adresse https://. Il est ajouté à {environments}.",
-  "b1171aaf5ff9ccec": "Collez son server.json, un manifest.json MCPB ou son adresse https://. T3 Code l'exécute depuis cette machine.",
+  "01bea5ab5f0dbea2": "Collez son server.json, un manifest.json MCPB ou l’adresse https:// d’un serveur distant.",
   "8e642dad8671169d": "Document du serveur",
   "6ff915e725a23837": "Répertoire du bundle",
   "6dc12ddb44580193": "Répertoire contenant le manifeste MCPB et ses fichiers",

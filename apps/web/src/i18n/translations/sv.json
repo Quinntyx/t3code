@@ -8625,7 +8625,7 @@
   "e3f4fb775bfe972d": "Lägg till en server",
   "e60849ef074342b5": "Registrera en server",
   "87b7612cbd3e95ec": "Klistra in dess server.json, en MCPB-manifest.json eller dess https://-adress. Den läggs till i {environments}.",
-  "b1171aaf5ff9ccec": "Klistra in dess server.json, en MCPB-manifest.json eller dess https://-adress. T3 Code kör den från den här datorn.",
+  "01bea5ab5f0dbea2": "Klistra in dess server.json, en MCPB-manifest.json eller en fjärrservers https://-adress.",
   "8e642dad8671169d": "Serverdokument",
   "6ff915e725a23837": "Paketkatalog",
   "6dc12ddb44580193": "Katalog som innehåller MCPB-manifestet och dess filer",

@@ -240,6 +240,11 @@ export const make = Effect.gen(function* () {
         Effect.result,
       );
       if (listing._tag === "Failure") {
+        yield* Effect.logWarning("could not list Forgejo repositories for MCP servers", {
+          host: input.login.host,
+          reason: errorReason(listing.failure),
+          detail: String(asRecord(listing.failure)?.detail ?? ""),
+        });
         return {
           host: input.login.host,
           repositories,

@@ -336,7 +336,10 @@ const readServerJsonPackage = (
   const runnerOptions = RUNNER_OPTIONS[command];
   if (
     runnerOptions !== undefined &&
-    runtimeArguments.some((argument) => !runnerOptions.includes(argument.flag ?? ""))
+    // A listing may name the option as a flag or give it as a literal, such as a positional `-y`.
+    runtimeArguments.some(
+      (argument) => !runnerOptions.includes(argument.flag ?? argument.template ?? ""),
+    )
   ) {
     return failure(`This package passes arguments ${command} itself does not accept.`);
   }

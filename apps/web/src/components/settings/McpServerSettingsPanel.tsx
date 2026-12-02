@@ -174,7 +174,7 @@ function ServerDetail({
                 >
                   <T>Sign out</T>
                 </Button>
-              ) : (
+              ) : runtime?.phase !== "needs-sign-in" ? null : (
                 <Button
                   size="sm"
                   variant="secondary"

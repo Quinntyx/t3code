@@ -423,6 +423,17 @@ describe("resolveMcpConnection", () => {
       expected: { command: "bunx", args: ["@acme/notes-mcp@1.4.2"], env: {} },
     },
     {
+      label: "a runner option given as a positional literal",
+      document: serverJson([
+        stdioPackage({
+          runtimeHint: "npx",
+          runtimeArguments: [{ type: "positional", value: "-y", valueHint: "noninteractive_mode" }],
+        }),
+      ]),
+      config: {},
+      expected: { command: "npx", args: ["-y", "@acme/notes-mcp@1.4.2"], env: {} },
+    },
+    {
       label: "a PyPI package whose version is the latest tag, unpinned",
       document: serverJson([
         stdioPackage({ registryType: "pypi", identifier: "acme-notes", version: "latest" }),

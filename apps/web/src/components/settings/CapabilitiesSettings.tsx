@@ -349,7 +349,7 @@ function AddServerForm({
                 },
               )
             : gt(
-                "Paste its server.json, an MCPB manifest.json, or its https:// address. T3 Code runs it from this machine.",
+                "Paste its server.json, an MCPB manifest.json, or a remote server's https:// address.",
               )
         }
       >

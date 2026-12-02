@@ -346,7 +346,6 @@ const make = Effect.gen(function* () {
       const missing = missingMcpFields(registration.fields, config).map((field) => field.key);
       const document = source.kind === "server.json" ? asRecord(source.document) : undefined;
       const metadata: RegisteredMcpServerMetadata = {
-        displayName: asString(document?.title)?.trim() || registration.name,
         ...(registration.description === undefined
           ? {}
           : { description: registration.description }),
@@ -354,7 +353,8 @@ const make = Effect.gen(function* () {
       };
       const entry: RegisteredMcpServerEntry = {
         id: input.id,
-        name: registration.name,
+        // The registry title, such as "Context7", rather than its id `io.github.upstash/context7`.
+        name: asString(document?.title)?.trim() || registration.name,
         toolName: input.toolName,
         enabled: missing.length === 0,
         source,

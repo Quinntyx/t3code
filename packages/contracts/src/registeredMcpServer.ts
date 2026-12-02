@@ -41,9 +41,8 @@ export const McpCatalogRef = Schema.Union([
 ]);
 export type McpCatalogRef = typeof McpCatalogRef.Type;
 
-/** Display details and where a directory install came from; absent on pasted servers. */
+/** Details and where a directory install came from; absent on pasted servers. */
 export const RegisteredMcpServerMetadata = Schema.Struct({
-  displayName: Schema.optionalKey(TrimmedNonEmptyString),
   description: Schema.optionalKey(Schema.String),
   iconUrl: Schema.optionalKey(TrimmedNonEmptyString),
   repositoryUrl: Schema.optionalKey(TrimmedNonEmptyString),

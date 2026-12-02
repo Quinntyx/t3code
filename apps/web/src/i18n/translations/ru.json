@@ -8619,7 +8619,7 @@
   "e3f4fb775bfe972d": "Добавить сервер",
   "e60849ef074342b5": "Зарегистрировать сервер",
   "87b7612cbd3e95ec": "Вставьте его server.json, manifest.json от MCPB или его адрес https://. Он будет добавлен в {environments}.",
-  "b1171aaf5ff9ccec": "Вставьте его server.json, manifest.json от MCPB или его адрес https://. T3 Code запускает его на этой машине.",
+  "01bea5ab5f0dbea2": "Вставьте его server.json, manifest.json MCPB или адрес https:// удалённого сервера.",
   "8e642dad8671169d": "Документ сервера",
   "6ff915e725a23837": "Каталог бандла",
   "6dc12ddb44580193": "Каталог с манифестом MCPB и его файлами",

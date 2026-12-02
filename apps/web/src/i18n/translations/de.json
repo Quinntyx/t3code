@@ -8621,7 +8621,7 @@
   "e3f4fb775bfe972d": "Server hinzufügen",
   "e60849ef074342b5": "Server registrieren",
   "87b7612cbd3e95ec": "Füge seine server.json, ein MCPB-manifest.json oder seine https://-Adresse ein. Er wird zu {environments} hinzugefügt.",
-  "b1171aaf5ff9ccec": "Füge seine server.json, ein MCPB-manifest.json oder seine https://-Adresse ein. T3 Code startet ihn auf diesem Rechner.",
+  "01bea5ab5f0dbea2": "Füge seine server.json, ein MCPB-manifest.json oder die https://-Adresse eines Remote-Servers ein.",
   "8e642dad8671169d": "Server-Dokument",
   "6ff915e725a23837": "Bundle-Verzeichnis",
   "6dc12ddb44580193": "Verzeichnis mit dem MCPB-Manifest und seinen Dateien",

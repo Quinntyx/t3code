@@ -8588,7 +8588,7 @@
   "e3f4fb775bfe972d": "서버 추가",
   "e60849ef074342b5": "서버 등록",
   "87b7612cbd3e95ec": "server.json, MCPB manifest.json 또는 https:// 주소를 붙여넣으세요. {environments}에 추가됩니다.",
-  "b1171aaf5ff9ccec": "server.json, MCPB manifest.json 또는 https:// 주소를 붙여넣으세요. T3 Code가 이 머신에서 실행합니다.",
+  "01bea5ab5f0dbea2": "server.json, MCPB manifest.json 또는 원격 서버의 https:// 주소를 붙여 넣으세요.",
   "8e642dad8671169d": "서버 문서",
   "6ff915e725a23837": "번들 디렉터리",
   "6dc12ddb44580193": "MCPB 매니페스트와 파일이 들어 있는 디렉터리",

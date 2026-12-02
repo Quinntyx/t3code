@@ -117,7 +117,8 @@ describe("McpCatalogService", () => {
         id: "notes-a1b2c3",
         enabled: false,
         config: {},
-        metadata: { displayName: "Acme Notes", origin: ref },
+        name: "Acme Notes",
+        metadata: { origin: ref },
         source: { kind: "server.json", document: { remotes: [] } },
       });
     }).pipe(Effect.provide(layerCatalog())),

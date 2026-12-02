@@ -8587,7 +8587,7 @@
   "e3f4fb775bfe972d": "サーバーを追加",
   "e60849ef074342b5": "サーバーを登録",
   "87b7612cbd3e95ec": "server.json、MCPB の manifest.json、または https:// のアドレスを貼り付けてください。{environments} に追加されます。",
-  "b1171aaf5ff9ccec": "server.json、MCPB の manifest.json、または https:// のアドレスを貼り付けてください。T3 Code がこのマシンで実行します。",
+  "01bea5ab5f0dbea2": "server.json、MCPB の manifest.json、またはリモートサーバーの https:// アドレスを貼り付けます。",
   "8e642dad8671169d": "サーバードキュメント",
   "6ff915e725a23837": "バンドルディレクトリ",
   "6dc12ddb44580193": "MCPB マニフェストとそのファイルを含むディレクトリ",
