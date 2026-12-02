@@ -79,7 +79,8 @@ export class McpRemoteAuth extends Context.Service<
       id: string,
       resource: string,
     ) => Effect.Effect<OAuthClientProvider | undefined>;
-    readonly signedIn: (id: string, resource: string) => Effect.Effect<boolean>;
+    /** Whether `forget` has a sign-in to delete, whatever endpoint it was made for. */
+    readonly signedIn: (id: string) => Effect.Effect<boolean>;
     /** The approval page, or null when the stored sign-in still works. */
     readonly start: (
       id: string,
@@ -160,7 +161,8 @@ const make = Effect.gen(function* () {
   const generations = yield* Ref.make<ReadonlyMap<string, number>>(new Map());
   const writes = yield* Semaphore.make(1);
 
-  const read = (id: string, resource: string) =>
+  /** The sign-in stored for `id`, whatever endpoint it was made for. */
+  const readAny = (id: string) =>
     secrets.get(secretName(id)).pipe(
       Effect.map((bytes) =>
         Option.isNone(bytes)
@@ -170,8 +172,10 @@ const make = Effect.gen(function* () {
               | undefined),
       ),
       Effect.orElseSucceed(() => undefined),
-      Effect.map((stored) => (stored?.resource === resource ? stored : undefined)),
     );
+
+  const read = (id: string, resource: string) =>
+    readAny(id).pipe(Effect.map((stored) => (stored?.resource === resource ? stored : undefined)));
 
   const generationOf = (id: string) =>
     Ref.get(generations).pipe(Effect.map((all) => all.get(id) ?? 0));
@@ -206,8 +210,13 @@ const make = Effect.gen(function* () {
     },
     ...(flow === undefined ? {} : { state: () => flow.state }),
     clientInformation: () => run(read(id, resource).pipe(Effect.map((s) => s?.clientInformation))),
-    saveClientInformation: (clientInformation) =>
-      run(update(id, resource, generation, (s) => ({ ...s, clientInformation }))),
+    // Without a way to save one, the SDK registers no client: only a sign-in the user started does.
+    ...(flow === undefined
+      ? {}
+      : {
+          saveClientInformation: (clientInformation: OAuthClientInformationMixed) =>
+            run(update(id, resource, generation, (s) => ({ ...s, clientInformation }))),
+        }),
     tokens: () => run(read(id, resource).pipe(Effect.map((s) => s?.tokens))),
     saveTokens: (tokens) => run(update(id, resource, generation, (s) => ({ ...s, tokens }))),
     redirectToAuthorization: onRedirect,
@@ -340,8 +349,8 @@ const make = Effect.gen(function* () {
 
   return McpRemoteAuth.of({
     connectionProvider,
-    signedIn: Effect.fn("McpRemoteAuth.signedIn")(function* (id, resource) {
-      return (yield* read(id, resource))?.tokens !== undefined;
+    signedIn: Effect.fn("McpRemoteAuth.signedIn")(function* (id) {
+      return (yield* readAny(id))?.tokens !== undefined;
     }),
     start,
     complete,

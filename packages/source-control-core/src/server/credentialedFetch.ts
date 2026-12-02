@@ -16,6 +16,9 @@ export interface CredentialBinding {
 
 const MAX_REDIRECTS = 5;
 
+/** A request this module would not send, in fixed words a caller may show. */
+export class RefusedRequest extends TypeError {}
+
 const isRedirect = (status: number) =>
   status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
 
@@ -41,17 +44,17 @@ export const credentialedFetch =
   (binding: CredentialBinding, base: typeof globalThis.fetch = globalThis.fetch) =>
   async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     if (typeof input !== "string" && !(input instanceof URL)) {
-      throw new TypeError("A credentialed request takes an address, not a Request.");
+      throw new RefusedRequest("A credentialed request takes an address, not a Request.");
     }
     const first = new URL(input);
     const method = (init?.method ?? "GET").toUpperCase();
     let url = first;
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
       if (url.username !== "" || url.password !== "") {
-        throw new TypeError("A request address must not embed credentials.");
+        throw new RefusedRequest("A request address must not embed credentials.");
       }
       if (!allowedScheme(binding, url)) {
-        throw new TypeError("Refused a request over plain HTTP.");
+        throw new RefusedRequest("The server needs a plain-HTTP request, which T3 Code refuses.");
       }
       const headers = new Headers(url.origin === first.origin ? init?.headers : undefined);
       if (within(binding, url)) {
@@ -63,14 +66,16 @@ export const credentialedFetch =
       await response.body?.cancel();
       const next = new URL(location, url);
       if (method !== "GET" && method !== "HEAD") {
-        throw new TypeError(`Refused to follow a redirect of a ${method} request.`);
+        throw new RefusedRequest(
+          "The server redirects this address. Use the address it redirects to, such as one with a trailing slash.",
+        );
       }
       if (url.protocol === "https:" && next.protocol !== "https:") {
-        throw new TypeError("Refused to follow a redirect from HTTPS to plain HTTP.");
+        throw new RefusedRequest("The server redirects to plain HTTP, which T3 Code refuses.");
       }
       url = next;
     }
-    throw new TypeError("Too many redirects.");
+    throw new RefusedRequest("The server redirects too many times.");
   };
 
 /**

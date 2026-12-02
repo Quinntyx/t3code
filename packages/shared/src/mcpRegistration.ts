@@ -736,7 +736,9 @@ export function mcpRegistrationView(source: ConnectionEntry["source"]): Register
 
 /** The document T3 stores for a server added by its endpoint address alone. */
 export function remoteMcpDocument(url: string, name: string) {
-  return { name, remotes: [{ type: "streamable-http", url }] };
+  // An optional key, for an endpoint that takes one in place of signing in.
+  const authorization = { name: "Authorization", isSecret: true };
+  return { name, remotes: [{ type: "streamable-http", url, headers: [authorization] }] };
 }
 
 /** Whether `value` is one the field accepts, by type, choices and bounds. */

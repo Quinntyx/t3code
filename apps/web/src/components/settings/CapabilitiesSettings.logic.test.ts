@@ -98,13 +98,19 @@ describe("readCustomServer", () => {
     if (read.kind === "error") expect(read.message.length).toBeGreaterThan(0);
   });
 
-  it("names a URL server after its host", () => {
+  it("names a URL server after its host and offers it an optional key", () => {
     const read = readCustomServer("https://mcp.acme.dev/sse");
     expect(read.kind).toBe("url");
     if (read.kind !== "url") return;
     expect(read.document).toEqual({
       name: "mcp.acme.dev",
-      remotes: [{ type: "streamable-http", url: "https://mcp.acme.dev/sse" }],
+      remotes: [
+        {
+          type: "streamable-http",
+          url: "https://mcp.acme.dev/sse",
+          headers: [{ name: "Authorization", isSecret: true }],
+        },
+      ],
     });
   });
 });

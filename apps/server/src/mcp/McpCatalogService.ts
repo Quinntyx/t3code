@@ -157,24 +157,29 @@ const repositoryItem = (
   const manifest =
     asRecord(asRecord(repo.manifest)?.server)?.mcp_config === undefined ? undefined : repo.manifest;
   const [firstAsset, ...otherAssets] = repo.release?.assetNames ?? [];
-  // The publisher's server.json describes the server best; otherwise a built bundle beats source.
-  const choice: { readonly ref: McpCatalogRef; readonly document: unknown } | undefined =
-    repo.serverJson !== undefined
-      ? { ref: { ...base, artifact: { kind: "server-json" } }, document: repo.serverJson }
-      : firstAsset !== undefined && repo.release !== undefined
-        ? {
-            ref: {
-              ...base,
-              artifact: {
-                kind: "release-asset",
-                tag: repo.release.tag,
-                assetNames: [firstAsset, ...otherAssets],
-              },
+  // The publisher's server.json describes the server best when T3 can run some part of it;
+  // otherwise a built bundle beats source, and an unrunnable server.json is shown with its reason.
+  const runnable =
+    repo.serverJson !== undefined &&
+    mcpListingVariants(repo.serverJson).some((variant) => variant.unsupported === undefined);
+  const choice: { readonly ref: McpCatalogRef; readonly document: unknown } | undefined = runnable
+    ? { ref: { ...base, artifact: { kind: "server-json" } }, document: repo.serverJson }
+    : firstAsset !== undefined && repo.release !== undefined
+      ? {
+          ref: {
+            ...base,
+            artifact: {
+              kind: "release-asset",
+              tag: repo.release.tag,
+              assetNames: [firstAsset, ...otherAssets],
             },
-            document: manifest,
-          }
-        : manifest !== undefined
-          ? { ref: { ...base, artifact: { kind: "manifest" } }, document: manifest }
+          },
+          document: manifest,
+        }
+      : manifest !== undefined
+        ? { ref: { ...base, artifact: { kind: "manifest" } }, document: manifest }
+        : repo.serverJson !== undefined
+          ? { ref: { ...base, artifact: { kind: "server-json" } }, document: repo.serverJson }
           : undefined;
   if (choice === undefined) return undefined;
   const parsed = choice.document === undefined ? undefined : parseMcpRegistration(choice.document);
@@ -496,12 +501,10 @@ const make = Effect.gen(function* () {
       };
       return yield* registering.withPermits(1)(
         Effect.gen(function* () {
+          // Another request of this same install may have saved it meanwhile.
           const conflict = conflictOf(yield* registered, input);
-          if (conflict !== null) {
-            return yield* isMcpCatalogError(conflict)
-              ? conflict
-              : failure("conflict", "A server with this id is already installed here.");
-          }
+          if (conflict !== null)
+            return yield* isMcpCatalogError(conflict) ? conflict : Effect.succeed(conflict);
           // A save that failed or was refused kept nothing, so its bundle is deleted below.
           const saved = yield* settings
             .updateSettings({ registeredMcpServers: { [entry.id]: entry } })

@@ -15,7 +15,7 @@ Under **All environments**, one install goes to every environment you tick. Each
 
 ## Add a server yourself
 
-Under **Add a server**, paste a `server.json`, an MCPB `manifest.json` (with the directory its files live in), or the address of a remote server.
+Under **Add a server**, paste a `server.json`, an MCPB `manifest.json` (with the directory its files live in), or the address of a remote server. A server added by its address gets an optional **Authorization** setting, for an endpoint that takes a key such as `Bearer <key>` instead of a sign-in.
 
 ## Remote servers and sign-in
 

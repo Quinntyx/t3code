@@ -8,7 +8,10 @@ import {
   StreamableHTTPError,
 } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
-import { credentialedFetch } from "@t3tools/source-control-core/server/credentialedFetch";
+import {
+  credentialedFetch,
+  RefusedRequest,
+} from "@t3tools/source-control-core/server/credentialedFetch";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import { McpSchema } from "effect/ai";
@@ -37,7 +40,9 @@ const remoteError = (cause: unknown) => {
         ? `The server answered HTTP ${cause.code}.`
         : cause instanceof McpError
           ? `The server refused the request (MCP error ${cause.code}).`
-          : "The server could not be reached.",
+          : cause instanceof RefusedRequest
+            ? cause.message
+            : "The server could not be reached.",
     needsSignIn: unauthorized,
   });
 };

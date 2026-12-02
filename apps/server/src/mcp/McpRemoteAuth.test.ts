@@ -149,14 +149,14 @@ it.live("signs a remote server in with a pasted callback and connects with its t
     expect(forged.message).toContain("does not belong");
 
     yield* auth.complete("notes", url, `${CALLBACK}?code=approved&state=${state}`);
-    expect(yield* auth.signedIn("notes", url)).toBe(true);
+    expect(yield* auth.signedIn("notes")).toBe(true);
     expect(yield* listTools(url, auth)).toEqual(["echo"]);
 
     // The sign-in belongs to the endpoint it was made for.
-    expect(yield* auth.signedIn("notes", `${origin}/other`)).toBe(false);
+    expect(yield* auth.connectionProvider("notes", `${origin}/other`)).toBeUndefined();
 
     yield* auth.forget("notes");
-    expect(yield* auth.signedIn("notes", url)).toBe(false);
+    expect(yield* auth.signedIn("notes")).toBe(false);
     expect((yield* Effect.flip(listTools(url, auth))).needsSignIn).toBe(true);
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
@@ -172,7 +172,7 @@ it.live("voids a sign-in in progress when the server is signed out", () =>
       auth.complete("notes", url, `${CALLBACK}?code=approved&state=${state}`),
     );
     expect(error.message).toContain("Start it again");
-    expect(yield* auth.signedIn("notes", url)).toBe(false);
+    expect(yield* auth.signedIn("notes")).toBe(false);
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 
@@ -191,6 +191,6 @@ it.live("voids a sign-in whose start was still reading the challenge at sign-out
     yield* auth.forget("notes");
     release();
     expect((yield* Fiber.join(starting)).message).toContain("signed out meanwhile");
-    expect(yield* auth.signedIn("notes", url)).toBe(false);
+    expect(yield* auth.signedIn("notes")).toBe(false);
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );

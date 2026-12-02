@@ -508,7 +508,6 @@ const make = Effect.gen(function* () {
     return yield* Effect.forEach(configured, (entry) =>
       Effect.gen(function* () {
         const state = runtime.get(entry.id);
-        const url = remoteUrlOf(entry, host);
         return {
           id: entry.id,
           name: entry.name,
@@ -519,7 +518,8 @@ const make = Effect.gen(function* () {
           tools: exposed.flatMap((tool) => (tool.serverId === entry.id ? [tool.name] : [])),
           failure: state?.failure?.message,
           needsSignIn: state?.failure?.needsSignIn === true,
-          signedIn: url === undefined ? false : yield* remoteAuth.signedIn(entry.id, url),
+          // Sign-out needs no endpoint, so it stays offered while settings are incomplete.
+          signedIn: yield* remoteAuth.signedIn(entry.id),
         } satisfies ExternalMcpServerState;
       }),
     );
@@ -804,8 +804,9 @@ const make = Effect.gen(function* () {
       yield* remoteAuth.complete(id, yield* remoteEndpoint(id), callbackUrl);
       yield* restart(id);
     }),
+    // A sign-in belongs to the registration, so signing out needs no endpoint, which settings
+    // left incomplete cannot give.
     signOut: Effect.fn("ExternalMcpServers.signOut")(function* (id) {
-      yield* remoteEndpoint(id);
       yield* remoteAuth.forget(id);
       yield* restart(id);
     }),

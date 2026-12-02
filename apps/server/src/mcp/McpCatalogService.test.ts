@@ -73,7 +73,10 @@ const failingDiscovery: SourceControlMcpDiscovery = {
   download: () => Effect.die("unused"),
 };
 
-const layerCatalog = (existing: ReadonlyArray<RegisteredMcpServerEntry> = []) =>
+const layerCatalog = (
+  existing: ReadonlyArray<RegisteredMcpServerEntry> = [],
+  discovery: SourceControlMcpDiscovery = failingDiscovery,
+) =>
   McpCatalogService.layer.pipe(
     Layer.provideMerge(
       Layer.mergeAll(
@@ -85,7 +88,7 @@ const layerCatalog = (existing: ReadonlyArray<RegisteredMcpServerEntry> = []) =>
               kind: SourceControlProviderKind.make("github"),
               definition: undefined as never,
             },
-            instance: { mcpDiscovery: failingDiscovery } as never,
+            instance: { mcpDiscovery: discovery } as never,
           },
         ]),
         Layer.succeed(
@@ -243,5 +246,39 @@ describe("McpCatalogService", () => {
         unavailable: [{ provider: "github", host: "github", message: "gh is signed out." }],
       });
     }).pipe(Effect.provide(layerCatalog())),
+  );
+
+  it.effect("offers a repository's bundle when its server.json has nothing T3 can run", () =>
+    Effect.gen(function* () {
+      const catalog = yield* McpCatalogService.McpCatalogService;
+      const result = yield* catalog.search({ source: "linked", query: "" });
+      expect(result.items.map((item) => item.ref)).toEqual([
+        expect.objectContaining({
+          artifact: { kind: "release-asset", tag: "v1", assetNames: ["tool.mcpb"] },
+        }),
+      ]);
+    }).pipe(
+      Effect.provide(
+        layerCatalog([], {
+          ...failingDiscovery,
+          listRepositories: () =>
+            Effect.succeed({
+              repositories: [
+                {
+                  host: "github.com",
+                  repository: "me/tool",
+                  url: "https://github.com/me/tool",
+                  isPrivate: true,
+                  commit: "c0ffee",
+                  serverJson: { name: "me/tool", remotes: [{ type: "sse", url: "https://x.dev" }] },
+                  release: { tag: "v1", assetNames: ["tool.mcpb"] },
+                },
+              ],
+              nextCursor: null,
+              unavailable: [],
+            }),
+        }),
+      ),
+    ),
   );
 });
