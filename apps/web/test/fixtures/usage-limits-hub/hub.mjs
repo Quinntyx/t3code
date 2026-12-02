@@ -63,6 +63,7 @@ const claudeUsage = (accounts, n0) => ({
   accounts: Object.entries(accounts).flatMap(([id, account]) => {
     if (account.provider !== "claude") return [];
     if (account.state === "refused") return [{ id, status: "error", error: "refused" }];
+    if (account.state === "malformed") return [{ id, status: "ok", windows: [{ id: "weekly" }] }];
     const [session, weekly, fable] = account.windows;
     const window = (windowId, label, [used, minutes]) => ({
       id: windowId,
