@@ -5,7 +5,6 @@ import {
   type McpCatalogSource,
   type McpCatalogUnavailable,
 } from "@t3tools/contracts";
-import { listMcpVariants } from "@t3tools/shared/mcpRegistration";
 import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult, Atom } from "effect/reactivity";
 import * as Cause from "effect/Cause";
@@ -303,9 +302,9 @@ export function McpDirectory() {
     environmentIds: ReadonlyArray<EnvironmentId>,
     linkedEnvironmentIds?: ReadonlyArray<EnvironmentId>,
   ) => {
-    const variants = listMcpVariants(item.document);
+    const variants = item.variants ?? [];
     const unsupported =
-      item.document !== undefined && variants.length > 0 && variants.every((v) => v.unsupported)
+      variants.length > 0 && variants.every((v) => v.unsupported)
         ? (variants.find((variant) => variant.unsupported)?.unsupported ?? null)
         : null;
     return (

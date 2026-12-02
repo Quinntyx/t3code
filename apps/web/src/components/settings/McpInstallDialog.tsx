@@ -2,16 +2,10 @@ import {
   AuthSettingsWriteScope,
   type EnvironmentId,
   type McpCatalogItem,
+  type McpVariantView as McpVariant,
   type RegisteredMcpServerConfigValue,
 } from "@t3tools/contracts";
-import {
-  isValidMcpToolName,
-  listMcpVariants,
-  missingMcpFields,
-  parseMcpRegistration,
-  type McpConfigValue,
-  type McpVariant,
-} from "@t3tools/shared/mcpRegistration";
+import { isValidMcpToolName, type McpConfigValue } from "@t3tools/shared/mcpRegistration";
 import { T, useGT } from "gt-react";
 import { useState } from "react";
 
@@ -89,7 +83,7 @@ export function McpInstallDialog({
     defaults.map((target) => target.environmentId),
   );
   // Bundles published per platform are one choice: each destination picks its own.
-  const variants = (item.document === undefined ? [] : listMcpVariants(item.document)).filter(
+  const variants = (item.variants ?? []).filter(
     (variant, index, all) =>
       variant.unsupported === undefined &&
       (variant.kind !== "bundle" ||
@@ -103,15 +97,15 @@ export function McpInstallDialog({
   const [rows, setRows] = useState<ReadonlyArray<DestinationRow> | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const parsed =
-    item.document === undefined
-      ? null
-      : parseMcpRegistration(
-          item.document,
-          variant === null ? undefined : { kind: variant.kind, index: variant.index },
-        );
-  const fields = parsed?.ok ? parsed.registration.fields : [];
-  const missing = item.document === undefined ? [] : missingMcpFields(fields, values);
+  const fields = variant?.fields ?? [];
+  const missing = fields.filter((field) => {
+    const value = values[field.key];
+    return (
+      field.required &&
+      !field.hasDefault &&
+      (value === undefined || value === "" || (Array.isArray(value) && value.length === 0))
+    );
+  });
   const destinations = writable.filter((target) => chosen.includes(target.environmentId));
   // Checked before the first install only: afterwards the destinations hold this very prefix.
   const toolNameProblem =
@@ -262,7 +256,7 @@ export function McpInstallDialog({
               </p>
             </div>
 
-            {item.document === undefined ? (
+            {item.variants === undefined ? (
               <p className="text-sm text-muted-foreground">
                 <T>This bundle's settings appear after it is installed.</T>
               </p>

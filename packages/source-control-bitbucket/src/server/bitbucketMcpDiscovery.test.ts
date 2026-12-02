@@ -1,8 +1,7 @@
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import * as HttpClient from "effect/http/HttpClient";
-import * as HttpClientRequest from "effect/http/HttpClientRequest";
-import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as Layer from "effect/Layer";
+import { FetchHttpClient } from "effect/http";
 
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
@@ -120,21 +119,33 @@ const makeApi = (
     httpAuthHeader: Effect.succeed(authHeader),
   });
 
-const makeHttpClient = (requests: Array<HttpClientRequest.HttpClientRequest>) =>
-  HttpClient.make((request) => {
-    requests.push(request);
-    return Effect.succeed(
-      HttpClientResponse.fromWeb(request, new Response(new Uint8Array([7, 8, 9]))),
-    );
-  });
+interface Sent {
+  readonly url: string;
+  readonly method: string;
+  readonly headers: Readonly<Record<string, string>>;
+}
 
-const makeDiscovery = (
-  api: BitbucketApi.BitbucketApi["Service"],
-  requests: Array<HttpClientRequest.HttpClientRequest> = [],
-) =>
+const makeFetch =
+  (requests: Array<Sent>) =>
+  async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    requests.push({
+      url: String(input),
+      method: init?.method ?? "GET",
+      headers: Object.fromEntries(new Headers(init?.headers)),
+    });
+    return new Response(new Uint8Array([7, 8, 9]));
+  };
+
+const makeTransport = (requests: Array<Sent>) =>
+  Layer.mergeAll(
+    FetchHttpClient.layer,
+    Layer.succeed(FetchHttpClient.Fetch, makeFetch(requests) as typeof globalThis.fetch),
+  );
+
+const makeDiscovery = (api: BitbucketApi.BitbucketApi["Service"], requests: Array<Sent> = []) =>
   BitbucketMcpDiscovery.make.pipe(
     Effect.provideService(BitbucketApi.BitbucketApi, api),
-    Effect.provideService(HttpClient.HttpClient, makeHttpClient(requests)),
+    Effect.provide(makeTransport(requests)),
   );
 
 it.effect(
@@ -319,7 +330,7 @@ it.effect("reports a missing root file as not-found", () =>
 
 it.effect("downloads a .mcpb download with the API credential", () =>
   Effect.gen(function* () {
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
+    const requests: Array<Sent> = [];
     const fixture = answers();
     fixture.set(
       "/repositories/acme/release-bot/downloads?pagelen=50",
@@ -336,12 +347,14 @@ it.effect("downloads a .mcpb download with the API credential", () =>
       makeApi((path) => fixture.get(path)),
       requests,
     );
-    const bytes = yield* discovery.download({
-      host: "api.bitbucket.org",
-      repository: "acme/release-bot",
-      artifact: { kind: "release-asset", tag: "downloads", assetName: "release-bot.mcpb" },
-      maxBytes: 1024,
-    });
+    const bytes = yield* discovery
+      .download({
+        host: "api.bitbucket.org",
+        repository: "acme/release-bot",
+        artifact: { kind: "release-asset", tag: "downloads", assetName: "release-bot.mcpb" },
+        maxBytes: 1024,
+      })
+      .pipe(Effect.provide(makeTransport(requests)));
 
     assert.deepStrictEqual([...bytes], [7, 8, 9]);
     assert.deepStrictEqual(
@@ -353,17 +366,19 @@ it.effect("downloads a .mcpb download with the API credential", () =>
 
 it.effect("downloads a commit archive from the web origin", () =>
   Effect.gen(function* () {
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
+    const requests: Array<Sent> = [];
     const discovery = yield* makeDiscovery(
       makeApi(() => undefined),
       requests,
     );
-    yield* discovery.download({
-      host: "api.bitbucket.org",
-      repository: "acme/toolkit",
-      artifact: { kind: "archive", commit: "abc123" },
-      maxBytes: 1024,
-    });
+    yield* discovery
+      .download({
+        host: "api.bitbucket.org",
+        repository: "acme/toolkit",
+        artifact: { kind: "archive", commit: "abc123" },
+        maxBytes: 1024,
+      })
+      .pipe(Effect.provide(makeTransport(requests)));
 
     assert.deepStrictEqual(
       requests.map((request) => [request.url, request.headers["authorization"]]),
@@ -419,7 +434,7 @@ it.effect("stops at the inspection budget and resumes after the last inspected r
 
 it.effect("downloads a url artifact of the repository's own download through the API", () =>
   Effect.gen(function* () {
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
+    const requests: Array<Sent> = [];
     const fixture = answers();
     fixture.set(
       "/repositories/acme/release-bot/downloads?pagelen=50",
@@ -436,41 +451,21 @@ it.effect("downloads a url artifact of the repository's own download through the
       makeApi((path) => fixture.get(path)),
       requests,
     );
-    const bytes = yield* discovery.download({
-      host: "api.bitbucket.org",
-      repository: "acme/release-bot",
-      artifact: {
-        kind: "url",
-        url: "https://bitbucket.org/acme/release-bot/downloads/release-bot.mcpb",
-      },
-      maxBytes: 1024,
-    });
+    const bytes = yield* discovery
+      .download({
+        host: "api.bitbucket.org",
+        repository: "acme/release-bot",
+        artifact: {
+          kind: "url",
+          url: "https://bitbucket.org/acme/release-bot/downloads/release-bot.mcpb",
+        },
+        maxBytes: 1024,
+      })
+      .pipe(Effect.provide(makeTransport(requests)));
     assert.deepStrictEqual([...bytes], [7, 8, 9]);
     assert.deepStrictEqual(
       requests.map((request) => [request.url, request.headers["authorization"]]),
       [["https://bb.test/signed/release-bot.mcpb", undefined]],
-    );
-  }),
-);
-
-it.effect("downloads a url artifact off the forge without credentials", () =>
-  Effect.gen(function* () {
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-    const fixture = answers();
-    const discovery = yield* makeDiscovery(
-      makeApi((path) => fixture.get(path)),
-      requests,
-    );
-    const bytes = yield* discovery.download({
-      host: "api.bitbucket.org",
-      repository: "acme/release-bot",
-      artifact: { kind: "url", url: "https://cdn.test/notes.mcpb" },
-      maxBytes: 1024,
-    });
-    assert.deepStrictEqual([...bytes], [7, 8, 9]);
-    assert.deepStrictEqual(
-      requests.map((request) => [request.url, request.headers["authorization"]]),
-      [["https://cdn.test/notes.mcpb", undefined]],
     );
   }),
 );

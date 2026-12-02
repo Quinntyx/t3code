@@ -406,7 +406,7 @@ export const make = Effect.gen(function* () {
       ...(credentials === undefined
         ? {}
         : {
-            credentials: {
+            credential: {
               origin: new URL(fromWeb ? WEB_BASE_URL : apiBase).origin,
               headers: credentials,
             },

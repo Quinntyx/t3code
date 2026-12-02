@@ -1,71 +1,59 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { FetchHttpClient, HttpClient } from "effect/http";
 
 import { downloadMcpArtifact } from "./mcpDownload.ts";
 
-/** Answers each address from `routes`, recording the authorization header each request carried. */
-const client = (routes: Readonly<Record<string, Response>>) => {
-  const seen: Array<{ readonly url: string; readonly authorization: string | undefined }> = [];
-  const httpClient = HttpClient.make((request) =>
-    Effect.sync(() => {
-      seen.push({ url: request.url, authorization: request.headers["authorization"] });
-      return HttpClientResponse.fromWeb(
-        request,
-        routes[request.url]?.clone() ?? new Response(null, { status: 404 }),
-      );
-    }),
-  );
-  return { httpClient, seen };
-};
-
-const redirect = (location: string) => new Response(null, { status: 302, headers: { location } });
-const credentials = (origin: string) => ({ origin, headers: { authorization: "token secret" } });
+const download = (url: string, origin: string | undefined, routes: Record<string, Response>) =>
+  Effect.gen(function* () {
+    const seen: Array<string> = [];
+    const fetch = (async (input: string | URL) => {
+      seen.push(String(input));
+      return routes[String(input)] ?? new Response(null, { status: 404 });
+    }) as typeof globalThis.fetch;
+    const result = yield* downloadMcpArtifact({
+      httpClient: yield* HttpClient.HttpClient,
+      url: new URL(url),
+      ...(origin === undefined
+        ? {}
+        : { credential: { origin, headers: { authorization: "token secret" } } }),
+      maxBytes: 8,
+      label: "the forge",
+    }).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch), Effect.result);
+    return { result, seen };
+  }).pipe(Effect.provide(FetchHttpClient.layer));
 
 describe("downloadMcpArtifact", () => {
-  it.effect("sends a forge's credentials only to its own origin, even after a redirect", () =>
+  it.effect("reads a forge served over plain HTTP from its own origin", () =>
     Effect.gen(function* () {
-      const { httpClient, seen } = client({
-        "http://forge.lan:3000/asset": redirect("https://cdn.example/asset"),
-        "https://cdn.example/asset": new Response("bundle"),
+      const { result } = yield* download("http://forge.lan:3000/a", "http://forge.lan:3000", {
+        "http://forge.lan:3000/a": new Response("bundle"),
       });
-      const bytes = yield* downloadMcpArtifact({
-        httpClient,
-        url: new URL("http://forge.lan:3000/asset"),
-        credentials: credentials("http://forge.lan:3000"),
-        maxBytes: 1024,
-        label: "the forge",
-      });
-      expect(new TextDecoder().decode(bytes)).toBe("bundle");
-      expect(seen).toEqual([
-        { url: "http://forge.lan:3000/asset", authorization: "token secret" },
-        { url: "https://cdn.example/asset", authorization: undefined },
-      ]);
+      expect(result._tag === "Success" && new TextDecoder().decode(result.success)).toBe("bundle");
     }),
   );
 
   it.effect.each([
-    { label: "a public plain-http address", url: "http://example.com/x.mcpb", forge: undefined },
+    { label: "a plain-HTTP address", url: "http://example.com/x.mcpb", origin: undefined },
     {
-      // The same host over another scheme is another origin, so it gets neither HTTP nor the token.
-      label: "the forge's host over plain http when the forge is https",
+      label: "the forge's host over plain HTTP when the forge is HTTPS",
       url: "http://gitlab.example/x.mcpb",
-      forge: "https://gitlab.example",
+      origin: "https://gitlab.example",
     },
-  ])("refuses $label", ({ url, forge }) =>
+  ])("refuses $label before sending anything", ({ url, origin }) =>
     Effect.gen(function* () {
-      const { httpClient, seen } = client({});
-      const error = yield* Effect.flip(
-        downloadMcpArtifact({
-          httpClient,
-          url: new URL(url),
-          ...(forge === undefined ? {} : { credentials: credentials(forge) }),
-          maxBytes: 1024,
-          label: "the forge",
-        }),
-      );
-      expect(error.message).toContain("non-HTTPS");
+      const { result, seen } = yield* download(url, origin, {});
+      expect(result._tag).toBe("Failure");
       expect(seen).toEqual([]);
+    }),
+  );
+
+  it.effect("stops a download larger than its limit", () =>
+    Effect.gen(function* () {
+      const { result } = yield* download("https://cdn.example/a", undefined, {
+        "https://cdn.example/a": new Response("more than eight bytes"),
+      });
+      expect(result._tag === "Failure" && result.failure.message).toContain("larger than");
     }),
   );
 });

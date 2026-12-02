@@ -23,6 +23,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { registeredMcpOAuthSecretName } from "../settingsSecrets.ts";
 
 /**
  * A fixed loopback address every authorization server accepts for a native client. The browser
@@ -57,8 +58,7 @@ interface PendingSignIn {
   verifier?: string | undefined;
 }
 
-const secretName = (id: string) =>
-  `registered-mcp-oauth-${Buffer.from(id, "utf8").toString("base64url")}`;
+const secretName = registeredMcpOAuthSecretName;
 const decodeStored = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const encodeStored = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 

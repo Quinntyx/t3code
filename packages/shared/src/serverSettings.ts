@@ -42,7 +42,6 @@ import {
   normalizeServerBackgroundActivitySettings,
   resolveBackgroundActivitySettings,
 } from "./backgroundActivitySettings.ts";
-import { sanitizeMcpDocument } from "./mcpRegistration.ts";
 
 // Only observability: a value the server migrates on load elsewhere in the file must not drop it.
 const ServerObservabilitySettingsJson = fromLenientJson(
@@ -257,26 +256,11 @@ function mergeSettingsEntries<Value>(
   return Object.fromEntries(next);
 }
 
-/**
- * `entry` as stored: its document reduced to the variant it runs, with any secret default moved
- * out of the document into its config, where secret values are kept apart from plain settings.
- */
-export function sanitizedMcpServerEntry(entry: RegisteredMcpServerEntry): RegisteredMcpServerEntry {
-  if (entry.source.kind === "server.json") {
-    const { document, secretDefaults } = sanitizeMcpDocument(entry.source.document);
-    return {
-      ...entry,
-      source: { ...entry.source, document },
-      config: { ...secretDefaults, ...entry.config },
-    };
-  }
-  const { document, secretDefaults } = sanitizeMcpDocument(entry.source.manifest);
-  return {
-    ...entry,
-    source: { ...entry.source, manifest: document },
-    config: { ...secretDefaults, ...entry.config },
-  };
-}
+/** `entry` as stored: the view clients are sent is derived again, never kept. */
+const storedMcpServerEntry = ({
+  view: _view,
+  ...entry
+}: RegisteredMcpServerEntry): RegisteredMcpServerEntry => entry;
 
 function mergeRegisteredMcpServers(
   current: ReadonlyArray<RegisteredMcpServerEntry>,
@@ -291,7 +275,7 @@ function mergeRegisteredMcpServers(
     const change = patch[entry.id]!;
     if (change === null) continue;
     if ("source" in change) {
-      next.push(sanitizedMcpServerEntry(change));
+      next.push(storedMcpServerEntry(change));
       continue;
     }
     const { config, ...fields } = change;
@@ -311,7 +295,7 @@ function mergeRegisteredMcpServers(
   const existing = new Set(current.map((entry) => entry.id));
   for (const [id, change] of Object.entries(patch)) {
     if (change !== null && "source" in change && !existing.has(id)) {
-      next.push(sanitizedMcpServerEntry(change));
+      next.push(storedMcpServerEntry(change));
     }
   }
   // Two servers sharing a tool prefix would hide one's tools behind the other's, so an add or edit

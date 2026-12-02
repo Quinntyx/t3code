@@ -1,7 +1,12 @@
 import * as Schema from "effect/Schema";
 
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
-import { McpCatalogRef, RegisteredMcpServerConfigValue } from "./registeredMcpServer.ts";
+import {
+  McpCatalogRef,
+  McpVariantRef,
+  McpVariantView,
+  RegisteredMcpServerConfigValue,
+} from "./registeredMcpServer.ts";
 import { SourceControlProviderKind } from "./sourceControl.ts";
 
 const MCP_CATALOG_QUERY_MAX_LENGTH = 200;
@@ -9,12 +14,6 @@ const MCP_CATALOG_QUERY_MAX_LENGTH = 200;
 /** Where a directory listing comes from. `linked` is this environment's own forge accounts. */
 export const McpCatalogSource = Schema.Literals(["official", "github", "linked"]);
 export type McpCatalogSource = typeof McpCatalogSource.Type;
-
-export const McpVariantRef = Schema.Struct({
-  kind: Schema.Literals(["package", "bundle", "remote"]),
-  index: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-});
-export type McpVariantRef = typeof McpVariantRef.Type;
 
 export const McpCatalogItem = Schema.Struct({
   ref: McpCatalogRef,
@@ -27,11 +26,10 @@ export const McpCatalogItem = Schema.Struct({
   repositoryUrl: Schema.optionalKey(TrimmedNonEmptyString),
   websiteUrl: Schema.optionalKey(TrimmedNonEmptyString),
   /**
-   * The listing's `server.json` or MCPB manifest with secret defaults removed, which the client
-   * reads with the shared parser for variants and setup fields. Absent for a release asset whose
-   * manifest is only inside the archive.
+   * The ways it can run and the settings each asks for, without any value from the listing.
+   * Absent for a release asset whose manifest is only inside the archive.
    */
-  document: Schema.optionalKey(Schema.Unknown),
+  variants: Schema.optionalKey(Schema.Array(McpVariantView)),
 });
 export type McpCatalogItem = typeof McpCatalogItem.Type;
 

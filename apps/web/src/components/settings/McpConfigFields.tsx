@@ -1,4 +1,5 @@
-import type { McpConfigField, McpConfigValue } from "@t3tools/shared/mcpRegistration";
+import type { McpConfigFieldView as McpConfigField } from "@t3tools/contracts";
+import type { McpConfigValue } from "@t3tools/shared/mcpRegistration";
 import { useGT } from "gt-react";
 import { useState, type ComponentProps } from "react";
 
@@ -117,9 +118,9 @@ function MultiValueTextarea({
   );
 }
 
-/** A saved secret arrives as the redaction marker, never the value, so any text means "set". */
-const hasSecret = (value: McpConfigValue | undefined) =>
-  typeof value === "string" && value.length > 0;
+/** Saved text arrives as the redaction marker, never the value, so any text means "set". */
+const isSaved = (value: McpConfigValue | undefined) =>
+  typeof value === "string" ? value.length > 0 : Array.isArray(value) && value.length > 0;
 
 function FieldControl({
   field,
@@ -133,8 +134,16 @@ function FieldControl({
   readonly onChange: (value: McpConfigValue | undefined) => void;
 }) {
   const gt = useGT();
+  const emptyHint = field.required
+    ? gt("Required")
+    : field.hasDefault
+      ? gt("Uses its default when empty")
+      : gt("Optional");
 
-  if (field.secret) {
+  // The server keeps every saved text value to itself, so a saved one can be replaced or cleared,
+  // never shown. Secrets are also typed masked.
+  if (field.secret || (!live && field.type === "string")) {
+    const type = field.secret ? "password" : "text";
     if (live) {
       return (
         <Input
@@ -144,7 +153,7 @@ function FieldControl({
           spellCheck={false}
           className="w-full max-w-72"
           aria-label={field.label}
-          placeholder={field.required ? gt("Required") : gt("Optional")}
+          placeholder={emptyHint}
           value={typeof value === "string" ? value : ""}
           onChange={(event) =>
             onChange(
@@ -154,29 +163,45 @@ function FieldControl({
         />
       );
     }
-    // Typing replaces the stored secret, and clearing removes it.
+    // Typing replaces the stored value, and clearing removes it.
     return (
       <div className="flex w-full max-w-72 items-center gap-2">
-        <DraftInput
-          size="sm"
-          type="password"
-          autoComplete="off"
-          spellCheck={false}
-          className="min-w-0 flex-1"
-          aria-label={field.label}
-          value=""
-          placeholder={hasSecret(value) ? gt("Saved, type to replace") : gt("Not set")}
-          onCommit={(next) => {
-            if (next === "") return;
-            onChange(next);
-          }}
-        />
-        {hasSecret(value) ? (
+        {field.multiple === true ? (
+          <MultiValueTextarea
+            size="sm"
+            rows={2}
+            spellCheck={false}
+            className="min-w-0 flex-1"
+            aria-label={field.label}
+            placeholder={isSaved(value) ? gt("Saved, type to replace") : gt("Not set")}
+            value=""
+            live={false}
+            onChange={(next) => {
+              if (next !== undefined) onChange(next);
+            }}
+          />
+        ) : (
+          <DraftInput
+            size="sm"
+            type={type}
+            autoComplete="off"
+            spellCheck={false}
+            className="min-w-0 flex-1"
+            aria-label={field.label}
+            value=""
+            placeholder={isSaved(value) ? gt("Saved, type to replace") : gt("Not set")}
+            onCommit={(next) => {
+              if (next === "") return;
+              onChange(next);
+            }}
+          />
+        )}
+        {isSaved(value) ? (
           <Button
             size="sm"
             variant="ghost"
             aria-label={gt("Clear {label}", { label: field.label })}
-            // Cleared, the field falls back to the document's default and the stored secret goes.
+            // Cleared, the field falls back to the document's default and the stored value goes.
             onClick={() => onChange(undefined)}
           >
             {gt("Clear")}
@@ -278,7 +303,7 @@ function FieldControl({
         className="w-full max-w-72"
         spellCheck={field.type !== "path"}
         aria-label={field.label}
-        placeholder={field.required ? gt("Required") : gt("Optional")}
+        placeholder={emptyHint}
         value={text}
         onChange={(event) => onChange(event.currentTarget.value)}
       />
@@ -290,7 +315,7 @@ function FieldControl({
       className="w-full max-w-72"
       spellCheck={field.type !== "path"}
       aria-label={field.label}
-      placeholder={field.required ? gt("Required") : gt("Optional")}
+      placeholder={emptyHint}
       value={text}
       onCommit={(next) => onChange(next === "" ? undefined : next)}
     />

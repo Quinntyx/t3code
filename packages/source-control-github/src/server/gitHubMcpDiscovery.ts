@@ -7,6 +7,7 @@ import {
   type SourceControlMcpDiscovery,
   type SourceControlMcpRepository,
 } from "@t3tools/source-control-core/server/driver";
+import { withCredential } from "@t3tools/source-control-core/server/credentialedFetch";
 import { downloadMcpArtifact } from "@t3tools/source-control-core/server/mcpDownload";
 import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
@@ -268,18 +269,21 @@ export const make = Effect.gen(function* () {
             operation: "mcpRepositories",
             cause,
           });
+        const endpoint = GitHubRequestPolicy.gitHubApiUrls(host).graphql;
         const response = yield* httpClient
           .execute(
-            HttpClientRequest.post(GitHubRequestPolicy.gitHubApiUrls(host).graphql).pipe(
+            HttpClientRequest.post(endpoint).pipe(
               HttpClientRequest.acceptJson,
-              HttpClientRequest.setHeaders(headers),
               HttpClientRequest.bodyJsonUnsafe({
                 query: REPOSITORIES_QUERY,
                 variables: { cursor },
               }),
             ),
           )
-          .pipe(Effect.mapError(fail));
+          .pipe(
+            withCredential({ origin: new URL(endpoint).origin, headers }),
+            Effect.mapError(fail),
+          );
         const body = yield* collectUint8StreamText({
           stream: response.stream,
           maxBytes: MAX_GRAPHQL_BYTES,
@@ -472,7 +476,7 @@ export const make = Effect.gen(function* () {
         downloadMcpArtifact({
           httpClient,
           url,
-          credentials: {
+          credential: {
             origin: new URL(api).origin,
             headers: {
               authorization: `Bearer ${Redacted.value(credential.token)}`,

@@ -3,12 +3,12 @@ import {
   UnauthorizedError,
   type OAuthClientProvider,
 } from "@modelcontextprotocol/sdk/client/auth.js";
-import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
   StreamableHTTPClientTransport,
   StreamableHTTPError,
 } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
+import { credentialedFetch } from "@t3tools/source-control-core/server/credentialedFetch";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import { McpSchema } from "effect/ai";
@@ -42,27 +42,6 @@ const remoteError = (cause: unknown) => {
   });
 };
 
-/**
- * `fetch` that adds the server's own headers, such as an API key, only to requests for the MCP
- * endpoint itself. The SDK also fetches sign-in metadata and tokens, which may be elsewhere.
- */
-const endpointFetch =
-  (endpoint: URL, headers: Readonly<Record<string, string>>): FetchLike =>
-  (url, init) => {
-    const target = new URL(url);
-    const merged = new Headers(init?.headers);
-    const scoped =
-      Object.keys(headers).length > 0 &&
-      target.origin === endpoint.origin &&
-      target.pathname === endpoint.pathname;
-    if (scoped) {
-      for (const [name, value] of Object.entries(headers)) merged.set(name, value);
-    }
-    // A redirect would carry the headers to wherever it points, so a request with them gets none.
-    // @effect-diagnostics-next-line globalFetch:off -- The SDK takes a fetch function; this only scopes headers.
-    return fetch(url, { ...init, headers: merged, ...(scoped ? { redirect: "error" } : {}) });
-  };
-
 /** The server no longer knows the session, as after a restart; a new one may succeed. */
 const isLostSession = (cause: unknown) =>
   cause instanceof StreamableHTTPError && cause.code === 404;
@@ -81,6 +60,13 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
   const ended = yield* Deferred.make<RemoteMcpError>();
   const run = Effect.runPromiseWith(yield* Effect.context<never>());
   const endpoint = new URL(input.url);
+  // The server's own headers, such as an API key, go to the endpoint alone. The SDK also fetches
+  // sign-in metadata and tokens, which may be elsewhere.
+  const fetch = credentialedFetch({
+    origin: endpoint.origin,
+    pathname: endpoint.pathname,
+    headers: input.headers,
+  });
 
   // Every client this connection creates, still connecting or not, closes with its scope; one that
   // finishes connecting after the scope closed is closed at once instead of left running.
@@ -107,7 +93,7 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
       await client.connect(
         new StreamableHTTPClientTransport(endpoint, {
           ...(input.authProvider === undefined ? {} : { authProvider: input.authProvider }),
-          fetch: endpointFetch(endpoint, input.headers),
+          fetch,
         }),
       );
     } catch (cause) {

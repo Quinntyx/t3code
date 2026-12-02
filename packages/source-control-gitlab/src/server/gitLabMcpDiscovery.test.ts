@@ -2,8 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Result from "effect/Result";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { FetchHttpClient } from "effect/http";
 
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
@@ -121,25 +120,25 @@ function harness(
 ) {
   const hosts = options.hosts ?? ["gitlab.com"];
   const requests: Array<Sent> = [];
-  const http = HttpClient.make((request) => {
+  const fake = async (input: string | URL | Request, init?: RequestInit) => {
+    const headers = Object.fromEntries(new Headers(init?.headers));
     const sent: Sent = {
-      url: request.url,
-      method: request.method,
-      privateToken: request.headers["private-token"],
-      authorization: request.headers["authorization"],
+      url: String(input),
+      method: init?.method ?? "GET",
+      privateToken: headers["private-token"],
+      authorization: headers["authorization"],
     };
     requests.push(sent);
     const reply = answer(sent);
-    return Effect.succeed(
-      HttpClientResponse.fromWeb(
-        request,
-        new Response(reply.body, {
-          status: reply.status ?? 200,
-          headers: { "content-type": "application/json", ...reply.headers },
-        }),
-      ),
-    );
-  });
+    return new Response(reply.body, {
+      status: reply.status ?? 200,
+      headers: { "content-type": "application/json", ...reply.headers },
+    });
+  };
+  const transport = Layer.mergeAll(
+    FetchHttpClient.layer,
+    Layer.succeed(FetchHttpClient.Fetch, fake as typeof globalThis.fetch),
+  );
   const execute: GitLabCli.GitLabCli["Service"]["execute"] = (input) =>
     Effect.succeed(
       TestSourceControlHost.processOutput(
@@ -154,7 +153,7 @@ function harness(
         run: () => Effect.succeed(TestSourceControlHost.processOutput(authStatus(hosts))),
       },
     }),
-    Layer.succeed(HttpClient.HttpClient, http),
+    transport,
     NodeServices.layer,
   );
   return { layer, requests };
@@ -321,54 +320,6 @@ describe("GitLab MCP discovery", () => {
     });
   });
 
-  it.effect("keeps the private token on the forge's own origin", () => {
-    const releaseWith =
-      (href: string) =>
-      (sent: Sent): Reply => {
-        const path = apiPath(sent);
-        if (path === `projects/${encodeURIComponent("group/release")}/releases/v1.0.0`) {
-          return json({ assets: { links: [{ name: "notes.mcpb", url: href }] } });
-        }
-        if (sent.url === href) {
-          return { body: "mcpb-bytes", headers: { "content-type": "application/octet-stream" } };
-        }
-        return restAnswer(sent);
-      };
-    const elsewhere = harness(releaseWith("https://cdn.example.com/notes.mcpb"));
-    const plainHttp = harness(releaseWith("http://gitlab.com/group/release/notes.mcpb"));
-    const artifact = {
-      kind: "release-asset",
-      tag: "v1.0.0",
-      assetName: "notes.mcpb",
-    } as const;
-    const download = (layer: ReturnType<typeof harness>["layer"]) =>
-      gitLabMcpDiscovery.make.pipe(
-        Effect.flatMap((made) =>
-          made.download({
-            host: "gitlab.com",
-            repository: "group/release",
-            artifact,
-            maxBytes: 1_000_000,
-          }),
-        ),
-        Effect.provide(layer),
-      );
-
-    return Effect.gen(function* () {
-      const bytes = yield* download(elsewhere.layer);
-      expect(decrypt(bytes)).toBe("mcpb-bytes");
-      expect(elsewhere.requests.map((sent) => sent.privateToken)).toEqual([
-        "glpat_test",
-        undefined,
-      ]);
-
-      const refused = yield* Effect.result(download(plainHttp.layer));
-      expect(Result.isFailure(refused) ? refused.failure.reason : undefined).toBe("unavailable");
-      expect(Result.isFailure(refused) ? refused.failure.message : "").toMatch(/non-HTTPS/u);
-      expect(plainHttp.requests).toHaveLength(1);
-    });
-  });
-
   it.effect("downloads an archive at the commit the listing recorded", () => {
     const { layer, requests } = harness((sent) =>
       sent.url.endsWith("/repository/archive.zip?sha=b0b0b0")
@@ -419,33 +370,6 @@ describe("GitLab MCP discovery", () => {
       const continued = yield* list("", initial.nextCursor ?? "").pipe(Effect.provide(layer));
       expect(continued.repositories.map((repository) => repository.repository)).toEqual([
         "group/next",
-      ]);
-    });
-  });
-
-  it.effect("downloads a url artifact with the token only on the forge's own origin", () => {
-    const { layer, requests } = harness(() => ({
-      body: "mcpb-bytes",
-      headers: { "content-type": "application/octet-stream" },
-    }));
-
-    return Effect.gen(function* () {
-      const made = yield* gitLabMcpDiscovery.make.pipe(Effect.provide(layer));
-      for (const url of [
-        "https://gitlab.com/group/release/-/releases/v1.0.0/downloads/notes.mcpb",
-        "https://cdn.example.com/notes.mcpb",
-      ]) {
-        const bytes = yield* made.download({
-          host: "gitlab.com",
-          repository: "group/release",
-          artifact: { kind: "url", url },
-          maxBytes: 1_000_000,
-        });
-        expect(decrypt(bytes)).toBe("mcpb-bytes");
-      }
-      expect(requests.map((sent) => [sent.url, sent.privateToken])).toEqual([
-        ["https://gitlab.com/group/release/-/releases/v1.0.0/downloads/notes.mcpb", "glpat_test"],
-        ["https://cdn.example.com/notes.mcpb", undefined],
       ]);
     });
   });

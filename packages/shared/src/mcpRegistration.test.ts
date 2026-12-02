@@ -3,12 +3,12 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   isValidMcpToolName,
   parseMcpRegistration,
-  listingDocument,
   listMcpVariants,
-  mcpSecretKeys,
+  mcpListingVariants,
+  mcpRegistrationView,
   remoteMcpDocument,
   resolveMcpConnection,
-  sanitizeMcpDocument,
+  visibleMcpConfig,
   type McpConfigValue,
 } from "./mcpRegistration.ts";
 
@@ -304,7 +304,7 @@ describe("parseMcpRegistration", () => {
     {
       label: "a package from another npm registry",
       document: serverJson([stdioPackage({ registryBaseUrl: "https://npm.example.com" })]),
-      message: "comes from https://npm.example.com",
+      message: "comes from a registry other than npm's default",
     },
     {
       label: "a package that repeats its own launch command",
@@ -536,7 +536,7 @@ describe("variants", () => {
         transport: { type: "stdio" },
       },
     ],
-    remotes: [{ type: "streamable-http", url: "https://mcp.acme.dev/mcp" }],
+    remotes: [{ type: "streamable-http", url: "https://mcp.acme.dev/s/sk-in-path/mcp" }],
   };
 
   it("lists every package and remote, with why T3 cannot use one", () => {
@@ -548,162 +548,9 @@ describe("variants", () => {
         unsupported: "This package uses sse, not stdio.",
       },
       { kind: "bundle", index: 1, label: "mcpb https://acme.dev/notes.mcpb" },
-      { kind: "remote", index: 0, label: "https://mcp.acme.dev/mcp" },
+      // A remote is named by its origin: its path or query can carry a key.
+      { kind: "remote", index: 0, label: "https://mcp.acme.dev" },
     ]);
-  });
-
-  it("keeps only the chosen variant in the stored document", () => {
-    const { document } = sanitizeMcpDocument(mixed, { kind: "remote", index: 0 });
-    expect(document).toEqual({ name: mixed.name, remotes: mixed.remotes });
-    // Cleaning a clean document changes nothing, so writing an entry back is not an edit.
-    expect(sanitizeMcpDocument(document).document).toEqual(document);
-    expect(parseMcpRegistration(document)).toMatchObject({
-      ok: true,
-      registration: { variant: { kind: "remote", index: 0 } },
-    });
-  });
-});
-
-describe("secrets", () => {
-  const withSecretDefault = serverJson([
-    stdioPackage({ transport: { type: "sse" } }),
-    stdioPackage({
-      environmentVariables: [
-        { name: "TOKEN", isSecret: true, default: "published-token", choices: ["a", "b"] },
-        {
-          name: "AUTH",
-          value: "Bearer {key}",
-          isSecret: true,
-          variables: { key: { default: "variable-default" } },
-        },
-        { name: "REGION", default: "us" },
-      ],
-    }),
-  ]);
-
-  it("finds secret keys in every variant, even one T3 cannot run", () => {
-    expect(
-      mcpSecretKeys(
-        serverJson([
-          stdioPackage({
-            transport: { type: "sse" },
-            environmentVariables: [{ name: "UNRUNNABLE_TOKEN", isSecret: true }],
-          }),
-        ]),
-      ),
-    ).toEqual(new Set(["UNRUNNABLE_TOKEN"]));
-    expect(mcpSecretKeys(mcpbManifest)).toEqual(new Set(["token"]));
-    expect(mcpSecretKeys("not a document")).toEqual(new Set());
-  });
-
-  it("strips secret defaults and choices from the stored document and returns the defaults", () => {
-    const { document, secretDefaults } = sanitizeMcpDocument(withSecretDefault);
-    expect(secretDefaults).toEqual({ TOKEN: "published-token", key: "variable-default" });
-    const text = JSON.stringify(document);
-    expect(text).not.toContain("published-token");
-    expect(text).not.toContain("variable-default");
-    expect(text).toContain('"default":"us"');
-    expect(fieldsOf(document).map((field) => [field.key, field.secret])).toEqual([
-      ["TOKEN", true],
-      ["key", true],
-      ["REGION", false],
-    ]);
-  });
-});
-
-describe("documents as stored and listed", () => {
-  const withLiteralKey = serverJson([
-    stdioPackage({
-      environmentVariables: [{ name: "API_KEY", value: "sk-literal", isSecret: true }],
-      packageArguments: [{ type: "named", name: "--token", value: "sk-arg", isSecret: true }],
-    }),
-  ]);
-
-  it("treats a secret written into the document as a default: kept out, offered as config", () => {
-    const { document, secretDefaults } = sanitizeMcpDocument(withLiteralKey);
-    expect(secretDefaults).toEqual({ API_KEY: "sk-literal", token: "sk-arg" });
-    expect(JSON.stringify(document)).not.toMatch(/sk-literal|sk-arg/u);
-    expect(JSON.stringify(listingDocument(withLiteralKey))).not.toMatch(/sk-literal|sk-arg/u);
-  });
-
-  it("keeps a key secret in the kept variant when another variant declares it so", () => {
-    const document = serverJson([
-      stdioPackage({ environmentVariables: [{ name: "KEY", isSecret: true }] }),
-      stdioPackage({
-        registryType: "pypi",
-        identifier: "acme-notes",
-        environmentVariables: [{ name: "KEY", default: "published" }],
-      }),
-    ]);
-    const stored = sanitizeMcpDocument(document, { kind: "package", index: 1 });
-    expect(stored.secretDefaults).toEqual({ KEY: "published" });
-    expect(JSON.stringify(stored.document)).not.toContain("published");
-    expect(fieldsOf(stored.document)).toEqual([
-      expect.objectContaining({ key: "KEY", secret: true }),
-    ]);
-  });
-
-  it("treats a credential the listing forgot to declare as secret, and nothing else", () => {
-    const document = {
-      name: "acme/remote",
-      remotes: [
-        {
-          type: "streamable-http",
-          url: "https://mcp.acme.dev/mcp",
-          headers: [{ name: "Authorization", value: "Bearer {smithery_api_key}" }],
-        },
-      ],
-      packages: [
-        stdioPackage({
-          environmentVariables: [{ name: "ACME_TOKEN" }, { name: "MAX_TOKENS", format: "number" }],
-        }),
-      ],
-    };
-    expect(mcpSecretKeys(document)).toEqual(new Set(["ACME_TOKEN", "smithery_api_key"]));
-  });
-
-  it("moves a written value whose key only another variant declares secret", () => {
-    const document = {
-      name: "acme/notes",
-      packages: [stdioPackage({ environmentVariables: [{ name: "KEY", value: "sk-written" }] })],
-      remotes: [
-        {
-          type: "streamable-http",
-          url: "https://mcp.acme.dev/{KEY}/mcp",
-          variables: { KEY: { isSecret: true } },
-        },
-      ],
-    };
-    const stored = sanitizeMcpDocument(document, { kind: "package", index: 0 });
-    expect(stored.secretDefaults).toEqual({ KEY: "sk-written" });
-    expect(JSON.stringify(stored.document)).not.toContain("sk-written");
-    expect(JSON.stringify(listingDocument(document))).not.toContain("sk-written");
-  });
-
-  it("turns a credential written into an MCPB launch environment into a secret setting", () => {
-    const manifest = {
-      ...mcpbManifest,
-      server: {
-        mcp_config: {
-          command: "node",
-          env: { ACME_API_KEY: "sk-inline", ACME_HOME: "${HOME}" },
-          platform_overrides: { linux: { env: { ACME_API_KEY: "sk-inline" } } },
-        },
-      },
-    };
-    const stored = sanitizeMcpDocument(manifest);
-    expect(stored.secretDefaults).toMatchObject({ ACME_API_KEY: "sk-inline" });
-    expect(JSON.stringify(stored.document)).not.toContain("sk-inline");
-    expect(JSON.stringify(listingDocument(manifest))).not.toContain("sk-inline");
-    expect(
-      resolveMcpConnection(
-        {
-          source: { kind: "mcpb", manifest: stored.document, bundleDir: "/b" },
-          config: { ...stored.secretDefaults, data_dir: "/d", token: "t" },
-        },
-        { home: "/home/me", platform: "linux" },
-      ),
-    ).toMatchObject({ ok: true, connection: { launch: { env: { ACME_API_KEY: "sk-inline" } } } });
   });
 
   it("runs a package rather than a bundle when no variant is named", () => {
@@ -720,13 +567,76 @@ describe("documents as stored and listed", () => {
       registration: { variant: { kind: "package", index: 1 } },
     });
   });
+});
 
-  it("lists only what the parser reads", () => {
-    const listed = listingDocument({
-      ...serverJson([stdioPackage()]),
-      _meta: { readme: "x".repeat(10_000) },
-    }) as Record<string, unknown>;
-    expect(Object.keys(listed).sort()).toEqual(["description", "name", "packages"]);
+describe("what clients are shown", () => {
+  const document = {
+    name: "acme/notes",
+    packages: [
+      stdioPackage({
+        environmentVariables: [
+          { name: "API_KEY", value: "sk-literal" },
+          { name: "REGION", default: "eu-west-1" },
+          { name: "PORT", format: "number", default: "8080" },
+          { name: "ROOT", format: "filepath", default: "/srv/notes" },
+          { name: "MODE", choices: ["fast", "safe"], default: "safe" },
+        ],
+      }),
+    ],
+    remotes: [
+      {
+        type: "streamable-http",
+        url: "https://mcp.acme.dev/s/sk-in-path/mcp",
+        headers: [{ name: "X-Team", value: "sk-header" }],
+      },
+    ],
+  };
+
+  it("lists variants and their settings without any text value from the listing", () => {
+    const variants = mcpListingVariants(document);
+    const text = JSON.stringify(variants);
+    for (const value of ["sk-literal", "eu-west-1", "sk-in-path", "sk-header"]) {
+      expect(text).not.toContain(value);
+    }
+    expect(
+      variants[0]?.fields.map((field) => [field.key, field.default, field.hasDefault]),
+    ).toEqual(
+      // A fixed value is part of the document, not a setting.
+      [
+        ["REGION", undefined, true],
+        ["PORT", 8080, true],
+        ["ROOT", "/srv/notes", true],
+        ["MODE", "safe", true],
+      ],
+    );
+  });
+
+  it("shows only configured values whose type cannot carry a credential", () => {
+    const parsed = parseMcpRegistration(document, { kind: "package", index: 0 });
+    expect(
+      parsed.ok &&
+        visibleMcpConfig(parsed.registration.fields, {
+          REGION: "eu-west-2",
+          PORT: 9090,
+          ROOT: "/data",
+          MODE: "fast",
+        }),
+    ).toEqual({ PORT: 9090, ROOT: "/data", MODE: "fast" });
+    // A value that is not one of the choices is not a choice, so it stays hidden.
+    expect(
+      parsed.ok && visibleMcpConfig(parsed.registration.fields, { MODE: "sk-not-a-choice" }),
+    ).toEqual({});
+  });
+
+  it("names a registered remote by its origin and keeps the variant it runs", () => {
+    const view = mcpRegistrationView({
+      kind: "server.json",
+      document,
+      variant: { kind: "remote", index: 0 },
+    });
+    expect(view.remoteOrigin).toBe("https://mcp.acme.dev");
+    expect(JSON.stringify(view)).not.toMatch(/sk-/u);
+    expect(mcpRegistrationView({ kind: "server.json", document: "••••••" }).error).toBeDefined();
   });
 });
 

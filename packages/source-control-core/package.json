@@ -23,6 +23,10 @@
       "types": "./src/server/driver.ts",
       "import": "./src/server/driver.ts"
     },
+    "./server/credentialedFetch": {
+      "types": "./src/server/credentialedFetch.ts",
+      "import": "./src/server/credentialedFetch.ts"
+    },
     "./server/mcpDownload": {
       "types": "./src/server/mcpDownload.ts",
       "import": "./src/server/mcpDownload.ts"

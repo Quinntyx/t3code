@@ -671,7 +671,7 @@ const make = Effect.gen(function* () {
 
   /**
    * After the servers using them stopped: deletes each installed bundle no entry references any
-   * more, and forgets the sign-in of each entry that was removed or whose source changed.
+   * more, and forgets the sign-in of each entry that was removed.
    */
   const release = Effect.fn("ExternalMcpServers.release")(function* (
     previous: ReadonlyMap<string, RegisteredMcpServerEntry>,
@@ -683,9 +683,8 @@ const make = Effect.gen(function* () {
       const dir = McpBundleInstaller.bundleDirOf(entry);
       // `discard` only removes directories the installer made, never a pasted bundle's.
       if (dir !== undefined && !kept.has(dir)) yield* bundles.discard(dir);
-      // A sign-in belongs to the server as published; editing its settings keeps it.
-      const replacement = nextById.get(id);
-      if (replacement === undefined || !sameJson(replacement.source, entry.source)) {
+      // Tokens are bound to the endpoint they were issued for, so only removal needs to drop them.
+      if (!nextById.has(id)) {
         // A sign-in left behind belongs to an id no new server reuses, so a failure is only logged.
         yield* remoteAuth.forget(id).pipe(
           Effect.catch((error) =>

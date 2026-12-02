@@ -473,7 +473,7 @@ export const make = Effect.gen(function* () {
         ...(token === undefined
           ? {}
           : {
-              credentials: {
+              credential: {
                 origin: new URL(login.url).origin,
                 headers: { authorization: `token ${token}` },
               },

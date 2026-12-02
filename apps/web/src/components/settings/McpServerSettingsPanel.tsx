@@ -5,7 +5,7 @@ import {
   type RegisteredMcpServerEdit,
   type RegisteredMcpServerEntry,
 } from "@t3tools/contracts";
-import { isValidMcpToolName, parseMcpRegistration } from "@t3tools/shared/mcpRegistration";
+import { isValidMcpToolName } from "@t3tools/shared/mcpRegistration";
 import { useAtomValue } from "@effect/atom-react";
 import { useParams } from "@tanstack/react-router";
 import { AsyncResult } from "effect/reactivity";
@@ -98,11 +98,9 @@ function ServerDetail({
   const runtime = AsyncResult.getOrElse(states, () => ({ servers: [] })).servers.find(
     (state) => state.id === entry.id,
   );
-  const document =
-    entry.source.kind === "server.json" ? entry.source.document : entry.source.manifest;
-  const parsed = parseMcpRegistration(document);
-  const fields = parsed.ok ? parsed.registration.fields : [];
-  const remoteUrl = remoteUrlOf(parsed, document);
+  // The server sends a view of the source in place of the document, which it keeps to itself.
+  const fields = entry.view?.fields ?? [];
+  const remoteUrl = entry.view?.remoteOrigin ?? null;
 
   return (
     <SettingsPageContainer>
@@ -279,18 +277,6 @@ function RuntimeStatus({
     </span>
   );
 }
-
-/** A remote variant's endpoint, read from the document the entry keeps. */
-const remoteUrlOf = (
-  parsed: ReturnType<typeof parseMcpRegistration>,
-  document: unknown,
-): string | null => {
-  if (!parsed.ok || parsed.registration.variant?.kind !== "remote") return null;
-  const remotes = (document as { remotes?: unknown } | null)?.remotes;
-  const remote = Array.isArray(remotes) ? remotes[parsed.registration.variant.index] : undefined;
-  const url = (remote as { url?: unknown } | undefined)?.url;
-  return typeof url === "string" ? url : null;
-};
 
 function ToolNameInput({
   value,

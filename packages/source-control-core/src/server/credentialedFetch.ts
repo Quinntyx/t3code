@@ -1,0 +1,80 @@
+import * as Effect from "effect/Effect";
+import { FetchHttpClient, HttpClient } from "effect/http";
+
+/**
+ * Where a credential may go: one origin, or one exact path on it. Every credentialed request T3
+ * makes for MCP servers goes through {@link credentialedFetch}, so call sites never set these
+ * headers themselves and no request path can carry them elsewhere.
+ */
+export interface CredentialBinding {
+  /** Scheme, host and port, such as `https://api.github.com`. */
+  readonly origin: string;
+  /** Only this exact path, as for an MCP endpoint; the whole origin when absent. */
+  readonly pathname?: string | undefined;
+  readonly headers: Readonly<Record<string, string>>;
+}
+
+const MAX_REDIRECTS = 5;
+
+const isRedirect = (status: number) =>
+  status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+
+const within = (binding: CredentialBinding, url: URL) =>
+  url.origin === binding.origin &&
+  (binding.pathname === undefined || url.pathname === binding.pathname);
+
+/**
+ * `fetch` that adds `binding.headers` only to requests inside the binding and follows redirects
+ * itself, judging every hop again. The caller's own headers go only to the first address's
+ * origin. A redirect to plain HTTP from HTTPS, or of a request other than GET or HEAD, is refused.
+ */
+export const credentialedFetch =
+  (binding: CredentialBinding, base: typeof globalThis.fetch = globalThis.fetch) =>
+  async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (typeof input !== "string" && !(input instanceof URL)) {
+      throw new TypeError("A credentialed request takes an address, not a Request.");
+    }
+    const first = new URL(input);
+    const method = (init?.method ?? "GET").toUpperCase();
+    let url = first;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      if (url.username !== "" || url.password !== "") {
+        throw new TypeError("A request address must not embed credentials.");
+      }
+      const headers = new Headers(url.origin === first.origin ? init?.headers : undefined);
+      if (within(binding, url)) {
+        for (const [name, value] of Object.entries(binding.headers)) headers.set(name, value);
+      }
+      const response = await base(url, { ...init, headers, redirect: "manual" });
+      const location = response.headers.get("location");
+      if (!isRedirect(response.status) || location === null) return response;
+      await response.body?.cancel();
+      const next = new URL(location, url);
+      if (method !== "GET" && method !== "HEAD") {
+        throw new TypeError(`Refused to follow a redirect of a ${method} request.`);
+      }
+      if (url.protocol === "https:" && next.protocol !== "https:") {
+        throw new TypeError("Refused to follow a redirect from HTTPS to plain HTTP.");
+      }
+      url = next;
+    }
+    throw new TypeError("Too many redirects.");
+  };
+
+/**
+ * Runs `effect` with the fetch-based HTTP client sending `binding` through
+ * {@link credentialedFetch}, and with no request URLs in traces, since a signed redirect address
+ * is a credential too. Any other HTTP client gets no credential at all.
+ */
+export const withCredential =
+  (binding: CredentialBinding | undefined) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+    Effect.flatMap(Effect.service(FetchHttpClient.Fetch), (base) =>
+      effect.pipe(
+        Effect.provideService(
+          FetchHttpClient.Fetch,
+          credentialedFetch(binding ?? { origin: "null", headers: {} }, base) as typeof fetch,
+        ),
+        Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
+      ),
+    );

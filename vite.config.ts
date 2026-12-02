@@ -511,6 +511,17 @@ export default defineConfig({
         rules: { "t3code/no-direct-linking-open-url": "error" },
       },
       {
+        // MCP code sends credentials to servers and forges it does not control; only a binding keeps
+        // them on their own origin across redirects.
+        files: [
+          "apps/server/src/mcp/**",
+          "packages/source-control-*/src/server/*McpDiscovery.ts",
+          "packages/source-control-core/src/server/mcpDownload.ts",
+        ],
+        excludeFiles: ["**/*.{test,spec}.{ts,tsx,js,jsx,mts,cts,mjs,cjs}"],
+        rules: { "t3code/no-unbound-credential-header": "error" },
+      },
+      {
         // Raw ResizeObserver state commits miss the paint; observeResize flushes derived layout together.
         files: ["apps/web/src/**"],
         excludeFiles: [

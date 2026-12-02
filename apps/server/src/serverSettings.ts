@@ -53,8 +53,12 @@ import {
   deriveLegacyProjectOverrides,
   fallbackTextGenerationModelSelection,
   isModelSelectionProviderEnabled,
-  sanitizedMcpServerEntry,
 } from "@t3tools/shared/serverSettings";
+import {
+  mcpRegistrationView,
+  parseSource,
+  visibleMcpConfig,
+} from "@t3tools/shared/mcpRegistration";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
@@ -65,8 +69,10 @@ import {
 } from "./sourceControl/sourceControlHostSecrets.ts";
 
 import {
+  isRegisteredMcpSecretOf,
   mapSettingsSecrets,
   mapSettingsSecretValues,
+  REGISTERED_MCP_SECRET_PREFIX,
   withoutRemovedSecretProviderReferences,
   withoutRedirectedSimlockTokens,
   SECRET_REDACTED,
@@ -160,11 +166,21 @@ export function redactServerSettingsForClient(
   return {
     ...shaped,
     secretProviders: withoutUnknownSecretProviderConfigs(shaped),
-    // Entries saved before documents were cleaned on write may still carry a secret default.
-    registeredMcpServers: shaped.registeredMcpServers.map((entry) => ({
-      ...entry,
-      source: sanitizedMcpServerEntry({ ...entry, config: {} }).source,
-    })),
+    // Clients get a view of each server's source in place of the document, and only the values
+    // whose type cannot carry a credential.
+    registeredMcpServers: shaped.registeredMcpServers.map((entry) => {
+      const source = settings.registeredMcpServers.find((stored) => stored.id === entry.id);
+      if (source === undefined) return entry;
+      const parsed = parseSource(source.source);
+      return {
+        ...entry,
+        config: {
+          ...entry.config,
+          ...(parsed.ok ? visibleMcpConfig(parsed.registration.fields, source.config) : {}),
+        },
+        view: mcpRegistrationView(source.source),
+      };
+    }),
   };
 }
 
@@ -985,6 +1001,26 @@ const make = Effect.gen(function* () {
   const reloadSettings = Cache.invalidate(settingsCache, cacheKey).pipe(
     Effect.andThen(Cache.get(settingsCache, cacheKey)),
   );
+
+  // At startup, before anything can register a server: one removed while T3 was not running left
+  // its document, values and sign-in in the store, and nothing else would delete them. Settings
+  // that could not be read say nothing about what is registered, so nothing goes then.
+  const startup = yield* Cache.get(settingsCache, cacheKey).pipe(Effect.option);
+  if (
+    Option.isSome(startup) &&
+    Option.isNone(startup.value.parseFailure) &&
+    secretStore.names !== undefined
+  ) {
+    const ids = startup.value.settings.registeredMcpServers.map((entry) => entry.id);
+    const stored = yield* secretStore
+      .names(REGISTERED_MCP_SECRET_PREFIX)
+      .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+    for (const name of stored) {
+      if (!isRegisteredMcpSecretOf(name, ids)) yield* secretStore.remove(name).pipe(Effect.ignore);
+    }
+  }
+  // The first reader loads afresh, as it would have without this look.
+  yield* Cache.invalidate(settingsCache, cacheKey);
 
   const materializeSettingsSecrets = Effect.fn("serverSettings.materializeSettingsSecrets")(
     function* (settings: ServerSettings): Effect.fn.Return<ServerSettings, ServerSettingsError> {

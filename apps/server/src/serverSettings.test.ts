@@ -39,7 +39,7 @@ import * as ServerConfig from "./config.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as ServerSettingsModule from "./serverSettings.ts";
-import { SECRET_REDACTED } from "./settingsSecrets.ts";
+import { registeredMcpOAuthSecretName, SECRET_REDACTED } from "./settingsSecrets.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { resolveProviderInstanceTerminalEnvironment } from "./terminal/Manager.ts";
 
@@ -1516,7 +1516,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
               },
               config: { NOTES_TOKEN: "notes-secret" },
             },
-            // Its only package is one T3 cannot run; its secret is still kept out of settings.
+            // Nothing here is declared secret, and its only package is one T3 cannot run; its
+            // document and every text value still stay out of settings.
             unrunnable: {
               id: "unrunnable",
               name: "Unrunnable",
@@ -1531,12 +1532,16 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
                       registryType: "npm",
                       identifier: "@acme/unrunnable",
                       transport: { type: "sse" },
-                      environmentVariables: [{ name: "UNRUNNABLE_TOKEN", isSecret: true }],
+                      environmentVariables: [
+                        { name: "RAW", value: "literal-secret" },
+                        { name: "NOTE" },
+                        { name: "DIRS", isRepeated: true },
+                      ],
                     },
                   ],
                 },
               },
-              config: { UNRUNNABLE_TOKEN: "unrunnable-secret" },
+              config: { NOTE: "undeclared-secret", DIRS: ["list-secret"], LIMIT: 3 },
             },
           },
         });
@@ -1549,7 +1554,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           "quota-secret",
           "expo-secret",
           "notes-secret",
-          "unrunnable-secret",
+          "literal-secret",
+          "undeclared-secret",
+          "list-secret",
         ];
         const client = ServerSettingsModule.redactServerSettingsForClient(saved, {
           secretReferences: true,
@@ -1561,6 +1568,18 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           assert.notInclude(disk, value);
         }
         assert.include(JSON.stringify(client), "https://example.test");
+        // Clients get the settings a server asks for in place of its document.
+        assert.deepEqual(
+          client.registeredMcpServers
+            .find((server) => server.id === "notes")
+            ?.view?.fields.map((field) => field.key),
+          ["NOTES_TOKEN"],
+        );
+        assert.propertyVal(
+          client.registeredMcpServers.find((server) => server.id === "unrunnable")?.config,
+          "LIMIT",
+          3,
+        );
         assert.include(JSON.stringify(client), "me@example.test");
         const echoed = yield* service.updateSettings({
           providerInstances: client.providerInstances,
@@ -1622,6 +1641,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           sourceControlHostSecretName({ kind: "gitcafe", field: "token", serverHost: null }),
           "usage-limit-source-aHVi",
           "registered-mcp-bm90ZXM-Tk9URVNfVE9LRU4",
+          "registered-mcp-source-bm90ZXM",
         ];
         for (const name of secretNames) {
           assert.isTrue(Option.isSome(yield* store.get(name)), name);
@@ -1662,6 +1682,58 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
 
+  it.effect("deletes what a server removed while T3 was not running left in the store", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const store = yield* ServerSecretStore.ServerSecretStore;
+      const kept = Buffer.from("kept").toString("base64url");
+      const gone = Buffer.from("gone").toString("base64url");
+      yield* fs.writeFileString(
+        config.settingsPath,
+        JSON.stringify({
+          registeredMcpServers: [
+            {
+              id: "kept",
+              name: "Kept",
+              toolName: "kept",
+              enabled: false,
+              source: { kind: "server.json", document: SECRET_REDACTED },
+              config: {},
+            },
+          ],
+        }),
+      );
+      const keptNames = [`registered-mcp-source-${kept}`, registeredMcpOAuthSecretName("kept")];
+      const goneNames = [
+        `registered-mcp-source-${gone}`,
+        `registered-mcp-${gone}-S0VZ`,
+        `registered-mcp-list-${gone}-S0VZ`,
+        registeredMcpOAuthSecretName("gone"),
+      ];
+      for (const name of [...keptNames, ...goneNames, "provider-config-other"]) {
+        yield* store.set(name, new TextEncoder().encode("value"));
+      }
+      yield* ServerSettingsModule.ServerSettingsService.pipe(
+        Effect.provide(ServerSettingsModule.layer.pipe(Layer.provide(ManagedPolicy.layerTest()))),
+      );
+      for (const name of [...keptNames, "provider-config-other"]) {
+        assert.isTrue(Option.isSome(yield* store.get(name)), name);
+      }
+      for (const name of goneNames) assert.isTrue(Option.isNone(yield* store.get(name)), name);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(ServerSecretStore.layer, Layer.fresh(SqlitePersistence.layerMemory)).pipe(
+          Layer.provideMerge(
+            Layer.fresh(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3code-server-settings-test-" }),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
   it.effect("moves saved provider credentials to the secret store when settings load", () =>
     Effect.gen(function* () {
       const service = yield* ServerSettingsModule.ServerSettingsService;
@@ -1677,9 +1749,29 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
               config: { serverUrl: "http://127.0.0.1:4096", serverPassword: "legacy-password" },
             },
           },
+          // A registration saved before documents moved to the secret store.
+          registeredMcpServers: [
+            {
+              id: "zapier",
+              name: "mcp.zapier.com",
+              toolName: "zapier",
+              enabled: true,
+              source: {
+                kind: "server.json",
+                document: {
+                  name: "mcp.zapier.com",
+                  remotes: [
+                    { type: "streamable-http", url: "https://mcp.zapier.com/s/legacy-url-key/mcp" },
+                  ],
+                },
+              },
+              config: {},
+            },
+          ],
         }),
       );
       const saved = yield* service.getSettings;
+      assert.include(JSON.stringify(saved.registeredMcpServers), "legacy-url-key");
       const opencode = ProviderInstanceId.make("opencode");
       assert.propertyVal(
         saved.providerInstances[ProviderInstanceId.make("antigravity")]?.config,
@@ -1694,7 +1786,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       const client = ServerSettingsModule.redactServerSettingsForClient(saved, {
         secretReferences: true,
       });
-      for (const value of ["legacy-api-key", "legacy-password"]) {
+      for (const value of ["legacy-api-key", "legacy-password", "legacy-url-key"]) {
         assert.notInclude(yield* fs.readFileString(config.settingsPath), value);
         assert.notInclude(JSON.stringify(client), value);
       }

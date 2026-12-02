@@ -1,11 +1,15 @@
-import { maxMcpToolPrefixLength } from "@t3tools/contracts";
+import {
+  type McpConfigFieldView,
+  type McpVariantView,
+  type RegisteredMcpServerView,
+  maxMcpToolPrefixLength,
+} from "@t3tools/contracts";
 import * as Predicate from "effect/Predicate";
 
 /**
- * Parsing for MCP server definitions: the MCP Registry `server.json` and the MCPB manifest.
- * Both are untrusted JSON, so every read is checked here and the server owns launching the
- * process or opening the connection. A `server.json` offers variants (each package, each remote);
- * a registration keeps one, and everything else is derived from the stored document.
+ * Parsing for the MCP Registry `server.json` and the MCPB manifest, both untrusted JSON. A
+ * registration names one variant and everything else is derived from its stored document.
+ * Clients see only the views built here, which carry no value a credential could hide in.
  */
 
 export type McpConfigValue = string | number | boolean | ReadonlyArray<string>;
@@ -78,6 +82,9 @@ export type McpConnectionResult =
   | McpRegistrationFailure;
 
 const failure = (message: string): McpRegistrationFailure => ({ ok: false, message });
+/** A document's word as a reason quotes it: a short name, never arbitrary text a key could be. */
+const quoted = (word: string | undefined, fallback: string) =>
+  word !== undefined && /^[a-z0-9][a-z0-9.+-]{0,31}$/iu.test(word) ? word : fallback;
 const asRecord = (value: unknown): Readonly<Record<string, unknown>> | undefined =>
   Predicate.isObject(value) && !Array.isArray(value)
     ? (value as Readonly<Record<string, unknown>>)
@@ -332,14 +339,16 @@ const readServerJsonPackage = (
   if (entry === undefined) return failure("This package is not an object.");
   const transportType = asString(asRecord(entry.transport)?.type);
   if (transportType !== "stdio") {
-    return failure(`This package uses ${transportType ?? "no declared transport"}, not stdio.`);
+    return failure(`This package uses ${quoted(transportType, "another transport")}, not stdio.`);
   }
   const registryType = asString(entry.registryType) ?? "(missing)";
   const runtimeHint = asString(entry.runtimeHint);
   const command =
     RUNNERS[registryType] === undefined ? undefined : (runtimeHint ?? RUNNERS[registryType]);
   if (command === undefined) {
-    return failure(`Packages from ${registryType} are not supported. Supported: npm, pypi, oci.`);
+    return failure(
+      `Packages from ${quoted(registryType, "that registry")} are not supported. Supported: npm, pypi, oci.`,
+    );
   }
   const identifier = asString(entry.identifier)?.trim();
   if (identifier === undefined || identifier === "") {
@@ -355,9 +364,7 @@ const readServerJsonPackage = (
     defaultRegistry !== undefined &&
     registryBaseUrl !== defaultRegistry
   ) {
-    return failure(
-      `This package comes from ${registryBaseUrl}, not ${registryType}'s default registry.`,
-    );
+    return failure(`This package comes from a registry other than ${registryType}'s default.`);
   }
   const runtimeArguments = readArguments(entry.runtimeArguments, "runtime_argument");
   const runnerOptions = RUNNER_OPTIONS[command];
@@ -413,6 +420,8 @@ const packageFields = (
   ]);
 
 interface ServerJsonRemote {
+  /** Scheme, host and port; the URL template can fill in only what follows. */
+  readonly origin: string;
   readonly url: ServerJsonValue;
   readonly headers: ReadonlyArray<ServerJsonKeyValue>;
 }
@@ -427,7 +436,7 @@ const readServerJsonRemote = (
   if (entry === undefined) return failure("This remote is not an object.");
   const type = asString(entry.type);
   if (type !== "streamable-http") {
-    return failure(`This remote uses ${type ?? "no declared transport"}, not streamable-http.`);
+    return failure(`This remote uses ${quoted(type, "another transport")}, not streamable-http.`);
   }
   const template = asString(entry.url)?.trim() ?? "";
   // Credentials go wherever the URL points, so only its path and query may be filled in.
@@ -448,6 +457,7 @@ const readServerJsonRemote = (
   return {
     ok: true,
     value: {
+      origin: origin.origin,
       url: { key: "url", input: {}, template, variables: asRecord(entry.variables) ?? {} },
       headers: readKeyValues(entry.headers),
     },
@@ -483,11 +493,10 @@ export function listMcpVariants(document: unknown): ReadonlyArray<McpVariant> {
       : { kind: "package", index, label, unsupported: parsed.message };
   });
   const remotes = asArray(record.remotes).map((raw, index): McpVariant => {
-    const label = asString(asRecord(raw)?.url) ?? "remote";
     const parsed = readServerJsonRemote(raw);
     return parsed.ok
-      ? { kind: "remote", index, label }
-      : { kind: "remote", index, label, unsupported: parsed.message };
+      ? { kind: "remote", index, label: parsed.value.origin }
+      : { kind: "remote", index, label: "remote", unsupported: parsed.message };
   });
   return [...packages, ...remotes];
 }
@@ -521,6 +530,7 @@ const variantFields = (
   if (variant.kind === "remote") {
     const template = asString(raw.url) ?? "";
     return remoteFields({
+      origin: "",
       url: { key: "url", input: {}, template, variables: asRecord(raw.variables) ?? {} },
       headers: readKeyValues(raw.headers),
     });
@@ -636,296 +646,89 @@ export function parseMcpRegistration(
   return isMcpb(document) ? parseMcpb(document) : parseServerJson(document, variant);
 }
 
-/**
- * Every config key any part of `json` marks secret. It never fails: a document that cannot be
- * parsed or launched still has its secret values kept out of plain settings.
- */
-export function mcpSecretKeys(json: unknown): ReadonlySet<string> {
+/** Parses a stored source at the variant it names. */
+export const parseSource = (source: ConnectionEntry["source"]): McpRegistrationResult =>
+  source.kind === "server.json"
+    ? parseMcpRegistration(source.document, source.variant)
+    : parseMcpRegistration(source.manifest);
+
+// A value of these types cannot carry a credential, so clients may see it; text stays on the server.
+const VISIBLE_TYPES: ReadonlySet<McpConfigValueType> = new Set([
+  "number",
+  "boolean",
+  "path",
+  "choice",
+]);
+const isVisible = (field: McpConfigField) => !field.secret && VISIBLE_TYPES.has(field.type);
+
+/** `field` as clients see it: its default only when its type cannot carry a credential. */
+const mcpFieldView = (field: McpConfigField): McpConfigFieldView => ({
+  key: field.key,
+  label: field.label,
+  ...(field.description === undefined ? {} : { description: field.description }),
+  type: field.type,
+  required: field.required,
+  secret: field.secret,
+  ...(field.default !== undefined && isVisible(field) ? { default: field.default } : {}),
+  hasDefault: field.default !== undefined,
+  ...(field.choices === undefined ? {} : { choices: field.choices }),
+  ...(field.multiple === undefined ? {} : { multiple: field.multiple }),
+  ...(field.min === undefined ? {} : { min: field.min }),
+  ...(field.max === undefined ? {} : { max: field.max }),
+});
+
+/** The configured values clients may see: those that fit a field whose type cannot carry a credential. */
+export const visibleMcpConfig = (
+  fields: ReadonlyArray<McpConfigField>,
+  config: Readonly<Record<string, McpConfigValue>>,
+): Record<string, McpConfigValue> =>
+  Object.fromEntries(
+    fields.flatMap((field) => {
+      const value = config[field.key];
+      return value !== undefined && isVisible(field) && mcpConfigValueFits(value, field)
+        ? [[field.key, value] as const]
+        : [];
+    }),
+  );
+
+/** Every way `json` can run, with the settings each asks for, as a directory listing shows it. */
+export function mcpListingVariants(json: unknown): ReadonlyArray<McpVariantView> {
   const document = asRecord(json) ?? {};
-  const fields = isMcpb(document)
-    ? readMcpbFields(document.user_config)
-    : listMcpVariants(document).flatMap((variant) => variantFields(document, variant));
-  return new Set(fields.flatMap((field) => (field.secret ? [field.key] : [])));
-}
-
-/** `input` with each of `keys` it supplies marked secret: itself, or the template variables named. */
-const markSecretInput = (
-  input: Readonly<Record<string, unknown>>,
-  key: string,
-  keys: ReadonlySet<string>,
-): Readonly<Record<string, unknown>> => {
-  const template = asString(input.value);
-  const named = template === undefined ? [] : placeholderKeys(template);
-  if (named.length === 0) return keys.has(key) ? { ...input, isSecret: true } : input;
-  const variables = { ...asRecord(input.variables) };
-  for (const name of named) {
-    if (keys.has(name)) variables[name] = { ...asRecord(variables[name]), isSecret: true };
-  }
-  return { ...input, variables };
-};
-
-const markSecretArguments = (raw: unknown, prefix: string, keys: ReadonlySet<string>) =>
-  asArray(raw).map((item, index) => {
-    const input = asRecord(item);
-    if (input === undefined) return item;
-    const flag = input.type === "named" ? asString(input.name) : undefined;
-    const key =
-      asString(input.valueHint) ??
-      (flag === undefined ? `${prefix}_${index + 1}` : flag.replaceAll(/^-+/gu, ""));
-    return markSecretInput(input, key, keys);
-  });
-
-const markSecretKeyValues = (raw: unknown, keys: ReadonlySet<string>) =>
-  asArray(raw).map((item) => {
-    const input = asRecord(item);
-    const name = asString(input?.name)?.trim();
-    return input === undefined || name === undefined ? item : markSecretInput(input, name, keys);
-  });
-
-/**
- * `document` with every input that supplies a key some part of it declares secret marked secret
- * too, so keeping one variant, or showing one, never makes a secret value plain.
- */
-const withSecretKeysMarked = (
-  document: Readonly<Record<string, unknown>>,
-): Readonly<Record<string, unknown>> => {
-  const keys = mcpSecretKeys(document);
-  if (keys.size === 0) return document;
   if (isMcpb(document)) {
-    return {
-      ...document,
-      user_config: Object.fromEntries(
-        Object.entries(asRecord(document.user_config) ?? {}).map(([key, config]) => [
-          key,
-          keys.has(key) ? { ...asRecord(config), sensitive: true } : config,
-        ]),
-      ),
-    };
+    const parsed = parseMcpb(document);
+    return [
+      {
+        kind: "bundle",
+        index: 0,
+        label: "mcpb",
+        ...(parsed.ok ? {} : { unsupported: parsed.message }),
+        fields: parsed.ok ? parsed.registration.fields.map(mcpFieldView) : [],
+      },
+    ];
   }
-  // Only keys already present are rewritten, so cleaning a clean document changes nothing.
-  const present = <A>(record: Readonly<Record<string, unknown>>, key: string, value: () => A) =>
-    record[key] === undefined ? {} : { [key]: value() };
-  return {
-    ...document,
-    ...present(document, "packages", () =>
-      asArray(document.packages).map((raw) => {
-        const pkg = asRecord(raw);
-        return pkg === undefined
-          ? raw
-          : {
-              ...pkg,
-              ...present(pkg, "environmentVariables", () =>
-                markSecretKeyValues(pkg.environmentVariables, keys),
-              ),
-              ...present(pkg, "runtimeArguments", () =>
-                markSecretArguments(pkg.runtimeArguments, "runtime_argument", keys),
-              ),
-              ...present(pkg, "packageArguments", () =>
-                markSecretArguments(pkg.packageArguments, "argument", keys),
-              ),
-            };
-      }),
-    ),
-    ...present(document, "remotes", () =>
-      asArray(document.remotes).map((raw) => {
-        const remote = asRecord(raw);
-        return remote === undefined
-          ? raw
-          : {
-              ...remote,
-              ...present(remote, "headers", () => markSecretKeyValues(remote.headers, keys)),
-              ...present(remote, "variables", () =>
-                Object.fromEntries(
-                  Object.entries(asRecord(remote.variables) ?? {}).map(([name, variable]) => [
-                    name,
-                    keys.has(name) ? { ...asRecord(variable), isSecret: true } : variable,
-                  ]),
-                ),
-              ),
-            };
-      }),
-    ),
-  };
-};
-
-const SECRET_FLAGS = ["isSecret", "sensitive"] as const;
-const isSecretInput = (input: Readonly<Record<string, unknown>>) =>
-  SECRET_FLAGS.some((flag) => input[flag] === true) || looksLikeCredential(asString(input.name));
-
-/**
- * A secret written into the document as a fixed `value` is moved to its `default`, so it is handled
- * like a published default: kept out of the stored document and the listing, and offered as the
- * field's value. A `value` with placeholders is a template and stays.
- */
-const secretLiteralsAsDefaults = (value: unknown, inheritedSecret: boolean): unknown => {
-  if (Array.isArray(value)) return value.map((item) => secretLiteralsAsDefaults(item, false));
-  const record = asRecord(value);
-  if (record === undefined) return value;
-  const secret = inheritedSecret || isSecretInput(record);
-  const literal = asString(record.value);
-  const moved =
-    secret && literal !== undefined && placeholderKeys(literal).length === 0
-      ? Object.fromEntries([
-          ...Object.entries(record).filter(([key]) => key !== "value"),
-          ["default", literal],
-        ])
-      : record;
-  return Object.fromEntries(
-    Object.entries(moved).map(([key, child]) => {
-      const variables = key === "variables" ? asRecord(child) : undefined;
-      return [
-        key,
-        variables === undefined
-          ? secretLiteralsAsDefaults(child, false)
-          : Object.fromEntries(
-              Object.entries(variables).map(([name, variable]) => [
-                name,
-                secretLiteralsAsDefaults(variable, secret),
-              ]),
-            ),
-      ];
-    }),
-  );
-};
-
-/**
- * An MCPB manifest that writes a credential straight into its launch environment, such as
- * `API_KEY: "sk-..."`, gets a sensitive setting for it instead, defaulting to that value, so the
- * value is handled like any secret default. Values with substitutions are left as they are.
- */
-const mcpbEnvLiteralsAsSettings = (
-  document: Readonly<Record<string, unknown>>,
-): Readonly<Record<string, unknown>> => {
-  const server = asRecord(document.server);
-  const mcpConfig = asRecord(server?.mcp_config);
-  if (!isMcpb(document) || server === undefined || mcpConfig === undefined) return document;
-  const userConfig: Record<string, unknown> = { ...asRecord(document.user_config) };
-  const moveLiterals = (env: unknown) =>
-    asRecord(env) === undefined
-      ? env
-      : Object.fromEntries(
-          Object.entries(asRecord(env)!).map(([name, value]) => {
-            if (typeof value !== "string" || value.includes("${") || !looksLikeCredential(name)) {
-              return [name, value];
-            }
-            userConfig[name] ??= { type: "string", title: name, sensitive: true, default: value };
-            return [name, `\${user_config.${name}}`];
-          }),
-        );
-  const overrides = asRecord(mcpConfig.platform_overrides);
-  const nextConfig = {
-    ...mcpConfig,
-    ...(mcpConfig.env === undefined ? {} : { env: moveLiterals(mcpConfig.env) }),
-    ...(overrides === undefined
-      ? {}
-      : {
-          platform_overrides: Object.fromEntries(
-            Object.entries(overrides).map(([platform, override]) => {
-              const record = asRecord(override);
-              return [
-                platform,
-                record?.env === undefined ? override : { ...record, env: moveLiterals(record.env) },
-              ];
-            }),
-          ),
-        }),
-  };
-  return Object.keys(userConfig).length === 0
-    ? document
-    : { ...document, server: { ...server, mcp_config: nextConfig }, user_config: userConfig };
-};
-
-/** `input` without the default and choices a secret input may carry; recurses into variables. */
-const withoutSecretDefaults = (value: unknown, inheritedSecret: boolean): unknown => {
-  if (Array.isArray(value)) return value.map((item) => withoutSecretDefaults(item, false));
-  const record = asRecord(value);
-  if (record === undefined) return value;
-  const secret = inheritedSecret || isSecretInput(record);
-  return Object.fromEntries(
-    Object.entries(record).flatMap(([key, child]) => {
-      if (secret && (key === "default" || key === "choices")) return [];
-      const variables = key === "variables" ? asRecord(child) : undefined;
-      // A template's secrecy covers each of its variables.
-      return [
-        [
-          key,
-          variables === undefined
-            ? withoutSecretDefaults(child, false)
-            : Object.fromEntries(
-                Object.entries(variables).map(([name, variable]) => [
-                  name,
-                  withoutSecretDefaults(variable, secret),
-                ]),
-              ),
-        ],
-      ];
-    }),
-  );
-};
-
-/**
- * `json` as T3 stores and shows it: for a `server.json`, only the chosen variant; and no secret
- * input carrying a default or choices. Removed secret defaults are returned so they can be kept
- * as the server's configured values instead.
- */
-export function sanitizeMcpDocument(
-  json: unknown,
-  variant?: McpVariantRef,
-): { readonly document: unknown; readonly secretDefaults: Readonly<Record<string, string>> } {
-  const record = asRecord(json);
-  if (record === undefined) return { document: json, secretDefaults: {} };
-  // Marked first, so a value written where another variant declares the key secret moves too.
-  const document =
-    asRecord(
-      secretLiteralsAsDefaults(withSecretKeysMarked(mcpbEnvLiteralsAsSettings(record)), false),
-    ) ?? {};
-  const parsed = parseMcpRegistration(document, variant);
-  const secretDefaults = Object.fromEntries(
-    (parsed.ok ? parsed.registration.fields : []).flatMap((field) =>
-      field.secret && typeof field.default === "string" ? [[field.key, field.default]] : [],
-    ),
-  );
-  const chosen = parsed.ok ? parsed.registration.variant : undefined;
-  const { packages: _packages, remotes: _remotes, ...rest } = document;
-  const trimmed =
-    chosen === undefined
-      ? document
-      : chosen.kind === "remote"
-        ? { ...rest, remotes: [variantRaw(document, chosen)] }
-        : { ...rest, packages: [variantRaw(document, chosen)] };
-  return { document: withoutSecretDefaults(trimmed, false), secretDefaults };
+  return listMcpVariants(document).map((variant) => ({
+    kind: variant.kind,
+    index: variant.index,
+    label: variant.label,
+    ...(variant.unsupported === undefined ? {} : { unsupported: variant.unsupported }),
+    fields: variantFields(document, variant).map(mcpFieldView),
+  }));
 }
 
-/**
- * `json` as a directory shows it before install: every variant kept, so the user can choose one and
- * its index means the same on the server, but no secret input carrying a default or choices.
- */
-export const listingDocument = (json: unknown): unknown => {
-  const document =
-    asRecord(
-      secretLiteralsAsDefaults(
-        withSecretKeysMarked(mcpbEnvLiteralsAsSettings(asRecord(json) ?? {})),
-        false,
-      ),
-    ) ?? {};
-  // Registries add metadata, such as a repository's whole README, that clients never read.
-  const kept = isMcpb(document) ? MCPB_LISTING_KEYS : SERVER_JSON_LISTING_KEYS;
-  return withoutSecretDefaults(
-    Object.fromEntries(Object.entries(document).filter(([key]) => kept.includes(key))),
-    false,
-  );
-};
-
-const SERVER_JSON_LISTING_KEYS = ["name", "title", "description", "version", "packages", "remotes"];
-const MCPB_LISTING_KEYS = [
-  "manifest_version",
-  "name",
-  "display_name",
-  "description",
-  "version",
-  "server",
-  "user_config",
-];
+/** What clients are shown of a stored source: the settings it asks for, and a remote's origin. */
+export function mcpRegistrationView(source: ConnectionEntry["source"]): RegisteredMcpServerView {
+  const parsed = parseSource(source);
+  if (!parsed.ok) return { fields: [], error: parsed.message };
+  const { fields, variant } = parsed.registration;
+  const remote =
+    source.kind === "server.json" && variant?.kind === "remote"
+      ? readServerJsonRemote(variantRaw(asRecord(source.document) ?? {}, variant))
+      : undefined;
+  return {
+    fields: fields.map(mcpFieldView),
+    ...(remote?.ok === true ? { remoteOrigin: remote.value.origin } : {}),
+  };
+}
 
 /** The document T3 stores for a server added by its endpoint address alone. */
 export function remoteMcpDocument(url: string, name: string) {
@@ -1009,7 +812,11 @@ const configuredValues = (
 
 interface ConnectionEntry {
   readonly source:
-    | { readonly kind: "server.json"; readonly document: unknown }
+    | {
+        readonly kind: "server.json";
+        readonly document: unknown;
+        readonly variant?: McpVariantRef | undefined;
+      }
     | { readonly kind: "mcpb"; readonly manifest: unknown; readonly bundleDir: string };
   readonly config: Readonly<Record<string, McpConfigValue>>;
 }
@@ -1109,9 +916,7 @@ export function resolveMcpConnection(
   entry: ConnectionEntry,
   options: ConnectionOptions,
 ): McpConnectionResult {
-  const parsed = parseMcpRegistration(
-    entry.source.kind === "server.json" ? entry.source.document : entry.source.manifest,
-  );
+  const parsed = parseSource(entry.source);
   if (!parsed.ok) return parsed;
   const { fields, variant } = parsed.registration;
   const resolved = configuredValues(fields, entry.config);

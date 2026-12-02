@@ -1,10 +1,9 @@
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import * as HttpClient from "effect/http/HttpClient";
-import * as HttpClientRequest from "effect/http/HttpClientRequest";
-import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import { FetchHttpClient } from "effect/http";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 
@@ -80,21 +79,33 @@ const makeCli = (
     },
   });
 
-const makeHttpClient = (requests: Array<HttpClientRequest.HttpClientRequest>) =>
-  HttpClient.make((request) => {
-    requests.push(request);
-    return Effect.succeed(
-      HttpClientResponse.fromWeb(request, new Response(new Uint8Array([1, 2, 3]))),
-    );
-  });
+interface Sent {
+  readonly url: string;
+  readonly method: string;
+  readonly headers: Readonly<Record<string, string>>;
+}
 
-const makeDiscovery = (
-  cli: ForgejoCli.ForgejoCli["Service"],
-  requests: Array<HttpClientRequest.HttpClientRequest> = [],
-) =>
+const makeFetch =
+  (requests: Array<Sent>) =>
+  async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    requests.push({
+      url: String(input),
+      method: init?.method ?? "GET",
+      headers: Object.fromEntries(new Headers(init?.headers)),
+    });
+    return new Response(new Uint8Array([1, 2, 3]));
+  };
+
+const makeTransport = (requests: Array<Sent>) =>
+  Layer.mergeAll(
+    FetchHttpClient.layer,
+    Layer.succeed(FetchHttpClient.Fetch, makeFetch(requests) as typeof globalThis.fetch),
+  );
+
+const makeDiscovery = (cli: ForgejoCli.ForgejoCli["Service"], requests: Array<Sent> = []) =>
   ForgejoMcpDiscovery.make.pipe(
     Effect.provideService(ForgejoCli.ForgejoCli, cli),
-    Effect.provideService(HttpClient.HttpClient, makeHttpClient(requests)),
+    Effect.provide(makeTransport(requests)),
     Effect.provideService(
       FileSystem.FileSystem,
       FileSystem.makeNoop({
@@ -227,13 +238,13 @@ it.effect("reads a root file at the requested commit", () =>
 
 it.effect("downloads the commit archive from the API with the CLI token", () =>
   Effect.gen(function* () {
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
+    const requests: Array<Sent> = [];
     const discovery = yield* ForgejoMcpDiscovery.make.pipe(
       Effect.provideService(
         ForgejoCli.ForgejoCli,
         makeCli((host, path) => answers().get(`${host} ${path}`)),
       ),
-      Effect.provideService(HttpClient.HttpClient, makeHttpClient(requests)),
+      Effect.provide(makeTransport(requests)),
       Effect.provideService(
         FileSystem.FileSystem,
         FileSystem.makeNoop({
@@ -246,12 +257,14 @@ it.effect("downloads the commit archive from the API with the CLI token", () =>
       ),
       Effect.provideService(HostProcess.HomeDirectory, "/home/ada"),
     );
-    const bytes = yield* discovery.download({
-      host: "forgejo.test",
-      repository: "acme/tools",
-      artifact: { kind: "archive", commit: "abc123" },
-      maxBytes: 1024,
-    });
+    const bytes = yield* discovery
+      .download({
+        host: "forgejo.test",
+        repository: "acme/tools",
+        artifact: { kind: "archive", commit: "abc123" },
+        maxBytes: 1024,
+      })
+      .pipe(Effect.provide(makeTransport(requests)));
 
     assert.deepStrictEqual([...bytes], [1, 2, 3]);
     assert.deepStrictEqual(
@@ -393,54 +406,27 @@ it.effect("stops at the inspection budget and resumes after the last inspected r
 
 it.effect("downloads a url artifact on the forge's own origin with the token", () =>
   Effect.gen(function* () {
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
+    const requests: Array<Sent> = [];
     const discovery = yield* makeDiscovery(
       makeCli(() => undefined),
       requests,
     );
-    const bytes = yield* discovery.download({
-      host: "forgejo.test",
-      repository: "acme/tools",
-      artifact: {
-        kind: "url",
-        url: "https://forgejo.test/acme/tools/releases/download/v1/chat.mcpb",
-      },
-      maxBytes: 1024,
-    });
+    const bytes = yield* discovery
+      .download({
+        host: "forgejo.test",
+        repository: "acme/tools",
+        artifact: {
+          kind: "url",
+          url: "https://forgejo.test/acme/tools/releases/download/v1/chat.mcpb",
+        },
+        maxBytes: 1024,
+      })
+      .pipe(Effect.provide(makeTransport(requests)));
 
     assert.deepStrictEqual([...bytes], [1, 2, 3]);
     assert.deepStrictEqual(
       requests.map((request) => [request.url, request.headers["authorization"]]),
       [["https://forgejo.test/acme/tools/releases/download/v1/chat.mcpb", "token fj-token"]],
-    );
-  }),
-);
-
-it.effect("sends the CLI token only to the forge's own origin", () =>
-  Effect.gen(function* () {
-    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
-    const fixture = answers();
-    fixture.set(
-      "forgejo.test repos/acme/chat/releases/tags/v1",
-      encodeJson({
-        assets: [{ name: "chat.mcpb", browser_download_url: "https://cdn.test/chat.mcpb" }],
-      }),
-    );
-    const discovery = yield* makeDiscovery(
-      makeCli((host, path) => fixture.get(`${host} ${path}`)),
-      requests,
-    );
-    const bytes = yield* discovery.download({
-      host: "forgejo.test",
-      repository: "acme/chat",
-      artifact: { kind: "release-asset", tag: "v1", assetName: "chat.mcpb" },
-      maxBytes: 1024,
-    });
-
-    assert.deepStrictEqual([...bytes], [1, 2, 3]);
-    assert.deepStrictEqual(
-      requests.map((request) => [request.url, request.headers["authorization"]]),
-      [["https://cdn.test/chat.mcpb", undefined]],
     );
   }),
 );

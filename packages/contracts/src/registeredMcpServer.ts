@@ -48,9 +48,24 @@ export const RegisteredMcpServerMetadata = Schema.Struct({
 });
 export type RegisteredMcpServerMetadata = typeof RegisteredMcpServerMetadata.Type;
 
-/** The pasted document verbatim, so the launch command can be re-derived without the registry. */
+/** One way to run a `server.json` server: an entry in its `packages` or its `remotes`. */
+export const McpVariantRef = Schema.Struct({
+  kind: Schema.Literals(["package", "bundle", "remote"]),
+  index: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+export type McpVariantRef = typeof McpVariantRef.Type;
+
+/**
+ * The document verbatim, so the launch command can be re-derived without the registry. The server
+ * keeps it in the secret store, since a document can carry a key anywhere; clients never get it.
+ */
 export const RegisteredMcpServerSource = Schema.Union([
-  Schema.Struct({ kind: Schema.Literal("server.json"), document: Schema.Unknown }),
+  Schema.Struct({
+    kind: Schema.Literal("server.json"),
+    document: Schema.Unknown,
+    /** The package or remote it runs; the first T3 can run when absent. */
+    variant: Schema.optionalKey(McpVariantRef),
+  }),
   Schema.Struct({
     kind: Schema.Literal("mcpb"),
     manifest: Schema.Unknown,
@@ -59,9 +74,49 @@ export const RegisteredMcpServerSource = Schema.Union([
 ]);
 export type RegisteredMcpServerSource = typeof RegisteredMcpServerSource.Type;
 
+/** A setting a server asks for, as clients see it: never a value that could be a credential. */
+export const McpConfigFieldView = Schema.Struct({
+  key: Schema.String,
+  label: Schema.String,
+  description: Schema.optionalKey(Schema.String),
+  type: Schema.Literals(["string", "number", "boolean", "path", "choice"]),
+  required: Schema.Boolean,
+  /** Entered masked. Every text value is stored as a secret whatever this says. */
+  secret: Schema.Boolean,
+  /** Only for a number, switch, path or choice; a text default stays on the server. */
+  default: Schema.optionalKey(RegisteredMcpServerConfigValue),
+  hasDefault: Schema.Boolean,
+  choices: Schema.optionalKey(Schema.Array(Schema.String)),
+  multiple: Schema.optionalKey(Schema.Boolean),
+  min: Schema.optionalKey(Schema.Number),
+  max: Schema.optionalKey(Schema.Number),
+});
+export type McpConfigFieldView = typeof McpConfigFieldView.Type;
+
+/** One variant of a listing as clients see it, with the settings it asks for. */
+export const McpVariantView = Schema.Struct({
+  ...McpVariantRef.fields,
+  /** A package name, or a remote's origin; never a remote's path or query, which can carry a key. */
+  label: Schema.String,
+  /** Why T3 cannot run it; absent when it can. */
+  unsupported: Schema.optionalKey(Schema.String),
+  fields: Schema.Array(McpConfigFieldView),
+});
+export type McpVariantView = typeof McpVariantView.Type;
+
+/** What clients are shown of a registered server's source in place of the document. */
+export const RegisteredMcpServerView = Schema.Struct({
+  fields: Schema.Array(McpConfigFieldView),
+  /** A remote server's endpoint origin. */
+  remoteOrigin: Schema.optionalKey(Schema.String),
+  /** Why the source cannot be read or run. */
+  error: Schema.optionalKey(Schema.String),
+});
+export type RegisteredMcpServerView = typeof RegisteredMcpServerView.Type;
+
 /**
- * One locally launched MCP server the user registered. A secret config value is kept in the
- * settings secret store, so `config` holds only the redaction marker for a saved one.
+ * One MCP server the user registered. Its source document and every text config value are kept in
+ * the settings secret store, so plain settings hold only redaction markers for them.
  */
 export const RegisteredMcpServerEntry = Schema.Struct({
   /** Stable id, also the settings page path. */
@@ -73,6 +128,8 @@ export const RegisteredMcpServerEntry = Schema.Struct({
   source: RegisteredMcpServerSource,
   config: Schema.Record(Schema.String, RegisteredMcpServerConfigValue),
   metadata: Schema.optionalKey(RegisteredMcpServerMetadata),
+  /** Only in what clients receive, derived from the source on the server. */
+  view: Schema.optionalKey(RegisteredMcpServerView),
 });
 export type RegisteredMcpServerEntry = typeof RegisteredMcpServerEntry.Type;
 

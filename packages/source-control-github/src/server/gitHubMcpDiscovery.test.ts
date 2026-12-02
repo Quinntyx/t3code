@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { FetchHttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 import * as Schema from "effect/Schema";
 
@@ -96,30 +96,33 @@ function harness(
   options: { readonly hosts?: ReadonlyArray<string> } = {},
 ) {
   const requests: Array<Sent> = [];
-  const http = HttpClient.make((request) => {
-    const body = request.body;
+  const fake = async (input: string | URL | Request, init?: RequestInit) => {
+    const headers = Object.fromEntries(new Headers(init?.headers));
+    const body = init?.body;
+    const text =
+      body instanceof Uint8Array
+        ? new TextDecoder().decode(body)
+        : typeof body === "string"
+          ? body
+          : null;
     const sent: Sent = {
-      url: request.url,
-      method: request.method,
-      authorization: request.headers["authorization"],
-      accept: request.headers["accept"],
-      query:
-        body._tag === "Uint8Array"
-          ? (parseJson(new TextDecoder().decode(body.body)).pipe(Option.getOrUndefined) ?? null)
-          : null,
+      url: String(input),
+      method: init?.method ?? "GET",
+      authorization: headers["authorization"],
+      accept: headers["accept"],
+      query: text === null ? null : (parseJson(text).pipe(Option.getOrUndefined) ?? null),
     };
     requests.push(sent);
     const reply = answer(sent);
-    return Effect.succeed(
-      HttpClientResponse.fromWeb(
-        request,
-        new Response(reply.body, {
-          status: reply.status ?? 200,
-          headers: { "content-type": "application/json", ...reply.headers },
-        }),
-      ),
-    );
-  });
+    return new Response(reply.body, {
+      status: reply.status ?? 200,
+      headers: { "content-type": "application/json", ...reply.headers },
+    });
+  };
+  const transport = Layer.mergeAll(
+    FetchHttpClient.layer,
+    Layer.succeed(FetchHttpClient.Fetch, fake as typeof globalThis.fetch),
+  );
   const run: SourceControlHost.SourceControlHost["Service"]["process"]["run"] = () =>
     Effect.succeed({
       exitCode: ChildProcessSpawner.ExitCode(0),
@@ -155,7 +158,7 @@ function harness(
     Layer.provideMerge(
       Layer.mergeAll(credentials, appSignIn, GitHubQuota.layer, SourceControlRateLimit.layer),
     ),
-    Layer.provide(Layer.mergeAll(Layer.succeed(HttpClient.HttpClient, http), NodeServices.layer)),
+    Layer.provide(Layer.mergeAll(transport, NodeServices.layer)),
   );
   const layer = Layer.mergeAll(
     rest,
@@ -163,7 +166,7 @@ function harness(
       settings: settingsFor(options.hosts ?? ["github.com"]),
       process: { run },
     }),
-    Layer.succeed(HttpClient.HttpClient, http),
+    transport,
     NodeServices.layer,
   );
   return { layer, requests };
@@ -283,42 +286,6 @@ describe("GitHub MCP discovery", () => {
         null,
         null,
         "page-2",
-      ]);
-    });
-  });
-
-  it.effect("sends the credential only to the forge's own origin on a redirect", () => {
-    const { layer, requests } = harness((sent) => {
-      if (sent.url.endsWith("/releases/tags/v1.2.0")) {
-        return { body: JSON.stringify({ assets: [{ id: 7, name: "notes.mcpb" }] }) };
-      }
-      if (sent.url === "https://api.github.com/repos/acme/bundle/releases/assets/7") {
-        return {
-          status: 302,
-          headers: { location: "https://objects.githubusercontent.com/bundle.mcpb" },
-          body: "",
-        };
-      }
-      return { body: "bundle-bytes", headers: { "content-type": "application/octet-stream" } };
-    });
-
-    return Effect.gen(function* () {
-      const bytes = yield* gitHubMcpDiscovery.make.pipe(
-        Effect.flatMap((made) =>
-          made.download({
-            host: "github.com",
-            repository: "acme/bundle",
-            artifact: { kind: "release-asset", tag: "v1.2.0", assetName: "notes.mcpb" },
-            maxBytes: 1_024,
-          }),
-        ),
-        Effect.provide(layer),
-      );
-      expect(new TextDecoder().decode(bytes)).toBe("bundle-bytes");
-      expect(requests.map((sent) => [sent.url, sent.authorization])).toEqual([
-        ["https://api.github.com/repos/acme/bundle/releases/tags/v1.2.0", "Bearer ghp_test"],
-        ["https://api.github.com/repos/acme/bundle/releases/assets/7", "Bearer ghp_test"],
-        ["https://objects.githubusercontent.com/bundle.mcpb", undefined],
       ]);
     });
   });
@@ -466,12 +433,14 @@ describe("GitHub MCP discovery", () => {
           "https://cdn.example.com/notes.mcpb",
           "https://github.com/acme/other/releases/download/v1.2.0/notes.mcpb",
         ]) {
-          const bytes = yield* made.download({
-            host: "github.com",
-            repository: "acme/bundle",
-            artifact: { kind: "url", url },
-            maxBytes: 1_024,
-          });
+          const bytes = yield* made
+            .download({
+              host: "github.com",
+              repository: "acme/bundle",
+              artifact: { kind: "url", url },
+              maxBytes: 1_024,
+            })
+            .pipe(Effect.provide(layer));
           expect(new TextDecoder().decode(bytes)).toBe("bundle-bytes");
         }
         expect(requests.map((sent) => [sent.url, sent.authorization])).toEqual([

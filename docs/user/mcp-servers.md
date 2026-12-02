@@ -9,7 +9,7 @@ Open **Settings → Capabilities** and search the directory. It lists:
 - servers from the official MCP Registry and the GitHub MCP Registry
 - your own repositories, private ones included, that contain a `server.json`, an MCPB `manifest.json`, or `.mcpb` files on their latest release. T3 Code searches them with the GitHub, GitLab, Forgejo or Bitbucket accounts set up under **Settings → Source control & issues**.
 
-Choose **Install**. If the server declares settings, such as an API key, fill them in; secret fields are kept in the secret store. A server whose required settings are empty is installed but stays off until you set them. When a listing offers both a local package and a remote endpoint, the install dialog lets you choose.
+Choose **Install**. If the server declares settings, such as an API key, fill them in. T3 Code keeps every text setting in its secret store, so once saved, a text setting can be replaced or cleared but not read back. A server whose required settings are empty is installed but stays off until you set them. When a listing offers both a local package and a remote endpoint, the install dialog lets you choose.
 
 Under **All environments**, one install goes to every environment you tick. Each environment fetches the server with its own access, so a private repository only installs where that environment's account can read it, and each environment reports its own result.
 

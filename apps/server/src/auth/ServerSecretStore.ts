@@ -160,6 +160,8 @@ export class ServerSecretStore extends Context.Service<
       bytes: number,
     ) => Effect.Effect<Uint8Array, SecretStoreError>;
     readonly remove: (name: string) => Effect.Effect<void, SecretStoreError>;
+    /** The names of stored secrets starting with `prefix`; absent where a store cannot list. */
+    readonly names?: (prefix: string) => Effect.Effect<ReadonlyArray<string>, SecretStoreError>;
   }
 >()("t3/auth/ServerSecretStore") {}
 
@@ -363,6 +365,18 @@ export const make = Effect.gen(function* () {
       Effect.withSpan("ServerSecretStore.remove"),
     );
 
+  const names: NonNullable<ServerSecretStore["Service"]["names"]> = (prefix) =>
+    fileSystem.readDirectory(serverConfig.secretsDir).pipe(
+      Effect.map((files) =>
+        files.flatMap((file) =>
+          file.endsWith(".bin") && file.startsWith(prefix) ? [file.slice(0, -".bin".length)] : [],
+        ),
+      ),
+      Effect.mapError(
+        (cause) => new SecretStoreReadError({ resource: "secrets directory", cause }),
+      ),
+    );
+
   return ServerSecretStore.of({
     directory: serverConfig.secretsDir,
     get,
@@ -370,6 +384,7 @@ export const make = Effect.gen(function* () {
     create,
     getOrCreateRandom,
     remove,
+    names,
   });
 });
 

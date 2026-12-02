@@ -107,7 +107,7 @@ const layerCatalog = (existing: ReadonlyArray<RegisteredMcpServerEntry> = []) =>
 const ref = { kind: "registry", registry: "official", name: notes.name, version: "1.2.0" } as const;
 
 describe("McpCatalogService", () => {
-  it.effect("lists registry servers with their document and the registry's next page", () =>
+  it.effect("lists registry servers as views and the registry's next page", () =>
     Effect.gen(function* () {
       const catalog = yield* McpCatalogService.McpCatalogService;
       const result = yield* catalog.search({ source: "official", query: "notes" });
@@ -115,11 +115,16 @@ describe("McpCatalogService", () => {
       expect(result.items).toEqual([
         expect.objectContaining({ ref, name: notes.name, displayName: "Acme Notes" }),
       ]);
-      // Every variant stays, so the index the dialog sends means the same here; secrets do not.
-      const document = result.items[0]?.document as typeof notes;
-      expect(document.packages.map((pkg) => pkg.registryType)).toEqual(["nuget", "npm"]);
-      expect(document.remotes).toHaveLength(1);
-      expect(JSON.stringify(document)).not.toContain("published-token");
+      // Every variant is listed, so the index the dialog sends means the same here; no value is.
+      const variants = result.items[0]?.variants ?? [];
+      expect(variants.map((variant) => [variant.kind, variant.index, variant.unsupported])).toEqual(
+        [
+          ["package", 0, "Packages from nuget are not supported. Supported: npm, pypi, oci."],
+          ["package", 1, undefined],
+          ["remote", 0, undefined],
+        ],
+      );
+      expect(JSON.stringify(result.items)).not.toContain("published-token");
       expect(requested.at(-1)).toContain("search=notes");
     }).pipe(Effect.provide(layerCatalog())),
   );
@@ -136,23 +141,18 @@ describe("McpCatalogService", () => {
         // A number field given text, and a key the server never declared, are both dropped.
         config: { NOTES_LIMIT: "ten", UNDECLARED: "x" },
       });
-      // The token's published default becomes its value; the region is missing, so it stays off.
+      // The token has a published default; the region has none, so the server stays off.
       expect(result).toEqual({ id: "notes-a1b2c3", enabled: false, missing: ["NOTES_REGION"] });
       expect(requested.at(-1)).toContain("/io.acme%2Fnotes/versions/1.2.0");
       const saved = (yield* settings.getSettings).registeredMcpServers[0];
       expect(saved).toMatchObject({
         id: "notes-a1b2c3",
         enabled: false,
-        config: { NOTES_TOKEN: "published-token" },
+        config: {},
         name: "Acme Notes",
         metadata: { origin: ref },
-        source: {
-          kind: "server.json",
-          document: { packages: [{ registryType: "npm" }] },
-        },
+        source: { kind: "server.json", document: notes, variant: { kind: "package", index: 1 } },
       });
-
-      expect(saved?.source).not.toHaveProperty("document.remotes");
 
       // A retry after a lost answer is the same install, answered again.
       const retried = yield* catalog.install({

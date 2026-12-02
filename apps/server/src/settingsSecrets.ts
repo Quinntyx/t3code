@@ -27,7 +27,6 @@ import {
   sourceControlHostSecretName,
   writeSecretFieldValues,
 } from "./sourceControl/sourceControlHostSecrets.ts";
-import { mcpSecretKeys } from "@t3tools/shared/mcpRegistration";
 
 export const SECRET_REDACTED = "\u2022\u2022\u2022\u2022\u2022\u2022";
 
@@ -99,7 +98,7 @@ export function mapSettingsSecrets(
     return next;
   };
 
-  return mapSecretFieldGroups(settings, mapFields, (instanceId, environment) =>
+  const mapped = mapSecretFieldGroups(settings, mapFields, (instanceId, environment) =>
     environment.map((variable) => {
       const { valueRedacted: _omit, ...rest } = variable;
       // A secret reference is not itself secret; storage sees the value cleared.
@@ -121,6 +120,84 @@ export function mapSettingsSecrets(
       };
     }),
   );
+  return {
+    ...mapped,
+    registeredMcpServers: settings.registeredMcpServers.map((server) =>
+      mapRegisteredMcpServerSecrets(server, map),
+    ),
+  };
+}
+
+export const REGISTERED_MCP_SECRET_PREFIX = "registered-mcp-";
+
+/** Where a registered server's sign-in is kept, beside its document and values. */
+export const registeredMcpOAuthSecretName = (id: string) => `registered-mcp-oauth-${encode(id)}`;
+
+/** Whether `secretName` holds the document, a value or the sign-in of one of the servers `ids`. */
+export const isRegisteredMcpSecretOf = (secretName: string, ids: ReadonlyArray<string>) =>
+  ids.some((id) => {
+    const owner = encode(id);
+    return (
+      secretName === `registered-mcp-source-${owner}` ||
+      secretName === registeredMcpOAuthSecretName(id) ||
+      secretName.startsWith(`registered-mcp-${owner}-`) ||
+      secretName.startsWith(`registered-mcp-list-${owner}-`)
+    );
+  });
+
+const parseJson = (text: string): unknown => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * A registered server's document and every text value it is configured with live in the secret
+ * store, whatever the document declares: a document can carry a key in any field, and a listing
+ * need not mark one secret. Numbers and switches cannot carry one, so they stay in settings.
+ */
+function mapRegisteredMcpServerSecrets(
+  server: RegisteredMcpServerEntry,
+  map: (secret: SettingsSecret) => SecretValue,
+): RegisteredMcpServerEntry {
+  const id = encode(server.id);
+  const secret = (secretName: string, value: string, redacted: boolean) =>
+    map({ secretName, kind: "field", value, redacted, sensitive: true });
+  // JSON values keep their shape on disk as the marker, or a list holding only the marker.
+  const json = (secretName: string, value: unknown, marker: unknown) => {
+    const redacted = value === marker || JSON.stringify(value) === JSON.stringify(marker);
+    const result = secret(secretName, redacted ? "" : JSON.stringify(value ?? null), redacted);
+    return result.redacted ? marker : parseJson(result.value);
+  };
+  const document = (value: unknown) => json(`registered-mcp-source-${id}`, value, SECRET_REDACTED);
+  const config = Object.fromEntries(
+    Object.entries(server.config).map(([key, value]) => {
+      if (typeof value === "string") {
+        const redacted = value === SECRET_REDACTED;
+        const result = secret(
+          `registered-mcp-${id}-${encode(key)}`,
+          redacted ? "" : value,
+          redacted,
+        );
+        return [key, result.redacted ? SECRET_REDACTED : result.value];
+      }
+      if (Array.isArray(value)) {
+        const list = json(`registered-mcp-list-${id}-${encode(key)}`, value, [SECRET_REDACTED]);
+        return [key, Array.isArray(list) ? list.filter((item) => typeof item === "string") : []];
+      }
+      return [key, value];
+    }),
+  );
+  return {
+    ...server,
+    source:
+      server.source.kind === "server.json"
+        ? { ...server.source, document: document(server.source.document) }
+        : { ...server.source, manifest: document(server.source.manifest) },
+    config,
+  };
 }
 
 /**
@@ -249,19 +326,6 @@ function mapSecretFieldGroups(
       ) as SimlockDeviceHostConfig,
   );
 
-  // A secret field is one the pasted document declares, so the keys come from it, not a schema.
-  const registeredMcpServers = settings.registeredMcpServers.map(
-    (server) =>
-      ({
-        ...server,
-        config: mapFields(
-          server.config,
-          registeredMcpSecretFields(server),
-          (field) => `registered-mcp-${encode(server.id)}-${encode(field)}`,
-        ),
-      }) as RegisteredMcpServerEntry,
-  );
-
   return {
     ...settings,
     cloudSpeechCredentials: mapFields(
@@ -275,19 +339,7 @@ function mapSecretFieldGroups(
     textGenerators,
     easDeviceHosts,
     simlockDeviceHosts,
-    registeredMcpServers,
   };
-}
-
-/** The config keys of `server` its document marks secret. */
-function registeredMcpSecretFields(
-  server: Pick<RegisteredMcpServerEntry, "source">,
-): ReadonlyArray<string> {
-  return [
-    ...mcpSecretKeys(
-      server.source.kind === "server.json" ? server.source.document : server.source.manifest,
-    ),
-  ];
 }
 
 /**

@@ -329,7 +329,15 @@ function AddServerForm({
       enabled: true,
       source: mcpb
         ? { kind: "mcpb", manifest: draft.json, bundleDir: bundleDir.trim() }
-        : { kind: "server.json", document: draft.json },
+        : {
+            kind: "server.json",
+            document: draft.json,
+            ...(draft.parsed.variant === undefined
+              ? {}
+              : {
+                  variant: { kind: draft.parsed.variant.kind, index: draft.parsed.variant.index },
+                }),
+          },
       config: {},
     };
     const problem = validateEntry(candidate, existing);

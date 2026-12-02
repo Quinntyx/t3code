@@ -6,12 +6,13 @@ import {
   type SourceControlMcpDiscovery,
   type SourceControlMcpRepository,
 } from "@t3tools/source-control-core/server/driver";
+import { withCredential } from "@t3tools/source-control-core/server/credentialedFetch";
 import { downloadMcpArtifact } from "@t3tools/source-control-core/server/mcpDownload";
 import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import { HttpClient, HttpClientRequest } from "effect/http";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -171,14 +172,9 @@ export const make = Effect.gen(function* () {
     maxBytes: number,
   ) {
     const answered = yield* httpClient
-      .execute(
-        HttpClientRequest.get(`https://${host}/api/v4/${path}`).pipe(
-          HttpClientRequest.setHeader("private-token", token),
-        ),
-      )
+      .execute(HttpClientRequest.get(`https://${host}/api/v4/${path}`))
       .pipe(
-        // A redirect would carry the token to wherever it points; API reads are never redirected.
-        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+        withCredential({ origin: `https://${host}`, headers: { "private-token": token } }),
         Effect.timeoutOption(30_000),
         Effect.mapError(() => unavailable(`Could not reach GitLab at ${host}.`)),
       );
@@ -441,7 +437,7 @@ export const make = Effect.gen(function* () {
       return yield* downloadMcpArtifact({
         httpClient,
         url,
-        credentials: { origin: forgeOrigin, headers: { "private-token": token } },
+        credential: { origin: forgeOrigin, headers: { "private-token": token } },
         maxBytes: input.maxBytes,
         label: "GitLab",
       });

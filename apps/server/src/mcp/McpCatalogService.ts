@@ -17,10 +17,10 @@ import {
   isValidMcpToolName,
   mcpConfigValueFits,
   missingMcpFields,
-  listingDocument,
   listMcpVariants,
+  mcpListingVariants,
   parseMcpRegistration,
-  sanitizeMcpDocument,
+  parseSource,
   type McpConfigValue,
   type McpVariantRef,
 } from "@t3tools/shared/mcpRegistration";
@@ -101,7 +101,7 @@ const registryItem = (
     ...(icon === undefined ? {} : { iconUrl: icon }),
     ...(repositoryUrl === undefined ? {} : { repositoryUrl }),
     ...(websiteUrl === undefined ? {} : { websiteUrl }),
-    document: listingDocument(server),
+    variants: mcpListingVariants(server),
   };
 };
 
@@ -185,7 +185,7 @@ const repositoryItem = (
     displayName,
     ...(repo.description === undefined ? {} : { description: repo.description }),
     repositoryUrl: repo.url,
-    ...(choice.document === undefined ? {} : { document: listingDocument(choice.document) }),
+    ...(choice.document === undefined ? {} : { variants: mcpListingVariants(choice.document) }),
   };
 };
 
@@ -318,11 +318,11 @@ const make = Effect.gen(function* () {
   ) {
     const unpack = (bytes: Uint8Array, sha256?: string) =>
       bundles.install({ id, bytes, sha256 }).pipe(
-        Effect.map(({ bundleDir, manifest }) => {
-          const { document, secretDefaults } = sanitizeMcpDocument(manifest);
-          const source: RegisteredMcpServerSource = { kind: "mcpb", manifest: document, bundleDir };
-          return { source, secretDefaults };
-        }),
+        Effect.map(({ bundleDir, manifest }): RegisteredMcpServerSource => ({
+          kind: "mcpb",
+          manifest,
+          bundleDir,
+        })),
       );
     /**
      * A server.json's chosen variant: stored as it is, or, for a bundle, fetched with `download`
@@ -336,12 +336,12 @@ const make = Effect.gen(function* () {
       if (!parsed.ok) return yield* failure("unsupported", parsed.message);
       const chosen = parsed.registration.variant;
       if (chosen?.kind !== "bundle") {
-        const sanitized = sanitizeMcpDocument(document, chosen);
         const source: RegisteredMcpServerSource = {
           kind: "server.json",
-          document: sanitized.document,
+          document,
+          ...(chosen === undefined ? {} : { variant: { kind: chosen.kind, index: chosen.index } }),
         };
-        return { source, secretDefaults: sanitized.secretDefaults };
+        return source;
       }
       // A listing may publish one bundle per platform; this environment takes its own.
       // Only bundles the directory offered compete, matched by their file name, not their URL's
@@ -430,9 +430,7 @@ const make = Effect.gen(function* () {
       if (JSON.stringify(same.metadata?.origin) !== JSON.stringify(input.ref)) {
         return failure("conflict", "A server with this id is already installed here.");
       }
-      const parsed = parseMcpRegistration(
-        same.source.kind === "server.json" ? same.source.document : same.source.manifest,
-      );
+      const parsed = parseSource(same.source);
       const missing = parsed.ok ? missingMcpFields(parsed.registration.fields, same.config) : [];
       return { id: same.id, enabled: same.enabled, missing: missing.map((field) => field.key) };
     }
@@ -452,25 +450,22 @@ const make = Effect.gen(function* () {
     const early = conflictOf(yield* registered, input);
     if (isMcpCatalogError(early)) return yield* early;
     if (early !== null) return early;
-    const { source, secretDefaults } = yield* resolve(input.id, input.ref, input.variant);
+    const source = yield* resolve(input.id, input.ref, input.variant);
     const bundleDir = source.kind === "mcpb" ? source.bundleDir : undefined;
 
     return yield* Effect.gen(function* () {
-      const parsed = parseMcpRegistration(
-        source.kind === "server.json" ? source.document : source.manifest,
-      );
+      const parsed = parseSource(source);
       if (!parsed.ok) return yield* failure("unsupported", parsed.message);
       const { registration } = parsed;
       // Values are checked against what was actually resolved here, not the listing the form showed.
-      const config: Record<string, McpConfigValue> = Object.fromEntries([
-        ...Object.entries(secretDefaults),
-        ...registration.fields.flatMap((field) => {
+      const config: Record<string, McpConfigValue> = Object.fromEntries(
+        registration.fields.flatMap((field) => {
           const value = input.config[field.key];
           return value !== undefined && mcpConfigValueFits(value, field)
             ? [[field.key, value] as const]
             : [];
         }),
-      ]);
+      );
       const missing = missingMcpFields(registration.fields, config).map((field) => field.key);
       const document = source.kind === "server.json" ? asRecord(source.document) : undefined;
       const metadata: RegisteredMcpServerMetadata = { origin: input.ref };
