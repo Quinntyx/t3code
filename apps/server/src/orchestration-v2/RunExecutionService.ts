@@ -547,6 +547,9 @@ export function routeProviderEvent(
       if (
         ownsRun(event.turnItem.runId) ||
         ownsChildThread(event.turnItem.threadId) ||
+        (event.turnItem.type === "compaction" &&
+          event.turnItem.recapDelivered === true &&
+          event.turnItem.threadId === input.threadId) ||
         ((event.turnItem.type === "todo_list" || event.turnItem.type === "proposed_plan") &&
           adoptsEarlierPlan(event.turnItem.threadId))
       ) {
@@ -671,6 +674,14 @@ export interface RunExecutionServiceV2StartRootRunInput {
     nodeIds: ReadonlyArray<NodeId>,
   ) => Effect.Effect<UnsettledWork, ProjectionStoreV2Error>;
   readonly message: ProviderAdapter.ProviderAdapterV2TurnMessage;
+  /** Recent human messages, for the first prompt after a compaction the agent hid from T3. */
+  readonly recentHumanMessages?: ReadonlyArray<string>;
+  /** Lazy loader for prior human messages, run only when a post-compaction recap is needed. */
+  readonly loadRecentHumanMessages?: Effect.Effect<ReadonlyArray<string>>;
+  /** Lazy lookup of unacknowledged compaction items on this provider thread after cold session reopen. */
+  readonly loadPendingCompaction?: NonNullable<
+    ProviderAdapter.ProviderAdapterV2TurnInput["loadPendingCompaction"]
+  >;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
 }
@@ -2237,6 +2248,15 @@ export const layer: Layer.Layer<
           modelSelection: input.modelSelection,
           runtimePolicy: input.runtimePolicy,
           ...(appContext.length === 0 ? {} : { appContext }),
+          ...(input.recentHumanMessages === undefined
+            ? {}
+            : { recentHumanMessages: input.recentHumanMessages }),
+          ...(input.loadRecentHumanMessages === undefined
+            ? {}
+            : { loadRecentHumanMessages: input.loadRecentHumanMessages }),
+          ...(input.loadPendingCompaction === undefined
+            ? {}
+            : { loadPendingCompaction: input.loadPendingCompaction }),
         };
         // Check after the context read: ingestion can settle the run while
         // it awaits. A failed ownership read fails the start below.

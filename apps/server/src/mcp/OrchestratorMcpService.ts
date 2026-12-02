@@ -1,5 +1,6 @@
 import {
   CommandId,
+  type IsoDateTime,
   type RunId,
   idleCompactionOf,
   isProviderAvailable,
@@ -63,6 +64,7 @@ import {
   type ScheduledTaskUpsertInput,
   scheduledTaskThreadMode,
   type ServerProvider,
+  type UsageLimitSourceSnapshot,
   type ServerProviderModel,
   ThreadId,
   isOrchestrationV2WorkActive,
@@ -78,6 +80,12 @@ import {
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
+import {
+  exhaustedUsageWindow,
+  hubTargetMayHaveCapacity,
+  resolveProviderUsageTarget,
+  usageLimitResetAt,
+} from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -94,6 +102,7 @@ import * as Stream from "effect/Stream";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
+  compactSubagentFailure,
   subagentResultForRun,
   subagentStopNotice,
   delegatedTaskProgress,
@@ -124,6 +133,7 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as BotService from "../bots/BotService.ts";
 import * as EventBusService from "../bots/EventBusService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import {
   clientModeCeiling,
   type McpInvocationScope,
@@ -173,6 +183,7 @@ const DEFAULT_THREAD_LIST_LIMIT = 10;
 const DEFAULT_THREAD_READ_LIMIT = 10;
 const DEFAULT_THREAD_RUN_LIMIT = 10;
 const DEFAULT_THREAD_ITEM_MAX_CHARS = 500;
+const DEFAULT_HUMAN_MESSAGE_MAX_CHARS = 4_000;
 // Claude Code saves MCP results over ~25k tokens to a file instead of showing them. Bytes, not
 // chars: CJK text runs near one token per char, which a char budget lets through at 30k tokens.
 const THREAD_READ_RESULT_MAX_BYTES = 30_000;
@@ -406,6 +417,93 @@ function advertisedModelsHint(models: ReadonlyArray<ServerProviderModel>, reques
   return `Advertised models: ${listed.map((model) => model.slug).join(", ")}${
     omitted > 0 ? ` and ${omitted} more; orchestrator_capabilities with search finds them` : ""
   }.`;
+}
+
+function earliestKnownResetAt(
+  candidates: ReadonlyArray<string | null>,
+  now: number,
+): IsoDateTime | undefined {
+  let earliest: number | null = null;
+  for (const iso of candidates) {
+    if (iso === null) continue;
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms) || ms <= now) continue;
+    earliest = earliest === null ? ms : Math.min(earliest, ms);
+  }
+  return earliest === null
+    ? undefined
+    : (DateTime.formatIso(DateTime.makeUnsafe(earliest)) as IsoDateTime);
+}
+
+function modelQuotaAnnotation(
+  sources: ReadonlyArray<UsageLimitSourceSnapshot>,
+  provider: ServerProvider,
+  modelSlug: string,
+  now: number,
+): { readonly quotaExhausted: true; readonly quotaResetsAt?: IsoDateTime } | undefined {
+  const target = resolveProviderUsageTarget(sources, provider, modelSlug);
+  if (target.kind === "none") return undefined;
+  if (target.kind === "hub") {
+    const exhausted =
+      !hubTargetMayHaveCapacity(target, modelSlug) &&
+      target.accounts.length > 0 &&
+      target.accounts.every(
+        (account) =>
+          !account.usageLimits.unavailable &&
+          exhaustedUsageWindow(account, now, modelSlug) !== undefined,
+      );
+    if (!exhausted) return undefined;
+    const resetAt = earliestKnownResetAt(
+      target.accounts.map((account) => usageLimitResetAt(account, now, modelSlug)),
+      now,
+    );
+    return {
+      quotaExhausted: true as const,
+      ...(resetAt === undefined ? {} : { quotaResetsAt: resetAt }),
+    };
+  }
+  if (target.unmatchedEndpoint) return undefined;
+  const hasOwn = target.ownLimits !== null;
+  const hasNative = target.nativeSources.length > 0;
+  if (!hasOwn && !hasNative) return undefined;
+  const ownExhausted =
+    hasOwn &&
+    !target.ownLimits.unavailable &&
+    exhaustedUsageWindow(
+      { driver: provider.driver, usageLimits: target.ownLimits },
+      now,
+      modelSlug,
+    ) !== undefined;
+  const nativeExhausted =
+    hasNative &&
+    target.nativeSources.every(
+      (source) =>
+        !source.limits.unavailable &&
+        exhaustedUsageWindow(
+          { driver: source.driver, usageLimits: source.limits },
+          now,
+          modelSlug,
+        ) !== undefined,
+    );
+  if ((hasOwn && !ownExhausted) || (hasNative && !nativeExhausted)) return undefined;
+  const resetCandidates: Array<string | null> = [];
+  if (ownExhausted && target.ownLimits !== null) {
+    resetCandidates.push(
+      usageLimitResetAt({ driver: provider.driver, usageLimits: target.ownLimits }, now, modelSlug),
+    );
+  }
+  if (nativeExhausted) {
+    for (const source of target.nativeSources) {
+      resetCandidates.push(
+        usageLimitResetAt({ driver: source.driver, usageLimits: source.limits }, now, modelSlug),
+      );
+    }
+  }
+  const resetAt = earliestKnownResetAt(resetCandidates, now);
+  return {
+    quotaExhausted: true as const,
+    ...(resetAt === undefined ? {} : { quotaResetsAt: resetAt }),
+  };
 }
 
 /** Option ids and allowed values are all a delegating agent needs; labels are UI copy. */
@@ -1148,6 +1246,12 @@ function timelineItem(input: {
     text: text === null ? null : text.slice(offset, end),
     textTruncated,
     nextTextOffset: textTruncated ? end : null,
+    ...(input.row.item.type === "error"
+      ? (() => {
+          const itemFailure = compactSubagentFailure(input.row.item.failure);
+          return itemFailure === null ? {} : { failure: itemFailure };
+        })()
+      : {}),
     updatedAt: DateTime.formatIso(input.row.item.updatedAt),
   };
 }
@@ -1237,6 +1341,9 @@ const make = Effect.gen(function* () {
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
   const botServiceOption = yield* Effect.serviceOption(BotService.BotService);
   const eventBusOption = yield* Effect.serviceOption(EventBusService.EventBusService);
+  const usageLimitSources = Option.getOrUndefined(
+    yield* Effect.serviceOption(UsageLimitSources.UsageLimitSources),
+  );
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -1840,11 +1947,12 @@ const make = Effect.gen(function* () {
       messages: [...childControls.messages, ...resultRecords.messages],
       turnItems: resultRecords.turnItems,
     };
-    const resultText = (run: OrchestrationV2Run) =>
+    const runResult = (run: OrchestrationV2Run) =>
       subagentResultForRun(
         { ...childProjection, runs: run.id === taskResultRun?.id ? reportRuns : [] },
         run,
-      ).text;
+      );
+    const resultText = (run: OrchestrationV2Run) => runResult(run).text;
     const workState =
       task.result !== null ? "result_available" : heldForRestart ? "working" : taskWorkState;
     const runStatus = taskStatusForRun(taskResultRun ?? childRun);
@@ -1866,12 +1974,17 @@ const make = Effect.gen(function* () {
           : runStatus === "queued" || runStatus === "starting"
             ? runStatus
             : "running";
-    const derivedResult =
-      task.result !== null
-        ? task.result
-        : taskResultRun !== undefined && isTerminalTaskStatus(status)
-          ? resultText(taskResultRun)
-          : null;
+    const derivedOutcome =
+      task.result === null && taskResultRun !== undefined && isTerminalTaskStatus(status)
+        ? runResult(taskResultRun)
+        : null;
+    const derivedResult = task.result !== null ? task.result : (derivedOutcome?.text ?? null);
+    const derivedFailure =
+      status === "failed"
+        ? (task.failure ??
+          derivedOutcome?.failure ??
+          (taskResultRun !== undefined ? runResult(taskResultRun).failure : null))
+        : null;
     const resultTransfers = childControls.contextTransfers.filter(
       (transfer) =>
         transfer.type === "subagent_result" &&
@@ -1922,6 +2035,7 @@ const make = Effect.gen(function* () {
       executedModel: runExecutedModel(childControls, executionRun),
       options: modelSelection.options ?? [],
       summary: derivedResult,
+      ...(derivedFailure === null ? {} : { failure: derivedFailure }),
       resultContextTransferId,
       latestTerminalRunId: terminalRun?.id ?? null,
       latestTerminalStatus:
@@ -2120,6 +2234,7 @@ const make = Effect.gen(function* () {
       model: task.model,
       executedModel: task.executedModel ?? null,
       summary: task.result,
+      ...(status === "failed" && task.failure != null ? { failure: task.failure } : {}),
       resultContextTransferId: null,
       latestTerminalRunId: null,
       latestTerminalStatus: terminal
@@ -2735,6 +2850,9 @@ const make = Effect.gen(function* () {
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
       );
+      const hubUsageSources =
+        usageLimitSources === undefined ? [] : yield* usageLimitSources.current;
+      const now = yield* Clock.currentTimeMillis;
       const inherited = parent?.thread.modelSelection;
       const searchTerms = input.search?.toLowerCase().split(/\s+/).filter(Boolean) ?? [];
       return {
@@ -2782,12 +2900,17 @@ const make = Effect.gen(function* () {
             displayName: provider.displayName ?? null,
             models: listed.map((model) => {
               const options = model.capabilities?.optionDescriptors ?? [];
+              const quota =
+                constraints.length === 0
+                  ? modelQuotaAnnotation(hubUsageSources, provider, model.slug, now)
+                  : undefined;
               return {
                 id: model.slug,
                 ...(model.name.toLowerCase() === model.slug.toLowerCase()
                   ? {}
                   : { label: model.name }),
                 ...(options.length === 0 ? {} : { options: options.map(capabilityModelOption) }),
+                ...quota,
               };
             }),
             ...(omitted === 0 ? {} : { omittedModels: omitted }),
@@ -2933,6 +3056,7 @@ const make = Effect.gen(function* () {
               // delegations deliver through the blocking tool call until `awaitTask`
               // gives up the wait (timeout, cancelled call) and upgrades the wake.
               completionWake: input.mode === "wait" ? "settled_only" : "always",
+              ...(input.wakePolicy === undefined ? {} : { wakePolicy: input.wakePolicy }),
             })
             .pipe(
               Effect.mapError((error) =>
@@ -3525,22 +3649,30 @@ const make = Effect.gen(function* () {
       } satisfies OrchestratorMcpThreadListResult;
     }),
     readThread: Effect.fn("OrchestratorMcpService.readThread")(function* (scope, input) {
+      const threadId = input.threadId ?? scope.thread?.threadId;
+      if (threadId === undefined) {
+        return yield* failure("invalid_request", "Pass threadId when reading outside a thread.");
+      }
       const runLimit = input.runLimit ?? DEFAULT_THREAD_RUN_LIMIT;
       const { parent, target, shell, runCount } = yield* loadReadableThread(
         scope,
-        input.threadId,
+        threadId,
         runLimit,
       );
       const view = input.view ?? "messages";
       const limit = input.limit ?? DEFAULT_THREAD_READ_LIMIT;
-      const maxChars = input.maxCharsPerItem ?? DEFAULT_THREAD_ITEM_MAX_CHARS;
+      const maxChars =
+        input.maxCharsPerItem ??
+        (view === "human_messages"
+          ? DEFAULT_HUMAN_MESSAGE_MAX_CHARS
+          : DEFAULT_THREAD_ITEM_MAX_CHARS);
       // Client callers (the CLI) page forward from a cursorless read.
       const newestFirst =
         input.beforePosition !== undefined ||
         (input.afterPosition === undefined &&
           (scope.thread !== undefined || scope.client?.linked === true));
       const timeline = yield* threadManagement
-        .getTimelinePage(input.threadId, {
+        .getTimelinePage(threadId, {
           ...(input.afterPosition === undefined ? {} : { afterPosition: input.afterPosition }),
           ...(newestFirst
             ? { beforePosition: input.beforePosition ?? Number.POSITIVE_INFINITY }

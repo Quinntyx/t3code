@@ -13,6 +13,7 @@ import {
   type OrchestratorMcpThreadTimelineItem,
   type OrchestrationV2RemoteTaskChild,
   type OrchestrationV2Subagent,
+  type OrchestrationV2SubagentFailure,
   type ProjectId,
   type ProviderInstanceId,
   ProviderDriverKind,
@@ -392,6 +393,7 @@ const make = Effect.gen(function* () {
           modelSelection: launched.modelSelection,
           remoteChild,
           completionWake: input.mode === "wait" ? "settled_only" : "always",
+          ...(input.wakePolicy === undefined ? {} : { wakePolicy: input.wakePolicy }),
         })
         .pipe(
           // The cause goes to the log; the caller learns only that recording failed.
@@ -540,6 +542,7 @@ const make = Effect.gen(function* () {
     stoppedThere: "ran-out" | "stopped" | undefined,
     stopCount?: number,
     executedModel?: string,
+    failure?: OrchestrationV2SubagentFailure,
   ) {
     const attempt = yield* random.uuidV4();
     yield* threads
@@ -553,6 +556,7 @@ const make = Effect.gen(function* () {
         ...(stoppedThere === undefined ? {} : { stoppedThere }),
         ...(stopCount === undefined ? {} : { stopCount }),
         ...(executedModel === undefined ? {} : { executedModel }),
+        ...(failure === undefined ? {} : { failure }),
       })
       .pipe(
         Effect.catch((error) =>
@@ -672,7 +676,8 @@ const make = Effect.gen(function* () {
     }
     reply = error ?? reply;
     const executedModel = run?.executedModel ?? undefined;
-    if (reply === undefined) return { text: undefined, executedModel };
+    const failure = error?.failure ?? undefined;
+    if (reply === undefined) return { text: undefined, executedModel, failure };
     let text = reply.text ?? "";
     let textOffset = reply.textTruncated ? (reply.nextTextOffset ?? null) : null;
     while (textOffset !== null) {
@@ -690,6 +695,7 @@ const make = Effect.gen(function* () {
     return {
       text: run === undefined ? text : withExecutedModelNote(text, run.model, run.executedModel),
       executedModel,
+      failure,
     };
   });
 
@@ -903,6 +909,7 @@ const make = Effect.gen(function* () {
       "ran-out",
       undefined,
       result.executedModel,
+      resultRun.status === "failed" ? result.failure : undefined,
     );
     return yield* settled(parentThreadId, taskId);
   });

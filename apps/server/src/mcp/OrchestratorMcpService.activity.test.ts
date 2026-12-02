@@ -1536,3 +1536,121 @@ it("requestSecret delivers a fields card as one file per field", async () => {
     });
   }).pipe(Effect.provide(layer), Effect.runPromise);
 });
+
+it("readThread defaults threadId to the caller thread, rejects omitted threadId outside a thread, and uses 4000-char default for human_messages", async () => {
+  const seenCalls: Array<{
+    readonly threadId: ThreadId;
+    readonly view: string | undefined;
+  }> = [];
+  const longHumanText = "x".repeat(1_200);
+  const msgId = MessageId.make("msg-human-long");
+  const projection = {
+    thread: baseThread({
+      threadId: parentThreadId,
+      title: "Current Thread",
+      instanceId: parentInstanceId,
+      model: "gpt-5.4",
+    }),
+    runs: [makeRun({ id: activeRunId, ordinal: 1, status: "running" })],
+    visibleTurnItems: [],
+    providerTurns: [],
+    runtimeRequests: [],
+    messages: [
+      {
+        id: msgId,
+        threadId: parentThreadId,
+        runId: activeRunId,
+        nodeId: null,
+        role: "user",
+        createdBy: "user",
+        creationSource: "web",
+        text: longHumanText,
+        attachments: [],
+        streaming: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    contextTransfers: [],
+    subagents: [],
+    updatedAt: now,
+  } as unknown as OrchestrationV2ThreadProjection;
+
+  const layer = layerOrchestratorService.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getTimelinePage: (threadId, options) => {
+            seenCalls.push({ threadId, view: options.view });
+            return Effect.succeed({
+              items: [
+                {
+                  position: 0,
+                  visibility: "local" as const,
+                  sourceThreadId: parentThreadId,
+                  sourceItemId: TurnItemId.make("item-human-long"),
+                  item: {
+                    id: TurnItemId.make("item-human-long"),
+                    threadId: parentThreadId,
+                    runId: activeRunId,
+                    nodeId: null,
+                    providerThreadId: null,
+                    providerTurnId: null,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: 1,
+                    status: "completed" as const,
+                    title: null,
+                    startedAt: now,
+                    completedAt: now,
+                    updatedAt: now,
+                    type: "user_message" as const,
+                    createdBy: "user" as const,
+                    creationSource: "web" as const,
+                    inputIntent: "turn_start" as const,
+                    messageId: msgId,
+                    text: longHumanText,
+                    attachments: [],
+                  },
+                },
+              ],
+              totalItems: 1,
+              hasMore: false,
+              hasEarlier: false,
+            });
+          },
+          getThreadRecords: () => Effect.succeed(projection),
+          getProjectThreadRecords: () => Effect.succeed(projection),
+          getThreadShell: () => Effect.succeed(liveThreadShell(parentThreadId)),
+          getRunCount: () => Effect.succeed(1),
+        } satisfies Partial<ThreadManagementService.ThreadManagementService["Service"]>),
+        ServerSettings.layerTest(),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([]),
+        } satisfies Partial<ProviderRegistry.ProviderRegistry["Service"]>),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+        NodeCrypto.layer,
+      ),
+    ),
+  );
+
+  await Effect.gen(function* () {
+    const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+    const selfRead = yield* service.readThread(makeScope(), { view: "human_messages" });
+    expect(seenCalls).toEqual([{ threadId: parentThreadId, view: "human_messages" }]);
+    expect(selfRead.items).toHaveLength(1);
+    expect(selfRead.items[0]?.text).toBe(longHumanText);
+    expect(selfRead.items[0]?.textTruncated).toBe(false);
+
+    const outsideScope: McpInvocationContext.McpInvocationScope = {
+      ...makeScope(),
+      thread: undefined,
+    };
+    const rejected = yield* service.readThread(outsideScope, {}).pipe(Effect.flip);
+    expect(rejected.code).toBe("invalid_request");
+  }).pipe(Effect.provide(layer), Effect.runPromise);
+});

@@ -568,7 +568,7 @@ export interface ProjectionTimelinePageOptions {
   readonly beforePosition?: number;
   readonly itemId?: TurnItemId;
   readonly attachmentId?: string;
-  readonly view?: "messages" | "activity";
+  readonly view?: "messages" | "activity" | "human_messages";
   readonly limit: number;
 }
 export interface ProjectionTimelinePage {
@@ -949,6 +949,16 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     runId: RunId,
   ) => Effect.Effect<OrchestrationV2ConversationMessage | undefined, ProjectionStoreV2Error>;
+  readonly getRunTerminalDelegation: (
+    threadId: ThreadId,
+    runId: RunId,
+  ) => Effect.Effect<
+    {
+      readonly message: OrchestrationV2ConversationMessage | undefined;
+      readonly cohortPending: boolean;
+    },
+    ProjectionStoreV2Error
+  >;
   readonly getRun: (
     threadId: ThreadId,
     runId: RunId,
@@ -5590,6 +5600,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 WHERE CASE WHEN json_valid(payload_json)
                   THEN json_type(payload_json, '$.delegatedCompletion.delivery') = 'object'
                   ELSE 0 END
+                UNION
+                -- Spelled as in 116_CohortPendingRecoveryIndex so the partial index serves it.
+                SELECT thread_id FROM orchestration_v2_projection_runs
+                WHERE CASE WHEN json_valid(payload_json)
+                  THEN json_extract(payload_json, '$.delegatedCompletion.cohortPending') = 1
+                    AND json_extract(payload_json, '$.delegatedCompletion.disposition') = 'open'
+                  ELSE 0 END
               `;
             case "subagent-results":
               return sql`
@@ -7027,6 +7044,41 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    const getRunTerminalDelegation: ProjectionStoreV2Shape["getRunTerminalDelegation"] = (
+      threadId,
+      runId,
+    ) =>
+      sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* requireThread(threadId);
+            const rows = yield* sql<{
+              readonly message_json: string | null;
+              readonly cohort_pending: number;
+            }>`
+          SELECT
+            message.payload_json AS message_json,
+            CASE WHEN json_valid(run.payload_json)
+              AND json_extract(run.payload_json, '$.delegatedCompletion.cohortPending') = 1
+              AND json_extract(run.payload_json, '$.delegatedCompletion.disposition') = 'open'
+              THEN 1 ELSE 0 END AS cohort_pending
+          FROM orchestration_v2_projection_runs AS run
+          LEFT JOIN orchestration_v2_projection_messages AS message
+            ON message.thread_id = run.thread_id
+           AND message.message_id = json_extract(run.payload_json, '$.userMessageId')
+          WHERE run.thread_id = ${threadId} AND run.run_id = ${runId}`;
+            const row = rows[0];
+            return {
+              message:
+                row?.message_json == null
+                  ? undefined
+                  : yield* decodeMessagePayload(row.message_json),
+              cohortPending: row?.cohort_pending === 1,
+            };
+          }),
+        )
+        .pipe(Effect.mapError(controlReadError(threadId)));
+
     const getDelegatedChildControls: ProjectionStoreV2Shape["getDelegatedChildControls"] = (
       threadId,
       { taskIds, windowSize },
@@ -7233,7 +7285,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           AND (json_extract(task.payload_json, '$.result') IS NULL
             OR (task.completion_delivery_state = 'claimed'
               AND json_extract(owner.payload_json, '$.delegatedCompletion.disposition') = 'open'
-              AND json_type(owner.payload_json, '$.delegatedCompletion.delivery') = 'object'))
+              AND json_type(owner.payload_json, '$.delegatedCompletion.delivery') = 'object')
+            OR (task.completion_delivery_state = 'pending'
+              AND json_extract(owner.payload_json, '$.delegatedCompletion.disposition') = 'open'
+              AND json_extract(owner.payload_json, '$.delegatedCompletion.cohortPending') = 1))
         LIMIT 1`.pipe(
           Effect.map((rows) => rows.length > 0),
           Effect.mapError(controlReadError(childThreadId)),
@@ -8429,10 +8484,35 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       totalItems: number,
     ) {
       const threadId = local.records.thread.id;
+      const humanMessagesOnly = options.view === "human_messages";
+      const humanMessagePredicate = sql`AND item.type = 'user_message'
+            AND json_extract(item.payload_json, '$.createdBy') = 'user'
+            AND json_extract(item.payload_json, '$.idleCompaction') IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_messages msg
+              WHERE msg.thread_id = item.thread_id
+                AND msg.message_id = json_extract(item.payload_json, '$.messageId')
+                AND (
+                  json_extract(msg.payload_json, '$.delegatedCompletion') IS NOT NULL
+                  OR json_extract(msg.payload_json, '$.notification') IS NOT NULL
+                  OR json_extract(msg.payload_json, '$.idleCompaction') IS NOT NULL
+                )
+            )
+            AND (
+              item.run_id IS NOT NULL
+              OR EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_messages msg
+                WHERE msg.thread_id = item.thread_id
+                  AND msg.message_id = json_extract(item.payload_json, '$.messageId')
+                  AND json_extract(msg.payload_json, '$.humanAuthored') = 1
+              )
+            )`;
       if (options.itemId !== undefined) {
-        const found = (yield* local.read(sql`AND item.turn_item_id = ${options.itemId}`)).filter(
-          local.isVisible,
-        );
+        const found = (yield* local.read(
+          humanMessagesOnly
+            ? sql`AND item.turn_item_id = ${options.itemId} ${humanMessagePredicate}`
+            : sql`AND item.turn_item_id = ${options.itemId}`,
+        )).filter(local.isVisible);
         const matching = yield* Effect.forEach(found, (item) =>
           local
             .visibleBefore(item.ordinal, item.id)
@@ -8452,17 +8532,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       if (start === undefined) return { matching: [], totalItems, hasEarlier: false };
       const base = yield* local.visibleBefore(start);
       const hiddenAfter = local.hidden.filter((row) => row.ordinal >= start).length;
-      const messagesOnly = options.view !== "activity";
+      const filteredView = options.view !== "activity";
+      const viewPredicate = humanMessagesOnly
+        ? humanMessagePredicate
+        : filteredView
+          ? sql`AND item.type IN ('user_message', 'assistant_message', 'proposed_plan')`
+          : sql``;
       const candidates = (yield* local.read(
-        messagesOnly
-          ? sql`AND item.ordinal >= ${start}
-              AND item.type IN ('user_message', 'assistant_message', 'proposed_plan')`
-          : sql`AND item.ordinal >= ${start}`,
+        sql`AND item.ordinal >= ${start} ${viewPredicate}`,
         sql`LIMIT ${firstPosition - base + Math.min(options.limit, totalItems) + 1 + hiddenAfter}`,
       )).filter(local.isVisible);
       const positions = new Map<string, number>();
       const last = candidates.at(-1);
-      if (messagesOnly && last !== undefined) {
+      if (filteredView && last !== undefined) {
         const hiddenIds = new Set(local.hidden.map((row) => row.turn_item_id));
         const span = yield* sql<{ turn_item_id: string }>`
           SELECT turn_item_id FROM orchestration_v2_projection_turn_items
@@ -8475,17 +8557,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       }
       const rows = candidates.map((item, offset) => ({
         ...localTimelineRow(item),
-        position: messagesOnly ? (positions.get(item.id) ?? -1) : base + offset,
+        position: filteredView ? (positions.get(item.id) ?? -1) : base + offset,
       }));
       const matching = rows.filter((row) => row.position > afterPosition);
       // At most `hidden.length` of the first matches before the start are hidden.
       const hasEarlier =
         matching.length < rows.length ||
         (base > 0 &&
-          (!messagesOnly ||
+          (!filteredView ||
             (yield* local.read(
-              sql`AND item.ordinal < ${start}
-                AND item.type IN ('user_message', 'assistant_message', 'proposed_plan')`,
+              sql`AND item.ordinal < ${start} ${viewPredicate}`,
               sql`LIMIT ${local.hidden.length + 1}`,
             )).some(local.isVisible)));
       return { matching, totalItems, hasEarlier };
@@ -8568,13 +8649,79 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                         (row) => `${row.thread_id}:${row.turn_item_id}`,
                       ),
                     );
+              const nonHumanThreadIds =
+                options.view !== "human_messages"
+                  ? []
+                  : [...new Set(index.visible.map((row) => row.sourceThreadId))];
+              const nonHumanUserMessages = new Set<string>();
+              const idleCompactionTurnItems = new Set<string>();
+              const verifiedMachineHumanMessages = new Set<string>();
+              if (nonHumanThreadIds.length > 0) {
+                const flaggedMessages = yield* sql<{
+                  thread_id: string;
+                  message_id: string;
+                  is_non_human: number;
+                  is_verified_human: number;
+                }>`
+          SELECT msg.thread_id, msg.message_id,
+            CASE WHEN (
+              json_extract(msg.payload_json, '$.delegatedCompletion') IS NOT NULL
+              OR json_extract(msg.payload_json, '$.notification') IS NOT NULL
+              OR json_extract(msg.payload_json, '$.idleCompaction') IS NOT NULL
+            ) THEN 1 ELSE 0 END AS is_non_human,
+            CASE WHEN json_extract(msg.payload_json, '$.humanAuthored') = 1 THEN 1 ELSE 0 END AS is_verified_human
+          FROM orchestration_v2_projection_messages AS msg
+          WHERE msg.thread_id IN ${sql.in(nonHumanThreadIds)}
+            AND (
+              json_extract(msg.payload_json, '$.delegatedCompletion') IS NOT NULL
+              OR json_extract(msg.payload_json, '$.notification') IS NOT NULL
+              OR json_extract(msg.payload_json, '$.idleCompaction') IS NOT NULL
+              OR json_extract(msg.payload_json, '$.humanAuthored') = 1
+            )`;
+                for (const row of flaggedMessages) {
+                  const key = `${row.thread_id}:${row.message_id}`;
+                  if (row.is_non_human === 1) nonHumanUserMessages.add(key);
+                  if (row.is_verified_human === 1) verifiedMachineHumanMessages.add(key);
+                }
+                const idleCompactionItems = yield* sql<{
+                  thread_id: string;
+                  turn_item_id: string;
+                }>`
+          SELECT item.thread_id, item.turn_item_id
+          FROM orchestration_v2_projection_turn_items AS item
+          WHERE item.thread_id IN ${sql.in(nonHumanThreadIds)}
+            AND item.type = 'user_message'
+            AND json_extract(item.payload_json, '$.idleCompaction') IS NOT NULL`;
+                for (const row of idleCompactionItems) {
+                  idleCompactionTurnItems.add(`${row.thread_id}:${row.turn_item_id}`);
+                }
+              }
+              const isHumanMessageRow = (row: (typeof index.visible)[number]) =>
+                row.item.type === "user_message" &&
+                row.item.createdBy === "user" &&
+                !idleCompactionTurnItems.has(`${row.sourceThreadId}:${row.sourceItemId}`) &&
+                !(
+                  row.item.messageId !== undefined &&
+                  nonHumanUserMessages.has(`${row.sourceThreadId}:${row.item.messageId}`)
+                ) &&
+                (row.item.runId !== null ||
+                  (row.item.messageId !== undefined &&
+                    verifiedMachineHumanMessages.has(
+                      `${row.sourceThreadId}:${row.item.messageId}`,
+                    )));
               const inView = index.visible
                 .map((row, position) => ({ ...row, position }))
                 .filter((row) =>
                   options.itemId === undefined
-                    ? options.view === "activity" ||
-                      ["user_message", "assistant_message", "proposed_plan"].includes(row.item.type)
-                    : row.sourceItemId === options.itemId,
+                    ? options.view === "activity"
+                      ? true
+                      : options.view === "human_messages"
+                        ? isHumanMessageRow(row)
+                        : ["user_message", "assistant_message", "proposed_plan"].includes(
+                            row.item.type,
+                          )
+                    : row.sourceItemId === options.itemId &&
+                      (options.view !== "human_messages" || isHumanMessageRow(row)),
                 )
                 .filter(
                   (row) =>
@@ -10621,6 +10768,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getCheckpointCaptureContext: readOnReader(getCheckpointCaptureContext),
       getCheckpointRollbackContext: readOnReader(getCheckpointRollbackContext),
       getRunMessage: readOnReader(getRunMessage),
+      getRunTerminalDelegation: readOnReader(getRunTerminalDelegation),
       getDelegatedChildControls: readOnReader(getDelegatedChildControls),
       getRun: readOnReader(getRun),
       canStartQueuedRun: readOnReader(canStartQueuedRun),

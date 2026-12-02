@@ -8,8 +8,10 @@ import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2CreationSource,
   OrchestrationV2DomainEvent,
+  OrchestrationV2ProviderFailure,
   OrchestrationV2ProviderRef,
   OrchestrationV2Run,
+  OrchestrationV2SubagentFailure,
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
   ProviderInstanceId,
@@ -306,11 +308,25 @@ export function subagentResultForRun(
   return result;
 }
 
+export function compactSubagentFailure(
+  failure: OrchestrationV2ProviderFailure | null | undefined,
+): OrchestrationV2SubagentFailure | null {
+  if (failure == null) return null;
+  return {
+    class: failure.class,
+    code: failure.code,
+    retryable: failure.retryable,
+    ...(failure.resetAt === undefined ? {} : { resetAt: failure.resetAt }),
+    ...(failure.overloaded === undefined ? {} : { overloaded: failure.overloaded }),
+  };
+}
+
 function resultOfRun(
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems" | "providerTurns">,
   run: OrchestrationV2Run,
 ): {
   readonly text: string;
+  readonly failure: OrchestrationV2SubagentFailure | null;
   readonly messageId: OrchestrationV2ConversationMessage["id"] | null;
   readonly turnItemId: OrchestrationV2TurnItem["id"] | null;
 } {
@@ -374,6 +390,7 @@ function resultOfRun(
       executedModel === undefined
         ? text
         : withExecutedModelNote(text, run.modelSelection.model, executedModel),
+    failure: failure?.type === "error" ? compactSubagentFailure(failure.failure) : null,
     messageId: failure === undefined ? (message?.id ?? turnItem?.messageId ?? null) : null,
     turnItemId: failure?.id ?? turnItem?.id ?? null,
   };

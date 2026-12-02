@@ -105,7 +105,7 @@ function missingManagementKey(config: UsageLimitSourceConfig): string {
     : "Could not read the management key from its secret provider.";
 }
 
-export const readSourceManagementKey = Effect.fn("UsageLimitSources.readManagementKey")(function* (
+const readSourceManagementKey = Effect.fn("UsageLimitSources.readManagementKey")(function* (
   secrets: SecretResolver.SecretResolver["Service"],
   config: UsageLimitSourceConfig,
 ) {
@@ -151,14 +151,20 @@ export const make = Effect.gen(function* () {
     if (managementKey.length === 0) {
       return { ...base, accounts: [], error: missingManagementKey(config) };
     }
-    const accounts = yield* api
-      .readAccounts({ url: config.url, managementKey })
+    const reading = yield* api
+      .readSourceUsage({ url: config.url, managementKey })
       .pipe(Effect.result);
-    if (accounts._tag === "Failure") {
-      yield* Effect.logDebug("usage limit source read failed", { id, cause: accounts.failure });
-      return { ...base, accounts: [], error: accounts.failure.detail };
+    if (reading._tag === "Failure") {
+      yield* Effect.logDebug("usage limit source read failed", { id, cause: reading.failure });
+      return { ...base, accounts: [], error: reading.failure.detail };
     }
-    return { ...base, accounts: accounts.success };
+    return {
+      ...base,
+      accounts: reading.success.accounts,
+      ...(reading.success.unmeteredProviders.length === 0
+        ? {}
+        : { unmeteredProviders: reading.success.unmeteredProviders }),
+    };
   });
 
   const publish = Effect.fn("UsageLimitSources.publish")(function* (

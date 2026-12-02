@@ -116,6 +116,7 @@ import {
 } from "./sessionConfig.ts";
 import * as AcpSessionRuntime from "./AcpSessionRuntime.ts";
 import {
+  isSlashCommandText,
   t3AcpPromptWithInstructions,
   type T3AcpInstructionState,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
@@ -371,11 +372,14 @@ export function acpPerTurnPromptUsage(
   };
 }
 
-interface AcpPromptOutcomeFailure {
-  readonly failure: OrchestrationV2ProviderFailure;
-  readonly threadDisposition: "reusable" | "broken";
+interface AcpPromptOutcome {
+  /** A failure the clean stop hid; absent when the turn only compacted. */
+  readonly failure?: OrchestrationV2ProviderFailure;
+  readonly threadDisposition?: "reusable" | "broken";
   /** The native session can carry on: the turn resends this prompt once before failing. */
   readonly resumeWith?: string;
+  /** The agent compacted without an ACP notification; the next prompt resends T3's notes. */
+  readonly compactedId?: string;
 }
 
 export interface AcpAdapterV2Flavor {
@@ -399,7 +403,7 @@ export interface AcpAdapterV2Flavor {
     (
       result: EffectAcpSchema.PromptResponse,
       options?: { readonly retired?: boolean },
-    ) => Effect.Effect<AcpPromptOutcomeFailure | undefined>
+    ) => Effect.Effect<AcpPromptOutcome | undefined>
   >;
   readonly requiresSignIn?: (cause: unknown) => boolean;
   /**
@@ -965,6 +969,45 @@ function isCompactionMessage(message: ProviderAdapter.ProviderAdapterV2TurnMessa
 /** `/compact`, optionally followed by preservation instructions that some agents accept. */
 function isCompactCommand(message: ProviderAdapter.ProviderAdapterV2TurnMessage): boolean {
   return /^\/compact(?:\s|$)/.test(message.text.trim()) && message.attachments.length === 0;
+}
+
+/**
+ * A compacted history loses T3's notes, and a summary can drop the user's own latest words.
+ * Restate them so the agent works from the thread rather than from the summary alone.
+ */
+function appendRootHumanMessage(
+  prior: ReadonlyArray<string>,
+  rootMessage: ProviderAdapter.ProviderAdapterV2TurnMessage,
+  inlineContextLength?: number,
+): ReadonlyArray<string> {
+  if (rootMessage.createdBy !== "user" || rootMessage.creationSource === "server") {
+    return prior;
+  }
+  const userText =
+    inlineContextLength !== undefined && inlineContextLength > 0
+      ? rootMessage.text.slice(inlineContextLength)
+      : rootMessage.text;
+  const trimmed = userText.trim();
+  if (trimmed.length === 0 || isSlashCommandText(trimmed)) return prior;
+  let snippet = trimmed;
+  if (snippet.length > 600) {
+    let end = 599;
+    if (end > 0) {
+      const code = snippet.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    }
+    snippet = `${snippet.slice(0, end)}…`;
+  }
+  if (prior.at(-1) === snippet) return prior;
+  return [...prior, snippet].slice(-5);
+}
+
+function recentHumanMessagesRecap(messages: ReadonlyArray<string>, hasT3Mcp: boolean): string {
+  const lines = messages.map((message, index) => `${index + 1}. ${message.trim()}`);
+  const header = hasT3Mcp
+    ? 'This session recently compacted. Most recent human messages in this thread (call t3_thread_read with view="human_messages" and no threadId for full history):'
+    : "This session recently compacted. Most recent human messages in this thread:";
+  return `<recent_human_messages>\n${header}\n${lines.join("\n")}\n</recent_human_messages>`;
 }
 
 function negotiatedCapabilities(
@@ -1719,6 +1762,10 @@ interface ActiveAcpTurn {
   >;
   interrupted: boolean;
   finalized: boolean;
+  compactionEmitted: boolean;
+  readonly recordedCompactionIds: Set<string>;
+  readonly priorHumanSteerMessages: Array<ProviderAdapter.ProviderAdapterV2TurnMessage>;
+  initialCheckPromptOutcome: PromptOutcomeCheck | undefined;
   finalizedStatus: "completed" | "interrupted" | "failed" | "cancelled" | null;
   promptSettled: boolean;
   promptSettledStatus: "completed" | "interrupted" | "failed" | "cancelled" | null;
@@ -2349,6 +2396,59 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const compactionMarkers = yield* Ref.make(new Map<string, symbol>());
         // ACP may patch a completed compaction again; each compaction id marks its session once.
         const completedCompactionIds = yield* Ref.make(new Set<string>());
+        // Track unrecapped compaction items so delivering a recap persists recapDelivered: true.
+        type CompactionTurnItem = Extract<OrchestrationV2TurnItem, { readonly type: "compaction" }>;
+        type PendingCompactionMap = Map<string, Map<CompactionTurnItem["id"], CompactionTurnItem>>;
+        const pendingCompactionItems = yield* Ref.make<PendingCompactionMap>(new Map());
+        const deliveredCompactionItemIds = yield* Ref.make(new Set<CompactionTurnItem["id"]>());
+        const checkedPendingCompactionSessions = yield* Ref.make(new Set<string>());
+        const rememberPendingCompactionItem = Effect.fnUntraced(function* (
+          sessionId: string,
+          item: CompactionTurnItem,
+        ) {
+          if (!(yield* Ref.get(compactionMarkers)).has(sessionId)) return;
+          if ((yield* Ref.get(deliveredCompactionItemIds)).has(item.id)) return;
+          yield* Ref.update(pendingCompactionItems, (current) => {
+            const updated = new Map(current);
+            const items = new Map(updated.get(sessionId));
+            items.set(item.id, item);
+            updated.set(sessionId, items);
+            return updated;
+          });
+        });
+        const reconstructPendingCompactionIfNeeded = Effect.fnUntraced(function* (
+          turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
+          sessionId: string,
+        ) {
+          const existing = (yield* Ref.get(compactionMarkers)).get(sessionId);
+          if (existing !== undefined) return existing;
+          if (
+            (yield* Ref.get(promptInstructionStates)).get(sessionId) !== undefined ||
+            (yield* Ref.get(checkedPendingCompactionSessions)).has(sessionId) ||
+            turnInput.nativeThreadHasTurns !== true ||
+            turnInput.loadPendingCompaction === undefined
+          ) {
+            return undefined;
+          }
+          const persistedItems = yield* turnInput.loadPendingCompaction.pipe(
+            Effect.catchCause(() => Effect.succeed([])),
+          );
+          yield* Ref.update(checkedPendingCompactionSessions, (current) =>
+            new Set(current).add(sessionId),
+          );
+          if (persistedItems.length === 0) return undefined;
+          const reconstructed = Symbol(`persisted:${sessionId}:${turnInput.runId}`);
+          yield* Ref.update(compactionMarkers, (current) => {
+            if (current.has(sessionId)) return current;
+            const updated = new Map(current);
+            updated.set(sessionId, reconstructed);
+            return updated;
+          });
+          for (const item of persistedItems) {
+            yield* rememberPendingCompactionItem(sessionId, item);
+          }
+          return (yield* Ref.get(compactionMarkers)).get(sessionId);
+        });
         // The next prompt in a compacted session resends T3's instructions and runtime notes.
         // Only root sessions get prompts, so a marker on a child session is never read.
         const markSessionCompacted = Effect.fn("AcpAdapterV2.markSessionCompacted")(function* (
@@ -4727,10 +4827,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           });
           let turnItem: OrchestrationV2TurnItem;
           if (toolCall.toolCallId.startsWith("acp-compaction:")) {
+            context.compactionEmitted = true;
             const summary =
               (status === "failed" ? textFromUnknown(toolCall.data.compactionError) : undefined) ||
               textFromUnknown(rawOutput);
-            turnItem = {
+            const alreadyRecapped = (yield* Ref.get(deliveredCompactionItemIds)).has(base.id);
+            const compactionItem: Extract<
+              OrchestrationV2TurnItem,
+              { readonly type: "compaction" }
+            > = {
               ...base,
               type: "compaction",
               driver,
@@ -4738,7 +4843,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ...(context.contextUsage?.usedTokens === undefined
                 ? {}
                 : { beforeTokenCount: context.contextUsage.usedTokens }),
+              ...(alreadyRecapped ? { recapDelivered: true } : {}),
             };
+            turnItem = compactionItem;
             if (status === "completed") {
               context.contextUsage = null;
               yield* Ref.update(contextUsageBySessionId, (current) => {
@@ -4753,6 +4860,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   ? toolCall.toolCallId.slice("acp-compaction:".length)
                   : undefined,
               );
+              yield* rememberPendingCompactionItem(context.nativeThreadId, compactionItem);
             }
           } else if (mcpIdentity !== undefined) {
             const toolName = `${mcpIdentity.server}.${mcpIdentity.tool}`;
@@ -8008,6 +8116,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* Ref.set(promptRuntimeInstructions, new Map());
             yield* Ref.set(compactionMarkers, new Map());
             yield* Ref.set(completedCompactionIds, new Set());
+            yield* Ref.set(pendingCompactionItems, new Map());
+            yield* Ref.set(deliveredCompactionItemIds, new Set());
+            yield* Ref.set(checkedPendingCompactionSessions, new Set());
             yield* Ref.set(providerTurns, new Map());
             yield* Ref.set(snapshot, emptySnapshotState());
             yield* continuationPermit.withPermit(
@@ -8623,6 +8734,69 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           });
         });
 
+        const emitCompletedCompaction = Effect.fnUntraced(function* (
+          context: ActiveAcpTurn,
+          nativeItemId: string,
+          now: DateTime.Utc,
+        ) {
+          context.compactionEmitted = true;
+          context.contextUsage = null;
+          yield* Ref.update(contextUsageBySessionId, (current) => {
+            const updated = new Map(current);
+            updated.delete(context.nativeThreadId);
+            return updated;
+          });
+          const item: CompactionTurnItem = {
+            id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
+            threadId: context.input.threadId,
+            runId: context.input.runId,
+            nodeId: context.input.rootNodeId,
+            providerThreadId: context.input.providerThread.id,
+            providerTurnId: context.providerTurnId,
+            nativeItemRef: { driver, nativeId: nativeItemId, strength: "weak" },
+            parentItemId: null,
+            ordinal: yield* resolveItemOrdinal(context, nativeItemId),
+            type: "compaction",
+            driver,
+            status: "completed",
+            title: "Context compacted",
+            startedAt: context.startedAt,
+            completedAt: now,
+            updatedAt: now,
+          };
+          yield* emitProviderEvent({ type: "turn_item.updated", driver, turnItem: item });
+          return item;
+        });
+
+        /**
+         * An agent can compact without an ACP notification; its native checkpoint is the only
+         * evidence. Run this after the turn cleared its marker so the next prompt resends notes.
+         */
+        const recordSilentCompaction = Effect.fnUntraced(function* (
+          context: ActiveAcpTurn,
+          compactedId: string | undefined,
+        ) {
+          if (compactedId === undefined || context.recordedCompactionIds.has(compactedId)) return;
+          context.recordedCompactionIds.add(compactedId);
+          context.contextUsage = null;
+          yield* Ref.update(contextUsageBySessionId, (current) => {
+            const updated = new Map(current);
+            updated.delete(context.nativeThreadId);
+            return updated;
+          });
+          const emittedItem = context.compactionEmitted
+            ? null
+            : yield* emitCompletedCompaction(
+                context,
+                `${context.nativeTurnId}:compaction:${compactedId}`,
+                yield* DateTime.now,
+              );
+          yield* markSessionCompacted(context.nativeThreadId, compactedId);
+          if (emittedItem !== null) {
+            yield* rememberPendingCompactionItem(context.nativeThreadId, emittedItem);
+          }
+        });
+
         const finalizeTurn = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
           status: "completed" | "interrupted" | "failed" | "cancelled",
@@ -8686,37 +8860,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             compactsContext &&
             isCompactionMessage(context.input.message) &&
             settledStatus === "completed" &&
+            !context.compactionEmitted &&
             !context.tools.keys().some((id) => id.startsWith("acp-compaction:"))
           ) {
-            context.contextUsage = null;
-            yield* Ref.update(contextUsageBySessionId, (current) => {
-              const updated = new Map(current);
-              updated.delete(context.nativeThreadId);
-              return updated;
-            });
-            const nativeItemId = `${context.nativeTurnId}:compaction`;
-            yield* emitProviderEvent({
-              type: "turn_item.updated",
-              driver,
-              turnItem: {
-                id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
-                threadId: context.input.threadId,
-                runId: context.input.runId,
-                nodeId: context.input.rootNodeId,
-                providerThreadId: context.input.providerThread.id,
-                providerTurnId: context.providerTurnId,
-                nativeItemRef: { driver, nativeId: nativeItemId, strength: "weak" },
-                parentItemId: null,
-                ordinal: yield* resolveItemOrdinal(context, nativeItemId),
-                type: "compaction",
-                driver,
-                status: "completed",
-                title: "Context compacted",
-                startedAt: context.startedAt,
-                completedAt: now,
-                updatedAt: now,
-              },
-            });
+            const compactionItem = yield* emitCompletedCompaction(
+              context,
+              `${context.nativeTurnId}:compaction`,
+              now,
+            );
+            yield* rememberPendingCompactionItem(context.nativeThreadId, compactionItem);
           }
           yield* reportAgentModeChanges(context.input.threadId);
           const turn = providerTurnPayload(context, settledStatus, now);
@@ -8952,6 +9104,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       ),
                     );
               const minutes = Math.max(1, Math.round(timeoutMillis / 60_000));
+              yield* recordSilentCompaction(context, recorded?.compactedId);
               yield* finalizeTurn(
                 context,
                 "failed",
@@ -8960,7 +9113,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     class: "provider_error",
                     message: `${flavor.runtimeHarness ?? driver} sent nothing for ${minutes} ${minutes === 1 ? "minute" : "minutes"}, so T3 Code stopped the turn and restarted the agent. Send a message to continue.`,
                   }),
-                recorded === undefined
+                recorded?.threadDisposition === undefined
                   ? undefined
                   : { threadDisposition: recorded.threadDisposition },
               );
@@ -9101,7 +9254,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             resolveAttachmentPath: host.resolveAttachmentPath,
             resolveExtractedTextPath: host.resolveExtractedTextPath,
           });
-          const isNativeSlashCommand = userText.trimStart().startsWith("/");
+          const isNativeSlashCommand = isSlashCommandText(userText);
           const attachmentBlocks = yield* promptAttachmentBlocks(
             messageText,
             turnInput.message.attachments,
@@ -9109,9 +9262,25 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           // Read delivery state after the awaits above, so a compaction that lands
           // while the prompt is prepared still resends the notes in this prompt.
           const previousInstructionState = (yield* Ref.get(promptInstructionStates)).get(sessionId);
-          const compactionMarker = (yield* Ref.get(compactionMarkers)).get(sessionId);
+          let compactionMarker = (yield* Ref.get(compactionMarkers)).get(sessionId);
+          if (compactionMarker === undefined && !isNativeSlashCommand) {
+            compactionMarker = yield* reconstructPendingCompactionIfNeeded(turnInput, sessionId);
+          }
+          const recentHumanMessages =
+            compactionMarker === undefined || isNativeSlashCommand
+              ? []
+              : turnInput.recentHumanMessages !== undefined
+                ? turnInput.recentHumanMessages
+                : turnInput.loadRecentHumanMessages === undefined
+                  ? []
+                  : yield* turnInput.loadRecentHumanMessages;
+          // Rides inside <user_request> with the re-injected notes, so both arrive together.
+          const recap =
+            recentHumanMessages.length === 0
+              ? undefined
+              : recentHumanMessagesRecap(recentHumanMessages, instructionState.hasT3Mcp);
           const text = t3AcpPromptWithInstructions({
-            prompt: messageText,
+            prompt: recap === undefined ? messageText : `${recap}\n\n${messageText}`,
             state: instructionState,
             ...(previousInstructionState === undefined || compactionMarker !== undefined
               ? {}
@@ -9165,10 +9334,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Ref.set(activeSelection, null);
           yield* Ref.set(activeInteractionMode, null);
           // A failed prompt may have been dropped, so the fresh runtime sends T3's notes again.
+          // Keep compactionMarkers/completedCompactionIds keyed by sessionId so a reusable
+          // compacted session reloaded after restart still gets its recent human-message recap.
           yield* Ref.set(promptInstructionStates, new Map());
           yield* Ref.set(promptRuntimeInstructions, new Map());
-          yield* Ref.set(compactionMarkers, new Map());
-          yield* Ref.set(completedCompactionIds, new Set());
           yield* Ref.set(snapshot, emptySnapshotState());
           return true;
         });
@@ -9184,7 +9353,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             readonly checkPromptOutcome:
               | Effect.Success<ReturnType<NonNullable<AcpAdapterV2Flavor["watchPromptOutcome"]>>>
               | undefined;
-            readonly promptParts: Effect.Success<ReturnType<typeof resolvePromptParts>> | null;
+            readonly getPromptParts: () => Effect.Success<
+              ReturnType<typeof resolvePromptParts>
+            > | null;
             readonly compactSession: AcpAdapterV2Flavor["compactSession"];
           },
         ): Effect.Effect<void> => {
@@ -9209,6 +9380,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               runRuntimeCallbackAtGeneration(
                 settle.generation,
                 Effect.gen(function* () {
+                  // Inspect the native outcome before clearing compactionMarkers so failed retries
+                  // keep the recap, and let superseded prompts still record any silent compaction.
+                  const canRecordCompaction = !context.finalized && !followsAgentWorkState;
+                  const canInspectOutcome = canRecordCompaction && !superseded();
+                  const hiddenOutcome =
+                    !canRecordCompaction || settle.checkPromptOutcome === undefined
+                      ? undefined
+                      : yield* settle.checkPromptOutcome(result);
+                  const hiddenFailure =
+                    !canInspectOutcome ||
+                    context.interrupted ||
+                    result.stopReason === "error" ||
+                    result.stopReason === "cancelled"
+                      ? undefined
+                      : hiddenOutcome?.failure;
                   // Record delivery only for this runtime: a replacement can reuse the session id.
                   // Grok cancels locally, refusals discard the prompt, and errors need a retry.
                   // Native compaction sends no prompt, and the compacted session needs the notes.
@@ -9217,9 +9403,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   } else if (
                     result.stopReason !== "cancelled" &&
                     result.stopReason !== "refusal" &&
-                    result.stopReason !== "error"
+                    result.stopReason !== "error" &&
+                    hiddenOutcome?.failure === undefined
                   ) {
-                    const promptParts = settle.promptParts;
+                    const promptParts = settle.getPromptParts();
                     yield* Ref.update(promptInstructionStates, (current) => {
                       if (promptParts?.instructionState === undefined) return current;
                       const updated = new Map(current);
@@ -9232,29 +9419,70 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       updated.set(context.nativeThreadId, promptParts.runtimeInstructions);
                       return updated;
                     });
-                    yield* Ref.update(compactionMarkers, (current) => {
-                      if (promptParts?.instructionState === undefined) return current;
-                      const observedMarker = promptParts.compactionMarker;
-                      if (
-                        observedMarker === undefined ||
-                        current.get(context.nativeThreadId) !== observedMarker
-                      )
-                        return current;
-                      const updated = new Map(current);
-                      updated.delete(context.nativeThreadId);
-                      return updated;
-                    });
+                    const deliveredCompactionRecap = yield* Ref.modify(
+                      compactionMarkers,
+                      (current): [boolean, Map<string, symbol>] => {
+                        if (promptParts?.instructionState === undefined) return [false, current];
+                        const observedMarker = promptParts.compactionMarker;
+                        if (
+                          observedMarker === undefined ||
+                          current.get(context.nativeThreadId) !== observedMarker
+                        ) {
+                          return [false, current];
+                        }
+                        const updated = new Map(current);
+                        updated.delete(context.nativeThreadId);
+                        return [true, updated];
+                      },
+                    );
+                    if (deliveredCompactionRecap) {
+                      context.compactionEmitted = false;
+                      const deliveredItems = yield* Ref.modify(
+                        pendingCompactionItems,
+                        (
+                          current,
+                        ): readonly [ReadonlyArray<CompactionTurnItem>, PendingCompactionMap] => {
+                          const items = current.get(context.nativeThreadId);
+                          if (items === undefined || items.size === 0) return [[], current];
+                          const updated = new Map(current);
+                          updated.delete(context.nativeThreadId);
+                          return [[...items.values()], updated];
+                        },
+                      );
+                      if (deliveredItems.length > 0) {
+                        const now = yield* DateTime.now;
+                        yield* Ref.update(deliveredCompactionItemIds, (current) => {
+                          const updated = new Set(current);
+                          for (const item of deliveredItems) updated.add(item.id);
+                          return updated;
+                        });
+                        for (const item of deliveredItems) {
+                          yield* emitProviderEvent({
+                            type: "turn_item.updated",
+                            driver,
+                            turnItem: { ...item, recapDelivered: true, updatedAt: now },
+                          });
+                        }
+                      }
+                    }
                   }
-                  if (context.finalized || followsAgentWorkState || superseded()) return;
-                  // ACP v2 reports a failed prompt through its idle stop reason, not an RPC error.
-                  const hiddenFailure =
-                    settle.checkPromptOutcome === undefined ||
-                    context.interrupted ||
-                    result.stopReason === "error" ||
-                    result.stopReason === "cancelled"
-                      ? undefined
-                      : yield* settle.checkPromptOutcome(result);
-                  const resumeWith = hiddenFailure?.resumeWith;
+                  if (canRecordCompaction) {
+                    // After the marker clearing above, so a compaction that landed with this
+                    // prompt leaves its marker set for the next one (even if superseded by a steer).
+                    // Also check the turn's initial baseline when a steer took a newer watcher so a
+                    // checkpoint written in the handoff window is never missed.
+                    const compactedId =
+                      hiddenOutcome?.compactedId ??
+                      (context.initialCheckPromptOutcome !== undefined &&
+                      context.initialCheckPromptOutcome !== settle.checkPromptOutcome
+                        ? (yield* context.initialCheckPromptOutcome(result, { retired: true }))
+                            ?.compactedId
+                        : undefined);
+                    yield* recordSilentCompaction(context, compactedId);
+                  }
+                  if (!canInspectOutcome) return;
+                  const resumeWith =
+                    hiddenFailure === undefined ? undefined : hiddenOutcome?.resumeWith;
                   if (
                     hiddenFailure !== undefined &&
                     resumeWith !== undefined &&
@@ -9264,7 +9492,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     context.outcomeResumed = true;
                     yield* reportProviderRetry({
                       sessionId: context.nativeThreadId,
-                      failure: hiddenFailure.failure,
+                      failure: hiddenFailure,
                     });
                     yield* steerWithPrompt({
                       threadId: context.input.threadId,
@@ -9280,9 +9508,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                             if (context.finalized || context.interrupted) return;
                             yield* Ref.set(runtimeRestartRequired, true);
                             yield* terminalizeOpenForegroundTools(context, "failed");
-                            yield* finalizeTurn(context, "failed", hiddenFailure.failure, {
+                            yield* finalizeTurn(context, "failed", hiddenFailure, {
                               childTurnsContinue: hasSurvivingBackgroundWork(context),
-                              threadDisposition: hiddenFailure.threadDisposition,
+                              ...(hiddenOutcome?.threadDisposition === undefined
+                                ? {}
+                                : { threadDisposition: hiddenOutcome.threadDisposition }),
                             });
                           }),
                         ),
@@ -9295,7 +9525,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     yield* Ref.set(runtimeRestartRequired, true);
                   }
                   const failure =
-                    hiddenFailure?.failure ??
+                    hiddenFailure ??
                     (context.interrupted
                       ? undefined
                       : stopReasonFailure(result.stopReason, result.error));
@@ -9321,9 +9551,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     // background tools and subagents keep reporting to this run.
                     yield* finalizeTurn(context, "failed", failure, {
                       childTurnsContinue: hasSurvivingBackgroundWork(context),
-                      ...(hiddenFailure === undefined
+                      ...(hiddenOutcome?.threadDisposition === undefined
                         ? {}
-                        : { threadDisposition: hiddenFailure.threadDisposition }),
+                        : { threadDisposition: hiddenOutcome.threadDisposition }),
                     });
                     return;
                   }
@@ -9365,6 +9595,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               runRuntimeCallbackAtGeneration(
                 settle.generation,
                 Effect.gen(function* () {
+                  if (!context.finalized && !followsAgentWorkState) {
+                    const rejectedCompactedId =
+                      (settle.checkPromptOutcome !== undefined
+                        ? (yield* settle.checkPromptOutcome(
+                            { stopReason: "error" },
+                            { retired: true },
+                          ))?.compactedId
+                        : undefined) ??
+                      (context.initialCheckPromptOutcome !== undefined &&
+                      context.initialCheckPromptOutcome !== settle.checkPromptOutcome
+                        ? (yield* context.initialCheckPromptOutcome(
+                            { stopReason: "error" },
+                            { retired: true },
+                          ))?.compactedId
+                        : undefined);
+                    yield* recordSilentCompaction(context, rejectedCompactedId);
+                  }
                   if (context.finalized || superseded()) return;
                   const error = Cause.findError(cause);
                   // Native close rejects prompts cancelled before insertion with -32800.
@@ -9589,6 +9836,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               plans: new Map(),
               interrupted: false,
               finalized: false,
+              compactionEmitted: false,
+              recordedCompactionIds: new Set(),
+              priorHumanSteerMessages: [],
+              initialCheckPromptOutcome: undefined,
               finalizedStatus: null,
               promptSettled: false,
               promptSettledStatus: null,
@@ -9758,6 +10009,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               flavor.watchPromptOutcome === undefined
                 ? undefined
                 : yield* flavor.watchPromptOutcome(requestedSessionId);
+            context.initialCheckPromptOutcome = checkPromptOutcome;
             const promptGeneration = yield* Ref.get(runtimeCallbackGeneration);
             const promptOptions = {
               dispatched: context.promptDispatched,
@@ -9775,13 +10027,33 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const compactSession = isCompactionMessage(turnInput.message)
               ? flavor.compactSession
               : undefined;
+            let latestRootPromptParts = promptParts;
             yield* followPrompt(
               context,
               (superseded) =>
                 compactSession === undefined
                   ? sendPromptWhenIdle(
                       context,
-                      () => runtime.prompt({ prompt: promptParts!.prompt }, promptOptions),
+                      () =>
+                        Effect.gen(function* () {
+                          const currentMarker = (yield* Ref.get(compactionMarkers)).get(
+                            requestedSessionId,
+                          );
+                          if (
+                            currentMarker !== undefined &&
+                            latestRootPromptParts?.compactionMarker !== currentMarker
+                          ) {
+                            const refreshed = yield* resolvePromptParts(
+                              turnInput,
+                              requestedSessionId,
+                            ).pipe(Effect.catchCause(() => Effect.succeed(null)));
+                            if (refreshed !== null) latestRootPromptParts = refreshed;
+                          }
+                          return yield* runtime.prompt(
+                            { prompt: latestRootPromptParts!.prompt },
+                            promptOptions,
+                          );
+                        }),
                       superseded,
                     )
                   : Deferred.succeed(context.promptDispatched, undefined).pipe(
@@ -9790,7 +10062,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         stopReason: "end_turn",
                       } satisfies EffectAcpSchema.PromptResponse),
                     ),
-              { generation: promptGeneration, checkPromptOutcome, promptParts, compactSession },
+              {
+                generation: promptGeneration,
+                checkPromptOutcome,
+                getPromptParts: () => latestRootPromptParts,
+                compactSession,
+              },
             ).pipe(Effect.forkIn(sessionScope));
           },
           (effect, turnInput) =>
@@ -9817,16 +10094,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const steerWithPrompt = Effect.fn("AcpAdapterV2.steerWithPrompt")(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2SteerInput,
         ) {
-          const text = yield* providerMessageTextWithAttachmentPaths({
-            text: turnInput.message.text,
-            attachments: turnInput.message.attachments,
-            resolveAttachmentPath: host.resolveAttachmentPath,
-            resolveExtractedTextPath: host.resolveExtractedTextPath,
-          });
-          const attachmentBlocks = yield* promptAttachmentBlocks(
-            text,
-            turnInput.message.attachments,
-          );
           const [dispatched, context] = yield* runtimeTransitionPermit.withPermit(
             Effect.gen(function* () {
               const context = yield* Ref.get(activeTurn);
@@ -9876,22 +10143,122 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     ).pipe(Effect.forkIn(sessionScope));
                   }
                   const releasedForSteer = context.foregroundIdle;
+                  const baseSteerText = yield* providerMessageTextWithAttachmentPaths({
+                    text: turnInput.message.text,
+                    attachments: turnInput.message.attachments,
+                    resolveAttachmentPath: host.resolveAttachmentPath,
+                    resolveExtractedTextPath: host.resolveExtractedTextPath,
+                  });
+                  const baseAttachmentBlocks = yield* promptAttachmentBlocks(
+                    baseSteerText,
+                    turnInput.message.attachments,
+                  );
+                  const baseSteerPrompt: ReadonlyArray<EffectAcpSchema.ContentBlock> = [
+                    { type: "text" as const, text: baseSteerText },
+                    ...baseAttachmentBlocks,
+                  ];
+                  let latestSteerPromptParts: Effect.Success<
+                    ReturnType<typeof resolvePromptParts>
+                  > | null = null;
+                  const priorSteersAtSteerStart = [...context.priorHumanSteerMessages];
+                  context.priorHumanSteerMessages.push(turnInput.message);
+                  const steerIsNativeSlashCommand = isSlashCommandText(turnInput.message.text);
+                  const appendTurnHumanMessages = (prior: ReadonlyArray<string>) => {
+                    let next = appendRootHumanMessage(
+                      prior,
+                      context.input.message,
+                      context.input.inlineContextLength,
+                    );
+                    for (const priorSteer of priorSteersAtSteerStart) {
+                      next = appendRootHumanMessage(next, priorSteer);
+                    }
+                    return next;
+                  };
+                  // Recheck the turn's initial outcome watcher before every dispatch and busy
+                  // retry so a checkpoint written just before dispatch or while the prior prompt
+                  // finishes still gets <t3_code_instructions> and <recent_human_messages>.
+                  const prepareSteerPrompt = Effect.gen(function* () {
+                    if (!followsAgentWorkState && context.initialCheckPromptOutcome !== undefined) {
+                      const priorCompaction = yield* context.initialCheckPromptOutcome(
+                        { stopReason: "end_turn" },
+                        { retired: true },
+                      );
+                      if (priorCompaction?.compactedId !== undefined) {
+                        yield* runRuntimeCallbackAtGeneration(
+                          generation,
+                          recordSilentCompaction(context, priorCompaction.compactedId),
+                        );
+                      }
+                    }
+                    let currentMarker = (yield* Ref.get(compactionMarkers)).get(
+                      context.nativeThreadId,
+                    );
+                    if (currentMarker === undefined && !steerIsNativeSlashCommand) {
+                      currentMarker = yield* reconstructPendingCompactionIfNeeded(
+                        context.input,
+                        context.nativeThreadId,
+                      );
+                    }
+                    if (currentMarker !== undefined) {
+                      if (latestSteerPromptParts?.compactionMarker === currentMarker) {
+                        return latestSteerPromptParts.prompt;
+                      }
+                      const {
+                        recentHumanMessages: _rootRecent,
+                        loadRecentHumanMessages: _rootLoader,
+                        ...baseTurnInput
+                      } = context.input;
+                      const resolved = yield* resolvePromptParts(
+                        {
+                          ...baseTurnInput,
+                          message: turnInput.message,
+                          ...(turnInput.loadRecentHumanMessages !== undefined
+                            ? { loadRecentHumanMessages: turnInput.loadRecentHumanMessages }
+                            : context.input.recentHumanMessages !== undefined
+                              ? {
+                                  recentHumanMessages: appendTurnHumanMessages(
+                                    context.input.recentHumanMessages,
+                                  ),
+                                }
+                              : context.input.loadRecentHumanMessages !== undefined
+                                ? {
+                                    loadRecentHumanMessages:
+                                      context.input.loadRecentHumanMessages.pipe(
+                                        Effect.map(appendTurnHumanMessages),
+                                      ),
+                                  }
+                                : { recentHumanMessages: appendTurnHumanMessages([]) }),
+                        },
+                        context.nativeThreadId,
+                      ).pipe(Effect.catchCause(() => Effect.succeed(null)));
+                      if (resolved !== null) {
+                        latestSteerPromptParts = resolved;
+                        return resolved.prompt;
+                      }
+                    }
+                    latestSteerPromptParts = null;
+                    return baseSteerPrompt;
+                  });
                   yield* followPrompt(
                     context,
                     (superseded) =>
                       sendPromptWhenIdle(
                         context,
                         () =>
-                          runtime.prompt(
-                            { prompt: [{ type: "text", text }, ...attachmentBlocks] },
-                            { dispatched, released: releasedForSteer },
+                          prepareSteerPrompt.pipe(
+                            Effect.flatMap((steerPrompt) =>
+                              runtime.prompt(
+                                { prompt: steerPrompt },
+                                { dispatched, released: releasedForSteer },
+                              ),
+                            ),
                           ),
                         superseded,
                       ),
                     {
                       generation,
                       checkPromptOutcome,
-                      promptParts: null,
+                      getPromptParts: () => latestSteerPromptParts,
                       compactSession: undefined,
                     },
                   ).pipe(Effect.forkIn(sessionScope));

@@ -516,3 +516,218 @@ it.effect.each([
       expect(git(destination, "status", "--porcelain=v1")).toBe("");
     }),
 );
+
+it.effect("preserves human vs synthetic user-message provenance on machine handoff export", () =>
+  Effect.gen(function* () {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-machine-provenance-"));
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true })),
+    );
+    const repo = NodePath.join(root, "repo");
+    NodeFS.mkdirSync(repo, { recursive: true });
+    const git = (...args: ReadonlyArray<string>) =>
+      NodeChildProcess.execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+    git("init", "-b", "main");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    NodeFS.writeFileSync(NodePath.join(repo, "README.md"), "hello\n");
+    git("add", "README.md");
+    git("commit", "-m", "init");
+
+    const threadId = ThreadId.make("provenance-export-thread");
+    const projectId = ProjectId.make("provenance-export-project");
+    const runId = RunId.make("provenance-export-run");
+    const providerInstanceId = ProviderInstanceId.make("source");
+    const now = DateTime.makeUnsafe("2026-10-01T00:00:00Z");
+    const base = emptyProjection({
+      id: EventId.make("provenance-export-created"),
+      type: "thread.created",
+      threadId,
+      occurredAt: now,
+      payload: {
+        createdBy: "user",
+        creationSource: "web",
+        id: threadId,
+        projectId,
+        title: "Provenance export",
+        providerInstanceId,
+        modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "main",
+        worktreePath: null,
+        activeProviderThreadId: null,
+        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        lastVisitedAt: null,
+        deletedAt: null,
+      },
+    });
+    const rows = [
+      {
+        id: "item-human",
+        msgId: "msg-human",
+        runId,
+        createdBy: "user" as const,
+        source: "web" as const,
+        text: "Real human request",
+      },
+      {
+        id: "item-wake",
+        msgId: "msg-wake",
+        runId,
+        createdBy: "agent" as const,
+        source: "server" as const,
+        text: "Delegated task finished",
+        delegatedCompletion: {
+          parentRunId: runId,
+          generation: 1,
+          taskIds: [],
+        },
+      },
+      {
+        id: "item-idle",
+        msgId: "msg-idle",
+        runId,
+        createdBy: "user" as const,
+        source: "server" as const,
+        text: "/compact",
+        idleCompaction: "onReturn" as const,
+      },
+      {
+        id: "machine:old-cmd:0",
+        msgId: "msg-legacy-machine",
+        runId: null,
+        createdBy: "user" as const,
+        source: "server" as const,
+        text: "Old machine import without provenance",
+      },
+    ];
+    const messages: OrchestrationV2ThreadProjection["messages"] = rows.map((row) => ({
+      id: MessageId.make(row.msgId),
+      threadId,
+      runId: row.runId,
+      nodeId: null,
+      role: "user",
+      createdBy: row.createdBy,
+      creationSource: row.source,
+      text: row.text,
+      ...(row.delegatedCompletion ? { delegatedCompletion: row.delegatedCompletion } : {}),
+      ...(row.idleCompaction ? { idleCompaction: row.idleCompaction } : {}),
+      attachments: [],
+      streaming: false,
+      createdAt: now,
+      updatedAt: now,
+    }));
+    const visibleTurnItems = rows.map((row, ordinal) => ({
+      position: ordinal,
+      visibility: "local" as const,
+      sourceThreadId: threadId,
+      sourceItemId: TurnItemId.make(row.id),
+      item: {
+        id: TurnItemId.make(row.id),
+        threadId,
+        runId: row.runId,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal,
+        status: "completed" as const,
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "user_message" as const,
+        createdBy: row.createdBy,
+        creationSource: row.source,
+        inputIntent: "turn_start" as const,
+        messageId: MessageId.make(row.msgId),
+        text: row.text,
+        attachments: [],
+      },
+    }));
+    const projection: OrchestrationV2ThreadProjection = {
+      ...base,
+      messages,
+      turnItems: visibleTurnItems.map((row) => row.item),
+      visibleTurnItems,
+    };
+    const dependencies = Layer.mergeAll(
+      ServerConfig.layerTest(root, NodePath.join(root, "state")),
+      ServerSettings.layerTest(),
+      ThreadCommandExecutor.layer,
+      Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+        getEnvironmentId: Effect.succeed(EnvironmentId.make("source")),
+      }),
+      Layer.mock(GitManager.GitManager)({}),
+      Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+      Layer.mock(CommandReceiptStore.CommandReceiptStoreV2)({}),
+      Layer.mock(ProjectStore.ProjectStoreV2)({
+        get: () =>
+          Effect.succeedSome({
+            projectId,
+            title: "Repo",
+            hasCustomTitle: false,
+            workspaceRoot: repo,
+            defaultModelSelection: null,
+            defaultThreadEnvMode: null,
+            autoPull: false,
+            faviconPath: null,
+            projectIcon: null,
+            scripts: [],
+            trackedFolders: [],
+            pinnedAt: null,
+            archivedAt: null,
+            createdAt: "2026-10-01T00:00:00Z",
+            updatedAt: "2026-10-01T00:00:00Z",
+            deletedAt: null,
+          }),
+      }),
+      Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadSnapshot: () =>
+          Effect.succeed({ schemaVersion: 2, snapshotSequence: 1, projection }),
+        getThreadTranscript: () =>
+          Effect.succeed({
+            threadId,
+            title: "Provenance export",
+            updatedAt: now,
+            items: visibleTurnItems,
+          }),
+      }),
+    );
+    const snapshot = yield* Effect.gen(function* () {
+      const service = yield* MachineHandoffService.MachineHandoffService;
+      return yield* service.exportSnapshot({ threadId });
+    }).pipe(
+      Effect.provide(
+        MachineHandoffService.layer.pipe(
+          Layer.provide(dependencies),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    );
+    expect(snapshot.context).toEqual([
+      { role: "user", text: "Real human request", createdBy: "user", creationSource: "web" },
+      {
+        role: "user",
+        text: "Delegated task finished",
+        createdBy: "agent",
+        creationSource: "server",
+      },
+      { role: "user", text: "/compact", createdBy: "system", creationSource: "server" },
+      {
+        role: "user",
+        text: "Old machine import without provenance",
+        createdBy: "system",
+        creationSource: "server",
+      },
+    ]);
+  }),
+);

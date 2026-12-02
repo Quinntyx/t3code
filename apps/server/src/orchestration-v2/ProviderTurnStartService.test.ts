@@ -29,6 +29,7 @@ import {
   EnvironmentId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
   OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -468,6 +469,10 @@ function makeLocalCommandHarness(input: {
   readonly workspaceRoot?: string;
   readonly gitWorkflow?: GitWorkflow.GitWorkflowService["Service"];
   readonly fileSystem?: FileSystem.FileSystem;
+  readonly getTimelinePage?: ProjectionStore.ProjectionStoreV2Shape["getTimelinePage"];
+  readonly compactionTurnItems?: ReadonlyArray<
+    Extract<OrchestrationV2TurnItem, { readonly type: "compaction" }>
+  >;
   readonly previousNativeSession?: boolean;
   readonly previousMessages?: ReadonlyArray<string>;
   readonly createdBy?: "agent" | "system";
@@ -679,7 +684,34 @@ function makeLocalCommandHarness(input: {
     providerTurns: [],
     contextHandoffs: [],
     contextTransfers: [],
-    turnItems: [],
+    turnItems:
+      input.getTimelinePage === undefined
+        ? []
+        : [
+            {
+              id: TurnItemId.make("item-current"),
+              threadId,
+              runId,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 7,
+              status: "completed" as const,
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "user_message" as const,
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+              inputIntent: "turn_start" as const,
+              messageId,
+              text: input.text,
+              attachments: [],
+            },
+          ],
     visibleTurnItems: [],
     runtimeRequests: [],
     subagents: [],
@@ -1193,7 +1225,9 @@ function makeLocalCommandHarness(input: {
                     ),
                   ),
                 )
-              : input.failReadsAfterRunning === true || input.previousTurn !== undefined
+              : input.failReadsAfterRunning === true ||
+                  input.previousTurn !== undefined ||
+                  input.getTimelinePage !== undefined
                 ? Effect.succeed({
                     driver: providerThread.driver,
                     providerSession,
@@ -1276,7 +1310,13 @@ function makeLocalCommandHarness(input: {
     Effect.succeed({} as never),
   );
   const getThreadRecords = vi.fn<ProjectionStore.ProjectionStoreV2Shape["getThreadRecords"]>((id) =>
-    Effect.succeed(id === parentThreadId ? parentRecords : projection),
+    Effect.succeed(
+      id === parentThreadId
+        ? parentRecords
+        : input.compactionTurnItems === undefined
+          ? projection
+          : { ...projection, turnItems: [...projection.turnItems, ...input.compactionTurnItems] },
+    ),
   );
   const prepareProviderHandoff = vi.fn<
     ContextHandoffService.ContextHandoffServiceV2["Service"]["prepareProviderHandoff"]
@@ -1370,6 +1410,9 @@ function makeLocalCommandHarness(input: {
           getTurnStartContext,
           getRuntimeRecoveryProjection,
           getRun,
+          ...(input.getTimelinePage === undefined
+            ? {}
+            : { getTimelinePage: input.getTimelinePage }),
           getTurnStartHistory: () =>
             input.sideChat !== undefined || input.previousTurn !== undefined
               ? Effect.succeed([])
@@ -3448,4 +3491,176 @@ effectIt.effect("rejects citation expansion before opening a provider session", 
     ]);
     expect(harness.projection().messages[0]?.text).toBe(text);
   }),
+);
+
+effectIt.effect(
+  "loads bounded prior human messages lazily via getTimelinePage without splitting surrogate pairs",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.makeUnsafe("2026-08-04T12:00:00.000Z");
+      const threadId = ThreadId.make("thread-native-account-command");
+      const currentMsgId = MessageId.make("message-native-account-command");
+      const currentTurnItemId = TurnItemId.make("item-current");
+      const timelineItems = [
+        {
+          id: MessageId.make("m-1"),
+          itemId: TurnItemId.make("item-0"),
+          text: "First human prompt",
+        },
+        {
+          id: MessageId.make("m-2"),
+          itemId: TurnItemId.make("item-1"),
+          text: "Second human prompt",
+        },
+        {
+          id: MessageId.make("m-3"),
+          itemId: TurnItemId.make("item-2"),
+          text: "Third human prompt",
+        },
+        {
+          id: MessageId.make("m-4"),
+          itemId: TurnItemId.make("item-3"),
+          text: "/etc/nginx/nginx.conf needs an update",
+        },
+        {
+          id: MessageId.make("m-5"),
+          itemId: TurnItemId.make("item-4"),
+          text: "Fifth human prompt",
+        },
+        {
+          id: MessageId.make("m-6"),
+          itemId: TurnItemId.make("item-5"),
+          text: `${"a".repeat(598)}🚀tail`,
+        },
+        { id: currentMsgId, itemId: currentTurnItemId, text: "Current prompt" },
+        ...Array.from({ length: 10 }, (_, i) => ({
+          id: MessageId.make(`m-queued-${i}`),
+          itemId: TurnItemId.make(`item-queued-${i}`),
+          text: `Queued future prompt ${i}`,
+        })),
+      ];
+      const rows = timelineItems.map((entry, idx) => ({
+        position: idx,
+        visibility: "local" as const,
+        sourceThreadId: threadId,
+        sourceItemId: entry.itemId,
+        item: {
+          id: entry.itemId,
+          threadId,
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: idx + 1,
+          status: "completed" as const,
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "user_message" as const,
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          inputIntent: "turn_start" as const,
+          messageId: entry.id,
+          text: entry.text,
+          attachments: [],
+        },
+      }));
+      const getTimelinePage = vi.fn<ProjectionStore.ProjectionStoreV2Shape["getTimelinePage"]>(
+        (_threadId, options) => {
+          if (options.itemId !== undefined) {
+            return Effect.succeed({
+              items: rows.filter((row) => row.item.id === options.itemId),
+              totalItems: rows.length,
+              hasMore: false,
+              hasEarlier: false,
+            });
+          }
+          const eligible = rows.filter(
+            (row) => row.position < (options.beforePosition ?? Infinity),
+          );
+          const page =
+            options.beforePosition === undefined
+              ? eligible.slice(0, options.limit)
+              : eligible.slice(Math.max(0, eligible.length - options.limit));
+          return Effect.succeed({
+            items: page,
+            totalItems: rows.length,
+            hasMore: false,
+            hasEarlier: false,
+          });
+        },
+      );
+      const harness = makeLocalCommandHarness({ text: "Current prompt", getTimelinePage });
+      yield* harness.start;
+      expect(getTimelinePage).not.toHaveBeenCalled();
+      const loaded = yield* harness.startRootRun.mock.calls[0]![0].loadRecentHumanMessages!;
+      expect(getTimelinePage).toHaveBeenNthCalledWith(1, threadId, {
+        view: "activity",
+        itemId: currentTurnItemId,
+        limit: 1,
+      });
+      expect(getTimelinePage).toHaveBeenNthCalledWith(2, threadId, {
+        view: "human_messages",
+        beforePosition: 6,
+        limit: 6,
+      });
+      expect(loaded).toEqual([
+        "Second human prompt",
+        "Third human prompt",
+        "/etc/nginx/nginx.conf needs an update",
+        "Fifth human prompt",
+        `${"a".repeat(598)}…`,
+      ]);
+
+      // Persisted recapDelivered suppresses cold-reopen re-injection; a later undelivered compaction triggers it.
+      const baseCompaction = {
+        threadId,
+        runId: RunId.make("previous-failed-run"),
+        nodeId: NodeId.make("previous-root"),
+        providerThreadId: ProviderThreadId.make("new-provider-thread"),
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        type: "compaction" as const,
+        driver: ProviderDriverKind.make("antigravity"),
+        status: "completed" as const,
+        title: "Context compacted",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      };
+      const deliveredItem = {
+        ...baseCompaction,
+        id: TurnItemId.make("item-compaction-1"),
+        ordinal: 10,
+        recapDelivered: true,
+      };
+      const deliveredHarness = makeLocalCommandHarness({
+        text: "After idle close",
+        previousTurn: { runStatus: "completed", turnStatus: "completed" },
+        compactionTurnItems: [deliveredItem],
+      });
+      yield* deliveredHarness.start;
+      expect(yield* deliveredHarness.startRootRun.mock.calls[0]![0].loadPendingCompaction!).toEqual(
+        [],
+      );
+
+      const secondCompaction = {
+        ...baseCompaction,
+        id: TurnItemId.make("item-compaction-2"),
+        ordinal: 20,
+      };
+      const secondHarness = makeLocalCommandHarness({
+        text: "After second compaction and idle close",
+        previousTurn: { runStatus: "completed", turnStatus: "completed" },
+        compactionTurnItems: [deliveredItem, secondCompaction],
+      });
+      yield* secondHarness.start;
+      expect(yield* secondHarness.startRootRun.mock.calls[0]![0].loadPendingCompaction!).toEqual([
+        secondCompaction,
+      ]);
+    }),
 );

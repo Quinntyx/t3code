@@ -7,6 +7,7 @@ import {
   type ServerProviderUsageWindow,
   type UsageLimitSourceAccount,
   type UsageLimitSourceConfig,
+  type UsageLimitSourceUnmeteredProvider,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
@@ -684,11 +685,17 @@ export const makeCliproxyApi = Effect.gen(function* () {
     ...new Set((provider.model_ids ?? []).map((id) => id.trim()).filter(Boolean)),
   ];
 
-  const readNativeAccounts = Effect.fn("CliproxyApi.readNativeAccounts")(function* (
+  const readNativeAccountsWithUnmetered = Effect.fn("CliproxyApi.readNativeAccounts")(function* (
     hub: CliproxyHub,
     providers?: ReadonlySet<string>,
     fallbackModelsByProvider?: ReadonlyMap<string, ReadonlyArray<string>>,
-  ): Effect.fn.Return<ReadonlyArray<UsageLimitSourceAccount>, UsageLimitSourceError> {
+  ): Effect.fn.Return<
+    {
+      readonly accounts: ReadonlyArray<UsageLimitSourceAccount>;
+      readonly unmeteredProviders: ReadonlyArray<UsageLimitSourceUnmeteredProvider>;
+    },
+    UsageLimitSourceError
+  > {
     const accounts = yield* authFiles(hub).pipe(
       Effect.mapError((error) =>
         isUsageLimitSourceError(error)
@@ -702,9 +709,13 @@ export const makeCliproxyApi = Effect.gen(function* () {
       const provider = HUB_PROVIDERS.get(account.provider);
       return provider ? [{ account, provider }] : [];
     });
+    const legacyUnmetered =
+      providers !== undefined
+        ? []
+        : accounts.filter((account) => !account.disabled && !HUB_PROVIDERS.has(account.provider));
     // Model lists are optional, so their lookups run apart from the quota reads and stop at one
     // short deadline; a slow lookup must not push a refresh past its budget.
-    const [readings, models] = yield* Effect.all(
+    const [readings, models, unmeteredModels] = yield* Effect.all(
       [
         Effect.forEach(readable, ({ account, provider }) => readAccount(hub, account, provider), {
           concurrency: 4,
@@ -718,15 +729,33 @@ export const makeCliproxyApi = Effect.gen(function* () {
             ),
           { concurrency: "unbounded" },
         ),
+        Effect.forEach(
+          legacyUnmetered,
+          (account) =>
+            routedModels(hub, account).pipe(
+              Effect.timeoutOption("2 seconds"),
+              Effect.orElseSucceed(() => Option.none()),
+            ),
+          { concurrency: "unbounded" },
+        ),
       ],
-      { concurrency: 2 },
+      { concurrency: 3 },
     );
-    return readings.map((reading, index) => {
-      const listed = models[index];
-      if (listed && Option.isSome(listed)) return { ...reading, models: listed.value };
-      const fallback = fallbackModelsByProvider?.get(readable[index]!.account.provider);
-      return fallback && fallback.length > 0 ? { ...reading, models: fallback } : reading;
-    });
+    return {
+      accounts: readings.map((reading, index) => {
+        const listed = models[index];
+        if (listed && Option.isSome(listed)) return { ...reading, models: listed.value };
+        const fallback = fallbackModelsByProvider?.get(readable[index]!.account.provider);
+        return fallback && fallback.length > 0 ? { ...reading, models: fallback } : reading;
+      }),
+      unmeteredProviders: legacyUnmetered.map((account, index) => {
+        const listed = unmeteredModels[index];
+        return {
+          driver: hubProviderDriver(account.provider),
+          ...(listed && Option.isSome(listed) ? { models: listed.value } : {}),
+        };
+      }),
+    };
   });
 
   const readProviderUsage = Effect.fn("CliproxyApi.readProviderUsage")(function* (
@@ -776,9 +805,15 @@ export const makeCliproxyApi = Effect.gen(function* () {
     });
   });
 
-  const readAccounts = Effect.fn("CliproxyApi.readAccounts")(function* (
+  const readSourceUsage = Effect.fn("CliproxyApi.readSourceUsage")(function* (
     hub: CliproxyHub,
-  ): Effect.fn.Return<ReadonlyArray<UsageLimitSourceAccount>, UsageLimitSourceError> {
+  ): Effect.fn.Return<
+    {
+      readonly accounts: ReadonlyArray<UsageLimitSourceAccount>;
+      readonly unmeteredProviders: ReadonlyArray<UsageLimitSourceUnmeteredProvider>;
+    },
+    UsageLimitSourceError
+  > {
     const providers = yield* managementRequest(hub, "v8/management/providers").pipe(
       Effect.flatMap(decodeHubProviders),
       Effect.map((response) => response.providers),
@@ -800,9 +835,15 @@ export const makeCliproxyApi = Effect.gen(function* () {
             ),
       ),
     );
-    if (providers === null) return yield* readNativeAccounts(hub);
+    if (providers === null) return yield* readNativeAccountsWithUnmetered(hub);
     const enabled = providers.filter((provider) => !provider.disabled);
     const native = enabled.filter((provider) => HUB_PROVIDERS.has(provider.id));
+    const unmeteredProviders: ReadonlyArray<UsageLimitSourceUnmeteredProvider> = enabled
+      .filter((provider) => provider.usage_supported !== true && !HUB_PROVIDERS.has(provider.id))
+      .map((provider) => ({
+        driver: hubProviderDriver(provider.id),
+        ...(provider.model_ids === undefined ? {} : { models: providerModelIds(provider) }),
+      }));
     const readHubUsage = (list: ReadonlyArray<HubManagementProvider>) =>
       Effect.forEach(list, (provider) => readProviderUsage(hub, provider), {
         concurrency: 4,
@@ -814,11 +855,14 @@ export const makeCliproxyApi = Effect.gen(function* () {
       [
         native.length === 0
           ? Effect.succeed([])
-          : readNativeAccounts(
+          : readNativeAccountsWithUnmetered(
               hub,
               new Set(native.map((provider) => provider.id)),
               nativeModels,
-            ).pipe(Effect.catch(() => readHubUsage(native))),
+            ).pipe(
+              Effect.map((reading) => reading.accounts),
+              Effect.catch(() => readHubUsage(native)),
+            ),
         readHubUsage(
           enabled.filter(
             (provider) => provider.usage_supported === true && !HUB_PROVIDERS.has(provider.id),
@@ -827,7 +871,16 @@ export const makeCliproxyApi = Effect.gen(function* () {
       ],
       { concurrency: 2 },
     );
-    return [...nativeAccounts, ...hubAccounts];
+    return {
+      accounts: [...nativeAccounts, ...hubAccounts],
+      unmeteredProviders,
+    };
+  });
+
+  const readAccounts = Effect.fn("CliproxyApi.readAccounts")(function* (
+    hub: CliproxyHub,
+  ): Effect.fn.Return<ReadonlyArray<UsageLimitSourceAccount>, UsageLimitSourceError> {
+    return (yield* readSourceUsage(hub)).accounts;
   });
 
   const clearAccountCooldowns = Effect.fn("CliproxyApi.clearAccountCooldowns")(function* (
@@ -927,5 +980,5 @@ export const makeCliproxyApi = Effect.gen(function* () {
     );
   });
 
-  return { readAccounts, readModels, consume, clearAccountCooldowns };
+  return { readAccounts, readSourceUsage, readModels, consume, clearAccountCooldowns };
 });

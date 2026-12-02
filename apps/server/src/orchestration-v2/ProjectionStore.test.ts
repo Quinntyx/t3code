@@ -13425,4 +13425,301 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.isTrue(yield* store.stallRunMadeProgress(original.id));
     }),
   );
+
+  it.effect(
+    "getTimelinePage view human_messages returns only verified human messages and excludes wakes and notifications",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:human-messages-view");
+        const runId = RunId.make("run:human-messages-view");
+        const baseThread = {
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: threadId,
+          projectId: ProjectId.make("project:human-messages-view"),
+          title: "Human messages view",
+          providerInstanceId,
+          modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+          historyOrigin: "machine_handoff" as const,
+        };
+        yield* store.apply({
+          id: EventId.make("event:human-view:thread"),
+          type: "thread.created",
+          threadId,
+          occurredAt: now,
+          payload: baseThread,
+        } as never);
+        yield* store.apply({
+          id: EventId.make("event:human-view:run"),
+          type: "run.created",
+          threadId,
+          runId,
+          occurredAt: now,
+          payload: {
+            id: runId,
+            threadId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:human-1"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: now,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        } as never);
+        const addMessage = (input: {
+          readonly id: string;
+          readonly ordinal: number;
+          readonly role?: "user" | "assistant";
+          readonly createdBy?: "user" | "agent" | "system";
+          readonly text: string;
+          readonly targetThreadId?: ThreadId;
+          readonly runId?: RunId | null;
+          readonly itemId?: TurnItemId;
+          readonly humanAuthored?: true;
+          readonly delegatedCompletion?: {
+            readonly parentRunId: RunId;
+            readonly generation: number;
+            readonly taskIds: ReadonlyArray<NodeId>;
+          };
+          readonly notification?: {
+            readonly source: { readonly kind: "monitor" };
+            readonly outcome: "updated";
+            readonly summary: string;
+          };
+          readonly idleCompaction?: "onReturn" | "beforeCacheExpires";
+        }) =>
+          Effect.gen(function* () {
+            const targetThreadId = input.targetThreadId ?? threadId;
+            const role = input.role ?? "user";
+            const createdBy = input.createdBy ?? "user";
+            const messageId = MessageId.make(`msg:${input.id}`);
+            const itemRunId = input.runId === undefined ? runId : input.runId;
+            const runField = itemRunId === null ? {} : { runId: itemRunId };
+            yield* store.apply({
+              id: EventId.make(`event:msg:${input.id}`),
+              type: "message.updated",
+              threadId: targetThreadId,
+              ...runField,
+              occurredAt: now,
+              payload: {
+                id: messageId,
+                threadId: targetThreadId,
+                runId: itemRunId,
+                nodeId: null,
+                role,
+                createdBy,
+                creationSource: "web",
+                text: input.text,
+                attachments: [],
+                streaming: false,
+                ...(input.humanAuthored === true ? { humanAuthored: true as const } : {}),
+                ...(input.delegatedCompletion
+                  ? { delegatedCompletion: input.delegatedCompletion }
+                  : {}),
+                ...(input.notification ? { notification: input.notification } : {}),
+                ...(input.idleCompaction ? { idleCompaction: input.idleCompaction } : {}),
+                createdAt: now,
+                updatedAt: now,
+              },
+            } as never);
+            yield* store.apply({
+              id: EventId.make(`event:item:${input.id}`),
+              type: "turn-item.updated",
+              threadId: targetThreadId,
+              ...runField,
+              occurredAt: now,
+              payload: {
+                id: input.itemId ?? TurnItemId.make(`item:${input.id}`),
+                threadId: targetThreadId,
+                runId: itemRunId,
+                nodeId: null,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: input.ordinal,
+                status: "completed",
+                title: null,
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+                messageId,
+                text: input.text,
+                ...(role === "user"
+                  ? {
+                      type: "user_message",
+                      createdBy,
+                      creationSource: "web",
+                      inputIntent: "turn_start",
+                      attachments: [],
+                    }
+                  : { type: "assistant_message", streaming: false }),
+              },
+            } as never);
+          });
+
+        const entries: ReadonlyArray<Parameters<typeof addMessage>[0]> = [
+          { id: "human-1", ordinal: 1, text: "First real human directive" },
+          {
+            id: "assistant-1",
+            ordinal: 2,
+            role: "assistant",
+            createdBy: "agent",
+            text: "Assistant reply",
+          },
+          {
+            id: "wake-1",
+            ordinal: 3,
+            text: "Delegated task finished",
+            delegatedCompletion: {
+              parentRunId: runId,
+              generation: 1,
+              taskIds: [NodeId.make("task:1")],
+            },
+          },
+          {
+            id: "notif-1",
+            ordinal: 4,
+            text: "Monitor update",
+            notification: { source: { kind: "monitor" }, outcome: "updated", summary: "Update" },
+          },
+          { id: "agent-user-msg", ordinal: 5, createdBy: "agent", text: "Agent-created prompt" },
+          { id: "idle-compact-1", ordinal: 6, text: "/compact", idleCompaction: "onReturn" },
+          { id: "human-2", ordinal: 7, text: "Second real human directive" },
+          {
+            id: "machine-legacy",
+            itemId: TurnItemId.make("machine:legacy-cmd:0"),
+            runId: null,
+            ordinal: 8,
+            text: "Legacy machine handoff with unknown provenance",
+          },
+          {
+            id: "native-import",
+            itemId: TurnItemId.make("agent-session-import:v2:turn-item:thread:000000"),
+            runId: null,
+            ordinal: 9,
+            text: "Imported ACP wake without author provenance",
+          },
+          {
+            id: "machine-verified",
+            itemId: TurnItemId.make("machine:verified-cmd:0"),
+            runId: null,
+            ordinal: 10,
+            humanAuthored: true,
+            text: "Verified machine-handoff human directive",
+          },
+        ];
+        for (const entry of entries) {
+          yield* addMessage(entry);
+        }
+
+        const texts = (page: ProjectionStore.ProjectionTimelinePage) =>
+          page.items.map((row) =>
+            row.item.type === "user_message" ? row.item.text : row.item.type,
+          );
+
+        const page = yield* store.getTimelinePage(threadId, { view: "human_messages", limit: 10 });
+        assert.deepEqual(texts(page), [
+          "First real human directive",
+          "Second real human directive",
+          "Verified machine-handoff human directive",
+        ]);
+        const newestOne = yield* store.getTimelinePage(threadId, {
+          view: "human_messages",
+          beforePosition: Number.POSITIVE_INFINITY,
+          limit: 1,
+        });
+        assert.deepEqual(texts(newestOne), ["Verified machine-handoff human directive"]);
+        assert.isTrue(newestOne.hasEarlier);
+
+        // Exact itemId lookups still enforce the human_messages filter while messages keeps imports visible.
+        const exactChecks: ReadonlyArray<readonly [string, "human_messages" | "messages", number]> =
+          [
+            ["machine:legacy-cmd:0", "human_messages", 0],
+            ["agent-session-import:v2:turn-item:thread:000000", "human_messages", 0],
+            ["agent-session-import:v2:turn-item:thread:000000", "messages", 1],
+            ["machine:verified-cmd:0", "human_messages", 1],
+            ["item:human-1", "human_messages", 1],
+            ["item:assistant-1", "human_messages", 0],
+            ["item:wake-1", "human_messages", 0],
+            ["item:idle-compact-1", "human_messages", 0],
+          ];
+        for (const [itemId, view, expected] of exactChecks) {
+          const result = yield* store.getTimelinePage(threadId, {
+            view,
+            itemId: TurnItemId.make(itemId),
+            limit: 1,
+          });
+          assert.equal(result.items.length, expected);
+        }
+
+        // Forked thread exercises the whole-index (inherited + local) human_messages path.
+        const forkId = ThreadId.make("thread:human-messages-fork");
+        const forkRunId = RunId.make("run:human-messages-fork");
+        yield* store.apply({
+          id: EventId.make("event:human-messages-fork-create"),
+          type: "thread.created",
+          threadId: forkId,
+          occurredAt: now,
+          payload: {
+            ...baseThread,
+            id: forkId,
+            lineage: {
+              parentThreadId: threadId,
+              relationshipToParent: "fork",
+              rootThreadId: threadId,
+            },
+            forkedFrom: { type: "run", threadId, runId },
+          },
+        });
+        yield* addMessage({
+          id: "fork-human-3",
+          targetThreadId: forkId,
+          runId: forkRunId,
+          ordinal: 1,
+          text: "Third human directive in fork",
+        });
+        const forkPage = yield* store.getTimelinePage(forkId, {
+          view: "human_messages",
+          limit: 10,
+        });
+        assert.deepEqual(texts(forkPage), [
+          "First real human directive",
+          "Second real human directive",
+          "Verified machine-handoff human directive",
+          "Third human directive in fork",
+        ]);
+        for (const excluded of ["machine:legacy-cmd:0", "item:wake-1", "item:idle-compact-1"]) {
+          const result = yield* store.getTimelinePage(forkId, {
+            view: "human_messages",
+            itemId: TurnItemId.make(excluded),
+            limit: 1,
+          });
+          assert.equal(result.items.length, 0);
+        }
+      }),
+  );
 });

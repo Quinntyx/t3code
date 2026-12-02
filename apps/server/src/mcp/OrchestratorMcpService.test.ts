@@ -30,6 +30,8 @@ import {
   type OrchestrationV2StoredEvent,
   type OrchestrationV2ThreadProjection,
   type ServerProvider,
+  UsageLimitSourceId,
+  type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
@@ -72,6 +74,7 @@ import { buildUnavailableProviderSnapshot } from "../provider/unavailableProvide
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
@@ -2528,6 +2531,414 @@ describe("OrchestratorMcpService provider resolution", () => {
           { id: "my-alpha" },
         ]);
       }),
+    );
+
+    it.effect(
+      "annotates exhausted local and hub-routed models with quotaExhausted and quotaResetsAt",
+      () =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-08-04T12:00:00.000Z"));
+          const checkedAt = "2026-08-04T11:59:00.000Z";
+          const piInstanceId = ProviderInstanceId.make("pi");
+          const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+          const claudeDriver = ProviderDriverKind.make("claudeAgent");
+          const codexDriver = ProviderDriverKind.make("codex");
+          const agDriver = ProviderDriverKind.make("antigravity");
+          const hubOrigin = "http://hub.local:8317";
+          const secondHubOrigin = "http://hub-b.local:8317";
+          const missingHubOrigin = "http://hub-missing.local:8317";
+          const sessionWindow = (
+            id: string,
+            usedPercent: number,
+            resetsAt?: string,
+            kind: "session" | "weekly" = "session",
+          ) => ({
+            id,
+            kind,
+            label: kind === "weekly" ? "Weekly" : "5h",
+            usedPercent,
+            ...(resetsAt === undefined ? {} : { resetsAt }),
+          });
+          const hubAcct = (
+            id: string,
+            driver: ProviderDriverKind,
+            models: ReadonlyArray<string>,
+            usedPercent: number,
+            resetsAt?: string,
+          ) => ({
+            id,
+            driver,
+            models: [...models],
+            usageLimits: {
+              checkedAt,
+              windows: [
+                sessionWindow(
+                  driver === claudeDriver ? "five_hour" : "primary",
+                  usedPercent,
+                  resetsAt,
+                ),
+              ],
+            },
+          });
+          const readCaps = (
+            providers: ReadonlyArray<ServerProvider>,
+            sources: ReadonlyArray<UsageLimitSourceSnapshot>,
+            parentModel: { readonly instanceId: ProviderInstanceId; readonly model: string },
+          ) =>
+            Effect.gen(function* () {
+              const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+              return yield* service.capabilities(scope, {});
+            }).pipe(
+              Effect.provide(
+                layerOrchestratorService.pipe(
+                  Layer.provide(
+                    Layer.mergeAll(
+                      NodeServices.layer,
+                      NodeCrypto.layer,
+                      Layer.mock(ThreadManagementService.ThreadManagementService)({
+                        getThreadRecords: () => Effect.succeed(parentProjection([], parentModel)),
+                      }),
+                      ServerSettings.layerTest({
+                        providerInstances: Object.fromEntries(
+                          providers.map((provider) => [
+                            provider.instanceId,
+                            { driver: provider.driver, enabled: true },
+                          ]),
+                        ),
+                      }),
+                      providerRegistryLayer(providers),
+                      adapterRegistryLayer(providers.map((provider) => provider.instanceId)),
+                      Layer.mock(UsageLimitSources.UsageLimitSources)({
+                        current: Effect.succeed(sources),
+                      }),
+                      Layer.mock(ProjectService.ProjectService)({
+                        getById: () => Effect.succeedNone,
+                      }),
+                      Layer.mock(SecretRequests.SecretRequests)({}),
+                      Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+                      Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+                    ),
+                  ),
+                ),
+              ),
+            );
+          const modelsFor = (
+            caps: Effect.Success<ReturnType<typeof readCaps>>,
+            id: ProviderInstanceId,
+          ) => caps.providers.find((provider) => provider.providerInstanceId === id)?.models;
+
+          const caps = yield* readCaps(
+            [
+              {
+                ...providerSnapshot({ instanceId: claudeInstanceId, driver: claudeDriver }),
+                models: [model("claude-opus-5-5"), model("claude-sonnet-5-5")],
+                usageLimits: {
+                  checkedAt,
+                  windows: [
+                    sessionWindow("seven_day_opus", 100, "2026-08-05T12:00:00.000Z", "weekly"),
+                  ],
+                },
+              },
+              {
+                ...providerSnapshot({
+                  instanceId: piInstanceId,
+                  driver: ProviderDriverKind.make("pi"),
+                }),
+                models: [model("cliproxyapi/claude-opus-5-5"), model("cliproxyapi/gpt-6.2-sol")],
+                usageRoutes: [
+                  { driver: claudeDriver, origin: hubOrigin },
+                  { driver: codexDriver, origin: hubOrigin },
+                ],
+              },
+            ],
+            [
+              {
+                id: UsageLimitSourceId.make("hub-1"),
+                kind: "cliproxy",
+                label: "Hub",
+                origin: hubOrigin,
+                checkedAt,
+                accounts: [
+                  hubAcct(
+                    "claude-a",
+                    claudeDriver,
+                    ["claude-opus-5-5"],
+                    100,
+                    "2026-08-04T15:00:00.000Z",
+                  ),
+                  hubAcct(
+                    "claude-b",
+                    claudeDriver,
+                    ["claude-opus-5-5"],
+                    100,
+                    "2026-08-04T13:30:00.000Z",
+                  ),
+                  hubAcct("codex-a", codexDriver, ["gpt-6.2-sol"], 100, "2026-08-04T14:00:00.000Z"),
+                  hubAcct("codex-b", codexDriver, ["gpt-6.2-sol"], 40, "2026-08-04T14:00:00.000Z"),
+                ],
+              },
+            ],
+            { instanceId: claudeInstanceId, model: "claude-sonnet-5-5" },
+          );
+          assert.deepEqual(modelsFor(caps, claudeInstanceId), [
+            {
+              id: "claude-opus-5-5",
+              quotaExhausted: true,
+              quotaResetsAt: "2026-08-05T12:00:00.000Z",
+            },
+            { id: "claude-sonnet-5-5" },
+          ]);
+          assert.deepEqual(modelsFor(caps, piInstanceId), [
+            {
+              id: "cliproxyapi/claude-opus-5-5",
+              quotaExhausted: true,
+              quotaResetsAt: "2026-08-04T13:30:00.000Z",
+            },
+            { id: "cliproxyapi/gpt-6.2-sol" },
+          ]);
+
+          // Errored/missing sibling hub, unknown peer reset, and healthy native source fallback.
+          const edgeHubSnapshots: ReadonlyArray<UsageLimitSourceSnapshot> = [
+            {
+              id: UsageLimitSourceId.make("hub-1"),
+              kind: "cliproxy",
+              label: "Hub 1",
+              origin: hubOrigin,
+              checkedAt,
+              accounts: [
+                hubAcct("claude-no-reset", claudeDriver, ["claude-opus-5-5"], 100),
+                hubAcct(
+                  "claude-known-reset",
+                  claudeDriver,
+                  ["claude-opus-5-5"],
+                  100,
+                  "2026-08-04T14:15:00.000Z",
+                ),
+                hubAcct(
+                  "codex-exhausted",
+                  codexDriver,
+                  ["gpt-6.2-sol"],
+                  100,
+                  "2026-08-04T14:00:00.000Z",
+                ),
+                hubAcct(
+                  "antigravity-exhausted",
+                  agDriver,
+                  ["gemini-4-neon"],
+                  100,
+                  "2026-08-04T14:00:00.000Z",
+                ),
+              ],
+            },
+            {
+              id: UsageLimitSourceId.make("hub-2"),
+              kind: "cliproxy",
+              label: "Hub 2",
+              origin: secondHubOrigin,
+              checkedAt,
+              error: "Connection refused",
+              accounts: [],
+            },
+          ];
+          const edgeCaps = yield* readCaps(
+            [
+              {
+                ...providerSnapshot({
+                  instanceId: piInstanceId,
+                  driver: ProviderDriverKind.make("pi"),
+                }),
+                models: [
+                  model("cliproxyapi/claude-opus-5-5"),
+                  model("cliproxyapi/gpt-6.2-sol"),
+                  model("cliproxyapi/gemini-4-neon"),
+                ],
+                usageRoutes: [
+                  { driver: claudeDriver, origin: hubOrigin },
+                  { driver: codexDriver, origin: hubOrigin },
+                  { driver: codexDriver, origin: secondHubOrigin },
+                  { driver: agDriver, origin: hubOrigin },
+                  { driver: agDriver, origin: missingHubOrigin },
+                ],
+              },
+              {
+                ...providerSnapshot({ instanceId: claudeInstanceId, driver: claudeDriver }),
+                models: [model("claude-sonnet-5-5")],
+                usageLimits: {
+                  checkedAt,
+                  windows: [sessionWindow("five_hour", 100, "2026-08-04T14:00:00.000Z")],
+                },
+                usageSources: [
+                  {
+                    id: "native-healthy",
+                    label: "Secondary Claude",
+                    driver: claudeDriver,
+                    limits: { checkedAt, windows: [sessionWindow("five_hour", 25)] },
+                  },
+                ],
+              },
+            ],
+            edgeHubSnapshots,
+            { instanceId: claudeInstanceId, model: "claude-sonnet-5-5" },
+          );
+          assert.deepEqual(modelsFor(edgeCaps, piInstanceId), [
+            {
+              id: "cliproxyapi/claude-opus-5-5",
+              quotaExhausted: true,
+              quotaResetsAt: "2026-08-04T14:15:00.000Z",
+            },
+            { id: "cliproxyapi/gpt-6.2-sol" },
+            { id: "cliproxyapi/gemini-4-neon" },
+          ]);
+          assert.deepEqual(modelsFor(edgeCaps, claudeInstanceId), [{ id: "claude-sonnet-5-5" }]);
+
+          // Same-driver Pi sub-providers on different hubs + unmetered provider suppression.
+          const subProviderPi: ReadonlyArray<ServerProvider> = [
+            {
+              ...providerSnapshot({
+                instanceId: piInstanceId,
+                driver: ProviderDriverKind.make("pi"),
+              }),
+              models: [
+                model("cliproxyapi/gpt-6.2-sol"),
+                model("cliproxyapi-backup/gpt-6.2-sol"),
+                model("t3-discover-hub/claude-opus-5-5"),
+              ],
+              usageRoutes: [
+                { driver: codexDriver, origin: hubOrigin, subProvider: "cliproxyapi" },
+                { driver: codexDriver, origin: secondHubOrigin, subProvider: "cliproxyapi-backup" },
+                { driver: codexDriver, origin: hubOrigin, subProvider: "t3-discover-hub" },
+              ],
+            },
+          ];
+          const subProviderCaps = yield* readCaps(subProviderPi, edgeHubSnapshots, {
+            instanceId: piInstanceId,
+            model: "cliproxyapi/gpt-6.2-sol",
+          });
+          assert.deepEqual(modelsFor(subProviderCaps, piInstanceId), [
+            {
+              id: "cliproxyapi/gpt-6.2-sol",
+              quotaExhausted: true,
+              quotaResetsAt: "2026-08-04T14:00:00.000Z",
+            },
+            { id: "cliproxyapi-backup/gpt-6.2-sol" },
+            {
+              id: "t3-discover-hub/claude-opus-5-5",
+              quotaExhausted: true,
+              quotaResetsAt: "2026-08-04T14:15:00.000Z",
+            },
+          ]);
+
+          const unmeteredCaps = yield* readCaps(
+            subProviderPi,
+            edgeHubSnapshots.map((snapshot) =>
+              snapshot.id === UsageLimitSourceId.make("hub-1")
+                ? {
+                    ...snapshot,
+                    unmeteredProviders: [
+                      {
+                        driver: ProviderDriverKind.make("openai-compat"),
+                        models: ["claude-opus-5-5"],
+                      },
+                    ],
+                  }
+                : snapshot,
+            ),
+            { instanceId: piInstanceId, model: "cliproxyapi/gpt-6.2-sol" },
+          );
+          assert.deepEqual(modelsFor(unmeteredCaps, piInstanceId), [
+            {
+              id: "cliproxyapi/gpt-6.2-sol",
+              quotaExhausted: true,
+              quotaResetsAt: "2026-08-04T14:00:00.000Z",
+            },
+            { id: "cliproxyapi-backup/gpt-6.2-sol" },
+            { id: "t3-discover-hub/claude-opus-5-5" },
+          ]);
+        }),
+    );
+
+    it.effect(
+      "returns structured failure metadata from taskStatus only while the task is failed",
+      () =>
+        Effect.gen(function* () {
+          const failedTaskId = NodeId.make("node:mcp-failed-task-structured");
+          const failedChildId = ThreadId.make("thread:mcp-failed-child-structured");
+          const failedRunId = RunId.make("run:mcp-failed-run-structured");
+          const failureMeta = {
+            class: "usage_limit" as const,
+            code: "api_error_429",
+            retryable: true,
+            resetAt: "2026-08-05T12:00:00.000Z",
+          };
+          const readTaskStatus = (status: "failed" | "completed", result: string) => {
+            const parent = parentProjection([
+              {
+                id: failedTaskId,
+                threadId: parentThreadId,
+                origin: "app_owned",
+                childThreadId: failedChildId,
+                providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                driver: "claudeAgent",
+                model: "claude-opus-5-5",
+                status,
+                result,
+                failure: failureMeta,
+                completionDelivery: { state: "delivered", observedByRunId: null },
+              },
+            ]);
+            const child = {
+              thread: { id: failedChildId, title: "Child" },
+              runs: [{ id: failedRunId, status, ordinal: 1 }],
+              contextTransfers: [],
+              messages: [],
+              turnItems: [],
+              subagents: [],
+              providerThreads: [],
+              providerTurns: [],
+              runtimeRequests: [],
+            } as unknown as OrchestrationV2ThreadProjection;
+            return Effect.gen(function* () {
+              const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+              return yield* service.taskStatus(scope, failedTaskId);
+            }).pipe(
+              Effect.provide(
+                layerOrchestratorService.pipe(
+                  Layer.provide(
+                    Layer.mergeAll(
+                      NodeServices.layer,
+                      NodeCrypto.layer,
+                      Layer.mock(ThreadManagementService.ThreadManagementService)({
+                        getThreadRecords: (id) =>
+                          Effect.succeed(id === parentThreadId ? parent : child),
+                        getThreadShell: (id) => Effect.succeed(liveThreadShell(id)),
+                        listAppOwnedChildThreadIds: () => Effect.succeed([]),
+                        dispatch: () => Effect.succeed({} as never),
+                      }),
+                      ServerSettings.layerTest(),
+                      providerRegistryLayer([]),
+                      adapterRegistryLayer([]),
+                      Layer.mock(ProjectService.ProjectService)({
+                        getById: () => Effect.succeedNone,
+                      }),
+                      Layer.mock(SecretRequests.SecretRequests)({}),
+                      Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+                      Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+                    ),
+                  ),
+                ),
+              ),
+            );
+          };
+
+          const failed = yield* readTaskStatus("failed", "Rate limit exceeded");
+          assert.equal(failed.status, "failed");
+          assert.deepEqual(failed.failure, failureMeta);
+
+          // Stale failure on a completed task must not leak through taskStatus.
+          const recovered = yield* readTaskStatus("completed", "Recovered cleanly");
+          assert.equal(recovered.status, "completed");
+          assert.isUndefined(recovered.failure);
+        }),
     );
   });
 

@@ -205,6 +205,8 @@ export interface AgentSessionThreadMessage {
   readonly role: "user" | "assistant";
   readonly text: string;
   readonly createdAt: string;
+  /** Set only when the source format verifies human authorship (absent for raw native transcripts). */
+  readonly humanAuthored?: true;
 }
 
 export interface AgentSessionThread {

@@ -27,6 +27,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 
 import delegatedRecoveryIndexes from "../persistence/Migrations/079_DelegatedRecoveryIndexes.ts";
+import cohortPendingRecoveryIndex from "../persistence/Migrations/116_CohortPendingRecoveryIndex.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
@@ -475,6 +476,15 @@ it.effect("selects unfinished recovery work without reading settled thread histo
         delivery: { generation: 1, messageId: MessageId.make("message:delivery"), taskIds: [] },
       },
     });
+    const cohortPending = yield* createThread("cohort-pending");
+    yield* createRun(cohortPending, "completed", {
+      delegatedCompletion: {
+        disposition: "open",
+        nextGeneration: 1,
+        delivery: null,
+        cohortPending: true,
+      },
+    });
 
     yield* sql`
       UPDATE orchestration_v2_projection_runs SET payload_json = '{broken'
@@ -485,14 +495,18 @@ it.effect("selects unfinished recovery work without reading settled thread histo
       WHERE thread_id = ${queued} AND ordinal = 1
     `;
     assert.deepEqual(yield* projections.getRecoveryThreadIds("queued-runs"), [queued]);
-    for (const [kind, expected, index] of [
+    for (const [kind, expected, indexes] of [
       [
         "runtime",
         [queued, archived, blocked, background, outboxOnly, requestOnly],
-        "nodes_live_idx",
+        ["nodes_live_idx"],
       ],
-      ["delegated-completions", [delivery], "runs_delegated_delivery_idx"],
-      ["subagent-results", [], "threads_subagent_result_idx"],
+      [
+        "delegated-completions",
+        [delivery, cohortPending],
+        ["runs_delegated_delivery_idx", "runs_cohort_pending_idx"],
+      ],
+      ["subagent-results", [], ["threads_subagent_result_idx"]],
     ] as const) {
       const statements: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
       const observe: Statement.Transformer = (statement) => {
@@ -509,10 +523,18 @@ it.effect("selects unfinished recovery work without reading settled thread histo
       );
       const [query, params] = statements[0]!;
       const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params);
-      assert.isTrue(
-        plan.some((row) => row.detail.includes(index)),
-        JSON.stringify(plan),
-      );
+      for (const index of indexes) {
+        assert.isTrue(
+          plan.some((row) => row.detail.includes(index)),
+          JSON.stringify(plan),
+        );
+      }
+      if (kind !== "runtime") {
+        assert.isFalse(
+          plan.some((row) => /\bSCAN\b/.test(row.detail) && !row.detail.includes("USING")),
+          JSON.stringify(plan),
+        );
+      }
     }
     const recoveryState = yield* projections.getRuntimeRecoveryProjection(queued);
     assert.deepEqual(
@@ -567,6 +589,9 @@ it.effect("maintains delegated candidate indexes across legacy rows and payload 
       ['{"delegatedCompletion":{"delivery":null}}', false],
       ['{"delegatedCompletion":{"delivery":[]}}', false],
       ['{"delegatedCompletion":{"delivery":{}}}', true],
+      ['{"delegatedCompletion":{"cohortPending":true,"disposition":"closed"}}', false],
+      ['{"delegatedCompletion":{"cohortPending":false,"disposition":"open"}}', false],
+      ['{"delegatedCompletion":{"cohortPending":true,"disposition":"open"}}', true],
       ["{}", false],
     ] as const) {
       const [payload, included] = entry;
@@ -596,11 +621,25 @@ it.effect("maintains delegated candidate indexes across legacy rows and payload 
         },
       },
     });
+    const existingCohort = yield* createThread("index-existing-cohort");
+    yield* createRun(existingCohort, "completed", {
+      delegatedCompletion: {
+        disposition: "open",
+        nextGeneration: 1,
+        delivery: null,
+        cohortPending: true,
+      },
+    });
     yield* sql`DROP INDEX orchestration_v2_projection_threads_subagent_result_idx`;
     yield* sql`DROP INDEX orchestration_v2_projection_runs_delegated_delivery_idx`;
+    yield* sql`DROP INDEX orchestration_v2_projection_runs_cohort_pending_idx`;
     yield* delegatedRecoveryIndexes;
+    yield* cohortPendingRecoveryIndex;
     assert.deepEqual(yield* projections.getRecoveryThreadIds("subagent-results"), [existing]);
-    assert.deepEqual(yield* projections.getRecoveryThreadIds("delegated-completions"), [existing]);
+    assert.deepEqual(
+      new Set(yield* projections.getRecoveryThreadIds("delegated-completions")),
+      new Set([existing, existingCohort]),
+    );
   }).pipe(Effect.provide(layerTest)),
 );
 

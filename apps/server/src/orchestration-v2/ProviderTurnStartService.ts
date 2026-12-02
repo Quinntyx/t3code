@@ -5,10 +5,13 @@ import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCi
 import {
   CommandId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  idleCompactionOf,
+  isVerifiedHumanMessage,
   latestProviderTurnForAttempt,
   withMessageSenderNote,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
+  type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
@@ -21,6 +24,8 @@ import {
   RunAttemptId,
   NodeId,
   ThreadId,
+  type TurnItemId,
+  type MessageId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -248,6 +253,115 @@ const startFailureMessage = (error: Error): string => {
         : error.message)
   );
 };
+
+const RECENT_HUMAN_MESSAGE_LIMIT = 5;
+const RECENT_HUMAN_MESSAGE_PAGE_LIMIT = RECENT_HUMAN_MESSAGE_LIMIT + 1;
+const RECENT_HUMAN_MESSAGE_CHARS = 600;
+const RECENT_HUMAN_MESSAGES_TOTAL_CHARS = 3_000;
+
+const truncateForRecap = (text: string, max: number): string => {
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max - 1);
+  const last = cut.charCodeAt(cut.length - 1);
+  // Never split a surrogate pair into a lone code unit.
+  return `${last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut}…`;
+};
+
+function formatRecentHumanMessages(texts: ReadonlyArray<string>): ReadonlyArray<string> {
+  const recent = texts
+    .map((text) => text.trim())
+    .filter((text) => text.length > 0)
+    .slice(-RECENT_HUMAN_MESSAGE_LIMIT)
+    .map((text) => truncateForRecap(text, RECENT_HUMAN_MESSAGE_CHARS));
+  const kept: Array<string> = [];
+  let total = 0;
+  // Newest first, so a budget cut only ever drops the oldest message.
+  for (const text of recent.toReversed()) {
+    if (total + text.length > RECENT_HUMAN_MESSAGES_TOTAL_CHARS) break;
+    total += text.length;
+    kept.unshift(text);
+  }
+  return kept;
+}
+
+/** Lazy timeline-anchored loader for recent human-authored messages prior to a turn or steer. */
+export function makeLoadRecentHumanMessages(input: {
+  readonly projectionStore: ProjectionStore.ProjectionStoreV2Shape;
+  readonly threadId: ThreadId;
+  readonly messageId: MessageId;
+  readonly turnItemId?: TurnItemId;
+  readonly runId?: RunId;
+  readonly fallbackMessages?: ReadonlyArray<OrchestrationV2ConversationMessage>;
+}): Effect.Effect<ReadonlyArray<string>> {
+  return Effect.suspend(() =>
+    Effect.gen(function* () {
+      let currentTurnItemId = input.turnItemId;
+      if (currentTurnItemId === undefined && input.runId !== undefined) {
+        const { turnItems } = yield* input.projectionStore.getThreadRecords(
+          input.threadId,
+          ["turnItems"],
+          { turnItemRunIds: [input.runId], turnItemTypes: ["user_message"] },
+        );
+        currentTurnItemId = turnItems.find(
+          (item) => item.type === "user_message" && item.messageId === input.messageId,
+        )?.id;
+      }
+      let beforePosition = Number.POSITIVE_INFINITY;
+      if (currentTurnItemId !== undefined) {
+        const current = yield* input.projectionStore.getTimelinePage(input.threadId, {
+          view: "activity",
+          itemId: currentTurnItemId,
+          limit: 1,
+        });
+        const position = current.items[0]?.position;
+        if (position !== undefined) {
+          beforePosition = position;
+        }
+      }
+      const page = yield* input.projectionStore.getTimelinePage(input.threadId, {
+        view: "human_messages",
+        beforePosition,
+        limit: RECENT_HUMAN_MESSAGE_PAGE_LIMIT,
+      });
+      const userItems = page.items.filter((row) => row.item.type === "user_message");
+      const currentIndex = userItems.findIndex(
+        (row) => row.item.type === "user_message" && row.item.messageId === input.messageId,
+      );
+      const prior = currentIndex === -1 ? userItems : userItems.slice(0, currentIndex);
+      return formatRecentHumanMessages(
+        prior.map((row) => (row.item.type === "user_message" ? row.item.text : "")),
+      );
+    }),
+  ).pipe(
+    Effect.catchCause(() =>
+      Effect.succeed(
+        input.fallbackMessages === undefined
+          ? []
+          : recentHumanMessagesBefore(input.fallbackMessages, input.messageId),
+      ),
+    ),
+  );
+}
+
+/**
+ * A silent compaction can drop the thread from the agent's own history. The newest human
+ * words ride with the first prompt after it, so the agent still knows what it is working on.
+ */
+function recentHumanMessagesBefore(
+  messages: ReadonlyArray<OrchestrationV2ConversationMessage>,
+  currentMessageId: MessageId,
+): ReadonlyArray<string> {
+  const currentIndex = messages.findIndex((candidate) => candidate.id === currentMessageId);
+  const prior = currentIndex === -1 ? messages : messages.slice(0, currentIndex);
+  return formatRecentHumanMessages(
+    prior
+      .filter(
+        (candidate) =>
+          isVerifiedHumanMessage(candidate) && idleCompactionOf(candidate) === undefined,
+      )
+      .map((candidate) => candidate.text),
+  );
+}
 
 export interface ProviderTurnStartServiceV2Shape {
   readonly start: (input: {
@@ -2236,6 +2350,81 @@ export const layer: Layer.Layer<
       const deliverySession = carriesPendingContext
         ? makeDeliverySession(session, startWithHandoffs)
         : session;
+      const currentTurnItemId = projection.turnItems.find(
+        (item) => item.type === "user_message" && item.messageId === message.id,
+      )?.id;
+      const loadRecentHumanMessages = makeLoadRecentHumanMessages({
+        projectionStore,
+        threadId: projection.thread.id,
+        messageId: message.id,
+        ...(currentTurnItemId === undefined ? {} : { turnItemId: currentTurnItemId }),
+        fallbackMessages: projection.messages,
+      });
+      type CompactionTurnItem = Extract<OrchestrationV2TurnItem, { readonly type: "compaction" }>;
+      const loadPendingCompaction: Effect.Effect<ReadonlyArray<CompactionTurnItem>> =
+        Effect.suspend(() =>
+          projectionStore
+            .getThreadRecords(projection.thread.id, ["turnItems"], {
+              turnItemTypes: ["compaction"],
+            })
+            .pipe(
+              Effect.map(({ turnItems }): ReadonlyArray<CompactionTurnItem> => {
+                const runById = new Map(
+                  projection.runs.map((candidate) => [candidate.id, candidate]),
+                );
+                const slashMessageIds = new Set(
+                  projection.messages
+                    .filter(
+                      (candidate) => candidate.role === "user" && isSlashCommandMessage(candidate),
+                    )
+                    .map((candidate) => candidate.id),
+                );
+                let latestCompaction: {
+                  readonly runOrdinal: number;
+                  readonly itemOrdinal: number;
+                  readonly item: CompactionTurnItem;
+                } | null = null;
+                for (const item of turnItems) {
+                  if (
+                    item.type !== "compaction" ||
+                    item.status !== "completed" ||
+                    item.providerThreadId !== providerThread.id ||
+                    item.runId === null
+                  ) {
+                    continue;
+                  }
+                  const itemRun = runById.get(item.runId);
+                  if (itemRun === undefined || itemRun.ordinal >= run.ordinal) continue;
+                  if (
+                    latestCompaction === null ||
+                    itemRun.ordinal > latestCompaction.runOrdinal ||
+                    (itemRun.ordinal === latestCompaction.runOrdinal &&
+                      item.ordinal > latestCompaction.itemOrdinal)
+                  ) {
+                    latestCompaction = {
+                      runOrdinal: itemRun.ordinal,
+                      itemOrdinal: item.ordinal,
+                      item,
+                    };
+                  }
+                }
+                if (latestCompaction === null || latestCompaction.item.recapDelivered === true) {
+                  return [];
+                }
+                const latestCompactionRunOrdinal = latestCompaction.runOrdinal;
+                const laterCompleted = projection.runs.some(
+                  (candidate) =>
+                    candidate.providerThreadId === providerThread.id &&
+                    candidate.ordinal > latestCompactionRunOrdinal &&
+                    candidate.ordinal < run.ordinal &&
+                    candidate.status === "completed" &&
+                    !slashMessageIds.has(candidate.userMessageId),
+                );
+                return laterCompleted ? [] : [latestCompaction.item];
+              }),
+              Effect.catchCause(() => Effect.succeed([])),
+            ),
+        );
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
@@ -2262,6 +2451,8 @@ export const layer: Layer.Layer<
               .filter((turn) => turn.providerThreadId === providerThread.id)
               .map((turn) => turn.ordinal),
           ) + 1,
+        loadRecentHumanMessages,
+        loadPendingCompaction,
         resume: manualResume && unsentResumeMessage === undefined,
         nativeThreadHasTurns:
           nativeInputRunIds.size > 0 ||

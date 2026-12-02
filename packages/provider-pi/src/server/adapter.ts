@@ -112,6 +112,49 @@ const PI_UNSOLICITED_ACTIVITY_ERROR =
 const SETTLE_PROBE_MAX_ATTEMPTS = 3;
 const SETTLE_PROBE_RETRY_DELAY = Duration.millis(100);
 
+/**
+ * Raised when Pi does not accept a model selection. `makeProviderFailure` shows the
+ * curated message; Pi's own reply stays on `cause`.
+ */
+class PiModelSelectionError extends Schema.TaggedError<PiModelSelectionError>()(
+  "PiModelSelectionError",
+  {
+    model: Schema.String,
+    reason: Schema.Literals([
+      "invalid_format",
+      "not_found",
+      "disabled",
+      "unauthenticated",
+      "rejected",
+    ]),
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    switch (this.reason) {
+      case "invalid_format":
+        return `Pi model "${this.model}" must use provider/model format.`;
+      case "not_found":
+        return `Pi could not find the model "${this.model}". Choose an advertised model for this provider, then retry.`;
+      case "disabled":
+        return `Pi cannot run the model "${this.model}" because its provider or model is disabled.`;
+      case "unauthenticated":
+        return `Pi cannot run the model "${this.model}" because its provider is not signed in or lacks credentials.`;
+      case "rejected":
+        return `Pi did not accept the model "${this.model}". Choose another model for this provider, then retry.`;
+    }
+  }
+}
+
+// Pi's set_model rejection text is the only signal, so match it and keep it off the message.
+function classifyPiModelSelectionFailure(detail: string): PiModelSelectionError["reason"] {
+  if (/disabled/iu.test(detail)) return "disabled";
+  if (/auth|api key|credential|unauthorized|unauthenticated|sign in|login/iu.test(detail))
+    return "unauthenticated";
+  if (/not found|unknown model|does not exist|no such model/iu.test(detail)) return "not_found";
+  return "rejected";
+}
+
 const PiProviderCapabilitiesV2 = {
   runtimePolicy: { enforcement: "client-boundary" },
   sessions: {
@@ -3564,15 +3607,29 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           );
           const parsed = resolvePiModelSlug(resolvedModel, discoveredModels);
           if (parsed === null) {
-            return yield* protocolError(
-              `Pi model '${resolvedModel}' must use provider/model format`,
-            );
+            return yield* new PiModelSelectionError({
+              model: resolvedModel,
+              reason: "invalid_format",
+            });
           }
           const selectedModel = yield* request({
             type: "set_model",
             provider: parsed.provider,
             modelId: parsed.modelId,
-          });
+          }).pipe(
+            Effect.catchTags({
+              PiRpcError: (error) =>
+                error.operation === "set_model" || error.operation === "request"
+                  ? Effect.fail(
+                      new PiModelSelectionError({
+                        model: resolvedModel,
+                        reason: classifyPiModelSelectionFailure(error.detail ?? ""),
+                        cause: error,
+                      }),
+                    )
+                  : Effect.fail(error),
+            }),
+          );
           // Pi resets thinking to the target model's configured default on set_model.
           appliedThinking = null;
           contextWindow = rememberModelContextWindow(selectedModel);

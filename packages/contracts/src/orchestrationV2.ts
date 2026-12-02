@@ -767,6 +767,32 @@ export function idleCompactionOf(
     : undefined;
 }
 
+/**
+ * True when a user-role message carries verified human authorship: live run-owned prompts with
+ * `createdBy: "user"` (excluding wakes, notifications, and idle compactions), plus imported
+ * run-less history explicitly stamped `humanAuthored: true`.
+ */
+export function isVerifiedHumanMessage(
+  message: Pick<
+    OrchestrationV2ConversationMessage,
+    | "createdBy"
+    | "runId"
+    | "humanAuthored"
+    | "delegatedCompletion"
+    | "notification"
+    | "idleCompaction"
+  > & { readonly role?: OrchestrationV2ConversationMessage["role"] },
+): boolean {
+  return (
+    (message.role === undefined || message.role === "user") &&
+    message.createdBy === "user" &&
+    message.delegatedCompletion === undefined &&
+    message.notification === undefined &&
+    message.idleCompaction === undefined &&
+    (message.runId !== null || message.humanAuthored === true)
+  );
+}
+
 export const OrchestrationV2RunStatus = Schema.Literals([
   "preparing",
   "queued",
@@ -810,6 +836,8 @@ export const OrchestrationV2DelegatedCompletionCohort = Schema.Struct({
   disposition: Schema.Literals(["open", "stopped", "disposed"]),
   nextGeneration: PositiveInt,
   delivery: Schema.NullOr(OrchestrationV2DelegatedCompletionDelivery),
+  /** True when at least one `wakePolicy: "cohort"` sibling is waiting to be released. */
+  cohortPending: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2DelegatedCompletionCohort =
   typeof OrchestrationV2DelegatedCompletionCohort.Type;
@@ -1079,6 +1107,31 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
 });
 export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
 
+export const OrchestrationV2ProviderFailureClass = Schema.Literals([
+  "usage_limit",
+  "provider_error",
+  "transport_error",
+  "permission_error",
+  "validation_error",
+  "unknown",
+]);
+export type OrchestrationV2ProviderFailureClass = typeof OrchestrationV2ProviderFailureClass.Type;
+
+const OrchestrationV2ProviderFailureCode = TrimmedNonEmptyString.check(Schema.isMaxLength(128));
+
+export const OrchestrationV2SubagentFailure = Schema.Struct({
+  class: OrchestrationV2ProviderFailureClass,
+  code: Schema.NullOr(OrchestrationV2ProviderFailureCode),
+  retryable: Schema.NullOr(Schema.Boolean),
+  resetAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  overloaded: Schema.optional(Schema.Boolean),
+});
+export type OrchestrationV2SubagentFailure = typeof OrchestrationV2SubagentFailure.Type;
+
+export const OrchestrationV2DelegatedTaskWakePolicy = Schema.Literals(["each", "cohort"]);
+export type OrchestrationV2DelegatedTaskWakePolicy =
+  typeof OrchestrationV2DelegatedTaskWakePolicy.Type;
+
 export const OrchestrationV2Subagent = Schema.Struct({
   id: NodeId,
   threadId: ThreadId,
@@ -1098,6 +1151,7 @@ export const OrchestrationV2Subagent = Schema.Struct({
   modelSelection: Schema.optional(ModelSelection),
   executedModel: Schema.optional(Schema.String),
   completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
+  wakePolicy: Schema.optional(OrchestrationV2DelegatedTaskWakePolicy),
   completionDelivery: Schema.optional(OrchestrationV2DelegatedCompletionTaskDelivery),
   // The run whose unfinished task was cancelled, committed with its Stop.
   cancelledRunId: Schema.optional(RunId),
@@ -1114,6 +1168,7 @@ export const OrchestrationV2Subagent = Schema.Struct({
   progress: Schema.optional(Schema.String),
   workflow: Schema.optional(OrchestrationV2SubagentWorkflow),
   result: Schema.NullOr(Schema.String),
+  failure: Schema.optional(Schema.NullOr(OrchestrationV2SubagentFailure)),
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
   updatedAt: Schema.DateTimeUtc,
@@ -1596,6 +1651,8 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
   streaming: Schema.Boolean,
   createdAt: Schema.DateTimeUtc,
   updatedAt: Schema.DateTimeUtc,
+  /** Set on machine-handoff user messages whose source provenance was verified as human-authored. */
+  humanAuthored: Schema.optional(Schema.Literal(true)),
   delegatedCompletion: Schema.optional(
     Schema.Struct({
       parentRunId: RunId,
@@ -1764,20 +1821,9 @@ export const OrchestrationV2FileChangeDetail = Schema.Struct({
 });
 export type OrchestrationV2FileChangeDetail = typeof OrchestrationV2FileChangeDetail.Type;
 
-export const OrchestrationV2ProviderFailureClass = Schema.Literals([
-  "usage_limit",
-  "provider_error",
-  "transport_error",
-  "permission_error",
-  "validation_error",
-  "unknown",
-]);
-export type OrchestrationV2ProviderFailureClass = typeof OrchestrationV2ProviderFailureClass.Type;
-
 const OrchestrationV2ProviderFailureMessage = TrimmedNonEmptyString.check(
   Schema.isMaxLength(4_096),
 );
-const OrchestrationV2ProviderFailureCode = TrimmedNonEmptyString.check(Schema.isMaxLength(128));
 
 /** Producers must redact credentials before construction. */
 export const OrchestrationV2ProviderFailure = Schema.Struct({
@@ -2161,6 +2207,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     summary: Schema.optional(Schema.String),
     beforeTokenCount: Schema.optional(NonNegativeInt),
     afterTokenCount: Schema.optional(NonNegativeInt),
+    recapDelivered: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
@@ -3066,6 +3113,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     summary: Schema.optional(Schema.String),
     beforeTokenCount: Schema.optional(NonNegativeInt),
     afterTokenCount: Schema.optional(NonNegativeInt),
+    recapDelivered: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,
@@ -3928,6 +3976,7 @@ export const OrchestrationV2Command = Schema.Union([
     workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
     // Defaults to settled_only; fire-and-forget wakes require always.
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
+    wakePolicy: Schema.optional(OrchestrationV2DelegatedTaskWakePolicy),
     createdAt: Schema.optional(Schema.DateTimeUtc),
   }),
   Schema.Struct({
@@ -3984,7 +4033,12 @@ const OrchestrationV2InternalCommand = Schema.Union([
     branch: Schema.NullOr(TrimmedNonEmptyString),
     worktreePath: Schema.NullOr(TrimmedNonEmptyString),
     context: Schema.Array(
-      Schema.Struct({ role: Schema.Literals(["user", "assistant"]), text: Schema.String }),
+      Schema.Struct({
+        role: Schema.Literals(["user", "assistant"]),
+        text: Schema.String,
+        createdBy: Schema.optional(OrchestrationV2Actor),
+        creationSource: Schema.optional(OrchestrationV2CreationSource),
+      }),
     ),
   }),
   // The server issues this after checking the value against the run's declared schema.
@@ -4111,6 +4165,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     modelSelection: ModelSelection,
     remoteChild: OrchestrationV2RemoteTaskChild,
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
+    wakePolicy: Schema.optional(OrchestrationV2DelegatedTaskWakePolicy),
   }),
   /**
    * Completes a delegated task that ran in a linked environment, with what its
@@ -4125,6 +4180,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     taskId: NodeId,
     status: Schema.Literals(["completed", "failed", "cancelled", "interrupted"]),
     result: Schema.String,
+    failure: Schema.optional(Schema.NullOr(OrchestrationV2SubagentFailure)),
     executedModel: Schema.optional(Schema.String),
     /**
      * `ran-out`: the run there ended by itself; `stopped`: a stop from here reached it. Either

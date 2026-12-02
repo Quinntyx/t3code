@@ -158,6 +158,9 @@ function messageEvents(input: {
     nodeId: null,
     role: input.message.role,
     text: input.message.text,
+    ...(input.message.role === "user" && input.message.humanAuthored === true
+      ? { humanAuthored: true as const }
+      : {}),
     attachments: [],
     streaming: false,
     createdAt: at,
