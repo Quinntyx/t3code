@@ -2,7 +2,9 @@ import { McpServerSignInError } from "@t3tools/contracts";
 import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
 import {
   auth,
+  discoverOAuthServerInfo,
   extractWWWAuthenticateParams,
+  refreshAuthorization,
   type OAuthClientProvider,
   UnauthorizedError,
 } from "@modelcontextprotocol/sdk/client/auth.js";
@@ -52,7 +54,15 @@ interface StoredSignIn {
   readonly resource: string;
   readonly clientInformation?: OAuthClientInformationMixed | undefined;
   readonly tokens?: OAuthTokens | undefined;
+  /** Scope a request was refused for, asked for at the next sign-in. */
+  readonly scope?: string | undefined;
 }
+
+/** Each scope in either space-separated list, once. */
+const scopeUnion = (left: string | undefined, right: string | undefined) => {
+  const scopes = new Set(`${left ?? ""} ${right ?? ""}`.split(/\s+/u).filter(Boolean));
+  return scopes.size === 0 ? undefined : [...scopes].join(" ");
+};
 
 interface PendingSignIn {
   readonly resource: string;
@@ -160,6 +170,8 @@ const make = Effect.gen(function* () {
   // write checks it and stores under one lock, so a check cannot pass just before a sign-out.
   const generations = yield* Ref.make<ReadonlyMap<string, number>>(new Map());
   const writes = yield* Semaphore.make(1);
+  // Whether each id holds tokens, kept as this service writes them: every state snapshot asks.
+  const holding = new Map<string, boolean>();
 
   /** The sign-in stored for `id`, whatever endpoint it was made for. */
   const readAny = (id: string) =>
@@ -189,17 +201,19 @@ const make = Effect.gen(function* () {
     yield* writes.withPermits(1)(
       Effect.gen(function* () {
         if ((yield* generationOf(id)) !== generation) return;
-        const next = yield* encodeStored(change((yield* read(id, resource)) ?? { resource }));
-        yield* secrets.set(secretName(id), new TextEncoder().encode(next));
+        const changed = change((yield* read(id, resource)) ?? { resource });
+        yield* secrets.set(secretName(id), new TextEncoder().encode(yield* encodeStored(changed)));
+        holding.set(id, changed.tokens !== undefined);
       }),
     );
   }, Effect.orDie);
 
+  /** The provider for a sign-in the user started; nothing unattended uses one. */
   const provider = (
     id: string,
     resource: string,
     generation: number,
-    flow: PendingSignIn | undefined,
+    flow: PendingSignIn,
     onRedirect: (url: URL) => void,
   ): OAuthClientProvider => ({
     get redirectUrl() {
@@ -208,27 +222,18 @@ const make = Effect.gen(function* () {
     get clientMetadata() {
       return CLIENT_METADATA;
     },
-    ...(flow === undefined ? {} : { state: () => flow.state }),
-    // Only a sign-in the user started registers a client. Unattended, a missing or rejected one
-    // means signing in again, which the SDK reports as such rather than registering a new one.
-    clientInformation: () =>
-      run(read(id, resource).pipe(Effect.map((s) => s?.clientInformation))).then((information) => {
-        if (information === undefined && flow === undefined) {
-          throw new UnauthorizedError("Sign in again.");
-        }
-        return information;
-      }),
+    state: () => flow.state,
+    clientInformation: () => run(read(id, resource).pipe(Effect.map((s) => s?.clientInformation))),
     saveClientInformation: (clientInformation) =>
       run(update(id, resource, generation, (s) => ({ ...s, clientInformation }))),
     tokens: () => run(read(id, resource).pipe(Effect.map((s) => s?.tokens))),
     saveTokens: (tokens) => run(update(id, resource, generation, (s) => ({ ...s, tokens }))),
     redirectToAuthorization: onRedirect,
-    // An unattended connection never starts a sign-in, so it has no verifier to keep.
     saveCodeVerifier: (verifier) => {
-      if (flow !== undefined) flow.verifier = verifier;
+      flow.verifier = verifier;
     },
     codeVerifier: () => {
-      if (flow?.verifier === undefined) throw new Error("No sign-in is in progress.");
+      if (flow.verifier === undefined) throw new Error("No sign-in is in progress.");
       return flow.verifier;
     },
     invalidateCredentials: (scope) =>
@@ -252,25 +257,54 @@ const make = Effect.gen(function* () {
     const generation = yield* generationOf(id);
     const stored = yield* read(id, resource);
     if (stored?.tokens === undefined) return undefined;
-    const unattended = provider(id, resource, generation, undefined, () => {});
+    // Unattended, a sign-in can only be renewed: no discovery result, however it changed, can
+    // register a client or send anyone to a sign-in page. Anything else means signing in again.
     return {
       accessToken: () => run(read(id, resource).pipe(Effect.map((s) => s?.tokens?.access_token))),
       refresh: async () => {
+        const current = await run(read(id, resource));
+        const refreshToken = current?.tokens?.refresh_token;
+        const client = current?.clientInformation;
+        if (refreshToken === undefined || client === undefined) {
+          throw new UnauthorizedError("Sign in again.");
+        }
         const challenge = await run(readChallenge(http, resource));
-        const result = await auth(unattended, {
-          serverUrl: resource,
-          ...challenge,
+        const server = await discoverOAuthServerInfo(resource, {
+          ...(challenge.resourceMetadataUrl === undefined
+            ? {}
+            : { resourceMetadataUrl: challenge.resourceMetadataUrl }),
           fetchFn: oauthFetch,
         });
-        if (result !== "AUTHORIZED") throw new UnauthorizedError("Sign in again.");
+        const issuer = (client as { readonly issuer?: unknown }).issuer;
+        if (typeof issuer === "string" && issuer !== server.authorizationServerMetadata?.issuer) {
+          throw new UnauthorizedError("Sign in again.");
+        }
+        const tokens = await refreshAuthorization(server.authorizationServerUrl, {
+          ...(server.authorizationServerMetadata === undefined
+            ? {}
+            : { metadata: server.authorizationServerMetadata }),
+          clientInformation: client,
+          refreshToken,
+          resource: server.resourceMetadata?.resource ?? resource,
+          fetchFn: oauthFetch,
+        }).catch((cause: unknown) => {
+          // The server answered and refused: only signing in again can help.
+          throw cause instanceof OAuthError ? new UnauthorizedError("Sign in again.") : cause;
+        });
+        await run(update(id, resource, generation, (s) => ({ ...s, tokens })));
       },
+      requireScope: (scope) =>
+        run(update(id, resource, generation, (s) => ({ ...s, scope: scopeUnion(s.scope, scope) }))),
     } satisfies RemoteSignIn;
   });
 
   const start = Effect.fn("McpRemoteAuth.start")(function* (id: string, resource: string) {
     const generation = yield* generationOf(id);
     const now = yield* Clock.currentTimeMillis;
-    const challenge = yield* readChallenge(http, resource);
+    const asked = yield* readChallenge(http, resource);
+    // A scope a request was refused for is asked for too, so signing in again grants it.
+    const scope = scopeUnion(asked.scope, (yield* read(id, resource))?.scope);
+    const challenge = { ...asked, ...(scope === undefined ? {} : { scope }) };
     const flow: PendingSignIn = {
       resource,
       challenge,
@@ -358,9 +392,10 @@ const make = Effect.gen(function* () {
     yield* writes.withPermits(1)(
       Ref.update(generations, (all) => new Map(all).set(id, (all.get(id) ?? 0) + 1)).pipe(
         Effect.andThen(
-          secrets
-            .remove(secretName(id))
-            .pipe(Effect.mapError(() => signInError("The stored sign-in could not be deleted."))),
+          secrets.remove(secretName(id)).pipe(
+            Effect.mapError(() => signInError("The stored sign-in could not be deleted.")),
+            Effect.tap(() => Effect.sync(() => holding.set(id, false))),
+          ),
         ),
       ),
     );
@@ -369,7 +404,12 @@ const make = Effect.gen(function* () {
   return McpRemoteAuth.of({
     connection,
     signedIn: Effect.fn("McpRemoteAuth.signedIn")(function* (id) {
-      return (yield* readAny(id))?.tokens !== undefined;
+      const known = holding.get(id);
+      if (known !== undefined) return known;
+      const held = (yield* readAny(id))?.tokens !== undefined;
+      // A write or sign-out that landed while this read ran knows better than the read.
+      if (!holding.has(id)) holding.set(id, held);
+      return held;
     }),
     start,
     complete,

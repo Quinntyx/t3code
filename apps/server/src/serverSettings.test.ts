@@ -3330,6 +3330,16 @@ it.live("reloads a symlinked settings file after its target directory is replace
       Stream.runHead,
     );
     assert.isTrue(Option.isSome(reloaded));
+
+    // A file that stops parsing reads as defaults, which listeners never receive; the next change
+    // they see is the repaired file.
+    yield* fs.writeFileString(path.join(active, "settings.json"), "{ not json");
+    yield* fs.writeFileString(
+      path.join(active, "settings.json"),
+      `{ "responseStreamingMode": "turn", "defaultAutoPull": true }`,
+    );
+    const repaired = Option.getOrThrow(yield* changes.pipe(Stream.runHead));
+    assert.deepInclude(repaired, { responseStreamingMode: "turn", defaultAutoPull: true });
   }).pipe(
     Effect.scoped,
     // @effect-diagnostics-next-line multipleEffectProvide:off -- the settings layer reads the Node services provided below.

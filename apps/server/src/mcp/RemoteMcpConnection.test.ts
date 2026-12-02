@@ -24,17 +24,25 @@ const startEndpoint = Effect.acquireRelease(
         readonly restart: () => void;
         readonly goDown: () => void;
         readonly rotate: (token: string) => void;
+        readonly requireScope: (scope: string) => void;
         readonly server: NodeHttp.Server;
       }>((resolve) => {
         const sessions = new Map<string, StreamableHTTPServerTransport>();
         const keysSeen: Array<string | undefined> = [];
         let down = false;
         let bearer = "t1";
+        let scopeNeeded: string | undefined;
         const server = NodeHttp.createServer((req, res) => {
           const key = req.headers["x-api-key"];
           keysSeen.push(typeof key === "string" ? key : undefined);
           if (key !== "k" && req.headers.authorization !== `Bearer ${bearer}`) {
             res.writeHead(401);
+            return res.end();
+          }
+          if (scopeNeeded !== undefined && key !== "k") {
+            res.writeHead(403, {
+              "www-authenticate": `Bearer error="insufficient_scope", scope="${scopeNeeded}"`,
+            });
             return res.end();
           }
           const session = req.headers["mcp-session-id"];
@@ -66,6 +74,9 @@ const startEndpoint = Effect.acquireRelease(
             url: `http://127.0.0.1:${port}/mcp`,
             keysSeen,
             restart: () => sessions.clear(),
+            requireScope: (scope) => {
+              scopeNeeded = scope;
+            },
             rotate: (token) => {
               bearer = token;
             },
@@ -112,6 +123,7 @@ it.live("renews a refused sign-in once for every request waiting on it", () =>
     const endpoint = yield* startEndpoint;
     let token = "t1";
     let refreshes = 0;
+    const required: Array<string> = [];
     const connection = yield* connectRemote({
       url: endpoint.url,
       headers: {},
@@ -120,6 +132,9 @@ it.live("renews a refused sign-in once for every request waiting on it", () =>
         refresh: async () => {
           refreshes += 1;
           token = "t2";
+        },
+        requireScope: async (scope) => {
+          required.push(scope);
         },
       },
       onNotification: () => Effect.void,
@@ -134,5 +149,11 @@ it.live("renews a refused sign-in once for every request waiting on it", () =>
       [{ type: "text", text: "echoed" }],
     ]);
     expect(refreshes).toBe(1);
+
+    // A scope the sign-in lacks is kept for the next sign-in, which the connection now asks for.
+    endpoint.requireScope("notes:write");
+    yield* Effect.flip(connection.callTool("echo", {}));
+    expect(required).toEqual(["notes:write"]);
+    expect((yield* connection.ended).needsSignIn).toBe(true);
   }).pipe(Effect.scoped),
 );

@@ -1,5 +1,8 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
+import {
+  extractWWWAuthenticateParams,
+  UnauthorizedError,
+} from "@modelcontextprotocol/sdk/client/auth.js";
 import {
   StreamableHTTPClientTransport,
   StreamableHTTPError,
@@ -52,6 +55,8 @@ export interface RemoteSignIn {
   readonly accessToken: () => Promise<string | undefined>;
   /** Renews the access token; fails with `UnauthorizedError` when only signing in again would. */
   readonly refresh: () => Promise<void>;
+  /** Records a scope the server refused a request for, for the next sign-in to ask for. */
+  readonly requireScope: (scope: string) => Promise<void>;
 }
 
 const isRefused = (cause: unknown) => cause instanceof StreamableHTTPError && cause.code === 401;
@@ -77,7 +82,10 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
   const endpoint = new URL(input.url);
   // The server's own headers, such as an API key, and the sign-in go to the endpoint alone.
   const signIn = input.signIn;
-  const fetch = credentialedFetch({
+  // Set once the server refuses a request for a scope this sign-in lacks; only signing in again,
+  // asking for that scope, can help, so the connection ends asking for it.
+  let scopeRequired = false;
+  const bound = credentialedFetch({
     origin: endpoint.origin,
     pathname: endpoint.pathname,
     headers: async () => {
@@ -87,6 +95,17 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
         : { ...input.headers, authorization: `Bearer ${token}` };
     },
   });
+  const fetch: typeof bound = async (url, init) => {
+    const response = await bound(url, init);
+    if (signIn !== undefined && response.status === 403) {
+      const { error, scope } = extractWWWAuthenticateParams(response);
+      if (error === "insufficient_scope" && scope !== undefined) {
+        scopeRequired = true;
+        await signIn.requireScope(scope);
+      }
+    }
+    return response;
+  };
 
   // Only the token the server refused is renewed, once for every request that sent it: a refresh
   // token is often good for one exchange.
@@ -201,7 +220,12 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
       Effect.map(({ value }) => value),
       Effect.tapError(({ ends, cause }) => {
         // What ends the connection is shown to clients, so it is always in fixed words.
-        const error = remoteError(cause);
+        const error = scopeRequired
+          ? new RemoteMcpError({
+              message: "The server needs more access. Sign in again to grant it.",
+              needsSignIn: true,
+            })
+          : remoteError(cause);
         return ends || error.needsSignIn ? Deferred.succeed(ended, error) : Effect.void;
       }),
       Effect.mapError(({ cause }) => remoteError(cause, errorText)),

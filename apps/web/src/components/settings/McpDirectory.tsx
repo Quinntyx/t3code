@@ -275,6 +275,8 @@ export function McpDirectory() {
     installOn: ReadonlyArray<EnvironmentId>,
     linked: ReadonlyArray<EnvironmentId> = [],
   ) => {
+    // An environment this connection cannot change is browsed, not installed to.
+    if (installOn.length === 0) return null;
     const installed = installOn.filter((environmentId) => hasListing(environmentId, item)).length;
     if (installed > 0 && installed === installOn.length) {
       return (

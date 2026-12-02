@@ -54,8 +54,16 @@ const projects = [
   project("group/release"),
 ];
 
+const COMMITS: Readonly<Record<string, string>> = {
+  "group/bundle": "b0b0b0",
+  "group/manifest": "c0c0c0",
+  "group/release": "d0d0d0",
+};
+const commitOf = (path: string) => COMMITS[path] ?? `${path.replace(/\W/gu, "")}sha`;
+
+/** A root file, read at the head commit the listing records. */
 const at = (path: string, file: string) =>
-  `projects/${encodeURIComponent(path)}/repository/files/${file}/raw?ref=main`;
+  `projects/${encodeURIComponent(path)}/repository/files/${file}/raw?ref=${commitOf(path)}`;
 
 const head = (path: string) => `projects/${encodeURIComponent(path)}/repository/branches/main`;
 
@@ -79,13 +87,13 @@ function restAnswer(sent: Sent): Reply {
   const path = sent.url.replace(/^https:\/\/[^/]+\/api\/v4\//u, "");
   if (path.startsWith("projects?membership=true")) return json(projects);
   if (path === at("group/bundle", "server.json")) return json(serverJson);
-  if (path === head("group/bundle")) return json({ commit: { id: "b0b0b0" } });
+  if (path === head("group/bundle")) return json({ commit: { id: commitOf("group/bundle") } });
   if (path === at("group/manifest", "manifest.json")) return json(mcpbManifest);
-  if (path === head("group/manifest")) return json({ commit: { id: "c0c0c0" } });
+  if (path === head("group/manifest")) return json({ commit: { id: commitOf("group/manifest") } });
   if (path === `projects/${encodeURIComponent("group/release")}/releases?per_page=1`) {
     return json([release]);
   }
-  if (path === head("group/release")) return json({ commit: { id: "d0d0d0" } });
+  if (path === head("group/release")) return json({ commit: { id: commitOf("group/release") } });
   if (path === at("group/web", "manifest.json")) {
     return json({ manifest_version: 3, name: "Web", version: "1" });
   }
@@ -100,7 +108,7 @@ function qualifyingAnswers(paths: ReadonlyArray<string>): Map<string, Reply> {
   const answers = new Map<string, Reply>();
   for (const path of paths) {
     answers.set(at(path, "server.json"), json(serverJson));
-    answers.set(head(path), json({ commit: { id: `${path.replace(/\W/gu, "")}sha` } }));
+    answers.set(head(path), json({ commit: { id: commitOf(path) } }));
     answers.set(`projects/${encodeURIComponent(path)}/releases?per_page=1`, json([]));
   }
   return answers;
@@ -198,9 +206,6 @@ describe("GitLab MCP discovery", () => {
       expect(result.nextCursor).toBeNull();
       expect(requests.length).toBeGreaterThan(0);
       expect(requests.every((sent) => sent.privateToken === "glpat_test")).toBe(true);
-      expect(requests.some((sent) => sent.url.includes("group%2Fweb/repository/branches"))).toBe(
-        false,
-      );
       const filtered = yield* list("manifest").pipe(Effect.provide(layer));
       expect(filtered.repositories.map((repository) => repository.repository)).toEqual([
         "group/manifest",
@@ -357,7 +362,8 @@ describe("GitLab MCP discovery", () => {
       if (path.startsWith("projects?membership=true")) return json(firstPage);
       return answers.get(path) ?? restAnswer(sent);
     });
-    const inspectedOf = (sent: Sent) => sent.url.includes("/repository/files/server.json/raw");
+    // Inspecting a project starts by reading its head commit.
+    const inspectedOf = (sent: Sent) => sent.url.includes("/repository/branches/");
 
     return Effect.gen(function* () {
       const initial = yield* list().pipe(Effect.provide(layer));

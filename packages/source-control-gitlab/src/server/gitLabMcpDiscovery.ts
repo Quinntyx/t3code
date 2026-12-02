@@ -199,9 +199,17 @@ export const make = Effect.gen(function* () {
     const branch = asString(raw.default_branch);
     if (repository === undefined || branch === undefined) return undefined;
     const base = `projects/${encodeURIComponent(repository)}`;
-    const ref = encodeURIComponent(branch);
     const read = (path: string) =>
       api(host, token, path, MAX_API_BYTES).pipe(Effect.orElseSucceed(() => undefined));
+    // The files are read at the head commit, so installing that commit installs what was listed.
+    const commit = asString(
+      asRecord(
+        asRecord(json(yield* read(`${base}/repository/branches/${encodeURIComponent(branch)}`)))
+          ?.commit,
+      )?.id,
+    );
+    if (commit === undefined) return undefined;
+    const ref = encodeURIComponent(commit);
     const [serverText, manifestText, releasesText] = yield* Effect.all(
       [
         read(`${base}/repository/files/server.json/raw?ref=${ref}`),
@@ -217,12 +225,6 @@ export const make = Effect.gen(function* () {
     if (serverJson === undefined && usableManifest === undefined && release === undefined) {
       return undefined;
     }
-    // The interface's archive download names a commit, so the branch head is read only for a
-    // repository that qualified.
-    const commit = asString(
-      asRecord(asRecord(json(yield* read(`${base}/repository/branches/${ref}`)))?.commit)?.id,
-    );
-    if (commit === undefined) return undefined;
     const description = asString(raw.description);
     const repositoryRecord: SourceControlMcpRepository = {
       host,
