@@ -371,10 +371,11 @@ const make = Effect.gen(function* () {
   });
 
   return McpCatalogService.of({
-    search: (input) =>
-      input.source === "linked"
-        ? searchLinked(input.query, input.cursor)
-        : searchRegistry(input.source, input.query, input.cursor),
+    search: Effect.fn("McpCatalogService.search")(function* (input) {
+      return input.source === "linked"
+        ? yield* searchLinked(input.query, input.cursor)
+        : yield* searchRegistry(input.source, input.query, input.cursor);
+    }),
     install,
   });
 });

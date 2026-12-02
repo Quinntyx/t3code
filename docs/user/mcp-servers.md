@@ -1,21 +1,36 @@
 # MCP servers
 
-T3 Code can run local [MCP](https://modelcontextprotocol.io) servers of your own and give their tools to agents. While a registered server is enabled, T3 Code runs it on the machine running the server and stops it when T3 Code stops.
+T3 Code can connect [MCP](https://modelcontextprotocol.io) servers and give their tools to agents. A local server runs on the machine running T3 Code while it is enabled, and stops when T3 Code stops. A remote server is one T3 Code connects to over the network.
 
-Only servers T3 Code launches itself are supported: a local stdio package from the MCP Registry's `server.json`, or an MCPB manifest. Remote servers are rejected when you register them.
+## Find and install a server
 
-## Register a server
+Open **Settings → Capabilities** and search the directory. It lists:
 
-Paste the whole `server.json` (or an MCPB `manifest.json`) into **Settings → Capabilities → General**. For an MCPB bundle, also give the directory its files live in. T3 Code runs the server from there, so `${__dirname}` and relative paths resolve.
+- servers from the official MCP Registry and the GitHub MCP Registry
+- your own repositories, private ones included, that contain a `server.json`, an MCPB `manifest.json`, or `.mcpb` files on their latest release. T3 Code searches them with the GitHub, GitLab, Forgejo or Bitbucket accounts set up under **Settings → Source control & issues**.
 
-Each server then gets its own entry under **Capabilities**, where you can:
+Choose **Install**. If the server declares settings, such as an API key, fill them in; secret fields are kept in the secret store. A server whose required settings are empty is installed but stays off until you set them. When a listing offers both a local package and a remote endpoint, the install dialog lets you choose.
 
-- turn it on or off
+Under **All environments**, one install goes to every environment you tick. Each environment fetches the server with its own access, so a private repository only installs where that environment's account can read it, and each environment reports its own result.
+
+## Add a server yourself
+
+Under **Add a custom server**, paste a `server.json`, an MCPB `manifest.json` (with the directory its files live in), or the address of a remote server.
+
+## Remote servers and sign-in
+
+T3 Code connects to remote servers over Streamable HTTP. A remote server that needs a key takes it as a setting. One that needs you to sign in shows **Needs sign-in** on its page: choose **Sign in**, approve access in the page that opens, then copy the address your browser ends up on (a `127.0.0.1` page that may not load) and paste it back. The sign-in is kept by the environment that connects to the server, and **Sign out** removes it.
+
+## Manage a server
+
+Each server has its own page under **Capabilities**, where you can:
+
+- turn it on or off, or restart it
 - change its **Tool name**, the prefix agents see. A server's `search` tool becomes `notes_search` under the tool name `notes`.
-- fill in the settings its document declares. Secret fields are kept in the server's secret store.
+- change its settings
 
-A server that fails to start or exits stays off until you change its settings or turn it off and on again. The reason is in T3 Code's server log. A server has two minutes to start, which covers the first download of its package or image.
+A server that fails to start or disconnects stays off until you change its settings, restart it, or turn it off and on again. Its page shows why. A server has two minutes to start, which covers the first download of its package or image. Removing a server also deletes the bundle T3 Code installed for it and its sign-in.
 
 ## What agents see
 
-Agents call a server's tools directly, like T3 Code's own tools, and `external_connectors` lists each registered server with its tools. Only enable a server whose code you trust; its tools run with the same permissions as T3 Code.
+Agents call a server's tools directly, like T3 Code's own tools, and `external_connectors` lists each registered server with its tools. Only enable a server you trust: a local server's code runs with the same permissions as T3 Code, and a remote server sees what agents send it.

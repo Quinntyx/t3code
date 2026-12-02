@@ -65,7 +65,7 @@ const startFixture = Effect.acquireRelease(
             mcp.registerTool("echo", { description: "Echoes." }, () => ({
               content: [{ type: "text", text: "echoed" }],
             }));
-            const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+            const transport = new StreamableHTTPServerTransport({});
             void mcp.connect(transport).then(() => transport.handleRequest(req, res));
             return;
           }

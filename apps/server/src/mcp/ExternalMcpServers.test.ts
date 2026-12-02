@@ -116,7 +116,7 @@ const layerLifecycleStubs = Layer.mergeAll(
   Layer.succeed(
     McpRemoteAuth.McpRemoteAuth,
     McpRemoteAuth.McpRemoteAuth.of({
-      connectionProvider: () => Effect.succeed(undefined),
+      connectionProvider: () => Effect.undefined,
       signedIn: () => Effect.succeed(false),
       start: () => Effect.succeed(null),
       complete: () => Effect.void,

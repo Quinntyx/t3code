@@ -208,10 +208,9 @@ describe("McpBundleInstaller", () => {
       );
     }).pipe(
       Effect.provide(
-        Layer.mergeAll(
-          ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcpb-sweep-" }),
-          NodeServices.layer,
-        ).pipe(Layer.provideMerge(NodeServices.layer)),
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcpb-sweep-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
       ),
     ),
   );

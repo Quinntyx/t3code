@@ -1,5 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
-import { McpCatalogError, type RegisteredMcpServerEntry } from "@t3tools/contracts";
+import {
+  McpCatalogError,
+  SourceControlProviderKind,
+  type RegisteredMcpServerEntry,
+} from "@t3tools/contracts";
 import type { SourceControlMcpDiscovery } from "@t3tools/source-control-core/server/driver";
 import * as Effect from "effect/Effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
@@ -59,7 +63,10 @@ const layerCatalog = (existing: ReadonlyArray<RegisteredMcpServerEntry> = []) =>
         ServerSettings.ServerSettingsService.layerTest({ registeredMcpServers: existing }),
         Layer.succeed(SourceControlDrivers.SourceControlDrivers, [
           {
-            driver: { kind: "github", definition: undefined as never },
+            driver: {
+              kind: SourceControlProviderKind.make("github"),
+              definition: undefined as never,
+            },
             instance: { mcpDiscovery: failingDiscovery } as never,
           },
         ]),
