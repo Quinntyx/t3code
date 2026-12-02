@@ -605,7 +605,7 @@ describe("what clients are shown", () => {
       [
         ["REGION", undefined, true],
         ["PORT", 8080, true],
-        ["ROOT", "/srv/notes", true],
+        ["ROOT", undefined, true],
         ["MODE", "safe", true],
       ],
     );
@@ -621,7 +621,7 @@ describe("what clients are shown", () => {
           ROOT: "/data",
           MODE: "fast",
         }),
-    ).toEqual({ PORT: 9090, ROOT: "/data", MODE: "fast" });
+    ).toEqual({ PORT: 9090, MODE: "fast" });
     // A value that is not one of the choices is not a choice, so it stays hidden.
     expect(
       parsed.ok && visibleMcpConfig(parsed.registration.fields, { MODE: "sk-not-a-choice" }),

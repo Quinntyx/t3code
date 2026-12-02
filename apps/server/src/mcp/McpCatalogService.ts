@@ -264,9 +264,10 @@ const make = Effect.gen(function* () {
     },
     {
       capacity: 128,
-      // A failure is asked again at once, so signing in to a forge shows its repositories.
+      // A page that could not read some host, as before signing in to it, is asked again at once,
+      // so signing in shows its repositories.
       timeToLive: Exit.match({
-        onSuccess: () => Duration.minutes(2),
+        onSuccess: (page) => (page.unavailable.length > 0 ? Duration.zero : Duration.minutes(2)),
         onFailure: () => Duration.zero,
       }),
     },

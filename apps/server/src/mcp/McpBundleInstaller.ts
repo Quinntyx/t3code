@@ -250,6 +250,19 @@ const make = Effect.gen(function* () {
         path,
       });
       const { manifest, rootDir } = yield* findManifest(unpacked, fs, path);
+      // A repository's source can carry a manifest whose entry point only a build produces.
+      const entryPoint = (manifest as { server?: { entry_point?: unknown } } | null)?.server
+        ?.entry_point;
+      if (typeof entryPoint === "string") {
+        const entry = path.resolve(rootDir, entryPoint);
+        const inside = entry.startsWith(rootDir + path.sep);
+        if (!inside || !(yield* fs.exists(entry).pipe(Effect.orElseSucceed(() => false)))) {
+          return yield* failure(
+            "unsupported",
+            "The bundle lacks the file its manifest runs. A repository may need building first.",
+          );
+        }
+      }
       yield* fs
         .rename(rootDir, bundleDir)
         .pipe(

@@ -12,7 +12,8 @@ import { connectRemote } from "./RemoteMcpConnection.ts";
 /**
  * A stateful MCP endpoint that wants an API key header. `restart` forgets every session, as a
  * server process that was redeployed does, so the next request with an old session gets 404;
- * `goDown` also refuses new sessions, as a host that went offline does.
+ * `goDown` also refuses new sessions, as a host that went offline does. It also takes a bearer
+ * token, and `rotate` makes it accept only a new one, as an expired access token is refused.
  */
 const startEndpoint = Effect.acquireRelease(
   Effect.promise(
@@ -22,15 +23,17 @@ const startEndpoint = Effect.acquireRelease(
         readonly keysSeen: Array<string | undefined>;
         readonly restart: () => void;
         readonly goDown: () => void;
+        readonly rotate: (token: string) => void;
         readonly server: NodeHttp.Server;
       }>((resolve) => {
         const sessions = new Map<string, StreamableHTTPServerTransport>();
         const keysSeen: Array<string | undefined> = [];
         let down = false;
+        let bearer = "t1";
         const server = NodeHttp.createServer((req, res) => {
           const key = req.headers["x-api-key"];
           keysSeen.push(typeof key === "string" ? key : undefined);
-          if (key !== "k") {
+          if (key !== "k" && req.headers.authorization !== `Bearer ${bearer}`) {
             res.writeHead(401);
             return res.end();
           }
@@ -63,6 +66,9 @@ const startEndpoint = Effect.acquireRelease(
             url: `http://127.0.0.1:${port}/mcp`,
             keysSeen,
             restart: () => sessions.clear(),
+            rotate: (token) => {
+              bearer = token;
+            },
             goDown: () => {
               down = true;
               sessions.clear();
@@ -83,7 +89,7 @@ it.live(
       const connection = yield* connectRemote({
         url: endpoint.url,
         headers: { "x-api-key": "k" },
-        authProvider: undefined,
+        signIn: undefined,
         onNotification: () => Effect.void,
       });
       const [echo] = yield* connection.listTools;
@@ -99,4 +105,34 @@ it.live(
       yield* Effect.flip(connection.callTool("echo", {}));
       expect((yield* connection.ended).needsSignIn).toBe(false);
     }).pipe(Effect.scoped),
+);
+
+it.live("renews a refused sign-in once for every request waiting on it", () =>
+  Effect.gen(function* () {
+    const endpoint = yield* startEndpoint;
+    let token = "t1";
+    let refreshes = 0;
+    const connection = yield* connectRemote({
+      url: endpoint.url,
+      headers: {},
+      signIn: {
+        accessToken: async () => token,
+        refresh: async () => {
+          refreshes += 1;
+          token = "t2";
+        },
+      },
+      onNotification: () => Effect.void,
+    });
+    endpoint.rotate("t2");
+    const results = yield* Effect.all(
+      [connection.callTool("echo", {}), connection.callTool("echo", {})],
+      { concurrency: "unbounded" },
+    );
+    expect(results.map((result) => result.content)).toEqual([
+      [{ type: "text", text: "echoed" }],
+      [{ type: "text", text: "echoed" }],
+    ]);
+    expect(refreshes).toBe(1);
+  }).pipe(Effect.scoped),
 );

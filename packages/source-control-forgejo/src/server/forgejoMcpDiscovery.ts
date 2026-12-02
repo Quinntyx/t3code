@@ -9,14 +9,10 @@ import {
 import { downloadMcpArtifact } from "@t3tools/source-control-core/server/mcpDownload";
 import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import { HttpClient } from "effect/http";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-// @effect-diagnostics-next-line nodeBuiltinImport:off - the CLIs store keys per platform, independently of this process's platform.
-import * as NodePath from "node:path";
 
 import * as ForgejoCli from "./ForgejoCli.ts";
 
@@ -31,7 +27,6 @@ interface Position {
 }
 
 const parseJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
-const parseKeys = Schema.decodeUnknownOption(ForgejoCli.ForgejoKeysSchema);
 
 const asRecord = (value: unknown): Record<string, unknown> | undefined =>
   typeof value === "object" && value !== null && !Array.isArray(value)
@@ -129,12 +124,7 @@ export const make = Effect.gen(function* () {
   const listLogins: NonNullable<ForgejoCli.ForgejoCli["Service"]["listLogins"]> =
     cli.listLogins ?? (() => Effect.succeed([]));
   const home = yield* HostProcess.HomeDirectory;
-  const platform = yield* HostProcess.Platform;
-  const fileSystem = yield* FileSystem.FileSystem;
   const httpClient = yield* HttpClient.HttpClient;
-  const dataHome = yield* Config.String("XDG_DATA_HOME").pipe(Config.option, Effect.orDie);
-  const configHome = yield* Config.String("XDG_CONFIG_HOME").pipe(Config.option, Effect.orDie);
-  const appData = yield* Config.String("APPDATA").pipe(Config.option, Effect.orDie);
 
   const authenticatedLogins = Effect.gen(function* () {
     const fj = yield* listLogins({ cwd: home, command: "fj" }).pipe(Effect.result);
@@ -166,25 +156,6 @@ export const make = Effect.gen(function* () {
     }
     return logins;
   }).pipe(Effect.orElseSucceed((): ReadonlyArray<HostLogin> => []));
-
-  const tokenFor = Effect.fn("ForgejoMcpDiscovery.tokenFor")(function* (login: HostLogin) {
-    for (const path of login.command === "fj"
-      ? keysPaths({ platform, home, dataHome, appData })
-      : teaConfigPaths({ platform, home, configHome, appData })) {
-      const exists = yield* fileSystem.exists(path).pipe(Effect.orElseSucceed(() => false));
-      if (!exists) continue;
-      const raw = yield* fileSystem.readFileString(path).pipe(Effect.orElseSucceed(() => ""));
-      if (login.command === "fj") {
-        const keys = parseKeys(asJson(raw)).pipe(Option.getOrUndefined);
-        const token = keys?.hosts[login.name]?.token;
-        if (token !== undefined && token !== "") return token;
-      } else {
-        const token = parseTeaToken(raw, login.name, login.host);
-        if (token !== undefined) return token;
-      }
-    }
-    return undefined;
-  });
 
   const api = (login: HostLogin, path: string, repository?: string) =>
     cli.api({
@@ -466,7 +437,15 @@ export const make = Effect.gen(function* () {
       } else {
         url = yield* assetUrl(login, input.repository, artifact.tag, artifact.assetName);
       }
-      const token = yield* tokenFor(login);
+      const token = cli.token
+        ? yield* cli
+            .token({
+              cwd: home,
+              command: login.command,
+              login: { name: login.name, url: login.url },
+            })
+            .pipe(Effect.orElseSucceed(() => undefined))
+        : undefined;
       return yield* downloadMcpArtifact({
         httpClient,
         url,
@@ -486,110 +465,3 @@ export const make = Effect.gen(function* () {
 
   return { listRepositories, readRootFile, download } satisfies SourceControlMcpDiscovery;
 });
-
-function keysPaths(input: {
-  readonly platform: string;
-  readonly home: string;
-  readonly dataHome: Option.Option<string>;
-  readonly appData: Option.Option<string>;
-}) {
-  const organizations = ["forgejo-cli", "Cyborus"];
-  if (input.platform === "darwin") {
-    return organizations.map((organization) =>
-      NodePath.join(
-        input.home,
-        "Library",
-        "Application Support",
-        `${organization}.forgejo-cli`,
-        "keys.json",
-      ),
-    );
-  }
-  if (input.platform === "win32") {
-    const roaming =
-      Option.getOrUndefined(input.appData) || NodePath.win32.join(input.home, "AppData", "Roaming");
-    return organizations.map((organization) =>
-      NodePath.win32.join(roaming, organization, "forgejo-cli", "data", "keys.json"),
-    );
-  }
-  const data = Option.getOrUndefined(input.dataHome);
-  return [
-    NodePath.join(
-      data && NodePath.isAbsolute(data) ? data : NodePath.join(input.home, ".local", "share"),
-      "forgejo-cli",
-      "keys.json",
-    ),
-  ];
-}
-
-function teaConfigPaths(input: {
-  readonly platform: string;
-  readonly home: string;
-  readonly configHome: Option.Option<string>;
-  readonly appData: Option.Option<string>;
-}) {
-  if (input.platform === "darwin") {
-    return [NodePath.join(input.home, "Library", "Application Support", "tea", "config.yml")];
-  }
-  if (input.platform === "win32") {
-    const roaming =
-      Option.getOrUndefined(input.appData) || NodePath.win32.join(input.home, "AppData", "Roaming");
-    return [NodePath.win32.join(roaming, "tea", "config.yml")];
-  }
-  const config = Option.getOrUndefined(input.configHome);
-  return [
-    NodePath.join(
-      config && NodePath.isAbsolute(config) ? config : NodePath.join(input.home, ".config"),
-      "tea",
-      "config.yml",
-    ),
-  ];
-}
-
-const unquoteYamlScalar = (raw: string): string => {
-  const trimmed = raw.trim();
-  return (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-    ? trimmed.slice(1, -1)
-    : trimmed;
-};
-
-/** Reads the token for one `tea` login from `tea`'s flat YAML `logins:` list. */
-function parseTeaToken(raw: string, loginName: string, host: string): string | undefined {
-  let inLogins = false;
-  let current: { name?: string; url?: string; token?: string } | null = null;
-  const entries: Array<{ name?: string; url?: string; token?: string }> = [];
-  for (const line of raw.split(/\r?\n/u)) {
-    if (/^logins:\s*(?:#.*)?$/u.test(line)) {
-      inLogins = true;
-      continue;
-    }
-    if (!inLogins) continue;
-    // Go's YAML serializer emits unindented `- name: ...` sequence entries under `logins:`.
-    const itemMatch = /^\s*-\s*(?:([a-z_]+):\s*(.*))?$/u.exec(line);
-    if (itemMatch) {
-      if (current !== null) entries.push(current);
-      current = {};
-      const key = itemMatch[1];
-      if (key === "name" || key === "url" || key === "token") {
-        current[key] = unquoteYamlScalar(itemMatch[2] ?? "");
-      }
-      continue;
-    }
-    if (/^\S/u.test(line) && !line.startsWith("#")) break;
-    const fieldMatch = /^\s+([a-z_]+):\s*(.*)$/u.exec(line);
-    if (fieldMatch && current !== null) {
-      const key = fieldMatch[1]!;
-      const value = unquoteYamlScalar(fieldMatch[2] ?? "");
-      if (key === "name" || key === "url" || key === "token") current[key] = value;
-    }
-  }
-  if (current !== null) entries.push(current);
-  return (
-    entries.find((entry) => entry.name === loginName && entry.token)?.token ??
-    entries.find((entry) => {
-      const parsed = entry.url ? URL.parse(entry.url) : null;
-      return parsed !== null && normalizeHost(parsed.host) === host && entry.token;
-    })?.token
-  );
-}

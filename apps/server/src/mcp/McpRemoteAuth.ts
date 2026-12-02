@@ -4,6 +4,7 @@ import {
   auth,
   extractWWWAuthenticateParams,
   type OAuthClientProvider,
+  UnauthorizedError,
 } from "@modelcontextprotocol/sdk/client/auth.js";
 import { OAuthError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type {
@@ -24,9 +25,11 @@ import * as Semaphore from "effect/Semaphore";
 
 import {
   credentialedFetch,
+  isSecureAddress,
   withCredential,
 } from "@t3tools/source-control-core/server/credentialedFetch";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import type { RemoteSignIn } from "./RemoteMcpConnection.ts";
 import { registeredMcpOAuthSecretName } from "../settingsSecrets.ts";
 
 /**
@@ -74,11 +77,8 @@ const encodeStored = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 export class McpRemoteAuth extends Context.Service<
   McpRemoteAuth,
   {
-    /** A provider for an unattended connection, or none when `id` has no sign-in for `resource`. */
-    readonly connectionProvider: (
-      id: string,
-      resource: string,
-    ) => Effect.Effect<OAuthClientProvider | undefined>;
+    /** The sign-in an unattended connection sends, or none when `id` has none for `resource`. */
+    readonly connection: (id: string, resource: string) => Effect.Effect<RemoteSignIn | undefined>;
     /** Whether `forget` has a sign-in to delete, whatever endpoint it was made for. */
     readonly signedIn: (id: string) => Effect.Effect<boolean>;
     /** The approval page, or null when the stored sign-in still works. */
@@ -209,14 +209,17 @@ const make = Effect.gen(function* () {
       return CLIENT_METADATA;
     },
     ...(flow === undefined ? {} : { state: () => flow.state }),
-    clientInformation: () => run(read(id, resource).pipe(Effect.map((s) => s?.clientInformation))),
-    // Without a way to save one, the SDK registers no client: only a sign-in the user started does.
-    ...(flow === undefined
-      ? {}
-      : {
-          saveClientInformation: (clientInformation: OAuthClientInformationMixed) =>
-            run(update(id, resource, generation, (s) => ({ ...s, clientInformation }))),
-        }),
+    // Only a sign-in the user started registers a client. Unattended, a missing or rejected one
+    // means signing in again, which the SDK reports as such rather than registering a new one.
+    clientInformation: () =>
+      run(read(id, resource).pipe(Effect.map((s) => s?.clientInformation))).then((information) => {
+        if (information === undefined && flow === undefined) {
+          throw new UnauthorizedError("Sign in again.");
+        }
+        return information;
+      }),
+    saveClientInformation: (clientInformation) =>
+      run(update(id, resource, generation, (s) => ({ ...s, clientInformation }))),
     tokens: () => run(read(id, resource).pipe(Effect.map((s) => s?.tokens))),
     saveTokens: (tokens) => run(update(id, resource, generation, (s) => ({ ...s, tokens }))),
     redirectToAuthorization: onRedirect,
@@ -240,7 +243,7 @@ const make = Effect.gen(function* () {
       ),
   });
 
-  const connectionProvider = Effect.fn("McpRemoteAuth.connectionProvider")(function* (
+  const connection = Effect.fn("McpRemoteAuth.connection")(function* (
     id: string,
     resource: string,
   ) {
@@ -249,7 +252,19 @@ const make = Effect.gen(function* () {
     const generation = yield* generationOf(id);
     const stored = yield* read(id, resource);
     if (stored?.tokens === undefined) return undefined;
-    return provider(id, resource, generation, undefined, () => {});
+    const unattended = provider(id, resource, generation, undefined, () => {});
+    return {
+      accessToken: () => run(read(id, resource).pipe(Effect.map((s) => s?.tokens?.access_token))),
+      refresh: async () => {
+        const challenge = await run(readChallenge(http, resource));
+        const result = await auth(unattended, {
+          serverUrl: resource,
+          ...challenge,
+          fetchFn: oauthFetch,
+        });
+        if (result !== "AUTHORIZED") throw new UnauthorizedError("Sign in again.");
+      },
+    } satisfies RemoteSignIn;
   });
 
   const start = Effect.fn("McpRemoteAuth.start")(function* (id: string, resource: string) {
@@ -277,6 +292,10 @@ const make = Effect.gen(function* () {
     if (result === "AUTHORIZED") return null;
     if (authorizationUrl === undefined)
       return yield* signInError("The server sent no sign-in page.");
+    // The user types their password there, so it gets the same rule as a request T3 makes.
+    if (!isSecureAddress(new URL(authorizationUrl))) {
+      return yield* signInError("The server's sign-in page is not on HTTPS.");
+    }
     if ((yield* generationOf(id)) !== generation) {
       return yield* signInError("The server was signed out meanwhile. Start the sign-in again.");
     }
@@ -348,7 +367,7 @@ const make = Effect.gen(function* () {
   });
 
   return McpRemoteAuth.of({
-    connectionProvider,
+    connection,
     signedIn: Effect.fn("McpRemoteAuth.signedIn")(function* (id) {
       return (yield* readAny(id))?.tokens !== undefined;
     }),

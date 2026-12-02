@@ -1,8 +1,5 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import {
-  UnauthorizedError,
-  type OAuthClientProvider,
-} from "@modelcontextprotocol/sdk/client/auth.js";
+import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import {
   StreamableHTTPClientTransport,
   StreamableHTTPError,
@@ -27,9 +24,10 @@ const decodeCallToolResult = Schema.decodeUnknownSync(McpSchema.CallToolResult);
 
 /**
  * A failure in fixed words by kind. Transport errors can quote a response body that echoes what
- * was sent, such as a key, so their text never reaches settings, the UI or logs.
+ * was sent, such as a key, so their text never reaches settings, the UI or logs. Only a tool
+ * call's protocol error keeps the server's text, which answers the agent that made the call.
  */
-const remoteError = (cause: unknown) => {
+const remoteError = (cause: unknown, errorText: "own" | "fixed" = "fixed") => {
   const unauthorized =
     cause instanceof UnauthorizedError ||
     (cause instanceof StreamableHTTPError && cause.code === 401);
@@ -39,7 +37,9 @@ const remoteError = (cause: unknown) => {
       : cause instanceof StreamableHTTPError && cause.code !== undefined && cause.code > 0
         ? `The server answered HTTP ${cause.code}.`
         : cause instanceof McpError
-          ? `The server refused the request (MCP error ${cause.code}).`
+          ? errorText === "own"
+            ? cause.message
+            : `The server refused the request (MCP error ${cause.code}).`
           : cause instanceof RefusedRequest
             ? cause.message
             : "The server could not be reached.",
@@ -47,31 +47,64 @@ const remoteError = (cause: unknown) => {
   });
 };
 
+/** A stored OAuth sign-in a connection sends, and renews when the server refuses it. */
+export interface RemoteSignIn {
+  readonly accessToken: () => Promise<string | undefined>;
+  /** Renews the access token; fails with `UnauthorizedError` when only signing in again would. */
+  readonly refresh: () => Promise<void>;
+}
+
+const isRefused = (cause: unknown) => cause instanceof StreamableHTTPError && cause.code === 401;
+
 /** The server no longer knows the session, as after a restart; a new one may succeed. */
 const isLostSession = (cause: unknown) =>
   cause instanceof StreamableHTTPError && cause.code === 404;
 
 /**
  * A Streamable HTTP connection to a remote MCP server, shaped like the stdio one: list tools,
- * call a tool, and learn when it ended. A request that finds its session gone opens a new one
- * and is tried once more; a failed retry, or a refused sign-in, ends the connection.
+ * call a tool, and learn when it ended. A request that finds its session gone opens a new one, and
+ * one the server refuses renews the sign-in; either is shared by every request waiting on it and
+ * the request is tried once more. A failed retry, or a sign-in that cannot renew, ends it.
  */
 export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* (input: {
   readonly url: string;
   readonly headers: Readonly<Record<string, string>>;
-  readonly authProvider: OAuthClientProvider | undefined;
+  readonly signIn: RemoteSignIn | undefined;
   readonly onNotification: (method: string, params: unknown) => Effect.Effect<void>;
 }) {
   const ended = yield* Deferred.make<RemoteMcpError>();
   const run = Effect.runPromiseWith(yield* Effect.context<never>());
   const endpoint = new URL(input.url);
-  // The server's own headers, such as an API key, go to the endpoint alone. The SDK also fetches
-  // sign-in metadata and tokens, which may be elsewhere.
+  // The server's own headers, such as an API key, and the sign-in go to the endpoint alone.
+  const signIn = input.signIn;
   const fetch = credentialedFetch({
     origin: endpoint.origin,
     pathname: endpoint.pathname,
-    headers: input.headers,
+    headers: async () => {
+      const token = await signIn?.accessToken();
+      return token === undefined
+        ? input.headers
+        : { ...input.headers, authorization: `Bearer ${token}` };
+    },
   });
+
+  // Only the token the server refused is renewed, once for every request that sent it: a refresh
+  // token is often good for one exchange.
+  let refreshing: Promise<void> | undefined;
+  const renewed = async <A>(attempt: () => Promise<A>): Promise<A> => {
+    const sent = await signIn?.accessToken();
+    try {
+      return await attempt();
+    } catch (cause) {
+      if (signIn === undefined || !isRefused(cause)) throw cause;
+      if ((await signIn.accessToken()) !== sent) return await attempt();
+      refreshing ??= signIn.refresh().finally(() => {
+        refreshing = undefined;
+      });
+      await refreshing;
+      return await attempt();
+    }
+  };
 
   // Every client this connection creates, still connecting or not, closes with its scope; one that
   // finishes connecting after the scope closed is closed at once instead of left running.
@@ -88,19 +121,14 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
     void client.close().catch(() => undefined);
   };
 
-  const open = async () => {
+  const openOnce = async () => {
     const client = new Client({ name: "t3-code", version: "1" }, { capabilities: {} });
     client.fallbackNotificationHandler = async (notification) => {
       await run(input.onNotification(notification.method, notification.params));
     };
     clients.add(client);
     try {
-      await client.connect(
-        new StreamableHTTPClientTransport(endpoint, {
-          ...(input.authProvider === undefined ? {} : { authProvider: input.authProvider }),
-          fetch,
-        }),
-      );
+      await client.connect(new StreamableHTTPClientTransport(endpoint, { fetch }));
     } catch (cause) {
       discard(client);
       throw cause;
@@ -111,6 +139,7 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
     }
     return client;
   };
+  const open = () => renewed(openOnce);
 
   let current = yield* Effect.tryPromise({ try: open, catch: remoteError });
   const watchClose = (client: Client) => {
@@ -146,31 +175,36 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
 
   // A request whose session is gone, or a new session that could not be opened, leaves nothing
   // to send to: the connection ends rather than staying listed as running.
-  const settle = <A>(request: (client: Client) => Promise<A>) =>
+  const settle = <A>(
+    request: (client: Client) => Promise<A>,
+    errorText: "own" | "fixed" = "fixed",
+  ) =>
     Effect.tryPromise({
       try: async () => {
         const client = current;
         try {
-          return { value: await request(client) } as const;
+          return { value: await renewed(() => request(client)) } as const;
         } catch (cause) {
           if (!isLostSession(cause)) throw cause;
           const fresh = await replace(client).catch((reopen: unknown) => {
             throw { reopen };
           });
-          return { value: await request(fresh) } as const;
+          return { value: await renewed(() => request(fresh)) } as const;
         }
       },
       catch: (thrown) => {
         const reopened = typeof thrown === "object" && thrown !== null && "reopen" in thrown;
         const cause = reopened ? thrown.reopen : thrown;
-        return { ends: reopened || isLostSession(cause), error: remoteError(cause) };
+        return { ends: reopened || isLostSession(cause), cause };
       },
     }).pipe(
       Effect.map(({ value }) => value),
-      Effect.tapError(({ ends, error }) =>
-        ends || error.needsSignIn ? Deferred.succeed(ended, error) : Effect.void,
-      ),
-      Effect.mapError(({ error }) => error),
+      Effect.tapError(({ ends, cause }) => {
+        // What ends the connection is shown to clients, so it is always in fixed words.
+        const error = remoteError(cause);
+        return ends || error.needsSignIn ? Deferred.succeed(ended, error) : Effect.void;
+      }),
+      Effect.mapError(({ cause }) => remoteError(cause, errorText)),
     );
 
   const listTools = Effect.gen(function* () {
@@ -191,7 +225,7 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
   });
 
   const callTool = (name: string, args: Readonly<Record<string, unknown>>) =>
-    settle((client) => client.callTool({ name, arguments: { ...args } })).pipe(
+    settle((client) => client.callTool({ name, arguments: { ...args } }), "own").pipe(
       Effect.flatMap((result) =>
         Effect.try({
           try: () => decodeCallToolResult(result),

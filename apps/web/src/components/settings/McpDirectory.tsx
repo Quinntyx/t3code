@@ -174,7 +174,14 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
       const value = AsyncResult.getOrElse(result, () => null);
       if (value === null) continue;
       nextCursor = value.nextCursor;
-      unavailable.push(...value.unavailable);
+      // Each environment, and each page, reports the same unreadable forge again; it shows once.
+      for (const entry of value.unavailable) {
+        if (
+          !unavailable.some((seen) => seen.provider === entry.provider && seen.host === entry.host)
+        ) {
+          unavailable.push(entry);
+        }
+      }
       for (const item of value.items) {
         const ref = JSON.stringify(item.ref);
         const existing = items.get(ref);

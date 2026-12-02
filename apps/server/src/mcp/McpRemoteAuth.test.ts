@@ -13,6 +13,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { registeredMcpOAuthSecretName } from "../settingsSecrets.ts";
 import * as McpRemoteAuth from "./McpRemoteAuth.ts";
 import { connectRemote } from "./RemoteMcpConnection.ts";
 
@@ -27,6 +28,9 @@ interface ChallengeHold {
   readonly reached: () => void;
   readonly release: Promise<void>;
 }
+
+/** Client registrations the fixture accepted, across every test. */
+let registrations = 0;
 
 const fixture = (hold?: ChallengeHold) =>
   Effect.acquireRelease(
@@ -57,6 +61,7 @@ const fixture = (hold?: ChallengeHold) =>
               });
             }
             if (url.pathname === "/as/register") {
+              registrations += 1;
               return json(res, { client_id: "t3-client", redirect_uris: [CALLBACK] }, 201);
             }
             if (url.pathname === "/as/token") {
@@ -114,7 +119,7 @@ const layerMemorySecrets = Layer.sync(ServerSecretStore.ServerSecretStore, () =>
 });
 
 const layer = McpRemoteAuth.layer.pipe(
-  Layer.provide(Layer.mergeAll(layerMemorySecrets, NodeCrypto.layer, FetchHttpClient.layer)),
+  Layer.provideMerge(Layer.mergeAll(layerMemorySecrets, NodeCrypto.layer, FetchHttpClient.layer)),
 );
 
 const listTools = (url: string, auth: McpRemoteAuth.McpRemoteAuth["Service"]) =>
@@ -122,7 +127,7 @@ const listTools = (url: string, auth: McpRemoteAuth.McpRemoteAuth["Service"]) =>
     const connection = yield* connectRemote({
       url,
       headers: {},
-      authProvider: yield* auth.connectionProvider("notes", url),
+      signIn: yield* auth.connection("notes", url),
       onNotification: () => Effect.void,
     });
     return (yield* connection.listTools).map((tool) => tool.name);
@@ -153,7 +158,7 @@ it.live("signs a remote server in with a pasted callback and connects with its t
     expect(yield* listTools(url, auth)).toEqual(["echo"]);
 
     // The sign-in belongs to the endpoint it was made for.
-    expect(yield* auth.connectionProvider("notes", `${origin}/other`)).toBeUndefined();
+    expect(yield* auth.connection("notes", `${origin}/other`)).toBeUndefined();
 
     yield* auth.forget("notes");
     expect(yield* auth.signedIn("notes")).toBe(false);
@@ -173,6 +178,28 @@ it.live("voids a sign-in in progress when the server is signed out", () =>
     );
     expect(error.message).toContain("Start it again");
     expect(yield* auth.signedIn("notes")).toBe(false);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.live("asks a connection whose stored client is gone to sign in, registering none", () =>
+  Effect.gen(function* () {
+    const { origin } = yield* startFixture;
+    const url = `${origin}/mcp`;
+    const auth = yield* McpRemoteAuth.McpRemoteAuth;
+    const secrets = yield* ServerSecretStore.ServerSecretStore;
+    // Tokens the server no longer accepts, and no client to refresh them with.
+    yield* secrets.set(
+      registeredMcpOAuthSecretName("notes"),
+      new TextEncoder().encode(
+        JSON.stringify({
+          resource: url,
+          tokens: { access_token: "revoked", token_type: "Bearer" },
+        }),
+      ),
+    );
+    const before = registrations;
+    expect((yield* Effect.flip(listTools(url, auth))).needsSignIn).toBe(true);
+    expect(registrations).toBe(before);
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 

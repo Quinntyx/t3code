@@ -146,6 +146,11 @@ describe("McpBundleInstaller", () => {
       entries: [{ name: "server.js" }],
       message: "manifest.json",
     },
+    {
+      label: "source whose entry point only a build produces",
+      entries: [{ name: "manifest.json", content: manifest }],
+      message: "building",
+    },
   ])("refuses $label and leaves nothing behind", ({ entries, message }) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

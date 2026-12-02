@@ -11,7 +11,10 @@ export interface CredentialBinding {
   readonly origin: string;
   /** Only this exact path, as for an MCP endpoint; the whole origin when absent. */
   readonly pathname?: string | undefined;
-  readonly headers: Readonly<Record<string, string>>;
+  /** Read for each request, so a credential that is renewed meanwhile goes out current. */
+  readonly headers:
+    | Readonly<Record<string, string>>
+    | (() => Promise<Readonly<Record<string, string>>>);
 }
 
 const MAX_REDIRECTS = 5;
@@ -24,6 +27,10 @@ const isRedirect = (status: number) =>
 
 const isLoopback = (url: URL) =>
   url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
+
+/** HTTPS, or plain HTTP to this machine: where a credential or a sign-in may go unbound. */
+export const isSecureAddress = (url: URL) =>
+  url.protocol === "https:" || (url.protocol === "http:" && isLoopback(url));
 
 /** Plain HTTP reaches only this machine, or the binding's own origin when the user serves it so. */
 const allowedScheme = (binding: CredentialBinding, url: URL) =>
@@ -58,7 +65,9 @@ export const credentialedFetch =
       }
       const headers = new Headers(url.origin === first.origin ? init?.headers : undefined);
       if (within(binding, url)) {
-        for (const [name, value] of Object.entries(binding.headers)) headers.set(name, value);
+        const bound =
+          typeof binding.headers === "function" ? await binding.headers() : binding.headers;
+        for (const [name, value] of Object.entries(bound)) headers.set(name, value);
       }
       const response = await base(url, { ...init, headers, redirect: "manual" });
       const location = response.headers.get("location");

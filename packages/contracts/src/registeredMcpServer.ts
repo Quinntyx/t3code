@@ -83,7 +83,7 @@ export const McpConfigFieldView = Schema.Struct({
   required: Schema.Boolean,
   /** Entered masked. Every text value is stored as a secret whatever this says. */
   secret: Schema.Boolean,
-  /** Only for a number, switch, path or choice; a text default stays on the server. */
+  /** Only for a number, switch or choice; a text default stays on the server. */
   default: Schema.optionalKey(RegisteredMcpServerConfigValue),
   hasDefault: Schema.Boolean,
   choices: Schema.optionalKey(Schema.Array(Schema.String)),

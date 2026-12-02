@@ -1,6 +1,5 @@
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { FetchHttpClient } from "effect/http";
@@ -61,6 +60,7 @@ const makeCli = (
   ForgejoCli.ForgejoCli.of({
     execute: () => Effect.die(new Error("The discovery module must not shell out.")),
     listLogins: (input) => Effect.succeed(input.command === "fj" ? [...logins] : []),
+    token: () => Effect.succeed("fj-token"),
     getAccount: () => Effect.succeed("maria"),
     resolveRepository: () => Effect.die(new Error("The discovery module resolves no repository.")),
     api: (input) => {
@@ -106,16 +106,6 @@ const makeDiscovery = (cli: ForgejoCli.ForgejoCli["Service"], requests: Array<Se
   ForgejoMcpDiscovery.make.pipe(
     Effect.provideService(ForgejoCli.ForgejoCli, cli),
     Effect.provide(makeTransport(requests)),
-    Effect.provideService(
-      FileSystem.FileSystem,
-      FileSystem.makeNoop({
-        exists: () => Effect.succeed(true),
-        readFileString: () =>
-          Effect.succeed(
-            encodeJson({ hosts: { maria: { type: "Application", token: "fj-token" } } }),
-          ),
-      }),
-    ),
     Effect.provideService(HostProcess.HomeDirectory, "/home/ada"),
   );
 
@@ -245,16 +235,6 @@ it.effect("downloads the commit archive from the API with the CLI token", () =>
         makeCli((host, path) => answers().get(`${host} ${path}`)),
       ),
       Effect.provide(makeTransport(requests)),
-      Effect.provideService(
-        FileSystem.FileSystem,
-        FileSystem.makeNoop({
-          exists: () => Effect.succeed(true),
-          readFileString: () =>
-            Effect.succeed(
-              encodeJson({ hosts: { maria: { type: "Application", token: "fj-token" } } }),
-            ),
-        }),
-      ),
       Effect.provideService(HostProcess.HomeDirectory, "/home/ada"),
     );
     const bytes = yield* discovery
