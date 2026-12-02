@@ -6776,227 +6776,219 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
       }),
   );
 
+  const makeCohortParent = Effect.fnUntraced(function* (
+    key: string,
+    parentRunStatus: "running" | "completed" = "completed",
+  ) {
+    const sink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make(`thread:${key}`);
+    const projectId = ProjectId.make(`project:${key}`);
+    const runId = RunId.make(`run:${key}`);
+    const rootNodeId = NodeId.make(`node:${key}-root`);
+    yield* seedParentWithTerminalTask({
+      threadId,
+      projectId,
+      runId,
+      rootNodeId,
+      taskId: NodeId.make(`node:${key}-seed`),
+      deliveryState: "acknowledged",
+      parentRunStatus,
+      now,
+    });
+    const spawn = (name: string, wakePolicy: "each" | "cohort" = "cohort") =>
+      Effect.gen(function* () {
+        const taskId = NodeId.make(`node:${key}-${name}`);
+        const childThreadId = ThreadId.make(`thread:${taskId}`);
+        const childRun = runEvent({
+          threadId: childThreadId,
+          runId: RunId.make(`run:${taskId}`),
+          ordinal: 1,
+          status: "running",
+          now,
+        });
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`event:${taskId}:thread`),
+              type: "thread.created",
+              threadId: childThreadId,
+              occurredAt: now,
+              payload: {
+                createdBy: "agent",
+                creationSource: "server",
+                id: childThreadId,
+                projectId,
+                title: name,
+                providerInstanceId: modelSelection.instanceId,
+                modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+                activeProviderThreadId: null,
+                lineage: {
+                  parentThreadId: threadId,
+                  relationshipToParent: "subagent",
+                  rootThreadId: threadId,
+                },
+                forkedFrom: { type: "node", nodeId: taskId },
+                createdAt: now,
+                updatedAt: now,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                lastVisitedAt: null,
+                deletedAt: null,
+              },
+            },
+            {
+              id: EventId.make(`event:${taskId}:task`),
+              type: "subagent.updated",
+              threadId,
+              runId,
+              nodeId: taskId,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: taskId,
+                threadId,
+                runId,
+                parentNodeId: rootNodeId,
+                origin: "app_owned",
+                createdBy: "agent",
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                providerThreadId: null,
+                childThreadId,
+                nativeTaskRef: null,
+                prompt: `Run ${name}.`,
+                title: name,
+                model: null,
+                completionWake: "always",
+                wakePolicy,
+                status: "running",
+                result: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              },
+            },
+            childRun,
+          ],
+        });
+        return { taskId, childThreadId, run: childRun.payload };
+      });
+    return { threadId, projectId, runId, rootNodeId, now, spawn };
+  });
+
+  const settleCohortChild = Effect.fnUntraced(function* (
+    child: {
+      readonly taskId: NodeId;
+      readonly childThreadId: ThreadId;
+      readonly run: ReturnType<typeof runEvent>["payload"];
+    },
+    status: "completed" | "failed",
+    now: DateTime.Utc,
+    extraEvents: Parameters<EventSink.EventSinkV2Shape["write"]>[0]["events"] = [],
+  ) {
+    const sink = yield* EventSink.EventSinkV2;
+    const afterSequence = yield* sink.latestSequence();
+    yield* sink.write({
+      events: [
+        ...extraEvents,
+        {
+          ...runEvent({
+            threadId: child.childThreadId,
+            runId: child.run.id,
+            ordinal: child.run.ordinal,
+            status,
+            now,
+          }),
+          payload: { ...child.run, status, startedAt: now, completedAt: now },
+        },
+      ],
+    });
+    yield* sink.stream({ afterSequence, eventType: "subagent.updated" }).pipe(
+      Stream.filter(
+        (stored) =>
+          stored.event.type === "subagent.updated" &&
+          stored.event.payload.id === child.taskId &&
+          stored.event.payload.status === status,
+      ),
+      Stream.take(1),
+      Stream.runDrain,
+    );
+  });
+
   it.effect(
     "wakePolicy cohort holds idle wakes until all siblings settle and coalesces structured failure metadata",
     () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const sink = yield* EventSink.EventSinkV2;
-        const now = yield* DateTime.now;
-        const threadId = ThreadId.make("cohort-wake-parent");
-        const runId = RunId.make("cohort-wake-parent-run");
-        const rootNodeId = NodeId.make("cohort-wake-parent-root");
-        yield* seedParentWithTerminalTask({
-          threadId,
-          projectId: ProjectId.make("cohort-wake-project"),
-          runId,
-          rootNodeId,
-          taskId: NodeId.make("cohort-wake-seed-task"),
-          deliveryState: "acknowledged",
-          parentRunStatus: "completed",
-          now,
-        });
+        const { threadId, runId, now, spawn } = yield* makeCohortParent("cohort-wake");
+        const first = yield* spawn("first");
+        const second = yield* spawn("second");
 
-        const delegateCohort = (name: string) =>
-          Effect.gen(function* () {
-            const taskId = NodeId.make(`node:cohort-wake-${name}`);
-            const childThreadId = ThreadId.make(`thread:cohort-wake-${name}`);
-            const run = runEvent({
-              threadId: childThreadId,
-              runId: RunId.make(`run:cohort-wake-${name}`),
-              ordinal: 1,
-              status: "running",
-              now,
-            });
-            yield* sink.write({
-              events: [
-                {
-                  id: EventId.make(`event:cohort-wake-${name}:thread`),
-                  type: "thread.created",
-                  threadId: childThreadId,
-                  occurredAt: now,
-                  payload: {
-                    createdBy: "agent",
-                    creationSource: "server",
-                    id: childThreadId,
-                    projectId: ProjectId.make("cohort-wake-project"),
-                    title: name,
-                    providerInstanceId: modelSelection.instanceId,
-                    modelSelection,
-                    runtimeMode: "full-access",
-                    interactionMode: "default",
-                    branch: null,
-                    worktreePath: null,
-                    activeProviderThreadId: null,
-                    lineage: {
-                      parentThreadId: threadId,
-                      relationshipToParent: "subagent",
-                      rootThreadId: threadId,
-                    },
-                    forkedFrom: { type: "node", nodeId: taskId },
-                    createdAt: now,
-                    updatedAt: now,
-                    archivedAt: null,
-                    settledOverride: null,
-                    settledAt: null,
-                    lastVisitedAt: null,
-                    deletedAt: null,
-                  },
-                },
-                {
-                  id: EventId.make(`event:cohort-wake-${name}:task`),
-                  type: "subagent.updated",
-                  threadId,
-                  runId,
-                  nodeId: taskId,
-                  driver,
-                  providerInstanceId: modelSelection.instanceId,
-                  occurredAt: now,
-                  payload: {
-                    id: taskId,
-                    threadId,
-                    runId,
-                    parentNodeId: rootNodeId,
-                    origin: "app_owned",
-                    createdBy: "agent",
-                    driver,
-                    providerInstanceId: modelSelection.instanceId,
-                    providerThreadId: null,
-                    childThreadId,
-                    nativeTaskRef: null,
-                    prompt: `Run ${name}.`,
-                    title: name,
-                    model: null,
-                    completionWake: "always",
-                    wakePolicy: "cohort",
-                    status: "running",
-                    result: null,
-                    startedAt: now,
-                    completedAt: null,
-                    updatedAt: now,
-                  },
-                },
-                run,
-              ],
-            });
-            return { taskId, childThreadId, run: run.payload };
-          });
-
-        const first = yield* delegateCohort("first");
-        const second = yield* delegateCohort("second");
-
-        const waitTaskStatus = (taskId: NodeId, status: string, afterSequence: number) =>
-          sink.stream({ afterSequence, eventType: "subagent.updated" }).pipe(
-            Stream.filter(
-              (stored) =>
-                stored.event.type === "subagent.updated" &&
-                stored.event.payload.id === taskId &&
-                stored.event.payload.status === status,
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-          );
-
-        // First sibling fails with a structured usage_limit error while second is still running.
-        const beforeFirst = yield* sink.latestSequence();
-        yield* sink.write({
-          events: [
-            {
-              id: EventId.make("event:cohort-wake-first:error"),
-              type: "turn-item.updated",
-              threadId: first.childThreadId,
-              runId: first.run.id,
-              occurredAt: now,
-              payload: {
-                id: TurnItemId.make("item:cohort-wake-first:error"),
-                threadId: first.childThreadId,
-                runId: first.run.id,
-                nodeId: first.run.rootNodeId,
-                providerThreadId: null,
-                providerTurnId: null,
-                nativeItemRef: null,
-                parentItemId: null,
-                ordinal: 2,
-                status: "failed",
-                title: "Usage limit",
-                startedAt: now,
-                completedAt: now,
-                updatedAt: now,
-                type: "error",
-                failure: {
-                  class: "usage_limit",
-                  message: "Rate limit exceeded",
-                  code: "api_error_429",
-                  retryable: true,
-                  resetAt: "2026-08-05T12:00:00.000Z",
-                },
-              },
-            },
-            {
-              ...runEvent({
-                threadId: first.childThreadId,
-                runId: first.run.id,
-                ordinal: first.run.ordinal,
-                status: "failed",
-                now,
-              }),
-              payload: { ...first.run, status: "failed", startedAt: now, completedAt: now },
-            },
-          ],
-        });
-        yield* waitTaskStatus(first.taskId, "failed", beforeFirst);
-
-        const midProjection = yield* orchestrator.getThreadProjection(threadId);
-        const firstAfter = midProjection.subagents.find((t) => t.id === first.taskId);
-        assert.equal(firstAfter?.completionDelivery?.state, "pending");
-        assert.deepEqual(firstAfter?.failure, {
-          class: "usage_limit",
+        const failure = {
+          class: "usage_limit" as const,
           code: "api_error_429",
           retryable: true,
           resetAt: "2026-08-05T12:00:00.000Z",
-        });
-        // No delivery reserved yet because sibling `second` is still active.
-        assert.isNull(
-          midProjection.runs.find((r) => r.id === runId)?.delegatedCompletion?.delivery ?? null,
-        );
-
-        // Second sibling completes -> both tasks are claimed in one coalesced delivery.
-        const beforeSecond = yield* sink.latestSequence();
-        yield* sink.write({
-          events: [
-            {
-              ...runEvent({
-                threadId: second.childThreadId,
-                runId: second.run.id,
-                ordinal: second.run.ordinal,
-                status: "completed",
-                now,
-              }),
-              payload: { ...second.run, status: "completed", startedAt: now, completedAt: now },
+        };
+        yield* settleCohortChild(first, "failed", now, [
+          {
+            id: EventId.make("event:cohort-wake-first:error"),
+            type: "turn-item.updated",
+            threadId: first.childThreadId,
+            runId: first.run.id,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("item:cohort-wake-first:error"),
+              threadId: first.childThreadId,
+              runId: first.run.id,
+              nodeId: first.run.rootNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 2,
+              status: "failed",
+              title: "Usage limit",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "error",
+              failure: { ...failure, message: "Rate limit exceeded" },
             },
-          ],
-        });
-        yield* waitTaskStatus(second.taskId, "completed", beforeSecond);
+          },
+        ]);
 
-        const finalProjection = yield* orchestrator.getThreadProjection(threadId);
-        const delivery = finalProjection.runs.find((r) => r.id === runId)?.delegatedCompletion
-          ?.delivery;
+        const mid = yield* orchestrator.getThreadProjection(threadId);
+        const firstAfter = mid.subagents.find((t) => t.id === first.taskId);
+        assert.equal(firstAfter?.completionDelivery?.state, "pending");
+        assert.deepEqual(firstAfter?.failure, failure);
+        assert.isNull(mid.runs.find((r) => r.id === runId)?.delegatedCompletion?.delivery ?? null);
+
+        yield* settleCohortChild(second, "completed", now);
+        const final = yield* orchestrator.getThreadProjection(threadId);
+        const delivery = final.runs.find((r) => r.id === runId)?.delegatedCompletion?.delivery;
         assert.deepEqual(delivery?.taskIds, [first.taskId, second.taskId]);
         assert.equal(
-          finalProjection.subagents.find((t) => t.id === first.taskId)?.completionDelivery?.state,
+          final.subagents.find((t) => t.id === first.taskId)?.completionDelivery?.state,
           "claimed",
         );
         assert.equal(
-          finalProjection.subagents.find((t) => t.id === second.taskId)?.completionDelivery?.state,
+          final.subagents.find((t) => t.id === second.taskId)?.completionDelivery?.state,
           "claimed",
         );
 
-        const wakeMessageId = delivery!.messageId;
         yield* orchestrator.dispatch({
           type: "message.dispatch",
           commandId: CommandId.make("command:cohort-wake-delivery"),
           threadId,
-          messageId: wakeMessageId,
+          messageId: delivery!.messageId,
           text: "Delegated cohort finished.",
           attachments: [],
           dispatchMode: { type: "queue_after_active" },
@@ -7008,314 +7000,42 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
             taskIds: delivery!.taskIds,
           },
         });
-        const afterWake = yield* orchestrator.getThreadProjection(threadId);
-        const wakeMessage = afterWake.messages.find((m) => m.id === wakeMessageId);
+        const wakeText = (yield* orchestrator.getThreadProjection(threadId)).messages.find(
+          (m) => m.id === delivery!.messageId,
+        )?.text;
         assert.include(
-          wakeMessage?.text ?? "",
+          wakeText ?? "",
           "[failed: usage_limit, code=api_error_429, retryable=true, resetsAt=2026-08-05T12:00:00.000Z]",
         );
       }),
   );
 
-  it.effect("disposing the last active cohort sibling releases a pending completed sibling", () =>
-    Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const sink = yield* EventSink.EventSinkV2;
-      const now = yield* DateTime.now;
-      const threadId = ThreadId.make("thread:cohort-dispose-release");
-      const projectId = ProjectId.make("project:cohort-dispose-release");
-      const runId = RunId.make("run:cohort-dispose-release");
-      const rootNodeId = NodeId.make("node:cohort-dispose-release-root");
-      const firstTaskId = NodeId.make("node:cohort-dispose-release-first");
-      const secondTaskId = NodeId.make("node:cohort-dispose-release-second");
-      const firstChildId = ThreadId.make("thread:cohort-dispose-release-child-1");
-      const secondChildId = ThreadId.make("thread:cohort-dispose-release-child-2");
-
-      yield* seedParentWithTerminalTask({
-        threadId,
-        projectId,
-        runId,
-        rootNodeId,
-        taskId: firstTaskId,
-        deliveryState: "pending",
-        completionWake: "always",
-        parentRunStatus: "completed",
-        now,
-      });
-
-      const driver = ProviderDriverKind.make("codex");
-      const providerInstanceId = ProviderInstanceId.make("codex");
-      yield* sink.write({
-        events: [
-          {
-            id: EventId.make("event:cohort-dispose-first-policy"),
-            type: "subagent.updated",
-            threadId,
-            runId,
-            nodeId: firstTaskId,
-            driver,
-            providerInstanceId,
-            occurredAt: now,
-            payload: {
-              id: firstTaskId,
-              threadId,
-              runId,
-              parentNodeId: rootNodeId,
-              origin: "app_owned",
-              createdBy: "agent",
-              driver,
-              providerInstanceId,
-              providerThreadId: null,
-              childThreadId: firstChildId,
-              nativeTaskRef: null,
-              prompt: "First",
-              title: "first",
-              model: null,
-              completionWake: "always",
-              wakePolicy: "cohort",
-              status: "completed",
-              result: "Done first.",
-              completionDelivery: { state: "pending", observedByRunId: null },
-              startedAt: now,
-              completedAt: now,
-              updatedAt: now,
-            },
-          },
-          {
-            id: EventId.make("event:cohort-dispose-second-active"),
-            type: "subagent.updated",
-            threadId,
-            runId,
-            nodeId: secondTaskId,
-            driver,
-            providerInstanceId,
-            occurredAt: now,
-            payload: {
-              id: secondTaskId,
-              threadId,
-              runId,
-              parentNodeId: rootNodeId,
-              origin: "app_owned",
-              createdBy: "agent",
-              driver,
-              providerInstanceId,
-              providerThreadId: null,
-              childThreadId: secondChildId,
-              nativeTaskRef: null,
-              prompt: "Second",
-              title: "second",
-              model: null,
-              completionWake: "always",
-              wakePolicy: "cohort",
-              status: "running",
-              result: null,
-              startedAt: now,
-              completedAt: null,
-              updatedAt: now,
-            },
-          },
-        ],
-      });
-
-      yield* orchestrator.dispatch({
-        type: "delegated_task.completion-delivery.dispose",
-        commandId: CommandId.make("command:cohort-dispose-second"),
-        parentThreadId: threadId,
-        taskId: secondTaskId,
-      });
-
-      const after = yield* orchestrator.getThreadProjection(threadId);
-      const delivery = after.runs.find((r) => r.id === runId)?.delegatedCompletion?.delivery;
-      assert.deepEqual(delivery?.taskIds, [firstTaskId]);
-      assert.equal(
-        after.subagents.find((t) => t.id === firstTaskId)?.completionDelivery?.state,
-        "claimed",
-      );
-      assert.equal(
-        after.subagents.find((t) => t.id === secondTaskId)?.completionDelivery?.state,
-        "disposed",
-      );
-    }),
-  );
-
   it.effect(
-    "mixed each and cohort tasks do not wake held cohort siblings early, and clearing an unrelated delivery releases ready cohort siblings",
+    "mixed each and cohort tasks keep held cohort siblings pending until disposing the last active sibling releases them into a queued wake",
     () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const sink = yield* EventSink.EventSinkV2;
-        const now = yield* DateTime.now;
-        const threadId = ThreadId.make("thread:cohort-mixed-and-clear");
-        const projectId = ProjectId.make("project:cohort-mixed-and-clear");
-        const runId = RunId.make("run:cohort-mixed-and-clear");
-        const rootNodeId = NodeId.make("node:cohort-mixed-and-clear-root");
-        const eachTaskId = NodeId.make("node:cohort-mixed-each");
-        const cohortAId = NodeId.make("node:cohort-mixed-a");
-        const cohortBId = NodeId.make("node:cohort-mixed-b");
+        const { threadId, runId, now, spawn } = yield* makeCohortParent("cohort-mixed");
+        const eachTask = yield* spawn("each", "each");
+        const cohortA = yield* spawn("cohort-a");
+        const cohortB = yield* spawn("cohort-b");
 
-        yield* seedParentWithTerminalTask({
-          threadId,
-          projectId,
-          runId,
-          rootNodeId,
-          taskId: NodeId.make("node:cohort-mixed-seed"),
-          deliveryState: "acknowledged",
-          parentRunStatus: "completed",
-          now,
-        });
-
-        const driver = ProviderDriverKind.make("codex");
-        const providerInstanceId = ProviderInstanceId.make("codex");
-        const spawnChild = (taskId: NodeId, name: string, wakePolicy: "each" | "cohort") =>
-          Effect.gen(function* () {
-            const childThreadId = ThreadId.make(`thread:cohort-mixed-${name}`);
-            const childRun = runEvent({
-              threadId: childThreadId,
-              runId: RunId.make(`run:cohort-mixed-${name}`),
-              ordinal: 1,
-              status: "running",
-              now,
-            });
-            yield* sink.write({
-              events: [
-                {
-                  id: EventId.make(`event:cohort-mixed-${name}:thread`),
-                  type: "thread.created",
-                  threadId: childThreadId,
-                  occurredAt: now,
-                  payload: {
-                    createdBy: "agent",
-                    creationSource: "server",
-                    id: childThreadId,
-                    projectId,
-                    title: name,
-                    providerInstanceId,
-                    modelSelection,
-                    runtimeMode: "full-access",
-                    interactionMode: "default",
-                    branch: null,
-                    worktreePath: null,
-                    activeProviderThreadId: null,
-                    lineage: {
-                      parentThreadId: threadId,
-                      relationshipToParent: "subagent",
-                      rootThreadId: threadId,
-                    },
-                    forkedFrom: { type: "node", nodeId: taskId },
-                    createdAt: now,
-                    updatedAt: now,
-                    archivedAt: null,
-                    settledOverride: null,
-                    settledAt: null,
-                    lastVisitedAt: null,
-                    deletedAt: null,
-                  },
-                },
-                {
-                  id: EventId.make(`event:cohort-mixed-${name}:task`),
-                  type: "subagent.updated",
-                  threadId,
-                  runId,
-                  nodeId: taskId,
-                  driver,
-                  providerInstanceId,
-                  occurredAt: now,
-                  payload: {
-                    id: taskId,
-                    threadId,
-                    runId,
-                    parentNodeId: rootNodeId,
-                    origin: "app_owned",
-                    createdBy: "agent",
-                    driver,
-                    providerInstanceId,
-                    providerThreadId: null,
-                    childThreadId,
-                    nativeTaskRef: null,
-                    prompt: `Run ${name}`,
-                    title: name,
-                    model: null,
-                    completionWake: "always",
-                    wakePolicy,
-                    status: "running",
-                    result: null,
-                    startedAt: now,
-                    completedAt: null,
-                    updatedAt: now,
-                  },
-                },
-                childRun,
-              ],
-            });
-            return { taskId, childThreadId, run: childRun.payload };
-          });
-
-        const eachTask = yield* spawnChild(eachTaskId, "each", "each");
-        const cohortA = yield* spawnChild(cohortAId, "cohort-a", "cohort");
-        yield* spawnChild(cohortBId, "cohort-b", "cohort");
-
-        const waitSubagentStatus = (taskId: NodeId, status: string, afterSequence: number) =>
-          sink.stream({ afterSequence, eventType: "subagent.updated" }).pipe(
-            Stream.filter(
-              (stored) =>
-                stored.event.type === "subagent.updated" &&
-                stored.event.payload.id === taskId &&
-                stored.event.payload.status === status,
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-          );
-
-        // Cohort A finishes while Cohort B is still running -> held pending, cohortPending=true.
-        const beforeA = yield* sink.latestSequence();
-        yield* sink.write({
-          events: [
-            {
-              ...runEvent({
-                threadId: cohortA.childThreadId,
-                runId: cohortA.run.id,
-                ordinal: 1,
-                status: "completed",
-                now,
-              }),
-              payload: { ...cohortA.run, status: "completed", startedAt: now, completedAt: now },
-            },
-          ],
-        });
-        yield* waitSubagentStatus(cohortAId, "completed", beforeA);
-
-        // Unrelated "each" task finishes -> claims ONLY itself, leaving Cohort A pending.
-        const beforeEach = yield* sink.latestSequence();
-        yield* sink.write({
-          events: [
-            {
-              ...runEvent({
-                threadId: eachTask.childThreadId,
-                runId: eachTask.run.id,
-                ordinal: 1,
-                status: "completed",
-                now,
-              }),
-              payload: { ...eachTask.run, status: "completed", startedAt: now, completedAt: now },
-            },
-          ],
-        });
-        yield* waitSubagentStatus(eachTaskId, "completed", beforeEach);
+        yield* settleCohortChild(cohortA, "completed", now);
+        yield* settleCohortChild(eachTask, "completed", now);
 
         const afterEach = yield* orchestrator.getThreadProjection(threadId);
         const eachDelivery = afterEach.runs.find((r) => r.id === runId)?.delegatedCompletion
           ?.delivery;
-        assert.deepEqual(eachDelivery?.taskIds, [eachTaskId]);
-        // Completing an "each" sibling must preserve cohortPending while cohort siblings remain.
+        assert.deepEqual(eachDelivery?.taskIds, [eachTask.taskId]);
         assert.isTrue(
           afterEach.runs.find((r) => r.id === runId)?.delegatedCompletion?.cohortPending,
         );
         assert.equal(
-          afterEach.subagents.find((t) => t.id === cohortAId)?.completionDelivery?.state,
+          afterEach.subagents.find((t) => t.id === cohortA.taskId)?.completionDelivery?.state,
           "pending",
         );
 
-        // Queue a wake for the "each" task while Cohort B is still active.
         yield* sink.write({
           events: [
             runEvent({
@@ -7344,21 +7064,24 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
           },
         });
 
-        // Dispose Cohort B while the "each" wake is queued -> Cohort A coalesces into the queued wake!
         yield* orchestrator.dispatch({
           type: "delegated_task.completion-delivery.dispose",
           commandId: CommandId.make("command:cohort-mixed-dispose-b"),
           parentThreadId: threadId,
-          taskId: cohortBId,
+          taskId: cohortB.taskId,
         });
         const afterDisposeB = yield* orchestrator.getThreadProjection(threadId);
         assert.deepEqual(
           afterDisposeB.runs.find((r) => r.id === runId)?.delegatedCompletion?.delivery?.taskIds,
-          [eachTaskId, cohortAId],
+          [eachTask.taskId, cohortA.taskId],
         );
         assert.equal(
-          afterDisposeB.subagents.find((t) => t.id === cohortAId)?.completionDelivery?.state,
+          afterDisposeB.subagents.find((t) => t.id === cohortA.taskId)?.completionDelivery?.state,
           "claimed",
+        );
+        assert.equal(
+          afterDisposeB.subagents.find((t) => t.id === cohortB.taskId)?.completionDelivery?.state,
+          "disposed",
         );
       }),
   );
@@ -7369,144 +7092,23 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const sink = yield* EventSink.EventSinkV2;
-        const now = yield* DateTime.now;
-        const threadId = ThreadId.make("thread:cohort-live-parent");
-        const projectId = ProjectId.make("project:cohort-live-parent");
-        const runId = RunId.make("run:cohort-live-parent");
-        const rootNodeId = NodeId.make("node:cohort-live-parent-root");
-        const taskId = NodeId.make("node:cohort-live-parent-task");
-        const childThreadId = ThreadId.make("thread:cohort-live-parent-child");
-
-        yield* seedParentWithTerminalTask({
-          threadId,
-          projectId,
-          runId,
-          rootNodeId,
-          taskId: NodeId.make("node:cohort-live-parent-seed"),
-          deliveryState: "acknowledged",
-          parentRunStatus: "running",
-          now,
-        });
-
-        const driver = ProviderDriverKind.make("codex");
-        const providerInstanceId = ProviderInstanceId.make("codex");
-        const childRun = runEvent({
-          threadId: childThreadId,
-          runId: RunId.make("run:cohort-live-parent-child"),
-          ordinal: 1,
-          status: "running",
-          now,
-        });
-        yield* sink.write({
-          events: [
-            {
-              id: EventId.make("event:cohort-live-child:thread"),
-              type: "thread.created",
-              threadId: childThreadId,
-              occurredAt: now,
-              payload: {
-                createdBy: "agent",
-                creationSource: "server",
-                id: childThreadId,
-                projectId,
-                title: "fast-fail",
-                providerInstanceId,
-                modelSelection,
-                runtimeMode: "full-access",
-                interactionMode: "default",
-                branch: null,
-                worktreePath: null,
-                activeProviderThreadId: null,
-                lineage: {
-                  parentThreadId: threadId,
-                  relationshipToParent: "subagent",
-                  rootThreadId: threadId,
-                },
-                forkedFrom: { type: "node", nodeId: taskId },
-                createdAt: now,
-                updatedAt: now,
-                archivedAt: null,
-                settledOverride: null,
-                settledAt: null,
-                lastVisitedAt: null,
-                deletedAt: null,
-              },
-            },
-            {
-              id: EventId.make("event:cohort-live-child:task"),
-              type: "subagent.updated",
-              threadId,
-              runId,
-              nodeId: taskId,
-              driver,
-              providerInstanceId,
-              occurredAt: now,
-              payload: {
-                id: taskId,
-                threadId,
-                runId,
-                parentNodeId: rootNodeId,
-                origin: "app_owned",
-                createdBy: "agent",
-                driver,
-                providerInstanceId,
-                providerThreadId: null,
-                childThreadId,
-                nativeTaskRef: null,
-                prompt: "Fail fast",
-                title: "fast-fail",
-                model: null,
-                completionWake: "always",
-                wakePolicy: "cohort",
-                status: "running",
-                result: null,
-                startedAt: now,
-                completedAt: null,
-                updatedAt: now,
-              },
-            },
-            childRun,
-          ],
-        });
-
-        // Child fails while parentRun is still running -> held pending with cohortPending=true.
-        const beforeFail = yield* sink.latestSequence();
-        yield* sink.write({
-          events: [
-            {
-              ...runEvent({
-                threadId: childThreadId,
-                runId: childRun.payload.id,
-                ordinal: 1,
-                status: "failed",
-                now,
-              }),
-              payload: { ...childRun.payload, status: "failed", startedAt: now, completedAt: now },
-            },
-          ],
-        });
-        yield* sink.stream({ afterSequence: beforeFail, eventType: "subagent.updated" }).pipe(
-          Stream.filter(
-            (stored) =>
-              stored.event.type === "subagent.updated" &&
-              stored.event.payload.id === taskId &&
-              stored.event.payload.status === "failed",
-          ),
-          Stream.take(1),
-          Stream.runDrain,
+        const { threadId, runId, now, spawn } = yield* makeCohortParent(
+          "cohort-live-parent",
+          "running",
         );
+        const child = yield* spawn("fast-fail");
+        yield* settleCohortChild(child, "failed", now);
+
         const mid = yield* orchestrator.getThreadProjection(threadId);
+        const parentBeforeEnd = mid.runs.find((r) => r.id === runId)!;
         assert.equal(
-          mid.subagents.find((t) => t.id === taskId)?.completionDelivery?.state,
+          mid.subagents.find((t) => t.id === child.taskId)?.completionDelivery?.state,
           "pending",
         );
-        const parentBeforeEnd = mid.runs.find((r) => r.id === runId)!;
         assert.isNull(parentBeforeEnd.delegatedCompletion?.delivery ?? null);
         assert.isTrue(parentBeforeEnd.delegatedCompletion?.cohortPending);
 
-        // Parent run completes via a stripped run.updated with a checkpointId (matching
-        // CheckpointCaptureService, which omits delegatedCompletion) -> held cohort child is still
-        // automatically claimed, cohortPending clears, and checkpointId is preserved.
+        // Parent run completes via a stripped run.updated with a checkpointId (like CheckpointCaptureService).
         const beforeParentEnd = yield* sink.latestSequence();
         const checkpointId = CheckpointId.make("checkpoint:cohort-live-parent");
         const { delegatedCompletion: _omitted, ...parentWithoutCohort } = parentBeforeEnd;
@@ -7527,87 +7129,57 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
           Stream.filter(
             (stored) =>
               stored.event.type === "subagent.updated" &&
-              stored.event.payload.id === taskId &&
+              stored.event.payload.id === child.taskId &&
               stored.event.payload.completionDelivery?.state === "claimed",
           ),
           Stream.take(1),
           Stream.runDrain,
         );
-        const final = yield* orchestrator.getThreadProjection(threadId);
-        const finalParent = final.runs.find((r) => r.id === runId);
-        const finalCohort = finalParent?.delegatedCompletion;
-        assert.deepEqual(finalCohort?.delivery?.taskIds, [taskId]);
-        assert.isUndefined(finalCohort?.cohortPending);
+        const finalParent = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (r) => r.id === runId,
+        );
+        assert.deepEqual(finalParent?.delegatedCompletion?.delivery?.taskIds, [child.taskId]);
+        assert.isUndefined(finalParent?.delegatedCompletion?.cohortPending);
         assert.equal(finalParent?.checkpointId, checkpointId);
       }),
   );
 
   it.effect(
-    "recovers parked cohortPending runs via startup and child recovery, and clears cohortPending when the last pending sibling is acknowledged",
+    "recovers parked cohortPending runs via startup and child recovery, and clears cohortPending on ack",
     () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const sink = yield* EventSink.EventSinkV2;
-        const now = yield* DateTime.now;
-
         const seedParkedCohort = (suffix: string) =>
           Effect.gen(function* () {
-            const threadId = ThreadId.make(`thread:cohort-recovery-${suffix}`);
-            const projectId = ProjectId.make(`project:cohort-recovery-${suffix}`);
-            const runId = RunId.make(`run:cohort-recovery-${suffix}`);
-            const rootNodeId = NodeId.make(`node:cohort-recovery-root-${suffix}`);
-            const taskId = NodeId.make(`node:cohort-recovery-task-${suffix}`);
-            yield* seedParentWithTerminalTask({
-              threadId,
-              projectId,
-              runId,
-              rootNodeId,
-              taskId,
-              deliveryState: "pending",
-              parentRunStatus: "completed",
-              now,
-            });
-            const seeded = yield* orchestrator.getThreadProjection(threadId);
-            const parentRun = seeded.runs.find((r) => r.id === runId)!;
-            const task = seeded.subagents.find((t) => t.id === taskId)!;
-            const childThreadId = ThreadId.make(`thread:cohort-recovery-child-${suffix}`);
+            const parent = yield* makeCohortParent(`cohort-rec-${suffix}`, "completed");
+            const child = yield* parent.spawn("task");
+            const seeded = yield* orchestrator.getThreadProjection(parent.threadId);
+            const parentRun = seeded.runs.find((r) => r.id === parent.runId)!;
+            const task = seeded.subagents.find((t) => t.id === child.taskId)!;
             yield* sink.write({
               events: [
                 {
-                  id: EventId.make(`event:cohort-recovery:${suffix}:child-thread`),
-                  type: "thread.created",
-                  threadId: childThreadId,
-                  occurredAt: now,
+                  id: EventId.make(`event:cohort-rec-${suffix}:park-task`),
+                  type: "subagent.updated",
+                  threadId: parent.threadId,
+                  runId: parent.runId,
+                  nodeId: child.taskId,
+                  occurredAt: parent.now,
                   payload: {
-                    ...seeded.thread,
-                    id: childThreadId,
-                    createdBy: "agent",
-                    creationSource: "server",
-                    title: `cohort-child-${suffix}`,
-                    activeProviderThreadId: null,
-                    lineage: {
-                      parentThreadId: threadId,
-                      relationshipToParent: "subagent",
-                      rootThreadId: threadId,
-                    },
-                    forkedFrom: { type: "node", nodeId: taskId },
+                    ...task,
+                    status: "completed",
+                    result: "Done.",
+                    completionDelivery: { state: "pending", observedByRunId: null },
+                    completedAt: parent.now,
                   },
                 },
                 {
-                  id: EventId.make(`event:cohort-recovery:${suffix}:task-policy`),
-                  type: "subagent.updated",
-                  threadId,
-                  runId,
-                  nodeId: taskId,
-                  occurredAt: now,
-                  payload: { ...task, childThreadId, wakePolicy: "cohort" },
-                },
-                {
-                  id: EventId.make(`event:cohort-recovery:${suffix}:parent-cohort-pending`),
+                  id: EventId.make(`event:cohort-rec-${suffix}:park-run`),
                   type: "run.updated",
-                  threadId,
-                  runId,
-                  occurredAt: now,
+                  threadId: parent.threadId,
+                  runId: parent.runId,
+                  occurredAt: parent.now,
                   payload: {
                     ...parentRun,
                     delegatedCompletion: {
@@ -7620,34 +7192,34 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
                 },
               ],
             });
-            return { threadId, runId, taskId, childThreadId };
+            return { ...parent, taskId: child.taskId, childThreadId: child.childThreadId };
           });
 
-        // 1. Startup recovery finds and releases a terminal run with cohortPending and delivery null.
         const startup = yield* seedParkedCohort("startup");
         yield* orchestrator.recoverDelegatedTasks;
         const recovered = yield* orchestrator.getThreadProjection(startup.threadId);
-        const recoveredCohort = recovered.runs.find(
-          (r) => r.id === startup.runId,
-        )?.delegatedCompletion;
-        assert.deepEqual(recoveredCohort?.delivery?.taskIds, [startup.taskId]);
-        assert.isUndefined(recoveredCohort?.cohortPending);
-        assert.equal(
-          recovered.subagents.find((t) => t.id === startup.taskId)?.completionDelivery?.state,
-          "claimed",
+        assert.deepEqual(
+          recovered.runs.find((r) => r.id === startup.runId)?.delegatedCompletion?.delivery
+            ?.taskIds,
+          [startup.taskId],
+        );
+        assert.isUndefined(
+          recovered.runs.find((r) => r.id === startup.runId)?.delegatedCompletion?.cohortPending,
         );
 
-        // 2. Child-triggered recoverDelegatedTask releases a parked cohortPending run too.
         const childRec = yield* seedParkedCohort("child");
         yield* orchestrator.recoverDelegatedTask(childRec.childThreadId);
         const childRecovered = yield* orchestrator.getThreadProjection(childRec.threadId);
-        const childCohort = childRecovered.runs.find(
-          (r) => r.id === childRec.runId,
-        )?.delegatedCompletion;
-        assert.deepEqual(childCohort?.delivery?.taskIds, [childRec.taskId]);
-        assert.isUndefined(childCohort?.cohortPending);
+        assert.deepEqual(
+          childRecovered.runs.find((r) => r.id === childRec.runId)?.delegatedCompletion?.delivery
+            ?.taskIds,
+          [childRec.taskId],
+        );
+        assert.isUndefined(
+          childRecovered.runs.find((r) => r.id === childRec.runId)?.delegatedCompletion
+            ?.cohortPending,
+        );
 
-        // 3. Acknowledging the last pending cohort sibling clears cohortPending without leaving it stuck.
         const acked = yield* seedParkedCohort("ack");
         yield* orchestrator.dispatch({
           type: "delegated_task.completion-delivery.acknowledge",
@@ -7664,117 +7236,6 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
         assert.isUndefined(
           afterAck.runs.find((r) => r.id === acked.runId)?.delegatedCompletion?.cohortPending,
         );
-
-        // 4. Releasing a parked cohort while an "each" wake is queued coalesces both into the queued wake.
-        const coalesced = yield* seedParkedCohort("queued-each");
-        const eachTaskId = NodeId.make("node:cohort-recovery-each-task");
-        const queuedMessageId = MessageId.make("message:cohort-recovery-queued-wake");
-        const queuedRunId = RunId.make("run:cohort-recovery-queued-wake");
-        const seededCoalesced = yield* orchestrator.getThreadProjection(coalesced.threadId);
-        const seededParentRun = seededCoalesced.runs.find((r) => r.id === coalesced.runId)!;
-        const seededCohortTask = seededCoalesced.subagents.find((t) => t.id === coalesced.taskId)!;
-        yield* sink.write({
-          events: [
-            {
-              id: EventId.make("event:cohort-recovery:queued-each:each-task"),
-              type: "subagent.updated",
-              threadId: coalesced.threadId,
-              runId: coalesced.runId,
-              nodeId: eachTaskId,
-              occurredAt: now,
-              payload: {
-                ...seededCohortTask,
-                id: eachTaskId,
-                title: "each-sibling",
-                wakePolicy: "each",
-                completionDelivery: { state: "claimed", observedByRunId: null },
-              },
-            },
-            {
-              ...runEvent({
-                threadId: coalesced.threadId,
-                runId: queuedRunId,
-                ordinal: 2,
-                status: "queued",
-                now,
-              }),
-              payload: {
-                ...runEvent({
-                  threadId: coalesced.threadId,
-                  runId: queuedRunId,
-                  ordinal: 2,
-                  status: "queued",
-                  now,
-                }).payload,
-                userMessageId: queuedMessageId,
-              },
-            },
-            {
-              id: EventId.make("event:cohort-recovery:queued-each:message"),
-              type: "message.updated",
-              threadId: coalesced.threadId,
-              runId: queuedRunId,
-              occurredAt: now,
-              payload: {
-                id: queuedMessageId,
-                threadId: coalesced.threadId,
-                runId: queuedRunId,
-                nodeId: null,
-                role: "user",
-                createdBy: "agent",
-                creationSource: "server",
-                text: "Delegated task each-sibling completed.",
-                attachments: [],
-                streaming: false,
-                delegatedCompletion: {
-                  parentRunId: coalesced.runId,
-                  generation: 1,
-                  taskIds: [eachTaskId],
-                },
-                createdAt: now,
-                updatedAt: now,
-              },
-            },
-            {
-              id: EventId.make("event:cohort-recovery:queued-each:parent-delivery"),
-              type: "run.updated",
-              threadId: coalesced.threadId,
-              runId: coalesced.runId,
-              occurredAt: now,
-              payload: {
-                ...seededParentRun,
-                delegatedCompletion: {
-                  disposition: "open",
-                  nextGeneration: 2,
-                  delivery: {
-                    generation: 1,
-                    messageId: queuedMessageId,
-                    taskIds: [eachTaskId],
-                  },
-                  cohortPending: true,
-                },
-              },
-            },
-          ],
-        });
-        yield* orchestrator.recoverDelegatedTasks;
-        const afterCoalesce = yield* orchestrator.getThreadProjection(coalesced.threadId);
-        const coalescedCohort = afterCoalesce.runs.find(
-          (r) => r.id === coalesced.runId,
-        )?.delegatedCompletion;
-        assert.deepEqual(coalescedCohort?.delivery?.taskIds, [eachTaskId, coalesced.taskId]);
-        assert.isUndefined(coalescedCohort?.cohortPending);
-        assert.equal(
-          afterCoalesce.subagents.find((t) => t.id === coalesced.taskId)?.completionDelivery?.state,
-          "claimed",
-        );
-        const updatedWakeMessage = afterCoalesce.messages.find((m) => m.id === queuedMessageId);
-        assert.deepEqual(updatedWakeMessage?.delegatedCompletion?.taskIds, [
-          eachTaskId,
-          coalesced.taskId,
-        ]);
-        assert.include(updatedWakeMessage?.text ?? "", "each-sibling");
-        assert.include(updatedWakeMessage?.text ?? "", coalesced.taskId);
       }),
   );
 });

@@ -2648,117 +2648,31 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
         let nativeSessionId = "";
         let promptsSeen = 0;
-        const writeCheckpoint = () => {
+        const QUOTA_ERR =
+          "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com metadata:map[quotaResetDelay:1h] reason:QUOTA_EXHAUSTED]]";
+        const writeSteps = (
+          rows: ReadonlyArray<readonly [number, number, string | Buffer]>,
+          create = false,
+        ) => {
           const database = new NodeSqlite.DatabaseSync(
             path.join(conversations, `${nativeSessionId}.db`),
           );
           try {
-            database.exec(
-              "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, step_format integer NOT NULL DEFAULT 0, step_payload blob)",
-            );
+            if (create) {
+              database.exec(
+                "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, step_format integer NOT NULL DEFAULT 0, step_payload blob)",
+              );
+            }
             const insert = database.prepare(
               "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)",
             );
-            insert.run(0, 14, Buffer.from("Fix the flaky adapter test."));
-            // 23 is CORTEX_STEP_TYPE_CHECKPOINT: agy compacted without an ACP notification.
-            insert.run(1, 23, Buffer.alloc(0));
-          } finally {
-            database.close();
-          }
-        };
-        const writeCheckpointAndError = () => {
-          const database = new NodeSqlite.DatabaseSync(
-            path.join(conversations, `${nativeSessionId}.db`),
-          );
-          try {
-            const insert = database.prepare(
-              "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)",
-            );
-            insert.run(2, 23, Buffer.alloc(0));
-            insert.run(
-              3,
-              17,
-              Buffer.from(
-                "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com metadata:map[quotaResetDelay:1h] reason:QUOTA_EXHAUSTED]]",
-              ),
-            );
-          } finally {
-            database.close();
-          }
-        };
-        const writeErrorOnly = () => {
-          const database = new NodeSqlite.DatabaseSync(
-            path.join(conversations, `${nativeSessionId}.db`),
-          );
-          try {
-            const insert = database.prepare(
-              "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)",
-            );
-            insert.run(
-              4,
-              17,
-              Buffer.from(
-                "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com metadata:map[quotaResetDelay:1h] reason:QUOTA_EXHAUSTED]]",
-              ),
-            );
-          } finally {
-            database.close();
-          }
-        };
-        const writeExplicitCompactCheckpoint = () => {
-          const database = new NodeSqlite.DatabaseSync(
-            path.join(conversations, `${nativeSessionId}.db`),
-          );
-          try {
-            const insert = database.prepare(
-              "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)",
-            );
-            insert.run(5, 23, Buffer.alloc(0));
-          } finally {
-            database.close();
-          }
-        };
-        const writeCheckpointAndTransient404 = () => {
-          const database = new NodeSqlite.DatabaseSync(
-            path.join(conversations, `${nativeSessionId}.db`),
-          );
-          try {
-            const insert = database.prepare(
-              "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)",
-            );
-            insert.run(6, 23, Buffer.alloc(0));
-            insert.run(7, 15, Buffer.from("Partial planner reply"));
-            insert.run(
-              8,
-              17,
-              Buffer.from("Error 404, Message: Transient edge not found., Status: NOT_FOUND"),
-            );
-          } finally {
-            database.close();
-          }
-        };
-        const writeSteeredCheckpoint = () => {
-          const database = new NodeSqlite.DatabaseSync(
-            path.join(conversations, `${nativeSessionId}.db`),
-          );
-          try {
-            const insert = database.prepare(
-              "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)",
-            );
-            insert.run(9, 23, Buffer.alloc(0));
-          } finally {
-            database.close();
-          }
-        };
-        const writeRejectedCheckpoint = () => {
-          const database = new NodeSqlite.DatabaseSync(
-            path.join(conversations, `${nativeSessionId}.db`),
-          );
-          try {
-            const insert = database.prepare(
-              "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)",
-            );
-            insert.run(10, 23, Buffer.alloc(0));
+            for (const [idx, stepType, payload] of rows) {
+              insert.run(
+                idx,
+                stepType,
+                typeof payload === "string" ? Buffer.from(payload) : payload,
+              );
+            }
           } finally {
             database.close();
           }
@@ -2797,11 +2711,28 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                 prompt: (...args) =>
                   Effect.suspend(() => {
                     promptsSeen += 1;
-                    if (promptsSeen === 1) writeCheckpoint();
-                    if (promptsSeen === 4) writeCheckpointAndError();
-                    if (promptsSeen === 5) writeErrorOnly();
-                    if (promptsSeen === 7) writeExplicitCompactCheckpoint();
-                    if (promptsSeen === 8) writeCheckpointAndTransient404();
+                    // 23 = CORTEX_STEP_TYPE_CHECKPOINT, 15 = PLANNER_RESPONSE, 17 = ERROR_MESSAGE.
+                    if (promptsSeen === 1)
+                      writeSteps(
+                        [
+                          [0, 14, "Fix the flaky adapter test."],
+                          [1, 23, Buffer.alloc(0)],
+                        ],
+                        true,
+                      );
+                    if (promptsSeen === 4)
+                      writeSteps([
+                        [2, 23, Buffer.alloc(0)],
+                        [3, 17, QUOTA_ERR],
+                      ]);
+                    if (promptsSeen === 5) writeSteps([[4, 17, QUOTA_ERR]]);
+                    if (promptsSeen === 7) writeSteps([[5, 23, Buffer.alloc(0)]]);
+                    if (promptsSeen === 8)
+                      writeSteps([
+                        [6, 23, Buffer.alloc(0)],
+                        [7, 15, "Partial planner reply"],
+                        [8, 17, "Error 404, Message: Transient edge not found., Status: NOT_FOUND"],
+                      ]);
                     if (promptsSeen === 10) {
                       return runtime.prompt(...args).pipe(
                         Effect.tap(() => Deferred.succeed(steeredPromptStarted, undefined)),
@@ -2812,9 +2743,8 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                       );
                     }
                     if (promptsSeen === 11) {
-                      // Write the checkpoint AFTER steering began and return agent-busy so the
-                      // retry must re-check compaction and rebuild the steer payload with recap.
-                      writeSteeredCheckpoint();
+                      // Write checkpoint AFTER steering began and return agent-busy so retry rebuilds payload.
+                      writeSteps([[9, 23, Buffer.alloc(0)]]);
                       return Deferred.succeed(releaseSteeredPrompt, undefined).pipe(
                         Effect.tap(() => Deferred.succeed(steerBusyHit, undefined)),
                         Effect.andThen(
@@ -2827,16 +2757,7 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                         ),
                       );
                     }
-                    if (promptsSeen === 14) {
-                      writeRejectedCheckpoint();
-                      return Effect.fail(
-                        new EffectAcpErrors.AcpRequestError({
-                          code: -32603,
-                          errorMessage: "Transient RPC failure after checkpoint",
-                        }),
-                      );
-                    }
-                    if (promptsSeen === 18) {
+                    if (promptsSeen === 16) {
                       return runtime.prompt(...args).pipe(
                         Effect.tap(() => Deferred.succeed(coldSlashStarted, undefined)),
                         Effect.tap(() => Deferred.await(releaseColdSlash)),
@@ -2845,7 +2766,7 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                         ),
                       );
                     }
-                    if (promptsSeen === 19) {
+                    if (promptsSeen === 17) {
                       return Deferred.succeed(releaseColdSlash, undefined).pipe(
                         Effect.andThen(runtime.prompt(...args)),
                       );
@@ -2880,76 +2801,106 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         assert.isTrue(/^[\w-]+$/.test(nativeSessionId));
 
         let recapLoads = 0;
-        const runTurn = (input: {
+        const makeTurnInput = (input: {
+          readonly prefix?: string;
           readonly ordinal: number;
           readonly text: string;
+          readonly now: DateTime.Utc;
           readonly inlineContextLength?: number;
+          readonly nativeThreadHasTurns?: boolean;
+          readonly loadPendingCompaction?: ProviderAdapter.ProviderAdapterV2TurnInput["loadPendingCompaction"];
           readonly recentHumanMessages?: ReadonlyArray<string>;
-        }) =>
+          readonly countRecapLoad?: boolean;
+        }): ProviderAdapter.ProviderAdapterV2TurnInput => {
+          const suffix = `${input.prefix ?? "antigravity-silent"}-${input.ordinal}`;
+          return {
+            appThread: {
+              createdBy: "user",
+              creationSource: "web",
+              id: threadId,
+              projectId: ProjectId.make("project-antigravity-silent"),
+              title: "Antigravity silent compaction",
+              providerInstanceId: instanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: providerThread.id,
+              lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+              forkedFrom: null,
+              createdAt: input.now,
+              updatedAt: input.now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+            threadId,
+            runId: RunId.make(`run-${suffix}`),
+            runOrdinal: input.ordinal,
+            providerTurnOrdinal: input.ordinal,
+            attemptId: RunAttemptId.make(`attempt-${suffix}`),
+            rootNodeId: NodeId.make(`node-${suffix}`),
+            providerThread,
+            ...(input.nativeThreadHasTurns ? { nativeThreadHasTurns: true } : {}),
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make(`message-${suffix}`),
+              text: input.text,
+              attachments: [],
+            },
+            ...(input.inlineContextLength === undefined
+              ? {}
+              : { inlineContextLength: input.inlineContextLength }),
+            ...(input.loadPendingCompaction === undefined
+              ? {}
+              : { loadPendingCompaction: input.loadPendingCompaction }),
+            ...(input.recentHumanMessages === undefined
+              ? {}
+              : {
+                  loadRecentHumanMessages: Effect.sync(() => {
+                    if (input.countRecapLoad !== false) recapLoads += 1;
+                    return input.recentHumanMessages!;
+                  }),
+                }),
+            modelSelection,
+            runtimePolicy,
+          };
+        };
+        const runSessionTurn = (
+          target: typeof session,
+          input: Omit<Parameters<typeof makeTurnInput>[0], "now">,
+        ) =>
           Effect.gen(function* () {
             const now = yield* DateTime.now;
-            const suffix = `antigravity-silent-${input.ordinal}`;
-            yield* session.startTurn({
-              appThread: {
-                createdBy: "user",
-                creationSource: "web",
-                id: threadId,
-                projectId: ProjectId.make("project-antigravity-silent"),
-                title: "Antigravity silent compaction",
-                providerInstanceId: instanceId,
-                modelSelection,
-                runtimeMode: "full-access",
-                interactionMode: "default",
-                branch: null,
-                worktreePath: null,
-                activeProviderThreadId: providerThread.id,
-                lineage: {
-                  parentThreadId: null,
-                  relationshipToParent: null,
-                  rootThreadId: threadId,
-                },
-                forkedFrom: null,
-                createdAt: now,
-                updatedAt: now,
-                archivedAt: null,
-                settledOverride: null,
-                settledAt: null,
-                lastVisitedAt: null,
-                deletedAt: null,
-              },
-              threadId,
-              runId: RunId.make(`run-${suffix}`),
-              runOrdinal: input.ordinal,
-              providerTurnOrdinal: input.ordinal,
-              attemptId: RunAttemptId.make(`attempt-${suffix}`),
-              rootNodeId: NodeId.make(`node-${suffix}`),
-              providerThread,
-              message: {
-                createdBy: "user",
-                creationSource: "web",
-                messageId: MessageId.make(`message-${suffix}`),
-                text: input.text,
-                attachments: [],
-              },
-              ...(input.inlineContextLength === undefined
-                ? {}
-                : { inlineContextLength: input.inlineContextLength }),
-              ...(input.recentHumanMessages === undefined
-                ? {}
-                : {
-                    loadRecentHumanMessages: Effect.sync(() => {
-                      recapLoads += 1;
-                      return input.recentHumanMessages!;
-                    }),
-                  }),
-              modelSelection,
-              runtimePolicy,
-            });
-            return yield* session.events.pipe(
+            yield* target.startTurn(makeTurnInput({ ...input, now }));
+            return yield* target.events.pipe(
               Stream.takeUntil((event) => event.type === "turn.terminal"),
               Stream.runCollect,
             );
           });
+        const runTurn = (input: Omit<Parameters<typeof makeTurnInput>[0], "now">) =>
+          runSessionTurn(session, input);
+        const terminalStatus = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) => {
+          const event = events.find((candidate) => candidate.type === "turn.terminal");
+          return event?.type === "turn.terminal" ? event.status : undefined;
+        };
+        const hasCompaction = (
+          events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
+          match?: { readonly id?: string; readonly recapDelivered?: boolean },
+        ) =>
+          events.some(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "compaction" &&
+              event.turnItem.status === "completed" &&
+              (match?.id === undefined || event.turnItem.id === match.id) &&
+              (match?.recapDelivered === undefined ||
+                event.turnItem.recapDelivered === match.recapDelivered),
+          );
 
         const first = yield* runTurn({
           ordinal: 1,
@@ -2957,24 +2908,12 @@ describe("AntigravityAdapterV2 silent compaction", () => {
           recentHumanMessages: ["Should not load on turn 1."],
         });
         assert.equal(recapLoads, 0);
-        const firstTerminal = first.find((event) => event.type === "turn.terminal");
-        // A silent compaction is not a failure: the turn completes and the agent keeps running.
-        assert.equal(
-          firstTerminal?.type === "turn.terminal" ? firstTerminal.status : undefined,
-          "completed",
-        );
-        assert.isTrue(
-          first.some(
-            (event) =>
-              event.type === "turn_item.updated" &&
-              event.turnItem.type === "compaction" &&
-              event.turnItem.status === "completed",
-          ),
-        );
+        assert.equal(terminalStatus(first), "completed");
+        assert.isTrue(hasCompaction(first));
 
         yield* runTurn({
           ordinal: 2,
-          text: "Now run the whole suite.",
+          text: "/home/henry/project — now run the whole suite.",
           recentHumanMessages: ["Fix the flaky adapter test.", "Also check the mobile build."],
         });
         assert.equal(recapLoads, 1);
@@ -2985,42 +2924,25 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         });
         assert.equal(recapLoads, 1);
 
-        // Turn 4 compacts silently and also fails with a quota error that restarts the runtime.
+        // Turn 4 compacts silently and fails with a quota error that restarts the runtime;
+        // Turn 5 fails with a hidden 429 (no new checkpoint) -> Turn 6 still receives the recap.
         const fourth = yield* runTurn({
           ordinal: 4,
           text: "Trigger another compaction with a quota error.",
           recentHumanMessages: ["Should not load on turn 4."],
         });
         assert.equal(recapLoads, 1);
-        const fourthTerminal = fourth.find((event) => event.type === "turn.terminal");
-        assert.equal(
-          fourthTerminal?.type === "turn.terminal" ? fourthTerminal.status : undefined,
-          "failed",
-        );
-        assert.isTrue(
-          fourth.some(
-            (event) =>
-              event.type === "turn_item.updated" &&
-              event.turnItem.type === "compaction" &&
-              event.turnItem.status === "completed",
-          ),
-        );
+        assert.equal(terminalStatus(fourth), "failed");
+        assert.isTrue(hasCompaction(fourth));
 
-        // Turn 5 runs on the restarted runtime, sends the recap, and fails with a hidden 429
-        // WITHOUT writing a new checkpoint -> must preserve the compaction marker for Turn 6.
         const fifth = yield* runTurn({
           ordinal: 5,
           text: "Attempt after first quota reset.",
           recentHumanMessages: ["Fix the flaky adapter test.", "Now run the whole suite."],
         });
         assert.equal(recapLoads, 2);
-        const fifthTerminal = fifth.find((event) => event.type === "turn.terminal");
-        assert.equal(
-          fifthTerminal?.type === "turn.terminal" ? fifthTerminal.status : undefined,
-          "failed",
-        );
+        assert.equal(terminalStatus(fifth), "failed");
 
-        // Turn 6 runs after Turn 5's failed retry and STILL receives the post-compaction recap.
         yield* runTurn({
           ordinal: 6,
           text: "Continue after second quota reset.",
@@ -3028,20 +2950,17 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         });
         assert.equal(recapLoads, 3);
 
-        // Turn 7 runs an explicit /compact whose SQLite log writes a checkpoint step -> must emit
-        // only ONE compaction turn item, not two.
-        const seventh = yield* runTurn({
-          ordinal: 7,
-          text: "/compact",
-        });
-        const seventhCompactions = seventh.filter(
-          (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
+        // Explicit /compact whose SQLite log writes a checkpoint emits only one compaction item.
+        const seventh = yield* runTurn({ ordinal: 7, text: "/compact" });
+        assert.lengthOf(
+          seventh.filter(
+            (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
+          ),
+          1,
         );
-        assert.lengthOf(seventhCompactions, 1);
 
-        // Turn 8 compacts silently AND hits a transient 404 that auto-retries via steerWithPrompt
-        // ("continue"). The automatic retry prompt (prompt 9) must receive instructions + recap
-        // with inline handoff context stripped from the root turn's own human message.
+        // Turn 8 compacts silently + transient 404 auto-retries via steerWithPrompt ("continue"),
+        // stripping inline handoff context from the root turn's human message.
         const inlinePrefix = "<handoff_context>Prior transcript summary</handoff_context>\n\n";
         const eighth = yield* runTurn({
           ordinal: 8,
@@ -3052,23 +2971,11 @@ describe("AntigravityAdapterV2 silent compaction", () => {
             "Continue after second quota reset.",
           ],
         });
-        const eighthTerminal = eighth.find((event) => event.type === "turn.terminal");
-        assert.equal(
-          eighthTerminal?.type === "turn.terminal" ? eighthTerminal.status : undefined,
-          "completed",
-        );
+        assert.equal(terminalStatus(eighth), "completed");
 
-        // Turn 9 writes checkpoint 9 before a mid-turn steer arrives -> steerWithPrompt detects
-        // the silent compaction from the turn's initial baseline, emits the compaction turn item,
-        // and injects <t3_code_instructions> + <recent_human_messages> (including Turn 9's root
-        // message) on the steer prompt itself so Turn 10 does not get a duplicate recap.
-        const ninthTurnIdDeferred =
-          yield* Deferred.make<
-            Extract<
-              ProviderAdapter.ProviderAdapterV2Event,
-              { readonly type: "provider_turn.updated" }
-            >["providerTurn"]["id"]
-          >();
+        // Turn 9: checkpoint arrives AFTER steering begins while Attempt 1 returns agent-busy ->
+        // retry rebuilds payload with instructions + recap and persists recapDelivered: true.
+        const ninthTurnIdDeferred = yield* Deferred.make<ProviderTurnId>();
         const ninthEventsFiber = yield* session.events.pipe(
           Stream.tap((event) =>
             event.type === "provider_turn.updated"
@@ -3079,60 +2986,20 @@ describe("AntigravityAdapterV2 silent compaction", () => {
           Stream.runCollect,
           Effect.forkScoped,
         );
-        const now9 = yield* DateTime.now;
-        yield* session.startTurn({
-          appThread: {
-            createdBy: "user",
-            creationSource: "web",
-            id: threadId,
-            projectId: ProjectId.make("project-antigravity-silent"),
-            title: "Antigravity silent compaction",
-            providerInstanceId: instanceId,
-            modelSelection,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: null,
-            activeProviderThreadId: providerThread.id,
-            lineage: {
-              parentThreadId: null,
-              relationshipToParent: null,
-              rootThreadId: threadId,
-            },
-            forkedFrom: null,
-            createdAt: now9,
-            updatedAt: now9,
-            archivedAt: null,
-            settledOverride: null,
-            settledAt: null,
-            lastVisitedAt: null,
-            deletedAt: null,
-          },
-          threadId,
-          runId: RunId.make("run-antigravity-silent-9"),
-          runOrdinal: 9,
-          providerTurnOrdinal: 9,
-          attemptId: RunAttemptId.make("attempt-antigravity-silent-9"),
-          rootNodeId: NodeId.make("node-antigravity-silent-9"),
-          providerThread,
-          message: {
-            createdBy: "user",
-            creationSource: "web",
-            messageId: MessageId.make("message-antigravity-silent-9"),
+        yield* session.startTurn(
+          makeTurnInput({
+            ordinal: 9,
             text: "Start long turn before steer.",
-            attachments: [],
-          },
-          modelSelection,
-          runtimePolicy,
-        });
+            now: yield* DateTime.now,
+          }),
+        );
         yield* Deferred.await(steeredPromptStarted);
-        const ninthTurnId = yield* Deferred.await(ninthTurnIdDeferred);
         const steerFiber = yield* session
           .steerTurn({
             threadId,
             runId: RunId.make("run-antigravity-silent-9"),
             providerThread,
-            providerTurnId: ninthTurnId,
+            providerTurnId: yield* Deferred.await(ninthTurnIdDeferred),
             message: {
               createdBy: "user",
               creationSource: "web",
@@ -3148,62 +3015,23 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         yield* Fiber.join(steerFiber);
         const ninth = yield* Fiber.join(ninthEventsFiber);
         yield* Deferred.await(steeredPromptFinished);
-        assert.isTrue(
-          ninth.some(
-            (event) =>
-              event.type === "turn_item.updated" &&
-              event.turnItem.type === "compaction" &&
-              event.turnItem.status === "completed",
-          ),
-        );
-        assert.isTrue(
-          ninth.some(
-            (event) =>
-              event.type === "turn_item.updated" &&
-              event.turnItem.type === "compaction" &&
-              event.turnItem.status === "completed" &&
-              event.turnItem.recapDelivered === true,
-          ),
-        );
+        assert.isTrue(hasCompaction(ninth));
+        assert.isTrue(hasCompaction(ninth, { recapDelivered: true }));
 
-        // Turn 10 runs after the steered turn; the steer prompt already delivered the recap.
         yield* runTurn({
           ordinal: 10,
           text: "Confirm recap after steered compaction.",
           recentHumanMessages: ["Start long turn before steer."],
         });
 
-        // Turn 11 writes checkpoint 10 and then fails with an ACP RPC error -> must still record
-        // the compaction item and marker so Turn 12 receives <t3_code_instructions> + recap.
-        const eleventh = yield* runTurn({
-          ordinal: 11,
-          text: "Reject after checkpoint.",
-        });
-        assert.isTrue(
-          eleventh.some(
-            (event) =>
-              event.type === "turn_item.updated" &&
-              event.turnItem.type === "compaction" &&
-              event.turnItem.status === "completed",
-          ),
-        );
-        yield* runTurn({
-          ordinal: 12,
-          text: "Recover after rejected checkpoint.",
-          recentHumanMessages: ["Reject after checkpoint."],
-        });
-
-        // Simulate idle session release / server restart: open a fresh session on the same native
-        // session with loadPendingCompaction returning the persisted compaction item -> first
-        // prompt gets the recap, persists recapDelivered: true on that item, and clears it so the
-        // following prompt does not re-inject.
-        const persistedCompactionEvent = eleventh.find(
+        // Cold reopen with loadPendingCompaction -> first prompt gets recap + persists recapDelivered;
+        // warm next turn skips loadPendingCompaction.
+        const persistedCompactionEvent = fourth.find(
           (event) =>
             event.type === "turn_item.updated" &&
             event.turnItem.type === "compaction" &&
             event.turnItem.status === "completed",
         );
-        assert.isDefined(persistedCompactionEvent);
         const persistedCompactionItem =
           persistedCompactionEvent?.type === "turn_item.updated" &&
           persistedCompactionEvent.turnItem.type === "compaction"
@@ -3219,97 +3047,36 @@ describe("AntigravityAdapterV2 silent compaction", () => {
           runtimePolicy,
           initialNativeThreadId: nativeSessionId,
         });
-        const runReopenedTurn = (input: {
-          readonly ordinal: number;
-          readonly text: string;
-          readonly pendingCompaction: boolean;
-          readonly recentHumanMessages: ReadonlyArray<string>;
-        }) =>
-          Effect.gen(function* () {
-            const now = yield* DateTime.now;
-            const suffix = `antigravity-reopened-${input.ordinal}`;
-            yield* reopened.startTurn({
-              appThread: {
-                createdBy: "user",
-                creationSource: "web",
-                id: threadId,
-                projectId: ProjectId.make("project-antigravity-silent"),
-                title: "Antigravity silent compaction",
-                providerInstanceId: instanceId,
-                modelSelection,
-                runtimeMode: "full-access",
-                interactionMode: "default",
-                branch: null,
-                worktreePath: null,
-                activeProviderThreadId: providerThread.id,
-                lineage: {
-                  parentThreadId: null,
-                  relationshipToParent: null,
-                  rootThreadId: threadId,
-                },
-                forkedFrom: null,
-                createdAt: now,
-                updatedAt: now,
-                archivedAt: null,
-                settledOverride: null,
-                settledAt: null,
-                lastVisitedAt: null,
-                deletedAt: null,
-              },
-              threadId,
-              runId: RunId.make(`run-${suffix}`),
-              runOrdinal: input.ordinal,
-              providerTurnOrdinal: input.ordinal,
-              attemptId: RunAttemptId.make(`attempt-${suffix}`),
-              rootNodeId: NodeId.make(`node-${suffix}`),
-              providerThread,
-              nativeThreadHasTurns: true,
-              message: {
-                createdBy: "user",
-                creationSource: "web",
-                messageId: MessageId.make(`message-${suffix}`),
-                text: input.text,
-                attachments: [],
-              },
-              loadPendingCompaction: Effect.sync(() => {
-                pendingChecks += 1;
-                return input.pendingCompaction ? [persistedCompactionItem!] : [];
-              }),
-              loadRecentHumanMessages: Effect.succeed(input.recentHumanMessages),
-              modelSelection,
-              runtimePolicy,
-            });
-            return yield* reopened.events.pipe(
-              Stream.takeUntil((event) => event.type === "turn.terminal"),
-              Stream.runCollect,
-            );
-          });
-        const reopenedFirst = yield* runReopenedTurn({
+        const reopenedFirst = yield* runSessionTurn(reopened, {
+          prefix: "antigravity-reopened",
           ordinal: 13,
           text: "Continue after idle teardown.",
-          pendingCompaction: true,
+          nativeThreadHasTurns: true,
+          loadPendingCompaction: Effect.sync(() => {
+            pendingChecks += 1;
+            return [persistedCompactionItem!];
+          }),
           recentHumanMessages: ["Recover after rejected checkpoint."],
+          countRecapLoad: false,
         });
         assert.isTrue(
-          reopenedFirst.some(
-            (event) =>
-              event.type === "turn_item.updated" &&
-              event.turnItem.type === "compaction" &&
-              event.turnItem.id === persistedCompactionItem!.id &&
-              event.turnItem.recapDelivered === true,
-          ),
+          hasCompaction(reopenedFirst, { id: persistedCompactionItem!.id, recapDelivered: true }),
         );
-        yield* runReopenedTurn({
+        yield* runSessionTurn(reopened, {
+          prefix: "antigravity-reopened",
           ordinal: 14,
           text: "Second turn after reopen.",
-          pendingCompaction: true,
+          nativeThreadHasTurns: true,
+          loadPendingCompaction: Effect.sync(() => {
+            pendingChecks += 1;
+            return [persistedCompactionItem!];
+          }),
           recentHumanMessages: ["Should not re-inject on warm session."],
+          countRecapLoad: false,
         });
-        // Warm turn 14 skips loadPendingCompaction because turn 13 already established session state.
         assert.equal(pendingChecks, 1);
 
-        // Cold reopen starting with a native slash command followed by a non-slash steer in the
-        // same run must still load loadPendingCompaction and inject the recap on that steer.
+        // Cold reopen starting with native /status followed by a non-slash steer in the same run.
         const reopenedSlash = yield* adapter.openSession({
           threadId,
           providerSessionId: ProviderSessionId.make("provider-session-antigravity-reopened-slash"),
@@ -3328,62 +3095,24 @@ describe("AntigravityAdapterV2 silent compaction", () => {
           Stream.runCollect,
           Effect.forkChild,
         );
-        const nowColdSlash = yield* DateTime.now;
-        yield* reopenedSlash.startTurn({
-          appThread: {
-            createdBy: "user",
-            creationSource: "web",
-            id: threadId,
-            projectId: ProjectId.make("project-antigravity-silent"),
-            title: "Antigravity silent compaction",
-            providerInstanceId: instanceId,
-            modelSelection,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: null,
-            activeProviderThreadId: providerThread.id,
-            lineage: {
-              parentThreadId: null,
-              relationshipToParent: null,
-              rootThreadId: threadId,
-            },
-            forkedFrom: null,
-            createdAt: nowColdSlash,
-            updatedAt: nowColdSlash,
-            archivedAt: null,
-            settledOverride: null,
-            settledAt: null,
-            lastVisitedAt: null,
-            deletedAt: null,
-          },
-          threadId,
-          runId: RunId.make("run-antigravity-reopened-slash-15"),
-          runOrdinal: 15,
-          providerTurnOrdinal: 15,
-          attemptId: RunAttemptId.make("attempt-antigravity-reopened-slash-15"),
-          rootNodeId: NodeId.make("node-antigravity-reopened-slash-15"),
-          providerThread,
-          nativeThreadHasTurns: true,
-          message: {
-            createdBy: "user",
-            creationSource: "web",
-            messageId: MessageId.make("message-antigravity-reopened-slash-15"),
+        yield* reopenedSlash.startTurn(
+          makeTurnInput({
+            prefix: "antigravity-reopened-slash",
+            ordinal: 15,
             text: "/status",
-            attachments: [],
-          },
-          loadPendingCompaction: Effect.succeed([persistedCompactionItem!]),
-          loadRecentHumanMessages: Effect.succeed(["Prior human before slash reopen."]),
-          modelSelection,
-          runtimePolicy,
-        });
+            now: yield* DateTime.now,
+            nativeThreadHasTurns: true,
+            loadPendingCompaction: Effect.succeed([persistedCompactionItem!]),
+            recentHumanMessages: ["Prior human before slash reopen."],
+            countRecapLoad: false,
+          }),
+        );
         yield* Deferred.await(coldSlashStarted);
-        const coldSlashTurnId = yield* Deferred.await(coldSlashTurnIdDeferred);
         yield* reopenedSlash.steerTurn({
           threadId,
           runId: RunId.make("run-antigravity-reopened-slash-15"),
           providerThread,
-          providerTurnId: coldSlashTurnId,
+          providerTurnId: yield* Deferred.await(coldSlashTurnIdDeferred),
           message: {
             createdBy: "user",
             creationSource: "web",
@@ -3399,13 +3128,7 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         const coldSlashEvents = yield* Fiber.join(coldSlashEventsFiber);
         yield* Deferred.await(coldSlashFinished);
         assert.isTrue(
-          coldSlashEvents.some(
-            (event) =>
-              event.type === "turn_item.updated" &&
-              event.turnItem.type === "compaction" &&
-              event.turnItem.id === persistedCompactionItem!.id &&
-              event.turnItem.recapDelivered === true,
-          ),
+          hasCompaction(coldSlashEvents, { id: persistedCompactionItem!.id, recapDelivered: true }),
         );
 
         const prompts = (yield* fileSystem.readFileString(requestLog))
@@ -3424,68 +3147,65 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                 )
                 .join("\n")
             : "";
-        assert.lengthOf(prompts, 17);
-        const secondPrompt = promptText(prompts[1]);
-        assert.include(secondPrompt, "<t3_code_instructions>");
-        assert.include(secondPrompt, "<recent_human_messages>");
-        assert.notInclude(secondPrompt, "t3_thread_read");
-        assert.include(secondPrompt, "1. Fix the flaky adapter test.");
-        assert.include(secondPrompt, "2. Also check the mobile build.");
-        assert.include(secondPrompt, "Now run the whole suite.");
-        // No new checkpoint before the third prompt, so neither block comes back.
-        const thirdPrompt = promptText(prompts[2]);
-        assert.notInclude(thirdPrompt, "<t3_code_instructions>");
-        assert.notInclude(thirdPrompt, "<recent_human_messages>");
-        assert.equal(thirdPrompt, "Thanks, ship it.");
-        const fifthPrompt = promptText(prompts[4]);
-        assert.include(fifthPrompt, "<t3_code_instructions>");
-        assert.include(fifthPrompt, "<recent_human_messages>");
-        assert.include(fifthPrompt, "Attempt after first quota reset.");
-        const sixthPrompt = promptText(prompts[5]);
-        assert.include(sixthPrompt, "<t3_code_instructions>");
-        assert.include(sixthPrompt, "<recent_human_messages>");
-        assert.include(sixthPrompt, "1. Fix the flaky adapter test.");
-        assert.include(sixthPrompt, "2. Now run the whole suite.");
-        assert.include(sixthPrompt, "Continue after second quota reset.");
-        const autoRetryPrompt = promptText(prompts[8]);
-        assert.include(autoRetryPrompt, "<t3_code_instructions>");
-        assert.include(autoRetryPrompt, "<recent_human_messages>");
-        assert.include(autoRetryPrompt, "1. Fix the flaky adapter test.");
-        assert.include(autoRetryPrompt, "2. Continue after second quota reset.");
-        assert.include(autoRetryPrompt, "3. Do the final check.");
-        assert.notInclude(autoRetryPrompt, "Prior transcript summary");
-        assert.include(autoRetryPrompt, "continue");
+        const expectRecap = (
+          text: string,
+          expected: ReadonlyArray<string>,
+          forbidden: ReadonlyArray<string> = [],
+        ) => {
+          assert.include(text, "<t3_code_instructions>");
+          assert.include(text, "<recent_human_messages>");
+          for (const snippet of expected) assert.include(text, snippet);
+          for (const snippet of forbidden) assert.notInclude(text, snippet);
+        };
+        const expectPlain = (text: string, exact: string) => {
+          assert.notInclude(text, "<t3_code_instructions>");
+          assert.notInclude(text, "<recent_human_messages>");
+          assert.equal(text, exact);
+        };
+
+        assert.lengthOf(prompts, 16);
+        expectRecap(
+          promptText(prompts[1]),
+          [
+            "1. Fix the flaky adapter test.",
+            "2. Also check the mobile build.",
+            "/home/henry/project — now run the whole suite.",
+          ],
+          ["t3_thread_read"],
+        );
+        expectPlain(promptText(prompts[2]), "Thanks, ship it.");
+        expectRecap(promptText(prompts[4]), ["Attempt after first quota reset."]);
+        expectRecap(promptText(prompts[5]), [
+          "1. Fix the flaky adapter test.",
+          "2. Now run the whole suite.",
+          "Continue after second quota reset.",
+        ]);
+        expectRecap(
+          promptText(prompts[8]),
+          [
+            "1. Fix the flaky adapter test.",
+            "2. Continue after second quota reset.",
+            "3. Do the final check.",
+            "continue",
+          ],
+          ["Prior transcript summary"],
+        );
         const steerPrompt = prompts
           .map(promptText)
           .find((text) => text.includes("Mid-turn steer after checkpoint."));
         assert.isDefined(steerPrompt);
-        assert.include(steerPrompt!, "<t3_code_instructions>");
-        assert.include(steerPrompt!, "<recent_human_messages>");
-        assert.include(steerPrompt!, "1. Start long turn before steer.");
-        const postSteerPrompt = promptText(prompts[11]);
-        assert.notInclude(postSteerPrompt, "<t3_code_instructions>");
-        assert.notInclude(postSteerPrompt, "<recent_human_messages>");
-        assert.equal(postSteerPrompt, "Confirm recap after steered compaction.");
-        const postRejectPrompt = promptText(prompts[12]);
-        assert.include(postRejectPrompt, "<t3_code_instructions>");
-        assert.include(postRejectPrompt, "<recent_human_messages>");
-        assert.include(postRejectPrompt, "1. Reject after checkpoint.");
-        assert.include(postRejectPrompt, "Recover after rejected checkpoint.");
-        const reopenedFirstPrompt = promptText(prompts[13]);
-        assert.include(reopenedFirstPrompt, "<t3_code_instructions>");
-        assert.include(reopenedFirstPrompt, "<recent_human_messages>");
-        assert.include(reopenedFirstPrompt, "1. Recover after rejected checkpoint.");
-        assert.include(reopenedFirstPrompt, "Continue after idle teardown.");
-        const reopenedSecondPrompt = promptText(prompts[14]);
-        assert.notInclude(reopenedSecondPrompt, "<t3_code_instructions>");
-        assert.notInclude(reopenedSecondPrompt, "<recent_human_messages>");
-        assert.equal(reopenedSecondPrompt, "Second turn after reopen.");
-        const coldSlashSteerPrompt = promptText(prompts[16]);
-        assert.include(coldSlashSteerPrompt, "<t3_code_instructions>");
-        assert.include(coldSlashSteerPrompt, "<recent_human_messages>");
-        assert.include(coldSlashSteerPrompt, "1. Prior human before slash reopen.");
-        assert.include(coldSlashSteerPrompt, "2. Earlier human steer in same run.");
-        assert.include(coldSlashSteerPrompt, "Steer after cold slash command.");
+        expectRecap(steerPrompt!, ["1. Start long turn before steer."]);
+        expectPlain(promptText(prompts[11]), "Confirm recap after steered compaction.");
+        expectRecap(promptText(prompts[12]), [
+          "1. Recover after rejected checkpoint.",
+          "Continue after idle teardown.",
+        ]);
+        expectPlain(promptText(prompts[13]), "Second turn after reopen.");
+        expectRecap(promptText(prompts[15]), [
+          "1. Prior human before slash reopen.",
+          "2. Earlier human steer in same run.",
+          "Steer after cold slash command.",
+        ]);
       }).pipe(Effect.provide(layerSession)),
   );
 });

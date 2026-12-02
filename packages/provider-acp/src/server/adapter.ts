@@ -116,6 +116,7 @@ import {
 } from "./sessionConfig.ts";
 import * as AcpSessionRuntime from "./AcpSessionRuntime.ts";
 import {
+  isSlashCommandText,
   t3AcpPromptWithInstructions,
   type T3AcpInstructionState,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
@@ -970,9 +971,6 @@ function isCompactCommand(message: ProviderAdapter.ProviderAdapterV2TurnMessage)
   return /^\/compact(?:\s|$)/.test(message.text.trim()) && message.attachments.length === 0;
 }
 
-// A first word with a second slash is a path (e.g. /etc/nginx/nginx.conf), not a slash command.
-const SLASH_COMMAND_TEXT = /^\s*\/[^\s/]+(?:\s|$)/u;
-
 /**
  * A compacted history loses T3's notes, and a summary can drop the user's own latest words.
  * Restate them so the agent works from the thread rather than from the summary alone.
@@ -990,7 +988,7 @@ function appendRootHumanMessage(
       ? rootMessage.text.slice(inlineContextLength)
       : rootMessage.text;
   const trimmed = userText.trim();
-  if (trimmed.length === 0 || SLASH_COMMAND_TEXT.test(trimmed)) return prior;
+  if (trimmed.length === 0 || isSlashCommandText(trimmed)) return prior;
   let snippet = trimmed;
   if (snippet.length > 600) {
     let end = 599;
@@ -8736,6 +8734,40 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           });
         });
 
+        const emitCompletedCompaction = Effect.fnUntraced(function* (
+          context: ActiveAcpTurn,
+          nativeItemId: string,
+          now: DateTime.Utc,
+        ) {
+          context.compactionEmitted = true;
+          context.contextUsage = null;
+          yield* Ref.update(contextUsageBySessionId, (current) => {
+            const updated = new Map(current);
+            updated.delete(context.nativeThreadId);
+            return updated;
+          });
+          const item: CompactionTurnItem = {
+            id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
+            threadId: context.input.threadId,
+            runId: context.input.runId,
+            nodeId: context.input.rootNodeId,
+            providerThreadId: context.input.providerThread.id,
+            providerTurnId: context.providerTurnId,
+            nativeItemRef: { driver, nativeId: nativeItemId, strength: "weak" },
+            parentItemId: null,
+            ordinal: yield* resolveItemOrdinal(context, nativeItemId),
+            type: "compaction",
+            driver,
+            status: "completed",
+            title: "Context compacted",
+            startedAt: context.startedAt,
+            completedAt: now,
+            updatedAt: now,
+          };
+          yield* emitProviderEvent({ type: "turn_item.updated", driver, turnItem: item });
+          return item;
+        });
+
         /**
          * An agent can compact without an ACP notification; its native checkpoint is the only
          * evidence. Run this after the turn cleared its marker so the next prompt resends notes.
@@ -8752,38 +8784,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             updated.delete(context.nativeThreadId);
             return updated;
           });
-          let emittedItem: Extract<
-            OrchestrationV2TurnItem,
-            { readonly type: "compaction" }
-          > | null = null;
-          if (!context.compactionEmitted) {
-            context.compactionEmitted = true;
-            const now = yield* DateTime.now;
-            const nativeItemId = `${context.nativeTurnId}:compaction:${compactedId}`;
-            emittedItem = {
-              id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
-              threadId: context.input.threadId,
-              runId: context.input.runId,
-              nodeId: context.input.rootNodeId,
-              providerThreadId: context.input.providerThread.id,
-              providerTurnId: context.providerTurnId,
-              nativeItemRef: { driver, nativeId: nativeItemId, strength: "weak" },
-              parentItemId: null,
-              ordinal: yield* resolveItemOrdinal(context, nativeItemId),
-              type: "compaction",
-              driver,
-              status: "completed",
-              title: "Context compacted",
-              startedAt: context.startedAt,
-              completedAt: now,
-              updatedAt: now,
-            };
-            yield* emitProviderEvent({
-              type: "turn_item.updated",
-              driver,
-              turnItem: emittedItem,
-            });
-          }
+          const emittedItem = context.compactionEmitted
+            ? null
+            : yield* emitCompletedCompaction(
+                context,
+                `${context.nativeTurnId}:compaction:${compactedId}`,
+                yield* DateTime.now,
+              );
           yield* markSessionCompacted(context.nativeThreadId, compactedId);
           if (emittedItem !== null) {
             yield* rememberPendingCompactionItem(context.nativeThreadId, emittedItem);
@@ -8856,40 +8863,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             !context.compactionEmitted &&
             !context.tools.keys().some((id) => id.startsWith("acp-compaction:"))
           ) {
-            context.compactionEmitted = true;
-            context.contextUsage = null;
-            yield* Ref.update(contextUsageBySessionId, (current) => {
-              const updated = new Map(current);
-              updated.delete(context.nativeThreadId);
-              return updated;
-            });
-            const nativeItemId = `${context.nativeTurnId}:compaction`;
-            const compactionItem: Extract<
-              OrchestrationV2TurnItem,
-              { readonly type: "compaction" }
-            > = {
-              id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
-              threadId: context.input.threadId,
-              runId: context.input.runId,
-              nodeId: context.input.rootNodeId,
-              providerThreadId: context.input.providerThread.id,
-              providerTurnId: context.providerTurnId,
-              nativeItemRef: { driver, nativeId: nativeItemId, strength: "weak" },
-              parentItemId: null,
-              ordinal: yield* resolveItemOrdinal(context, nativeItemId),
-              type: "compaction",
-              driver,
-              status: "completed",
-              title: "Context compacted",
-              startedAt: context.startedAt,
-              completedAt: now,
-              updatedAt: now,
-            };
-            yield* emitProviderEvent({
-              type: "turn_item.updated",
-              driver,
-              turnItem: compactionItem,
-            });
+            const compactionItem = yield* emitCompletedCompaction(
+              context,
+              `${context.nativeTurnId}:compaction`,
+              now,
+            );
             yield* rememberPendingCompactionItem(context.nativeThreadId, compactionItem);
           }
           yield* reportAgentModeChanges(context.input.threadId);
@@ -9276,7 +9254,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             resolveAttachmentPath: host.resolveAttachmentPath,
             resolveExtractedTextPath: host.resolveExtractedTextPath,
           });
-          const isNativeSlashCommand = userText.trimStart().startsWith("/");
+          const isNativeSlashCommand = isSlashCommandText(userText);
           const attachmentBlocks = yield* promptAttachmentBlocks(
             messageText,
             turnInput.message.attachments,
@@ -10184,7 +10162,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   > | null = null;
                   const priorSteersAtSteerStart = [...context.priorHumanSteerMessages];
                   context.priorHumanSteerMessages.push(turnInput.message);
-                  const steerIsNativeSlashCommand = SLASH_COMMAND_TEXT.test(turnInput.message.text);
+                  const steerIsNativeSlashCommand = isSlashCommandText(turnInput.message.text);
                   const appendTurnHumanMessages = (prior: ReadonlyArray<string>) => {
                     let next = appendRootHumanMessage(
                       prior,

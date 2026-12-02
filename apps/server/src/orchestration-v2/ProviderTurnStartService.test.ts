@@ -3498,9 +3498,9 @@ effectIt.effect(
   () =>
     Effect.gen(function* () {
       const now = DateTime.makeUnsafe("2026-08-04T12:00:00.000Z");
+      const threadId = ThreadId.make("thread-native-account-command");
       const currentMsgId = MessageId.make("message-native-account-command");
       const currentTurnItemId = TurnItemId.make("item-current");
-      const longWithEmoji = `${"a".repeat(598)}🚀tail`;
       const timelineItems = [
         {
           id: MessageId.make("m-1"),
@@ -3528,27 +3528,25 @@ effectIt.effect(
           text: "Fifth human prompt",
         },
         {
-          id: MessageId.make("m-slash"),
-          itemId: TurnItemId.make("item-slash"),
-          text: "/compact",
+          id: MessageId.make("m-6"),
+          itemId: TurnItemId.make("item-5"),
+          text: `${"a".repeat(598)}🚀tail`,
         },
-        { id: MessageId.make("m-6"), itemId: TurnItemId.make("item-5"), text: longWithEmoji },
         { id: currentMsgId, itemId: currentTurnItemId, text: "Current prompt" },
-        // More than 15 queued future human prompts after the current prompt.
-        ...Array.from({ length: 20 }, (_, i) => ({
+        ...Array.from({ length: 10 }, (_, i) => ({
           id: MessageId.make(`m-queued-${i}`),
           itemId: TurnItemId.make(`item-queued-${i}`),
           text: `Queued future prompt ${i}`,
         })),
       ];
-      const toRow = (entry: (typeof timelineItems)[number], idx: number) => ({
+      const rows = timelineItems.map((entry, idx) => ({
         position: idx,
         visibility: "local" as const,
-        sourceThreadId: ThreadId.make("thread-native-account-command"),
+        sourceThreadId: threadId,
         sourceItemId: entry.itemId,
         item: {
           id: entry.itemId,
-          threadId: ThreadId.make("thread-native-account-command"),
+          threadId,
           runId: null,
           nodeId: null,
           providerThreadId: null,
@@ -3569,21 +3567,20 @@ effectIt.effect(
           text: entry.text,
           attachments: [],
         },
-      });
+      }));
       const getTimelinePage = vi.fn<ProjectionStore.ProjectionStoreV2Shape["getTimelinePage"]>(
         (_threadId, options) => {
-          const rows = timelineItems.map(toRow);
           if (options.itemId !== undefined) {
-            const matched = rows.filter((row) => row.item.id === options.itemId);
             return Effect.succeed({
-              items: matched,
+              items: rows.filter((row) => row.item.id === options.itemId),
               totalItems: rows.length,
               hasMore: false,
               hasEarlier: false,
             });
           }
-          const before = options.beforePosition ?? Number.POSITIVE_INFINITY;
-          const eligible = rows.filter((row) => row.position < before);
+          const eligible = rows.filter(
+            (row) => row.position < (options.beforePosition ?? Infinity),
+          );
           const page =
             options.beforePosition === undefined
               ? eligible.slice(0, options.limit)
@@ -3596,54 +3593,34 @@ effectIt.effect(
           });
         },
       );
-      const harness = makeLocalCommandHarness({
-        text: "Current prompt",
-        getTimelinePage,
-      });
+      const harness = makeLocalCommandHarness({ text: "Current prompt", getTimelinePage });
       yield* harness.start;
-      // Lazy: getTimelinePage is not called unless the adapter actually requests the recap.
       expect(getTimelinePage).not.toHaveBeenCalled();
-      const startInput = harness.startRootRun.mock.calls[0]?.[0];
-      expect(startInput?.loadRecentHumanMessages).toBeDefined();
-      const loaded = yield* startInput!.loadRecentHumanMessages!;
-      expect(getTimelinePage).toHaveBeenNthCalledWith(
-        1,
-        ThreadId.make("thread-native-account-command"),
-        {
-          view: "activity",
-          itemId: currentTurnItemId,
-          limit: 1,
-        },
-      );
-      expect(getTimelinePage).toHaveBeenNthCalledWith(
-        2,
-        ThreadId.make("thread-native-account-command"),
-        {
-          view: "human_messages",
-          beforePosition: 7,
-          limit: 15,
-        },
-      );
-      expect(loaded).toHaveLength(5);
-      expect(loaded.slice(0, 4)).toEqual([
+      const loaded = yield* harness.startRootRun.mock.calls[0]![0].loadRecentHumanMessages!;
+      expect(getTimelinePage).toHaveBeenNthCalledWith(1, threadId, {
+        view: "activity",
+        itemId: currentTurnItemId,
+        limit: 1,
+      });
+      expect(getTimelinePage).toHaveBeenNthCalledWith(2, threadId, {
+        view: "human_messages",
+        beforePosition: 6,
+        limit: 6,
+      });
+      expect(loaded).toEqual([
         "Second human prompt",
         "Third human prompt",
         "/etc/nginx/nginx.conf needs an update",
         "Fifth human prompt",
+        `${"a".repeat(598)}…`,
       ]);
-      // 598 'a's + surrogate pair cut cleanly before the high surrogate + ellipsis = 599 chars.
-      expect(loaded[4]).toBe(`${"a".repeat(598)}…`);
 
-      // Persisted recapDelivered on the latest compaction item suppresses cold-reopen re-injection
-      // when an in-turn steer/retry already delivered the recap inside the compaction's own run.
-      const prevRunId = RunId.make("previous-failed-run");
-      const prevNodeId = NodeId.make("previous-root");
-      const prevProviderThreadId = ProviderThreadId.make("new-provider-thread");
+      // Persisted recapDelivered suppresses cold-reopen re-injection; a later undelivered compaction triggers it.
       const baseCompaction = {
-        threadId: ThreadId.make("thread-native-account-command"),
-        runId: prevRunId,
-        nodeId: prevNodeId,
-        providerThreadId: prevProviderThreadId,
+        threadId,
+        runId: RunId.make("previous-failed-run"),
+        nodeId: NodeId.make("previous-root"),
+        providerThreadId: ProviderThreadId.make("new-provider-thread"),
         providerTurnId: null,
         nativeItemRef: null,
         parentItemId: null,
@@ -3655,46 +3632,35 @@ effectIt.effect(
         completedAt: now,
         updatedAt: now,
       };
+      const deliveredItem = {
+        ...baseCompaction,
+        id: TurnItemId.make("item-compaction-1"),
+        ordinal: 10,
+        recapDelivered: true,
+      };
       const deliveredHarness = makeLocalCommandHarness({
         text: "After idle close",
         previousTurn: { runStatus: "completed", turnStatus: "completed" },
-        compactionTurnItems: [
-          {
-            ...baseCompaction,
-            id: TurnItemId.make("item-compaction-1"),
-            ordinal: 10,
-            recapDelivered: true,
-          },
-        ],
+        compactionTurnItems: [deliveredItem],
       });
       yield* deliveredHarness.start;
       expect(yield* deliveredHarness.startRootRun.mock.calls[0]![0].loadPendingCompaction!).toEqual(
         [],
       );
 
-      // A later compaction item in the same run without recapDelivered returns that item for
-      // cold recovery so delivering the recap persists recapDelivered: true on it.
       const secondCompaction = {
         ...baseCompaction,
         id: TurnItemId.make("item-compaction-2"),
         ordinal: 20,
       };
-      const secondCompactionHarness = makeLocalCommandHarness({
+      const secondHarness = makeLocalCommandHarness({
         text: "After second compaction and idle close",
         previousTurn: { runStatus: "completed", turnStatus: "completed" },
-        compactionTurnItems: [
-          {
-            ...baseCompaction,
-            id: TurnItemId.make("item-compaction-1"),
-            ordinal: 10,
-            recapDelivered: true,
-          },
-          secondCompaction,
-        ],
+        compactionTurnItems: [deliveredItem, secondCompaction],
       });
-      yield* secondCompactionHarness.start;
-      expect(
-        yield* secondCompactionHarness.startRootRun.mock.calls[0]![0].loadPendingCompaction!,
-      ).toEqual([secondCompaction]);
+      yield* secondHarness.start;
+      expect(yield* secondHarness.startRootRun.mock.calls[0]![0].loadPendingCompaction!).toEqual([
+        secondCompaction,
+      ]);
     }),
 );

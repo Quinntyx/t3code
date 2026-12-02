@@ -414,96 +414,8 @@ it.effect("steers a running turn with its sender and the thread's MCP app model 
       steerTurn: (input: ProviderAdapter.ProviderAdapterV2SteerInput) =>
         Effect.sync(() => void steered.push(input)),
     } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
-    const layerControl = ProviderTurnControlService.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          layerProjectionStore(() =>
-            Effect.succeed({
-              providerThread,
-              providerTurn: projection.providerTurns[0],
-              attempt: projection.attempts[0],
-              message: {
-                id: MessageId.make("message:steer-app-context"),
-                text: "What did the app report?",
-                attachments: [],
-                createdBy: "agent",
-                creationSource: "mcp",
-                senderThreadId: ThreadId.make("thread:steer-sender"),
-              } as unknown as NonNullable<
-                ProjectionStore.ProjectionProviderControlContext["message"]
-              >,
-              run: {
-                id: RunId.make("run:steer-app-context"),
-                status: "running",
-                activeAttemptId: attemptId,
-              } as OrchestrationV2Run,
-            }),
-          ),
-          layerSessions(sessionId, runtime),
-          Layer.mock(EventSink.EventSinkV2)({}),
-          Layer.mock(McpAppModelContext.McpAppModelContext)({
-            forThread: () =>
-              Effect.succeed([
-                {
-                  itemId: "turn-item:call-1",
-                  server: "tools",
-                  tool: "picker",
-                  text: "Pressed: blue",
-                },
-              ]),
-          }),
-        ),
-      ),
-    );
-
-    yield* Effect.gen(function* () {
-      const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
-      yield* control.steer({
-        threadId,
-        providerSessionId: sessionId,
-        providerThreadId: providerThread.id,
-        providerTurnId,
-        messageId: MessageId.make("message:steer-app-context"),
-      });
-    }).pipe(Effect.provide(layerControl));
-
-    assert.equal(steered.length, 1);
-    assert.equal(
-      steered[0]!.message.text,
-      '[T3 Code: the agent in T3 thread "thread:steer-sender" sent this message, not the user.]\n\nWhat did the app report?',
-    );
-    assert.deepEqual("appContext" in steered[0]! ? steered[0].appContext : undefined, [
-      { key: "mcp_app_turn-item_call-1", text: "Pressed: blue" },
-    ]);
-    assert.isDefined(steered[0]!.loadRecentHumanMessages);
-  }),
-);
-
-it.effect("anchors steer recap loading on the current steer message so prior steers appear", () =>
-  Effect.gen(function* () {
-    const now = yield* DateTime.now;
-    const threadId = ThreadId.make("thread:steer-recap-anchor");
-    const sessionId = ProviderSessionId.make("provider-session:steer-recap-anchor");
-    const providerTurnId = ProviderTurnId.make("provider-turn:steer-recap-anchor");
-    const attemptId = RunAttemptId.make("run-attempt:steer-recap-anchor");
-    const runId = RunId.make("run:steer-recap-anchor");
-    const steer2MsgId = MessageId.make("message:steer-2");
-    const steer2ItemId = TurnItemId.make("turn-item:steer-2");
-    const providerThread = {
-      id: ProviderThreadId.make("provider-thread:steer-recap-anchor"),
-      driver,
-      providerInstanceId,
-      providerSessionId: sessionId,
-    } as OrchestrationV2ProviderThread;
-    const projection = makeProjection({ now, threadId, providerThread, providerTurnId, attemptId });
-    const steered: Array<ProviderAdapter.ProviderAdapterV2SteerInput> = [];
-    const runtime = {
-      instanceId: providerInstanceId,
-      driver,
-      providerSessionId: sessionId,
-      steerTurn: (input: ProviderAdapter.ProviderAdapterV2SteerInput) =>
-        Effect.sync(() => void steered.push(input)),
-    } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+    const runId = RunId.make("run:steer-app-context");
+    const steerMsgId = MessageId.make("message:steer-app-context");
     const timelineRows = [
       {
         position: 0,
@@ -519,9 +431,9 @@ it.effect("anchors steer recap loading on the current steer message so prior ste
       },
       {
         position: 2,
-        id: steer2ItemId,
-        messageId: steer2MsgId,
-        text: "Second human steer after compaction",
+        id: TurnItemId.make("turn-item:steer-2"),
+        messageId: steerMsgId,
+        text: "What did the app report?",
       },
     ].map((row) => ({
       position: row.position,
@@ -562,11 +474,12 @@ it.effect("anchors steer recap loading on the current steer message so prior ste
                 providerTurn: projection.providerTurns[0],
                 attempt: projection.attempts[0],
                 message: {
-                  id: steer2MsgId,
-                  text: "Second human steer after compaction",
+                  id: steerMsgId,
+                  text: "What did the app report?",
                   attachments: [],
-                  createdBy: "user",
-                  creationSource: "web",
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                  senderThreadId: ThreadId.make("thread:steer-sender"),
                 } as unknown as NonNullable<
                   ProjectionStore.ProjectionProviderControlContext["message"]
                 >,
@@ -578,33 +491,33 @@ it.effect("anchors steer recap loading on the current steer message so prior ste
               }),
             {
               getThreadRecords: () =>
+                Effect.succeed({ ...projection, turnItems: timelineRows.map((row) => row.item) }),
+              getTimelinePage: (_id, options) =>
                 Effect.succeed({
-                  ...projection,
-                  turnItems: timelineRows.map((row) => row.item),
-                }),
-              getTimelinePage: (_id, options) => {
-                if (options.itemId !== undefined) {
-                  return Effect.succeed({
-                    items: timelineRows.filter((row) => row.item.id === options.itemId),
-                    totalItems: timelineRows.length,
-                    hasMore: false,
-                    hasEarlier: false,
-                  });
-                }
-                const before = options.beforePosition ?? Number.POSITIVE_INFINITY;
-                return Effect.succeed({
-                  items: timelineRows.filter((row) => row.position < before),
+                  items:
+                    options.itemId !== undefined
+                      ? timelineRows.filter((row) => row.item.id === options.itemId)
+                      : timelineRows.filter(
+                          (row) => row.position < (options.beforePosition ?? Infinity),
+                        ),
                   totalItems: timelineRows.length,
                   hasMore: false,
                   hasEarlier: false,
-                });
-              },
+                }),
             },
           ),
           layerSessions(sessionId, runtime),
           Layer.mock(EventSink.EventSinkV2)({}),
           Layer.mock(McpAppModelContext.McpAppModelContext)({
-            forThread: () => Effect.succeed([]),
+            forThread: () =>
+              Effect.succeed([
+                {
+                  itemId: "turn-item:call-1",
+                  server: "tools",
+                  tool: "picker",
+                  text: "Pressed: blue",
+                },
+              ]),
           }),
         ),
       ),
@@ -617,11 +530,18 @@ it.effect("anchors steer recap loading on the current steer message so prior ste
         providerSessionId: sessionId,
         providerThreadId: providerThread.id,
         providerTurnId,
-        messageId: steer2MsgId,
+        messageId: steerMsgId,
       });
     }).pipe(Effect.provide(layerControl));
 
     assert.equal(steered.length, 1);
+    assert.equal(
+      steered[0]!.message.text,
+      '[T3 Code: the agent in T3 thread "thread:steer-sender" sent this message, not the user.]\n\nWhat did the app report?',
+    );
+    assert.deepEqual("appContext" in steered[0]! ? steered[0].appContext : undefined, [
+      { key: "mcp_app_turn-item_call-1", text: "Pressed: blue" },
+    ]);
     assert.deepEqual(yield* steered[0]!.loadRecentHumanMessages!, [
       "Root human prompt",
       "First human steer before compaction",

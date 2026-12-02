@@ -255,7 +255,7 @@ const startFailureMessage = (error: Error): string => {
 };
 
 const RECENT_HUMAN_MESSAGE_LIMIT = 5;
-const RECENT_HUMAN_MESSAGE_PAGE_LIMIT = RECENT_HUMAN_MESSAGE_LIMIT + 10;
+const RECENT_HUMAN_MESSAGE_PAGE_LIMIT = RECENT_HUMAN_MESSAGE_LIMIT + 1;
 const RECENT_HUMAN_MESSAGE_CHARS = 600;
 const RECENT_HUMAN_MESSAGES_TOTAL_CHARS = 3_000;
 
@@ -270,7 +270,7 @@ const truncateForRecap = (text: string, max: number): string => {
 function formatRecentHumanMessages(texts: ReadonlyArray<string>): ReadonlyArray<string> {
   const recent = texts
     .map((text) => text.trim())
-    .filter((text) => text.length > 0 && !isSlashCommandMessage({ role: "user", text }))
+    .filter((text) => text.length > 0)
     .slice(-RECENT_HUMAN_MESSAGE_LIMIT)
     .map((text) => truncateForRecap(text, RECENT_HUMAN_MESSAGE_CHARS));
   const kept: Array<string> = [];

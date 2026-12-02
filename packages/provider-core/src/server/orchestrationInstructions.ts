@@ -77,13 +77,21 @@ export interface T3AcpInstructionState {
 }
 
 /** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
+// A first word with a second slash is a path (e.g. /etc/nginx/nginx.conf), not a slash command.
+const SLASH_COMMAND_TEXT = /^\s*\/[^\s/]+(?:\s|$)/u;
+
+/** True when a prompt opens with a native slash command rather than a Unix path. */
+export function isSlashCommandText(text: string): boolean {
+  return SLASH_COMMAND_TEXT.test(text);
+}
+
 export function t3AcpPromptWithInstructions(input: {
   readonly prompt: string;
   readonly state: T3AcpInstructionState;
   readonly previousState?: T3AcpInstructionState;
 }): string {
   // Native slash commands must remain at the start of the prompt.
-  if (input.prompt.trimStart().startsWith("/")) return input.prompt;
+  if (isSlashCommandText(input.prompt)) return input.prompt;
   if (
     input.previousState?.interactionMode === input.state.interactionMode &&
     input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
