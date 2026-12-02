@@ -361,10 +361,6 @@ const requiredScopesForRpcCall = (
       ? [AuthOrchestrationReadScope, AuthSettingsWriteScope]
       : [AuthOrchestrationReadScope];
   }
-  // A config value may name a stored credential, which installing hands to the server's process.
-  if (method === WS_METHODS.serverInstallMcpServer && containsSecretReference(payload)) {
-    return [AuthSettingsWriteScope, AuthProvidersManageScope];
-  }
   // These send the credential they are given to a URL the caller names, as a saved setting would.
   if (
     (method === WS_METHODS.deviceSimlockIdentity ||

@@ -22,6 +22,10 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import {
+  credentialedFetch,
+  withCredential,
+} from "@t3tools/source-control-core/server/credentialedFetch";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { registeredMcpOAuthSecretName } from "../settingsSecrets.ts";
 
@@ -126,7 +130,7 @@ const readChallenge = (http: HttpClient.HttpClient, resource: string) =>
     )
     .pipe(
       // The endpoint can carry a secret path or query value, so the probe leaves no URL in traces.
-      Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
+      withCredential(undefined),
       Effect.map((response): PendingSignIn["challenge"] => {
         const header = response.headers["www-authenticate"];
         if (response.status !== 401 || header === undefined) return {};
@@ -141,6 +145,9 @@ const readChallenge = (http: HttpClient.HttpClient, resource: string) =>
       }),
       Effect.orElseSucceed((): PendingSignIn["challenge"] => ({})),
     );
+
+// Codes, verifiers and refresh tokens travel in request bodies, so a redirect of one is refused.
+const oauthFetch = credentialedFetch({ origin: "null", headers: {} });
 
 const make = Effect.gen(function* () {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
@@ -228,15 +235,18 @@ const make = Effect.gen(function* () {
     id: string,
     resource: string,
   ) {
+    // Every operation takes its generation before anything it awaits, so a sign-out during the
+    // wait invalidates it rather than lending it the new generation.
+    const generation = yield* generationOf(id);
     const stored = yield* read(id, resource);
     if (stored?.tokens === undefined) return undefined;
-    return provider(id, resource, yield* generationOf(id), undefined, () => {});
+    return provider(id, resource, generation, undefined, () => {});
   });
 
   const start = Effect.fn("McpRemoteAuth.start")(function* (id: string, resource: string) {
+    const generation = yield* generationOf(id);
     const now = yield* Clock.currentTimeMillis;
     const challenge = yield* readChallenge(http, resource);
-    const generation = yield* generationOf(id);
     const flow: PendingSignIn = {
       resource,
       challenge,
@@ -251,7 +261,7 @@ const make = Effect.gen(function* () {
           provider(id, resource, generation, flow, (url) => {
             authorizationUrl = url.toString();
           }),
-          { serverUrl: resource, ...challenge },
+          { serverUrl: resource, ...challenge, fetchFn: oauthFetch },
         ),
       catch: authFailure,
     });
@@ -302,6 +312,7 @@ const make = Effect.gen(function* () {
             serverUrl: resource,
             ...flow.challenge,
             authorizationCode: callback.searchParams.get("code") ?? "",
+            fetchFn: oauthFetch,
           },
         ),
       catch: authFailure,

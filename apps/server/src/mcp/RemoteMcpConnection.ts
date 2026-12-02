@@ -139,21 +139,31 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
     return reopening;
   };
 
+  // A request whose session is gone, or a new session that could not be opened, leaves nothing
+  // to send to: the connection ends rather than staying listed as running.
   const settle = <A>(request: (client: Client) => Promise<A>) =>
     Effect.tryPromise({
       try: async () => {
         const client = current;
         try {
-          return await request(client);
+          return { value: await request(client) } as const;
         } catch (cause) {
           if (!isLostSession(cause)) throw cause;
-          return await request(await replace(client));
+          const fresh = await replace(client).catch((reopen: unknown) => {
+            throw { reopen };
+          });
+          return { value: await request(fresh) } as const;
         }
       },
-      catch: (cause) => ({ cause, error: remoteError(cause) }),
+      catch: (thrown) => {
+        const reopened = typeof thrown === "object" && thrown !== null && "reopen" in thrown;
+        const cause = reopened ? thrown.reopen : thrown;
+        return { ends: reopened || isLostSession(cause), error: remoteError(cause) };
+      },
     }).pipe(
-      Effect.tapError(({ cause, error }) =>
-        error.needsSignIn || isLostSession(cause) ? Deferred.succeed(ended, error) : Effect.void,
+      Effect.map(({ value }) => value),
+      Effect.tapError(({ ends, error }) =>
+        ends || error.needsSignIn ? Deferred.succeed(ended, error) : Effect.void,
       ),
       Effect.mapError(({ error }) => error),
     );

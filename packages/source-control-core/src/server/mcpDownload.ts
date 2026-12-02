@@ -13,11 +13,7 @@ const DOWNLOAD_TIMEOUT = Duration.seconds(60);
 const isMcpCatalogError = Schema.is(McpCatalogError);
 const failed = (message: string) => new McpCatalogError({ reason: "unavailable", message });
 
-/**
- * Downloads at most `maxBytes` from `url`, with `credential` sent only inside its binding. A
- * download must use HTTPS unless it starts at the credential's own origin, for a forge the user
- * serves over plain HTTP.
- */
+/** Downloads at most `maxBytes` from `url`, with `credential` sent only inside its binding. */
 export const downloadMcpArtifact = Effect.fn("McpDownload.downloadMcpArtifact")(function* (input: {
   readonly httpClient: HttpClient.HttpClient;
   readonly url: URL;
@@ -26,9 +22,6 @@ export const downloadMcpArtifact = Effect.fn("McpDownload.downloadMcpArtifact")(
   /** Names the source in messages, such as "GitHub" or "the registry". */
   readonly label: string;
 }) {
-  if (input.url.protocol !== "https:" && input.url.origin !== input.credential?.origin) {
-    return yield* failed(`${input.label} offered the download over plain HTTP.`);
-  }
   const answered = yield* input.httpClient.get(input.url.toString()).pipe(
     withCredential(input.credential),
     Effect.timeoutOption(DOWNLOAD_TIMEOUT),

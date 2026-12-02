@@ -5,7 +5,9 @@ import type * as NodeNet from "node:net";
 import { expect, it } from "@effect/vitest";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import { FetchHttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -20,73 +22,85 @@ const CALLBACK = "http://127.0.0.1:33418/callback";
  * An authorization server with dynamic registration, and an MCP endpoint it protects. Its resource
  * metadata is only at the address its `WWW-Authenticate` challenge names, not a well-known one.
  */
-const startFixture = Effect.acquireRelease(
-  Effect.promise(
-    () =>
-      new Promise<{ readonly origin: string; readonly server: NodeHttp.Server }>((resolve) => {
-        let origin = "";
-        const json = (res: NodeHttp.ServerResponse, body: unknown, status = 200) => {
-          res.writeHead(status, { "content-type": "application/json" });
-          res.end(JSON.stringify(body));
-        };
-        const server = NodeHttp.createServer((req, res) => {
-          const url = new URL(req.url ?? "/", origin);
-          if (url.pathname === "/metadata-named-only-by-the-challenge") {
-            return json(res, {
-              resource: `${origin}/mcp`,
-              authorization_servers: [`${origin}/as`],
-            });
-          }
-          if (url.pathname === "/.well-known/oauth-authorization-server/as") {
-            return json(res, {
-              issuer: `${origin}/as`,
-              authorization_endpoint: `${origin}/as/authorize`,
-              token_endpoint: `${origin}/as/token`,
-              registration_endpoint: `${origin}/as/register`,
-              response_types_supported: ["code"],
-              code_challenge_methods_supported: ["S256"],
-            });
-          }
-          if (url.pathname === "/as/register") {
-            return json(res, { client_id: "t3-client", redirect_uris: [CALLBACK] }, 201);
-          }
-          if (url.pathname === "/as/token") {
-            let body = "";
-            req.on("data", (chunk: Buffer) => (body += chunk.toString()));
-            req.on("end", () => {
-              const form = new URLSearchParams(body);
-              return form.get("code") === "approved" && form.get("code_verifier")
-                ? json(res, { access_token: "good-token", token_type: "Bearer" })
-                : json(res, { error: "invalid_grant" }, 400);
-            });
-            return;
-          }
-          if (url.pathname === "/mcp") {
-            if (req.headers.authorization !== "Bearer good-token") {
-              res.writeHead(401, {
-                "www-authenticate": `Bearer resource_metadata="${origin}/metadata-named-only-by-the-challenge"`,
+/** Holds the first unauthenticated answer of the endpoint, its challenge, until `release`. */
+interface ChallengeHold {
+  readonly reached: () => void;
+  readonly release: Promise<void>;
+}
+
+const fixture = (hold?: ChallengeHold) =>
+  Effect.acquireRelease(
+    Effect.promise(
+      () =>
+        new Promise<{ readonly origin: string; readonly server: NodeHttp.Server }>((resolve) => {
+          let origin = "";
+          const json = (res: NodeHttp.ServerResponse, body: unknown, status = 200) => {
+            res.writeHead(status, { "content-type": "application/json" });
+            res.end(JSON.stringify(body));
+          };
+          const server = NodeHttp.createServer((req, res) => {
+            const url = new URL(req.url ?? "/", origin);
+            if (url.pathname === "/metadata-named-only-by-the-challenge") {
+              return json(res, {
+                resource: `${origin}/mcp`,
+                authorization_servers: [`${origin}/as`],
               });
-              return res.end();
             }
-            const mcp = new McpServer({ name: "fixture", version: "1" });
-            mcp.registerTool("echo", { description: "Echoes." }, () => ({
-              content: [{ type: "text", text: "echoed" }],
-            }));
-            const transport = new StreamableHTTPServerTransport({});
-            void mcp.connect(transport).then(() => transport.handleRequest(req, res));
-            return;
-          }
-          res.writeHead(404);
-          res.end();
-        });
-        server.listen(0, "127.0.0.1", () => {
-          origin = `http://127.0.0.1:${(server.address() as NodeNet.AddressInfo).port}`;
-          resolve({ origin, server });
-        });
-      }),
-  ),
-  ({ server }) => Effect.promise(() => new Promise<void>((done) => server.close(() => done()))),
-);
+            if (url.pathname === "/.well-known/oauth-authorization-server/as") {
+              return json(res, {
+                issuer: `${origin}/as`,
+                authorization_endpoint: `${origin}/as/authorize`,
+                token_endpoint: `${origin}/as/token`,
+                registration_endpoint: `${origin}/as/register`,
+                response_types_supported: ["code"],
+                code_challenge_methods_supported: ["S256"],
+              });
+            }
+            if (url.pathname === "/as/register") {
+              return json(res, { client_id: "t3-client", redirect_uris: [CALLBACK] }, 201);
+            }
+            if (url.pathname === "/as/token") {
+              let body = "";
+              req.on("data", (chunk: Buffer) => (body += chunk.toString()));
+              req.on("end", () => {
+                const form = new URLSearchParams(body);
+                return form.get("code") === "approved" && form.get("code_verifier")
+                  ? json(res, { access_token: "good-token", token_type: "Bearer" })
+                  : json(res, { error: "invalid_grant" }, 400);
+              });
+              return;
+            }
+            if (url.pathname === "/mcp") {
+              if (req.headers.authorization !== "Bearer good-token") {
+                hold?.reached();
+                void (hold?.release ?? Promise.resolve()).then(() => {
+                  res.writeHead(401, {
+                    "www-authenticate": `Bearer resource_metadata="${origin}/metadata-named-only-by-the-challenge"`,
+                  });
+                  res.end();
+                });
+                return;
+              }
+              const mcp = new McpServer({ name: "fixture", version: "1" });
+              mcp.registerTool("echo", { description: "Echoes." }, () => ({
+                content: [{ type: "text", text: "echoed" }],
+              }));
+              const transport = new StreamableHTTPServerTransport({});
+              void mcp.connect(transport).then(() => transport.handleRequest(req, res));
+              return;
+            }
+            res.writeHead(404);
+            res.end();
+          });
+          server.listen(0, "127.0.0.1", () => {
+            origin = `http://127.0.0.1:${(server.address() as NodeNet.AddressInfo).port}`;
+            resolve({ origin, server });
+          });
+        }),
+    ),
+    ({ server }) => Effect.promise(() => new Promise<void>((done) => server.close(() => done()))),
+  );
+const startFixture = fixture();
 
 const layerMemorySecrets = Layer.sync(ServerSecretStore.ServerSecretStore, () => {
   const values = new Map<string, Uint8Array>();
@@ -158,6 +172,25 @@ it.live("voids a sign-in in progress when the server is signed out", () =>
       auth.complete("notes", url, `${CALLBACK}?code=approved&state=${state}`),
     );
     expect(error.message).toContain("Start it again");
+    expect(yield* auth.signedIn("notes", url)).toBe(false);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.live("voids a sign-in whose start was still reading the challenge at sign-out", () =>
+  Effect.gen(function* () {
+    const reached = yield* Deferred.make<void>();
+    let release = () => {};
+    const { origin } = yield* fixture({
+      reached: () => Deferred.doneUnsafe(reached, Effect.void),
+      release: new Promise<void>((done) => (release = done)),
+    });
+    const url = `${origin}/mcp`;
+    const auth = yield* McpRemoteAuth.McpRemoteAuth;
+    const starting = yield* auth.start("notes", url).pipe(Effect.flip, Effect.forkScoped);
+    yield* Deferred.await(reached);
+    yield* auth.forget("notes");
+    release();
+    expect((yield* Fiber.join(starting)).message).toContain("signed out meanwhile");
     expect(yield* auth.signedIn("notes", url)).toBe(false);
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );

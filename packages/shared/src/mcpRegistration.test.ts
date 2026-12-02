@@ -547,7 +547,7 @@ describe("variants", () => {
         label: "npm @acme/notes-mcp",
         unsupported: "This package uses sse, not stdio.",
       },
-      { kind: "bundle", index: 1, label: "mcpb https://acme.dev/notes.mcpb" },
+      { kind: "bundle", index: 1, label: "mcpb notes.mcpb" },
       // A remote is named by its origin: its path or query can carry a key.
       { kind: "remote", index: 0, label: "https://mcp.acme.dev" },
     ]);

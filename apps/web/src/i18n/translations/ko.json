@@ -8577,6 +8577,7 @@
   "5b8af162266dbf48": "server.json, MCPB manifest.json 또는 https:// 주소를 붙여넣으세요.",
   "341368775ec85870": "유효한 주소가 아닙니다.",
   "59c38191de27fcfa": "유효한 JSON이 아닙니다. 전체 server.json 또는 MCPB manifest.json을 붙여넣으세요.",
+  "25fe1032a2033cae": "이 서버는 번들로만 배포됩니다. 디렉터리에서 설치하세요.",
   "f84879ada73428c9": "설치됨",
   "94670bc08afc8a1a": "에이전트는 이 서버의 도구를 {pattern}(으)로 호출합니다.",
   "90a258fff61fd77e": "끔",

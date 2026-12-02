@@ -93,6 +93,11 @@ function ServerDetail({
     reportFailure: false,
   });
   const states = useAtomValue(serverEnvironment.mcpServerStates({ environmentId, input: {} }));
+  const canRestart = useAtomValue(serverEnvironment.restartMcpServer.permissionAtom(environmentId));
+  const canSignIn = useAtomValue(
+    serverEnvironment.mcpServerSignInStart.permissionAtom(environmentId),
+  );
+  const canSignOut = useAtomValue(serverEnvironment.mcpServerSignOut.permissionAtom(environmentId));
   // The approval page, once the server hands one out.
   const [authorizationUrl, setAuthorizationUrl] = useState<string | null>(null);
   const runtime = AsyncResult.getOrElse(states, () => ({ servers: [] })).servers.find(
@@ -114,6 +119,7 @@ function ServerDetail({
             <Button
               size="sm"
               variant="outline"
+              disabled={!canRestart}
               onClick={() => void restart({ environmentId, input: { id: entry.id } })}
             >
               <T>Restart</T>
@@ -169,6 +175,7 @@ function ServerDetail({
                   <Button
                     size="sm"
                     variant="outline"
+                    disabled={!canSignOut}
                     onClick={() => void signOut({ environmentId, input: { id: entry.id } })}
                   >
                     <T>Sign out</T>
@@ -179,6 +186,7 @@ function ServerDetail({
                   <Button
                     size="sm"
                     variant="secondary"
+                    disabled={!canSignIn}
                     onClick={() => {
                       void (async () => {
                         const result = await signInStart({

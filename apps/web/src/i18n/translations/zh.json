@@ -8627,6 +8627,7 @@
   "5b8af162266dbf48": "粘贴 server.json、MCPB 的 manifest.json 或 https:// 地址。",
   "341368775ec85870": "这不是有效的地址。",
   "59c38191de27fcfa": "这不是有效的 JSON。请粘贴完整的 server.json 或 MCPB manifest.json。",
+  "25fe1032a2033cae": "此服务器仅以安装包形式发布。请从目录中安装。",
   "f84879ada73428c9": "已安装",
   "94670bc08afc8a1a": "代理将以 {pattern} 调用其工具。",
   "90a258fff61fd77e": "关闭",

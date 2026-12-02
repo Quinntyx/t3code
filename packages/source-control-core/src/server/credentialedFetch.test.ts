@@ -89,15 +89,36 @@ describe("credentialedFetch", () => {
       location: "http://forge.example/asset",
     },
     {
+      label: "a plain-HTTP address on another host",
+      url: "http://mcp.example/token",
+      init: { method: "POST", body: "code=1" },
+      location: undefined,
+    },
+    {
       label: "a redirect of a POST",
       url: "https://mcp.example/mcp",
       init: { method: "POST", body: "{}" },
       location: "https://other.example/mcp",
     },
   ])("refuses $label", async ({ url, init, location }) => {
-    const { base, seen } = fake({ [url]: () => redirect(location, 307) });
+    const { base, seen } = fake(
+      location === undefined ? {} : { [url]: () => redirect(location, 307) },
+    );
     await expect(credentialedFetch(endpoint, base)(url, init)).rejects.toThrow(TypeError);
-    expect(seen).toHaveLength(1);
+    expect(seen).toHaveLength(location === undefined ? 0 : 1);
+  });
+
+  it("allows plain HTTP to this machine and to a forge the user serves so", async () => {
+    const { base, seen } = fake({
+      "http://127.0.0.1:8080/mcp": () => new Response("ok"),
+      "http://forge.lan:3000/api": () => new Response("ok"),
+    });
+    await credentialedFetch(forge, base)("http://127.0.0.1:8080/mcp");
+    await credentialedFetch(
+      { ...forge, origin: "http://forge.lan:3000" },
+      base,
+    )("http://forge.lan:3000/api");
+    expect(seen).toHaveLength(2);
   });
 
   it("refuses an address that embeds credentials", async () => {

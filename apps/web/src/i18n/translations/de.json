@@ -8610,6 +8610,7 @@
   "5b8af162266dbf48": "Füge eine server.json, ein MCPB-manifest.json oder eine https://-Adresse ein.",
   "341368775ec85870": "Das ist keine gültige Adresse.",
   "59c38191de27fcfa": "Das ist kein gültiges JSON. Füge die gesamte server.json oder MCPB manifest.json ein.",
+  "25fe1032a2033cae": "Dieser Server wird nur als Bundles veröffentlicht. Installiere ihn aus dem Verzeichnis.",
   "f84879ada73428c9": "Installiert",
   "94670bc08afc8a1a": "Agenten rufen seine Tools als {pattern} auf.",
   "90a258fff61fd77e": "Aus",

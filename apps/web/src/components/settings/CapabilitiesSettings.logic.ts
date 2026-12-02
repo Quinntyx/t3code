@@ -96,6 +96,13 @@ export const readCustomServer = (text: string): CustomServerRead => {
   }
   const parsed = parseMcpRegistration(json);
   if (!parsed.ok) return { kind: "error", message: parsed.message };
+  // A bundle needs downloading and unpacking, which only the directory does.
+  if (parsed.registration.variant?.kind === "bundle") {
+    return {
+      kind: "error",
+      message: m(msg("This server is published only as bundles. Install it from the directory.")),
+    };
+  }
   return { kind: "document", json };
 };
 

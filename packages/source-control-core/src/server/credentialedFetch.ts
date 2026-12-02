@@ -19,6 +19,14 @@ const MAX_REDIRECTS = 5;
 const isRedirect = (status: number) =>
   status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
 
+const isLoopback = (url: URL) =>
+  url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
+
+/** Plain HTTP reaches only this machine, or the binding's own origin when the user serves it so. */
+const allowedScheme = (binding: CredentialBinding, url: URL) =>
+  url.protocol === "https:" ||
+  (url.protocol === "http:" && (isLoopback(url) || url.origin === binding.origin));
+
 const within = (binding: CredentialBinding, url: URL) =>
   url.origin === binding.origin &&
   (binding.pathname === undefined || url.pathname === binding.pathname);
@@ -26,7 +34,8 @@ const within = (binding: CredentialBinding, url: URL) =>
 /**
  * `fetch` that adds `binding.headers` only to requests inside the binding and follows redirects
  * itself, judging every hop again. The caller's own headers go only to the first address's
- * origin. A redirect to plain HTTP from HTTPS, or of a request other than GET or HEAD, is refused.
+ * origin. Every hop must use HTTPS, except to this machine or the binding's own plain-HTTP
+ * origin; a redirect from HTTPS to HTTP, or of a request other than GET or HEAD, is refused.
  */
 export const credentialedFetch =
   (binding: CredentialBinding, base: typeof globalThis.fetch = globalThis.fetch) =>
@@ -40,6 +49,9 @@ export const credentialedFetch =
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
       if (url.username !== "" || url.password !== "") {
         throw new TypeError("A request address must not embed credentials.");
+      }
+      if (!allowedScheme(binding, url)) {
+        throw new TypeError("Refused a request over plain HTTP.");
       }
       const headers = new Headers(url.origin === first.origin ? init?.headers : undefined);
       if (within(binding, url)) {

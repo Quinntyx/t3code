@@ -189,6 +189,10 @@ const repositoryItem = (
   };
 };
 
+type Resolved =
+  | RegisteredMcpServerSource
+  | { readonly kind: "bundle"; readonly bytes: Uint8Array; readonly sha256?: string | undefined };
+
 export class McpCatalogService extends Context.Service<
   McpCatalogService,
   {
@@ -310,20 +314,19 @@ const make = Effect.gen(function* () {
     return { items, nextCursor: encodeCursor(next), unavailable } satisfies McpCatalogSearchResult;
   });
 
-  /** The registered server `ref` resolves to here, with any bundle unpacked as `id`'s. */
+  /**
+   * What `ref` resolves to here: a source to register, or a bundle's bytes. Unpacking is left to
+   * the install, so the step that makes a bundle directory is the one that saves or deletes it.
+   */
   const resolve = Effect.fn("McpCatalogService.resolve")(function* (
-    id: string,
     ref: McpCatalogRef,
     variant: McpVariantRef | undefined,
   ) {
-    const unpack = (bytes: Uint8Array, sha256?: string) =>
-      bundles.install({ id, bytes, sha256 }).pipe(
-        Effect.map(({ bundleDir, manifest }): RegisteredMcpServerSource => ({
-          kind: "mcpb",
-          manifest,
-          bundleDir,
-        })),
-      );
+    const unpack = (bytes: Uint8Array, sha256?: string): Resolved => ({
+      kind: "bundle",
+      bytes,
+      sha256,
+    });
     /**
      * A server.json's chosen variant: stored as it is, or, for a bundle, fetched with `download`
      * and unpacked. A repository's own document downloads through its forge, with its access.
@@ -336,7 +339,7 @@ const make = Effect.gen(function* () {
       if (!parsed.ok) return yield* failure("unsupported", parsed.message);
       const chosen = parsed.registration.variant;
       if (chosen?.kind !== "bundle") {
-        const source: RegisteredMcpServerSource = {
+        const source: Resolved = {
           kind: "server.json",
           document,
           ...(chosen === undefined ? {} : { variant: { kind: chosen.kind, index: chosen.index } }),
@@ -366,7 +369,7 @@ const make = Effect.gen(function* () {
       const pkg = bundles.find((bundle) => bundle.identifier === picked)?.pkg;
       const url = URL.parse(picked);
       if (url === null) return yield* failure("unsupported", "The bundle has no download address.");
-      return yield* unpack(yield* download(url), asString(pkg?.fileSha256));
+      return unpack(yield* download(url), asString(pkg?.fileSha256));
     });
 
     if (ref.kind === "registry") {
@@ -403,7 +406,7 @@ const make = Effect.gen(function* () {
       if (assetName === undefined) return yield* noBundleForHere(host.platform, host.arch);
       artifact = { kind: "release-asset", tag: ref.artifact.tag, assetName };
     }
-    return yield* unpack(
+    return unpack(
       yield* discovery.download({
         ...target,
         artifact,
@@ -450,10 +453,22 @@ const make = Effect.gen(function* () {
     const early = conflictOf(yield* registered, input);
     if (isMcpCatalogError(early)) return yield* early;
     if (early !== null) return early;
-    const source = yield* resolve(input.id, input.ref, input.variant);
-    const bundleDir = source.kind === "mcpb" ? source.bundleDir : undefined;
+    const resolved = yield* resolve(input.ref, input.variant);
+    // Set once this install has made a bundle directory, which it then owns until it is saved.
+    let bundleDir: string | undefined;
 
     return yield* Effect.gen(function* () {
+      const source: RegisteredMcpServerSource =
+        resolved.kind === "bundle"
+          ? yield* bundles
+              .install({ id: input.id, bytes: resolved.bytes, sha256: resolved.sha256 })
+              .pipe(
+                Effect.map(({ bundleDir: dir, manifest }) => {
+                  bundleDir = dir;
+                  return { kind: "mcpb", manifest, bundleDir: dir } as const;
+                }),
+              )
+          : resolved;
       const parsed = parseSource(source);
       if (!parsed.ok) return yield* failure("unsupported", parsed.message);
       const { registration } = parsed;
@@ -508,8 +523,8 @@ const make = Effect.gen(function* () {
       );
     }).pipe(
       Effect.onError(() => (bundleDir === undefined ? Effect.void : bundles.discard(bundleDir))),
-      // Saving and its cleanup run to the end together: a cancelled install cannot delete the bundle
-      // of a registration that was saved, nor leave one that was not.
+      // Unpacking, saving and cleanup run to the end together: a cancelled install cannot delete the
+      // bundle of a registration that was saved, nor leave one that was not.
       Effect.uninterruptible,
     );
   });

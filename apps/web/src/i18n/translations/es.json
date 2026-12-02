@@ -8608,6 +8608,7 @@
   "5b8af162266dbf48": "Pega un server.json, un manifest.json de MCPB o una dirección https://.",
   "341368775ec85870": "Esa dirección no es válida.",
   "59c38191de27fcfa": "Eso no es un JSON válido. Pega el archivo server.json o manifest.json de MCPB completo.",
+  "25fe1032a2033cae": "Este servidor solo se publica como paquetes. Instálalo desde el directorio.",
   "f84879ada73428c9": "Instalado",
   "94670bc08afc8a1a": "Los agentes llaman a sus herramientas como {pattern}.",
   "90a258fff61fd77e": "Desactivado",

@@ -8608,6 +8608,7 @@
   "5b8af162266dbf48": "Cole um server.json, um manifest.json do MCPB ou um endereço https://.",
   "341368775ec85870": "Esse endereço não é válido.",
   "59c38191de27fcfa": "Isso não é um JSON válido. Cole o arquivo server.json ou manifest.json do MCPB inteiro.",
+  "25fe1032a2033cae": "Este servidor é publicado apenas como pacotes. Instale-o pelo diretório.",
   "f84879ada73428c9": "Instalado",
   "94670bc08afc8a1a": "Os agentes chamam suas ferramentas como {pattern}.",
   "90a258fff61fd77e": "Desativado",

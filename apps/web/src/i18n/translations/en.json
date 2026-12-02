@@ -8616,6 +8616,7 @@
   "5b8af162266dbf48": "Paste a server.json, an MCPB manifest.json, or a https:// address.",
   "341368775ec85870": "That is not a valid address.",
   "59c38191de27fcfa": "That is not valid JSON. Paste the whole server.json or MCPB manifest.json.",
+  "25fe1032a2033cae": "This server is published only as bundles. Install it from the directory.",
   "f84879ada73428c9": "Installed",
   "94670bc08afc8a1a": "Agents call its tools as {pattern}.",
   "90a258fff61fd77e": "Off",

@@ -8614,6 +8614,7 @@
   "5b8af162266dbf48": "Klistra in en server.json, en MCPB-manifest.json eller en https://-adress.",
   "341368775ec85870": "Det är inte en giltig adress.",
   "59c38191de27fcfa": "Det är inte giltig JSON. Klistra in hela server.json eller MCPB manifest.json.",
+  "25fe1032a2033cae": "Den här servern publiceras bara som paket. Installera den från katalogen.",
   "f84879ada73428c9": "Installerad",
   "94670bc08afc8a1a": "Agenter anropar dess verktyg som {pattern}.",
   "90a258fff61fd77e": "Av",

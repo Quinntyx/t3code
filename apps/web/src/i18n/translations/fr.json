@@ -8609,6 +8609,7 @@
   "5b8af162266dbf48": "Collez un server.json, un manifest.json MCPB ou une adresse https://.",
   "341368775ec85870": "Cette adresse n'est pas valide.",
   "59c38191de27fcfa": "Ce n'est pas un JSON valide. Collez l'intégralité du fichier server.json ou manifest.json MCPB.",
+  "25fe1032a2033cae": "Ce serveur n'est publié que sous forme de bundles. Installez-le depuis l'annuaire.",
   "f84879ada73428c9": "Installé",
   "94670bc08afc8a1a": "Les agents appellent ses outils sous le nom {pattern}.",
   "90a258fff61fd77e": "Désactivé",

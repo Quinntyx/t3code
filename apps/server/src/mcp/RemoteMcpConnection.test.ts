@@ -11,7 +11,8 @@ import { connectRemote } from "./RemoteMcpConnection.ts";
 
 /**
  * A stateful MCP endpoint that wants an API key header. `restart` forgets every session, as a
- * server process that was redeployed does, so the next request with an old session gets 404.
+ * server process that was redeployed does, so the next request with an old session gets 404;
+ * `goDown` also refuses new sessions, as a host that went offline does.
  */
 const startEndpoint = Effect.acquireRelease(
   Effect.promise(
@@ -20,10 +21,12 @@ const startEndpoint = Effect.acquireRelease(
         readonly url: string;
         readonly keysSeen: Array<string | undefined>;
         readonly restart: () => void;
+        readonly goDown: () => void;
         readonly server: NodeHttp.Server;
       }>((resolve) => {
         const sessions = new Map<string, StreamableHTTPServerTransport>();
         const keysSeen: Array<string | undefined> = [];
+        let down = false;
         const server = NodeHttp.createServer((req, res) => {
           const key = req.headers["x-api-key"];
           keysSeen.push(typeof key === "string" ? key : undefined);
@@ -39,6 +42,10 @@ const startEndpoint = Effect.acquireRelease(
               return res.end();
             }
             return void transport.handleRequest(req, res);
+          }
+          if (down) {
+            res.writeHead(503);
+            return res.end();
           }
           const transport = new StreamableHTTPServerTransport({
             sessionIdGenerator: () => NodeCrypto.randomUUID(),
@@ -56,6 +63,10 @@ const startEndpoint = Effect.acquireRelease(
             url: `http://127.0.0.1:${port}/mcp`,
             keysSeen,
             restart: () => sessions.clear(),
+            goDown: () => {
+              down = true;
+              sessions.clear();
+            },
             server,
           });
         });
@@ -82,5 +93,10 @@ it.live(
       endpoint.restart();
       const result = yield* connection.callTool("echo", {});
       expect(result.content).toEqual([{ type: "text", text: "echoed" }]);
+
+      // With no session to replace the lost one, the connection ends instead of staying listed.
+      endpoint.goDown();
+      yield* Effect.flip(connection.callTool("echo", {}));
+      expect((yield* connection.ended).needsSignIn).toBe(false);
     }).pipe(Effect.scoped),
 );

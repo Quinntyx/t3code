@@ -78,6 +78,20 @@ describe("readCustomServer", () => {
     { text: "not json", kind: "error" },
     { text: "https://", kind: "error" },
     { text: JSON.stringify({ packages: "nope" }), kind: "error" },
+    {
+      // Only the directory can download and unpack a bundle.
+      text: JSON.stringify({
+        name: "io.acme/native",
+        packages: [
+          {
+            registryType: "mcpb",
+            identifier: "https://a.dev/n.mcpb",
+            transport: { type: "stdio" },
+          },
+        ],
+      }),
+      kind: "error",
+    },
   ])("reads $text as $kind", ({ text, kind }) => {
     const read = readCustomServer(text);
     expect(read.kind).toBe(kind);

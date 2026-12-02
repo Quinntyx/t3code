@@ -226,7 +226,7 @@ const sourceLabel = (item: McpCatalogItem, gt: ReturnType<typeof useGT>) =>
 
 export function McpDirectory() {
   const gt = useGT();
-  const { scope, targets } = useSettingsScope();
+  const { targets } = useSettingsScope();
   const [query, setQuery] = useState("");
   const [installing, setInstalling] = useState<{
     readonly item: McpCatalogItem;
@@ -236,8 +236,9 @@ export function McpDirectory() {
   const writable = targets.filter((target) =>
     readEnvironmentScope(target.environmentId, AuthSettingsWriteScope),
   );
-  // Public directories are the same everywhere, so the first environment that can search asks.
-  const publicEnvironmentId = (scope.kind === "environment" ? targets : writable)[0] ?? null;
+  // Public directories are the same everywhere, so one environment asks: one that can install the
+  // results if there is one, else any, since browsing needs no write access.
+  const publicEnvironmentId = writable[0] ?? targets[0] ?? null;
   const github = useCatalogPages(publicEnvironmentId?.environmentId ?? null, "github", debounced);
   const official = useCatalogPages(
     publicEnvironmentId?.environmentId ?? null,

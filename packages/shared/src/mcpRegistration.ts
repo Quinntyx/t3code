@@ -470,9 +470,13 @@ const remoteFields = (value: ServerJsonRemote) =>
     ...value.headers.flatMap((header) => valueFields(header, header.name)),
   ]);
 
+/** A package's registry and name; a bundle's download address is cut to its file name. */
 const packageLabel = (raw: unknown) => {
   const entry = asRecord(raw);
-  return `${asString(entry?.registryType) ?? "package"} ${asString(entry?.identifier) ?? ""}`.trim();
+  const identifier = asString(entry?.identifier) ?? "";
+  const url = URL.canParse(identifier) ? new URL(identifier) : undefined;
+  const name = url === undefined ? identifier : (url.pathname.split("/").pop() ?? "");
+  return `${quoted(asString(entry?.registryType), "package")} ${name}`.trim();
 };
 
 /** Every way `document` can be run, in order: packages, then remotes. */

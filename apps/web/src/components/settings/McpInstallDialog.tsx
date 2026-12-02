@@ -134,8 +134,11 @@ export function McpInstallDialog({
       ...destinationIds.map(rowFor),
     ]);
     const config: Record<string, RegisteredMcpServerConfigValue> = {};
+    const secret = new Set(fields.flatMap((field) => (field.secret ? [field.key] : [])));
     for (const [key, value] of Object.entries(values)) {
-      if (value !== undefined) config[key] = value;
+      if (value === undefined) continue;
+      // A pasted key often carries a stray space or newline; one typed with spaces keeps them inside.
+      config[key] = secret.has(key) && typeof value === "string" ? value.trim() : value;
     }
     const results = await Promise.all(
       destinationIds.map(async (environmentId): Promise<DestinationRow> => {

@@ -313,7 +313,16 @@ const connect = Effect.fn("ExternalMcpServers.connect")(function* (
     );
   });
 
-  const settled = <A>(reply: JsonRpcReply, decode: (result: unknown) => A) =>
+  /**
+   * `reply`'s result, decoded. A start error goes to every client that can read server states,
+   * and a server's own text can echo a key it was given, so only a tool call's error keeps it:
+   * that answers the agent that made the call.
+   */
+  const settled = <A>(
+    reply: JsonRpcReply,
+    decode: (result: unknown) => A,
+    errorText: "own" | "fixed" = "fixed",
+  ) =>
     reply.error === undefined
       ? Effect.try({
           try: () => decode(reply.result),
@@ -322,7 +331,12 @@ const connect = Effect.fn("ExternalMcpServers.connect")(function* (
         })
       : Effect.fail(
           new ExternalMcpServerError({
-            message: reply.error.message ?? `JSON-RPC error ${reply.error.code ?? "unknown"}`,
+            message:
+              errorText === "own" && reply.error.message !== undefined
+                ? reply.error.message
+                : `The server refused the request (JSON-RPC error ${
+                    typeof reply.error.code === "number" ? reply.error.code : "unknown"
+                  }).`,
           }),
         );
 
@@ -444,7 +458,7 @@ const connect = Effect.fn("ExternalMcpServers.connect")(function* (
     request("tools/call", { name: toolName, arguments: args }).pipe(
       // Schema decoding converts wire base64 images, audio and blobs; `make` expects them already
       // decoded, so it rejects the child's raw content.
-      Effect.flatMap((reply) => settled(reply, decodeCallToolResult)),
+      Effect.flatMap((reply) => settled(reply, decodeCallToolResult, "own")),
       Effect.mapError((cause) =>
         isExternalMcpServerError(cause)
           ? cause

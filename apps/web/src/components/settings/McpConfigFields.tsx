@@ -156,9 +156,7 @@ function FieldControl({
           placeholder={emptyHint}
           value={typeof value === "string" ? value : ""}
           onChange={(event) =>
-            onChange(
-              event.currentTarget.value === "" ? undefined : event.currentTarget.value.trim(),
-            )
+            onChange(event.currentTarget.value === "" ? undefined : event.currentTarget.value)
           }
         />
       );
