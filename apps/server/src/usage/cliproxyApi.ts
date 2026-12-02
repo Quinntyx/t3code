@@ -377,7 +377,7 @@ const GROK_CLI_VERSION = "1.0.77";
 const ANTIGRAVITY_SUMMARY_URL =
   "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
 
-const claudeOAuthUsageLimits = Effect.fn("CliproxyApi.claudeOAuthUsage")(function* (
+const claudeOAuthUsageLimits = Effect.fn("CliproxyApi.claudeOAuthUsageLimits")(function* (
   call: HubCall,
   checkedAt: string,
 ) {
@@ -792,7 +792,6 @@ export const makeCliproxyApi = Effect.gen(function* () {
     hub: CliproxyHub,
     providers?: ReadonlySet<string>,
     fallbackModelsByProvider?: ReadonlyMap<string, ReadonlyArray<string>>,
-    reportedProviders?: ReadonlySet<string>,
   ): Effect.fn.Return<
     {
       readonly accounts: ReadonlyArray<UsageLimitSourceAccount>;
@@ -818,7 +817,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
         ? []
         : accounts.filter((account) => !account.disabled && !HUB_PROVIDERS.has(account.provider));
     // One lazy usage report per provider, shared by its accounts and only fetched when read.
-    // Discovery says which providers the hub reports; without discovery a 404 says it.
+    // A 404 marks a hub without the report; discovery's optional usage flag is not relied on.
     const hubUsage = new Map<
       string,
       Effect.Effect<Option.Option<HubUsage>, UsageLimitSourceError>
@@ -827,14 +826,12 @@ export const makeCliproxyApi = Effect.gen(function* () {
       if (hubUsage.has(account.provider)) continue;
       hubUsage.set(
         account.provider,
-        reportedProviders === undefined || reportedProviders.has(account.provider)
-          ? yield* Effect.cached(
-              unlessNotFound(
-                providerUsage(hub, account.provider),
-                "The hub returned an unexpected usage report.",
-              ),
-            )
-          : Effect.succeedNone,
+        yield* Effect.cached(
+          unlessNotFound(
+            providerUsage(hub, account.provider),
+            "The hub returned an unexpected usage report.",
+          ),
+        ),
       );
     }
     // Model lists are optional, so their lookups run apart from the quota reads and stop at one
@@ -977,11 +974,6 @@ export const makeCliproxyApi = Effect.gen(function* () {
               hub,
               new Set(native.map((provider) => provider.id)),
               nativeModels,
-              new Set(
-                native
-                  .filter((provider) => provider.usage_supported === true)
-                  .map((provider) => provider.id),
-              ),
             ).pipe(
               Effect.map((reading) => reading.accounts),
               Effect.catch(() => readHubUsage(native)),
