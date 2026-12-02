@@ -5,6 +5,7 @@ import {
   type RegisteredMcpServerEntry,
 } from "@t3tools/contracts";
 import type { SourceControlMcpDiscovery } from "@t3tools/source-control-core/server/driver";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
@@ -36,6 +37,17 @@ const notes = {
   remotes: [{ type: "streamable-http", url: "https://mcp.acme.dev/mcp" }],
 };
 
+/** One bundle per platform, as some listings publish; each environment takes its own. */
+const bundled = {
+  name: "io.acme/native",
+  version: "1.0.0",
+  packages: ["linux-x64", "darwin-arm64"].map((platform) => ({
+    registryType: "mcpb",
+    identifier: `https://downloads.acme.dev/native-${platform}.mcpb`,
+    transport: { type: "stdio" },
+  })),
+};
+
 const requested: Array<string> = [];
 
 const layerHttp = Layer.succeed(
@@ -43,8 +55,11 @@ const layerHttp = Layer.succeed(
   HttpClient.make((request) =>
     Effect.sync(() => {
       requested.push(request.url);
+      if (request.url.endsWith(".mcpb")) {
+        return HttpClientResponse.fromWeb(request, new Response("bundle bytes"));
+      }
       const body = request.url.includes("/versions/")
-        ? { server: notes }
+        ? { server: request.url.includes("native") ? bundled : notes }
         : { servers: [{ server: notes }], metadata: { nextCursor: "page-2" } };
       return HttpClientResponse.fromWeb(request, new Response(JSON.stringify(body)));
     }),
@@ -77,7 +92,11 @@ const layerCatalog = (existing: ReadonlyArray<RegisteredMcpServerEntry> = []) =>
           McpBundleInstaller.McpBundleInstaller,
           McpBundleInstaller.McpBundleInstaller.of({
             root: "/bundles",
-            install: () => Effect.die("unused"),
+            install: ({ id }) =>
+              Effect.succeed({
+                bundleDir: `/bundles/${id}`,
+                manifest: { name: "native", server: { mcp_config: { command: "./native" } } },
+              }),
             discard: () => Effect.void,
           }),
         ),
@@ -129,9 +148,11 @@ describe("McpCatalogService", () => {
         metadata: { origin: ref },
         source: {
           kind: "server.json",
-          document: { packages: [{ registryType: "npm" }], remotes: [] },
+          document: { packages: [{ registryType: "npm" }] },
         },
       });
+
+      expect(saved?.source).not.toHaveProperty("document.remotes");
 
       // A retry after a lost answer is the same install, answered again.
       const retried = yield* catalog.install({
@@ -152,6 +173,36 @@ describe("McpCatalogService", () => {
       );
       expect(other.reason).toBe("conflict");
     }).pipe(Effect.provide(layerCatalog())),
+  );
+
+  it.effect.each([
+    { platform: "linux", arch: "x64", downloads: "native-linux-x64.mcpb" },
+    { platform: "darwin", arch: "arm64", downloads: "native-darwin-arm64.mcpb" },
+    { platform: "win32", arch: "x64", downloads: undefined },
+  ] as const)(
+    "installs the $platform $arch bundle of a per-platform listing",
+    ({ platform, arch, downloads }) =>
+      Effect.gen(function* () {
+        const catalog = yield* McpCatalogService.McpCatalogService;
+        const install = catalog.install({
+          id: `native-${platform}`,
+          toolName: `native_${platform}`,
+          ref: { kind: "registry", registry: "official", name: bundled.name, version: "1.0.0" },
+          variant: { kind: "bundle", index: 0 },
+          config: {},
+        });
+        if (downloads === undefined) {
+          expect((yield* Effect.flip(install)).message).toContain("no bundle for win32 x64");
+          return;
+        }
+        yield* install;
+        expect(requested.at(-1)).toBe(`https://downloads.acme.dev/${downloads}`);
+      }).pipe(
+        // The service reads the machine when it is built, so these wrap the layer too.
+        Effect.provide(layerCatalog()),
+        Effect.provideService(HostProcess.Platform, platform),
+        Effect.provideService(HostProcess.Architecture, arch),
+      ),
   );
 
   it.effect.each([

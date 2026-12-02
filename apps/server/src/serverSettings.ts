@@ -1315,7 +1315,10 @@ const make = Effect.gen(function* () {
 
   const revalidateAndEmit = writeSemaphore.withPermits(1)(
     Effect.gen(function* () {
-      const { settings } = yield* reloadSettings;
+      const { settings, parseFailure } = yield* reloadSettings;
+      // A file that does not parse yields defaults, which are not what the user configured, so
+      // listeners keep the settings they had until the file reads again.
+      if (Option.isSome(parseFailure)) return;
       yield* emitChange(settings);
     }),
   );

@@ -536,7 +536,10 @@ it.live("releases a removed server's bundle and sign-in, and keeps them across a
         const removed = yield* watch(servers);
         yield* settings.updateSettings({ registeredMcpServers: { remote: null, bundled: null } });
         yield* Fiber.join(removed);
-        expect(released).toMatchObject({ discarded: ["/bundles/bundled"], forgotten: ["remote"] });
+        expect(released).toMatchObject({
+          discarded: ["/bundles/bundled"],
+          forgotten: ["remote", "bundled"],
+        });
       }),
     );
   }),

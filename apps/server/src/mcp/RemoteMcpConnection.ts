@@ -51,11 +51,16 @@ const endpointFetch =
   (url, init) => {
     const target = new URL(url);
     const merged = new Headers(init?.headers);
-    if (target.origin === endpoint.origin && target.pathname === endpoint.pathname) {
+    const scoped =
+      Object.keys(headers).length > 0 &&
+      target.origin === endpoint.origin &&
+      target.pathname === endpoint.pathname;
+    if (scoped) {
       for (const [name, value] of Object.entries(headers)) merged.set(name, value);
     }
+    // A redirect would carry the headers to wherever it points, so a request with them gets none.
     // @effect-diagnostics-next-line globalFetch:off -- The SDK takes a fetch function; this only scopes headers.
-    return fetch(url, { ...init, headers: merged });
+    return fetch(url, { ...init, headers: merged, ...(scoped ? { redirect: "error" } : {}) });
   };
 
 /** The server no longer knows the session, as after a restart; a new one may succeed. */
@@ -107,18 +112,32 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
   watchClose(current);
   yield* Effect.addFinalizer(() => Effect.promise(() => current.close()).pipe(Effect.ignore));
 
+  // Requests that find the same session gone share one new session rather than opening several.
+  let reopening: Promise<Client> | undefined;
+  const replace = (stale: Client) => {
+    if (stale !== current) return Promise.resolve(current);
+    reopening ??= open()
+      .then((fresh) => {
+        current = fresh;
+        watchClose(fresh);
+        void stale.close().catch(() => undefined);
+        return fresh;
+      })
+      .finally(() => {
+        reopening = undefined;
+      });
+    return reopening;
+  };
+
   const settle = <A>(request: (client: Client) => Promise<A>) =>
     Effect.tryPromise({
       try: async () => {
+        const client = current;
         try {
-          return await request(current);
+          return await request(client);
         } catch (cause) {
           if (!isLostSession(cause)) throw cause;
-          const stale = current;
-          current = await open();
-          watchClose(current);
-          void stale.close().catch(() => undefined);
-          return await request(current);
+          return await request(await replace(client));
         }
       },
       catch: (cause) => ({ cause, error: remoteError(cause) }),

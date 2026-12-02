@@ -152,7 +152,7 @@ describe("sameListing", () => {
     host,
     repository: "acme/notes",
     commit,
-    artifact: { kind: "release-asset", tag: "v1", assetName },
+    artifact: { kind: "release-asset", tag: "v1", assetNames: [assetName] },
   });
 
   it.each([

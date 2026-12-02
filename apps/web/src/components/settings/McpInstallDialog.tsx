@@ -49,7 +49,9 @@ const variantKey = (variant: McpVariant) => `${variant.kind}:${variant.index}`;
 const variantLabel = (variant: McpVariant, gt: ReturnType<typeof useGT>) =>
   variant.kind === "remote"
     ? gt("Connect to {label}", { label: variant.label })
-    : gt("Run on this machine ({label})", { label: variant.label });
+    : variant.kind === "bundle"
+      ? gt("Install its bundle for each machine's platform")
+      : gt("Run on this machine ({label})", { label: variant.label });
 
 /**
  * Installs one directory listing on the chosen environments. The id is chosen once, so a retry
@@ -86,8 +88,13 @@ export function McpInstallDialog({
   const [chosen, setChosen] = useState<ReadonlyArray<EnvironmentId>>(
     defaults.map((target) => target.environmentId),
   );
+  // Bundles published per platform are one choice: each destination picks its own.
   const variants = (item.document === undefined ? [] : listMcpVariants(item.document)).filter(
-    (variant) => variant.unsupported === undefined,
+    (variant, index, all) =>
+      variant.unsupported === undefined &&
+      (variant.kind !== "bundle" ||
+        all.findIndex((other) => other.kind === "bundle" && other.unsupported === undefined) ===
+          index),
   );
   const [variant, setVariant] = useState<McpVariant | null>(variants[0] ?? null);
   const [toolName, setToolName] = useState(() => defaultToolName(item.name));

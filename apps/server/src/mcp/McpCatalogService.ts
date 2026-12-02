@@ -106,10 +106,11 @@ const registryItem = (
 
 const asArray = (value: unknown): ReadonlyArray<unknown> => (Array.isArray(value) ? value : []);
 
-// Release assets name platforms the way their build tools do, not as Node reports them.
+// Release assets name platforms the way their build tools do, not as Node reports them. No short
+// aliases: `win` is inside `darwin`.
 const PLATFORM_NAMES: Readonly<Record<string, ReadonlyArray<string>>> = {
-  darwin: ["darwin", "macos", "mac", "osx"],
-  win32: ["win32", "windows", "win"],
+  darwin: ["darwin", "macos", "osx"],
+  win32: ["win32", "windows"],
   linux: ["linux"],
 };
 const ARCH_NAMES: Readonly<Record<string, ReadonlyArray<string>>> = {
@@ -117,23 +118,24 @@ const ARCH_NAMES: Readonly<Record<string, ReadonlyArray<string>>> = {
   arm64: ["arm64", "aarch64"],
 };
 
-/** The release asset for this machine when a release ships one per platform, else the first. */
-const pickAsset = (names: ReadonlyArray<string>, platform: string, arch: string) => {
+/**
+ * The bundle for this machine: the only one, or the one naming its platform (and architecture,
+ * when several do). Undefined when several are offered and none is for this platform.
+ */
+const pickBundle = (names: ReadonlyArray<string>, platform: string, arch: string) => {
+  if (names.length === 1) return names[0];
   const mentions = (name: string, aliases: ReadonlyArray<string> | undefined) =>
     (aliases ?? []).some((alias) => name.toLowerCase().includes(alias));
-  return (
-    names.find(
-      (name) => mentions(name, PLATFORM_NAMES[platform]) && mentions(name, ARCH_NAMES[arch]),
-    ) ??
-    names.find((name) => mentions(name, PLATFORM_NAMES[platform])) ??
-    names[0]
-  );
+  const forPlatform = names.filter((name) => mentions(name, PLATFORM_NAMES[platform]));
+  return forPlatform.find((name) => mentions(name, ARCH_NAMES[arch])) ?? forPlatform[0];
 };
+
+const noBundleForHere = (platform: string, arch: string) =>
+  failure("unsupported", `This server publishes no bundle for ${platform} ${arch}.`);
 
 const repositoryItem = (
   provider: SourceControlProviderKind,
   repo: SourceControlMcpRepository,
-  host: { readonly platform: string; readonly arch: string },
 ): McpCatalogItem | undefined => {
   const base = {
     kind: "repository" as const,
@@ -144,16 +146,20 @@ const repositoryItem = (
   };
   const manifest =
     asRecord(asRecord(repo.manifest)?.server)?.mcp_config === undefined ? undefined : repo.manifest;
-  const asset = pickAsset(repo.release?.assetNames ?? [], host.platform, host.arch);
+  const [firstAsset, ...otherAssets] = repo.release?.assetNames ?? [];
   // The publisher's server.json describes the server best; otherwise a built bundle beats source.
   const choice: { readonly ref: McpCatalogRef; readonly document: unknown } | undefined =
     repo.serverJson !== undefined
       ? { ref: { ...base, artifact: { kind: "server-json" } }, document: repo.serverJson }
-      : asset !== undefined && repo.release !== undefined
+      : firstAsset !== undefined && repo.release !== undefined
         ? {
             ref: {
               ...base,
-              artifact: { kind: "release-asset", tag: repo.release.tag, assetName: asset },
+              artifact: {
+                kind: "release-asset",
+                tag: repo.release.tag,
+                assetNames: [firstAsset, ...otherAssets],
+              },
             },
             document: manifest,
           }
@@ -288,7 +294,7 @@ const make = Effect.gen(function* () {
     for (const { provider, page } of pages) {
       if (page.nextCursor !== null) next[provider] = page.nextCursor;
       const kind = provider as SourceControlProviderKind;
-      items.push(...page.repositories.flatMap((repo) => repositoryItem(kind, repo, host) ?? []));
+      items.push(...page.repositories.flatMap((repo) => repositoryItem(kind, repo) ?? []));
       unavailable.push(...page.unavailable.map((entry) => ({ provider: kind, ...entry })));
     }
     return { items, nextCursor: encodeCursor(next), unavailable } satisfies McpCatalogSearchResult;
@@ -327,8 +333,22 @@ const make = Effect.gen(function* () {
         };
         return { source, secretDefaults: sanitized.secretDefaults };
       }
-      const pkg = asRecord(asArray(asRecord(document)?.packages)[chosen.index]);
-      const url = URL.parse(asString(pkg?.identifier) ?? "");
+      // A listing may publish one bundle per platform; this environment takes its own.
+      const bundles = asArray(asRecord(document)?.packages).flatMap((raw) => {
+        const pkg = asRecord(raw);
+        const identifier = asString(pkg?.identifier);
+        return asString(pkg?.registryType) === "mcpb" && identifier !== undefined
+          ? [{ pkg, identifier }]
+          : [];
+      });
+      const picked = pickBundle(
+        bundles.map((bundle) => bundle.identifier),
+        host.platform,
+        host.arch,
+      );
+      if (picked === undefined) return yield* noBundleForHere(host.platform, host.arch);
+      const pkg = bundles.find((bundle) => bundle.identifier === picked)?.pkg;
+      const url = URL.parse(picked);
       if (url === null) return yield* failure("unsupported", "The bundle has no download address.");
       return yield* unpack(yield* download(url), asString(pkg?.fileSha256));
     });
@@ -361,10 +381,12 @@ const make = Effect.gen(function* () {
           }),
       );
     }
-    const artifact: SourceControlMcpArtifact =
-      ref.artifact.kind === "release-asset"
-        ? { kind: "release-asset", tag: ref.artifact.tag, assetName: ref.artifact.assetName }
-        : { kind: "archive", commit: ref.commit };
+    let artifact: SourceControlMcpArtifact = { kind: "archive", commit: ref.commit };
+    if (ref.artifact.kind === "release-asset") {
+      const assetName = pickBundle(ref.artifact.assetNames, host.platform, host.arch);
+      if (assetName === undefined) return yield* noBundleForHere(host.platform, host.arch);
+      artifact = { kind: "release-asset", tag: ref.artifact.tag, assetName };
+    }
     return yield* unpack(
       yield* discovery.download({
         ...target,
@@ -437,12 +459,7 @@ const make = Effect.gen(function* () {
       ]);
       const missing = missingMcpFields(registration.fields, config).map((field) => field.key);
       const document = source.kind === "server.json" ? asRecord(source.document) : undefined;
-      const metadata: RegisteredMcpServerMetadata = {
-        ...(registration.description === undefined
-          ? {}
-          : { description: registration.description }),
-        origin: input.ref,
-      };
+      const metadata: RegisteredMcpServerMetadata = { origin: input.ref };
       const entry: RegisteredMcpServerEntry = {
         id: input.id,
         // The registry title, such as "Context7", rather than its id `io.github.upstash/context7`.

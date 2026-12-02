@@ -489,9 +489,11 @@ const pickVariant = (
 ): McpVariant | McpRegistrationFailure => {
   const variants = listMcpVariants(document);
   if (variants.length === 0) return failure("server.json has no packages or remotes.");
+  // Unnamed, the choice is one T3 runs from the document itself; a bundle needs installing first.
+  const runnable = variants.filter((variant) => variant.unsupported === undefined);
   const chosen =
     ref === undefined
-      ? (variants.find((variant) => variant.unsupported === undefined) ?? variants[0]!)
+      ? (runnable.find((variant) => variant.kind !== "bundle") ?? runnable[0] ?? variants[0]!)
       : variants.find((variant) => variant.kind === ref.kind && variant.index === ref.index);
   if (chosen === undefined) return failure("server.json has no such package or remote.");
   return chosen.unsupported === undefined ? chosen : failure(chosen.unsupported);
@@ -637,6 +639,106 @@ export function mcpSecretKeys(json: unknown): ReadonlySet<string> {
   return new Set(fields.flatMap((field) => (field.secret ? [field.key] : [])));
 }
 
+/** `input` with each of `keys` it supplies marked secret: itself, or the template variables named. */
+const markSecretInput = (
+  input: Readonly<Record<string, unknown>>,
+  key: string,
+  keys: ReadonlySet<string>,
+): Readonly<Record<string, unknown>> => {
+  const template = asString(input.value);
+  const named = template === undefined ? [] : placeholderKeys(template);
+  if (named.length === 0) return keys.has(key) ? { ...input, isSecret: true } : input;
+  const variables = { ...asRecord(input.variables) };
+  for (const name of named) {
+    if (keys.has(name)) variables[name] = { ...asRecord(variables[name]), isSecret: true };
+  }
+  return { ...input, variables };
+};
+
+const markSecretArguments = (raw: unknown, prefix: string, keys: ReadonlySet<string>) =>
+  asArray(raw).map((item, index) => {
+    const input = asRecord(item);
+    if (input === undefined) return item;
+    const flag = input.type === "named" ? asString(input.name) : undefined;
+    const key =
+      asString(input.valueHint) ??
+      (flag === undefined ? `${prefix}_${index + 1}` : flag.replaceAll(/^-+/gu, ""));
+    return markSecretInput(input, key, keys);
+  });
+
+const markSecretKeyValues = (raw: unknown, keys: ReadonlySet<string>) =>
+  asArray(raw).map((item) => {
+    const input = asRecord(item);
+    const name = asString(input?.name)?.trim();
+    return input === undefined || name === undefined ? item : markSecretInput(input, name, keys);
+  });
+
+/**
+ * `document` with every input that supplies a key some part of it declares secret marked secret
+ * too, so keeping one variant, or showing one, never makes a secret value plain.
+ */
+const withSecretKeysMarked = (
+  document: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> => {
+  const keys = mcpSecretKeys(document);
+  if (keys.size === 0) return document;
+  if (isMcpb(document)) {
+    return {
+      ...document,
+      user_config: Object.fromEntries(
+        Object.entries(asRecord(document.user_config) ?? {}).map(([key, config]) => [
+          key,
+          keys.has(key) ? { ...asRecord(config), sensitive: true } : config,
+        ]),
+      ),
+    };
+  }
+  // Only keys already present are rewritten, so cleaning a clean document changes nothing.
+  const present = <A>(record: Readonly<Record<string, unknown>>, key: string, value: () => A) =>
+    record[key] === undefined ? {} : { [key]: value() };
+  return {
+    ...document,
+    ...present(document, "packages", () =>
+      asArray(document.packages).map((raw) => {
+        const pkg = asRecord(raw);
+        return pkg === undefined
+          ? raw
+          : {
+              ...pkg,
+              ...present(pkg, "environmentVariables", () =>
+                markSecretKeyValues(pkg.environmentVariables, keys),
+              ),
+              ...present(pkg, "runtimeArguments", () =>
+                markSecretArguments(pkg.runtimeArguments, "runtime_argument", keys),
+              ),
+              ...present(pkg, "packageArguments", () =>
+                markSecretArguments(pkg.packageArguments, "argument", keys),
+              ),
+            };
+      }),
+    ),
+    ...present(document, "remotes", () =>
+      asArray(document.remotes).map((raw) => {
+        const remote = asRecord(raw);
+        return remote === undefined
+          ? raw
+          : {
+              ...remote,
+              ...present(remote, "headers", () => markSecretKeyValues(remote.headers, keys)),
+              ...present(remote, "variables", () =>
+                Object.fromEntries(
+                  Object.entries(asRecord(remote.variables) ?? {}).map(([name, variable]) => [
+                    name,
+                    keys.has(name) ? { ...asRecord(variable), isSecret: true } : variable,
+                  ]),
+                ),
+              ),
+            };
+      }),
+    ),
+  };
+};
+
 const SECRET_FLAGS = ["isSecret", "sensitive"] as const;
 const isSecretInput = (input: Readonly<Record<string, unknown>>) =>
   SECRET_FLAGS.some((flag) => input[flag] === true);
@@ -714,8 +816,9 @@ export function sanitizeMcpDocument(
   json: unknown,
   variant?: McpVariantRef,
 ): { readonly document: unknown; readonly secretDefaults: Readonly<Record<string, string>> } {
-  const document = asRecord(secretLiteralsAsDefaults(json, false));
-  if (document === undefined) return { document: json, secretDefaults: {} };
+  const literalsMoved = asRecord(secretLiteralsAsDefaults(json, false));
+  if (literalsMoved === undefined) return { document: json, secretDefaults: {} };
+  const document = withSecretKeysMarked(literalsMoved);
   const parsed = parseMcpRegistration(document, variant);
   const secretDefaults = Object.fromEntries(
     (parsed.ok ? parsed.registration.fields : []).flatMap((field) =>
@@ -723,14 +826,13 @@ export function sanitizeMcpDocument(
     ),
   );
   const chosen = parsed.ok ? parsed.registration.variant : undefined;
+  const { packages: _packages, remotes: _remotes, ...rest } = document;
   const trimmed =
     chosen === undefined
       ? document
-      : {
-          ...document,
-          packages: chosen.kind === "remote" ? [] : [variantRaw(document, chosen)],
-          remotes: chosen.kind === "remote" ? [variantRaw(document, chosen)] : [],
-        };
+      : chosen.kind === "remote"
+        ? { ...rest, remotes: [variantRaw(document, chosen)] }
+        : { ...rest, packages: [variantRaw(document, chosen)] };
   return { document: withoutSecretDefaults(trimmed, false), secretDefaults };
 }
 
@@ -739,7 +841,7 @@ export function sanitizeMcpDocument(
  * its index means the same on the server, but no secret input carrying a default or choices.
  */
 export const listingDocument = (json: unknown): unknown => {
-  const document = asRecord(secretLiteralsAsDefaults(json, false)) ?? {};
+  const document = withSecretKeysMarked(asRecord(secretLiteralsAsDefaults(json, false)) ?? {});
   // Registries add metadata, such as a repository's whole README, that clients never read.
   const kept = isMcpb(document) ? MCPB_LISTING_KEYS : SERVER_JSON_LISTING_KEYS;
   return withoutSecretDefaults(

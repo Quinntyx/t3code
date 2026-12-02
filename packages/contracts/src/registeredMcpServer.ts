@@ -34,19 +34,16 @@ export const McpCatalogRef = Schema.Union([
       Schema.Struct({
         kind: Schema.Literal("release-asset"),
         tag: TrimmedNonEmptyString,
-        assetName: TrimmedNonEmptyString,
+        /** Every bundle the release ships; each destination picks the one for its own platform. */
+        assetNames: Schema.NonEmptyArray(TrimmedNonEmptyString),
       }),
     ]),
   }),
 ]);
 export type McpCatalogRef = typeof McpCatalogRef.Type;
 
-/** Details and where a directory install came from; absent on pasted servers. */
+/** Where a directory install came from; absent on pasted servers. */
 export const RegisteredMcpServerMetadata = Schema.Struct({
-  description: Schema.optionalKey(Schema.String),
-  iconUrl: Schema.optionalKey(TrimmedNonEmptyString),
-  repositoryUrl: Schema.optionalKey(TrimmedNonEmptyString),
-  websiteUrl: Schema.optionalKey(TrimmedNonEmptyString),
   origin: Schema.optionalKey(McpCatalogRef),
 });
 export type RegisteredMcpServerMetadata = typeof RegisteredMcpServerMetadata.Type;

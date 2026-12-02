@@ -554,7 +554,9 @@ describe("variants", () => {
 
   it("keeps only the chosen variant in the stored document", () => {
     const { document } = sanitizeMcpDocument(mixed, { kind: "remote", index: 0 });
-    expect(document).toMatchObject({ packages: [], remotes: mixed.remotes });
+    expect(document).toEqual({ name: mixed.name, remotes: mixed.remotes });
+    // Cleaning a clean document changes nothing, so writing an entry back is not an edit.
+    expect(sanitizeMcpDocument(document).document).toEqual(document);
     expect(parseMcpRegistration(document)).toMatchObject({
       ok: true,
       registration: { variant: { kind: "remote", index: 0 } },
@@ -622,6 +624,38 @@ describe("documents as stored and listed", () => {
     expect(secretDefaults).toEqual({ API_KEY: "sk-literal", token: "sk-arg" });
     expect(JSON.stringify(document)).not.toMatch(/sk-literal|sk-arg/u);
     expect(JSON.stringify(listingDocument(withLiteralKey))).not.toMatch(/sk-literal|sk-arg/u);
+  });
+
+  it("keeps a key secret in the kept variant when another variant declares it so", () => {
+    const document = serverJson([
+      stdioPackage({ environmentVariables: [{ name: "KEY", isSecret: true }] }),
+      stdioPackage({
+        registryType: "pypi",
+        identifier: "acme-notes",
+        environmentVariables: [{ name: "KEY", default: "published" }],
+      }),
+    ]);
+    const stored = sanitizeMcpDocument(document, { kind: "package", index: 1 });
+    expect(stored.secretDefaults).toEqual({ KEY: "published" });
+    expect(JSON.stringify(stored.document)).not.toContain("published");
+    expect(fieldsOf(stored.document)).toEqual([
+      expect.objectContaining({ key: "KEY", secret: true }),
+    ]);
+  });
+
+  it("runs a package rather than a bundle when no variant is named", () => {
+    const document = serverJson([
+      {
+        registryType: "mcpb",
+        identifier: "https://acme.dev/notes-linux-x64.mcpb",
+        transport: { type: "stdio" },
+      },
+      stdioPackage(),
+    ]);
+    expect(parseMcpRegistration(document)).toMatchObject({
+      ok: true,
+      registration: { variant: { kind: "package", index: 1 } },
+    });
   });
 
   it("lists only what the parser reads", () => {

@@ -9998,6 +9998,7 @@
   "8f0306840f0ad56f": "Start with a lowercase letter and use only a-z, 0-9, _ and -.",
   "a963981ff075f98d": "How it runs",
   "1828c39d3a802494": "Connect to {label}",
+  "4546ffc0ef990d90": "Install its bundle for each machine's platform",
   "fbf80cca6f31b19a": "Run on this machine ({label})",
   "7484b9dccf038aaa": "Install on",
   "8e9bd06497d03e44": "Installing on {environment}…",

@@ -669,7 +669,7 @@ const make = Effect.gen(function* () {
 
   /**
    * After the servers using them stopped: deletes each installed bundle no entry references any
-   * more, and forgets the sign-in of each entry that was removed or now points elsewhere.
+   * more, and forgets the sign-in of each entry that was removed or whose source changed.
    */
   const release = Effect.fn("ExternalMcpServers.release")(function* (
     previous: ReadonlyMap<string, RegisteredMcpServerEntry>,
@@ -681,12 +681,9 @@ const make = Effect.gen(function* () {
       const dir = McpBundleInstaller.bundleDirOf(entry);
       // `discard` only removes directories the installer made, never a pasted bundle's.
       if (dir !== undefined && !kept.has(dir)) yield* bundles.discard(dir);
-      const url = remoteUrlOf(entry, host);
+      // A sign-in belongs to the server as published; editing its settings keeps it.
       const replacement = nextById.get(id);
-      if (
-        url !== undefined &&
-        (replacement === undefined || remoteUrlOf(replacement, host) !== url)
-      ) {
+      if (replacement === undefined || !sameJson(replacement.source, entry.source)) {
         yield* remoteAuth.forget(id);
       }
     }

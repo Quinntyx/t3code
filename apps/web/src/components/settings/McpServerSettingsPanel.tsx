@@ -166,43 +166,50 @@ function ServerDetail({
             title={gt("Endpoint")}
             description={remoteUrl}
             control={
-              runtime?.signedIn === true ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => void signOut({ environmentId, input: { id: entry.id } })}
-                >
-                  <T>Sign out</T>
-                </Button>
-              ) : runtime?.phase !== "needs-sign-in" ? null : (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => {
-                    void (async () => {
-                      const result = await signInStart({ environmentId, input: { id: entry.id } });
-                      if (result._tag === "Failure") {
-                        toastManager.add({
-                          type: "error",
-                          title: gt("Sign-in did not start"),
-                          description: formatEnvironmentQueryError(result.cause),
+              <>
+                {runtime?.signedIn === true ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void signOut({ environmentId, input: { id: entry.id } })}
+                  >
+                    <T>Sign out</T>
+                  </Button>
+                ) : null}
+                {/* A stored grant can expire or be revoked, so signing in again needs no sign-out. */}
+                {runtime?.phase !== "needs-sign-in" ? null : (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      void (async () => {
+                        const result = await signInStart({
+                          environmentId,
+                          input: { id: entry.id },
                         });
-                        return;
-                      }
-                      if (result.value.authorizationUrl === null) {
-                        toastManager.add({
-                          type: "info",
-                          title: gt("Already signed in"),
-                        });
-                        return;
-                      }
-                      setAuthorizationUrl(result.value.authorizationUrl);
-                    })();
-                  }}
-                >
-                  <T>Sign in</T>
-                </Button>
-              )
+                        if (result._tag === "Failure") {
+                          toastManager.add({
+                            type: "error",
+                            title: gt("Sign-in did not start"),
+                            description: formatEnvironmentQueryError(result.cause),
+                          });
+                          return;
+                        }
+                        if (result.value.authorizationUrl === null) {
+                          toastManager.add({
+                            type: "info",
+                            title: gt("Already signed in"),
+                          });
+                          return;
+                        }
+                        setAuthorizationUrl(result.value.authorizationUrl);
+                      })();
+                    }}
+                  >
+                    <T>Sign in</T>
+                  </Button>
+                )}
+              </>
             }
           />
         </SettingsSection>

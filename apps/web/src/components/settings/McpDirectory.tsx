@@ -157,7 +157,8 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
   const nextCursors: Record<string, string> = {};
   const errors: string[] = [];
   let loading = false;
-  let denied = false;
+  // Hidden only when no environment may list forges; one without the grant hides only its own.
+  let deniedEnvironments = 0;
   for (const { environmentId, results } of rows) {
     let nextCursor: string | null = null;
     for (const result of results) {
@@ -166,7 +167,7 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
         const failure = Cause.findErrorOption(result.cause);
         // A connection without the write grant cannot list forges; that is not an error to show.
         if (failure._tag === "Some" && isAuthorizationError(failure.value)) {
-          denied = true;
+          deniedEnvironments += 1;
         } else {
           errors.push(formatEnvironmentQueryError(result.cause));
         }
@@ -195,7 +196,7 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
     items: [...items.values()],
     unavailable,
     loading,
-    denied,
+    denied: rows.length > 0 && deniedEnvironments === rows.length,
     error: errors[0] ?? null,
     canLoadMore: pending.length > 0,
     loadMore: () => {
@@ -296,7 +297,12 @@ export function McpDirectory() {
     );
   };
 
-  const row = (item: McpCatalogItem) => {
+  /** A listing's row: its install action, or why it cannot be installed. */
+  const row = (
+    item: McpCatalogItem,
+    environmentIds: ReadonlyArray<EnvironmentId>,
+    linkedEnvironmentIds?: ReadonlyArray<EnvironmentId>,
+  ) => {
     const variants = listMcpVariants(item.document);
     const unsupported =
       item.document !== undefined && variants.length > 0 && variants.every((v) => v.unsupported)
@@ -308,7 +314,7 @@ export function McpDirectory() {
         item={item}
         action={
           unsupported === null ? (
-            listingAction(item, writableIds)
+            listingAction(item, environmentIds, linkedEnvironmentIds)
           ) : (
             <p className="max-w-40 text-right text-xs text-muted-foreground">
               {gt("Can't install: {reason}", { reason: unsupported })}
@@ -355,7 +361,7 @@ export function McpDirectory() {
                 </p>
               ) : null}
               {publicItems.length > 0 ? (
-                <DiscoveryList>{publicItems.map(row)}</DiscoveryList>
+                <DiscoveryList>{publicItems.map((item) => row(item, writableIds))}</DiscoveryList>
               ) : publicLoading ? null : (
                 <p className="py-4 text-sm text-muted-foreground">
                   <T>No servers match that search.</T>
@@ -393,13 +399,9 @@ export function McpDirectory() {
             )}
             {linked.items.length > 0 ? (
               <DiscoveryList>
-                {linked.items.map(({ item, environmentIds }) => (
-                  <CatalogRow
-                    key={JSON.stringify(item.ref)}
-                    item={item}
-                    action={listingAction(item, environmentIds, environmentIds)}
-                  />
-                ))}
+                {linked.items.map(({ item, environmentIds }) =>
+                  row(item, environmentIds, environmentIds),
+                )}
               </DiscoveryList>
             ) : linked.loading ? (
               <p className="py-2 text-sm text-muted-foreground">
