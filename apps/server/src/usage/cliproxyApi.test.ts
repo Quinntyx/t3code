@@ -1239,7 +1239,12 @@ describe("CLIProxyAPI v8 provider discovery", () => {
           providers: {
             providers: [...v8.providers.providers, ...claude.providers.providers],
           },
-          usage: { ...v8.usage, ...claude.usage, mistral: { token: "sk-do-not-publish" } },
+          usage: {
+            ...v8.usage,
+            ...claude.usage,
+            mistral: { token: "sk-do-not-publish" },
+            openrouter: { provider_id: "openrouter", error: "sk-do-not-publish" },
+          },
           usageStatus: { mistral: 502 },
         },
         authFilesStatus: 500,
@@ -1247,10 +1252,12 @@ describe("CLIProxyAPI v8 provider discovery", () => {
       const api = yield* test.api;
       const result = yield* api.readAccounts(config);
       expect(JSON.stringify(result)).not.toContain("sk-do-not-publish");
-      expect(result.find((account) => account.id === "mistral")?.usageLimits).toMatchObject({
-        windows: [],
-        unavailable: { reason: "probeFailed" },
-      });
+      for (const id of ["mistral", "openrouter"]) {
+        expect(result.find((account) => account.id === id)?.usageLimits).toMatchObject({
+          windows: [],
+          unavailable: { reason: "probeFailed" },
+        });
+      }
       expect(
         result.find((account) => account.id === "opencode-go:a66e73f8b1866a2b")?.usageLimits
           .windows,

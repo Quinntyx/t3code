@@ -890,7 +890,9 @@ export const makeCliproxyApi = Effect.gen(function* () {
     const name = provider.name.trim() || provider.id;
     const models = providerModelIds(provider);
     const usage = yield* providerUsage(hub, provider.id).pipe(Effect.result);
-    if (usage._tag === "Failure") {
+    // A report without its account list is as unreadable as a failed one.
+    const reported = usage._tag === "Success" ? usage.success.accounts : undefined;
+    if (!reported) {
       return [
         {
           id: provider.id,
@@ -905,7 +907,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
         },
       ];
     }
-    return (usage.success.accounts ?? []).flatMap((account): Array<UsageLimitSourceAccount> => {
+    return reported.flatMap((account): Array<UsageLimitSourceAccount> => {
       const id = account.id?.trim();
       if (!id) return [];
       const label = account.label?.trim();
