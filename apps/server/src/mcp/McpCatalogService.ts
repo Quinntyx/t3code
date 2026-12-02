@@ -174,7 +174,9 @@ const repositoryItem = (
               assetNames: [firstAsset, ...otherAssets],
             },
           },
-          document: manifest,
+          // The release's own manifest is inside its bundle; the branch's may differ, so its
+          // settings show after install rather than from a file that is not what installs.
+          document: undefined,
         }
       : manifest !== undefined
         ? { ref: { ...base, artifact: { kind: "manifest" } }, document: manifest }
@@ -182,8 +184,8 @@ const repositoryItem = (
           ? { ref: { ...base, artifact: { kind: "server-json" } }, document: repo.serverJson }
           : undefined;
   if (choice === undefined) return undefined;
-  const parsed = choice.document === undefined ? undefined : parseMcpRegistration(choice.document);
-  const displayName = parsed?.ok === true ? parsed.registration.name : repo.repository;
+  const named = parseMcpRegistration(choice.document ?? manifest);
+  const displayName = named.ok ? named.registration.name : repo.repository;
   return {
     ref: choice.ref,
     name: repo.repository,

@@ -823,7 +823,8 @@ interface ConnectionEntry {
   readonly config: Readonly<Record<string, McpConfigValue>>;
 }
 
-// MCPB templates: `${__dirname}`, `${HOME}` and its folders, and `${user_config.KEY}`.
+// MCPB templates: `${__dirname}`, `${HOME}` and its folders, the path separator as
+// `${pathSeparator}` or `${/}`, and `${user_config.KEY}`.
 const MCPB_SUBSTITUTION = /\$\{([A-Za-z0-9_./-]+)\}/gu;
 const MCPB_LIST_ARGUMENT = /^\$\{user_config\.([A-Za-z0-9_./-]+)\}$/u;
 
@@ -848,6 +849,8 @@ const resolveMcpbLaunch = (
     ["DESKTOP", `${home}/Desktop`],
     ["DOCUMENTS", `${home}/Documents`],
     ["DOWNLOADS", `${home}/Downloads`],
+    ["pathSeparator", platform === "win32" ? "\\" : "/"],
+    ["/", platform === "win32" ? "\\" : "/"],
   ]);
   const builtIn = (template: string) =>
     template.replaceAll(MCPB_SUBSTITUTION, (match, key: string) => builtIns.get(key) ?? match);

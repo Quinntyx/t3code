@@ -160,7 +160,16 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
   };
   const open = () => renewed(openOnce);
 
-  let current = yield* Effect.tryPromise({ try: open, catch: remoteError });
+  /** A failure as clients see it: a refused scope, wherever it happened, asks to sign in again. */
+  const failureOf = (cause: unknown, errorText: "own" | "fixed" = "fixed") =>
+    scopeRequired
+      ? new RemoteMcpError({
+          message: "The server needs more access. Sign in again to grant it.",
+          needsSignIn: true,
+        })
+      : remoteError(cause, errorText);
+
+  let current = yield* Effect.tryPromise({ try: open, catch: (cause) => failureOf(cause) });
   const watchClose = (client: Client) => {
     // Only the client in use ends the connection; one replaced after a lost session does not.
     client.onclose = () => {
@@ -220,15 +229,10 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
       Effect.map(({ value }) => value),
       Effect.tapError(({ ends, cause }) => {
         // What ends the connection is shown to clients, so it is always in fixed words.
-        const error = scopeRequired
-          ? new RemoteMcpError({
-              message: "The server needs more access. Sign in again to grant it.",
-              needsSignIn: true,
-            })
-          : remoteError(cause);
+        const error = failureOf(cause);
         return ends || error.needsSignIn ? Deferred.succeed(ended, error) : Effect.void;
       }),
-      Effect.mapError(({ cause }) => remoteError(cause, errorText)),
+      Effect.mapError(({ cause }) => failureOf(cause, errorText)),
     );
 
   const listTools = Effect.gen(function* () {

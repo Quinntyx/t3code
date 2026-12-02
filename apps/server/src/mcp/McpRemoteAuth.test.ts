@@ -32,6 +32,15 @@ interface ChallengeHold {
 /** Client registrations the fixture accepted, across every test. */
 let registrations = 0;
 
+/** The access token the endpoint accepts; `expire` moves it on, as time passing would. */
+const tokens = {
+  accepted: "good-token",
+  next: "fresh-token",
+  /** Another origin the metadata can name for the token endpoint, as a changed discovery would. */
+  endpoint: undefined as string | undefined,
+  refreshes: 0,
+};
+
 const fixture = (hold?: ChallengeHold) =>
   Effect.acquireRelease(
     Effect.promise(
@@ -54,7 +63,7 @@ const fixture = (hold?: ChallengeHold) =>
               return json(res, {
                 issuer: `${origin}/as`,
                 authorization_endpoint: `${origin}/as/authorize`,
-                token_endpoint: `${origin}/as/token`,
+                token_endpoint: `${tokens.endpoint ?? origin}/as/token`,
                 registration_endpoint: `${origin}/as/register`,
                 response_types_supported: ["code"],
                 code_challenge_methods_supported: ["S256"],
@@ -69,14 +78,24 @@ const fixture = (hold?: ChallengeHold) =>
               req.on("data", (chunk: Buffer) => (body += chunk.toString()));
               req.on("end", () => {
                 const form = new URLSearchParams(body);
+                if (form.get("grant_type") === "refresh_token") {
+                  tokens.refreshes += 1;
+                  return form.get("refresh_token") === "refresh-1"
+                    ? json(res, { access_token: tokens.next, token_type: "Bearer" })
+                    : json(res, { error: "invalid_grant" }, 400);
+                }
                 return form.get("code") === "approved" && form.get("code_verifier")
-                  ? json(res, { access_token: "good-token", token_type: "Bearer" })
+                  ? json(res, {
+                      access_token: "good-token",
+                      refresh_token: "refresh-1",
+                      token_type: "Bearer",
+                    })
                   : json(res, { error: "invalid_grant" }, 400);
               });
               return;
             }
             if (url.pathname === "/mcp") {
-              if (req.headers.authorization !== "Bearer good-token") {
+              if (req.headers.authorization !== `Bearer ${tokens.accepted}`) {
                 hold?.reached();
                 void (hold?.release ?? Promise.resolve()).then(() => {
                   res.writeHead(401, {
@@ -164,6 +183,58 @@ it.live("signs a remote server in with a pasted callback and connects with its t
     expect(yield* auth.signedIn("notes")).toBe(false);
     expect((yield* Effect.flip(listTools(url, auth))).needsSignIn).toBe(true);
   }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.live(
+  "renews an expired sign-in by its refresh token alone, and asks again for a refused scope",
+  () =>
+    Effect.gen(function* () {
+      const { origin } = yield* startFixture;
+      const url = `${origin}/mcp`;
+      const auth = yield* McpRemoteAuth.McpRemoteAuth;
+      const state = new URL((yield* auth.start("notes", url)) ?? "").searchParams.get("state");
+      yield* auth.complete("notes", url, `${CALLBACK}?code=approved&state=${state}`);
+      const registered = registrations;
+
+      tokens.accepted = tokens.next;
+      expect(yield* listTools(url, auth)).toEqual(["echo"]);
+      expect(registrations).toBe(registered);
+
+      // A refused scope makes the next sign-in ask for it instead of renewing what is stored.
+      const signIn = yield* auth.connection("notes", url);
+      yield* Effect.promise(() => signIn!.requireScope("notes:write"));
+      const approval = new URL((yield* auth.start("notes", url)) ?? "");
+      expect(approval.searchParams.get("scope")).toContain("notes:write");
+    }).pipe(
+      Effect.scoped,
+      Effect.ensuring(Effect.sync(() => void (tokens.accepted = "good-token"))),
+      Effect.provide(layer),
+    ),
+);
+
+it.live("sends a refresh token only to the origin that issued it", () =>
+  Effect.gen(function* () {
+    const { origin } = yield* startFixture;
+    const url = `${origin}/mcp`;
+    const auth = yield* McpRemoteAuth.McpRemoteAuth;
+    const state = new URL((yield* auth.start("notes", url)) ?? "").searchParams.get("state");
+    yield* auth.complete("notes", url, `${CALLBACK}?code=approved&state=${state}`);
+
+    tokens.endpoint = origin.replace("127.0.0.1", "localhost");
+    tokens.accepted = tokens.next;
+    const refreshes = tokens.refreshes;
+    expect((yield* Effect.flip(listTools(url, auth))).needsSignIn).toBe(true);
+    expect(tokens.refreshes).toBe(refreshes);
+  }).pipe(
+    Effect.scoped,
+    Effect.ensuring(
+      Effect.sync(() => {
+        tokens.accepted = "good-token";
+        tokens.endpoint = undefined;
+      }),
+    ),
+    Effect.provide(layer),
+  ),
 );
 
 it.live("voids a sign-in in progress when the server is signed out", () =>

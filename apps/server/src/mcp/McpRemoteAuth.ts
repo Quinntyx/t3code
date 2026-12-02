@@ -2,9 +2,7 @@ import { McpServerSignInError } from "@t3tools/contracts";
 import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
 import {
   auth,
-  discoverOAuthServerInfo,
   extractWWWAuthenticateParams,
-  refreshAuthorization,
   type OAuthClientProvider,
   UnauthorizedError,
 } from "@modelcontextprotocol/sdk/client/auth.js";
@@ -28,6 +26,7 @@ import * as Semaphore from "effect/Semaphore";
 import {
   credentialedFetch,
   isSecureAddress,
+  RefusedRequest,
   withCredential,
 } from "@t3tools/source-control-core/server/credentialedFetch";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -56,6 +55,8 @@ interface StoredSignIn {
   readonly tokens?: OAuthTokens | undefined;
   /** Scope a request was refused for, asked for at the next sign-in. */
   readonly scope?: string | undefined;
+  /** Where the tokens were issued; their refresh token goes nowhere else. */
+  readonly tokenOrigin?: string | undefined;
 }
 
 /** Each scope in either space-separated list, once. */
@@ -160,6 +161,28 @@ const readChallenge = (http: HttpClient.HttpClient, resource: string) =>
 // Codes, verifiers and refresh tokens travel in request bodies, so a redirect of one is refused.
 const oauthFetch = credentialedFetch({ origin: "null", headers: {} });
 
+/**
+ * `oauthFetch` that sends a body only to `tokenOrigin`: renewing stored tokens posts their refresh
+ * token, which must reach the server that issued it, whatever discovery says now.
+ */
+const pinnedFetch =
+  (tokenOrigin: string | undefined): typeof oauthFetch =>
+  async (input, init) => {
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD" && new URL(String(input)).origin !== tokenOrigin) {
+      throw new RefusedRequest("The server moved where its sign-in is renewed. Sign in again.");
+    }
+    return oauthFetch(input, init);
+  };
+
+/** `oauthFetch` that notes where a sign-in's tokens were issued: its one request with a body. */
+const recordingFetch =
+  (record: (origin: string) => void): typeof oauthFetch =>
+  async (input, init) => {
+    if ((init?.method ?? "GET").toUpperCase() === "POST") record(new URL(String(input)).origin);
+    return oauthFetch(input, init);
+  };
+
 const make = Effect.gen(function* () {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const http = yield* HttpClient.HttpClient;
@@ -208,12 +231,16 @@ const make = Effect.gen(function* () {
     );
   }, Effect.orDie);
 
-  /** The provider for a sign-in the user started; nothing unattended uses one. */
+  /**
+   * The SDK's view of a sign-in. Without `flow` it is unattended: it has no way to save a client,
+   * so the SDK refuses to register one, and it sends no one to a sign-in page; a sign-in it can
+   * only renew by its refresh token.
+   */
   const provider = (
     id: string,
     resource: string,
     generation: number,
-    flow: PendingSignIn,
+    flow: PendingSignIn | undefined,
     onRedirect: (url: URL) => void,
   ): OAuthClientProvider => ({
     get redirectUrl() {
@@ -222,18 +249,22 @@ const make = Effect.gen(function* () {
     get clientMetadata() {
       return CLIENT_METADATA;
     },
-    state: () => flow.state,
+    ...(flow === undefined
+      ? {}
+      : {
+          state: () => flow.state,
+          saveClientInformation: (clientInformation: OAuthClientInformationMixed) =>
+            run(update(id, resource, generation, (s) => ({ ...s, clientInformation }))),
+        }),
     clientInformation: () => run(read(id, resource).pipe(Effect.map((s) => s?.clientInformation))),
-    saveClientInformation: (clientInformation) =>
-      run(update(id, resource, generation, (s) => ({ ...s, clientInformation }))),
     tokens: () => run(read(id, resource).pipe(Effect.map((s) => s?.tokens))),
     saveTokens: (tokens) => run(update(id, resource, generation, (s) => ({ ...s, tokens }))),
     redirectToAuthorization: onRedirect,
     saveCodeVerifier: (verifier) => {
-      flow.verifier = verifier;
+      if (flow !== undefined) flow.verifier = verifier;
     },
     codeVerifier: () => {
-      if (flow.verifier === undefined) throw new Error("No sign-in is in progress.");
+      if (flow?.verifier === undefined) throw new Error("No sign-in is in progress.");
       return flow.verifier;
     },
     invalidateCredentials: (scope) =>
@@ -257,41 +288,26 @@ const make = Effect.gen(function* () {
     const generation = yield* generationOf(id);
     const stored = yield* read(id, resource);
     if (stored?.tokens === undefined) return undefined;
-    // Unattended, a sign-in can only be renewed: no discovery result, however it changed, can
-    // register a client or send anyone to a sign-in page. Anything else means signing in again.
+    const unattended = provider(id, resource, generation, undefined, () => {});
+    // Read once and kept: every request sends it, and only `refresh` replaces it.
+    let token = stored.tokens.access_token;
     return {
-      accessToken: () => run(read(id, resource).pipe(Effect.map((s) => s?.tokens?.access_token))),
+      accessToken: async () => token,
       refresh: async () => {
-        const current = await run(read(id, resource));
-        const refreshToken = current?.tokens?.refresh_token;
-        const client = current?.clientInformation;
-        if (refreshToken === undefined || client === undefined) {
-          throw new UnauthorizedError("Sign in again.");
-        }
         const challenge = await run(readChallenge(http, resource));
-        const server = await discoverOAuthServerInfo(resource, {
-          ...(challenge.resourceMetadataUrl === undefined
-            ? {}
-            : { resourceMetadataUrl: challenge.resourceMetadataUrl }),
-          fetchFn: oauthFetch,
-        });
-        const issuer = (client as { readonly issuer?: unknown }).issuer;
-        if (typeof issuer === "string" && issuer !== server.authorizationServerMetadata?.issuer) {
-          throw new UnauthorizedError("Sign in again.");
-        }
-        const tokens = await refreshAuthorization(server.authorizationServerUrl, {
-          ...(server.authorizationServerMetadata === undefined
-            ? {}
-            : { metadata: server.authorizationServerMetadata }),
-          clientInformation: client,
-          refreshToken,
-          resource: server.resourceMetadata?.resource ?? resource,
-          fetchFn: oauthFetch,
+        const tokenOrigin = (await run(read(id, resource)))?.tokenOrigin;
+        const result = await auth(unattended, {
+          serverUrl: resource,
+          ...challenge,
+          fetchFn: pinnedFetch(tokenOrigin),
         }).catch((cause: unknown) => {
-          // The server answered and refused: only signing in again can help.
-          throw cause instanceof OAuthError ? new UnauthorizedError("Sign in again.") : cause;
+          // A network failure may pass; anything refused, by the SDK or here, means signing in again.
+          throw cause instanceof TypeError && !(cause instanceof RefusedRequest)
+            ? cause
+            : new UnauthorizedError("Sign in again.");
         });
-        await run(update(id, resource, generation, (s) => ({ ...s, tokens })));
+        if (result !== "AUTHORIZED") throw new UnauthorizedError("Sign in again.");
+        token = (await run(read(id, resource)))?.tokens?.access_token ?? token;
       },
       requireScope: (scope) =>
         run(update(id, resource, generation, (s) => ({ ...s, scope: scopeUnion(s.scope, scope) }))),
@@ -302,9 +318,20 @@ const make = Effect.gen(function* () {
     const generation = yield* generationOf(id);
     const now = yield* Clock.currentTimeMillis;
     const asked = yield* readChallenge(http, resource);
-    // A scope a request was refused for is asked for too, so signing in again grants it.
-    const scope = scopeUnion(asked.scope, (yield* read(id, resource))?.scope);
+    // A scope a request was refused for is asked for too, so signing in again grants it. Tokens
+    // without it are dropped first, or the SDK would renew them as they are and call it done.
+    const stored = yield* read(id, resource);
+    const scope = scopeUnion(asked.scope, stored?.scope);
     const challenge = { ...asked, ...(scope === undefined ? {} : { scope }) };
+    // Tokens without a known issuer would be renewed wherever discovery points, so they go too.
+    const granted = new Set((stored?.tokens?.scope ?? "").split(/\s+/u));
+    const kept =
+      stored?.tokens !== undefined &&
+      stored.tokenOrigin !== undefined &&
+      (stored.scope ?? "").split(/\s+/u).every((wanted) => wanted === "" || granted.has(wanted));
+    if (stored?.tokens !== undefined && !kept) {
+      yield* update(id, resource, generation, ({ tokens: _tokens, ...rest }) => rest);
+    }
     const flow: PendingSignIn = {
       resource,
       challenge,
@@ -319,7 +346,11 @@ const make = Effect.gen(function* () {
           provider(id, resource, generation, flow, (url) => {
             authorizationUrl = url.toString();
           }),
-          { serverUrl: resource, ...challenge, fetchFn: oauthFetch },
+          {
+            serverUrl: resource,
+            ...challenge,
+            fetchFn: kept ? pinnedFetch(stored.tokenOrigin) : oauthFetch,
+          },
         ),
       catch: authFailure,
     });
@@ -366,6 +397,7 @@ const make = Effect.gen(function* () {
       );
     }
     const generation = flow.generation;
+    let tokenOrigin: string | undefined;
     const result = yield* Effect.tryPromise({
       try: () =>
         auth(
@@ -374,13 +406,16 @@ const make = Effect.gen(function* () {
             serverUrl: resource,
             ...flow.challenge,
             authorizationCode: callback.searchParams.get("code") ?? "",
-            fetchFn: oauthFetch,
+            fetchFn: recordingFetch((origin) => {
+              tokenOrigin = origin;
+            }),
           },
         ),
       catch: authFailure,
     });
-    if (result !== "AUTHORIZED")
+    if (result !== "AUTHORIZED" || tokenOrigin === undefined)
       return yield* signInError("The server did not accept the sign-in.");
+    yield* update(id, resource, generation, (s) => ({ ...s, tokenOrigin }));
     // A sign-out or removal during the exchange voided it, and its tokens were not kept.
     if ((yield* generationOf(id)) !== generation) {
       return yield* signInError("The server was signed out meanwhile. Start the sign-in again.");

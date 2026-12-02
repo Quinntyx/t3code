@@ -155,5 +155,22 @@ it.live("renews a refused sign-in once for every request waiting on it", () =>
     yield* Effect.flip(connection.callTool("echo", {}));
     expect(required).toEqual(["notes:write"]);
     expect((yield* connection.ended).needsSignIn).toBe(true);
+
+    // Refused while connecting, as after the server raised its scope while T3 was off, it is the same.
+    const refused = yield* Effect.flip(
+      connectRemote({
+        url: endpoint.url,
+        headers: {},
+        signIn: {
+          accessToken: async () => token,
+          refresh: async () => {},
+          requireScope: async (scope) => {
+            required.push(scope);
+          },
+        },
+        onNotification: () => Effect.void,
+      }),
+    );
+    expect(refused.needsSignIn).toBe(true);
   }).pipe(Effect.scoped),
 );

@@ -516,6 +516,24 @@ describe("resolveMcpConnection", () => {
     });
   });
 
+  it("fills the path separator a bundle names its files with", () => {
+    const manifest = {
+      ...mcpbManifest,
+      server: {
+        mcp_config: { command: "node", args: ["${__dirname}${/}dist${pathSeparator}index.js"] },
+      },
+    };
+    expect(
+      resolveMcpConnection(
+        {
+          source: { kind: "mcpb", manifest, bundleDir: "C:\\b" },
+          config: { data_dir: "d", token: "t" },
+        },
+        { home: "C:\\Users\\me", platform: "win32" },
+      ),
+    ).toMatchObject({ ok: true, connection: { launch: { args: ["C:\\b\\dist\\index.js"] } } });
+  });
+
   it("refuses to launch without a required value", () => {
     expect(launch(serverJson([npmPackage]))).toEqual({
       ok: false,
