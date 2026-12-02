@@ -1026,7 +1026,7 @@ function cohortBlocked(
   excludeTaskId?: NodeId,
 ): boolean {
   return (
-    hasLiveRun({ runs: [parentRun] }) ||
+    delegatedTaskTerminalStatus(parentRun.status) === null ||
     hasActiveCohortSiblings(subagents, parentRun.id, excludeTaskId)
   );
 }

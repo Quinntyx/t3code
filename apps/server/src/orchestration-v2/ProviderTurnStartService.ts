@@ -269,7 +269,7 @@ const truncateForRecap = (text: string, max: number): string => {
 function formatRecentHumanMessages(texts: ReadonlyArray<string>): ReadonlyArray<string> {
   const recent = texts
     .map((text) => text.trim())
-    .filter((text) => text.length > 0)
+    .filter((text) => text.length > 0 && !text.startsWith("/"))
     .slice(-RECENT_HUMAN_MESSAGE_LIMIT)
     .map((text) => truncateForRecap(text, RECENT_HUMAN_MESSAGE_CHARS));
   const kept: Array<string> = [];
@@ -2343,7 +2343,11 @@ export const layer: Layer.Layer<
                   )
                   .map((candidate) => candidate.id),
               );
-              let latestCompactionRunOrdinal: number | null = null;
+              let latestCompaction: {
+                readonly runOrdinal: number;
+                readonly itemOrdinal: number;
+                readonly recapDelivered: boolean;
+              } | null = null;
               for (const item of turnItems) {
                 if (
                   item.type !== "compaction" ||
@@ -2356,13 +2360,20 @@ export const layer: Layer.Layer<
                 const itemRun = runById.get(item.runId);
                 if (itemRun === undefined || itemRun.ordinal >= run.ordinal) continue;
                 if (
-                  latestCompactionRunOrdinal === null ||
-                  itemRun.ordinal > latestCompactionRunOrdinal
+                  latestCompaction === null ||
+                  itemRun.ordinal > latestCompaction.runOrdinal ||
+                  (itemRun.ordinal === latestCompaction.runOrdinal &&
+                    item.ordinal > latestCompaction.itemOrdinal)
                 ) {
-                  latestCompactionRunOrdinal = itemRun.ordinal;
+                  latestCompaction = {
+                    runOrdinal: itemRun.ordinal,
+                    itemOrdinal: item.ordinal,
+                    recapDelivered: item.recapDelivered === true,
+                  };
                 }
               }
-              if (latestCompactionRunOrdinal === null) return false;
+              if (latestCompaction === null || latestCompaction.recapDelivered) return false;
+              const latestCompactionRunOrdinal = latestCompaction.runOrdinal;
               return !projection.runs.some(
                 (candidate) =>
                   candidate.providerThreadId === providerThread.id &&

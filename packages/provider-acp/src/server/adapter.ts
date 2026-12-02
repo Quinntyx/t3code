@@ -2394,6 +2394,25 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const compactionMarkers = yield* Ref.make(new Map<string, symbol>());
         // ACP may patch a completed compaction again; each compaction id marks its session once.
         const completedCompactionIds = yield* Ref.make(new Set<string>());
+        // Track unrecapped compaction items so delivering a recap persists recapDelivered: true.
+        type CompactionTurnItem = Extract<OrchestrationV2TurnItem, { readonly type: "compaction" }>;
+        type PendingCompactionMap = Map<string, Map<CompactionTurnItem["id"], CompactionTurnItem>>;
+        const pendingCompactionItems = yield* Ref.make<PendingCompactionMap>(new Map());
+        const deliveredCompactionItemIds = yield* Ref.make(new Set<CompactionTurnItem["id"]>());
+        const rememberPendingCompactionItem = Effect.fnUntraced(function* (
+          sessionId: string,
+          item: CompactionTurnItem,
+        ) {
+          if (!(yield* Ref.get(compactionMarkers)).has(sessionId)) return;
+          if ((yield* Ref.get(deliveredCompactionItemIds)).has(item.id)) return;
+          yield* Ref.update(pendingCompactionItems, (current) => {
+            const updated = new Map(current);
+            const items = new Map(updated.get(sessionId));
+            items.set(item.id, item);
+            updated.set(sessionId, items);
+            return updated;
+          });
+        });
         // The next prompt in a compacted session resends T3's instructions and runtime notes.
         // Only root sessions get prompts, so a marker on a child session is never read.
         const markSessionCompacted = Effect.fn("AcpAdapterV2.markSessionCompacted")(function* (
@@ -4772,10 +4791,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           });
           let turnItem: OrchestrationV2TurnItem;
           if (toolCall.toolCallId.startsWith("acp-compaction:")) {
+            context.compactionEmitted = true;
             const summary =
               (status === "failed" ? textFromUnknown(toolCall.data.compactionError) : undefined) ||
               textFromUnknown(rawOutput);
-            turnItem = {
+            const alreadyRecapped = (yield* Ref.get(deliveredCompactionItemIds)).has(base.id);
+            const compactionItem: Extract<
+              OrchestrationV2TurnItem,
+              { readonly type: "compaction" }
+            > = {
               ...base,
               type: "compaction",
               driver,
@@ -4783,7 +4807,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ...(context.contextUsage?.usedTokens === undefined
                 ? {}
                 : { beforeTokenCount: context.contextUsage.usedTokens }),
+              ...(alreadyRecapped ? { recapDelivered: true } : {}),
             };
+            turnItem = compactionItem;
             if (status === "completed") {
               context.contextUsage = null;
               yield* Ref.update(contextUsageBySessionId, (current) => {
@@ -4798,6 +4824,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   ? toolCall.toolCallId.slice("acp-compaction:".length)
                   : undefined,
               );
+              yield* rememberPendingCompactionItem(context.nativeThreadId, compactionItem);
             }
           } else if (mcpIdentity !== undefined) {
             const toolName = `${mcpIdentity.server}.${mcpIdentity.tool}`;
@@ -8053,6 +8080,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* Ref.set(promptRuntimeInstructions, new Map());
             yield* Ref.set(compactionMarkers, new Map());
             yield* Ref.set(completedCompactionIds, new Set());
+            yield* Ref.set(pendingCompactionItems, new Map());
+            yield* Ref.set(deliveredCompactionItemIds, new Set());
             yield* Ref.set(providerTurns, new Map());
             yield* Ref.set(snapshot, emptySnapshotState());
             yield* continuationPermit.withPermit(
@@ -8684,37 +8713,42 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             updated.delete(context.nativeThreadId);
             return updated;
           });
-          if (
-            !context.compactionEmitted &&
-            !context.tools.keys().some((id) => id.startsWith("acp-compaction:"))
-          ) {
+          let emittedItem: Extract<
+            OrchestrationV2TurnItem,
+            { readonly type: "compaction" }
+          > | null = null;
+          if (!context.compactionEmitted) {
             context.compactionEmitted = true;
             const now = yield* DateTime.now;
             const nativeItemId = `${context.nativeTurnId}:compaction:${compactedId}`;
+            emittedItem = {
+              id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
+              threadId: context.input.threadId,
+              runId: context.input.runId,
+              nodeId: context.input.rootNodeId,
+              providerThreadId: context.input.providerThread.id,
+              providerTurnId: context.providerTurnId,
+              nativeItemRef: { driver, nativeId: nativeItemId, strength: "weak" },
+              parentItemId: null,
+              ordinal: yield* resolveItemOrdinal(context, nativeItemId),
+              type: "compaction",
+              driver,
+              status: "completed",
+              title: "Context compacted",
+              startedAt: context.startedAt,
+              completedAt: now,
+              updatedAt: now,
+            };
             yield* emitProviderEvent({
               type: "turn_item.updated",
               driver,
-              turnItem: {
-                id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
-                threadId: context.input.threadId,
-                runId: context.input.runId,
-                nodeId: context.input.rootNodeId,
-                providerThreadId: context.input.providerThread.id,
-                providerTurnId: context.providerTurnId,
-                nativeItemRef: { driver, nativeId: nativeItemId, strength: "weak" },
-                parentItemId: null,
-                ordinal: yield* resolveItemOrdinal(context, nativeItemId),
-                type: "compaction",
-                driver,
-                status: "completed",
-                title: "Context compacted",
-                startedAt: context.startedAt,
-                completedAt: now,
-                updatedAt: now,
-              },
+              turnItem: emittedItem,
             });
           }
           yield* markSessionCompacted(context.nativeThreadId, compactedId);
+          if (emittedItem !== null) {
+            yield* rememberPendingCompactionItem(context.nativeThreadId, emittedItem);
+          }
         });
 
         const finalizeTurn = Effect.fnUntraced(function* (
@@ -8791,28 +8825,33 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               return updated;
             });
             const nativeItemId = `${context.nativeTurnId}:compaction`;
+            const compactionItem: Extract<
+              OrchestrationV2TurnItem,
+              { readonly type: "compaction" }
+            > = {
+              id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
+              threadId: context.input.threadId,
+              runId: context.input.runId,
+              nodeId: context.input.rootNodeId,
+              providerThreadId: context.input.providerThread.id,
+              providerTurnId: context.providerTurnId,
+              nativeItemRef: { driver, nativeId: nativeItemId, strength: "weak" },
+              parentItemId: null,
+              ordinal: yield* resolveItemOrdinal(context, nativeItemId),
+              type: "compaction",
+              driver,
+              status: "completed",
+              title: "Context compacted",
+              startedAt: context.startedAt,
+              completedAt: now,
+              updatedAt: now,
+            };
             yield* emitProviderEvent({
               type: "turn_item.updated",
               driver,
-              turnItem: {
-                id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
-                threadId: context.input.threadId,
-                runId: context.input.runId,
-                nodeId: context.input.rootNodeId,
-                providerThreadId: context.input.providerThread.id,
-                providerTurnId: context.providerTurnId,
-                nativeItemRef: { driver, nativeId: nativeItemId, strength: "weak" },
-                parentItemId: null,
-                ordinal: yield* resolveItemOrdinal(context, nativeItemId),
-                type: "compaction",
-                driver,
-                status: "completed",
-                title: "Context compacted",
-                startedAt: context.startedAt,
-                completedAt: now,
-                updatedAt: now,
-              },
+              turnItem: compactionItem,
             });
+            yield* rememberPendingCompactionItem(context.nativeThreadId, compactionItem);
           }
           yield* reportAgentModeChanges(context.input.threadId);
           const turn = providerTurnPayload(context, settledStatus, now);
@@ -9313,7 +9352,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             readonly checkPromptOutcome:
               | Effect.Success<ReturnType<NonNullable<AcpAdapterV2Flavor["watchPromptOutcome"]>>>
               | undefined;
-            readonly promptParts: Effect.Success<ReturnType<typeof resolvePromptParts>> | null;
+            readonly getPromptParts: () => Effect.Success<
+              ReturnType<typeof resolvePromptParts>
+            > | null;
             readonly compactSession: AcpAdapterV2Flavor["compactSession"];
           },
         ): Effect.Effect<void> => {
@@ -9364,7 +9405,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     result.stopReason !== "error" &&
                     hiddenOutcome?.failure === undefined
                   ) {
-                    const promptParts = settle.promptParts;
+                    const promptParts = settle.getPromptParts();
                     yield* Ref.update(promptInstructionStates, (current) => {
                       if (promptParts?.instructionState === undefined) return current;
                       const updated = new Map(current);
@@ -9377,18 +9418,52 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       updated.set(context.nativeThreadId, promptParts.runtimeInstructions);
                       return updated;
                     });
-                    yield* Ref.update(compactionMarkers, (current) => {
-                      if (promptParts?.instructionState === undefined) return current;
-                      const observedMarker = promptParts.compactionMarker;
-                      if (
-                        observedMarker === undefined ||
-                        current.get(context.nativeThreadId) !== observedMarker
-                      )
-                        return current;
-                      const updated = new Map(current);
-                      updated.delete(context.nativeThreadId);
-                      return updated;
-                    });
+                    const deliveredCompactionRecap = yield* Ref.modify(
+                      compactionMarkers,
+                      (current): [boolean, Map<string, symbol>] => {
+                        if (promptParts?.instructionState === undefined) return [false, current];
+                        const observedMarker = promptParts.compactionMarker;
+                        if (
+                          observedMarker === undefined ||
+                          current.get(context.nativeThreadId) !== observedMarker
+                        ) {
+                          return [false, current];
+                        }
+                        const updated = new Map(current);
+                        updated.delete(context.nativeThreadId);
+                        return [true, updated];
+                      },
+                    );
+                    if (deliveredCompactionRecap) {
+                      context.compactionEmitted = false;
+                      const deliveredItems = yield* Ref.modify(
+                        pendingCompactionItems,
+                        (
+                          current,
+                        ): readonly [ReadonlyArray<CompactionTurnItem>, PendingCompactionMap] => {
+                          const items = current.get(context.nativeThreadId);
+                          if (items === undefined || items.size === 0) return [[], current];
+                          const updated = new Map(current);
+                          updated.delete(context.nativeThreadId);
+                          return [[...items.values()], updated];
+                        },
+                      );
+                      if (deliveredItems.length > 0) {
+                        const now = yield* DateTime.now;
+                        yield* Ref.update(deliveredCompactionItemIds, (current) => {
+                          const updated = new Set(current);
+                          for (const item of deliveredItems) updated.add(item.id);
+                          return updated;
+                        });
+                        for (const item of deliveredItems) {
+                          yield* emitProviderEvent({
+                            type: "turn_item.updated",
+                            driver,
+                            turnItem: { ...item, recapDelivered: true, updatedAt: now },
+                          });
+                        }
+                      }
+                    }
                   }
                   if (canRecordCompaction) {
                     // After the marker clearing above, so a compaction that landed with this
@@ -9950,13 +10025,33 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const compactSession = isCompactionMessage(turnInput.message)
               ? flavor.compactSession
               : undefined;
+            let latestRootPromptParts = promptParts;
             yield* followPrompt(
               context,
               (superseded) =>
                 compactSession === undefined
                   ? sendPromptWhenIdle(
                       context,
-                      () => runtime.prompt({ prompt: promptParts!.prompt }, promptOptions),
+                      () =>
+                        Effect.gen(function* () {
+                          const currentMarker = (yield* Ref.get(compactionMarkers)).get(
+                            requestedSessionId,
+                          );
+                          if (
+                            currentMarker !== undefined &&
+                            latestRootPromptParts?.compactionMarker !== currentMarker
+                          ) {
+                            const refreshed = yield* resolvePromptParts(
+                              turnInput,
+                              requestedSessionId,
+                            ).pipe(Effect.catchCause(() => Effect.succeed(null)));
+                            if (refreshed !== null) latestRootPromptParts = refreshed;
+                          }
+                          return yield* runtime.prompt(
+                            { prompt: latestRootPromptParts!.prompt },
+                            promptOptions,
+                          );
+                        }),
                       superseded,
                     )
                   : Deferred.succeed(context.promptDispatched, undefined).pipe(
@@ -9965,7 +10060,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         stopReason: "end_turn",
                       } satisfies EffectAcpSchema.PromptResponse),
                     ),
-              { generation: promptGeneration, checkPromptOutcome, promptParts, compactSession },
+              {
+                generation: promptGeneration,
+                checkPromptOutcome,
+                getPromptParts: () => latestRootPromptParts,
+                compactSession,
+              },
             ).pipe(Effect.forkIn(sessionScope));
           },
           (effect, turnInput) =>
@@ -10041,88 +10141,111 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     ).pipe(Effect.forkIn(sessionScope));
                   }
                   const releasedForSteer = context.foregroundIdle;
-                  // Check the turn's initial outcome watcher before building the steer prompt so a
-                  // silent compaction that landed during the in-flight prompt is recorded and gets
-                  // <t3_code_instructions> + <recent_human_messages> on this steer prompt itself.
-                  if (!followsAgentWorkState && context.initialCheckPromptOutcome !== undefined) {
-                    const priorCompaction = yield* context.initialCheckPromptOutcome(
-                      { stopReason: "end_turn" },
-                      { retired: true },
-                    );
-                    yield* recordSilentCompaction(context, priorCompaction?.compactedId);
-                  }
-                  // If the session compacted before this steer or retry prompt, share the root
-                  // prompt builder so <t3_code_instructions> and <recent_human_messages> (including
-                  // the root turn's own human message) ride on this prompt and clear the marker
-                  // only if it succeeds.
-                  let steerPromptParts: Effect.Success<
+                  const baseSteerText = yield* providerMessageTextWithAttachmentPaths({
+                    text: turnInput.message.text,
+                    attachments: turnInput.message.attachments,
+                    resolveAttachmentPath: host.resolveAttachmentPath,
+                    resolveExtractedTextPath: host.resolveExtractedTextPath,
+                  });
+                  const baseAttachmentBlocks = yield* promptAttachmentBlocks(
+                    baseSteerText,
+                    turnInput.message.attachments,
+                  );
+                  const baseSteerPrompt: ReadonlyArray<EffectAcpSchema.ContentBlock> = [
+                    { type: "text" as const, text: baseSteerText },
+                    ...baseAttachmentBlocks,
+                  ];
+                  let latestSteerPromptParts: Effect.Success<
                     ReturnType<typeof resolvePromptParts>
                   > | null = null;
-                  let steerPrompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
-                  if ((yield* Ref.get(compactionMarkers)).has(context.nativeThreadId)) {
-                    const rootMessage = context.input.message;
-                    const inlineContextLength = context.input.inlineContextLength;
-                    const resolved = yield* resolvePromptParts(
-                      {
-                        ...context.input,
-                        message: turnInput.message,
-                        ...(context.input.recentHumanMessages !== undefined
-                          ? {
-                              recentHumanMessages: appendRootHumanMessage(
-                                context.input.recentHumanMessages,
-                                rootMessage,
-                                inlineContextLength,
-                              ),
-                            }
-                          : context.input.loadRecentHumanMessages !== undefined
+                  // Recheck the turn's initial outcome watcher before every dispatch and busy
+                  // retry so a checkpoint written just before dispatch or while the prior prompt
+                  // finishes still gets <t3_code_instructions> and <recent_human_messages>.
+                  const prepareSteerPrompt = Effect.gen(function* () {
+                    if (!followsAgentWorkState && context.initialCheckPromptOutcome !== undefined) {
+                      const priorCompaction = yield* context.initialCheckPromptOutcome(
+                        { stopReason: "end_turn" },
+                        { retired: true },
+                      );
+                      if (priorCompaction?.compactedId !== undefined) {
+                        yield* runRuntimeCallbackAtGeneration(
+                          generation,
+                          recordSilentCompaction(context, priorCompaction.compactedId),
+                        );
+                      }
+                    }
+                    const currentMarker = (yield* Ref.get(compactionMarkers)).get(
+                      context.nativeThreadId,
+                    );
+                    if (currentMarker !== undefined) {
+                      if (latestSteerPromptParts?.compactionMarker === currentMarker) {
+                        return latestSteerPromptParts.prompt;
+                      }
+                      const rootMessage = context.input.message;
+                      const inlineContextLength = context.input.inlineContextLength;
+                      const resolved = yield* resolvePromptParts(
+                        {
+                          ...context.input,
+                          message: turnInput.message,
+                          ...(context.input.recentHumanMessages !== undefined
                             ? {
-                                loadRecentHumanMessages: context.input.loadRecentHumanMessages.pipe(
-                                  Effect.map((prior) =>
-                                    appendRootHumanMessage(prior, rootMessage, inlineContextLength),
-                                  ),
-                                ),
-                              }
-                            : {
                                 recentHumanMessages: appendRootHumanMessage(
-                                  [],
+                                  context.input.recentHumanMessages,
                                   rootMessage,
                                   inlineContextLength,
                                 ),
-                              }),
-                      },
-                      context.nativeThreadId,
-                    );
-                    steerPromptParts = resolved;
-                    steerPrompt = resolved.prompt;
-                  } else {
-                    const text = yield* providerMessageTextWithAttachmentPaths({
-                      text: turnInput.message.text,
-                      attachments: turnInput.message.attachments,
-                      resolveAttachmentPath: host.resolveAttachmentPath,
-                      resolveExtractedTextPath: host.resolveExtractedTextPath,
-                    });
-                    const attachmentBlocks = yield* promptAttachmentBlocks(
-                      text,
-                      turnInput.message.attachments,
-                    );
-                    steerPrompt = [{ type: "text" as const, text }, ...attachmentBlocks];
-                  }
+                              }
+                            : context.input.loadRecentHumanMessages !== undefined
+                              ? {
+                                  loadRecentHumanMessages:
+                                    context.input.loadRecentHumanMessages.pipe(
+                                      Effect.map((prior) =>
+                                        appendRootHumanMessage(
+                                          prior,
+                                          rootMessage,
+                                          inlineContextLength,
+                                        ),
+                                      ),
+                                    ),
+                                }
+                              : {
+                                  recentHumanMessages: appendRootHumanMessage(
+                                    [],
+                                    rootMessage,
+                                    inlineContextLength,
+                                  ),
+                                }),
+                        },
+                        context.nativeThreadId,
+                      ).pipe(Effect.catchCause(() => Effect.succeed(null)));
+                      if (resolved !== null) {
+                        latestSteerPromptParts = resolved;
+                        return resolved.prompt;
+                      }
+                    }
+                    latestSteerPromptParts = null;
+                    return baseSteerPrompt;
+                  });
                   yield* followPrompt(
                     context,
                     (superseded) =>
                       sendPromptWhenIdle(
                         context,
                         () =>
-                          runtime.prompt(
-                            { prompt: steerPrompt },
-                            { dispatched, released: releasedForSteer },
+                          prepareSteerPrompt.pipe(
+                            Effect.flatMap((steerPrompt) =>
+                              runtime.prompt(
+                                { prompt: steerPrompt },
+                                { dispatched, released: releasedForSteer },
+                              ),
+                            ),
                           ),
                         superseded,
                       ),
                     {
                       generation,
                       checkPromptOutcome,
-                      promptParts: steerPromptParts,
+                      getPromptParts: () => latestSteerPromptParts,
                       compactSession: undefined,
                     },
                   ).pipe(Effect.forkIn(sessionScope));

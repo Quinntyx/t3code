@@ -2765,6 +2765,7 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         const steeredPromptStarted = yield* Deferred.make<void>();
         const releaseSteeredPrompt = yield* Deferred.make<void>();
         const steeredPromptFinished = yield* Deferred.make<void>();
+        const steerBusyHit = yield* Deferred.make<void>();
         const adapter = yield* makeAntigravityAdapterV2({
           instanceId,
           selfInvocation: yield* resolveSelfInvocation(),
@@ -2798,7 +2799,6 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                     if (promptsSeen === 7) writeExplicitCompactCheckpoint();
                     if (promptsSeen === 8) writeCheckpointAndTransient404();
                     if (promptsSeen === 10) {
-                      writeSteeredCheckpoint();
                       return runtime.prompt(...args).pipe(
                         Effect.tap(() => Deferred.succeed(steeredPromptStarted, undefined)),
                         Effect.tap(() => Deferred.await(releaseSteeredPrompt)),
@@ -2808,11 +2808,22 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                       );
                     }
                     if (promptsSeen === 11) {
+                      // Write the checkpoint AFTER steering began and return agent-busy so the
+                      // retry must re-check compaction and rebuild the steer payload with recap.
+                      writeSteeredCheckpoint();
                       return Deferred.succeed(releaseSteeredPrompt, undefined).pipe(
-                        Effect.andThen(runtime.prompt(...args)),
+                        Effect.tap(() => Deferred.succeed(steerBusyHit, undefined)),
+                        Effect.andThen(
+                          Effect.fail(
+                            new EffectAcpErrors.AcpRequestError({
+                              code: -32603,
+                              errorMessage: "Agent is already processing a prompt",
+                            }),
+                          ),
+                        ),
                       );
                     }
-                    if (promptsSeen === 13) {
+                    if (promptsSeen === 14) {
                       writeRejectedCheckpoint();
                       return Effect.fail(
                         new EffectAcpErrors.AcpRequestError({
@@ -3098,19 +3109,25 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         });
         yield* Deferred.await(steeredPromptStarted);
         const ninthTurnId = yield* Deferred.await(ninthTurnIdDeferred);
-        yield* session.steerTurn({
-          threadId,
-          runId: RunId.make("run-antigravity-silent-9"),
-          providerThread,
-          providerTurnId: ninthTurnId,
-          message: {
-            createdBy: "user",
-            creationSource: "web",
-            messageId: MessageId.make("message-antigravity-silent-9-steer"),
-            text: "Mid-turn steer after checkpoint.",
-            attachments: [],
-          },
-        });
+        const steerFiber = yield* session
+          .steerTurn({
+            threadId,
+            runId: RunId.make("run-antigravity-silent-9"),
+            providerThread,
+            providerTurnId: ninthTurnId,
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make("message-antigravity-silent-9-steer"),
+              text: "Mid-turn steer after checkpoint.",
+              attachments: [],
+            },
+          })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(steerBusyHit);
+        yield* TestClock.adjust("1 second");
+        yield* TestClock.adjust("1 second");
+        yield* Fiber.join(steerFiber);
         const ninth = yield* Fiber.join(ninthEventsFiber);
         yield* Deferred.await(steeredPromptFinished);
         assert.isTrue(
@@ -3119,6 +3136,15 @@ describe("AntigravityAdapterV2 silent compaction", () => {
               event.type === "turn_item.updated" &&
               event.turnItem.type === "compaction" &&
               event.turnItem.status === "completed",
+          ),
+        );
+        assert.isTrue(
+          ninth.some(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "compaction" &&
+              event.turnItem.status === "completed" &&
+              event.turnItem.recapDelivered === true,
           ),
         );
 

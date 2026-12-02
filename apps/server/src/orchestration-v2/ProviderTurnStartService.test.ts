@@ -29,6 +29,7 @@ import {
   EnvironmentId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
   OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -469,6 +470,9 @@ function makeLocalCommandHarness(input: {
   readonly gitWorkflow?: GitWorkflow.GitWorkflowService["Service"];
   readonly fileSystem?: FileSystem.FileSystem;
   readonly getTimelinePage?: ProjectionStore.ProjectionStoreV2Shape["getTimelinePage"];
+  readonly compactionTurnItems?: ReadonlyArray<
+    Extract<OrchestrationV2TurnItem, { readonly type: "compaction" }>
+  >;
   readonly previousNativeSession?: boolean;
   readonly previousMessages?: ReadonlyArray<string>;
   readonly createdBy?: "agent" | "system";
@@ -1306,7 +1310,13 @@ function makeLocalCommandHarness(input: {
     Effect.succeed({} as never),
   );
   const getThreadRecords = vi.fn<ProjectionStore.ProjectionStoreV2Shape["getThreadRecords"]>((id) =>
-    Effect.succeed(id === parentThreadId ? parentRecords : projection),
+    Effect.succeed(
+      id === parentThreadId
+        ? parentRecords
+        : input.compactionTurnItems === undefined
+          ? projection
+          : { ...projection, turnItems: [...projection.turnItems, ...input.compactionTurnItems] },
+    ),
   );
   const prepareProviderHandoff = vi.fn<
     ContextHandoffService.ContextHandoffServiceV2["Service"]["prepareProviderHandoff"]
@@ -3517,6 +3527,11 @@ effectIt.effect(
           itemId: TurnItemId.make("item-4"),
           text: "Fifth human prompt",
         },
+        {
+          id: MessageId.make("m-slash"),
+          itemId: TurnItemId.make("item-slash"),
+          text: "/compact",
+        },
         { id: MessageId.make("m-6"), itemId: TurnItemId.make("item-5"), text: longWithEmoji },
         { id: currentMsgId, itemId: currentTurnItemId, text: "Current prompt" },
         // More than 15 queued future human prompts after the current prompt.
@@ -3605,7 +3620,7 @@ effectIt.effect(
         ThreadId.make("thread-native-account-command"),
         {
           view: "human_messages",
-          beforePosition: 6,
+          beforePosition: 7,
           limit: 15,
         },
       );
@@ -3618,5 +3633,66 @@ effectIt.effect(
       ]);
       // 598 'a's + surrogate pair cut cleanly before the high surrogate + ellipsis = 599 chars.
       expect(loaded[4]).toBe(`${"a".repeat(598)}…`);
+
+      // Persisted recapDelivered on the latest compaction item suppresses cold-reopen re-injection
+      // when an in-turn steer/retry already delivered the recap inside the compaction's own run.
+      const prevRunId = RunId.make("previous-failed-run");
+      const prevNodeId = NodeId.make("previous-root");
+      const prevProviderThreadId = ProviderThreadId.make("new-provider-thread");
+      const baseCompaction = {
+        threadId: ThreadId.make("thread-native-account-command"),
+        runId: prevRunId,
+        nodeId: prevNodeId,
+        providerThreadId: prevProviderThreadId,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        type: "compaction" as const,
+        driver: ProviderDriverKind.make("antigravity"),
+        status: "completed" as const,
+        title: "Context compacted",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      };
+      const deliveredHarness = makeLocalCommandHarness({
+        text: "After idle close",
+        previousTurn: { runStatus: "completed", turnStatus: "completed" },
+        compactionTurnItems: [
+          {
+            ...baseCompaction,
+            id: TurnItemId.make("item-compaction-1"),
+            ordinal: 10,
+            recapDelivered: true,
+          },
+        ],
+      });
+      yield* deliveredHarness.start;
+      expect(yield* deliveredHarness.startRootRun.mock.calls[0]![0].loadPendingCompaction!).toBe(
+        false,
+      );
+
+      // A later compaction item in the same run without recapDelivered still triggers cold recovery.
+      const secondCompactionHarness = makeLocalCommandHarness({
+        text: "After second compaction and idle close",
+        previousTurn: { runStatus: "completed", turnStatus: "completed" },
+        compactionTurnItems: [
+          {
+            ...baseCompaction,
+            id: TurnItemId.make("item-compaction-1"),
+            ordinal: 10,
+            recapDelivered: true,
+          },
+          {
+            ...baseCompaction,
+            id: TurnItemId.make("item-compaction-2"),
+            ordinal: 20,
+          },
+        ],
+      });
+      yield* secondCompactionHarness.start;
+      expect(
+        yield* secondCompactionHarness.startRootRun.mock.calls[0]![0].loadPendingCompaction!,
+      ).toBe(true);
     }),
 );
