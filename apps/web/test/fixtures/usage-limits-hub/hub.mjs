@@ -23,7 +23,7 @@ const at = (n0, minutes) => (minutes === null ? null : n0 + minutes * MINUTE);
 const iso = (n0, minutes) =>
   minutes === null ? undefined : new Date(at(n0, minutes)).toISOString();
 const usage = (account, n0) => {
-  const [session, weekly, fable] = account.windows;
+  const [session, weekly] = account.windows;
   if (account.provider === "xai") {
     return {
       config: {
@@ -43,39 +43,47 @@ const usage = (account, n0) => {
       buckets: [bucket("gemini-5h", "5h", session), bucket("gemini-weekly", "weekly", weekly)],
     };
   }
-  if (account.provider === "codex") {
-    const window = ([used, minutes], seconds) => ({
-      used_percent: used,
-      reset_at: at(n0, minutes) === null ? null : Math.floor(at(n0, minutes) / 1000),
-      limit_window_seconds: seconds,
-    });
-    return {
-      plan_type: "pro",
-      rate_limit: {
-        primary_window: window(session, 18_000),
-        secondary_window: window(weekly, 604_800),
-      },
-    };
-  }
-  const window = ([used, minutes]) => ({
-    utilization: used,
-    resets_at: at(n0, minutes) === null ? null : new Date(at(n0, minutes)).toISOString(),
+  const window = ([used, minutes], seconds) => ({
+    used_percent: used,
+    reset_at: at(n0, minutes) === null ? null : Math.floor(at(n0, minutes) / 1000),
+    limit_window_seconds: seconds,
   });
   return {
-    five_hour: window(session),
-    seven_day: window(weekly),
-    limits: fable
-      ? [
-          {
-            kind: "weekly_scoped",
-            percent: fable[0],
-            resets_at: window(fable).resets_at,
-            scope: { model: { display_name: "Fable" } },
-          },
-        ]
-      : [],
+    plan_type: "pro",
+    rate_limit: {
+      primary_window: window(session, 18_000),
+      secondary_window: window(weekly, 604_800),
+    },
   };
 };
+
+// Claude reads through the hub's own usage report, keyed by auth index.
+const claudeUsage = (accounts, n0) => ({
+  provider_id: "claude",
+  accounts: Object.entries(accounts).flatMap(([id, account]) => {
+    if (account.provider !== "claude") return [];
+    if (account.state === "refused") return [{ id, status: "error", error: "refused" }];
+    const [session, weekly, fable] = account.windows;
+    const window = (windowId, label, [used, minutes]) => ({
+      id: windowId,
+      label,
+      used_percent: used,
+      ...(minutes === null ? {} : { resets_at: iso(n0, minutes) }),
+    });
+    return [
+      {
+        id,
+        status: "ok",
+        checked_at: new Date(n0).toISOString(),
+        windows: [
+          window("five-hour", "5-hour", session),
+          window("weekly", "Weekly", weekly),
+          ...(fable ? [window("weekly-fable", "Weekly · Fable", fable)] : []),
+        ],
+      },
+    ];
+  }),
+});
 
 const json = (response, body) => {
   response.writeHead(200, { "content-type": "application/json" });
@@ -87,6 +95,9 @@ NodeHttp.createServer((request, response) => {
   request.on("data", (chunk) => (raw += chunk));
   request.on("end", () => {
     const { scenario, n0 } = JSON.parse(NodeFS.readFileSync(statePath, "utf8"));
+    if (request.url.endsWith("/v8/management/providers/claude/usage")) {
+      return json(response, claudeUsage(scenarios[scenario] ?? {}, n0));
+    }
     const v8 = request.url.match(/\/v8\/management\/(?:models|providers(?:\/([^/]+)\/usage)?)$/);
     if (v8) {
       const body = request.url.endsWith("/models")

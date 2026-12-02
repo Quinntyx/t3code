@@ -38,6 +38,12 @@ const credit = (id: string, expires_at = "2099-01-01T00:00:00Z") => ({
   status: "available",
   reset_type: "codex_rate_limits",
 });
+const claudeAccounts = accounts.map((account) => ({ ...account, provider: "claude" }));
+// A hub whose v8 discovery lists Claude and serves `reported` as its usage accounts.
+const claudeHub = (reported: ReadonlyArray<unknown>) => ({
+  providers: { providers: [{ id: "claude", name: "Claude", usage_supported: true }] },
+  usage: { claude: { provider_id: "claude", accounts: reported } },
+});
 const RequestBody = Schema.Struct({
   auth_index: Schema.String,
   method: Schema.optional(Schema.String),
@@ -412,7 +418,7 @@ describe("CLIProxyAPI built-in management API", () => {
     }),
   );
 
-  it.effect("maps Claude scoped windows without a scheduler plugin", () =>
+  it.effect("reads Claude through the passthrough on a hub without its own report", () =>
     Effect.gen(function* () {
       const test = fixture({
         accounts: [{ ...accounts[0]!, provider: "claude" }],
@@ -442,6 +448,9 @@ describe("CLIProxyAPI built-in management API", () => {
         ["seven_day", 50],
         ["seven_day_fable", 80],
       ]);
+      expect(test.requests.map((request) => request.path)).toContain(
+        "/v8/management/providers/claude/usage",
+      );
     }),
   );
 
@@ -533,6 +542,132 @@ describe("CLIProxyAPI built-in management API", () => {
       expect(
         result[0]?.usageLimits.windows.map((window) => [window.id, window.usedPercent]),
       ).toEqual([["seven_day", 50]]);
+    }),
+  );
+
+  it.effect("reads Claude windows from the hub's own usage report, once per refresh", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: claudeAccounts,
+        v8: claudeHub([
+          {
+            id: "a",
+            status: "ok",
+            checked_at: "2026-11-14T04:04:28Z",
+            windows: [
+              { id: "five-hour", label: "5-hour", used_percent: 10 },
+              {
+                id: "weekly",
+                label: "Weekly",
+                used_percent: 50,
+                resets_at: "2099-01-01T00:00:00Z",
+              },
+              { id: "weekly-fable", label: "Weekly · Fable", used_percent: 80 },
+            ],
+          },
+          { id: "b", status: "unavailable", error: "usage endpoint returned HTTP 429" },
+        ]),
+      });
+      const result = yield* (yield* test.api).readAccounts(config);
+      expect(result[0]).toMatchObject({
+        id: "first.json",
+        driver: "claudeAgent",
+        email: "first@example.com",
+        plan: "Claude Subscription",
+        usageLimits: { checkedAt: "2026-11-14T04:04:28.000Z" },
+      });
+      // Window ids and labels match the local Claude probe's, so the two pool.
+      expect(result[0]?.usageLimits.windows).toEqual([
+        {
+          id: "five_hour",
+          kind: "session",
+          label: "Session",
+          windowDurationMins: 300,
+          usedPercent: 10,
+        },
+        {
+          id: "seven_day",
+          kind: "weekly",
+          label: "Weekly",
+          windowDurationMins: 10080,
+          usedPercent: 50,
+          resetsAt: "2099-01-01T00:00:00.000Z",
+        },
+        {
+          id: "seven_day_fable",
+          kind: "weekly",
+          label: "Weekly · Fable",
+          windowDurationMins: 10080,
+          usedPercent: 80,
+        },
+      ]);
+      expect(result[1]?.usageLimits.unavailable).toEqual({
+        reason: "probeFailed",
+        message: "usage endpoint returned HTTP 429",
+      });
+      const paths = test.requests.map((request) => request.path);
+      expect(paths.filter((path) => path === "/v8/management/providers/claude/usage")).toHaveLength(
+        1,
+      );
+      expect(paths).not.toContain("/v0/management/api-call");
+    }),
+  );
+
+  it.effect("keeps a hub-reported Claude window without utilization or label", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [claudeAccounts[0]!],
+        v8: claudeHub([
+          {
+            id: "a",
+            status: "ok",
+            windows: [
+              { id: "five-hour", label: "5-hour", used_percent: null },
+              { id: "weekly", label: "Weekly", used_percent: 50 },
+              { id: "weekly-fable", used_percent: 100 },
+            ],
+          },
+        ]),
+      });
+      const result = yield* (yield* test.api).readAccounts(config);
+      expect(result[0]?.usageLimits.unavailable).toBeUndefined();
+      expect(
+        result[0]?.usageLimits.windows.map((window) => [
+          window.id,
+          window.label,
+          window.usedPercent,
+        ]),
+      ).toEqual([
+        ["seven_day", "Weekly", 50],
+        ["seven_day_fable", "Weekly · fable", 100],
+      ]);
+    }),
+  );
+
+  it.effect.each([
+    {
+      name: "an account missing from the report",
+      v8: claudeHub([{ id: "other", status: "ok", windows: [] }]),
+      unavailable: {
+        reason: "probeFailed",
+        message: "The hub did not report usage for this account.",
+      },
+    },
+    {
+      name: "an account the hub cannot read",
+      v8: claudeHub([{ id: "a", status: "unsupported" }]),
+      unavailable: {
+        reason: "unsupported",
+        message: "The hub cannot read usage for this provider.",
+      },
+    },
+  ])("reports $name as unavailable", ({ v8, unavailable }) =>
+    Effect.gen(function* () {
+      const test = fixture({ accounts: [claudeAccounts[0]!], v8 });
+      const [account] = yield* (yield* test.api).readAccounts(config);
+      expect(account).toMatchObject({ driver: "claudeAgent", email: "first@example.com" });
+      expect(account?.usageLimits.unavailable).toEqual(unavailable);
+      expect(test.requests.map((request) => request.path)).not.toContain("/v0/management/api-call");
     }),
   );
 
@@ -1031,10 +1166,19 @@ describe("CLIProxyAPI v8 provider discovery", () => {
 
   it.effect("isolates a provider whose usage read fails without publishing its body", () =>
     Effect.gen(function* () {
+      const claude = claudeHub([
+        {
+          id: "a",
+          status: "ok",
+          windows: [{ id: "weekly-fable", label: "Weekly · Fable", used_percent: 40 }],
+        },
+      ]);
       const test = fixture({
         v8: {
-          ...v8,
-          usage: { ...v8.usage, mistral: { token: "sk-do-not-publish" } },
+          providers: {
+            providers: [...v8.providers.providers, ...claude.providers.providers],
+          },
+          usage: { ...v8.usage, ...claude.usage, mistral: { token: "sk-do-not-publish" } },
           usageStatus: { mistral: 502 },
         },
         authFilesStatus: 500,
@@ -1050,6 +1194,10 @@ describe("CLIProxyAPI v8 provider discovery", () => {
         result.find((account) => account.id === "opencode-go:a66e73f8b1866a2b")?.usageLimits
           .windows,
       ).toHaveLength(3);
+      // Claude keeps the local probe's window ids on this path too.
+      expect(
+        result.find((account) => account.id === "claude:a")?.usageLimits.windows,
+      ).toMatchObject([{ id: "seven_day_fable", label: "Weekly · Fable", usedPercent: 40 }]);
       // Without the native account list, Codex still reads through the hub's own adapter.
       expect(test.requests.map((request) => request.path)).toContain(
         "/v8/management/providers/codex/usage",
