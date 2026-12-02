@@ -1472,15 +1472,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   });
 
   // `--abbrev-ref` prints `remotes/origin/<name>` when a local `origin/<name>` branch exists.
-  const readCurrentUpstreamRef = Effect.fn("readCurrentUpstreamRef")(function* (cwd: string) {
+  const readCurrentUpstreamRef = Effect.fn("readCurrentUpstreamRef")(function* (
+    cwd: string,
+    branch?: string,
+  ) {
+    const spec = `${branch ?? ""}@{upstream}`;
     const upstreamRef = yield* runGitStdout(
       "GitVcsDriver.resolveCurrentUpstream",
       cwd,
-      ["rev-parse", "--symbolic-full-name", "@{upstream}"],
+      ["rev-parse", "--symbolic-full-name", spec],
       true,
     ).pipe(Effect.map((stdout) => stdout.trim().replace(/^refs\/(?:remotes|heads)\//, "")));
 
-    if (upstreamRef.length === 0 || upstreamRef === "@{upstream}") {
+    if (upstreamRef.length === 0 || upstreamRef === spec) {
       return null;
     }
     return upstreamRef;
@@ -3832,6 +3836,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       "--no-ext-diff",
       "--no-textconv",
     ];
+    if (
+      options?.expectedBranch !== undefined &&
+      (yield* readCurrentBranch("GitVcsDriver.commit.branch", cwd)) !== options.expectedBranch
+    ) {
+      return yield* new GitCommandError({
+        ...gitCommandContext({ operation: "GitVcsDriver.commit", cwd, args: ["commit"] }),
+        detail: `${options.expectedBranch} is no longer checked out at ${cwd}. Nothing was committed.`,
+      });
+    }
     if (options?.stage?.unverified) {
       const indexMatchesHead =
         (yield* executeGit("GitVcsDriver.commit.indexChanges", cwd, [...diffCached, "--quiet"], {
@@ -4017,7 +4030,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
 
     if ((yield* readConfigValue(cwd, `branch.${branch}.remote`)) === ".") {
-      const localUpstream = yield* readCurrentUpstreamRef(cwd).pipe(
+      const localUpstream = yield* readCurrentUpstreamRef(cwd, branch).pipe(
         Effect.orElseSucceed(() => null),
       );
       if (localUpstream === null) return null;
@@ -4035,7 +4048,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       };
     }
 
-    const upstream = yield* resolveCurrentUpstream(cwd).pipe(Effect.orElseSucceed(() => null));
+    // Read the named branch's upstream, not HEAD's, which may have moved since `branch` was read.
+    const upstreamRef = yield* readCurrentUpstreamRef(cwd, branch).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    const upstream =
+      upstreamRef === null
+        ? null
+        : yield* resolveCurrentUpstream(cwd, upstreamRef).pipe(Effect.orElseSucceed(() => null));
     if (!upstream) return null;
     if (isAliasOfUpstreamHead(branch, upstream.branchName, upstream.upstreamRef)) {
       // A fork workflow pushes to the configured push remote and keeps the upstream for pulls, as plain `git push` does.
@@ -4252,6 +4272,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       };
     }
 
+    if (options?.expectedBranch !== undefined) {
+      // A plain push sends whatever is checked out now, which may no longer be the expected branch.
+      return yield* new GitCommandError({
+        ...gitCommandContext({
+          operation: "GitVcsDriver.pushCurrentBranch",
+          cwd,
+          args: ["push"],
+        }),
+        detail: `Could not resolve where to push ${options.expectedBranch}. Nothing was pushed.`,
+      });
+    }
     yield* executeGitWithStableDiagnostics("GitVcsDriver.pushCurrentBranch.push", cwd, ["push"], {
       timeoutMs: null,
     });
