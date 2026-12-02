@@ -561,13 +561,6 @@ const hubUsageAmount = (
     : {}),
 });
 
-const noUsageAllowance = (checkedAt: string) =>
-  makeUnavailableUsageLimits({
-    checkedAt,
-    reason: "unsupported",
-    message: "The hub reports no usage allowance for this account.",
-  });
-
 const hubAccountLimits = (
   account: HubUsageAccount,
   checkedAt: string,
@@ -617,7 +610,13 @@ const hubAccountLimits = (
     const resetsAt = isoOrUndefined(window.resets_at);
     amounts.push({ id, label, amount, ...(resetsAt ? { resetsAt } : {}) });
   }
-  if (windows.length === 0 && amounts.length === 0) return noUsageAllowance(checkedAt);
+  if (windows.length === 0 && amounts.length === 0) {
+    return makeUnavailableUsageLimits({
+      checkedAt,
+      reason: "unsupported",
+      message: "The hub reports no usage allowance for this account.",
+    });
+  }
   return {
     checkedAt,
     windows,
@@ -659,7 +658,14 @@ const claudeHubAccountLimits = (
       },
     },
   });
-  return limits.windows.length === 0 ? noUsageAllowance(checkedAt) : limits;
+  // Every Claude subscription has an allowance, so an empty report is a missed read, not none.
+  return limits.windows.length === 0
+    ? makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "probeFailed",
+        message: "The hub has no usage reading for this account yet.",
+      })
+    : limits;
 };
 
 export const makeCliproxyApi = Effect.gen(function* () {
@@ -786,6 +792,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
     hub: CliproxyHub,
     providers?: ReadonlySet<string>,
     fallbackModelsByProvider?: ReadonlyMap<string, ReadonlyArray<string>>,
+    reportedProviders?: ReadonlySet<string>,
   ): Effect.fn.Return<
     {
       readonly accounts: ReadonlyArray<UsageLimitSourceAccount>;
@@ -811,22 +818,24 @@ export const makeCliproxyApi = Effect.gen(function* () {
         ? []
         : accounts.filter((account) => !account.disabled && !HUB_PROVIDERS.has(account.provider));
     // One lazy usage report per provider, shared by its accounts and only fetched when read.
+    // Discovery says which providers the hub reports; without discovery a 404 says it.
     const hubUsage = new Map<
       string,
       Effect.Effect<Option.Option<HubUsage>, UsageLimitSourceError>
     >();
     for (const { account } of readable) {
-      if (!hubUsage.has(account.provider)) {
-        hubUsage.set(
-          account.provider,
-          yield* Effect.cached(
-            unlessNotFound(
-              providerUsage(hub, account.provider),
-              "The hub returned an unexpected usage report.",
-            ),
-          ),
-        );
-      }
+      if (hubUsage.has(account.provider)) continue;
+      hubUsage.set(
+        account.provider,
+        reportedProviders === undefined || reportedProviders.has(account.provider)
+          ? yield* Effect.cached(
+              unlessNotFound(
+                providerUsage(hub, account.provider),
+                "The hub returned an unexpected usage report.",
+              ),
+            )
+          : Effect.succeedNone,
+      );
     }
     // Model lists are optional, so their lookups run apart from the quota reads and stop at one
     // short deadline; a slow lookup must not push a refresh past its budget.
@@ -968,6 +977,11 @@ export const makeCliproxyApi = Effect.gen(function* () {
               hub,
               new Set(native.map((provider) => provider.id)),
               nativeModels,
+              new Set(
+                native
+                  .filter((provider) => provider.usage_supported === true)
+                  .map((provider) => provider.id),
+              ),
             ).pipe(
               Effect.map((reading) => reading.accounts),
               Effect.catch(() => readHubUsage(native)),
