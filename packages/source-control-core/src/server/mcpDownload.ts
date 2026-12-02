@@ -1,7 +1,7 @@
 import { McpCatalogError } from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import { FetchHttpClient, type HttpClient, HttpClientRequest } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -46,6 +46,8 @@ export const downloadMcpArtifact = Effect.fn("McpDownload.downloadMcpArtifact")(
     );
     const answered = yield* input.httpClient.execute(request).pipe(
       Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+      // A signed redirect address is a credential, so these requests leave no URL in traces.
+      Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
       Effect.timeoutOption(DOWNLOAD_TIMEOUT),
       Effect.mapError(() => failed(`Could not reach ${input.label} for the download.`)),
     );

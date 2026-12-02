@@ -257,9 +257,12 @@ describe("GitLab MCP discovery", () => {
       const continued = yield* list("", initial.nextCursor ?? "").pipe(Effect.provide(layer));
       expect(continued.repositories.map((repository) => repository.repository)).toEqual([
         "group/gen20",
-        "group/last",
       ]);
-      expect(continued.nextCursor).toBeNull();
+      expect(continued.nextCursor).not.toBeNull();
+
+      const last = yield* list("", continued.nextCursor ?? "").pipe(Effect.provide(layer));
+      expect(last.repositories.map((repository) => repository.repository)).toEqual(["group/last"]);
+      expect(last.nextCursor).toBeNull();
       expect(requests.filter((sent) => sent.url.includes("page=2"))).toHaveLength(1);
     });
   });
@@ -390,6 +393,60 @@ describe("GitLab MCP discovery", () => {
         "https://gitlab.com/api/v4/projects/group%2Fbundle/repository/archive.zip?sha=b0b0b0",
       ]);
       expect(requests[0]?.authorization).toBeUndefined();
+    });
+  });
+
+  it.effect("stops at the inspection budget and resumes after the last inspected project", () => {
+    const firstPage = Array.from({ length: 50 }, (_, index) =>
+      project(index === 24 ? "group/stop" : index === 25 ? "group/next" : `group/plain${index}`),
+    );
+    const answers = qualifyingAnswers(["group/stop", "group/next"]);
+    const { layer, requests } = harness((sent) => {
+      const path = apiPath(sent);
+      if (path.startsWith("projects?membership=true")) return json(firstPage);
+      return answers.get(path) ?? restAnswer(sent);
+    });
+    const inspectedOf = (sent: Sent) => sent.url.includes("/repository/files/server.json/raw");
+
+    return Effect.gen(function* () {
+      const initial = yield* list().pipe(Effect.provide(layer));
+      expect(initial.repositories.map((repository) => repository.repository)).toEqual([
+        "group/stop",
+      ]);
+      expect(initial.nextCursor).not.toBeNull();
+      expect(requests.filter(inspectedOf)).toHaveLength(25);
+
+      const continued = yield* list("", initial.nextCursor ?? "").pipe(Effect.provide(layer));
+      expect(continued.repositories.map((repository) => repository.repository)).toEqual([
+        "group/next",
+      ]);
+    });
+  });
+
+  it.effect("downloads a url artifact with the token only on the forge's own origin", () => {
+    const { layer, requests } = harness(() => ({
+      body: "mcpb-bytes",
+      headers: { "content-type": "application/octet-stream" },
+    }));
+
+    return Effect.gen(function* () {
+      const made = yield* gitLabMcpDiscovery.make.pipe(Effect.provide(layer));
+      for (const url of [
+        "https://gitlab.com/group/release/-/releases/v1.0.0/downloads/notes.mcpb",
+        "https://cdn.example.com/notes.mcpb",
+      ]) {
+        const bytes = yield* made.download({
+          host: "gitlab.com",
+          repository: "group/release",
+          artifact: { kind: "url", url },
+          maxBytes: 1_000_000,
+        });
+        expect(decrypt(bytes)).toBe("mcpb-bytes");
+      }
+      expect(requests.map((sent) => [sent.url, sent.privateToken])).toEqual([
+        ["https://gitlab.com/group/release/-/releases/v1.0.0/downloads/notes.mcpb", "glpat_test"],
+        ["https://cdn.example.com/notes.mcpb", undefined],
+      ]);
     });
   });
 });

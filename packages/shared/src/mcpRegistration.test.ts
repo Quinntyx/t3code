@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   isValidMcpToolName,
   parseMcpRegistration,
+  listingDocument,
   listMcpVariants,
   mcpSecretKeys,
   remoteMcpDocument,
@@ -299,6 +300,11 @@ describe("parseMcpRegistration", () => {
         stdioPackage({ runtimeArguments: [{ type: "named", name: "--read-only" }] }),
       ]),
       message: "npx itself does not accept",
+    },
+    {
+      label: "a package from another npm registry",
+      document: serverJson([stdioPackage({ registryBaseUrl: "https://npm.example.com" })]),
+      message: "comes from https://npm.example.com",
     },
     {
       label: "a package that repeats its own launch command",
@@ -600,6 +606,30 @@ describe("secrets", () => {
       ["key", true],
       ["REGION", false],
     ]);
+  });
+});
+
+describe("documents as stored and listed", () => {
+  const withLiteralKey = serverJson([
+    stdioPackage({
+      environmentVariables: [{ name: "API_KEY", value: "sk-literal", isSecret: true }],
+      packageArguments: [{ type: "named", name: "--token", value: "sk-arg", isSecret: true }],
+    }),
+  ]);
+
+  it("treats a secret written into the document as a default: kept out, offered as config", () => {
+    const { document, secretDefaults } = sanitizeMcpDocument(withLiteralKey);
+    expect(secretDefaults).toEqual({ API_KEY: "sk-literal", token: "sk-arg" });
+    expect(JSON.stringify(document)).not.toMatch(/sk-literal|sk-arg/u);
+    expect(JSON.stringify(listingDocument(withLiteralKey))).not.toMatch(/sk-literal|sk-arg/u);
+  });
+
+  it("lists only what the parser reads", () => {
+    const listed = listingDocument({
+      ...serverJson([stdioPackage()]),
+      _meta: { readme: "x".repeat(10_000) },
+    }) as Record<string, unknown>;
+    expect(Object.keys(listed).sort()).toEqual(["description", "name", "packages"]);
   });
 });
 

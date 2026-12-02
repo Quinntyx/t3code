@@ -308,9 +308,13 @@ const make = Effect.gen(function* () {
           return { source, secretDefaults };
         }),
       );
-    /** A server.json's chosen variant: stored as it is, or, for a bundle, fetched and unpacked. */
+    /**
+     * A server.json's chosen variant: stored as it is, or, for a bundle, fetched with `download`
+     * and unpacked. A repository's own document downloads through its forge, with its access.
+     */
     const fromServerJson = Effect.fn("McpCatalogService.fromServerJson")(function* (
       document: unknown,
+      download: (url: URL) => Effect.Effect<Uint8Array, McpCatalogError>,
     ) {
       const parsed = parseMcpRegistration(document, variant);
       if (!parsed.ok) return yield* failure("unsupported", parsed.message);
@@ -326,20 +330,21 @@ const make = Effect.gen(function* () {
       const pkg = asRecord(asArray(asRecord(document)?.packages)[chosen.index]);
       const url = URL.parse(asString(pkg?.identifier) ?? "");
       if (url === null) return yield* failure("unsupported", "The bundle has no download address.");
-      const bytes = yield* downloadMcpArtifact({
-        httpClient: http,
-        url,
-        maxBytes: McpBundleInstaller.MAX_MCPB_BYTES,
-        label: url.host,
-      });
-      return yield* unpack(bytes, asString(pkg?.fileSha256));
+      return yield* unpack(yield* download(url), asString(pkg?.fileSha256));
     });
 
     if (ref.kind === "registry") {
       const url = new URL(
         `${REGISTRIES[ref.registry]}/${encodeURIComponent(ref.name)}/versions/${encodeURIComponent(ref.version)}`,
       );
-      return yield* fromServerJson(serverOf(yield* fetchJson(url, "The registry")));
+      return yield* fromServerJson(serverOf(yield* fetchJson(url, "The registry")), (bundle) =>
+        downloadMcpArtifact({
+          httpClient: http,
+          url: bundle,
+          maxBytes: McpBundleInstaller.MAX_MCPB_BYTES,
+          label: bundle.host,
+        }),
+      );
     }
     const discovery = discoveryFor(ref.provider);
     if (discovery === undefined)
@@ -348,6 +353,12 @@ const make = Effect.gen(function* () {
     if (ref.artifact.kind === "server-json") {
       return yield* fromServerJson(
         yield* discovery.readRootFile({ ...target, commit: ref.commit, path: "server.json" }),
+        (bundle) =>
+          discovery.download({
+            ...target,
+            artifact: { kind: "url", url: bundle.href },
+            maxBytes: McpBundleInstaller.MAX_MCPB_BYTES,
+          }),
       );
     }
     const artifact: SourceControlMcpArtifact =
@@ -405,6 +416,9 @@ const make = Effect.gen(function* () {
     if (early !== null) return early;
     const { source, secretDefaults } = yield* resolve(input.id, input.ref, input.variant);
     const bundleDir = source.kind === "mcpb" ? source.bundleDir : undefined;
+    // Once the write starts the registration may be saved, so the bundle is no longer ours to delete;
+    // if it was not saved after all, the startup sweep removes it.
+    let writing = false;
     return yield* Effect.gen(function* () {
       const parsed = parseMcpRegistration(
         source.kind === "server.json" ? source.document : source.manifest,
@@ -439,28 +453,33 @@ const make = Effect.gen(function* () {
         config,
         metadata,
       };
-      return yield* registering.withPermits(1)(
-        Effect.gen(function* () {
-          const conflict = conflictOf(yield* registered, input);
-          if (conflict !== null) {
-            return yield* isMcpCatalogError(conflict)
-              ? conflict
-              : failure("conflict", "A server with this id is already installed here.");
-          }
-          yield* settings
-            .updateSettings({ registeredMcpServers: { [entry.id]: entry } })
-            .pipe(
-              Effect.mapError(() => failure("install-failed", "The server could not be saved.")),
-            );
-          return {
-            id: entry.id,
-            enabled: entry.enabled,
-            missing,
-          } satisfies McpCatalogInstallResult;
-        }),
-      );
+      return yield* registering
+        .withPermits(1)(
+          Effect.gen(function* () {
+            const conflict = conflictOf(yield* registered, input);
+            if (conflict !== null) {
+              return yield* isMcpCatalogError(conflict)
+                ? conflict
+                : failure("conflict", "A server with this id is already installed here.");
+            }
+            writing = true;
+            yield* settings
+              .updateSettings({ registeredMcpServers: { [entry.id]: entry } })
+              .pipe(
+                Effect.mapError(() => failure("install-failed", "The server could not be saved.")),
+              );
+            return {
+              id: entry.id,
+              enabled: entry.enabled,
+              missing,
+            } satisfies McpCatalogInstallResult;
+          }),
+        )
+        .pipe(Effect.uninterruptible);
     }).pipe(
-      Effect.onError(() => (bundleDir === undefined ? Effect.void : bundles.discard(bundleDir))),
+      Effect.onError(() =>
+        bundleDir === undefined || writing ? Effect.void : bundles.discard(bundleDir),
+      ),
     );
   });
 

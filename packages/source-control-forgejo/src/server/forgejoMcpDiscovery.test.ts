@@ -331,9 +331,88 @@ it.effect("resumes after the repository where the page limit stopped it", () =>
     });
     assert.deepStrictEqual(
       continued.repositories.map((item) => item.repository),
-      ["acme/gen20", "acme/last"],
+      ["acme/gen20"],
     );
-    assert.strictEqual(continued.nextCursor, null);
+    assert.isNotNull(continued.nextCursor);
+
+    const last = yield* discovery.listRepositories({
+      query: "",
+      cursor: continued.nextCursor ?? "",
+    });
+    assert.deepStrictEqual(
+      last.repositories.map((item) => item.repository),
+      ["acme/last"],
+    );
+    assert.strictEqual(last.nextCursor, null);
+  }),
+);
+
+it.effect("stops at the inspection budget and resumes after the last inspected repository", () =>
+  Effect.gen(function* () {
+    const fixture = new Map<string, string>([
+      [
+        "forgejo.test user/repos?limit=50&page=1",
+        encodeJson(
+          Array.from({ length: 50 }, (_, index) =>
+            repository(
+              "forgejo.test",
+              index === 24 ? "acme/stop" : index === 25 ? "acme/next" : `acme/plain${index}`,
+              "Nothing published",
+            ),
+          ),
+        ),
+      ],
+      ...["acme/stop", "acme/next"].flatMap((path) => qualifying("forgejo.test", path)),
+    ]);
+    const keys: Array<string> = [];
+    const discovery = yield* makeDiscovery(
+      makeCli((host, path) => {
+        keys.push(`${host} ${path}`);
+        return fixture.get(`${host} ${path}`);
+      }),
+    );
+
+    const initial = yield* discovery.listRepositories({ query: "" });
+    assert.deepStrictEqual(
+      initial.repositories.map((item) => item.repository),
+      ["acme/stop"],
+    );
+    assert.isNotNull(initial.nextCursor);
+    assert.strictEqual(keys.filter((key) => key.endsWith("commits?limit=1")).length, 25);
+
+    const continued = yield* discovery.listRepositories({
+      query: "",
+      cursor: initial.nextCursor ?? "",
+    });
+    assert.deepStrictEqual(
+      continued.repositories.map((item) => item.repository),
+      ["acme/next"],
+    );
+  }),
+);
+
+it.effect("downloads a url artifact on the forge's own origin with the token", () =>
+  Effect.gen(function* () {
+    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
+    const discovery = yield* makeDiscovery(
+      makeCli(() => undefined),
+      requests,
+    );
+    const bytes = yield* discovery.download({
+      host: "forgejo.test",
+      repository: "acme/tools",
+      artifact: {
+        kind: "url",
+        url: "https://forgejo.test/acme/tools/releases/download/v1/chat.mcpb",
+      },
+      maxBytes: 1024,
+    });
+
+    assert.deepStrictEqual([...bytes], [1, 2, 3]);
+    assert.deepStrictEqual(
+      requests.map((request) => [request.url, request.headers["authorization"]]),
+      [["https://forgejo.test/acme/tools/releases/download/v1/chat.mcpb", "token fj-token"]],
+    );
   }),
 );
 

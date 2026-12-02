@@ -209,12 +209,20 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
   };
 }
 
-const sourceLabel = (item: McpCatalogItem) =>
+// Product names stay as they are in every language.
+const FORGE_NAMES: Readonly<Record<string, string>> = {
+  github: "GitHub",
+  gitlab: "GitLab",
+  forgejo: "Forgejo",
+  bitbucket: "Bitbucket",
+};
+
+const sourceLabel = (item: McpCatalogItem, gt: ReturnType<typeof useGT>) =>
   item.ref.kind === "repository"
-    ? item.ref.provider
+    ? (FORGE_NAMES[item.ref.provider] ?? item.ref.provider)
     : item.ref.registry === "github"
-      ? "GitHub"
-      : "Official";
+      ? gt("GitHub registry")
+      : gt("MCP Registry");
 
 export function McpDirectory() {
   const gt = useGT();
@@ -302,7 +310,9 @@ export function McpDirectory() {
           unsupported === null ? (
             listingAction(item, writableIds)
           ) : (
-            <p className="max-w-40 text-right text-xs text-muted-foreground">{unsupported}</p>
+            <p className="max-w-40 text-right text-xs text-muted-foreground">
+              {gt("Can't install: {reason}", { reason: unsupported })}
+            </p>
           )
         }
       />
@@ -375,10 +385,7 @@ export function McpDirectory() {
         </div>
       </SettingsSection>
 
-      {linked.denied ||
-      (linked.items.length === 0 &&
-        linked.unavailable.length === 0 &&
-        linked.error === null) ? null : (
+      {linked.denied ? null : (
         <SettingsSection id="mcp-directory-repositories" title={gt("Your repositories")}>
           <div className="space-y-3 p-3 sm:p-4">
             {linked.error === null ? null : (
@@ -458,6 +465,7 @@ function CatalogRow({
   readonly item: McpCatalogItem;
   readonly action: ReactNode;
 }) {
+  const gt = useGT();
   return (
     <div className="flex items-start gap-3 px-3 py-3">
       <div className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-border/70 bg-muted/30">
@@ -471,7 +479,7 @@ function CatalogRow({
         <div className="flex min-w-0 items-center gap-2">
           <span className="truncate text-sm font-medium text-foreground">{item.displayName}</span>
           <Badge size="sm" variant="secondary">
-            {sourceLabel(item)}
+            {sourceLabel(item, gt)}
           </Badge>
         </div>
         {item.description === undefined ? null : (

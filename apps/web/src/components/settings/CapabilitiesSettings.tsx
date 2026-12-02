@@ -171,7 +171,8 @@ export function CapabilitiesSettingsPanel() {
       </SettingsSection>
 
       <AddServerForm
-        existing={entries}
+        // Checked against every environment it is added to, so no prefix or id repeats on any of them.
+        existing={targets.flatMap((target) => target.settings.registeredMcpServers)}
         writable={targets
           .filter((target) => readEnvironmentScope(target.environmentId, AuthSettingsWriteScope))
           .map((target) => target.label)}
@@ -338,6 +339,12 @@ function AddServerForm({
     }
     if (mcpb && bundleDir.trim() === "") {
       setError(gt("Set the bundle directory the manifest's files live in."));
+      return;
+    }
+    if (mcpb && writable.length > 1) {
+      setError(
+        gt("A bundle directory is a path on one machine. Choose one environment to add it."),
+      );
       return;
     }
     onAdd(candidate);

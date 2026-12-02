@@ -1,5 +1,6 @@
 import { McpCatalogError } from "@t3tools/contracts";
 import {
+  MCP_DISCOVERY_INSPECT_LIMIT,
   MCP_DISCOVERY_PAGE_SIZE,
   MCP_DISCOVERY_SCAN_LIMIT,
   type SourceControlMcpDiscovery,
@@ -250,15 +251,18 @@ export const make = Effect.gen(function* () {
     readonly position: Position;
     readonly query: string;
     readonly examined: number;
+    readonly inspected: number;
     readonly found: number;
   }) {
     const repositories: Array<SourceControlMcpRepository> = [];
     let position = input.position;
     let examined = input.examined;
+    let inspected = input.inspected;
     for (;;) {
       if (
         input.found + repositories.length >= MCP_DISCOVERY_PAGE_SIZE ||
-        examined >= MCP_DISCOVERY_SCAN_LIMIT
+        examined >= MCP_DISCOVERY_SCAN_LIMIT ||
+        inspected >= MCP_DISCOVERY_INSPECT_LIMIT
       ) {
         break;
       }
@@ -275,6 +279,7 @@ export const make = Effect.gen(function* () {
         return {
           repositories,
           examined,
+          inspected,
           position,
           finished: true,
           message: unavailableMessage(listing.failure),
@@ -285,28 +290,30 @@ export const make = Effect.gen(function* () {
       for (; index < entries.length; index += 1) {
         if (
           input.found + repositories.length >= MCP_DISCOVERY_PAGE_SIZE ||
-          examined >= MCP_DISCOVERY_SCAN_LIMIT
+          examined >= MCP_DISCOVERY_SCAN_LIMIT ||
+          inspected >= MCP_DISCOVERY_INSPECT_LIMIT
         ) {
           break;
         }
         examined += 1;
         const repository = asRecord(entries[index]);
         if (repository === undefined || !matchesQuery(repository, input.query)) continue;
-        const inspected = yield* inspectRepository(input.login, repository).pipe(
+        inspected += 1;
+        const inspectedRepository = yield* inspectRepository(input.login, repository).pipe(
           Effect.orElseSucceed(() => null),
         );
-        if (inspected !== null) repositories.push(inspected);
+        if (inspectedRepository !== null) repositories.push(inspectedRepository);
       }
       if (index < entries.length) {
         position = { page: position.page, offset: index };
         break;
       }
       if (entries.length < PAGE_SIZE) {
-        return { repositories, examined, position, finished: true, message: undefined };
+        return { repositories, examined, inspected, position, finished: true, message: undefined };
       }
       position = { page: position.page + 1, offset: 0 };
     }
-    return { repositories, examined, position, finished: false, message: undefined };
+    return { repositories, examined, inspected, position, finished: false, message: undefined };
   });
 
   const loginFor = Effect.fn("ForgejoMcpDiscovery.loginFor")(function* (host: string) {
@@ -327,12 +334,14 @@ export const make = Effect.gen(function* () {
     const next: Record<string, Position> = {};
     const finished = new Set<string>();
     let examined = 0;
+    let inspected = 0;
     for (const login of targets) {
       const scanned = yield* scanHost({
         login,
         position: saved[login.host] ?? { page: 1, offset: 0 },
         query,
         examined,
+        inspected,
         found: repositories.length,
       });
       if (scanned.message !== undefined) {
@@ -340,6 +349,7 @@ export const make = Effect.gen(function* () {
       }
       repositories.push(...scanned.repositories);
       examined = scanned.examined;
+      inspected = scanned.inspected;
       if (scanned.finished) finished.add(login.host);
       else next[login.host] = scanned.position;
     }
@@ -438,12 +448,24 @@ export const make = Effect.gen(function* () {
         });
       }
       const base = `repos/${input.repository.split("/").map(encodeURIComponent).join("/")}`;
-      const url =
-        input.artifact.kind === "archive"
-          ? new URL(
-              `${login.url}/api/v1/${base}/archive/${encodeURIComponent(input.artifact.commit)}.zip`,
-            )
-          : yield* assetUrl(login, input.repository, input.artifact.tag, input.artifact.assetName);
+      const artifact = input.artifact;
+      let url: URL;
+      if (artifact.kind === "archive") {
+        url = new URL(
+          `${login.url}/api/v1/${base}/archive/${encodeURIComponent(artifact.commit)}.zip`,
+        );
+      } else if (artifact.kind === "url") {
+        const named = URL.parse(artifact.url);
+        if (named === null) {
+          return yield* new McpCatalogError({
+            reason: "invalid-input",
+            message: `Forgejo cannot download ${artifact.url}.`,
+          });
+        }
+        url = named;
+      } else {
+        url = yield* assetUrl(login, input.repository, artifact.tag, artifact.assetName);
+      }
       const token = yield* tokenFor(login);
       return yield* downloadMcpArtifact({
         httpClient,

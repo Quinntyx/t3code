@@ -1,6 +1,7 @@
 import { McpCatalogError } from "@t3tools/contracts";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import {
+  MCP_DISCOVERY_INSPECT_LIMIT,
   MCP_DISCOVERY_PAGE_SIZE,
   MCP_DISCOVERY_SCAN_LIMIT,
   type SourceControlMcpDiscovery,
@@ -178,6 +179,45 @@ const repositoryPath = (repository: string): string | undefined => {
 const configured = (value: unknown): boolean =>
   typeof value === "string" ? value.trim() !== "" : value !== undefined;
 
+const decodeSegment = (segment: string): string | undefined => {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * The tag and asset of `<web host>/<owner>/<repo>/releases/download/<tag>/<asset>` when the address
+ * names `repository`. Any other address is downloaded where it points.
+ */
+function releaseDownloadUrl(
+  webOrigin: string,
+  repository: string,
+  raw: string,
+): { readonly tag: string; readonly assetName: string } | undefined {
+  const url = URL.parse(raw);
+  const requested = repository.split("/");
+  if (url === null || url.origin !== webOrigin || requested.length !== 2) return undefined;
+  const segments = url.pathname.split("/").filter((segment) => segment !== "");
+  if (segments.length < 5 || segments[2] !== "releases" || segments[3] !== "download") {
+    return undefined;
+  }
+  const [owner, name] = segments;
+  if (owner?.toLowerCase() !== requested[0]?.toLowerCase()) return undefined;
+  if (name?.toLowerCase() !== requested[1]?.toLowerCase()) return undefined;
+  const decoded: Array<string> = [];
+  for (const segment of segments.slice(4)) {
+    const value = decodeSegment(segment);
+    if (value === undefined || value === "") return undefined;
+    decoded.push(value);
+  }
+  const assetName = decoded.pop();
+  return assetName === undefined || decoded.length === 0
+    ? undefined
+    : { tag: decoded.join("/"), assetName };
+}
+
 /** @public */
 export const make = Effect.gen(function* () {
   const sourceControlHost = yield* SourceControlHost.SourceControlHost;
@@ -284,9 +324,14 @@ export const make = Effect.gen(function* () {
     const next: Record<string, Position> = {};
     const finished = new Set<string>();
     let examined = 0;
+    let inspected = 0;
     for (const host of targets) {
       let position = saved[host] ?? { after: null, offset: 0 };
-      while (repositories.length < MCP_DISCOVERY_PAGE_SIZE && examined < MCP_DISCOVERY_SCAN_LIMIT) {
+      while (
+        repositories.length < MCP_DISCOVERY_PAGE_SIZE &&
+        examined < MCP_DISCOVERY_SCAN_LIMIT &&
+        inspected < MCP_DISCOVERY_INSPECT_LIMIT
+      ) {
         const answered = yield* policy
           .request(
             { host, operation: "mcpRepositories", resource: "graphql", allowReserve: false },
@@ -311,13 +356,15 @@ export const make = Effect.gen(function* () {
         for (; index < page.nodes.length; index += 1) {
           if (
             repositories.length >= MCP_DISCOVERY_PAGE_SIZE ||
-            examined >= MCP_DISCOVERY_SCAN_LIMIT
+            examined >= MCP_DISCOVERY_SCAN_LIMIT ||
+            inspected >= MCP_DISCOVERY_INSPECT_LIMIT
           ) {
             break;
           }
           examined += 1;
           const node = asRecord(page.nodes[index]);
           if (!matchesQuery(node, query)) continue;
+          inspected += 1;
           const repository = toRepository(host, node);
           if (repository !== undefined) repositories.push(repository);
         }
@@ -376,6 +423,39 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  /** The REST address of `assetName` on release `tag`, which accepts the credential as a header. */
+  const releaseAssetUrl = Effect.fn("GitHubMcpDiscovery.releaseAssetUrl")(function* (
+    host: string,
+    project: string,
+    tag: string,
+    assetName: string,
+  ) {
+    const release = yield* rest
+      .rest({
+        host,
+        operation: "mcpReleaseAsset",
+        path: `${project}/releases/tags/${encodeURIComponent(tag)}`,
+        allowReserve: false,
+      })
+      .pipe(
+        Effect.mapError((error) =>
+          error._tag === "GitHubApiNotFoundError"
+            ? notFound(`GitHub has no release ${tag} on that repository.`)
+            : unavailable(`GitHub could not read that release: ${error.message}`),
+        ),
+      );
+    const asset = asArray(asRecord(parseJson(release.body).pipe(Option.getOrUndefined))?.assets)
+      .map((candidate) => asRecord(candidate))
+      .find((candidate) => asString(candidate?.name) === assetName);
+    const id = asNumber(asset?.id);
+    if (id === undefined) {
+      return yield* notFound(`GitHub has no release asset ${assetName} under ${tag}.`);
+    }
+    return new URL(
+      `${GitHubRequestPolicy.gitHubApiUrls(host).rest}/${project}/releases/assets/${id}`,
+    );
+  });
+
   const download: SourceControlMcpDiscovery["download"] = Effect.fn("GitHubMcpDiscovery.download")(
     function* (input) {
       const host = normalizeHost(input.host);
@@ -386,51 +466,46 @@ export const make = Effect.gen(function* () {
       const credential = yield* rest
         .credential(host)
         .pipe(Effect.mapError(() => unavailable(`No GitHub credential is available for ${host}.`)));
-      const base = `${GitHubRequestPolicy.gitHubApiUrls(host).rest}/${project}`;
-      const artifact = input.artifact;
-      let url: string;
-      if (artifact.kind === "archive") {
-        url = `${base}/zipball/${encodeURIComponent(artifact.commit)}`;
-      } else {
-        const release = yield* rest
-          .rest({
-            host,
-            operation: "mcpReleaseAsset",
-            path: `${project}/releases/tags/${encodeURIComponent(artifact.tag)}`,
-            allowReserve: false,
-          })
-          .pipe(
-            Effect.mapError((error) =>
-              error._tag === "GitHubApiNotFoundError"
-                ? notFound(`GitHub has no release ${artifact.tag} on that repository.`)
-                : unavailable(`GitHub could not read that release: ${error.message}`),
-            ),
-          );
-        const asset = asArray(asRecord(parseJson(release.body).pipe(Option.getOrUndefined))?.assets)
-          .map((candidate) => asRecord(candidate))
-          .find((candidate) => asString(candidate?.name) === artifact.assetName);
-        const id = asNumber(asset?.id);
-        if (id === undefined) {
-          return yield* notFound(
-            `GitHub has no release asset ${artifact.assetName} under ${artifact.tag}.`,
-          );
-        }
-        url = `${base}/releases/assets/${id}`;
-      }
-      return yield* downloadMcpArtifact({
-        httpClient,
-        url: new URL(url),
-        credentials: {
-          origin: new URL(GitHubRequestPolicy.gitHubApiUrls(host).rest).origin,
-          headers: {
-            authorization: `Bearer ${Redacted.value(credential.token)}`,
-            accept: "application/octet-stream",
-            "x-github-api-version": "2022-11-28",
+      const api = GitHubRequestPolicy.gitHubApiUrls(host).rest;
+      const base = `${api}/${project}`;
+      const fetchBytes = (url: URL) =>
+        downloadMcpArtifact({
+          httpClient,
+          url,
+          credentials: {
+            origin: new URL(api).origin,
+            headers: {
+              authorization: `Bearer ${Redacted.value(credential.token)}`,
+              accept: "application/octet-stream",
+              "x-github-api-version": "2022-11-28",
+            },
           },
-        },
-        maxBytes: input.maxBytes,
-        label: "GitHub",
-      });
+          maxBytes: input.maxBytes,
+          label: "GitHub",
+        });
+      const artifact = input.artifact;
+      if (artifact.kind === "archive") {
+        return yield* fetchBytes(new URL(`${base}/zipball/${encodeURIComponent(artifact.commit)}`));
+      }
+      if (artifact.kind === "release-asset") {
+        return yield* fetchBytes(
+          yield* releaseAssetUrl(host, project, artifact.tag, artifact.assetName),
+        );
+      }
+      // A release download address names the tag and asset the REST lookup resolves, because the
+      // browser download URL itself does not accept a token for a private repository.
+      const named = releaseDownloadUrl(`https://${host}`, input.repository, artifact.url);
+      if (named !== undefined) {
+        return yield* fetchBytes(yield* releaseAssetUrl(host, project, named.tag, named.assetName));
+      }
+      const url = URL.parse(artifact.url);
+      if (url === null) {
+        return yield* new McpCatalogError({
+          reason: "invalid-input",
+          message: `GitHub cannot download ${artifact.url}.`,
+        });
+      }
+      return yield* fetchBytes(url);
     },
   );
 

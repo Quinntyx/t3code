@@ -311,6 +311,10 @@ interface ServerJsonPackage {
 }
 
 const RUNNERS: Readonly<Record<string, string>> = { npm: "npx", pypi: "uvx", oci: "docker" };
+const DEFAULT_REGISTRIES: Readonly<Record<string, string>> = {
+  npm: "https://registry.npmjs.org",
+  pypi: "https://pypi.org",
+};
 
 const readServerJsonPackage = (
   raw: unknown,
@@ -331,6 +335,20 @@ const readServerJsonPackage = (
   const identifier = asString(entry.identifier)?.trim();
   if (identifier === undefined || identifier === "") {
     return failure("The package has no identifier.");
+  }
+  // The runners fetch from their default registry, so a package published elsewhere would resolve
+  // to whatever that registry holds under the same name.
+  const registryBaseUrl = asString(entry.registryBaseUrl)?.replace(/\/+$/u, "");
+  const defaultRegistry = DEFAULT_REGISTRIES[registryType];
+  // An image names its own registry in its identifier, which docker pulls from.
+  if (
+    registryBaseUrl !== undefined &&
+    defaultRegistry !== undefined &&
+    registryBaseUrl !== defaultRegistry
+  ) {
+    return failure(
+      `This package comes from ${registryBaseUrl}, not ${registryType}'s default registry.`,
+    );
   }
   const runtimeArguments = readArguments(entry.runtimeArguments, "runtime_argument");
   const runnerOptions = RUNNER_OPTIONS[command];
@@ -623,6 +641,42 @@ const SECRET_FLAGS = ["isSecret", "sensitive"] as const;
 const isSecretInput = (input: Readonly<Record<string, unknown>>) =>
   SECRET_FLAGS.some((flag) => input[flag] === true);
 
+/**
+ * A secret written into the document as a fixed `value` is moved to its `default`, so it is handled
+ * like a published default: kept out of the stored document and the listing, and offered as the
+ * field's value. A `value` with placeholders is a template and stays.
+ */
+const secretLiteralsAsDefaults = (value: unknown, inheritedSecret: boolean): unknown => {
+  if (Array.isArray(value)) return value.map((item) => secretLiteralsAsDefaults(item, false));
+  const record = asRecord(value);
+  if (record === undefined) return value;
+  const secret = inheritedSecret || isSecretInput(record);
+  const literal = asString(record.value);
+  const moved =
+    secret && literal !== undefined && placeholderKeys(literal).length === 0
+      ? Object.fromEntries([
+          ...Object.entries(record).filter(([key]) => key !== "value"),
+          ["default", literal],
+        ])
+      : record;
+  return Object.fromEntries(
+    Object.entries(moved).map(([key, child]) => {
+      const variables = key === "variables" ? asRecord(child) : undefined;
+      return [
+        key,
+        variables === undefined
+          ? secretLiteralsAsDefaults(child, false)
+          : Object.fromEntries(
+              Object.entries(variables).map(([name, variable]) => [
+                name,
+                secretLiteralsAsDefaults(variable, secret),
+              ]),
+            ),
+      ];
+    }),
+  );
+};
+
 /** `input` without the default and choices a secret input may carry; recurses into variables. */
 const withoutSecretDefaults = (value: unknown, inheritedSecret: boolean): unknown => {
   if (Array.isArray(value)) return value.map((item) => withoutSecretDefaults(item, false));
@@ -660,7 +714,7 @@ export function sanitizeMcpDocument(
   json: unknown,
   variant?: McpVariantRef,
 ): { readonly document: unknown; readonly secretDefaults: Readonly<Record<string, string>> } {
-  const document = asRecord(json);
+  const document = asRecord(secretLiteralsAsDefaults(json, false));
   if (document === undefined) return { document: json, secretDefaults: {} };
   const parsed = parseMcpRegistration(document, variant);
   const secretDefaults = Object.fromEntries(
@@ -684,7 +738,26 @@ export function sanitizeMcpDocument(
  * `json` as a directory shows it before install: every variant kept, so the user can choose one and
  * its index means the same on the server, but no secret input carrying a default or choices.
  */
-export const listingDocument = (json: unknown): unknown => withoutSecretDefaults(json, false);
+export const listingDocument = (json: unknown): unknown => {
+  const document = asRecord(secretLiteralsAsDefaults(json, false)) ?? {};
+  // Registries add metadata, such as a repository's whole README, that clients never read.
+  const kept = isMcpb(document) ? MCPB_LISTING_KEYS : SERVER_JSON_LISTING_KEYS;
+  return withoutSecretDefaults(
+    Object.fromEntries(Object.entries(document).filter(([key]) => kept.includes(key))),
+    false,
+  );
+};
+
+const SERVER_JSON_LISTING_KEYS = ["name", "title", "description", "version", "packages", "remotes"];
+const MCPB_LISTING_KEYS = [
+  "manifest_version",
+  "name",
+  "display_name",
+  "description",
+  "version",
+  "server",
+  "user_config",
+];
 
 /** The document T3 stores for a server added by its endpoint address alone. */
 export function remoteMcpDocument(url: string, name: string) {

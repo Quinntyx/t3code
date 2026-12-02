@@ -1,5 +1,6 @@
 import { McpCatalogError } from "@t3tools/contracts";
 import {
+  MCP_DISCOVERY_INSPECT_LIMIT,
   MCP_DISCOVERY_PAGE_SIZE,
   MCP_DISCOVERY_SCAN_LIMIT,
   type SourceControlMcpDiscovery,
@@ -263,15 +264,18 @@ export const make = Effect.gen(function* () {
     readonly query: string;
     readonly position: Position;
     readonly examined: number;
+    readonly inspected: number;
     readonly found: number;
   }) {
     const repositories: Array<SourceControlMcpRepository> = [];
     let position = input.position;
     let examined = input.examined;
+    let inspected = input.inspected;
     for (;;) {
       if (
         input.found + repositories.length >= MCP_DISCOVERY_PAGE_SIZE ||
-        examined >= MCP_DISCOVERY_SCAN_LIMIT
+        examined >= MCP_DISCOVERY_SCAN_LIMIT ||
+        inspected >= MCP_DISCOVERY_INSPECT_LIMIT
       ) {
         break;
       }
@@ -280,13 +284,15 @@ export const make = Effect.gen(function* () {
       for (; index < projects.length; index += 1) {
         if (
           input.found + repositories.length >= MCP_DISCOVERY_PAGE_SIZE ||
-          examined >= MCP_DISCOVERY_SCAN_LIMIT
+          examined >= MCP_DISCOVERY_SCAN_LIMIT ||
+          inspected >= MCP_DISCOVERY_INSPECT_LIMIT
         ) {
           break;
         }
         examined += 1;
         const project = projects[index]!;
         if (!matchesQuery(project, input.query)) continue;
+        inspected += 1;
         const repository = yield* inspect(input.host, input.token, project).pipe(
           Effect.orElseSucceed(() => undefined),
         );
@@ -297,11 +303,11 @@ export const make = Effect.gen(function* () {
         break;
       }
       if (projects.length < MAX_PAGE_SIZE) {
-        return { repositories, examined, position, finished: true };
+        return { repositories, examined, inspected, position, finished: true };
       }
       position = { page: position.page + 1, offset: 0 };
     }
-    return { repositories, examined, position, finished: false };
+    return { repositories, examined, inspected, position, finished: false };
   });
 
   const listRepositories: SourceControlMcpDiscovery["listRepositories"] = Effect.fn(
@@ -327,6 +333,7 @@ export const make = Effect.gen(function* () {
     const next: Record<string, Position> = {};
     const finished = new Set<string>();
     let examined = 0;
+    let inspected = 0;
     for (const host of targets) {
       const position = saved[host] ?? { page: 1, offset: 0 };
       const token = yield* hostToken(host);
@@ -336,7 +343,7 @@ export const make = Effect.gen(function* () {
         continue;
       }
       const scanned = yield* Effect.result(
-        scanHost({ host, token, query, position, examined, found: repositories.length }),
+        scanHost({ host, token, query, position, examined, inspected, found: repositories.length }),
       );
       if (Result.isFailure(scanned)) {
         unavailable.push({ host, message: scanned.failure.message });
@@ -345,6 +352,7 @@ export const make = Effect.gen(function* () {
       }
       repositories.push(...scanned.success.repositories);
       examined = scanned.success.examined;
+      inspected = scanned.success.inspected;
       if (scanned.success.finished) finished.add(host);
       else next[host] = scanned.success.position;
     }
@@ -400,6 +408,15 @@ export const make = Effect.gen(function* () {
         url = new URL(
           `https://${host}/api/v4/${project}/repository/archive.zip?sha=${encodeURIComponent(artifact.commit)}`,
         );
+      } else if (artifact.kind === "url") {
+        const named = URL.parse(artifact.url);
+        if (named === null) {
+          return yield* new McpCatalogError({
+            reason: "invalid-input",
+            message: `GitLab cannot download ${artifact.url}.`,
+          });
+        }
+        url = named;
       } else {
         const text = yield* api(
           host,

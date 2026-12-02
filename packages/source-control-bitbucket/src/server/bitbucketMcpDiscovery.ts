@@ -1,5 +1,6 @@
 import { McpCatalogError } from "@t3tools/contracts";
 import {
+  MCP_DISCOVERY_INSPECT_LIMIT,
   MCP_DISCOVERY_PAGE_SIZE,
   MCP_DISCOVERY_SCAN_LIMIT,
   type SourceControlMcpDiscovery,
@@ -99,6 +100,32 @@ const matchesQuery = (repository: Record<string, unknown>, query: string): boole
   const description = asString(repository.description) ?? "";
   return `${asString(repository.full_name) ?? ""} ${description}`.toLowerCase().includes(query);
 };
+
+const decodeSegment = (segment: string): string | undefined => {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return undefined;
+  }
+};
+
+/** The file name in `<web>/<workspace>/<repo>/downloads/<name>` when it names `repository`. */
+function ownDownloadName(repository: string, raw: string): string | undefined {
+  const url = URL.parse(raw);
+  const requested = repository.split("/");
+  if (url === null || url.origin !== WEB_BASE_URL || requested.length !== 2) return undefined;
+  const segments = url.pathname.split("/").filter((segment) => segment !== "");
+  if (segments.length !== 4 || segments[2] !== "downloads") return undefined;
+  const [workspace, name, , fileName] = segments;
+  if (fileName === undefined) return undefined;
+  const decoded = decodeSegment(fileName);
+  return workspace?.toLowerCase() === requested[0]?.toLowerCase() &&
+    name?.toLowerCase() === requested[1]?.toLowerCase() &&
+    decoded !== undefined &&
+    decoded !== ""
+    ? decoded
+    : undefined;
+}
 
 /** @public */
 export const make = Effect.gen(function* () {
@@ -221,12 +248,14 @@ export const make = Effect.gen(function* () {
     let page = cursor.page;
     let offset = cursor.offset;
     let examined = 0;
+    let inspected = 0;
     let degraded = false;
     const repositories: Array<SourceControlMcpRepository> = [];
     while (
       workspace < workspaces.length &&
       repositories.length < MCP_DISCOVERY_PAGE_SIZE &&
-      examined < MCP_DISCOVERY_SCAN_LIMIT
+      examined < MCP_DISCOVERY_SCAN_LIMIT &&
+      inspected < MCP_DISCOVERY_INSPECT_LIMIT
     ) {
       const answer = yield* get(
         `/repositories/${encodeURIComponent(workspaces[workspace]!)}?role=member&sort=-updated_on&pagelen=${PAGE_SIZE}&page=${page}`,
@@ -240,17 +269,19 @@ export const make = Effect.gen(function* () {
       for (; index < values.length; index += 1) {
         if (
           repositories.length >= MCP_DISCOVERY_PAGE_SIZE ||
-          examined >= MCP_DISCOVERY_SCAN_LIMIT
+          examined >= MCP_DISCOVERY_SCAN_LIMIT ||
+          inspected >= MCP_DISCOVERY_INSPECT_LIMIT
         ) {
           break;
         }
         examined += 1;
         const repository = asRecord(values[index]);
         if (repository === undefined || !matchesQuery(repository, query)) continue;
-        const inspected = yield* inspectRepository(host, repository).pipe(
+        inspected += 1;
+        const inspectedRepository = yield* inspectRepository(host, repository).pipe(
           Effect.orElseSucceed(() => null),
         );
-        if (inspected !== null) repositories.push(inspected);
+        if (inspectedRepository !== null) repositories.push(inspectedRepository);
       }
       if (index < values.length) {
         offset = index;
@@ -346,11 +377,28 @@ export const make = Effect.gen(function* () {
     }
     const artifact = input.artifact;
     const fromWeb = artifact.kind === "archive";
-    const url = fromWeb
-      ? new URL(
-          `${WEB_BASE_URL}/${input.repository.split("/").map(encodeURIComponent).join("/")}/get/${encodeURIComponent(artifact.commit)}.zip`,
-        )
-      : yield* assetUrl(input.repository, artifact.assetName);
+    let url: URL;
+    if (artifact.kind === "archive") {
+      url = new URL(
+        `${WEB_BASE_URL}/${input.repository.split("/").map(encodeURIComponent).join("/")}/get/${encodeURIComponent(artifact.commit)}.zip`,
+      );
+    } else if (artifact.kind === "url") {
+      const name = ownDownloadName(input.repository, artifact.url);
+      if (name !== undefined) {
+        url = yield* assetUrl(input.repository, name);
+      } else {
+        const named = URL.parse(artifact.url);
+        if (named === null) {
+          return yield* new McpCatalogError({
+            reason: "invalid-input",
+            message: `Bitbucket cannot download ${artifact.url}.`,
+          });
+        }
+        url = named;
+      }
+    } else {
+      url = yield* assetUrl(input.repository, artifact.assetName);
+    }
     const credentials = yield* authHeaders;
     return yield* downloadMcpArtifact({
       httpClient,

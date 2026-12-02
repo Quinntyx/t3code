@@ -247,9 +247,19 @@ it.effect("resumes after the repository where the page limit stopped it", () =>
     });
     assert.deepStrictEqual(
       continued.repositories.map((item) => item.repository),
-      ["acme/gen20", "acme/last"],
+      ["acme/gen20"],
     );
-    assert.strictEqual(continued.nextCursor, null);
+    assert.isNotNull(continued.nextCursor);
+
+    const last = yield* discovery.listRepositories({
+      query: "",
+      cursor: continued.nextCursor ?? "",
+    });
+    assert.deepStrictEqual(
+      last.repositories.map((item) => item.repository),
+      ["acme/last"],
+    );
+    assert.strictEqual(last.nextCursor, null);
   }),
 );
 
@@ -358,6 +368,109 @@ it.effect("downloads a commit archive from the web origin", () =>
     assert.deepStrictEqual(
       requests.map((request) => [request.url, request.headers["authorization"]]),
       [["https://bitbucket.org/acme/toolkit/get/abc123.zip", "Bearer bb-token"]],
+    );
+  }),
+);
+
+it.effect("stops at the inspection budget and resumes after the last inspected repository", () =>
+  Effect.gen(function* () {
+    const fixture = answers();
+    fixture.set(
+      "/repositories/acme?role=member&sort=-updated_on&pagelen=50&page=1",
+      encodeJson({
+        values: Array.from({ length: 50 }, (_, index) =>
+          repository(
+            index === 24 ? "acme/stop" : index === 25 ? "acme/next" : `acme/plain${index}`,
+            "Nothing published",
+          ),
+        ),
+      }),
+    );
+    for (const [path, body] of ["acme/stop", "acme/next"].flatMap(qualifying)) {
+      fixture.set(path, body);
+    }
+    const paths: Array<string> = [];
+    const discovery = yield* makeDiscovery(
+      makeApi((path) => {
+        paths.push(path);
+        return fixture.get(path);
+      }),
+    );
+    const inspectedOf = (path: string) => path.endsWith("/refs/branches/main");
+
+    const initial = yield* discovery.listRepositories({ query: "" });
+    assert.deepStrictEqual(
+      initial.repositories.map((item) => item.repository),
+      ["acme/stop"],
+    );
+    assert.isNotNull(initial.nextCursor);
+    assert.strictEqual(paths.filter(inspectedOf).length, 25);
+
+    const continued = yield* discovery.listRepositories({
+      query: "",
+      cursor: initial.nextCursor ?? "",
+    });
+    assert.deepStrictEqual(
+      continued.repositories.map((item) => item.repository),
+      ["acme/next"],
+    );
+  }),
+);
+
+it.effect("downloads a url artifact of the repository's own download through the API", () =>
+  Effect.gen(function* () {
+    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
+    const fixture = answers();
+    fixture.set(
+      "/repositories/acme/release-bot/downloads?pagelen=50",
+      encodeJson({
+        values: [
+          {
+            name: "release-bot.mcpb",
+            links: { self: { href: "https://bb.test/signed/release-bot.mcpb" } },
+          },
+        ],
+      }),
+    );
+    const discovery = yield* makeDiscovery(
+      makeApi((path) => fixture.get(path)),
+      requests,
+    );
+    const bytes = yield* discovery.download({
+      host: "api.bitbucket.org",
+      repository: "acme/release-bot",
+      artifact: {
+        kind: "url",
+        url: "https://bitbucket.org/acme/release-bot/downloads/release-bot.mcpb",
+      },
+      maxBytes: 1024,
+    });
+    assert.deepStrictEqual([...bytes], [7, 8, 9]);
+    assert.deepStrictEqual(
+      requests.map((request) => [request.url, request.headers["authorization"]]),
+      [["https://bb.test/signed/release-bot.mcpb", undefined]],
+    );
+  }),
+);
+
+it.effect("downloads a url artifact off the forge without credentials", () =>
+  Effect.gen(function* () {
+    const requests: Array<HttpClientRequest.HttpClientRequest> = [];
+    const fixture = answers();
+    const discovery = yield* makeDiscovery(
+      makeApi((path) => fixture.get(path)),
+      requests,
+    );
+    const bytes = yield* discovery.download({
+      host: "api.bitbucket.org",
+      repository: "acme/release-bot",
+      artifact: { kind: "url", url: "https://cdn.test/notes.mcpb" },
+      maxBytes: 1024,
+    });
+    assert.deepStrictEqual([...bytes], [7, 8, 9]);
+    assert.deepStrictEqual(
+      requests.map((request) => [request.url, request.headers["authorization"]]),
+      [["https://cdn.test/notes.mcpb", undefined]],
     );
   }),
 );

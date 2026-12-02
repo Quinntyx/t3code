@@ -53,6 +53,8 @@ export interface SourceControlSignIn {
 
 export const MCP_DISCOVERY_PAGE_SIZE = 20;
 export const MCP_DISCOVERY_SCAN_LIMIT = 500;
+/** Inspecting a repository costs requests of its own, so a call inspects at most this many. */
+export const MCP_DISCOVERY_INSPECT_LIMIT = 25;
 
 /** A repository with an MCP server that the environment's own forge account can read. */
 export interface SourceControlMcpRepository {
@@ -77,14 +79,17 @@ export interface SourceControlMcpRepository {
 export type SourceControlMcpArtifact =
   | { readonly kind: "release-asset"; readonly tag: string; readonly assetName: string }
   /** The repository's files at a commit, as a zip archive. */
-  | { readonly kind: "archive"; readonly commit: string };
+  | { readonly kind: "archive"; readonly commit: string }
+  /** A bundle the repository's own `server.json` names by address, such as its release download. */
+  | { readonly kind: "url"; readonly url: string };
 
 /** Finds and fetches MCP servers in repositories, with this environment's forge credentials. */
 export interface SourceControlMcpDiscovery {
   /**
    * Repositories matching `query` with a root `server.json`, MCPB `manifest.json` or `.mcpb` release
-   * assets. Scans in order, inspecting only matches, until `MCP_DISCOVERY_PAGE_SIZE` are found or
-   * `MCP_DISCOVERY_SCAN_LIMIT` examined; `nextCursor` resumes. Unreadable hosts go in `unavailable`.
+   * assets. Scans in order, inspecting only matches, until `MCP_DISCOVERY_PAGE_SIZE` are found,
+   * `MCP_DISCOVERY_INSPECT_LIMIT` inspected or `MCP_DISCOVERY_SCAN_LIMIT` examined; `nextCursor`
+   * resumes. Unreadable hosts go in `unavailable`.
    */
   readonly listRepositories: (input: {
     readonly query: string;

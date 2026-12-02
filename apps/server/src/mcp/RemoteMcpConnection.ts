@@ -3,6 +3,7 @@ import {
   UnauthorizedError,
   type OAuthClientProvider,
 } from "@modelcontextprotocol/sdk/client/auth.js";
+import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
   StreamableHTTPClientTransport,
   StreamableHTTPError,
@@ -42,9 +43,29 @@ const remoteError = (cause: unknown) => {
 };
 
 /**
+ * `fetch` that adds the server's own headers, such as an API key, only to requests for the MCP
+ * endpoint itself. The SDK also fetches sign-in metadata and tokens, which may be elsewhere.
+ */
+const endpointFetch =
+  (endpoint: URL, headers: Readonly<Record<string, string>>): FetchLike =>
+  (url, init) => {
+    const target = new URL(url);
+    const merged = new Headers(init?.headers);
+    if (target.origin === endpoint.origin && target.pathname === endpoint.pathname) {
+      for (const [name, value] of Object.entries(headers)) merged.set(name, value);
+    }
+    // @effect-diagnostics-next-line globalFetch:off -- The SDK takes a fetch function; this only scopes headers.
+    return fetch(url, { ...init, headers: merged });
+  };
+
+/** The server no longer knows the session, as after a restart; a new one may succeed. */
+const isLostSession = (cause: unknown) =>
+  cause instanceof StreamableHTTPError && cause.code === 404;
+
+/**
  * A Streamable HTTP connection to a remote MCP server, shaped like the stdio one: list tools,
- * call a tool, and learn when it ended. `headers` go only to the endpoint, never to sign-in
- * discovery, which the SDK runs through `authProvider`.
+ * call a tool, and learn when it ended. A request that finds its session gone opens a new one
+ * and is tried once more; a failed retry, or a refused sign-in, ends the connection.
  */
 export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* (input: {
   readonly url: string;
@@ -54,35 +75,67 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
 }) {
   const ended = yield* Deferred.make<RemoteMcpError>();
   const run = Effect.runPromiseWith(yield* Effect.context<never>());
-  const transport = new StreamableHTTPClientTransport(new URL(input.url), {
-    ...(input.authProvider === undefined ? {} : { authProvider: input.authProvider }),
-    requestInit: { headers: { ...input.headers } },
-  });
-  const client = new Client({ name: "t3-code", version: "1" }, { capabilities: {} });
-  client.fallbackNotificationHandler = async (notification) => {
-    await run(input.onNotification(notification.method, notification.params));
-  };
-  client.onclose = () =>
-    Deferred.doneUnsafe(
-      ended,
-      Effect.succeed(new RemoteMcpError({ message: "The connection closed.", needsSignIn: false })),
-    );
-  yield* Effect.addFinalizer(() => Effect.promise(() => client.close()).pipe(Effect.ignore));
-  yield* Effect.tryPromise({ try: () => client.connect(transport), catch: remoteError });
+  const endpoint = new URL(input.url);
 
-  /** Ends the connection when a call shows the sign-in no longer works. */
-  const settle = <A>(promise: () => Promise<A>) =>
-    Effect.tryPromise({ try: promise, catch: remoteError }).pipe(
-      Effect.tapError((error) =>
-        error.needsSignIn ? Deferred.succeed(ended, error) : Effect.void,
+  const open = async () => {
+    const client = new Client({ name: "t3-code", version: "1" }, { capabilities: {} });
+    client.fallbackNotificationHandler = async (notification) => {
+      await run(input.onNotification(notification.method, notification.params));
+    };
+    await client.connect(
+      new StreamableHTTPClientTransport(endpoint, {
+        ...(input.authProvider === undefined ? {} : { authProvider: input.authProvider }),
+        fetch: endpointFetch(endpoint, input.headers),
+      }),
+    );
+    return client;
+  };
+
+  let current = yield* Effect.tryPromise({ try: open, catch: remoteError });
+  const watchClose = (client: Client) => {
+    // Only the client in use ends the connection; one replaced after a lost session does not.
+    client.onclose = () => {
+      if (client !== current) return;
+      Deferred.doneUnsafe(
+        ended,
+        Effect.succeed(
+          new RemoteMcpError({ message: "The connection closed.", needsSignIn: false }),
+        ),
+      );
+    };
+  };
+  watchClose(current);
+  yield* Effect.addFinalizer(() => Effect.promise(() => current.close()).pipe(Effect.ignore));
+
+  const settle = <A>(request: (client: Client) => Promise<A>) =>
+    Effect.tryPromise({
+      try: async () => {
+        try {
+          return await request(current);
+        } catch (cause) {
+          if (!isLostSession(cause)) throw cause;
+          const stale = current;
+          current = await open();
+          watchClose(current);
+          void stale.close().catch(() => undefined);
+          return await request(current);
+        }
+      },
+      catch: (cause) => ({ cause, error: remoteError(cause) }),
+    }).pipe(
+      Effect.tapError(({ cause, error }) =>
+        error.needsSignIn || isLostSession(cause) ? Deferred.succeed(ended, error) : Effect.void,
       ),
+      Effect.mapError(({ error }) => error),
     );
 
   const listTools = Effect.gen(function* () {
     const collected: Array<McpSchema.Tool> = [];
     let cursor: string | undefined;
     do {
-      const page = yield* settle(() => client.listTools(cursor === undefined ? {} : { cursor }));
+      const page = yield* settle((client) =>
+        client.listTools(cursor === undefined ? {} : { cursor }),
+      );
       collected.push(
         ...page.tools.map((tool) =>
           McpSchema.Tool.make(tool as ConstructorParameters<typeof McpSchema.Tool>[0]),
@@ -94,7 +147,7 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
   });
 
   const callTool = (name: string, args: Readonly<Record<string, unknown>>) =>
-    settle(() => client.callTool({ name, arguments: { ...args } })).pipe(
+    settle((client) => client.callTool({ name, arguments: { ...args } })).pipe(
       Effect.flatMap((result) =>
         Effect.try({
           try: () => decodeCallToolResult(result),

@@ -52,6 +52,8 @@ interface PendingSignIn {
   readonly challenge: { readonly resourceMetadataUrl?: URL; readonly scope?: string };
   readonly state: string;
   readonly expiresAt: number;
+  /** The sign-in generation it started under; a sign-out since then voids it. */
+  readonly generation: number;
   verifier?: string | undefined;
 }
 
@@ -122,6 +124,8 @@ const readChallenge = (http: HttpClient.HttpClient, resource: string) =>
       ),
     )
     .pipe(
+      // The endpoint can carry a secret path or query value, so the probe leaves no URL in traces.
+      Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
       Effect.map((response): PendingSignIn["challenge"] => {
         const header = response.headers["www-authenticate"];
         if (response.status !== 401 || header === undefined) return {};
@@ -231,9 +235,11 @@ const make = Effect.gen(function* () {
   const start = Effect.fn("McpRemoteAuth.start")(function* (id: string, resource: string) {
     const now = yield* Clock.currentTimeMillis;
     const challenge = yield* readChallenge(http, resource);
+    const generation = yield* generationOf(id);
     const flow: PendingSignIn = {
       resource,
       challenge,
+      generation,
       state: (yield* random.uuidV4()).replaceAll("-", ""),
       expiresAt: now + PENDING_TTL_MS,
     };
@@ -241,7 +247,7 @@ const make = Effect.gen(function* () {
     const result = yield* Effect.tryPromise({
       try: async () =>
         auth(
-          provider(id, resource, await run(generationOf(id)), flow, (url) => {
+          provider(id, resource, generation, flow, (url) => {
             authorizationUrl = url.toString();
           }),
           { serverUrl: resource, ...challenge },
@@ -251,6 +257,9 @@ const make = Effect.gen(function* () {
     if (result === "AUTHORIZED") return null;
     if (authorizationUrl === undefined)
       return yield* signInError("The server sent no sign-in page.");
+    if ((yield* generationOf(id)) !== generation) {
+      return yield* signInError("The server was signed out meanwhile. Start the sign-in again.");
+    }
     pending.set(id, flow);
     return authorizationUrl;
   });
@@ -262,7 +271,12 @@ const make = Effect.gen(function* () {
   ) {
     const flow = pending.get(id);
     const now = yield* Clock.currentTimeMillis;
-    if (flow === undefined || flow.resource !== resource || flow.expiresAt < now) {
+    if (
+      flow === undefined ||
+      flow.resource !== resource ||
+      flow.expiresAt < now ||
+      flow.generation !== (yield* generationOf(id))
+    ) {
       return yield* signInError("This sign-in expired. Start it again.");
     }
     const callback = yield* Effect.try({
@@ -278,7 +292,7 @@ const make = Effect.gen(function* () {
           : "The sign-in was not approved.",
       );
     }
-    const generation = yield* generationOf(id);
+    const generation = flow.generation;
     const result = yield* Effect.tryPromise({
       try: () =>
         auth(

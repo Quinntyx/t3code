@@ -396,4 +396,89 @@ describe("GitHub MCP discovery", () => {
       expect(requests[0]!.authorization).toBe("Bearer ghp_test");
     });
   });
+
+  it.effect(
+    "stops at the inspection budget and resumes after the last inspected repository",
+    () => {
+      const nodes = Array.from({ length: 50 }, (_, index) =>
+        repository(
+          `acme/repo${index}`,
+          index === 24 || index === 25 ? { serverJson: blob(serverJson) } : {},
+        ),
+      );
+      const { layer, requests } = harness(() => ({ body: page(nodes) }));
+
+      return Effect.gen(function* () {
+        const initial = yield* list().pipe(Effect.provide(layer));
+        expect(initial.repositories.map((repo) => repo.repository)).toEqual(["acme/repo24"]);
+        expect(initial.nextCursor).not.toBeNull();
+
+        const continued = yield* list("", initial.nextCursor ?? "").pipe(Effect.provide(layer));
+        expect(continued.repositories.map((repo) => repo.repository)).toEqual(["acme/repo25"]);
+        expect(continued.nextCursor).toBeNull();
+        expect(requests.map((sent) => variablesOf(sent)?.cursor ?? null)).toEqual([null, null]);
+      });
+    },
+  );
+
+  it.effect("downloads the url artifact of the repository's own release download", () => {
+    const { layer, requests } = harness((sent) => {
+      if (sent.url.endsWith("/releases/tags/v1.2.0")) {
+        return { body: JSON.stringify({ assets: [{ id: 7, name: "notes.mcpb" }] }) };
+      }
+      return { body: "bundle-bytes", headers: { "content-type": "application/octet-stream" } };
+    });
+
+    return Effect.gen(function* () {
+      const bytes = yield* gitHubMcpDiscovery.make.pipe(
+        Effect.flatMap((made) =>
+          made.download({
+            host: "github.com",
+            repository: "acme/bundle",
+            artifact: {
+              kind: "url",
+              url: "https://github.com/acme/bundle/releases/download/v1.2.0/notes.mcpb",
+            },
+            maxBytes: 1_024,
+          }),
+        ),
+        Effect.provide(layer),
+      );
+      expect(new TextDecoder().decode(bytes)).toBe("bundle-bytes");
+      expect(requests.map((sent) => [sent.url, sent.authorization])).toEqual([
+        ["https://api.github.com/repos/acme/bundle/releases/tags/v1.2.0", "Bearer ghp_test"],
+        ["https://api.github.com/repos/acme/bundle/releases/assets/7", "Bearer ghp_test"],
+      ]);
+    });
+  });
+
+  it.effect(
+    "downloads a url artifact that is not this repository's release without credentials",
+    () => {
+      const { layer, requests } = harness(() => ({
+        body: "bundle-bytes",
+        headers: { "content-type": "application/octet-stream" },
+      }));
+
+      return Effect.gen(function* () {
+        const made = yield* gitHubMcpDiscovery.make.pipe(Effect.provide(layer));
+        for (const url of [
+          "https://cdn.example.com/notes.mcpb",
+          "https://github.com/acme/other/releases/download/v1.2.0/notes.mcpb",
+        ]) {
+          const bytes = yield* made.download({
+            host: "github.com",
+            repository: "acme/bundle",
+            artifact: { kind: "url", url },
+            maxBytes: 1_024,
+          });
+          expect(new TextDecoder().decode(bytes)).toBe("bundle-bytes");
+        }
+        expect(requests.map((sent) => [sent.url, sent.authorization])).toEqual([
+          ["https://cdn.example.com/notes.mcpb", undefined],
+          ["https://github.com/acme/other/releases/download/v1.2.0/notes.mcpb", undefined],
+        ]);
+      });
+    },
+  );
 });

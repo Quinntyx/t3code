@@ -146,3 +146,18 @@ it.live("signs a remote server in with a pasted callback and connects with its t
     expect((yield* Effect.flip(listTools(url, auth))).needsSignIn).toBe(true);
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
+
+it.live("voids a sign-in in progress when the server is signed out", () =>
+  Effect.gen(function* () {
+    const { origin } = yield* startFixture;
+    const url = `${origin}/mcp`;
+    const auth = yield* McpRemoteAuth.McpRemoteAuth;
+    const state = new URL((yield* auth.start("notes", url)) ?? "").searchParams.get("state");
+    yield* auth.forget("notes");
+    const error = yield* Effect.flip(
+      auth.complete("notes", url, `${CALLBACK}?code=approved&state=${state}`),
+    );
+    expect(error.message).toContain("Start it again");
+    expect(yield* auth.signedIn("notes", url)).toBe(false);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
