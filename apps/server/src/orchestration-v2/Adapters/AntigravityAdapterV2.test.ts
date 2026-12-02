@@ -9,6 +9,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ProviderSessionId,
+  type ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
@@ -2766,6 +2767,9 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         const releaseSteeredPrompt = yield* Deferred.make<void>();
         const steeredPromptFinished = yield* Deferred.make<void>();
         const steerBusyHit = yield* Deferred.make<void>();
+        const coldSlashStarted = yield* Deferred.make<void>();
+        const releaseColdSlash = yield* Deferred.make<void>();
+        const coldSlashFinished = yield* Deferred.make<void>();
         const adapter = yield* makeAntigravityAdapterV2({
           instanceId,
           selfInvocation: yield* resolveSelfInvocation(),
@@ -2830,6 +2834,20 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                           code: -32603,
                           errorMessage: "Transient RPC failure after checkpoint",
                         }),
+                      );
+                    }
+                    if (promptsSeen === 18) {
+                      return runtime.prompt(...args).pipe(
+                        Effect.tap(() => Deferred.succeed(coldSlashStarted, undefined)),
+                        Effect.tap(() => Deferred.await(releaseColdSlash)),
+                        Effect.ensuring(
+                          Deferred.succeed(coldSlashFinished, undefined).pipe(Effect.asVoid),
+                        ),
+                      );
+                    }
+                    if (promptsSeen === 19) {
+                      return Deferred.succeed(releaseColdSlash, undefined).pipe(
+                        Effect.andThen(runtime.prompt(...args)),
                       );
                     }
                     return runtime.prompt(...args);
@@ -3176,8 +3194,23 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         });
 
         // Simulate idle session release / server restart: open a fresh session on the same native
-        // session with loadPendingCompaction returning true -> first prompt gets the recap and
-        // clears it so the following prompt does not re-inject.
+        // session with loadPendingCompaction returning the persisted compaction item -> first
+        // prompt gets the recap, persists recapDelivered: true on that item, and clears it so the
+        // following prompt does not re-inject.
+        const persistedCompactionEvent = eleventh.find(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "compaction" &&
+            event.turnItem.status === "completed",
+        );
+        assert.isDefined(persistedCompactionEvent);
+        const persistedCompactionItem =
+          persistedCompactionEvent?.type === "turn_item.updated" &&
+          persistedCompactionEvent.turnItem.type === "compaction"
+            ? persistedCompactionEvent.turnItem
+            : undefined;
+        assert.isDefined(persistedCompactionItem);
+
         let pendingChecks = 0;
         const reopened = yield* adapter.openSession({
           threadId,
@@ -3240,7 +3273,7 @@ describe("AntigravityAdapterV2 silent compaction", () => {
               },
               loadPendingCompaction: Effect.sync(() => {
                 pendingChecks += 1;
-                return input.pendingCompaction;
+                return input.pendingCompaction ? [persistedCompactionItem!] : [];
               }),
               loadRecentHumanMessages: Effect.succeed(input.recentHumanMessages),
               modelSelection,
@@ -3251,12 +3284,21 @@ describe("AntigravityAdapterV2 silent compaction", () => {
               Stream.runCollect,
             );
           });
-        yield* runReopenedTurn({
+        const reopenedFirst = yield* runReopenedTurn({
           ordinal: 13,
           text: "Continue after idle teardown.",
           pendingCompaction: true,
           recentHumanMessages: ["Recover after rejected checkpoint."],
         });
+        assert.isTrue(
+          reopenedFirst.some(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "compaction" &&
+              event.turnItem.id === persistedCompactionItem!.id &&
+              event.turnItem.recapDelivered === true,
+          ),
+        );
         yield* runReopenedTurn({
           ordinal: 14,
           text: "Second turn after reopen.",
@@ -3265,6 +3307,106 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         });
         // Warm turn 14 skips loadPendingCompaction because turn 13 already established session state.
         assert.equal(pendingChecks, 1);
+
+        // Cold reopen starting with a native slash command followed by a non-slash steer in the
+        // same run must still load loadPendingCompaction and inject the recap on that steer.
+        const reopenedSlash = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-antigravity-reopened-slash"),
+          modelSelection,
+          runtimePolicy,
+          initialNativeThreadId: nativeSessionId,
+        });
+        const coldSlashTurnIdDeferred = yield* Deferred.make<ProviderTurnId>();
+        const coldSlashEventsFiber = yield* reopenedSlash.events.pipe(
+          Stream.tap((event) =>
+            event.type === "provider_turn.updated"
+              ? Deferred.succeed(coldSlashTurnIdDeferred, event.providerTurn.id)
+              : Effect.void,
+          ),
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        const nowColdSlash = yield* DateTime.now;
+        yield* reopenedSlash.startTurn({
+          appThread: {
+            createdBy: "user",
+            creationSource: "web",
+            id: threadId,
+            projectId: ProjectId.make("project-antigravity-silent"),
+            title: "Antigravity silent compaction",
+            providerInstanceId: instanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: providerThread.id,
+            lineage: {
+              parentThreadId: null,
+              relationshipToParent: null,
+              rootThreadId: threadId,
+            },
+            forkedFrom: null,
+            createdAt: nowColdSlash,
+            updatedAt: nowColdSlash,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+          threadId,
+          runId: RunId.make("run-antigravity-reopened-slash-15"),
+          runOrdinal: 15,
+          providerTurnOrdinal: 15,
+          attemptId: RunAttemptId.make("attempt-antigravity-reopened-slash-15"),
+          rootNodeId: NodeId.make("node-antigravity-reopened-slash-15"),
+          providerThread,
+          nativeThreadHasTurns: true,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("message-antigravity-reopened-slash-15"),
+            text: "/status",
+            attachments: [],
+          },
+          loadPendingCompaction: Effect.succeed([persistedCompactionItem!]),
+          loadRecentHumanMessages: Effect.succeed(["Prior human before slash reopen."]),
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* Deferred.await(coldSlashStarted);
+        const coldSlashTurnId = yield* Deferred.await(coldSlashTurnIdDeferred);
+        yield* reopenedSlash.steerTurn({
+          threadId,
+          runId: RunId.make("run-antigravity-reopened-slash-15"),
+          providerThread,
+          providerTurnId: coldSlashTurnId,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("message-antigravity-reopened-slash-15-steer"),
+            text: "Steer after cold slash command.",
+            attachments: [],
+          },
+          loadRecentHumanMessages: Effect.succeed([
+            "Prior human before slash reopen.",
+            "Earlier human steer in same run.",
+          ]),
+        });
+        const coldSlashEvents = yield* Fiber.join(coldSlashEventsFiber);
+        yield* Deferred.await(coldSlashFinished);
+        assert.isTrue(
+          coldSlashEvents.some(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "compaction" &&
+              event.turnItem.id === persistedCompactionItem!.id &&
+              event.turnItem.recapDelivered === true,
+          ),
+        );
 
         const prompts = (yield* fileSystem.readFileString(requestLog))
           .trim()
@@ -3282,7 +3424,7 @@ describe("AntigravityAdapterV2 silent compaction", () => {
                 )
                 .join("\n")
             : "";
-        assert.lengthOf(prompts, 15);
+        assert.lengthOf(prompts, 17);
         const secondPrompt = promptText(prompts[1]);
         assert.include(secondPrompt, "<t3_code_instructions>");
         assert.include(secondPrompt, "<recent_human_messages>");
@@ -3338,6 +3480,12 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         assert.notInclude(reopenedSecondPrompt, "<t3_code_instructions>");
         assert.notInclude(reopenedSecondPrompt, "<recent_human_messages>");
         assert.equal(reopenedSecondPrompt, "Second turn after reopen.");
+        const coldSlashSteerPrompt = promptText(prompts[16]);
+        assert.include(coldSlashSteerPrompt, "<t3_code_instructions>");
+        assert.include(coldSlashSteerPrompt, "<recent_human_messages>");
+        assert.include(coldSlashSteerPrompt, "1. Prior human before slash reopen.");
+        assert.include(coldSlashSteerPrompt, "2. Earlier human steer in same run.");
+        assert.include(coldSlashSteerPrompt, "Steer after cold slash command.");
       }).pipe(Effect.provide(layerSession)),
   );
 });

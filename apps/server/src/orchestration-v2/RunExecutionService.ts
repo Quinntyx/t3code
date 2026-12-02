@@ -547,6 +547,9 @@ export function routeProviderEvent(
       if (
         ownsRun(event.turnItem.runId) ||
         ownsChildThread(event.turnItem.threadId) ||
+        (event.turnItem.type === "compaction" &&
+          event.turnItem.recapDelivered === true &&
+          event.turnItem.threadId === input.threadId) ||
         ((event.turnItem.type === "todo_list" || event.turnItem.type === "proposed_plan") &&
           adoptsEarlierPlan(event.turnItem.threadId))
       ) {
@@ -675,8 +678,10 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly recentHumanMessages?: ReadonlyArray<string>;
   /** Lazy loader for prior human messages, run only when a post-compaction recap is needed. */
   readonly loadRecentHumanMessages?: Effect.Effect<ReadonlyArray<string>>;
-  /** Lazy check for an unacknowledged compaction on this provider thread after cold session reopen. */
-  readonly loadPendingCompaction?: Effect.Effect<boolean>;
+  /** Lazy lookup of unacknowledged compaction items on this provider thread after cold session reopen. */
+  readonly loadPendingCompaction?: NonNullable<
+    ProviderAdapter.ProviderAdapterV2TurnInput["loadPendingCompaction"]
+  >;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
 }

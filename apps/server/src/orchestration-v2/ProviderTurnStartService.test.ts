@@ -3520,7 +3520,7 @@ effectIt.effect(
         {
           id: MessageId.make("m-4"),
           itemId: TurnItemId.make("item-3"),
-          text: "Fourth human prompt",
+          text: "/etc/nginx/nginx.conf needs an update",
         },
         {
           id: MessageId.make("m-5"),
@@ -3628,7 +3628,7 @@ effectIt.effect(
       expect(loaded.slice(0, 4)).toEqual([
         "Second human prompt",
         "Third human prompt",
-        "Fourth human prompt",
+        "/etc/nginx/nginx.conf needs an update",
         "Fifth human prompt",
       ]);
       // 598 'a's + surrogate pair cut cleanly before the high surrogate + ellipsis = 599 chars.
@@ -3668,11 +3668,17 @@ effectIt.effect(
         ],
       });
       yield* deliveredHarness.start;
-      expect(yield* deliveredHarness.startRootRun.mock.calls[0]![0].loadPendingCompaction!).toBe(
-        false,
+      expect(yield* deliveredHarness.startRootRun.mock.calls[0]![0].loadPendingCompaction!).toEqual(
+        [],
       );
 
-      // A later compaction item in the same run without recapDelivered still triggers cold recovery.
+      // A later compaction item in the same run without recapDelivered returns that item for
+      // cold recovery so delivering the recap persists recapDelivered: true on it.
+      const secondCompaction = {
+        ...baseCompaction,
+        id: TurnItemId.make("item-compaction-2"),
+        ordinal: 20,
+      };
       const secondCompactionHarness = makeLocalCommandHarness({
         text: "After second compaction and idle close",
         previousTurn: { runStatus: "completed", turnStatus: "completed" },
@@ -3683,16 +3689,12 @@ effectIt.effect(
             ordinal: 10,
             recapDelivered: true,
           },
-          {
-            ...baseCompaction,
-            id: TurnItemId.make("item-compaction-2"),
-            ordinal: 20,
-          },
+          secondCompaction,
         ],
       });
       yield* secondCompactionHarness.start;
       expect(
         yield* secondCompactionHarness.startRootRun.mock.calls[0]![0].loadPendingCompaction!,
-      ).toBe(true);
+      ).toEqual([secondCompaction]);
     }),
 );

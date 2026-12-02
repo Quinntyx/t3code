@@ -2535,5 +2535,65 @@ describe("hub routing and pool resets", () => {
     expect(
       hubPoolResetAt([allSpentHub, erroredSecondHub], claude, "claude-opus-4-6", now),
     ).toBeNull();
+
+    // Qualified namespaced slugs (e.g. "team-a/model") do not conflate with unrelated bare "model"
+    // listings; bare leaf matching applies only as a fallback when no qualified listing exists.
+    const namespacedHub = {
+      id: UsageLimitSourceId.make("namespaced-hub"),
+      kind: "cliproxy" as const,
+      label: "Namespaced Hub",
+      origin: "http://127.0.0.1:8317",
+      checkedAt,
+      accounts: [
+        {
+          id: "qualified-spent.json",
+          driver: codexDriver,
+          models: ["team-a/model"],
+          usageLimits: { checkedAt, windows: [spentWindow] },
+        },
+        {
+          id: "unrelated-bare-open.json",
+          driver: codexDriver,
+          models: ["model"],
+          usageLimits: { checkedAt, windows: [openWindow] },
+        },
+      ],
+      unmeteredProviders: [
+        {
+          driver: ProviderDriverKind.make("openai-compat"),
+          models: ["model"],
+        },
+      ],
+    };
+    const qualifiedTarget = resolveProviderUsageTarget(
+      [namespacedHub],
+      piVariantProvider,
+      "cliproxyapi/team-a/model",
+    );
+    expect(qualifiedTarget.kind).toBe("hub");
+    if (qualifiedTarget.kind === "hub") {
+      expect(qualifiedTarget.accounts.map((account) => account.id)).toEqual([
+        "qualified-spent.json",
+      ]);
+    }
+    expect(
+      resolveUsageLimitResetAt([namespacedHub], piVariantProvider, now, "cliproxyapi/team-a/model"),
+    ).toBe("2026-09-03T14:00:00.000Z");
+    const bareFallbackHub = {
+      ...namespacedHub,
+      accounts: [namespacedHub.accounts[1]!],
+      unmeteredProviders: [],
+    };
+    const bareFallbackTarget = resolveProviderUsageTarget(
+      [bareFallbackHub],
+      piVariantProvider,
+      "cliproxyapi/team-a/model",
+    );
+    expect(bareFallbackTarget.kind).toBe("hub");
+    if (bareFallbackTarget.kind === "hub") {
+      expect(bareFallbackTarget.accounts.map((account) => account.id)).toEqual([
+        "unrelated-bare-open.json",
+      ]);
+    }
   });
 });

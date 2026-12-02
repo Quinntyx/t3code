@@ -606,8 +606,10 @@ export interface ProviderAdapterV2TurnInput {
   readonly recentHumanMessages?: ReadonlyArray<string>;
   /** Lazy loader for prior human-authored user messages, run only when a post-compaction recap is needed. */
   readonly loadRecentHumanMessages?: Effect.Effect<ReadonlyArray<string>>;
-  /** Lazy check for an unacknowledged compaction on this provider thread after cold session reopen. */
-  readonly loadPendingCompaction?: Effect.Effect<boolean>;
+  /** Lazy lookup of unacknowledged compaction items on this provider thread after cold session reopen. */
+  readonly loadPendingCompaction?: Effect.Effect<
+    ReadonlyArray<Extract<OrchestrationV2TurnItem, { readonly type: "compaction" }>>
+  >;
 }
 
 export type ProviderAdapterV2ResumeTurnInput = Omit<
@@ -638,6 +640,8 @@ export interface ProviderAdapterV2SteerInput {
   readonly modelSelection?: ModelSelection;
   /** The thread's MCP app notes; the adapter sends those the agent has not seen yet. */
   readonly appContext?: ProviderAdapterV2TurnInput["appContext"];
+  /** Lazy loader for prior human-authored user messages anchored before this steer message. */
+  readonly loadRecentHumanMessages?: Effect.Effect<ReadonlyArray<string>>;
 }
 
 export interface ProviderAdapterV2InterruptInput {

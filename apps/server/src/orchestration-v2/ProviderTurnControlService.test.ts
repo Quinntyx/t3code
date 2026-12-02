@@ -15,6 +15,7 @@ import {
   RunAttemptId,
   RunId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -128,6 +129,7 @@ function makeProjection(input: {
 
 function layerProjectionStore(
   getProviderControlContext: ProjectionStore.ProjectionStoreV2["Service"]["getProviderControlContext"],
+  overrides?: Partial<ProjectionStore.ProjectionStoreV2["Service"]>,
 ) {
   return Layer.succeed(
     ProjectionStore.ProjectionStoreV2,
@@ -206,6 +208,7 @@ function layerProjectionStore(
       getThreadSnapshot: () => Effect.die("unused getThreadSnapshot"),
       getThreadSnapshotWindow: () => Effect.die("unused getThreadSnapshotWindow"),
       getPullRequestSnapshot: () => Effect.die("unused getPullRequestSnapshot"),
+      ...overrides,
     }),
   );
 }
@@ -471,6 +474,157 @@ it.effect("steers a running turn with its sender and the thread's MCP app model 
     );
     assert.deepEqual("appContext" in steered[0]! ? steered[0].appContext : undefined, [
       { key: "mcp_app_turn-item_call-1", text: "Pressed: blue" },
+    ]);
+    assert.isDefined(steered[0]!.loadRecentHumanMessages);
+  }),
+);
+
+it.effect("anchors steer recap loading on the current steer message so prior steers appear", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make("thread:steer-recap-anchor");
+    const sessionId = ProviderSessionId.make("provider-session:steer-recap-anchor");
+    const providerTurnId = ProviderTurnId.make("provider-turn:steer-recap-anchor");
+    const attemptId = RunAttemptId.make("run-attempt:steer-recap-anchor");
+    const runId = RunId.make("run:steer-recap-anchor");
+    const steer2MsgId = MessageId.make("message:steer-2");
+    const steer2ItemId = TurnItemId.make("turn-item:steer-2");
+    const providerThread = {
+      id: ProviderThreadId.make("provider-thread:steer-recap-anchor"),
+      driver,
+      providerInstanceId,
+      providerSessionId: sessionId,
+    } as OrchestrationV2ProviderThread;
+    const projection = makeProjection({ now, threadId, providerThread, providerTurnId, attemptId });
+    const steered: Array<ProviderAdapter.ProviderAdapterV2SteerInput> = [];
+    const runtime = {
+      instanceId: providerInstanceId,
+      driver,
+      providerSessionId: sessionId,
+      steerTurn: (input: ProviderAdapter.ProviderAdapterV2SteerInput) =>
+        Effect.sync(() => void steered.push(input)),
+    } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+    const timelineRows = [
+      {
+        position: 0,
+        id: TurnItemId.make("turn-item:root"),
+        messageId: MessageId.make("message:root"),
+        text: "Root human prompt",
+      },
+      {
+        position: 1,
+        id: TurnItemId.make("turn-item:steer-1"),
+        messageId: MessageId.make("message:steer-1"),
+        text: "First human steer before compaction",
+      },
+      {
+        position: 2,
+        id: steer2ItemId,
+        messageId: steer2MsgId,
+        text: "Second human steer after compaction",
+      },
+    ].map((row) => ({
+      position: row.position,
+      visibility: "local" as const,
+      sourceThreadId: threadId,
+      sourceItemId: row.id,
+      item: {
+        id: row.id,
+        threadId,
+        runId,
+        nodeId: null,
+        providerThreadId: providerThread.id,
+        providerTurnId,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: row.position + 1,
+        status: "completed" as const,
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "user_message" as const,
+        createdBy: "user" as const,
+        creationSource: "web" as const,
+        inputIntent: "steer" as const,
+        messageId: row.messageId,
+        text: row.text,
+        attachments: [],
+      },
+    }));
+    const layerControl = ProviderTurnControlService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          layerProjectionStore(
+            () =>
+              Effect.succeed({
+                providerThread,
+                providerTurn: projection.providerTurns[0],
+                attempt: projection.attempts[0],
+                message: {
+                  id: steer2MsgId,
+                  text: "Second human steer after compaction",
+                  attachments: [],
+                  createdBy: "user",
+                  creationSource: "web",
+                } as unknown as NonNullable<
+                  ProjectionStore.ProjectionProviderControlContext["message"]
+                >,
+                run: {
+                  id: runId,
+                  status: "running",
+                  activeAttemptId: attemptId,
+                } as OrchestrationV2Run,
+              }),
+            {
+              getThreadRecords: () =>
+                Effect.succeed({
+                  ...projection,
+                  turnItems: timelineRows.map((row) => row.item),
+                }),
+              getTimelinePage: (_id, options) => {
+                if (options.itemId !== undefined) {
+                  return Effect.succeed({
+                    items: timelineRows.filter((row) => row.item.id === options.itemId),
+                    totalItems: timelineRows.length,
+                    hasMore: false,
+                    hasEarlier: false,
+                  });
+                }
+                const before = options.beforePosition ?? Number.POSITIVE_INFINITY;
+                return Effect.succeed({
+                  items: timelineRows.filter((row) => row.position < before),
+                  totalItems: timelineRows.length,
+                  hasMore: false,
+                  hasEarlier: false,
+                });
+              },
+            },
+          ),
+          layerSessions(sessionId, runtime),
+          Layer.mock(EventSink.EventSinkV2)({}),
+          Layer.mock(McpAppModelContext.McpAppModelContext)({
+            forThread: () => Effect.succeed([]),
+          }),
+        ),
+      ),
+    );
+
+    yield* Effect.gen(function* () {
+      const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
+      yield* control.steer({
+        threadId,
+        providerSessionId: sessionId,
+        providerThreadId: providerThread.id,
+        providerTurnId,
+        messageId: steer2MsgId,
+      });
+    }).pipe(Effect.provide(layerControl));
+
+    assert.equal(steered.length, 1);
+    assert.deepEqual(yield* steered[0]!.loadRecentHumanMessages!, [
+      "Root human prompt",
+      "First human steer before compaction",
     ]);
   }),
 );

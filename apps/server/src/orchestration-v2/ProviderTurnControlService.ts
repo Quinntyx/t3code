@@ -22,6 +22,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { makeLoadRecentHumanMessages } from "./ProviderTurnStartService.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 
 const yieldToRuntime = Effect.yieldNow.pipe(
@@ -452,6 +453,12 @@ export const layer: Layer.Layer<
             mcpAppModelContext,
             input.threadId,
           );
+          const loadRecentHumanMessages = makeLoadRecentHumanMessages({
+            projectionStore: projections,
+            threadId: input.threadId,
+            messageId: message.id,
+            runId: run.id,
+          });
           yield* loaded.session.value
             .steerTurn({
               threadId: input.threadId,
@@ -462,6 +469,7 @@ export const layer: Layer.Layer<
                 ? {}
                 : { modelSelection: input.modelSelection }),
               ...(appContext.length === 0 ? {} : { appContext }),
+              loadRecentHumanMessages,
               message: {
                 messageId: message.id,
                 text: withMessageSenderNote(

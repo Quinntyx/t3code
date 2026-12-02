@@ -24,6 +24,7 @@ import {
   RunAttemptId,
   NodeId,
   ThreadId,
+  type TurnItemId,
   type MessageId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -269,7 +270,7 @@ const truncateForRecap = (text: string, max: number): string => {
 function formatRecentHumanMessages(texts: ReadonlyArray<string>): ReadonlyArray<string> {
   const recent = texts
     .map((text) => text.trim())
-    .filter((text) => text.length > 0 && !text.startsWith("/"))
+    .filter((text) => text.length > 0 && !isSlashCommandMessage({ role: "user", text }))
     .slice(-RECENT_HUMAN_MESSAGE_LIMIT)
     .map((text) => truncateForRecap(text, RECENT_HUMAN_MESSAGE_CHARS));
   const kept: Array<string> = [];
@@ -281,6 +282,65 @@ function formatRecentHumanMessages(texts: ReadonlyArray<string>): ReadonlyArray<
     kept.unshift(text);
   }
   return kept;
+}
+
+/** Lazy timeline-anchored loader for recent human-authored messages prior to a turn or steer. */
+export function makeLoadRecentHumanMessages(input: {
+  readonly projectionStore: ProjectionStore.ProjectionStoreV2Shape;
+  readonly threadId: ThreadId;
+  readonly messageId: MessageId;
+  readonly turnItemId?: TurnItemId;
+  readonly runId?: RunId;
+  readonly fallbackMessages?: ReadonlyArray<OrchestrationV2ConversationMessage>;
+}): Effect.Effect<ReadonlyArray<string>> {
+  return Effect.suspend(() =>
+    Effect.gen(function* () {
+      let currentTurnItemId = input.turnItemId;
+      if (currentTurnItemId === undefined && input.runId !== undefined) {
+        const { turnItems } = yield* input.projectionStore.getThreadRecords(
+          input.threadId,
+          ["turnItems"],
+          { turnItemRunIds: [input.runId], turnItemTypes: ["user_message"] },
+        );
+        currentTurnItemId = turnItems.find(
+          (item) => item.type === "user_message" && item.messageId === input.messageId,
+        )?.id;
+      }
+      let beforePosition = Number.POSITIVE_INFINITY;
+      if (currentTurnItemId !== undefined) {
+        const current = yield* input.projectionStore.getTimelinePage(input.threadId, {
+          view: "activity",
+          itemId: currentTurnItemId,
+          limit: 1,
+        });
+        const position = current.items[0]?.position;
+        if (position !== undefined) {
+          beforePosition = position;
+        }
+      }
+      const page = yield* input.projectionStore.getTimelinePage(input.threadId, {
+        view: "human_messages",
+        beforePosition,
+        limit: RECENT_HUMAN_MESSAGE_PAGE_LIMIT,
+      });
+      const userItems = page.items.filter((row) => row.item.type === "user_message");
+      const currentIndex = userItems.findIndex(
+        (row) => row.item.type === "user_message" && row.item.messageId === input.messageId,
+      );
+      const prior = currentIndex === -1 ? userItems : userItems.slice(0, currentIndex);
+      return formatRecentHumanMessages(
+        prior.map((row) => (row.item.type === "user_message" ? row.item.text : "")),
+      );
+    }),
+  ).pipe(
+    Effect.catchCause(() =>
+      Effect.succeed(
+        input.fallbackMessages === undefined
+          ? []
+          : recentHumanMessagesBefore(input.fallbackMessages, input.messageId),
+      ),
+    ),
+  );
 }
 
 /**
@@ -2293,99 +2353,78 @@ export const layer: Layer.Layer<
       const currentTurnItemId = projection.turnItems.find(
         (item) => item.type === "user_message" && item.messageId === message.id,
       )?.id;
-      const loadRecentHumanMessages: Effect.Effect<ReadonlyArray<string>> = Effect.suspend(() =>
-        Effect.gen(function* () {
-          let beforePosition = Number.POSITIVE_INFINITY;
-          if (currentTurnItemId !== undefined) {
-            const current = yield* projectionStore.getTimelinePage(projection.thread.id, {
-              view: "activity",
-              itemId: currentTurnItemId,
-              limit: 1,
-            });
-            const position = current.items[0]?.position;
-            if (position !== undefined) {
-              beforePosition = position;
-            }
-          }
-          const page = yield* projectionStore.getTimelinePage(projection.thread.id, {
-            view: "human_messages",
-            beforePosition,
-            limit: RECENT_HUMAN_MESSAGE_PAGE_LIMIT,
-          });
-          const userItems = page.items.filter((row) => row.item.type === "user_message");
-          const currentIndex = userItems.findIndex(
-            (row) => row.item.type === "user_message" && row.item.messageId === message.id,
-          );
-          const prior = currentIndex === -1 ? userItems : userItems.slice(0, currentIndex);
-          return formatRecentHumanMessages(
-            prior.map((row) => (row.item.type === "user_message" ? row.item.text : "")),
-          );
-        }),
-      ).pipe(
-        Effect.catchCause(() =>
-          Effect.succeed(recentHumanMessagesBefore(projection.messages, message.id)),
-        ),
-      );
-      const loadPendingCompaction: Effect.Effect<boolean> = Effect.suspend(() =>
-        projectionStore
-          .getThreadRecords(projection.thread.id, ["turnItems"], {
-            turnItemTypes: ["compaction"],
-          })
-          .pipe(
-            Effect.map(({ turnItems }) => {
-              const runById = new Map(
-                projection.runs.map((candidate) => [candidate.id, candidate]),
-              );
-              const slashMessageIds = new Set(
-                projection.messages
-                  .filter(
-                    (candidate) => candidate.role === "user" && isSlashCommandMessage(candidate),
-                  )
-                  .map((candidate) => candidate.id),
-              );
-              let latestCompaction: {
-                readonly runOrdinal: number;
-                readonly itemOrdinal: number;
-                readonly recapDelivered: boolean;
-              } | null = null;
-              for (const item of turnItems) {
-                if (
-                  item.type !== "compaction" ||
-                  item.status !== "completed" ||
-                  item.providerThreadId !== providerThread.id ||
-                  item.runId === null
-                ) {
-                  continue;
+      const loadRecentHumanMessages = makeLoadRecentHumanMessages({
+        projectionStore,
+        threadId: projection.thread.id,
+        messageId: message.id,
+        ...(currentTurnItemId === undefined ? {} : { turnItemId: currentTurnItemId }),
+        fallbackMessages: projection.messages,
+      });
+      type CompactionTurnItem = Extract<OrchestrationV2TurnItem, { readonly type: "compaction" }>;
+      const loadPendingCompaction: Effect.Effect<ReadonlyArray<CompactionTurnItem>> =
+        Effect.suspend(() =>
+          projectionStore
+            .getThreadRecords(projection.thread.id, ["turnItems"], {
+              turnItemTypes: ["compaction"],
+            })
+            .pipe(
+              Effect.map(({ turnItems }): ReadonlyArray<CompactionTurnItem> => {
+                const runById = new Map(
+                  projection.runs.map((candidate) => [candidate.id, candidate]),
+                );
+                const slashMessageIds = new Set(
+                  projection.messages
+                    .filter(
+                      (candidate) => candidate.role === "user" && isSlashCommandMessage(candidate),
+                    )
+                    .map((candidate) => candidate.id),
+                );
+                let latestCompaction: {
+                  readonly runOrdinal: number;
+                  readonly itemOrdinal: number;
+                  readonly item: CompactionTurnItem;
+                } | null = null;
+                for (const item of turnItems) {
+                  if (
+                    item.type !== "compaction" ||
+                    item.status !== "completed" ||
+                    item.providerThreadId !== providerThread.id ||
+                    item.runId === null
+                  ) {
+                    continue;
+                  }
+                  const itemRun = runById.get(item.runId);
+                  if (itemRun === undefined || itemRun.ordinal >= run.ordinal) continue;
+                  if (
+                    latestCompaction === null ||
+                    itemRun.ordinal > latestCompaction.runOrdinal ||
+                    (itemRun.ordinal === latestCompaction.runOrdinal &&
+                      item.ordinal > latestCompaction.itemOrdinal)
+                  ) {
+                    latestCompaction = {
+                      runOrdinal: itemRun.ordinal,
+                      itemOrdinal: item.ordinal,
+                      item,
+                    };
+                  }
                 }
-                const itemRun = runById.get(item.runId);
-                if (itemRun === undefined || itemRun.ordinal >= run.ordinal) continue;
-                if (
-                  latestCompaction === null ||
-                  itemRun.ordinal > latestCompaction.runOrdinal ||
-                  (itemRun.ordinal === latestCompaction.runOrdinal &&
-                    item.ordinal > latestCompaction.itemOrdinal)
-                ) {
-                  latestCompaction = {
-                    runOrdinal: itemRun.ordinal,
-                    itemOrdinal: item.ordinal,
-                    recapDelivered: item.recapDelivered === true,
-                  };
+                if (latestCompaction === null || latestCompaction.item.recapDelivered === true) {
+                  return [];
                 }
-              }
-              if (latestCompaction === null || latestCompaction.recapDelivered) return false;
-              const latestCompactionRunOrdinal = latestCompaction.runOrdinal;
-              return !projection.runs.some(
-                (candidate) =>
-                  candidate.providerThreadId === providerThread.id &&
-                  candidate.ordinal > latestCompactionRunOrdinal &&
-                  candidate.ordinal < run.ordinal &&
-                  candidate.status === "completed" &&
-                  !slashMessageIds.has(candidate.userMessageId),
-              );
-            }),
-            Effect.catchCause(() => Effect.succeed(false)),
-          ),
-      );
+                const latestCompactionRunOrdinal = latestCompaction.runOrdinal;
+                const laterCompleted = projection.runs.some(
+                  (candidate) =>
+                    candidate.providerThreadId === providerThread.id &&
+                    candidate.ordinal > latestCompactionRunOrdinal &&
+                    candidate.ordinal < run.ordinal &&
+                    candidate.status === "completed" &&
+                    !slashMessageIds.has(candidate.userMessageId),
+                );
+                return laterCompleted ? [] : [latestCompaction.item];
+              }),
+              Effect.catchCause(() => Effect.succeed([])),
+            ),
+        );
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,

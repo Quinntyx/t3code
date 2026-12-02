@@ -5451,3 +5451,79 @@ it.effect("drops a child's held text once the child is handed to another run", (
     assert.deepEqual(yield* Ref.get(staleWrites), []);
   }),
 );
+
+it.effect("routes cross-run compaction recapDelivered receipts for the same thread only", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const key = "compaction-receipt";
+    const ids = backgroundScenarioIds(key);
+    const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event, Cause.Done>();
+    const receiptIngested = yield* Deferred.make<void>();
+    const ingestedIds = yield* Ref.make<ReadonlyArray<string>>([]);
+    const scenario = yield* runBackgroundItemScenario(key, () => Stream.fromQueue(events), {
+      onIngest: (event) => {
+        if (event.type !== "turn_item.updated") return Effect.void;
+        return Ref.update(ingestedIds, (current) => [...current, event.turnItem.id]).pipe(
+          Effect.andThen(
+            event.turnItem.type === "compaction" && event.turnItem.recapDelivered === true
+              ? Deferred.succeed(receiptIngested, undefined)
+              : Effect.void,
+          ),
+        );
+      },
+    }).pipe(Effect.forkChild);
+
+    const priorRunId = RunId.make(`run:${key}:prior`);
+    const baseCompaction = {
+      threadId: ids.threadId,
+      runId: priorRunId,
+      nodeId: NodeId.make(`node:${key}:prior`),
+      providerThreadId: ids.providerThreadId,
+      providerTurnId: ids.rootProviderTurnId,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      type: "compaction" as const,
+      driver: ProviderDriverKind.make("antigravity"),
+      status: "completed" as const,
+      title: "Context compacted",
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+    };
+    yield* Queue.offerAll(events, [
+      // Cross-run compaction without recapDelivered is rejected.
+      {
+        type: "turn_item.updated",
+        driver: ProviderDriverKind.make("antigravity"),
+        turnItem: { ...baseCompaction, id: TurnItemId.make(`item:${key}:unmarked`) },
+      },
+      // Cross-thread compaction receipt is rejected.
+      {
+        type: "turn_item.updated",
+        driver: ProviderDriverKind.make("antigravity"),
+        turnItem: {
+          ...baseCompaction,
+          id: TurnItemId.make(`item:${key}:other-thread`),
+          threadId: ThreadId.make(`thread:${key}:other`),
+          recapDelivered: true,
+        },
+      },
+      // Same-thread cross-run compaction receipt with recapDelivered: true is routed.
+      {
+        type: "turn_item.updated",
+        driver: ProviderDriverKind.make("antigravity"),
+        turnItem: {
+          ...baseCompaction,
+          id: TurnItemId.make(`item:${key}:delivered`),
+          recapDelivered: true,
+        },
+      },
+    ]);
+    yield* Deferred.await(receiptIngested);
+    yield* Queue.end(events);
+    yield* Fiber.join(scenario);
+
+    assert.deepEqual(yield* Ref.get(ingestedIds), [TurnItemId.make(`item:${key}:delivered`)]);
+  }),
+);

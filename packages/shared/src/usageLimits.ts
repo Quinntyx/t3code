@@ -1619,8 +1619,11 @@ function matchRoutedHubAccount(
   return (account) => byModel(account);
 }
 
-function hubModelSlugCandidates(model: string | null): ReadonlyArray<string> {
-  if (model == null) return [];
+function hubModelSlugCandidates(model: string | null): {
+  readonly qualified: ReadonlyArray<string>;
+  readonly bareLeaf: ReadonlyArray<string>;
+} {
+  if (model == null) return { qualified: [], bareLeaf: [] };
   // Claude Code's 1M-context suffix is not part of the model id a hub routes.
   const full = model.replace(/\[1m\]$/i, "");
   // Strip thinking and :fast suffixes in either order while keeping exact variants for namespace stripping.
@@ -1633,15 +1636,46 @@ function hubModelSlugCandidates(model: string | null): ReadonlyArray<string> {
   const stripLast = (value: string) =>
     value.includes("/") ? value.slice(value.lastIndexOf("/") + 1) : undefined;
   const forms = [withoutParen, full, withoutFastOnly, withoutFast];
-  return [
+  const qualified = [
     ...new Set(
       forms
-        .flatMap((value) => [value, stripFirst(value), stripLast(value)])
+        .flatMap((value) => [value, stripFirst(value)])
         .filter(
           (candidate): candidate is string => candidate !== undefined && candidate.length > 0,
         ),
     ),
   ];
+  const qualifiedSet = new Set(qualified);
+  const bareLeaf = [
+    ...new Set(
+      forms
+        .map(stripLast)
+        .filter(
+          (candidate): candidate is string =>
+            candidate !== undefined && candidate.length > 0 && !qualifiedSet.has(candidate),
+        ),
+    ),
+  ];
+  return { qualified, bareLeaf };
+}
+
+/** Prefer qualified namespace slugs when any hub route lists one; fall back to bare leaf only when none do. */
+function resolveHubSlugCandidates(
+  sources: UsageLimitSourceSnapshots,
+  model: string | null,
+): ReadonlyArray<string> {
+  const { qualified, bareLeaf } = hubModelSlugCandidates(model);
+  if (bareLeaf.length === 0) return qualified;
+  const hasQualifiedListing = sources.some(
+    (source) =>
+      source.accounts.some((account) =>
+        qualified.some((candidate) => account.models?.includes(candidate) === true),
+      ) ||
+      (source.unmeteredProviders ?? []).some((provider) =>
+        qualified.some((candidate) => provider.models?.includes(candidate) === true),
+      ),
+  );
+  return hasQualifiedListing ? qualified : [...qualified, ...bareLeaf];
 }
 
 /** True when any routed hub has an enabled unmetered provider that may serve the model. */
@@ -1650,7 +1684,7 @@ function hubHasUnmeteredRoute(
   driver: ServerProvider["driver"],
   model: string | null,
 ): boolean {
-  const candidates = hubModelSlugCandidates(model);
+  const candidates = resolveHubSlugCandidates(sources, model);
   const anyExplicitListing =
     candidates.length > 0 &&
     sources.some(
@@ -1685,7 +1719,7 @@ export function hubRoutes(
   driver: ServerProvider["driver"],
   model: string | null,
 ): (account: UsageLimitSourceAccount) => boolean {
-  const candidates = hubModelSlugCandidates(model);
+  const candidates = resolveHubSlugCandidates(sources, model);
   // Match any canonical spelling (e.g. "gpt-5.2" or "gpt-5.2(high)") per account so one hub's
   // base listing never hides another hub or account listing the exact requested slug.
   const listed = (account: UsageLimitSourceAccount) =>

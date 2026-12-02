@@ -16907,7 +16907,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cohort.disposition !== "open" ||
         thread.archivedAt !== null ||
         thread.deletedAt !== null ||
-        hasLiveRun({ runs: [parentRun] })
+        delegatedTaskTerminalStatus(parentRun.status) === null
       ) {
         return;
       }
