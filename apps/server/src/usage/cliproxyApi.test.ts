@@ -420,17 +420,9 @@ describe("CLIProxyAPI built-in management API", () => {
   );
 
   it.effect.each([
-    { name: "without v8 discovery", v8: undefined, reportReads: 1 },
-    { name: "whose discovery lists Claude", v8: { ...claudeHub([]), usage: {} }, reportReads: 1 },
-    {
-      name: "whose discovery marks Claude usage unsupported",
-      v8: {
-        providers: { providers: [{ id: "claude", name: "Claude", usage_supported: false }] },
-        usage: {},
-      },
-      reportReads: 0,
-    },
-  ])("reads Claude through the passthrough on a hub $name", ({ v8, reportReads }) =>
+    { name: "without v8 discovery", v8: undefined },
+    { name: "whose discovery lists Claude", v8: { ...claudeHub([]), usage: {} } },
+  ])("reads Claude through the passthrough on a hub $name but no Claude report", ({ v8 }) =>
     Effect.gen(function* () {
       const test = fixture({
         ...(v8 ? { v8 } : {}),
@@ -463,7 +455,7 @@ describe("CLIProxyAPI built-in management API", () => {
       ]);
       expect(
         test.requests.filter((request) => request.path === "/v8/management/providers/claude/usage"),
-      ).toHaveLength(reportReads);
+      ).toHaveLength(1);
     }),
   );
 
@@ -559,11 +551,16 @@ describe("CLIProxyAPI built-in management API", () => {
   );
 
   it.effect.each([
-    { name: "with v8 discovery", providersStatus: 200 },
-    { name: "without v8 discovery", providersStatus: 404 },
+    { name: "with v8 discovery", providersStatus: 200, usageSupported: true },
+    { name: "without v8 discovery", providersStatus: 404, usageSupported: true },
+    {
+      name: "whose discovery does not flag Claude usage",
+      providersStatus: 200,
+      usageSupported: false,
+    },
   ])(
     "reads Claude windows from the hub's own report, once per refresh, $name",
-    ({ providersStatus }) =>
+    ({ providersStatus, usageSupported }) =>
       Effect.gen(function* () {
         const hub = {
           providersStatus,
@@ -585,6 +582,9 @@ describe("CLIProxyAPI built-in management API", () => {
             },
             { id: "b", status: "unavailable", error: "usage endpoint returned HTTP 429" },
           ]),
+          providers: {
+            providers: [{ id: "claude", name: "Claude", usage_supported: usageSupported }],
+          },
         };
         const test = fixture({ accounts: claudeAccounts, v8: hub });
         const api = yield* test.api;
