@@ -165,7 +165,7 @@ const HubUsageAccount = Schema.Struct({
 type HubUsageAccount = typeof HubUsageAccount.Type;
 const HubUsage = Schema.Struct({
   provider_id: Schema.optional(Schema.NullOr(Schema.String)),
-  accounts: Schema.Array(HubUsageAccount),
+  accounts: Schema.optional(Schema.NullOr(Schema.Array(HubUsageAccount))),
 });
 
 const decodeAuthFiles = Schema.decodeUnknownEffect(AuthFiles);
@@ -429,7 +429,7 @@ const HUB_PROVIDERS = new Map<string, HubProvider>([
             usageLimits: yield* claudeOAuthUsageLimits(call, checkedAt),
           };
         }
-        const reported = report.value.accounts.find(
+        const reported = (report.value.accounts ?? []).find(
           (entry) => entry.id?.trim() === account.auth_index,
         );
         if (!reported) {
@@ -835,7 +835,12 @@ export const makeCliproxyApi = Effect.gen(function* () {
         Effect.forEach(
           readable,
           ({ account, provider }) =>
-            readAccount(hub, account, provider, hubUsage.get(account.provider)!),
+            readAccount(
+              hub,
+              account,
+              provider,
+              hubUsage.get(account.provider) ?? Effect.succeedNone,
+            ),
           { concurrency: 4 },
         ),
         Effect.forEach(
@@ -900,7 +905,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
         },
       ];
     }
-    return usage.success.accounts.flatMap((account): Array<UsageLimitSourceAccount> => {
+    return (usage.success.accounts ?? []).flatMap((account): Array<UsageLimitSourceAccount> => {
       const id = account.id?.trim();
       if (!id) return [];
       const label = account.label?.trim();

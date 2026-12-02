@@ -549,72 +549,80 @@ describe("CLIProxyAPI built-in management API", () => {
     }),
   );
 
-  it.effect("reads Claude windows from the hub's own usage report, once per refresh", () =>
-    Effect.gen(function* () {
-      const test = fixture({
-        accounts: claudeAccounts,
-        v8: claudeHub([
-          {
-            id: "a",
-            status: "ok",
-            checked_at: "2026-11-14T04:04:28Z",
-            windows: [
-              { id: "five-hour", label: "5-hour", used_percent: 10 },
+  it.effect.each([
+    { name: "with v8 discovery", providersStatus: 200 },
+    { name: "without v8 discovery", providersStatus: 404 },
+  ])(
+    "reads Claude windows from the hub's own report, once per refresh, $name",
+    ({ providersStatus }) =>
+      Effect.gen(function* () {
+        const test = fixture({
+          accounts: claudeAccounts,
+          v8: {
+            providersStatus,
+            ...claudeHub([
               {
-                id: "weekly",
-                label: "Weekly",
-                used_percent: 50,
-                resets_at: "2099-01-01T00:00:00Z",
+                id: "a",
+                status: "ok",
+                checked_at: "2026-11-14T04:04:28Z",
+                windows: [
+                  { id: "five-hour", label: "5-hour", used_percent: 10 },
+                  {
+                    id: "weekly",
+                    label: "Weekly",
+                    used_percent: 50,
+                    resets_at: "2099-01-01T00:00:00Z",
+                  },
+                  { id: "weekly-fable", label: "Weekly · Fable", used_percent: 80 },
+                ],
               },
-              { id: "weekly-fable", label: "Weekly · Fable", used_percent: 80 },
-            ],
+              { id: "b", status: "unavailable", error: "usage endpoint returned HTTP 429" },
+            ]),
           },
-          { id: "b", status: "unavailable", error: "usage endpoint returned HTTP 429" },
-        ]),
-      });
-      const result = yield* (yield* test.api).readAccounts(config);
-      expect(result[0]).toMatchObject({
-        id: "first.json",
-        driver: "claudeAgent",
-        email: "first@example.com",
-        plan: "Claude Subscription",
-        usageLimits: { checkedAt: "2026-11-14T04:04:28.000Z" },
-      });
-      // Window ids and labels match the local Claude probe's, so the two pool.
-      expect(result[0]?.usageLimits.windows).toEqual([
-        {
-          id: "five_hour",
-          kind: "session",
-          label: "Session",
-          windowDurationMins: 300,
-          usedPercent: 10,
-        },
-        {
-          id: "seven_day",
-          kind: "weekly",
-          label: "Weekly",
-          windowDurationMins: 10080,
-          usedPercent: 50,
-          resetsAt: "2099-01-01T00:00:00.000Z",
-        },
-        {
-          id: "seven_day_fable",
-          kind: "weekly",
-          label: "Weekly · Fable",
-          windowDurationMins: 10080,
-          usedPercent: 80,
-        },
-      ]);
-      expect(result[1]?.usageLimits.unavailable).toEqual({
-        reason: "probeFailed",
-        message: "usage endpoint returned HTTP 429",
-      });
-      const paths = test.requests.map((request) => request.path);
-      expect(paths.filter((path) => path === "/v8/management/providers/claude/usage")).toHaveLength(
-        1,
-      );
-      expect(paths).not.toContain("/v0/management/api-call");
-    }),
+        });
+        const result = yield* (yield* test.api).readAccounts(config);
+        expect(result[0]).toMatchObject({
+          id: "first.json",
+          driver: "claudeAgent",
+          email: "first@example.com",
+          plan: "Claude Subscription",
+          usageLimits: { checkedAt: "2026-11-14T04:04:28.000Z" },
+        });
+        // Window ids and labels match the local Claude probe's, so the two pool.
+        expect(result[0]?.usageLimits.windows).toEqual([
+          {
+            id: "five_hour",
+            kind: "session",
+            label: "Session",
+            windowDurationMins: 300,
+            usedPercent: 10,
+          },
+          {
+            id: "seven_day",
+            kind: "weekly",
+            label: "Weekly",
+            windowDurationMins: 10080,
+            usedPercent: 50,
+            resetsAt: "2099-01-01T00:00:00.000Z",
+          },
+          {
+            id: "seven_day_fable",
+            kind: "weekly",
+            label: "Weekly · Fable",
+            windowDurationMins: 10080,
+            usedPercent: 80,
+          },
+        ]);
+        expect(result[1]?.usageLimits.unavailable).toEqual({
+          reason: "probeFailed",
+          message: "usage endpoint returned HTTP 429",
+        });
+        const paths = test.requests.map((request) => request.path);
+        expect(
+          paths.filter((path) => path === "/v8/management/providers/claude/usage"),
+        ).toHaveLength(1);
+        expect(paths).not.toContain("/v0/management/api-call");
+      }),
   );
 
   it.effect("keeps a hub-reported Claude window without utilization or label", () =>
@@ -680,6 +688,14 @@ describe("CLIProxyAPI built-in management API", () => {
     {
       name: "an account missing from the report",
       v8: claudeHub([{ id: "other", status: "ok", windows: [] }]),
+      unavailable: {
+        reason: "probeFailed",
+        message: "The hub did not report usage for this account.",
+      },
+    },
+    {
+      name: "a report without accounts",
+      v8: { ...claudeHub([]), usage: { claude: { provider_id: "claude" } } },
       unavailable: {
         reason: "probeFailed",
         message: "The hub did not report usage for this account.",
