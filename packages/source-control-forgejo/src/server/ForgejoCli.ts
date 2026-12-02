@@ -124,6 +124,8 @@ export interface ForgejoApiInput extends ForgejoRepositoryInput {
   readonly path: string;
   readonly method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   readonly body?: unknown;
+  /** Resolves the host itself instead of a repository, for `/user` and similar routes. */
+  readonly hostOnly?: boolean;
 }
 
 export class ForgejoCli extends Context.Service<
@@ -678,7 +680,8 @@ export const make = Effect.gen(function* () {
   const api = Effect.fn("ForgejoCli.api")(function* (input: ForgejoApiInput) {
     const repository = yield* resolveTarget(
       input,
-      input.path.replace(/^\/+/, "") === "user" && (!input.method || input.method === "GET"),
+      input.hostOnly === true ||
+        (input.path.replace(/^\/+/, "") === "user" && (!input.method || input.method === "GET")),
     );
     const stdin =
       input.body === undefined

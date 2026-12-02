@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import { definition } from "../shared/definition.ts";
 
 import * as BitbucketApi from "./BitbucketApi.ts";
+import * as BitbucketMcpDiscovery from "./bitbucketMcpDiscovery.ts";
 import * as BitbucketPullRequestApi from "./BitbucketPullRequestApi.ts";
 import * as BitbucketPullRequestProvider from "./BitbucketPullRequestProvider.ts";
 import * as BitbucketSourceControlProvider from "./BitbucketSourceControlProvider.ts";
@@ -22,6 +23,7 @@ const makeInstance = Effect.all({
   sourceControl: BitbucketSourceControlProvider.make,
   discovery: BitbucketSourceControlProvider.makeDiscovery,
   pullRequests: BitbucketPullRequestProvider.make,
+  mcpDiscovery: BitbucketMcpDiscovery.make,
 });
 
 export const driver = defineSourceControlDriver({

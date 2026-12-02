@@ -268,10 +268,10 @@ const make = Effect.gen(function* () {
   return McpBundleInstaller.of({
     root,
     install,
-    discard: (bundleDir) =>
-      path.dirname(bundleDir) === root
-        ? fs.remove(bundleDir, { recursive: true }).pipe(Effect.ignore)
-        : Effect.void,
+    discard: Effect.fn("McpBundleInstaller.discard")(function* (bundleDir) {
+      if (path.dirname(bundleDir) !== root) return;
+      yield* fs.remove(bundleDir, { recursive: true }).pipe(Effect.ignore);
+    }),
   });
 });
 
