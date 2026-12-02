@@ -18,6 +18,7 @@ import {
   mcpConfigValueFits,
   missingMcpFields,
   listingDocument,
+  listMcpVariants,
   parseMcpRegistration,
   sanitizeMcpDocument,
   type McpConfigValue,
@@ -343,18 +344,24 @@ const make = Effect.gen(function* () {
         return { source, secretDefaults: sanitized.secretDefaults };
       }
       // A listing may publish one bundle per platform; this environment takes its own.
-      const bundles = asArray(asRecord(document)?.packages).flatMap((raw) => {
-        const pkg = asRecord(raw);
+      // Only bundles the directory offered compete, matched by their file name, not their URL's
+      // path, which can name the repository rather than the platform.
+      const packages = asArray(asRecord(document)?.packages);
+      const bundles = listMcpVariants(document).flatMap((candidate) => {
+        const pkg = asRecord(packages[candidate.index]);
         const identifier = asString(pkg?.identifier);
-        return asString(pkg?.registryType) === "mcpb" && identifier !== undefined
-          ? [{ pkg, identifier }]
+        return candidate.kind === "bundle" &&
+          candidate.unsupported === undefined &&
+          identifier !== undefined
+          ? [{ pkg, identifier, file: identifier.slice(identifier.lastIndexOf("/") + 1) }]
           : [];
       });
-      const picked = pickBundle(
-        bundles.map((bundle) => bundle.identifier),
+      const pickedFile = pickBundle(
+        bundles.map((bundle) => bundle.file),
         host.platform,
         host.arch,
       );
+      const picked = bundles.find((bundle) => bundle.file === pickedFile)?.identifier;
       if (picked === undefined) return yield* noBundleForHere(host.platform, host.arch);
       const pkg = bundles.find((bundle) => bundle.identifier === picked)?.pkg;
       const url = URL.parse(picked);
@@ -447,9 +454,7 @@ const make = Effect.gen(function* () {
     if (early !== null) return early;
     const { source, secretDefaults } = yield* resolve(input.id, input.ref, input.variant);
     const bundleDir = source.kind === "mcpb" ? source.bundleDir : undefined;
-    // Once the write starts the registration may be saved, so the bundle is no longer ours to delete;
-    // if it was not saved after all, the startup sweep removes it.
-    let writing = false;
+
     return yield* Effect.gen(function* () {
       const parsed = parseMcpRegistration(
         source.kind === "server.json" ? source.document : source.manifest,
@@ -479,33 +484,38 @@ const make = Effect.gen(function* () {
         config,
         metadata,
       };
-      return yield* registering
-        .withPermits(1)(
-          Effect.gen(function* () {
-            const conflict = conflictOf(yield* registered, input);
-            if (conflict !== null) {
-              return yield* isMcpCatalogError(conflict)
-                ? conflict
-                : failure("conflict", "A server with this id is already installed here.");
-            }
-            writing = true;
-            yield* settings
-              .updateSettings({ registeredMcpServers: { [entry.id]: entry } })
-              .pipe(
-                Effect.mapError(() => failure("install-failed", "The server could not be saved.")),
-              );
-            return {
-              id: entry.id,
-              enabled: entry.enabled,
-              missing,
-            } satisfies McpCatalogInstallResult;
-          }),
-        )
-        .pipe(Effect.uninterruptible);
+      return yield* registering.withPermits(1)(
+        Effect.gen(function* () {
+          const conflict = conflictOf(yield* registered, input);
+          if (conflict !== null) {
+            return yield* isMcpCatalogError(conflict)
+              ? conflict
+              : failure("conflict", "A server with this id is already installed here.");
+          }
+          // A save that failed or was refused kept nothing, so its bundle is deleted below.
+          const saved = yield* settings
+            .updateSettings({ registeredMcpServers: { [entry.id]: entry } })
+            .pipe(
+              Effect.mapError(() => failure("install-failed", "The server could not be saved.")),
+            );
+          if (!saved.registeredMcpServers.some((kept) => kept.id === entry.id)) {
+            return yield* failure(
+              "conflict",
+              `The tool prefix ${input.toolName} is already used here.`,
+            );
+          }
+          return {
+            id: entry.id,
+            enabled: entry.enabled,
+            missing,
+          } satisfies McpCatalogInstallResult;
+        }),
+      );
     }).pipe(
-      Effect.onError(() =>
-        bundleDir === undefined || writing ? Effect.void : bundles.discard(bundleDir),
-      ),
+      Effect.onError(() => (bundleDir === undefined ? Effect.void : bundles.discard(bundleDir))),
+      // Saving and its cleanup run to the end together: a cancelled install cannot delete the bundle
+      // of a registration that was saved, nor leave one that was not.
+      Effect.uninterruptible,
     );
   });
 

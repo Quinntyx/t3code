@@ -41,6 +41,11 @@ describe("newServerId", () => {
     { name: "io.github.acme/team-notes", expected: "team-notes-x1y2z3" },
     { name: "io.acme/Notes Server", expected: "notes-server-x1y2z3" },
     { name: "a".repeat(60), expected: `${"a".repeat(40)}-x1y2z3` },
+    // Cut where a separator falls at the limit, the suffix still joins with one dash.
+    {
+      name: "acme/kubernetes-cluster-management-assistant-for-teams",
+      expected: "kubernetes-cluster-management-assistant-x1y2z3",
+    },
   ])("makes $name into $expected", ({ name, expected }) => {
     expect(newServerId(name, () => "x1y2z3")).toBe(expected);
   });

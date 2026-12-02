@@ -680,6 +680,32 @@ describe("documents as stored and listed", () => {
     expect(JSON.stringify(listingDocument(document))).not.toContain("sk-written");
   });
 
+  it("turns a credential written into an MCPB launch environment into a secret setting", () => {
+    const manifest = {
+      ...mcpbManifest,
+      server: {
+        mcp_config: {
+          command: "node",
+          env: { ACME_API_KEY: "sk-inline", ACME_HOME: "${HOME}" },
+          platform_overrides: { linux: { env: { ACME_API_KEY: "sk-inline" } } },
+        },
+      },
+    };
+    const stored = sanitizeMcpDocument(manifest);
+    expect(stored.secretDefaults).toMatchObject({ ACME_API_KEY: "sk-inline" });
+    expect(JSON.stringify(stored.document)).not.toContain("sk-inline");
+    expect(JSON.stringify(listingDocument(manifest))).not.toContain("sk-inline");
+    expect(
+      resolveMcpConnection(
+        {
+          source: { kind: "mcpb", manifest: stored.document, bundleDir: "/b" },
+          config: { ...stored.secretDefaults, data_dir: "/d", token: "t" },
+        },
+        { home: "/home/me", platform: "linux" },
+      ),
+    ).toMatchObject({ ok: true, connection: { launch: { env: { ACME_API_KEY: "sk-inline" } } } });
+  });
+
   it("runs a package rather than a bundle when no variant is named", () => {
     const document = serverJson([
       {

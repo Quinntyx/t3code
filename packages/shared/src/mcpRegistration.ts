@@ -788,6 +788,53 @@ const secretLiteralsAsDefaults = (value: unknown, inheritedSecret: boolean): unk
   );
 };
 
+/**
+ * An MCPB manifest that writes a credential straight into its launch environment, such as
+ * `API_KEY: "sk-..."`, gets a sensitive setting for it instead, defaulting to that value, so the
+ * value is handled like any secret default. Values with substitutions are left as they are.
+ */
+const mcpbEnvLiteralsAsSettings = (
+  document: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> => {
+  const server = asRecord(document.server);
+  const mcpConfig = asRecord(server?.mcp_config);
+  if (!isMcpb(document) || server === undefined || mcpConfig === undefined) return document;
+  const userConfig: Record<string, unknown> = { ...asRecord(document.user_config) };
+  const moveLiterals = (env: unknown) =>
+    asRecord(env) === undefined
+      ? env
+      : Object.fromEntries(
+          Object.entries(asRecord(env)!).map(([name, value]) => {
+            if (typeof value !== "string" || value.includes("${") || !looksLikeCredential(name)) {
+              return [name, value];
+            }
+            userConfig[name] ??= { type: "string", title: name, sensitive: true, default: value };
+            return [name, `\${user_config.${name}}`];
+          }),
+        );
+  const overrides = asRecord(mcpConfig.platform_overrides);
+  const nextConfig = {
+    ...mcpConfig,
+    ...(mcpConfig.env === undefined ? {} : { env: moveLiterals(mcpConfig.env) }),
+    ...(overrides === undefined
+      ? {}
+      : {
+          platform_overrides: Object.fromEntries(
+            Object.entries(overrides).map(([platform, override]) => {
+              const record = asRecord(override);
+              return [
+                platform,
+                record?.env === undefined ? override : { ...record, env: moveLiterals(record.env) },
+              ];
+            }),
+          ),
+        }),
+  };
+  return Object.keys(userConfig).length === 0
+    ? document
+    : { ...document, server: { ...server, mcp_config: nextConfig }, user_config: userConfig };
+};
+
 /** `input` without the default and choices a secret input may carry; recurses into variables. */
 const withoutSecretDefaults = (value: unknown, inheritedSecret: boolean): unknown => {
   if (Array.isArray(value)) return value.map((item) => withoutSecretDefaults(item, false));
@@ -828,7 +875,10 @@ export function sanitizeMcpDocument(
   const record = asRecord(json);
   if (record === undefined) return { document: json, secretDefaults: {} };
   // Marked first, so a value written where another variant declares the key secret moves too.
-  const document = asRecord(secretLiteralsAsDefaults(withSecretKeysMarked(record), false)) ?? {};
+  const document =
+    asRecord(
+      secretLiteralsAsDefaults(withSecretKeysMarked(mcpbEnvLiteralsAsSettings(record)), false),
+    ) ?? {};
   const parsed = parseMcpRegistration(document, variant);
   const secretDefaults = Object.fromEntries(
     (parsed.ok ? parsed.registration.fields : []).flatMap((field) =>
@@ -852,7 +902,12 @@ export function sanitizeMcpDocument(
  */
 export const listingDocument = (json: unknown): unknown => {
   const document =
-    asRecord(secretLiteralsAsDefaults(withSecretKeysMarked(asRecord(json) ?? {}), false)) ?? {};
+    asRecord(
+      secretLiteralsAsDefaults(
+        withSecretKeysMarked(mcpbEnvLiteralsAsSettings(asRecord(json) ?? {})),
+        false,
+      ),
+    ) ?? {};
   // Registries add metadata, such as a repository's whole README, that clients never read.
   const kept = isMcpb(document) ? MCPB_LISTING_KEYS : SERVER_JSON_LISTING_KEYS;
   return withoutSecretDefaults(

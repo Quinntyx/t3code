@@ -686,7 +686,15 @@ const make = Effect.gen(function* () {
       // A sign-in belongs to the server as published; editing its settings keeps it.
       const replacement = nextById.get(id);
       if (replacement === undefined || !sameJson(replacement.source, entry.source)) {
-        yield* remoteAuth.forget(id);
+        // A sign-in left behind belongs to an id no new server reuses, so a failure is only logged.
+        yield* remoteAuth.forget(id).pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("could not delete a removed server's sign-in", {
+              server: entry.name,
+              detail: error.message,
+            }),
+          ),
+        );
       }
     }
   });
@@ -774,7 +782,10 @@ const make = Effect.gen(function* () {
     states: snapshot,
     restart,
     signInStart: Effect.fn("ExternalMcpServers.signInStart")(function* (id) {
-      return yield* remoteAuth.start(id, yield* remoteEndpoint(id));
+      const authorizationUrl = yield* remoteAuth.start(id, yield* remoteEndpoint(id));
+      // The stored sign-in still worked, refreshed if it had to be, so the server can connect now.
+      if (authorizationUrl === null) yield* restart(id);
+      return authorizationUrl;
     }),
     signInComplete: Effect.fn("ExternalMcpServers.signInComplete")(function* (id, callbackUrl) {
       yield* remoteAuth.complete(id, yield* remoteEndpoint(id), callbackUrl);

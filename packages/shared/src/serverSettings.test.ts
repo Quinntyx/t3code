@@ -735,6 +735,32 @@ describe("serverSettings helpers", () => {
     ]);
   });
 
+  it("ignores an add or edit that would give two servers the same tool prefix", () => {
+    const server = (id: string, toolName: string) => ({
+      id,
+      name: id,
+      toolName,
+      enabled: true,
+      source: { kind: "server.json" as const, document: { name: `acme/${id}`, packages: [] } },
+      config: {},
+    });
+    const current = {
+      ...DEFAULT_SERVER_SETTINGS,
+      registeredMcpServers: [server("notes", "notes")],
+    };
+    const next = applyServerSettingsPatch(current, {
+      registeredMcpServers: { other: server("other", "notes"), notes: { enabled: false } },
+    });
+    expect(next.registeredMcpServers.map((entry) => [entry.id, entry.enabled])).toEqual([
+      ["notes", false],
+    ]);
+    const renamed = applyServerSettingsPatch(
+      { ...current, registeredMcpServers: [server("notes", "notes"), server("mail", "mail")] },
+      { registeredMcpServers: { mail: { toolName: "notes" } } },
+    );
+    expect(renamed.registeredMcpServers.map((entry) => entry.toolName)).toEqual(["notes", "mail"]);
+  });
+
   it("stores a written server's document without its secret defaults, keeping them as config", () => {
     const written = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
       registeredMcpServers: {

@@ -86,7 +86,8 @@ export class McpRemoteAuth extends Context.Service<
       resource: string,
       callbackUrl: string,
     ) => Effect.Effect<void, McpServerSignInError>;
-    readonly forget: (id: string) => Effect.Effect<void>;
+    /** Fails when the stored sign-in could not be deleted, so it is still there. */
+    readonly forget: (id: string) => Effect.Effect<void, McpServerSignInError>;
   }
 >()("t3/mcp/McpRemoteAuth") {}
 
@@ -317,7 +318,11 @@ const make = Effect.gen(function* () {
     pending.delete(id);
     yield* writes.withPermits(1)(
       Ref.update(generations, (all) => new Map(all).set(id, (all.get(id) ?? 0) + 1)).pipe(
-        Effect.andThen(secrets.remove(secretName(id)).pipe(Effect.ignore)),
+        Effect.andThen(
+          secrets
+            .remove(secretName(id))
+            .pipe(Effect.mapError(() => signInError("The stored sign-in could not be deleted."))),
+        ),
       ),
     );
   });

@@ -29,7 +29,7 @@ const decodeCallToolResult = Schema.decodeUnknownSync(McpSchema.CallToolResult);
 const remoteError = (cause: unknown) => {
   const unauthorized =
     cause instanceof UnauthorizedError ||
-    (cause instanceof StreamableHTTPError && (cause.code === 401 || cause.code === 403));
+    (cause instanceof StreamableHTTPError && cause.code === 401);
   return new RemoteMcpError({
     message: unauthorized
       ? "The server needs you to sign in."

@@ -58,7 +58,9 @@ const randomIdSuffix = () =>
  * again is a different entry, and a stale form cannot edit the new one. One install shares it.
  */
 export const newServerId = (name: string, suffix: () => string = randomIdSuffix) =>
-  `${mcpServerIdFromName(name.slice(name.lastIndexOf("/") + 1)).slice(0, 40)}-${suffix()}`;
+  `${mcpServerIdFromName(name.slice(name.lastIndexOf("/") + 1))
+    .slice(0, 40)
+    .replace(/-+$/u, "")}-${suffix()}`;
 
 export type CustomServerRead =
   | { readonly kind: "document"; readonly json: unknown }

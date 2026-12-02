@@ -314,7 +314,20 @@ function mergeRegisteredMcpServers(
       next.push(sanitizedMcpServerEntry(change));
     }
   }
-  return next;
+  // Two servers sharing a tool prefix would hide one's tools behind the other's, so an add or edit
+  // that would make a duplicate is ignored. Entries this patch does not touch are left as they are.
+  const claimed = new Set(
+    next.flatMap((entry) => (Object.hasOwn(patch, entry.id) ? [] : [entry.toolName])),
+  );
+  return next.flatMap((entry) => {
+    if (!Object.hasOwn(patch, entry.id)) return [entry];
+    const kept = claimed.has(entry.toolName)
+      ? current.find((before) => before.id === entry.id)
+      : entry;
+    if (kept === undefined) return [];
+    claimed.add(kept.toolName);
+    return [kept];
+  });
 }
 
 // Secret persistence keys tokens by trimmed, lowercased host, so merge on the same key.

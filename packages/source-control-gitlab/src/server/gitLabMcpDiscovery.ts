@@ -11,7 +11,7 @@ import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUt
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
-import { HttpClient, HttpClientRequest } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -177,6 +177,8 @@ export const make = Effect.gen(function* () {
         ),
       )
       .pipe(
+        // A redirect would carry the token to wherever it points; API reads are never redirected.
+        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
         Effect.timeoutOption(30_000),
         Effect.mapError(() => unavailable(`Could not reach GitLab at ${host}.`)),
       );
