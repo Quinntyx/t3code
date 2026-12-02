@@ -35,7 +35,7 @@ import { cn, isMacPlatform } from "../lib/utils";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import { useEnvironmentIdentificationMode } from "../hooks/useSettings";
 import { useMediaQuery } from "../hooks/useMediaQuery";
-import { useThemeEffects } from "../hooks/useTheme";
+import { useThemeEffects, useThemeLayout } from "../hooks/useTheme";
 import {
   PanelAnimationSuppressionProvider,
   usePanelAnimationSettings,
@@ -328,8 +328,10 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
   const isSidebarVisible = useSidebarVisibility();
   const environmentIdentificationMode = useEnvironmentIdentificationMode();
   const floatingPanels = useThemeEffects().floatingPanels.enabled;
+  const panelControlsLayout = useThemeLayout().panelControls;
+  const cornerControls = floatingPanels || panelControlsLayout === "corner";
   const stageBackdropVariant = useSidebarStageBackdropVariant(environmentIdentificationMode);
-  const floatingBubble = floatingPanels && !isMobile && showSidebar;
+  const floatingBubble = cornerControls && !isMobile && showSidebar;
   const shortcutLabel = shortcutLabelForCommand(keybindings, "sidebar.toggle", {
     context: { usagePageOpen },
   });
@@ -395,7 +397,7 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
         render={
           <SidebarTrigger
             variant={
-              isSidebarVisible && stageBackdropVariant && !floatingPanels
+              isSidebarVisible && stageBackdropVariant && !cornerControls
                 ? "media-navigation"
                 : "ghost"
             }
@@ -458,6 +460,7 @@ export function AppSidebarLayout({
   const routePanelAnimationsActive = panelAnimationsActive && !panelAnimationsSuppressed;
   const isMacosDesktop = isElectron && isMacPlatform(navigator.platform);
   const floatingPanels = useThemeEffects().floatingPanels.enabled;
+  const sidebarSearchLayout = useThemeLayout().sidebarSearch;
   const sidebarSheetViewport = useMediaQuery("max-md");
   const [sidebarWidth, setSidebarWidth] = useState(readInitialThreadSidebarWidth);
   // A clamped drag may not change width, so viewport changes need a separate subscription.
@@ -505,7 +508,11 @@ export function AppSidebarLayout({
         <AmbientShimmer />
         {showSidebar ? (
           <>
-            <SidebarBrandWidthProbe isElectron={isElectron} onWidthChange={setBrandWidth} />
+            <SidebarBrandWidthProbe
+              isElectron={isElectron}
+              reserveActions={sidebarSearchLayout === "hidden"}
+              onWidthChange={setBrandWidth}
+            />
             <Sidebar
               side="left"
               variant={floatingPanels ? "floating" : "sidebar"}

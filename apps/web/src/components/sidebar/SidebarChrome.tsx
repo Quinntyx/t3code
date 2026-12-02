@@ -52,8 +52,10 @@ import { observeResize } from "~/lib/observeResize";
 
 export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   isElectron,
+  actions,
 }: {
   isElectron: boolean;
+  actions?: ReactNode;
 }) {
   const stageLabel = useEnvironmentStageLabel();
   const environmentIdentificationMode = useEnvironmentIdentificationMode();
@@ -101,6 +103,7 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
             </Badge>
           </div>
         ) : null}
+        {actions ? <div className="ml-auto flex shrink-0 items-center">{actions}</div> : null}
       </div>
     </div>
   );
@@ -108,9 +111,12 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
 
 export function SidebarBrandWidthProbe({
   isElectron,
+  reserveActions = false,
   onWidthChange,
 }: {
   isElectron: boolean;
+  /** Room for the search row's three buttons when a theme moves them beside the brand. */
+  reserveActions?: boolean;
   onWidthChange: (width: number) => void;
 }) {
   const observeWidth = (probe: HTMLDivElement) => {
@@ -128,6 +134,7 @@ export function SidebarBrandWidthProbe({
       <div className="ml-[var(--workspace-titlebar-content-left)] flex gap-1">
         <SidebarBrandMark onBackdrop={false} />
         {isElectron ? <div className="w-[calc(2*var(--workspace-titlebar-control-size))]" /> : null}
+        {reserveActions ? <div className="ml-1 w-21" /> : null}
       </div>
     </div>
   );
@@ -234,7 +241,7 @@ function SidebarUtilityItem({
   );
 }
 
-const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
+const SidebarUtilityMenu = memo(function SidebarUtilityMenu({ settled }: { settled?: ReactNode }) {
   const navigate = useNavigate();
   const navigateToMainApp = useNavigateToMainApp();
   const gt = useGT();
@@ -324,6 +331,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
             label={gt("Usage")}
             onClick={handleUsageClick}
           />
+          {settled}
         </>
       )}
       <SidebarThreadUndoNotice />
@@ -332,12 +340,16 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   );
 });
 
-export const SidebarChromeFooter = memo(function SidebarChromeFooter() {
+export const SidebarChromeFooter = memo(function SidebarChromeFooter({
+  settled,
+}: {
+  settled?: ReactNode;
+}) {
   return (
     <SidebarFooter>
       <SidebarProviderUpdatePill />
       <SidebarUpdateArchitectureWarning />
-      <SidebarUtilityMenu />
+      <SidebarUtilityMenu settled={settled} />
     </SidebarFooter>
   );
 });

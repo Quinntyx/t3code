@@ -44,6 +44,7 @@ import {
   GlobeIcon,
 } from "lucide-react";
 import { Radio as RadioPrimitive } from "@base-ui/react/radio";
+import { Group, GroupSeparator } from "~/components/ui/group";
 import { RadioGroup } from "~/components/ui/radio-group";
 import { Spinner } from "~/components/ui/spinner";
 import { Toggle, ToggleGroup } from "~/components/ui/toggle-group";
@@ -153,6 +154,8 @@ export interface GitActionsBranchFollower {
 }
 
 interface GitActionsViewProps {
+  /** "toolbar" is the chat header's look under the theme layout `workspaceActions: "header"`. */
+  displayMode?: "toolbar" | "panel";
   compact?: boolean;
   showActions?: boolean;
   showChanges?: boolean;
@@ -1016,8 +1019,10 @@ function CheckoutGitActionsControl({
   showActions = true,
   showChanges = true,
   onOpenChanges,
+  displayMode = "panel",
   workspaceMutationId = null,
 }: GitActionsControlProps) {
+  const isToolbar = displayMode === "toolbar";
   const gt = useGT();
   const messages = useMessages();
   const progressLabelId = useId();
@@ -1118,6 +1123,14 @@ function CheckoutGitActionsControl({
       ? gt("Uncommitted")
       : gt("vs {ref}", { ref: resolvedChangesTotals.baseRef })
     : null;
+  const changedFileCount = gitStatusForActions?.workingTree.files.length ?? 0;
+  const changesButtonLabel =
+    changedFileCount === 0 || resolvedChangesTotals?.baseRef != null
+      ? gt("Changes")
+      : gt("{count, plural, one {{formattedCount} file} other {{formattedCount} files}}", {
+          count: changedFileCount,
+          formattedCount: changedFileCount.toLocaleString(),
+        });
 
   const allFiles = gitStatusForActions?.workingTree.files ?? [];
   // Changed-file paths are repository-relative, so they must resolve against
@@ -1560,230 +1573,289 @@ function CheckoutGitActionsControl({
   );
 
   if (!gitCwd) return null;
-
-  return (
-    <>
-      {!showActions ? null : !isRepo ? (
+  const splitPrimaryProps = isToolbar
+    ? ({ panel: false, variant: "outline", size: "xs" } as const)
+    : ({ part: "primary", panel: true, size: "xs", variant: "ghost" } as const);
+  const splitSecondaryProps = isToolbar
+    ? ({ panel: false, variant: "outline", size: "icon-xs" } as const)
+    : ({ size: "sm", variant: "ghost", part: "secondary", panel: true } as const);
+  const quickActionIconClass = isToolbar ? "size-3.5" : THREAD_DETAILS_PANEL_ICON_CLASS;
+  const quickActionLabelClass = isToolbar
+    ? "sr-only @sm/header-actions:not-sr-only @sm/header-actions:ml-0.5"
+    : cn(
+        "sr-only @3xl/header-actions:not-sr-only @3xl/header-actions:ml-0.5",
+        cn("not-sr-only ml-0 truncate", THREAD_DETAILS_PANEL_LABEL_CLASS),
+      );
+  const toolbarControl = isToolbar ? undefined : "";
+  const SplitGroup = isToolbar ? Group : "div";
+  const gitSplit = !showActions ? null : !isRepo ? (
+    <ThreadDetailsControl
+      size="xs"
+      variant="ghost"
+      {...(isToolbar
+        ? { panel: false, "data-header-ghost": "true" }
+        : { part: "row", panel: true })}
+      disabled={!canWriteSourceControl || initAction.isPending}
+      onClick={initializeGit}
+    >
+      <GitBranchPlusIcon className="size-3.5" aria-hidden />
+      <span className={cn("ml-0.5", !isToolbar && THREAD_DETAILS_PANEL_LABEL_CLASS)}>
+        {initAction.isPending ? <T>Initializing...</T> : <T>Initialize Git</T>}
+      </span>
+    </ThreadDetailsControl>
+  ) : quietEmptyDraft || (compact && !gitActionProgress && !visibleInlineSuccess) ? null : (
+    <SplitGroup
+      role="group"
+      aria-label={target ? gt("Git actions for {name}", { name: target.name }) : gt("Git actions")}
+      ref={panelAnchorRef}
+      onPointerEnter={hasGitMenuContent ? undefined : refreshStatusForEmptyMenu}
+      onFocus={hasGitMenuContent ? undefined : refreshStatusForEmptyMenu}
+      {...(isToolbar
+        ? {}
+        : {
+            className: cn(
+              "shrink-0",
+              THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS,
+              gitActionProgress && "bg-black/[0.035] dark:bg-white/[0.055]",
+            ),
+          })}
+    >
+      {gitActionProgress ? (
         <ThreadDetailsControl
-          size="xs"
-          variant="ghost"
-          part="row"
-          panel
-          disabled={!canWriteSourceControl || initAction.isPending}
-          onClick={initializeGit}
+          aria-labelledby={progressLabelId}
+          {...splitPrimaryProps}
+          multiline
+          disabled
         >
-          <GitBranchPlusIcon className="size-3.5" aria-hidden />
-          <span className={cn("ml-0.5", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
-            {initAction.isPending ? <T>Initializing...</T> : <T>Initialize Git</T>}
-          </span>
+          <GitActionProgressButtonContent id={progressLabelId} progress={gitActionProgress} />
         </ThreadDetailsControl>
-      ) : quietEmptyDraft || (compact && !gitActionProgress && !visibleInlineSuccess) ? null : (
-        <div
-          role="group"
-          aria-label={
-            target ? gt("Git actions for {name}", { name: target.name }) : gt("Git actions")
-          }
-          ref={panelAnchorRef}
-          onPointerEnter={hasGitMenuContent ? undefined : refreshStatusForEmptyMenu}
-          onFocus={hasGitMenuContent ? undefined : refreshStatusForEmptyMenu}
-          className={cn(
-            "shrink-0",
-            THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS,
-            gitActionProgress && "bg-black/[0.035] dark:bg-white/[0.055]",
-          )}
-        >
-          {gitActionProgress ? (
-            <ThreadDetailsControl
-              aria-labelledby={progressLabelId}
-              part="primary"
-              panel
-              multiline
-              disabled
-              size="xs"
-              variant="ghost"
-            >
-              <GitActionProgressButtonContent id={progressLabelId} progress={gitActionProgress} />
-            </ThreadDetailsControl>
-          ) : visibleInlineSuccess ? (
-            <ThreadDetailsControl part="primary" multiline disabled size="xs" variant="ghost">
-              <GitActionSuccessButtonContent success={visibleInlineSuccess} />
-            </ThreadDetailsControl>
-          ) : quickActionDisabledReason ? (
-            <Popover>
-              <PopoverTrigger
-                openOnHover
-                render={
-                  <ThreadDetailsControl
-                    aria-disabled="true"
-                    part="primary"
-                    panel
-                    size="xs"
-                    variant="ghost"
-                  />
-                }
-              >
-                <GitQuickActionIcon
-                  quickAction={quickAction}
-                  SourceControlIcon={SourceControlIcon}
-                  className={THREAD_DETAILS_PANEL_ICON_CLASS}
-                />
-                <span
-                  className={cn(
-                    "sr-only @3xl/header-actions:not-sr-only @3xl/header-actions:ml-0.5",
-                    cn("not-sr-only ml-0 truncate", THREAD_DETAILS_PANEL_LABEL_CLASS),
-                  )}
-                >
-                  {quickAction.label}
-                </span>
-              </PopoverTrigger>
-              <PopoverPopup tooltipStyle side="bottom" align="start">
-                {quickActionDisabledReason}
-              </PopoverPopup>
-            </Popover>
-          ) : (
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <ThreadDetailsControl
-                    data-toolbar-control=""
-                    variant="ghost"
-                    size="xs"
-                    part="primary"
-                    panel
-                    disabled={!canWriteSourceControl || isGitActionRunning || quickAction.disabled}
-                    onClick={runQuickAction}
-                  />
-                }
-              >
-                <GitQuickActionIcon
-                  quickAction={quickAction}
-                  SourceControlIcon={SourceControlIcon}
-                  className={THREAD_DETAILS_PANEL_ICON_CLASS}
-                />
-                <span
-                  className={cn(
-                    "sr-only @3xl/header-actions:not-sr-only @3xl/header-actions:ml-0.5",
-                    cn("not-sr-only ml-0 truncate", THREAD_DETAILS_PANEL_LABEL_CLASS),
-                  )}
-                >
-                  {quickAction.label}
-                </span>
-              </TooltipTrigger>
-              <TooltipPopup side="top">{quickAction.label}</TooltipPopup>
-            </Tooltip>
-          )}
-          {!gitActionProgress ? (
-            <>
-              <span aria-hidden="true" className={THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS} />
-              <Menu
-                onOpenChange={(open) => {
-                  if (open) {
-                    requestVcsStatusRefresh(refreshVcsStatus, activeEnvironmentId, gitCwd);
-                  }
-                }}
-              >
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <MenuTrigger
-                        render={
-                          <ThreadDetailsControl
-                            aria-label={gt("Git action options")}
-                            data-toolbar-control=""
-                            size="sm"
-                            variant="ghost"
-                            part="secondary"
-                            panel
-                          />
-                        }
-                        disabled={isGitActionRunning || !hasGitMenuContent}
-                      />
-                    }
-                  >
-                    <ChevronDownIcon
-                      aria-hidden="true"
-                      className={THREAD_DETAILS_PANEL_CHEVRON_CLASS}
-                    />
-                  </TooltipTrigger>
-                  <TooltipPopup side="top">
-                    <T>Git action options</T>
-                  </TooltipPopup>
-                </Tooltip>
-                <MenuPopup align="end" anchor={panelAnchorRef} className="w-(--anchor-width)">
-                  {gitItems}
-                </MenuPopup>
-              </Menu>
-            </>
-          ) : null}
-        </div>
-      )}
-
-      {showChanges && isRepo && !quietEmptyDraft ? (
+      ) : visibleInlineSuccess ? (
+        <ThreadDetailsControl {...splitPrimaryProps} multiline disabled>
+          <GitActionSuccessButtonContent success={visibleInlineSuccess} />
+        </ThreadDetailsControl>
+      ) : quickActionDisabledReason ? (
+        <Popover>
+          <PopoverTrigger
+            openOnHover
+            render={<ThreadDetailsControl aria-disabled="true" {...splitPrimaryProps} />}
+          >
+            <GitQuickActionIcon
+              quickAction={quickAction}
+              SourceControlIcon={SourceControlIcon}
+              className={quickActionIconClass}
+            />
+            <span className={quickActionLabelClass}>{quickAction.label}</span>
+          </PopoverTrigger>
+          <PopoverPopup tooltipStyle side="bottom" align="start">
+            {quickActionDisabledReason}
+          </PopoverPopup>
+        </Popover>
+      ) : (
         <Tooltip>
           <TooltipTrigger
             render={
               <ThreadDetailsControl
-                type="button"
-                variant="ghost"
-                size="sm"
-                part="row"
-                disabled={!onOpenChanges}
-                onClick={onOpenChanges}
+                data-toolbar-control={toolbarControl}
+                {...splitPrimaryProps}
+                disabled={!canWriteSourceControl || isGitActionRunning || quickAction.disabled}
+                onClick={runQuickAction}
               />
             }
           >
-            <FileDiffIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
-            <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-              <span className="shrink-0">
-                <T>Changes</T>
-              </span>
-              {changesBaseLabel ? (
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <span className="pointer-events-auto min-w-0 truncate font-normal text-muted-foreground" />
-                    }
-                  >
-                    {changesBaseLabel}
-                  </TooltipTrigger>
-                  <TooltipPopup side="top" className="max-w-96 break-words">
-                    {changesBaseLabel}
-                  </TooltipPopup>
-                </Tooltip>
-              ) : null}
-              <span className="ml-auto flex shrink-0 items-baseline gap-2 ps-2 font-mono tabular-nums">
-                <span
-                  className={
-                    changesTotals.insertions
-                      ? "text-diff-addition-foreground"
-                      : "text-muted-foreground"
-                  }
-                >
-                  +{formatDiffCount(changesTotals.insertions)}
-                </span>
-                <span
-                  className={
-                    changesTotals.deletions
-                      ? "text-diff-deletion-foreground"
-                      : "text-muted-foreground"
-                  }
-                >
-                  -{formatDiffCount(changesTotals.deletions)}
-                </span>
-              </span>
-            </span>
+            <GitQuickActionIcon
+              quickAction={quickAction}
+              SourceControlIcon={SourceControlIcon}
+              className={quickActionIconClass}
+            />
+            <span className={quickActionLabelClass}>{quickAction.label}</span>
           </TooltipTrigger>
-          {changesBreakdown && (changesTotals.insertions > 0 || changesTotals.deletions > 0) ? (
-            // Base UI fixes the popup width on open; remeasure when the breakdown changes.
-            <TooltipPopup key={JSON.stringify(changesBreakdown)} side="bottom">
-              <ChangeBreakdownGrid
-                breakdown={changesBreakdown}
-                total={{ additions: changesTotals.insertions, deletions: changesTotals.deletions }}
-              />
-            </TooltipPopup>
-          ) : null}
+          <TooltipPopup side="top">{quickAction.label}</TooltipPopup>
         </Tooltip>
+      )}
+      {!gitActionProgress ? (
+        <>
+          {isToolbar ? (
+            <GroupSeparator />
+          ) : (
+            <span aria-hidden="true" className={THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS} />
+          )}
+          <Menu
+            onOpenChange={(open) => {
+              if (open) {
+                requestVcsStatusRefresh(refreshVcsStatus, activeEnvironmentId, gitCwd);
+              }
+            }}
+          >
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <MenuTrigger
+                    render={
+                      <ThreadDetailsControl
+                        aria-label={gt("Git action options")}
+                        data-toolbar-control={toolbarControl}
+                        {...splitSecondaryProps}
+                      />
+                    }
+                    disabled={isGitActionRunning || !hasGitMenuContent}
+                  />
+                }
+              >
+                <ChevronDownIcon
+                  aria-hidden="true"
+                  className={isToolbar ? "size-4" : THREAD_DETAILS_PANEL_CHEVRON_CLASS}
+                />
+              </TooltipTrigger>
+              <TooltipPopup side="top">
+                <T>Git action options</T>
+              </TooltipPopup>
+            </Tooltip>
+            <MenuPopup align="end" anchor={panelAnchorRef} className="w-(--anchor-width)">
+              {gitItems}
+            </MenuPopup>
+          </Menu>
+        </>
       ) : null}
+    </SplitGroup>
+  );
+
+  return (
+    <>
+      {isToolbar ? (
+        <div className="flex shrink-0 items-center gap-1.5" data-chat-header-git-actions>
+          {showChanges && isRepo && !quietEmptyDraft ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <ThreadDetailsControl
+                    type="button"
+                    panel={false}
+                    variant="ghost"
+                    size="xs"
+                    data-header-ghost="true"
+                    disabled={!onOpenChanges}
+                    onClick={onOpenChanges}
+                  >
+                    <FileDiffIcon className="size-3.5" aria-hidden />
+                    <span className="sr-only @3xl/header-actions:not-sr-only @3xl/header-actions:ml-0.5">
+                      {changesButtonLabel}
+                    </span>
+                    <span className="flex items-baseline gap-1.5 font-mono tabular-nums">
+                      <span
+                        className={
+                          changesTotals.insertions
+                            ? "text-diff-addition-foreground"
+                            : "text-muted-foreground"
+                        }
+                      >
+                        +{formatDiffCount(changesTotals.insertions)}
+                      </span>
+                      <span
+                        className={
+                          changesTotals.deletions
+                            ? "text-diff-deletion-foreground"
+                            : "text-muted-foreground"
+                        }
+                      >
+                        -{formatDiffCount(changesTotals.deletions)}
+                      </span>
+                    </span>
+                  </ThreadDetailsControl>
+                }
+              />
+              {changesBreakdown && (changesTotals.insertions > 0 || changesTotals.deletions > 0) ? (
+                // The card's breakdown; Base UI fixes the popup width on open, so remeasure on change.
+                <TooltipPopup key={JSON.stringify(changesBreakdown)} side="bottom">
+                  <ChangeBreakdownGrid
+                    breakdown={changesBreakdown}
+                    total={{
+                      additions: changesTotals.insertions,
+                      deletions: changesTotals.deletions,
+                    }}
+                  />
+                </TooltipPopup>
+              ) : (
+                <TooltipPopup side="bottom">{gt("Open diff")}</TooltipPopup>
+              )}
+            </Tooltip>
+          ) : null}
+          {gitSplit}
+        </div>
+      ) : (
+        <>
+          {gitSplit}
+
+          {showChanges && isRepo && !quietEmptyDraft ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <ThreadDetailsControl
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    part="row"
+                    disabled={!onOpenChanges}
+                    onClick={onOpenChanges}
+                  />
+                }
+              >
+                <FileDiffIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
+                <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
+                  <span className="shrink-0">
+                    <T>Changes</T>
+                  </span>
+                  {changesBaseLabel ? (
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <span className="pointer-events-auto min-w-0 truncate font-normal text-muted-foreground" />
+                        }
+                      >
+                        {changesBaseLabel}
+                      </TooltipTrigger>
+                      <TooltipPopup side="top" className="max-w-96 break-words">
+                        {changesBaseLabel}
+                      </TooltipPopup>
+                    </Tooltip>
+                  ) : null}
+                  <span className="ml-auto flex shrink-0 items-baseline gap-2 ps-2 font-mono tabular-nums">
+                    <span
+                      className={
+                        changesTotals.insertions
+                          ? "text-diff-addition-foreground"
+                          : "text-muted-foreground"
+                      }
+                    >
+                      +{formatDiffCount(changesTotals.insertions)}
+                    </span>
+                    <span
+                      className={
+                        changesTotals.deletions
+                          ? "text-diff-deletion-foreground"
+                          : "text-muted-foreground"
+                      }
+                    >
+                      -{formatDiffCount(changesTotals.deletions)}
+                    </span>
+                  </span>
+                </span>
+              </TooltipTrigger>
+              {changesBreakdown && (changesTotals.insertions > 0 || changesTotals.deletions > 0) ? (
+                // Base UI fixes the popup width on open; remeasure when the breakdown changes.
+                <TooltipPopup key={JSON.stringify(changesBreakdown)} side="bottom">
+                  <ChangeBreakdownGrid
+                    breakdown={changesBreakdown}
+                    total={{
+                      additions: changesTotals.insertions,
+                      deletions: changesTotals.deletions,
+                    }}
+                  />
+                </TooltipPopup>
+              ) : null}
+            </Tooltip>
+          ) : null}
+        </>
+      )}
 
       <Dialog
         open={isCommitDialogOpen}

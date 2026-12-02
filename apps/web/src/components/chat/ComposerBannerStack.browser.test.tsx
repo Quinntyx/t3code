@@ -25,6 +25,41 @@ it("puts machine notices first, whatever order the notices arrive in", async () 
   expect(screen.container.textContent).toBe("OfflineBranch changed");
 });
 
+it("drops a removed notice at once, or after a theme's fade out", async () => {
+  await using screen = await render(
+    <ComposerBannerStack items={[notice("Offline", "environment"), notice("Branch changed")]} />,
+  );
+  await screen.rerender(<ComposerBannerStack items={[notice("Branch changed")]} />);
+  expect(screen.container.textContent).toBe("Branch changed");
+
+  const shown = screen.container.querySelector("[data-composer-banner-stack]");
+  await vi.waitFor(() => expect(shown?.getAnimations()).toEqual([]));
+  using themed = new DisposableStack();
+  const sheet = document.head.appendChild(document.createElement("style"));
+  themed.defer(() => sheet.remove());
+  sheet.textContent =
+    "[data-composer-banner-stack][data-ending-style] { opacity: 0; transition: opacity 200ms; }";
+  await screen.rerender(<ComposerBannerStack items={[]} />);
+  expect(shown?.hasAttribute("data-ending-style")).toBe(true);
+  expect(shown?.textContent).toBe("Branch changed");
+  await vi.waitFor(() => expect(screen.container.textContent).toBe(""));
+
+  // A theme change mid-fade cancels the transition; the notice still leaves.
+  await screen.rerender(<ComposerBannerStack items={[notice("Offline", "environment")]} />);
+  const cancelled = screen.container.querySelector("[data-composer-banner-stack]");
+  await vi.waitFor(() => expect(cancelled?.getAnimations()).toEqual([]));
+  sheet.textContent =
+    "[data-composer-banner-stack][data-ending-style] { opacity: 0; transition: opacity 1h; }";
+  const running = new Promise((resolve) =>
+    cancelled?.addEventListener("transitionrun", resolve, { once: true }),
+  );
+  await screen.rerender(<ComposerBannerStack items={[]} />);
+  expect(cancelled?.hasAttribute("data-ending-style")).toBe(true);
+  await running;
+  sheet.textContent = "";
+  await vi.waitFor(() => expect(screen.container.textContent).toBe(""));
+});
+
 it("leaves the next attachment its own top edge when there are no notices", async () => {
   await using screen = await render(
     <ComposerBanner.Column>

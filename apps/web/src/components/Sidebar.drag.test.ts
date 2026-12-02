@@ -10,6 +10,7 @@ import {
   resolveSidebarDropTarget,
   sidebarListItemId,
   sidebarMarkerId,
+  sidebarSectionDropId,
   type SidebarListItem,
   type SidebarListMarker,
   type SidebarSection,
@@ -116,6 +117,30 @@ describe("sidebar collision detection", () => {
       });
       expect(filtered[0]?.id).toBe(nearbyTarget);
       expect(detector(args).map((collision) => collision.id)).toEqual(["source"]);
+    },
+  );
+
+  it.each(["active", "settled"] as const)(
+    "selects the %s tab/button drop target when the pointer ends on it",
+    (section) => {
+      const args = collisionArgs();
+      const targetId = sidebarSectionDropId(section);
+      const target = {
+        ...args.droppableContainers[0]!,
+        id: targetId,
+        key: targetId,
+        rect: {
+          current: { top: 890, bottom: 920, left: 0, right: 260, width: 260, height: 30 },
+        },
+      };
+      const detector = createSidebarCollisionDetection(() => true);
+      expect(
+        detector({
+          ...args,
+          pointerCoordinates: { x: 150, y: 900 },
+          droppableContainers: [...args.droppableContainers, target],
+        })[0]?.id,
+      ).toBe(targetId);
     },
   );
 

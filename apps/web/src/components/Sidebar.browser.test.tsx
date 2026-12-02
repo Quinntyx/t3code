@@ -14,7 +14,7 @@ import {
 } from "@t3tools/contracts";
 import { isMacPlatform } from "@t3tools/shared/keybindings";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import { act, fakeTimers, render } from "../../test/render";
 import { openCommandPalette } from "../commandPaletteBus";
@@ -25,11 +25,13 @@ import { useNowMinute } from "../hooks/useNowMinute";
 import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSettings";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { useProjects, useServerConfigs, useQuietThreadShells } from "../state/entities";
+import { useConnectedEnvironmentIds } from "../state/environments";
 import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { readLocalApi } from "../localApi";
 import type { Project } from "../types";
+import type { ReactNode } from "react";
 import Sidebar from "./Sidebar";
 import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
 import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
@@ -45,6 +47,7 @@ vi.mock("../hooks/useNowMinute", { spy: true });
 vi.mock("../hooks/useThreadRouteTarget", { spy: true });
 vi.mock("./sidebar/SidebarThreadRow", { spy: true });
 vi.mock("../state/session", { spy: true });
+vi.mock("../state/environments", { spy: true });
 vi.mock("../state/use-orchestration-command", { spy: true });
 vi.mock("../localApi", { spy: true });
 vi.mock(import("../state/server"), async (original) => {
@@ -63,9 +66,36 @@ vi.mock("../commandPaletteBus", () => ({
   isCommandPaletteOpen: () => false,
 }));
 vi.mock("./sidebar/SidebarChrome", () => ({
-  SidebarChromeHeader: () => null,
-  SidebarChromeFooter: () => null,
+  SidebarChromeHeader: ({ actions }: { actions?: ReactNode }) => actions ?? null,
+  SidebarChromeFooter: ({ settled }: { settled?: ReactNode }) => settled ?? null,
 }));
+
+const layoutOverrides = vi.hoisted(() => ({
+  sidebarSearch: "row" as "row" | "hidden",
+  sidebarSections: "shelves" as "shelves" | "tabs",
+}));
+/**
+ * Sets the layout the mocked hook reports, back to stock on dispose with the remembered tab
+ * forgotten; each layout test calls it first.
+ */
+function setupLayout(layout: Partial<typeof layoutOverrides> = {}) {
+  layoutOverrides.sidebarSearch = layout.sidebarSearch ?? "row";
+  layoutOverrides.sidebarSections = layout.sidebarSections ?? "shelves";
+  return {
+    [Symbol.dispose]: () => {
+      layoutOverrides.sidebarSearch = "row";
+      layoutOverrides.sidebarSections = "shelves";
+      localStorage.removeItem("t3code:sidebar:tab");
+    },
+  };
+}
+vi.mock(import("../hooks/useTheme"), async (original) => {
+  const { DEFAULT_RESOLVED_THEME_LAYOUT } = await import("../themeEffects");
+  return {
+    ...(await original()),
+    useThemeLayout: () => ({ ...DEFAULT_RESOLVED_THEME_LAYOUT, ...layoutOverrides }),
+  };
+});
 
 function project(id: string): Project {
   return {
@@ -205,6 +235,68 @@ function threadShell(projectId: ProjectId, index: number): EnvironmentThreadShel
     title: `Thread ${index}`,
   });
 }
+
+async function renderTabsSidebar(
+  threads: (project: Project) => EnvironmentThreadShell[],
+  /** The open thread, revealed as if just navigated to. */
+  revealThreadId?: string,
+  /** A fixed sidebar height, for layout checks. */
+  height?: number,
+) {
+  const currentProject = project("active");
+  const threadRef = {
+    environmentId: currentProject.environmentId,
+    threadId: ThreadId.make(revealThreadId ?? "thread-0"),
+  };
+  const revealKey =
+    revealThreadId === undefined ? null : `${currentProject.environmentId}:${revealThreadId}`;
+  vi.mocked(useProjects).mockReturnValue([currentProject]);
+  vi.mocked(useQuietThreadShells).mockReturnValue(threads(currentProject));
+  vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef });
+  vi.mocked(useServerConfigs).mockReturnValue(
+    new Map([
+      [
+        currentProject.environmentId,
+        {
+          scratchWorkspaceRoot: null,
+          shellThreadFamilies: false,
+        } as unknown as EnvironmentServerConfig,
+      ],
+    ]),
+  );
+  vi.mocked(useHandleNewThread).mockReturnValue({
+    activeDraftThread: null,
+    activeThread: null,
+    defaultProjectRef: {
+      environmentId: currentProject.environmentId,
+      projectId: currentProject.id,
+    },
+    defaultProjectFallbackReady: true,
+    handleNewThread: vi.fn().mockResolvedValue(null),
+    routeDraftId: null,
+    routeThreadRef: threadRef,
+  });
+  vi.mocked(useOrchestrationCommand).mockReturnValue(
+    vi.fn().mockResolvedValue({ _tag: "Success" }),
+  );
+  vi.mocked(readEnvironmentScope).mockReturnValue(true);
+  vi.mocked(useEnvironmentScope).mockReturnValue(true);
+  vi.mocked(useConnectedEnvironmentIds).mockReturnValue([currentProject.environmentId]);
+  return render(
+    <SidebarProvider {...(height === undefined ? {} : { style: { height, minHeight: height } })}>
+      <Sidebar routeReveal={{ observedKey: null, pendingKey: revealKey }} />
+    </SidebarProvider>,
+  );
+}
+const settledThread = (currentProject: Project, index: number) =>
+  makeThreadFixture({
+    environmentId: currentProject.environmentId,
+    projectId: currentProject.id,
+    id: ThreadId.make(`settled-${index}`),
+    title: `Settled thread ${index}`,
+    settledOverride: "settled",
+    settledAt: "2026-01-01T00:00:00.000Z",
+  });
 
 describe("sidebar render isolation", () => {
   // regression: #33100 Cmd+J re-rendered every sidebar row, which took hundreds of ms with many threads
@@ -463,5 +555,313 @@ describe("sidebar settled pagination", () => {
     const loadedRows = screen.container.querySelectorAll("[data-thread-item]").length;
     await act(() => moreButton.click());
     expect(screen.container.querySelectorAll("[data-thread-item]")).toHaveLength(loadedRows);
+  });
+});
+
+describe("sidebar search layout", () => {
+  it("hides the search row and moves its buttons into the brand row only for the hidden variant", async () => {
+    using _layout = setupLayout();
+    const currentProject = project("active");
+    const threadRef = {
+      environmentId: currentProject.environmentId,
+      threadId: ThreadId.make("thread-0"),
+    };
+    vi.mocked(useProjects).mockReturnValue([currentProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([threadShell(currentProject.id, 0)]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef });
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: {
+        environmentId: currentProject.environmentId,
+        projectId: currentProject.id,
+      },
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: threadRef,
+    });
+    const tree = () => (
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>
+    );
+
+    layoutOverrides.sidebarSearch = "row";
+    await using rowScreen = await render(tree());
+    await expect
+      .element(rowScreen.getByRole("combobox", { name: "Search threads" }))
+      .toBeInTheDocument();
+    await expect
+      .element(rowScreen.getByRole("button", { name: "New thread", exact: true }))
+      .toBeInTheDocument();
+
+    await userEvent.fill(rowScreen.getByRole("combobox", { name: "Search threads" }), "no match");
+    await expect.element(rowScreen.getByText("Thread 0")).not.toBeInTheDocument();
+
+    // Hiding the row takes its query with it: nothing could show or clear it.
+    layoutOverrides.sidebarSearch = "hidden";
+    await rowScreen.rerender(tree());
+    expect(
+      rowScreen.container.querySelector('[role="combobox"][aria-label="Search threads"]'),
+    ).toBeNull();
+    await expect.element(rowScreen.getByText("Thread 0")).toBeInTheDocument();
+    await expect
+      .element(rowScreen.getByRole("button", { name: "New thread", exact: true }))
+      .toBeInTheDocument();
+    await expect
+      .element(rowScreen.getByRole("combobox", { name: "Projects", exact: true }))
+      .toBeInTheDocument();
+  });
+});
+
+describe("sidebar sections layout", () => {
+  it("shows shelves by default and switchable tabs when the layout is tabs", async () => {
+    using _layout = setupLayout();
+    const currentProject = project("active");
+    const settled = makeThreadFixture({
+      environmentId: currentProject.environmentId,
+      projectId: currentProject.id,
+      id: ThreadId.make("settled-0"),
+      title: "Settled 0",
+      settledOverride: "settled",
+      settledAt: "2026-01-01T00:00:00.000Z",
+    });
+    const threadRef = {
+      environmentId: currentProject.environmentId,
+      threadId: ThreadId.make("thread-0"),
+    };
+    vi.mocked(useProjects).mockReturnValue([currentProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([settled]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef });
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [
+          currentProject.environmentId,
+          {
+            scratchWorkspaceRoot: null,
+            shellThreadFamilies: false,
+          } as unknown as EnvironmentServerConfig,
+        ],
+      ]),
+    );
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: {
+        environmentId: currentProject.environmentId,
+        projectId: currentProject.id,
+      },
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: threadRef,
+    });
+    const tree = () => (
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>
+    );
+
+    layoutOverrides.sidebarSections = "shelves";
+    await using shelvesScreen = await render(tree());
+    expect(
+      shelvesScreen.container.querySelector('[data-testid="sidebar-settled-shelf-toggle"]'),
+    ).not.toBeNull();
+    expect(shelvesScreen.container.querySelector('[role="tablist"]')).toBeNull();
+
+    layoutOverrides.sidebarSections = "tabs";
+    await using tabsScreen = await render(tree());
+    expect(
+      tabsScreen.container.querySelector('[data-testid="sidebar-settled-shelf-toggle"]'),
+    ).toBeNull();
+    await expect
+      .element(tabsScreen.getByRole("tablist", { name: "Thread lists" }))
+      .toBeInTheDocument();
+    const workingTab = tabsScreen.getByRole("tab", { name: /Working/ });
+    await expect.element(workingTab).toHaveAttribute("aria-selected", "false");
+    await userEvent.click(workingTab);
+    await expect.element(workingTab).toHaveAttribute("aria-selected", "true");
+    expect(tabsScreen.container.querySelector('[data-sidebar-column="working"]')).not.toBeNull();
+    await userEvent.keyboard("{ArrowRight}");
+    await expect
+      .element(tabsScreen.getByRole("tab", { name: /Snoozed/ }))
+      .toHaveAttribute("aria-selected", "true");
+  });
+});
+
+describe("sidebar tabs", () => {
+  it("brings the open thread's tab forward when it is revealed", async () => {
+    using _layout = setupLayout({ sidebarSections: "tabs" });
+    await using screen = await renderTabsSidebar(
+      (currentProject) => [
+        makeThreadFixture({
+          environmentId: currentProject.environmentId,
+          projectId: currentProject.id,
+          id: ThreadId.make("snoozed-0"),
+          title: "Snoozed thread 0",
+          snoozedAt: "2026-01-01T00:00:00.000Z",
+          snoozedUntil: "2099-01-01T00:00:00.000Z",
+        }),
+      ],
+      "snoozed-0",
+    );
+    await expect
+      .element(screen.getByRole("tab", { name: /Snoozed/ }))
+      .toHaveAttribute("aria-selected", "true");
+  });
+
+  it("has no Working tab when the Working shelf is off", async () => {
+    using _layout = setupLayout({ sidebarSections: "tabs" });
+    const previousSettings = getClientSettings();
+    using _settings = { [Symbol.dispose]: () => __setClientSettingsForTests(previousSettings) };
+    __setClientSettingsForTests({ ...previousSettings, sidebarWorkingShelfEnabled: false });
+    await using screen = await renderTabsSidebar((currentProject) => [
+      settledThread(currentProject, 0),
+    ]);
+    await expect.element(screen.getByRole("tab", { name: /Snoozed/ })).toBeInTheDocument();
+    expect(
+      screen
+        .getByRole("tab")
+        .elements()
+        .map((tab) => tab.textContent),
+    ).toEqual(["Idle", "Snoozed0"]);
+  });
+
+  it("keeps the selected tab's column in view when the Working tab comes and goes", async () => {
+    using _layout = setupLayout({ sidebarSections: "tabs" });
+    using stack = new DisposableStack();
+    const style = document.head.appendChild(document.createElement("style"));
+    style.textContent = appCss;
+    stack.defer(() => style.remove());
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    await using screen = await renderTabsSidebar((currentProject) => [
+      settledThread(currentProject, 0),
+    ]);
+    await userEvent.click(screen.getByRole("tab", { name: /Snoozed/ }));
+    const inView = () => {
+      const column = screen.container.querySelector('[data-sidebar-column="snoozed"]')!;
+      const region = column.parentElement!.parentElement!;
+      return Math.round(column.getBoundingClientRect().left - region.getBoundingClientRect().left);
+    };
+    await vi.waitFor(() => expect(inView()).toBe(0));
+    for (const enabled of [false, true]) {
+      __setClientSettingsForTests({ ...previousSettings, sidebarWorkingShelfEnabled: enabled });
+      // The test setter does not notify subscribers, so render again to read it.
+      await screen.rerender(
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>,
+      );
+      await vi.waitFor(() =>
+        expect(screen.getByRole("tab").elements()).toHaveLength(enabled ? 3 : 2),
+      );
+      await expect
+        .element(screen.getByRole("tab", { name: /Snoozed/ }))
+        .toHaveAttribute("aria-selected", "true");
+      await vi.waitFor(() => expect(inView()).toBe(0));
+    }
+  });
+
+  it("scrolls each tab column on its own", async () => {
+    using _layout = setupLayout({ sidebarSections: "tabs" });
+    using stack = new DisposableStack();
+    const style = document.head.appendChild(document.createElement("style"));
+    style.textContent = appCss;
+    stack.defer(() => style.remove());
+    await using screen = await renderTabsSidebar(
+      (currentProject) =>
+        Array.from({ length: 40 }, (_, index) => threadShell(currentProject.id, index)),
+      undefined,
+      400,
+    );
+    await expect.element(screen.getByText("Thread 0", { exact: true })).toBeVisible();
+    const column = screen.container.querySelector<HTMLElement>('[data-sidebar-column="idle"]')!;
+    const viewport = column.closest<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+    // The column overflows and scrolls; the sidebar's own viewport has nothing to scroll.
+    expect(column.scrollHeight).toBeGreaterThan(column.clientHeight);
+    expect(viewport.scrollHeight).toBe(viewport.clientHeight);
+  });
+
+  it("leaves the tabs to the user while a settled thread is open", async () => {
+    using _layout = setupLayout({ sidebarSections: "tabs" });
+    await using screen = await renderTabsSidebar(
+      (currentProject) => [settledThread(currentProject, 0)],
+      "settled-0",
+    );
+    const working = screen.getByRole("tab", { name: /Working/ });
+    await userEvent.click(working);
+    await expect.element(working).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("lists settled threads with un-settle and view actions when sections are tabs", async () => {
+    using _layout = setupLayout({ sidebarSections: "tabs" });
+    // Left open in the shelves layout; tabs page settled threads only in the popover.
+    localStorage.setItem("t3code:sidebar:settled-expanded", "true");
+    using _shelf = {
+      [Symbol.dispose]: () => localStorage.removeItem("t3code:sidebar:settled-expanded"),
+    };
+    await using screen = await renderTabsSidebar((currentProject) =>
+      Array.from({ length: 12 }, (_, index) => settledThread(currentProject, index)),
+    );
+    const button = screen.getByRole("button", { name: "Recently settled" });
+    await expect.element(button).toBeInTheDocument();
+    await userEvent.click(button);
+    await expect.element(page.getByText("Settled thread 0", { exact: true })).toBeInTheDocument();
+    await expect
+      .element(page.getByRole("button", { name: /^Un-settle Settled thread 0,/ }))
+      .toBeInTheDocument();
+    await expect
+      .element(page.getByRole("button", { name: /Open Settled thread 0 without un-settling/ }))
+      .toBeInTheDocument();
+    // The popover pages like the Settled shelf: its first page, then the rest.
+    await expect.element(page.getByRole("button", { name: /^Un-settle / }).nth(9)).toBeVisible();
+    expect(page.getByRole("button", { name: /^Un-settle / }).elements()).toHaveLength(10);
+    expect(screen.container.querySelector('[data-sidebar-row="settled:more"]')).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Show 2 more" }));
+    await expect.element(page.getByRole("button", { name: /^Un-settle / }).nth(11)).toBeVisible();
+  });
+
+  it("takes an Idle row dragged onto the Recently settled button", async () => {
+    using _layout = setupLayout({ sidebarSections: "tabs" });
+    await using screen = await renderTabsSidebar((currentProject) => [
+      settledThread(currentProject, 0),
+      makeThreadFixture({
+        environmentId: currentProject.environmentId,
+        projectId: currentProject.id,
+        id: ThreadId.make("idle-0"),
+        title: "Idle thread 0",
+      }),
+    ]);
+    const row = screen.getByText("Idle thread 0");
+    const button = screen.getByRole("button", { name: "Recently settled" });
+    await expect.element(row).toBeVisible();
+    await expect.element(button).toBeVisible();
+    const from = row.element().getBoundingClientRect();
+    const to = button.element().getBoundingClientRect();
+    const pointer = (type: string, x: number, y: number) =>
+      new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 1,
+        isPrimary: true,
+        button: 0,
+        buttons: 1,
+        clientX: x,
+        clientY: y,
+      });
+    using _release = {
+      [Symbol.dispose]: () =>
+        document.dispatchEvent(new KeyboardEvent("keydown", { code: "Escape", bubbles: true })),
+    };
+    await act(() => {
+      row.element().dispatchEvent(pointer("pointerdown", from.x + 10, from.y + 5));
+      document.dispatchEvent(pointer("pointermove", from.x + 10, from.y + 30));
+    });
+    await act(() =>
+      document.dispatchEvent(pointer("pointermove", to.x + to.width / 2, to.y + to.height / 2)),
+    );
+    await expect.element(button).toHaveAttribute("data-drop-target", "");
   });
 });

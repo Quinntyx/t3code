@@ -21,6 +21,24 @@ Style with Tailwind classes in the component that renders the element.
   runtime are fine.
 - Theme-only rules use `@variant dark` and `@variant light`, not `.dark` selectors.
 
+## Theme layout variants
+
+A theme's `layout` block picks an arrangement per region (`THEME_LAYOUT_OPTIONS` in
+[`server.ts`](../../packages/contracts/src/server.ts)). Most users never select a variant, so the
+stock arrangement must not change when one is added.
+
+- Read the region with `useThemeLayout()` in the component that owns it and branch there. Where a
+  variant only changes how a shared leaf presents, give the leaf a new prop value or display mode
+  instead of a second copy. Either way the stock arm keeps its structure, classes, defaults and
+  stored state; it gains at most the `data-` hooks below.
+- Variant UI lives in its own files beside the stock component and reuses the stock leaves
+  through props.
+- A new region lists its stock arrangement first and gets a line in `THEME_LAYOUT_GUIDE`
+  ([`themeCss.ts`](../../packages/shared/src/themeCss.ts)), which agents read before restyling.
+- Theme CSS reaches stock elements only through the selectors in `THEME_CSS_HOOKS`, and
+  `themeCssHooks.test.ts` fails when one leaves the source. Restyle a stock element in a theme by
+  adding a hook, not a variant.
+
 ## Composition
 
 The composer banners are the reference.

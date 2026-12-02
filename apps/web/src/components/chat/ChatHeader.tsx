@@ -1,6 +1,7 @@
 import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
+  type ProjectScript,
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -43,7 +44,11 @@ import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { useClientSettings } from "../../hooks/useSettings";
+import { useThemeLayout } from "~/hooks/useTheme";
 import { GuestShareIndicator } from "./GuestShareControls";
+import { HeaderPullRequestChip, HeaderWorkspaceActions } from "./HeaderWorkspaceActions";
+import type { DraftId } from "../../composerDraftStore";
+import type { NewProjectScriptInput, ProjectScriptActionResult } from "../ProjectScriptsControl";
 
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
@@ -56,9 +61,23 @@ interface ChatHeaderProps {
   parentThreadLink: { threadId: ThreadId; title: string } | null;
   onOpenThread: (threadId: ThreadId) => void;
   rightPanelOpen: boolean;
+  /** Keeps room at the end for the titlebar's panel toggles; off once a theme moves them to a corner. */
+  reserveTrailingControls?: boolean;
   onNewThreadInProject: () => void;
   onOpenProjectSettings?: (() => void) | undefined;
   onFindInThread?: ((threadRef: ScopedThreadRef) => void) | undefined;
+  gitCwd: string | null;
+  activeProjectScripts: ReadonlyArray<ProjectScript> | undefined;
+  preferredScriptId: string | null;
+  draftId?: DraftId | undefined;
+  onOpenChanges: (() => void) | undefined;
+  onRunProjectScript: (script: ProjectScript) => void;
+  onAddProjectScript: (input: NewProjectScriptInput) => Promise<ProjectScriptActionResult>;
+  onUpdateProjectScript: (
+    scriptId: string,
+    input: NewProjectScriptInput,
+  ) => Promise<ProjectScriptActionResult>;
+  onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
 }
 
 function resolveRenameCommit(input: {
@@ -82,11 +101,22 @@ export const ChatHeader = memo(function ChatHeader({
   parentThreadLink,
   onOpenThread,
   rightPanelOpen,
+  reserveTrailingControls = true,
   onNewThreadInProject,
   onOpenProjectSettings,
   onFindInThread,
+  gitCwd,
+  activeProjectScripts,
+  preferredScriptId,
+  draftId,
+  onOpenChanges,
+  onRunProjectScript,
+  onAddProjectScript,
+  onUpdateProjectScript,
+  onDeleteProjectScript,
 }: ChatHeaderProps) {
   const gt = useGT();
+  const workspaceActionsLayout = useThemeLayout().workspaceActions;
   const activeProjectName = activeProject?.isScratch ? gt("No project") : activeProject?.title;
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
   const interfaceFont = useClientSettings((settings) => settings.fontFamilySans);
@@ -250,22 +280,26 @@ export const ChatHeader = memo(function ChatHeader({
       setRenaming(null);
     }
   };
+  const headerActions = workspaceActionsLayout === "header";
   return (
     <div
       ref={breadcrumbContainerRef}
       className={cn(
         "flex min-w-0 flex-1 items-center gap-2 sm:gap-3",
-        rightPanelOpen ? "pr-10" : "pr-24",
+        headerActions && "@container/header-actions",
+        reserveTrailingControls && (rightPanelOpen ? "pr-10" : "pr-24"),
       )}
       onContextMenu={handleHeaderContextMenu}
     >
       <WorkspaceBreadcrumb
         ariaLabel={gt("Thread breadcrumb")}
-        className="flex-1 overflow-clip [overflow-clip-margin:2px]"
+        className={cn(!headerActions && "flex-1", "overflow-clip [overflow-clip-margin:2px]")}
       >
         {activeProject ? (
           <>
-            <WorkspaceBreadcrumbItem className="shrink">
+            <WorkspaceBreadcrumbItem
+              className={headerActions ? "hidden shrink @2xl/header-actions:flex" : "shrink"}
+            >
               <Tooltip>
                 <TooltipTrigger
                   render={
@@ -273,6 +307,7 @@ export const ChatHeader = memo(function ChatHeader({
                       type="button"
                       aria-label={gt("New thread in {project}", { project: activeProjectName })}
                       onClick={onNewThreadInProject}
+                      data-chat-header-project-crumb=""
                       className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     />
                   }
@@ -292,7 +327,9 @@ export const ChatHeader = memo(function ChatHeader({
                 </TooltipPopup>
               </Tooltip>
             </WorkspaceBreadcrumbItem>
-            <WorkspaceBreadcrumbSeparator>
+            <WorkspaceBreadcrumbSeparator
+              {...(headerActions ? { className: "hidden @2xl/header-actions:flex" } : {})}
+            >
               <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
             </WorkspaceBreadcrumbSeparator>
           </>
@@ -415,7 +452,29 @@ export const ChatHeader = memo(function ChatHeader({
           ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
+      {headerActions && isServerThread && renamingTitle === null ? (
+        <HeaderPullRequestChip
+          environmentId={activeThreadEnvironmentId}
+          threadId={activeThreadId}
+        />
+      ) : null}
       {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}
+      {headerActions ? (
+        <HeaderWorkspaceActions
+          environmentId={activeThreadEnvironmentId}
+          threadRef={activeThreadRef}
+          project={activeProject}
+          gitCwd={gitCwd}
+          activeProjectScripts={activeProjectScripts}
+          preferredScriptId={preferredScriptId}
+          {...(draftId !== undefined ? { draftId } : {})}
+          onOpenChanges={onOpenChanges}
+          onRunProjectScript={onRunProjectScript}
+          onAddProjectScript={onAddProjectScript}
+          onUpdateProjectScript={onUpdateProjectScript}
+          onDeleteProjectScript={onDeleteProjectScript}
+        />
+      ) : null}
     </div>
   );
 });

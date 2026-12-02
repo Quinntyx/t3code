@@ -37,12 +37,14 @@ import {
 import { ThreadDetailsItemsMenuItems } from "./ThreadDetailsItemsMenu";
 import { resolveThreadDetailsVisibility, THREAD_DETAILS_ITEMS } from "./threadDetailsItems";
 import { useClientSettings } from "../../hooks/useSettings";
+import { useThemeLayout } from "~/hooks/useTheme";
 import { useProject, useServerConfigs } from "../../state/entities";
 import { filesystemEnvironment } from "../../state/filesystem";
 import { useEnvironmentQuery } from "../../state/query";
 import { ThreadDetailsThreadPrRows } from "./ThreadDetailsPrRows";
 import { cn } from "../../lib/utils";
-import { SlidersHorizontalIcon } from "lucide-react";
+import { SlidersHorizontalIcon, XIcon } from "lucide-react";
+import { Button } from "../ui/button";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import {
   THREAD_DETAILS_PANEL_ICON_CLASS,
@@ -94,15 +96,22 @@ interface ThreadDetailsPanelProps extends Pick<
   ) => Promise<ProjectScriptActionResult>;
   onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
   usage: ThreadDetailsUsageInput;
+  /** The composer's run-context chip shows the environment and branch, so the card leaves them out. */
+  runContextInChip?: boolean;
+  /** Given beside the watch rail, where the pinned card gets its own close button. */
+  onClose?: () => void;
 }
 
 export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const visible = useClientSettings(resolveThreadDetailsVisibility);
+  const workspaceActionsInHeader = useThemeLayout().workspaceActions === "header";
   const gt = useGT();
   const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null);
   const fileScripts = useT3ProjectFileScripts(
     props.environmentId,
-    props.activeProjectScripts && visible.scripts ? props.gitCwd : null,
+    props.activeProjectScripts && visible.scripts && !workspaceActionsInHeader
+      ? props.gitCwd
+      : null,
   );
   const activeThreadRef = { environmentId: props.environmentId, threadId: props.threadId };
   const project = useProject(scopeProjectRef(props.environmentId, props.projectId));
@@ -184,14 +193,23 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
       {(density) => {
         // Section flags follow the rows that will render, so no empty section steals the divider rule.
         const show = {
-          environment: density === "full" && visible.environment,
-          openIn: density !== "essential" && visible.openIn && props.showOpenInPicker,
-          scripts: visible.scripts && props.activeProjectScripts !== undefined,
-          branch: offersGit && folderIsRepo && visible.branch,
+          environment: density === "full" && visible.environment && !props.runContextInChip,
+          // With the header holding the actions, Open in editor moves to the chip when there is one.
+          openIn:
+            !(workspaceActionsInHeader && props.runContextInChip) &&
+            density !== "essential" &&
+            visible.openIn &&
+            props.showOpenInPicker,
+          scripts:
+            !workspaceActionsInHeader &&
+            visible.scripts &&
+            props.activeProjectScripts !== undefined,
+          branch: offersGit && folderIsRepo && visible.branch && !props.runContextInChip,
           // Without a branch selector, linked pull requests still need somewhere to show.
           pullRequests: !(offersGit && folderIsRepo) && visible.branch,
           // A plain folder that tracks repositories is not asked to become one itself.
           git:
+            !workspaceActionsInHeader &&
             offersGit &&
             props.activeProjectName !== undefined &&
             (folderIsRepo || (!tracksFolders && taskFolder === null)) &&
@@ -199,8 +217,15 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           // Also for a project that tracks nothing: a thread can change a submodule.
           repositories: offersGit && density !== "essential" && visible.gitActions,
         };
-        return (
+        const body = (
           <>
+            {props.onClose ? (
+              <div className="flex items-center ps-3 pt-1.5">
+                <span className="flex h-6 items-center text-xs font-medium text-muted-foreground">
+                  {gt("Details")}
+                </span>
+              </div>
+            ) : null}
             <div className="group/details-items">
               {show.environment || show.openIn || show.scripts ? (
                 <ThreadDetailsSection
@@ -373,6 +398,24 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
               </MenuPopup>
             </Menu>
           </>
+        );
+        // Close comes last in tab order, so opening the card focuses its first item instead.
+        return props.onClose ? (
+          <div className="relative">
+            {body}
+            <div className="absolute top-1.5 end-1.5">
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                aria-label={gt("Close details")}
+                onClick={props.onClose}
+              >
+                <XIcon aria-hidden />
+              </Button>
+            </div>
+          </div>
+        ) : (
+          body
         );
       }}
     </ThreadDetailsCard>

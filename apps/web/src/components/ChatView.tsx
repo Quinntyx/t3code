@@ -28,6 +28,7 @@ import {
 import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
 import { ScrollToEndButton, WorkspaceFileDropOverlay } from "./chat/TimelineOverlays";
 import { usePasteToFocusComposer } from "./chat/usePasteToFocusComposer";
+import { resolveThreadDetailsVisibility } from "./chat/threadDetailsItems";
 import { useFocusComposerOnThreadOpen } from "./chat/useFocusComposerOnThreadOpen";
 import { configuredHostedAppUrl } from "../hostedPairing";
 import {
@@ -196,7 +197,7 @@ import { type LegendListRef } from "@legendapp/list/react";
 import { useWorkspaceRevision } from "../hooks/useWorkspaceRevision";
 import { DEFAULT_INTERACTION_MODE, type ChatMessage } from "../types";
 import { buildThreadRouteParams } from "../threadRoutes";
-import { useTheme, useThemeEffects } from "../hooks/useTheme";
+import { useTheme, useThemeEffects, useThemeLayout } from "../hooks/useTheme";
 import { useAmbientShimmerProminence } from "~/ambient-shimmer/prominence";
 import { copyThreadReference } from "../lib/copyThreadReference";
 import { subscribeSnapShotComposerFocus } from "../lib/desktopSnapShot";
@@ -354,6 +355,12 @@ import {
 } from "./chat/PanelLayoutControls";
 import type { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
 import { ThreadDetailsPanel } from "./chat/ThreadDetailsPanel";
+import { ThreadDetailsRail } from "./chat/ThreadDetailsRail";
+import { THREAD_DETAILS_RAIL_INSET } from "./chat/threadDetailsCardLayout";
+import {
+  selectThreadDetailsRailPinned,
+  useThreadDetailsRailPinStore,
+} from "./chat/threadDetailsRailStore";
 import { NoActiveThreadState } from "./NoActiveThreadState";
 import {
   resolveEffectiveEnvMode,
@@ -1221,9 +1228,15 @@ export default function ChatView(props: ChatViewProps) {
     !embedded && canMaximizeRightPanel && rightPanelState.maximized === true;
   const inlineRightPanelOwnsTitleBar = rightPanelOpen && !shouldUsePlanSidebarSheet;
   const floatingPanels = useThemeEffects().floatingPanels.enabled;
+  const {
+    panelControls: panelControlsLayout,
+    runContext: runContextLayout,
+    threadDetails: threadDetailsLayout,
+  } = useThemeLayout();
+  const cornerPanelControls = floatingPanels || panelControlsLayout === "corner";
   const floatingPanelControls =
-    floatingPanels && !embedded && !prefersPlanSidebarSheet && !isMobileViewport;
-  const floatingSidebarBubble = floatingPanels && !embedded && !isSidebarSheetViewport;
+    cornerPanelControls && !embedded && !prefersPlanSidebarSheet && !isMobileViewport;
+  const floatingSidebarBubble = cornerPanelControls && !embedded && !isSidebarSheetViewport;
   const chatCanvasClassName =
     embedded && floatingPanels ? "bg-transparent" : "bg-background ambient-shimmer:bg-transparent";
   const [threadPanelPopoverHandle] = useState(PopoverCreateHandle);
@@ -1882,6 +1895,10 @@ export default function ChatView(props: ChatViewProps) {
     hostEnvironmentId,
     remoteOpenMode: remoteOpenState.mode,
   });
+  // The details card's "Open in editor" item also governs the chip's copy of it.
+  const openInItemVisible = useClientSettings(
+    (settings) => resolveThreadDetailsVisibility(settings).openIn,
+  );
   useOpenFavoriteEditorShortcut({
     enabled: showOpenInPicker && !backgroundThread,
     environmentId: openInEnvironmentId,
@@ -1992,6 +2009,15 @@ export default function ChatView(props: ChatViewProps) {
       isGitRepo,
       showEnvironmentIndicator: showComposerEnvironmentIndicator,
     });
+  // The chip replaces the strip once a git thread's workspace is locked, except where no row renders.
+  const showRunContextChip =
+    runContextLayout === "chip" &&
+    composerMounted &&
+    isServerThread &&
+    envLocked &&
+    isGitRepo &&
+    !isMobileViewport;
+  const showEffectiveComposerContextStrip = showComposerContextStrip && !showRunContextChip;
   const terminalShortcutLabelOptions = {
     context: {
       terminalFocus: true,
@@ -2166,9 +2192,22 @@ export default function ChatView(props: ChatViewProps) {
       ? activePreviewMiniPlayer
       : null;
   const canvasPreview = useThreadPreviewCanvasSource(activeThreadRef, shownPreviewMiniPlayer);
-  const threadPanelInlineOpen = useRightPanelStore((state) =>
+  // Under the rail layout the card opens only when pinned, drafts included; the rail itself
+  // needs a server thread to report on.
+  const threadDetailsPinOnly = threadDetailsLayout === "rail" && !embedded;
+  const threadDetailsRailVisible =
+    threadDetailsPinOnly && isServerThread && activeThreadRef !== null;
+  const stockThreadPanelInlineOpen = useRightPanelStore((state) =>
     selectThreadPanelOpen(state.threadPanelVisibilityByThreadKey, activeThreadRef, "inline"),
   );
+  // Beside the rail the card opens only while pinned, and the pin is the rail's own.
+  const threadDetailsRailPinned = useThreadDetailsRailPinStore((state) =>
+    selectThreadDetailsRailPinned(state.pinnedByThreadKey, activeThreadRef),
+  );
+  const threadPanelInlineOpen = threadDetailsPinOnly
+    ? threadDetailsRailPinned
+    : stockThreadPanelInlineOpen;
+  const threadDetailsRailInset = threadDetailsRailVisible ? THREAD_DETAILS_RAIL_INSET : 0;
   // Selects only the mode, so canvas resizes rerender the chat view only when the
   // card switches presentation.
   const threadPanelPresentation = useStore(
@@ -2180,15 +2219,20 @@ export default function ChatView(props: ChatViewProps) {
         threadRef: activeThreadRef,
         preview: canvasPreview,
         detailsCardInlineOpen: threadPanelInlineOpen,
+        railWidth: threadDetailsRailInset,
       }).detailsCardMode,
   );
-  const threadPanelOpen = useRightPanelStore((state) =>
+  const stockThreadPanelOpen = useRightPanelStore((state) =>
     selectThreadPanelOpen(
       state.threadPanelVisibilityByThreadKey,
       activeThreadRef,
       threadPanelPresentation,
     ),
   );
+  const threadPanelOpen =
+    threadDetailsPinOnly && threadPanelPresentation === "inline"
+      ? threadDetailsRailPinned
+      : stockThreadPanelOpen;
   const supportsThreadPullRequests = serverConfig !== null;
   const visiblePullRequests = visibleThreadPullRequests(
     (activeThreadShell ?? activeThread)?.pullRequests ?? [],
@@ -2640,6 +2684,7 @@ export default function ChatView(props: ChatViewProps) {
     deviceStateLoaded,
     pullRequestPanelTarget,
     threadPanelPresentation,
+    threadDetailsRail: threadDetailsPinOnly,
     isServerThread,
     embedded,
     diffAvailable,
@@ -4009,7 +4054,8 @@ export default function ChatView(props: ChatViewProps) {
                       "wco:pr-(--workspace-native-controls-inset)",
                   )
                 : "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center pl-(--workspace-gutter-start) pr-(--workspace-gutter-end)",
-              floatingPanelControls &&
+              floatingPanels &&
+                floatingPanelControls &&
                 threadPanelOpen &&
                 threadPanelPresentation === "inline" &&
                 "pr-(--floating-details-clearance) sm:pr-(--floating-details-clearance)",
@@ -4028,23 +4074,41 @@ export default function ChatView(props: ChatViewProps) {
             {!floatingPanelControls && inlineRightPanelOwnsTitleBar
               ? threadPanelHeaderControl
               : null}
-            <ChatHeader
-              activeThreadEnvironmentId={activeThread.environmentId}
-              activeThreadId={activeThread.id}
-              isServerThread={isServerThread}
-              activeThreadTitle={activeThread.title}
-              activeThreadLinkOrigin={activeThreadShell?.linkOrigin?.label ?? null}
-              activeProject={activeProject ?? null}
-              scratchMode={isDraftScratchMode}
-              parentThreadLink={headerParentThreadLink}
-              onOpenThread={onOpenRelatedThreadStable}
-              rightPanelOpen={inlineRightPanelOwnsTitleBar}
-              onNewThreadInProject={handleNewThreadInActiveProjectStable}
-              {...(activeDraftLogicalProjectKey
-                ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
-                : {})}
-              {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
-            />
+            <WorkspaceMutationIdContext value={workspaceMutationId}>
+              <ChatHeader
+                activeThreadEnvironmentId={activeThread.environmentId}
+                activeThreadId={activeThread.id}
+                isServerThread={isServerThread}
+                activeThreadTitle={activeThread.title}
+                activeThreadLinkOrigin={activeThreadShell?.linkOrigin?.label ?? null}
+                activeProject={activeProject ?? null}
+                scratchMode={isDraftScratchMode}
+                parentThreadLink={headerParentThreadLink}
+                onOpenThread={onOpenRelatedThreadStable}
+                rightPanelOpen={inlineRightPanelOwnsTitleBar}
+                reserveTrailingControls={
+                  !(panelControlsLayout === "corner" && floatingPanelControls)
+                }
+                onNewThreadInProject={handleNewThreadInActiveProjectStable}
+                {...(activeDraftLogicalProjectKey
+                  ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
+                  : {})}
+                {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
+                gitCwd={gitCwd}
+                activeProjectScripts={activeProject ? activeProjectScripts : undefined}
+                preferredScriptId={
+                  activeProject ? (lastInvokedScriptByProjectId[activeProject.id] ?? null) : null
+                }
+                {...(draftId ? { draftId } : {})}
+                onOpenChanges={
+                  isServerThread && isGitRepo ? openChangesFromThreadPanelStable : undefined
+                }
+                onRunProjectScript={runProjectScriptStable}
+                onAddProjectScript={saveProjectScriptStable}
+                onUpdateProjectScript={updateProjectScriptStable}
+                onDeleteProjectScript={deleteProjectScriptStable}
+              />
+            </WorkspaceMutationIdContext>
           </header>
         )}
 
@@ -4060,6 +4124,8 @@ export default function ChatView(props: ChatViewProps) {
             threadRef={activeThreadRef}
             preview={canvasPreview}
             detailsCardTopInset={isThreadFindActive ? THREAD_FIND_BAR_RESERVED_HEIGHT : 0}
+            railWidth={threadDetailsRailInset}
+            detailsCardPinOnly={threadDetailsPinOnly}
             composerOverlayElement={composerHeroLayout ? null : composerOverlayElement}
             data-chat-workspace-drop-target="true"
             onDragEnter={workspaceFileDropHandlers.onDragEnter}
@@ -4284,7 +4350,7 @@ export default function ChatView(props: ChatViewProps) {
                   >
                     <ChildThreadApprovals threadRef={activeThreadRef} />
                     <div className="relative">
-                      <ComposerSurface.Shell contextRow={showComposerContextStrip}>
+                      <ComposerSurface.Shell contextRow={showEffectiveComposerContextStrip}>
                         <ComposerSurface.Host
                           inert={queuedRunEdit.isSaving}
                           aria-busy={queuedRunEdit.isSaving}
@@ -4415,6 +4481,7 @@ export default function ChatView(props: ChatViewProps) {
                                 projectName={activeProject?.title}
                                 compactThreadUnavailable={compactThreadUnavailable}
                                 compactDisabled={compactDisabled}
+                                contextWindow={activeContextWindow}
                                 resolvedTheme={resolvedTheme}
                                 settings={settings}
                                 keybindings={keybindings}
@@ -4431,8 +4498,47 @@ export default function ChatView(props: ChatViewProps) {
                                   (activeThreadShell ?? activeThread)?.pullRequests
                                 }
                                 onComposerOverlayHeightChange={publishComposerOverlayHeightStable}
+                                runContextChip={
+                                  showRunContextChip ? (
+                                    <BranchToolbar
+                                      layout="chip"
+                                      showWorkspaceOpenIn={showOpenInPicker && openInItemVisible}
+                                      forceNewWorktree={multipleModelSelections !== null}
+                                      ref={branchToolbarRef}
+                                      environmentId={activeThread.environmentId}
+                                      threadId={activeThread.id}
+                                      projectId={activeThread.projectId}
+                                      worktreePath={activeThread.worktreePath}
+                                      isServerThread={isServerThread}
+                                      showGitControls={isGitRepo}
+                                      onEnvModeChange={onEnvModeChangeStable}
+                                      startFromOrigin={startFromOrigin}
+                                      onStartFromOriginChange={onStartFromOriginChange}
+                                      envMode={envMode}
+                                      {...(canOverrideServerThreadEnvMode
+                                        ? {
+                                            activeThreadBranchOverride: activeThreadBranch,
+                                            onActiveThreadBranchOverrideChange:
+                                              setPendingServerThreadBranch,
+                                          }
+                                        : {})}
+                                      envLocked={envLocked}
+                                      onComposerFocusRequest={scheduleComposerFocusStable}
+                                      {...(canCheckoutPullRequestIntoThread
+                                        ? {
+                                            onCheckoutPullRequestRequest:
+                                              openPullRequestDialogStable,
+                                          }
+                                        : {})}
+                                      {...(canChangeEnvironment
+                                        ? { onEnvironmentChange: onEnvironmentChangeStable }
+                                        : {})}
+                                      availableEnvironments={logicalProjectEnvironments}
+                                    />
+                                  ) : undefined
+                                }
                                 permissionsShownInStrip={
-                                  showComposerContextStrip && !isServerThread
+                                  showEffectiveComposerContextStrip && !isServerThread
                                 }
                                 promptRef={promptRef}
                                 composerImagesRef={composerImagesRef}
@@ -4517,7 +4623,7 @@ export default function ChatView(props: ChatViewProps) {
                             data-terminal-open={terminalUiState.terminalOpen ? "true" : undefined}
                             className="relative z-0"
                           >
-                            {showComposerContextStrip && (
+                            {showEffectiveComposerContextStrip && (
                               <div className="pointer-events-auto">
                                 <BranchToolbar
                                   forceNewWorktree={multipleModelSelections !== null}
@@ -4619,6 +4725,14 @@ export default function ChatView(props: ChatViewProps) {
                   onConfirm={handleSwitchCheckoutToThreadStable}
                 />
 
+                {threadDetailsRailVisible ? (
+                  <ThreadDetailsRail
+                    threadRef={activeThreadRef}
+                    onOpenThread={onOpenRelatedThreadStable}
+                    peekEnabled={!threadPanelOpen}
+                  />
+                ) : null}
+
                 <ThreadDetailsPanel
                   anchor={threadPanelPopoverAnchorRef}
                   handle={threadPanelPopoverHandle}
@@ -4664,6 +4778,8 @@ export default function ChatView(props: ChatViewProps) {
                     : {})}
                   onEnvModeChange={onEnvModeChangeStable}
                   envMode={envMode}
+                  runContextInChip={showRunContextChip}
+                  {...(threadDetailsPinOnly ? { onClose: toggleThreadPanelStable } : {})}
                   {...(canOverrideServerThreadEnvMode
                     ? {
                         activeThreadBranchOverride: activeThreadBranch,

@@ -20,6 +20,8 @@ import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { observeResize } from "~/lib/observeResize";
+import { useThemeLayout } from "~/hooks/useTheme";
+import { ChangedFilesOpenIn } from "./ChangedFilesOpenIn";
 import { repositoryFilePath } from "@t3tools/client-runtime/state/thread-repositories";
 
 const EMPTY_DIRECTORY_OVERRIDES: Record<string, boolean> = {};
@@ -82,6 +84,7 @@ export const ChangedFilesCard = memo(function ChangedFilesCard(props: {
   } = props;
   const gt = useGT();
   const syncTimelineLayout = useSyncLayout();
+  const headerActions = useThemeLayout().workspaceActions === "header";
   const listedFiles = groups ? groups.flatMap((group) => group.files) : files;
   const hiddenFileCount = totals.count - listedFiles.length;
   const hasDirectories = listedFiles.some((file) => /[/\\]/.test(file.path));
@@ -100,7 +103,10 @@ export const ChangedFilesCard = memo(function ChangedFilesCard(props: {
         data-changed-files-header=""
         className="sticky top-2 z-10 flex items-center justify-between gap-2 rounded-t-glass bg-(color:--changed-files-fill) px-3 py-2 backdrop-blur-md dark:bg-transparent"
       >
-        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs font-medium text-foreground">
+        <div
+          data-changed-files-summary=""
+          className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs font-medium text-foreground"
+        >
           <span>
             {gt(
               "{count, plural, one {{formattedCount} changed file} other {{formattedCount} changed files}}",
@@ -128,6 +134,7 @@ export const ChangedFilesCard = memo(function ChangedFilesCard(props: {
                     aria-label={
                       allDirectoriesExpanded ? gt("Collapse all folders") : gt("Expand all folders")
                     }
+                    data-changed-files-folder-toggle=""
                     data-scroll-anchor-ignore
                     onClick={() => {
                       onToggleAllDirectories();
@@ -147,6 +154,7 @@ export const ChangedFilesCard = memo(function ChangedFilesCard(props: {
               </TooltipPopup>
             </Tooltip>
           )}
+          {headerActions ? <ChangedFilesOpenIn /> : null}
           <Tooltip>
             <TooltipTrigger
               render={
@@ -155,6 +163,7 @@ export const ChangedFilesCard = memo(function ChangedFilesCard(props: {
                   size="xs"
                   variant="ghost-muted"
                   aria-label={gt("Open diff")}
+                  data-changed-files-open-diff=""
                   onClick={() => onOpenTurnDiff(runId, firstFilePath)}
                 />
               }
@@ -488,6 +497,7 @@ function ChangedFilesRows({
   return (
     <div
       ref={containerRef}
+      data-changed-files-rows=""
       className="relative"
       style={virtualized ? { height: rows.length * range.rowHeight } : undefined}
       onFocusCapture={(event) => {

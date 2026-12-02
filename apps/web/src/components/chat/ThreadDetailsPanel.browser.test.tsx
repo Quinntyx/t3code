@@ -86,6 +86,7 @@ import { useRightPanelStore } from "../../rightPanelStore";
 import { PopoverCreateHandle } from "../ui/popover";
 import { ChatCanvasContext } from "./ChatCanvasContext";
 import { resolveChatCanvasLayout } from "./chatCanvasLayout";
+import { HeaderWorkspaceActions } from "./HeaderWorkspaceActions";
 import { ThreadDetailsPanel } from "./ThreadDetailsPanel";
 
 const threadRef: ScopedThreadRef = {
@@ -214,4 +215,35 @@ it("offers no Initialize Git before the server config says where No project live
   await expect
     .element(page.getByRole("button", { name: "Initialize Git" }))
     .not.toBeInTheDocument();
+});
+
+it.each([
+  { name: "a plain folder", workspaceRoot: "/work/plain", folder: "/work/plain", offered: true },
+  {
+    name: "a No project thread",
+    workspaceRoot: SCRATCH_ROOT,
+    folder: `${SCRATCH_ROOT}/thread`,
+    offered: false,
+  },
+])("offers Initialize Git in the header for $name: $offered", async (scenario) => {
+  using _fixture = setup(scenario);
+  const scriptResult = async () => ({ ok: true }) as never;
+  await using _screen = await render(
+    <HeaderWorkspaceActions
+      environmentId={threadRef.environmentId}
+      threadRef={threadRef}
+      project={{ workspaceRoot: scenario.workspaceRoot } as never}
+      gitCwd={state.folder}
+      activeProjectScripts={undefined}
+      preferredScriptId={null}
+      onOpenChanges={undefined}
+      onRunProjectScript={() => {}}
+      onAddProjectScript={scriptResult}
+      onUpdateProjectScript={scriptResult}
+      onDeleteProjectScript={scriptResult}
+    />,
+  );
+  const button = page.getByRole("button", { name: "Initialize Git" });
+  if (scenario.offered) await expect.element(button).toBeVisible();
+  else await expect.element(button).not.toBeInTheDocument();
 });

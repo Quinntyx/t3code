@@ -3,7 +3,7 @@ import type { DesktopBridge } from "@t3tools/contracts";
 import { safeErrorLogAttributes } from "@t3tools/client-runtime/errors";
 import * as Schema from "effect/Schema";
 import { useSyncExternalStore } from "react";
-import type { ThemeSettingsSchema } from "@t3tools/contracts";
+import { THEME_LAYOUT_KEYS, type ThemeSettingsSchema } from "@t3tools/contracts";
 import {
   applyThemePalette,
   CUSTOM_THEMES_STORAGE_KEY,
@@ -30,6 +30,7 @@ import {
 } from "../themePalette";
 import {
   DEFAULT_RESOLVED_THEME_EFFECTS,
+  DEFAULT_RESOLVED_THEME_LAYOUT,
   ENVIRONMENT_STYLES_STORAGE_KEY,
   readThemeSettingOverrides,
   resetThemeSettingOverrides,
@@ -37,6 +38,7 @@ import {
   THEME_STYLE_STORAGE_KEY,
   writeThemeSettingOverride,
   type ResolvedThemeEffects,
+  type ResolvedThemeLayout,
   type ThemeSettingOverridesMap,
   type ThemeSettingValue,
 } from "../themeEffects";
@@ -51,6 +53,7 @@ type ThemeSnapshot = {
   themeHalves: ThemeHalves | null;
   themeStyle: string | null;
   resolvedEffects: ResolvedThemeEffects;
+  resolvedLayout: ResolvedThemeLayout;
   settingOverrides: ThemeSettingOverridesMap;
 };
 
@@ -69,6 +72,7 @@ const DEFAULT_THEME_SNAPSHOT: ThemeSnapshot = {
   themeHalves: null,
   themeStyle: null,
   resolvedEffects: DEFAULT_RESOLVED_THEME_EFFECTS,
+  resolvedLayout: DEFAULT_RESOLVED_THEME_LAYOUT,
   settingOverrides: EMPTY_SETTING_OVERRIDES,
 };
 
@@ -518,11 +522,17 @@ function getSnapshot(): ThemeSnapshot {
 
   const settingOverrides = readThemeSettingOverrides();
   const activePaletteId = resolveThemeHalf(theme, themeHalves, resolvedTheme);
-  const { effects: resolvedEffects } = resolveActiveThemeStyleState(
+  const { effects: resolvedEffects, layout } = resolveActiveThemeStyleState(
     activePaletteId,
     themeStyle,
     settingOverrides,
   );
+  // Kept by identity while no region changes, so layout readers skip unrelated theme changes.
+  const previousLayout = lastSnapshot?.resolvedLayout;
+  const resolvedLayout =
+    previousLayout && THEME_LAYOUT_KEYS.every((key) => previousLayout[key] === layout[key])
+      ? previousLayout
+      : layout;
   lastSnapshotOverridesRaw = settingOverridesRaw;
   lastSnapshotReducedMotion = reducedMotion;
   lastSnapshot = {
@@ -534,6 +544,7 @@ function getSnapshot(): ThemeSnapshot {
     themeHalves,
     themeStyle,
     resolvedEffects,
+    resolvedLayout,
     settingOverrides,
   };
   return lastSnapshot;
@@ -630,6 +641,13 @@ export function subscribeThemeEffects(listener: () => void): () => void {
 export function useThemeEffects(): ResolvedThemeEffects {
   return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot).resolvedEffects;
 }
+
+/** Which variant the active theme picked for each layout region; stock by default. */
+export function useThemeLayout(): ResolvedThemeLayout {
+  return useSyncExternalStore(subscribe, getLayoutSnapshot, getServerLayoutSnapshot);
+}
+const getLayoutSnapshot = () => getSnapshot().resolvedLayout;
+const getServerLayoutSnapshot = () => DEFAULT_RESOLVED_THEME_LAYOUT;
 
 /** For code outside React (worker pools) that follows the rendered appearance. */
 export function subscribeRenderedAppearance(listener: () => void): () => void {

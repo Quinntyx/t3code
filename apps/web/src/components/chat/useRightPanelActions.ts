@@ -39,6 +39,10 @@ import { openDeviceSetupDialog } from "./ChatOverlayHosts";
 import { previewEnvironment } from "../../state/preview";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { ChatShortcutCommands } from "./useChatShortcuts";
+import {
+  selectThreadDetailsRailPinned,
+  useThreadDetailsRailPinStore,
+} from "./threadDetailsRailStore";
 interface RightPanelActionsInput {
   readonly activeThreadRef: ScopedThreadRef | null;
   readonly activeProject: EnvironmentProject | null;
@@ -48,6 +52,8 @@ interface RightPanelActionsInput {
   readonly deviceStateLoaded: boolean;
   readonly pullRequestPanelTarget: ReturnType<typeof threadPullRequestPanelTarget> | null;
   readonly threadPanelPresentation: ThreadPanelPresentation;
+  /** The theme's watch rail stands in for the inline card, which then opens only when pinned. */
+  readonly threadDetailsRail?: boolean;
   readonly isServerThread: boolean;
   /** A side chat pane; the main view already answers preview bus actions. */
   readonly embedded: boolean;
@@ -83,6 +89,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     deviceStateLoaded,
     pullRequestPanelTarget,
     threadPanelPresentation,
+    threadDetailsRail = false,
     isServerThread,
     embedded,
     diffAvailable,
@@ -250,6 +257,16 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   const toggleThreadPanel = () => {
     if (!activeThreadRef) return;
     const store = useRightPanelStore.getState();
+    if (threadPanelPresentation === "inline" && threadDetailsRail) {
+      const pins = useThreadDetailsRailPinStore.getState();
+      // The same focus handoff as the stock card: into it on open, back to the content on close.
+      if (!selectThreadDetailsRailPinned(pins.pinnedByThreadKey, activeThreadRef))
+        requestWorkspaceFocus({ area: "details" });
+      else if (document.activeElement?.closest('[data-workspace-area="details"]'))
+        requestWorkspaceContentFocus();
+      pins.togglePinned(activeThreadRef);
+      return;
+    }
     if (threadPanelPresentation === "inline") {
       const open = selectThreadPanelOpen(
         store.threadPanelVisibilityByThreadKey,
