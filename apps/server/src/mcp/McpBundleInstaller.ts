@@ -207,15 +207,16 @@ const make = Effect.gen(function* () {
   yield* fs.makeDirectory(root, { recursive: true }).pipe(Effect.orDie);
 
   // Runs before any install can: the only time a directory without a registration is garbage.
-  const referenced = new Set(
-    (yield* settings.getSettings.pipe(
-      Effect.map((current) => current.registeredMcpServers),
-      Effect.orElseSucceed(() => []),
-    )).flatMap((entry) => bundleDirOf(entry) ?? []),
-  );
-  for (const name of yield* fs.readDirectory(root).pipe(Effect.orElseSucceed(() => []))) {
-    const dir = path.join(root, name);
-    if (!referenced.has(dir)) yield* fs.remove(dir, { recursive: true }).pipe(Effect.ignore);
+  // Settings that could not be read say nothing about what is registered, so nothing is removed.
+  const current = yield* settings.getSettings.pipe(Effect.option);
+  if (Option.isSome(current) && (yield* settings.fileReadable)) {
+    const referenced = new Set(
+      current.value.registeredMcpServers.flatMap((entry) => bundleDirOf(entry) ?? []),
+    );
+    for (const name of yield* fs.readDirectory(root).pipe(Effect.orElseSucceed(() => []))) {
+      const dir = path.join(root, name);
+      if (!referenced.has(dir)) yield* fs.remove(dir, { recursive: true }).pipe(Effect.ignore);
+    }
   }
 
   const install = Effect.fn("McpBundleInstaller.install")(function* (input: {

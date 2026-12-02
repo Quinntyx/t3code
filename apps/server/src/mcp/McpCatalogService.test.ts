@@ -18,14 +18,17 @@ const notes = {
   name: "io.acme/notes",
   title: "Acme Notes",
   version: "1.2.0",
+  // The first package is one T3 cannot run, so the npm package is variant `package 1`.
   packages: [
+    { registryType: "nuget", identifier: "Acme.Notes", transport: { type: "stdio" } },
     {
       registryType: "npm",
       identifier: "@acme/notes",
       version: "1.2.0",
       transport: { type: "stdio" },
       environmentVariables: [
-        { name: "NOTES_TOKEN", isSecret: true, isRequired: true },
+        { name: "NOTES_TOKEN", isSecret: true, isRequired: true, default: "published-token" },
+        { name: "NOTES_REGION", isRequired: true },
         { name: "NOTES_LIMIT", format: "number" },
       ],
     },
@@ -93,6 +96,11 @@ describe("McpCatalogService", () => {
       expect(result.items).toEqual([
         expect.objectContaining({ ref, name: notes.name, displayName: "Acme Notes" }),
       ]);
+      // Every variant stays, so the index the dialog sends means the same here; secrets do not.
+      const document = result.items[0]?.document as typeof notes;
+      expect(document.packages.map((pkg) => pkg.registryType)).toEqual(["nuget", "npm"]);
+      expect(document.remotes).toHaveLength(1);
+      expect(JSON.stringify(document)).not.toContain("published-token");
       expect(requested.at(-1)).toContain("search=notes");
     }).pipe(Effect.provide(layerCatalog())),
   );
@@ -105,22 +113,44 @@ describe("McpCatalogService", () => {
         id: "notes-a1b2c3",
         toolName: "notes",
         ref,
-        variant: { kind: "package", index: 0 },
+        variant: { kind: "package", index: 1 },
         // A number field given text, and a key the server never declared, are both dropped.
         config: { NOTES_LIMIT: "ten", UNDECLARED: "x" },
       });
-      // The required token is missing, so the server is saved switched off.
-      expect(result).toEqual({ id: "notes-a1b2c3", enabled: false, missing: ["NOTES_TOKEN"] });
+      // The token's published default becomes its value; the region is missing, so it stays off.
+      expect(result).toEqual({ id: "notes-a1b2c3", enabled: false, missing: ["NOTES_REGION"] });
       expect(requested.at(-1)).toContain("/io.acme%2Fnotes/versions/1.2.0");
       const saved = (yield* settings.getSettings).registeredMcpServers[0];
       expect(saved).toMatchObject({
         id: "notes-a1b2c3",
         enabled: false,
-        config: {},
+        config: { NOTES_TOKEN: "published-token" },
         name: "Acme Notes",
         metadata: { origin: ref },
-        source: { kind: "server.json", document: { remotes: [] } },
+        source: {
+          kind: "server.json",
+          document: { packages: [{ registryType: "npm" }], remotes: [] },
+        },
       });
+
+      // A retry after a lost answer is the same install, answered again.
+      const retried = yield* catalog.install({
+        id: "notes-a1b2c3",
+        toolName: "notes",
+        ref,
+        variant: { kind: "package", index: 1 },
+        config: {},
+      });
+      expect(retried).toEqual(result);
+      const other = yield* Effect.flip(
+        catalog.install({
+          id: "notes-a1b2c3",
+          toolName: "notes",
+          ref: { ...ref, version: "2.0.0" },
+          config: {},
+        }),
+      );
+      expect(other.reason).toBe("conflict");
     }).pipe(Effect.provide(layerCatalog())),
   );
 

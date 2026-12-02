@@ -51,6 +51,9 @@ export interface SourceControlSignIn {
   ) => Effect.Effect<SourceControlAppAccess["status"]>;
 }
 
+export const MCP_DISCOVERY_PAGE_SIZE = 20;
+export const MCP_DISCOVERY_SCAN_LIMIT = 500;
+
 /** A repository with an MCP server that the environment's own forge account can read. */
 export interface SourceControlMcpRepository {
   readonly host: string;
@@ -79,9 +82,9 @@ export type SourceControlMcpArtifact =
 /** Finds and fetches MCP servers in repositories, with this environment's forge credentials. */
 export interface SourceControlMcpDiscovery {
   /**
-   * One page of repositories whose name or description matches `query` (all when empty) and
-   * that have a root `server.json`, a root `manifest.json`, or `.mcpb` assets on their latest
-   * release. A host that cannot be read is reported in `unavailable` rather than failing the page.
+   * Repositories matching `query` with a root `server.json`, MCPB `manifest.json` or `.mcpb` release
+   * assets. Scans in order, inspecting only matches, until `MCP_DISCOVERY_PAGE_SIZE` are found or
+   * `MCP_DISCOVERY_SCAN_LIMIT` examined; `nextCursor` resumes. Unreadable hosts go in `unavailable`.
    */
   readonly listRepositories: (input: {
     readonly query: string;

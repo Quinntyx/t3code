@@ -118,38 +118,44 @@ export function CapabilitiesSettingsPanel() {
                 resetAction={<RemoveButton name={entry.name} onClick={() => remove(entry.id)} />}
               />
             ))
-          : grouped.map((row) => (
-              <SettingsRow
-                key={row.id}
-                title={row.name}
-                status={
-                  <div className="flex flex-wrap justify-end gap-1">
-                    {row.environments.map(({ environmentId, entry }) => {
-                      const state = stateOf(environmentId, entry.id);
-                      return (
-                        <StatusBadge
-                          key={environmentId}
-                          variant={statusVariant(state, entry.enabled)}
-                          note={entry.enabled ? state?.error : undefined}
-                        >
-                          {labelOf(environmentId)} · {phaseLabel(gt, state, entry.enabled)}
-                        </StatusBadge>
-                      );
-                    })}
-                  </div>
-                }
-                control={
-                  <Switch
-                    checked={row.environments.every(({ entry }) => entry.enabled)}
-                    onCheckedChange={(enabled) =>
-                      updateSettings({ registeredMcpServers: { [row.id]: { enabled } } })
-                    }
-                    aria-label={gt("Run {name}", { name: row.name })}
-                  />
-                }
-                resetAction={<RemoveButton name={row.name} onClick={() => remove(row.id)} />}
-              />
-            ))}
+          : grouped.map((row) => {
+              const badges = row.environments.flatMap(({ environmentId, entry }) => {
+                const state = stateOf(environmentId, entry.id);
+                const label = statusLabel(gt, state, entry.enabled);
+                return label === null ? [] : [{ environmentId, entry, state, label }];
+              });
+              return (
+                <SettingsRow
+                  key={row.id}
+                  title={row.name}
+                  status={
+                    badges.length === 0 ? undefined : (
+                      <div className="flex flex-wrap justify-end gap-1">
+                        {badges.map(({ environmentId, entry, state, label }) => (
+                          <StatusBadge
+                            key={environmentId}
+                            variant={statusVariant(state, entry.enabled)}
+                            note={entry.enabled ? state?.error : undefined}
+                          >
+                            {labelOf(environmentId)} · {label}
+                          </StatusBadge>
+                        ))}
+                      </div>
+                    )
+                  }
+                  control={
+                    <Switch
+                      checked={row.environments.every(({ entry }) => entry.enabled)}
+                      onCheckedChange={(enabled) =>
+                        updateSettings({ registeredMcpServers: { [row.id]: { enabled } } })
+                      }
+                      aria-label={gt("Run {name}", { name: row.name })}
+                    />
+                  }
+                  resetAction={<RemoveButton name={row.name} onClick={() => remove(row.id)} />}
+                />
+              );
+            })}
         {single ? null : (
           <SettingsRow
             {...searchableSetting("registered-servers")}
@@ -175,13 +181,18 @@ export function CapabilitiesSettingsPanel() {
   );
 }
 
-const phaseLabel = (
+/**
+ * The badge text for a server, or null when this environment has not reported its runtime yet, so
+ * an unknown phase does not read as a server stuck starting.
+ */
+const statusLabel = (
   gt: (message: string) => string,
   state: McpServerRuntimeState | undefined,
   enabled: boolean,
-) => {
-  const phase = enabled ? (state?.phase ?? "starting") : "off";
-  switch (phase) {
+): string | null => {
+  if (!enabled) return gt("Off");
+  if (state === undefined) return null;
+  switch (state.phase) {
     case "running":
       return gt("Running");
     case "needs-sign-in":
@@ -217,9 +228,11 @@ function ServerStatus({
   readonly state: McpServerRuntimeState | undefined;
 }) {
   const gt = useGT();
+  const label = statusLabel(gt, state, enabled);
+  if (label === null) return null;
   return (
     <StatusBadge variant={statusVariant(state, enabled)} note={enabled ? state?.error : undefined}>
-      {phaseLabel(gt, state, enabled)}
+      {label}
     </StatusBadge>
   );
 }

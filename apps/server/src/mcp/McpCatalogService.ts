@@ -17,6 +17,7 @@ import {
   isValidMcpToolName,
   mcpConfigValueFits,
   missingMcpFields,
+  listingDocument,
   parseMcpRegistration,
   sanitizeMcpDocument,
   type McpConfigValue,
@@ -27,12 +28,16 @@ import type {
   SourceControlMcpRepository,
 } from "@t3tools/source-control-core/server/driver";
 import { downloadMcpArtifact } from "@t3tools/source-control-core/server/mcpDownload";
+import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ServerSettings from "../serverSettings.ts";
 import * as SourceControlDrivers from "../sourceControl/builtInDrivers.ts";
@@ -46,6 +51,7 @@ const PAGE_SIZE = 30;
 const MAX_REGISTRY_BYTES = 8 * 1024 * 1024;
 const ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 
+const isMcpCatalogError = Schema.is(McpCatalogError);
 const failure = (reason: McpCatalogError["reason"], message: string) =>
   new McpCatalogError({ reason, message });
 
@@ -94,15 +100,35 @@ const registryItem = (
     ...(icon === undefined ? {} : { iconUrl: icon }),
     ...(repositoryUrl === undefined ? {} : { repositoryUrl }),
     ...(websiteUrl === undefined ? {} : { websiteUrl }),
-    document: sanitizeMcpDocument(server).document,
+    document: listingDocument(server),
   };
 };
 
 const asArray = (value: unknown): ReadonlyArray<unknown> => (Array.isArray(value) ? value : []);
 
+// Release assets name platforms the way their build tools do, not as Node reports them.
+const PLATFORM_NAMES: Readonly<Record<string, ReadonlyArray<string>>> = {
+  darwin: ["darwin", "macos", "mac", "osx"],
+  win32: ["win32", "windows", "win"],
+  linux: ["linux"],
+};
+const ARCH_NAMES: Readonly<Record<string, ReadonlyArray<string>>> = {
+  x64: ["x64", "amd64", "x86_64"],
+  arm64: ["arm64", "aarch64"],
+};
+
 /** The release asset for this machine when a release ships one per platform, else the first. */
-const pickAsset = (names: ReadonlyArray<string>, platform: string, arch: string) =>
-  names.find((name) => name.includes(platform) && name.includes(arch)) ?? names[0];
+const pickAsset = (names: ReadonlyArray<string>, platform: string, arch: string) => {
+  const mentions = (name: string, aliases: ReadonlyArray<string> | undefined) =>
+    (aliases ?? []).some((alias) => name.toLowerCase().includes(alias));
+  return (
+    names.find(
+      (name) => mentions(name, PLATFORM_NAMES[platform]) && mentions(name, ARCH_NAMES[arch]),
+    ) ??
+    names.find((name) => mentions(name, PLATFORM_NAMES[platform])) ??
+    names[0]
+  );
+};
 
 const repositoryItem = (
   provider: SourceControlProviderKind,
@@ -143,9 +169,7 @@ const repositoryItem = (
     displayName,
     ...(repo.description === undefined ? {} : { description: repo.description }),
     repositoryUrl: repo.url,
-    ...(choice.document === undefined
-      ? {}
-      : { document: sanitizeMcpDocument(choice.document).document }),
+    ...(choice.document === undefined ? {} : { document: listingDocument(choice.document) }),
   };
 };
 
@@ -203,6 +227,26 @@ const make = Effect.gen(function* () {
     } satisfies McpCatalogSearchResult;
   });
 
+  // Each keystroke of a search asks again; a forge's answer is reused for a short while.
+  const linkedPages = yield* Cache.makeWith(
+    (key: string) => {
+      const { provider, query, cursor } = JSON.parse(key) as {
+        readonly provider: string;
+        readonly query: string;
+        readonly cursor: string | null;
+      };
+      return discoveryFor(provider)!.listRepositories({ query, cursor: cursor ?? undefined });
+    },
+    {
+      capacity: 128,
+      // A failure is asked again at once, so signing in to a forge shows its repositories.
+      timeToLive: Exit.match({
+        onSuccess: () => Duration.minutes(2),
+        onFailure: () => Duration.zero,
+      }),
+    },
+  );
+
   const searchLinked = Effect.fn("McpCatalogService.searchLinked")(function* (
     query: string,
     cursor: string | undefined,
@@ -216,21 +260,26 @@ const make = Effect.gen(function* () {
           (first || asString(state[entry.driver.kind]) !== undefined),
       ),
       (entry) =>
-        entry.instance
-          .mcpDiscovery!.listRepositories({ query, cursor: asString(state[entry.driver.kind]) })
-          .pipe(
-            Effect.map((page) => ({ provider: entry.driver.kind, page })),
-            Effect.catch((error) =>
-              Effect.succeed({
-                provider: entry.driver.kind,
-                page: {
-                  repositories: [],
-                  nextCursor: null,
-                  unavailable: [{ host: entry.driver.kind, message: error.message }],
-                },
-              }),
-            ),
+        Cache.get(
+          linkedPages,
+          JSON.stringify({
+            provider: entry.driver.kind,
+            query,
+            cursor: asString(state[entry.driver.kind]) ?? null,
+          }),
+        ).pipe(
+          Effect.map((page) => ({ provider: entry.driver.kind, page })),
+          Effect.catch((error) =>
+            Effect.succeed({
+              provider: entry.driver.kind,
+              page: {
+                repositories: [],
+                nextCursor: null,
+                unavailable: [{ host: entry.driver.kind, message: error.message }],
+              },
+            }),
           ),
+        ),
       { concurrency: "unbounded" },
     );
     const next: Record<string, string> = {};
@@ -253,11 +302,11 @@ const make = Effect.gen(function* () {
   ) {
     const unpack = (bytes: Uint8Array, sha256?: string) =>
       bundles.install({ id, bytes, sha256 }).pipe(
-        Effect.map(({ bundleDir, manifest }): RegisteredMcpServerSource => ({
-          kind: "mcpb",
-          manifest,
-          bundleDir,
-        })),
+        Effect.map(({ bundleDir, manifest }) => {
+          const { document, secretDefaults } = sanitizeMcpDocument(manifest);
+          const source: RegisteredMcpServerSource = { kind: "mcpb", manifest: document, bundleDir };
+          return { source, secretDefaults };
+        }),
       );
     /** A server.json's chosen variant: stored as it is, or, for a bundle, fetched and unpacked. */
     const fromServerJson = Effect.fn("McpCatalogService.fromServerJson")(function* (
@@ -267,10 +316,12 @@ const make = Effect.gen(function* () {
       if (!parsed.ok) return yield* failure("unsupported", parsed.message);
       const chosen = parsed.registration.variant;
       if (chosen?.kind !== "bundle") {
-        return {
+        const sanitized = sanitizeMcpDocument(document, chosen);
+        const source: RegisteredMcpServerSource = {
           kind: "server.json",
-          document: sanitizeMcpDocument(document, chosen).document,
-        } satisfies RegisteredMcpServerSource;
+          document: sanitized.document,
+        };
+        return { source, secretDefaults: sanitized.secretDefaults };
       }
       const pkg = asRecord(asArray(asRecord(document)?.packages)[chosen.index]);
       const url = URL.parse(asString(pkg?.identifier) ?? "");
@@ -312,21 +363,47 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const registered = settings.getSettings.pipe(
+    Effect.map((current) => current.registeredMcpServers),
+    Effect.mapError(() => failure("unavailable", "Settings could not be read.")),
+  );
+
+  /**
+   * Null when `input` may be registered. An id already registered from the same listing is the
+   * same install, answered again, as when a retry follows a response that was lost.
+   */
+  const conflictOf = (
+    existing: ReadonlyArray<RegisteredMcpServerEntry>,
+    input: McpCatalogInstallInput,
+  ): McpCatalogInstallResult | McpCatalogError | null => {
+    const same = existing.find((entry) => entry.id === input.id);
+    if (same !== undefined) {
+      if (JSON.stringify(same.metadata?.origin) !== JSON.stringify(input.ref)) {
+        return failure("conflict", "A server with this id is already installed here.");
+      }
+      const parsed = parseMcpRegistration(
+        same.source.kind === "server.json" ? same.source.document : same.source.manifest,
+      );
+      const missing = parsed.ok ? missingMcpFields(parsed.registration.fields, same.config) : [];
+      return { id: same.id, enabled: same.enabled, missing: missing.map((field) => field.key) };
+    }
+    return existing.some((entry) => entry.toolName === input.toolName)
+      ? failure("conflict", `The tool prefix ${input.toolName} is already used here.`)
+      : null;
+  };
+
+  // Held from the final check to the write, so two installs cannot both claim an id or prefix.
+  const registering = yield* Semaphore.make(1);
+
   const install = Effect.fn("McpCatalogService.install")(function* (input: McpCatalogInstallInput) {
     if (!ID_PATTERN.test(input.id))
       return yield* failure("invalid-input", "The server id is not valid.");
     if (!isValidMcpToolName(input.toolName))
       return yield* failure("invalid-input", "The tool prefix is not valid.");
-    const existing = (yield* settings.getSettings.pipe(
-      Effect.mapError(() => failure("unavailable", "Settings could not be read.")),
-    )).registeredMcpServers;
-    if (existing.some((entry) => entry.id === input.id)) {
-      return yield* failure("conflict", "A server with this id is already installed here.");
-    }
-    if (existing.some((entry) => entry.toolName === input.toolName)) {
-      return yield* failure("conflict", `The tool prefix ${input.toolName} is already used here.`);
-    }
-    const source = yield* resolve(input.id, input.ref, input.variant);
+    const early = conflictOf(yield* registered, input);
+    if (isMcpCatalogError(early)) return yield* early;
+    if (early !== null) return early;
+    const { source, secretDefaults } = yield* resolve(input.id, input.ref, input.variant);
     const bundleDir = source.kind === "mcpb" ? source.bundleDir : undefined;
     return yield* Effect.gen(function* () {
       const parsed = parseMcpRegistration(
@@ -335,14 +412,15 @@ const make = Effect.gen(function* () {
       if (!parsed.ok) return yield* failure("unsupported", parsed.message);
       const { registration } = parsed;
       // Values are checked against what was actually resolved here, not the listing the form showed.
-      const config: Record<string, McpConfigValue> = Object.fromEntries(
-        registration.fields.flatMap((field) => {
+      const config: Record<string, McpConfigValue> = Object.fromEntries([
+        ...Object.entries(secretDefaults),
+        ...registration.fields.flatMap((field) => {
           const value = input.config[field.key];
           return value !== undefined && mcpConfigValueFits(value, field)
-            ? [[field.key, value]]
+            ? [[field.key, value] as const]
             : [];
         }),
-      );
+      ]);
       const missing = missingMcpFields(registration.fields, config).map((field) => field.key);
       const document = source.kind === "server.json" ? asRecord(source.document) : undefined;
       const metadata: RegisteredMcpServerMetadata = {
@@ -361,10 +439,26 @@ const make = Effect.gen(function* () {
         config,
         metadata,
       };
-      yield* settings
-        .updateSettings({ registeredMcpServers: { [entry.id]: entry } })
-        .pipe(Effect.mapError(() => failure("install-failed", "The server could not be saved.")));
-      return { id: entry.id, enabled: entry.enabled, missing } satisfies McpCatalogInstallResult;
+      return yield* registering.withPermits(1)(
+        Effect.gen(function* () {
+          const conflict = conflictOf(yield* registered, input);
+          if (conflict !== null) {
+            return yield* isMcpCatalogError(conflict)
+              ? conflict
+              : failure("conflict", "A server with this id is already installed here.");
+          }
+          yield* settings
+            .updateSettings({ registeredMcpServers: { [entry.id]: entry } })
+            .pipe(
+              Effect.mapError(() => failure("install-failed", "The server could not be saved.")),
+            );
+          return {
+            id: entry.id,
+            enabled: entry.enabled,
+            missing,
+          } satisfies McpCatalogInstallResult;
+        }),
+      );
     }).pipe(
       Effect.onError(() => (bundleDir === undefined ? Effect.void : bundles.discard(bundleDir))),
     );

@@ -680,6 +680,12 @@ export function sanitizeMcpDocument(
   return { document: withoutSecretDefaults(trimmed, false), secretDefaults };
 }
 
+/**
+ * `json` as a directory shows it before install: every variant kept, so the user can choose one and
+ * its index means the same on the server, but no secret input carrying a default or choices.
+ */
+export const listingDocument = (json: unknown): unknown => withoutSecretDefaults(json, false);
+
 /** The document T3 stores for a server added by its endpoint address alone. */
 export function remoteMcpDocument(url: string, name: string) {
   return { name, remotes: [{ type: "streamable-http", url }] };

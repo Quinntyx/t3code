@@ -16,30 +16,33 @@ const isMcpCatalogError = Schema.is(McpCatalogError);
 const failed = (message: string) => new McpCatalogError({ reason: "unavailable", message });
 
 /**
- * Downloads at most `maxBytes` from `url`, following redirects itself so `credentials` go only to
- * `url`'s own origin: once a redirect leaves it, later hops are sent without them. Only HTTPS is
- * followed, except a plain-http forge's own origin.
+ * Downloads at most `maxBytes` from `url`, following redirects itself. Credential headers go only
+ * to requests whose origin is exactly `credentials.origin` (the forge's own, scheme included), and
+ * every address must be HTTPS except that origin when the forge itself is served over plain HTTP.
  */
 export const downloadMcpArtifact = Effect.fn("McpDownload.downloadMcpArtifact")(function* (input: {
   readonly httpClient: HttpClient.HttpClient;
   readonly url: URL;
-  readonly credentials?: Readonly<Record<string, string>> | undefined;
+  readonly credentials?:
+    | { readonly origin: string; readonly headers: Readonly<Record<string, string>> }
+    | undefined;
   readonly maxBytes: number;
   /** Names the source in messages, such as "GitHub" or "the registry". */
   readonly label: string;
 }) {
-  const origin = input.url.origin;
+  const forgeOrigin = input.credentials?.origin;
   let url = input.url;
-  let credentialed = input.credentials !== undefined;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     if (url.username !== "" || url.password !== "") {
       return yield* failed("A download address must not embed credentials.");
     }
-    if (url.protocol !== "https:" && !(url.protocol === "http:" && url.origin === origin)) {
+    if (url.protocol !== "https:" && url.origin !== forgeOrigin) {
       return yield* failed(`${input.label} sent the download to a non-HTTPS address.`);
     }
     const request = HttpClientRequest.get(url.toString()).pipe(
-      HttpClientRequest.setHeaders(credentialed ? (input.credentials ?? {}) : {}),
+      HttpClientRequest.setHeaders(
+        url.origin === forgeOrigin ? (input.credentials?.headers ?? {}) : {},
+      ),
     );
     const answered = yield* input.httpClient.execute(request).pipe(
       Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
@@ -52,7 +55,6 @@ export const downloadMcpArtifact = Effect.fn("McpDownload.downloadMcpArtifact")(
       const next = URL.parse(response.headers["location"] ?? "", url.href);
       if (next === null)
         return yield* failed(`${input.label} redirected to an unreadable address.`);
-      credentialed = credentialed && next.origin === origin;
       url = next;
       continue;
     }

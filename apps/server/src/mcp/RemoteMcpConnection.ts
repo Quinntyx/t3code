@@ -7,6 +7,7 @@ import {
   StreamableHTTPClientTransport,
   StreamableHTTPError,
 } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { McpError } from "@modelcontextprotocol/sdk/types.js";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import { McpSchema } from "effect/ai";
@@ -20,6 +21,10 @@ export class RemoteMcpError extends Schema.TaggedError<RemoteMcpError>()("Remote
 
 const decodeCallToolResult = Schema.decodeUnknownSync(McpSchema.CallToolResult);
 
+/**
+ * A failure in fixed words by kind. Transport errors can quote a response body that echoes what
+ * was sent, such as a key, so their text never reaches settings, the UI or logs.
+ */
 const remoteError = (cause: unknown) => {
   const unauthorized =
     cause instanceof UnauthorizedError ||
@@ -27,9 +32,11 @@ const remoteError = (cause: unknown) => {
   return new RemoteMcpError({
     message: unauthorized
       ? "The server needs you to sign in."
-      : cause instanceof Error
-        ? cause.message
-        : "The server could not be reached.",
+      : cause instanceof StreamableHTTPError && cause.code !== undefined && cause.code > 0
+        ? `The server answered HTTP ${cause.code}.`
+        : cause instanceof McpError
+          ? `The server refused the request (MCP error ${cause.code}).`
+          : "The server could not be reached.",
     needsSignIn: unauthorized,
   });
 };

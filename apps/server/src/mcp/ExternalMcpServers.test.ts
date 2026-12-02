@@ -98,6 +98,7 @@ const layerTestSettings = (initial: ReadonlyArray<Entry>) =>
             Effect.flatMap((current) => publish(applyServerSettingsPatch(current, patch))),
           ),
         updateProviderInstance: () => Effect.die("unused"),
+        fileReadable: Effect.sync(() => released.settingsReadable),
         withSettingsSnapshot: (use) => Ref.get(settings).pipe(Effect.flatMap(use)),
         streamChanges: Stream.fromPubSub(changes),
         subscribeChanges: Effect.map(PubSub.subscribe(changes), (subscription) =>
@@ -108,9 +109,10 @@ const layerTestSettings = (initial: ReadonlyArray<Entry>) =>
   );
 
 /** Sign-ins and bundles each have their own tests; these record what the reconciler asks of them. */
-const released: { discarded: Array<string>; forgotten: Array<string> } = {
-  discarded: [],
-  forgotten: [],
+const released = {
+  discarded: [] as Array<string>,
+  forgotten: [] as Array<string>,
+  settingsReadable: true,
 };
 const layerLifecycleStubs = Layer.mergeAll(
   Layer.succeed(
@@ -490,6 +492,7 @@ it.live("releases a removed server's bundle and sign-in, and keeps them across a
   Effect.gen(function* () {
     released.discarded.length = 0;
     released.forgotten.length = 0;
+    released.settingsReadable = true;
     const remote = entry({
       id: "remote",
       toolName: "remote",
@@ -511,17 +514,29 @@ it.live("releases a removed server's bundle and sign-in, and keeps them across a
     yield* runTest([remote, bundled], (servers) =>
       Effect.gen(function* () {
         const settings = yield* ServerSettings.ServerSettingsService;
+        // Defaults from a settings file that does not parse are not a removal.
+        released.settingsReadable = false;
+        const unreadable = yield* watch(servers);
+        yield* settings.updateSettings({ registeredMcpServers: { remote: null, bundled: null } });
+        yield* Fiber.join(unreadable);
+        expect(released).toMatchObject({ discarded: [], forgotten: [] });
+        released.settingsReadable = true;
+        const repaired = yield* watch(servers);
+        yield* settings.updateSettings({ registeredMcpServers: { remote, bundled } });
+        yield* Fiber.join(repaired);
+        expect(released).toMatchObject({ discarded: [], forgotten: [] });
+
         const edited = yield* watch(servers);
         yield* settings.updateSettings({
           registeredMcpServers: { remote: { toolName: "renamed" }, bundled: { toolName: "b2" } },
         });
         yield* Fiber.join(edited);
-        expect(released).toEqual({ discarded: [], forgotten: [] });
+        expect(released).toMatchObject({ discarded: [], forgotten: [] });
 
         const removed = yield* watch(servers);
         yield* settings.updateSettings({ registeredMcpServers: { remote: null, bundled: null } });
         yield* Fiber.join(removed);
-        expect(released).toEqual({ discarded: ["/bundles/bundled"], forgotten: ["remote"] });
+        expect(released).toMatchObject({ discarded: ["/bundles/bundled"], forgotten: ["remote"] });
       }),
     );
   }),

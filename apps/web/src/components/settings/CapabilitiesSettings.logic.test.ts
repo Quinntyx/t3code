@@ -1,6 +1,8 @@
 import {
   EnvironmentId,
+  SourceControlProviderKind,
   type McpCatalogItem,
+  type McpCatalogRef,
   type RegisteredMcpServerEntry,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
@@ -11,6 +13,7 @@ import {
   mergeCatalogItems,
   newServerId,
   readCustomServer,
+  sameListing,
   validateEntry,
 } from "./CapabilitiesSettings.logic";
 
@@ -133,6 +136,43 @@ describe("groupInstalledServers", () => {
         environments: row.environments.map((member) => member.environmentId),
       })),
     ).toEqual(expected);
+  });
+});
+
+describe("sameListing", () => {
+  const registry = (registry: "official" | "github", version: string): McpCatalogRef => ({
+    kind: "registry",
+    registry,
+    name: "io.acme/notes",
+    version,
+  });
+  const repository = (host: string, commit: string, assetName = "notes.mcpb"): McpCatalogRef => ({
+    kind: "repository",
+    provider: SourceControlProviderKind.make("github"),
+    host,
+    repository: "acme/notes",
+    commit,
+    artifact: { kind: "release-asset", tag: "v1", assetName },
+  });
+
+  it.each([
+    { origin: registry("github", "1.0.0"), ref: registry("github", "2.0.0"), same: true },
+    { origin: registry("github", "1.0.0"), ref: registry("official", "1.0.0"), same: false },
+    {
+      origin: repository("github.com", "abc123", "notes.mcpb"),
+      ref: repository("github.com", "def456", "notes-linux-x64.mcpb"),
+      same: true,
+    },
+    {
+      origin: repository("github.com", "abc123"),
+      ref: repository("gitlab.com", "abc123"),
+      same: false,
+    },
+    { origin: undefined, ref: registry("github", "1.0.0"), same: false },
+    { origin: registry("github", "1.0.0"), ref: repository("github.com", "abc123"), same: false },
+    { origin: repository("github.com", "abc123"), ref: registry("github", "1.0.0"), same: false },
+  ])("compares an origin with another listing", ({ origin, ref, same }) => {
+    expect(sameListing(origin, ref)).toBe(same);
   });
 });
 

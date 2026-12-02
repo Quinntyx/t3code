@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
@@ -91,6 +92,19 @@ function restAnswer(sent: Sent): Reply {
   }
   if (path === `projects/${encodeURIComponent("group/web")}/releases?per_page=1`) return json([]);
   return { status: 404, body: "" };
+}
+
+const apiPath = (sent: Sent) => sent.url.replace(/^https:\/\/[^/]+\/api\/v4\//u, "");
+
+/** Every request a qualifying project answers, keyed by the path below `/api/v4/`. */
+function qualifyingAnswers(paths: ReadonlyArray<string>): Map<string, Reply> {
+  const answers = new Map<string, Reply>();
+  for (const path of paths) {
+    answers.set(at(path, "server.json"), json(serverJson));
+    answers.set(head(path), json({ commit: { id: `${path.replace(/\W/gu, "")}sha` } }));
+    answers.set(`projects/${encodeURIComponent(path)}/releases?per_page=1`, json([]));
+  }
+  return answers;
 }
 
 const authStatus = (hosts: ReadonlyArray<string>) =>
@@ -195,21 +209,58 @@ describe("GitLab MCP discovery", () => {
     });
   });
 
-  it.effect("continues from the page cursor it issued", () => {
-    const fullPage = Array.from({ length: 50 }, (_, index) => project(`group/p${index}`));
+  it.effect("finds a project whose only match is on a later page", () => {
+    const generated = qualifyingAnswers(["group/needle"]);
     const { layer, requests } = harness((sent) => {
-      const path = sent.url.replace(/^https:\/\/[^/]+\/api\/v4\//u, "");
-      if (!path.startsWith("projects?membership=true")) return { status: 404, body: "" };
-      return json(path.includes("page=2") ? [] : fullPage);
+      const path = apiPath(sent);
+      if (path.startsWith("projects?membership=true")) {
+        return json(
+          path.includes("page=2")
+            ? [project("group/needle")]
+            : Array.from({ length: 50 }, (_, index) => project(`group/filler${index}`)),
+        );
+      }
+      return generated.get(path) ?? restAnswer(sent);
+    });
+
+    return Effect.gen(function* () {
+      const result = yield* list("needle").pipe(Effect.provide(layer));
+      expect(result.repositories.map((repository) => repository.repository)).toEqual([
+        "group/needle",
+      ]);
+      expect(result.nextCursor).toBeNull();
+      expect(requests.filter((sent) => sent.url.includes("page=2"))).toHaveLength(1);
+    });
+  });
+
+  it.effect("resumes after the project where the page limit stopped it", () => {
+    const generated = Array.from({ length: 21 }, (_, index) => `group/gen${index}`);
+    const answers = qualifyingAnswers([...generated, "group/last"]);
+    const firstPage = [
+      ...generated.map((path) => project(path)),
+      ...Array.from({ length: 29 }, (_, index) => project(`group/plain${index}`)),
+    ];
+    const { layer, requests } = harness((sent) => {
+      const path = apiPath(sent);
+      if (path.startsWith("projects?membership=true")) {
+        return json(path.includes("page=2") ? [project("group/last")] : firstPage);
+      }
+      return answers.get(path) ?? restAnswer(sent);
     });
 
     return Effect.gen(function* () {
       const initial = yield* list().pipe(Effect.provide(layer));
-      expect(initial.repositories).toEqual([]);
+      expect(initial.repositories).toHaveLength(20);
+      expect(initial.repositories.at(-1)?.repository).toBe("group/gen19");
       expect(initial.nextCursor).not.toBeNull();
+
       const continued = yield* list("", initial.nextCursor ?? "").pipe(Effect.provide(layer));
+      expect(continued.repositories.map((repository) => repository.repository)).toEqual([
+        "group/gen20",
+        "group/last",
+      ]);
       expect(continued.nextCursor).toBeNull();
-      expect(requests.some((sent) => sent.url.includes("page=2"))).toBe(true);
+      expect(requests.filter((sent) => sent.url.includes("page=2"))).toHaveLength(1);
     });
   });
 
@@ -264,6 +315,54 @@ describe("GitLab MCP discovery", () => {
         "https://gitlab.com/group/release/-/releases/v1.0.0/downloads/notes.mcpb",
       ]);
       expect(requests[1]?.privateToken).toBe("glpat_test");
+    });
+  });
+
+  it.effect("keeps the private token on the forge's own origin", () => {
+    const releaseWith =
+      (href: string) =>
+      (sent: Sent): Reply => {
+        const path = apiPath(sent);
+        if (path === `projects/${encodeURIComponent("group/release")}/releases/v1.0.0`) {
+          return json({ assets: { links: [{ name: "notes.mcpb", url: href }] } });
+        }
+        if (sent.url === href) {
+          return { body: "mcpb-bytes", headers: { "content-type": "application/octet-stream" } };
+        }
+        return restAnswer(sent);
+      };
+    const elsewhere = harness(releaseWith("https://cdn.example.com/notes.mcpb"));
+    const plainHttp = harness(releaseWith("http://gitlab.com/group/release/notes.mcpb"));
+    const artifact = {
+      kind: "release-asset",
+      tag: "v1.0.0",
+      assetName: "notes.mcpb",
+    } as const;
+    const download = (layer: ReturnType<typeof harness>["layer"]) =>
+      gitLabMcpDiscovery.make.pipe(
+        Effect.flatMap((made) =>
+          made.download({
+            host: "gitlab.com",
+            repository: "group/release",
+            artifact,
+            maxBytes: 1_000_000,
+          }),
+        ),
+        Effect.provide(layer),
+      );
+
+    return Effect.gen(function* () {
+      const bytes = yield* download(elsewhere.layer);
+      expect(decrypt(bytes)).toBe("mcpb-bytes");
+      expect(elsewhere.requests.map((sent) => sent.privateToken)).toEqual([
+        "glpat_test",
+        undefined,
+      ]);
+
+      const refused = yield* Effect.result(download(plainHttp.layer));
+      expect(Result.isFailure(refused) ? refused.failure.reason : undefined).toBe("unavailable");
+      expect(Result.isFailure(refused) ? refused.failure.message : "").toMatch(/non-HTTPS/u);
+      expect(plainHttp.requests).toHaveLength(1);
     });
   });
 

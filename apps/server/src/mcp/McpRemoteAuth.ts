@@ -1,6 +1,11 @@
 import { McpServerSignInError } from "@t3tools/contracts";
 import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
-import { auth, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
+import {
+  auth,
+  extractWWWAuthenticateParams,
+  type OAuthClientProvider,
+} from "@modelcontextprotocol/sdk/client/auth.js";
+import { OAuthError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type {
   OAuthClientInformationMixed,
   OAuthClientMetadata,
@@ -10,10 +15,12 @@ import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import { HttpClient, HttpClientRequest } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 
@@ -41,6 +48,8 @@ interface StoredSignIn {
 
 interface PendingSignIn {
   readonly resource: string;
+  /** What the server's own challenge named, used again when the code is exchanged. */
+  readonly challenge: { readonly resourceMetadataUrl?: URL; readonly scope?: string };
   readonly state: string;
   readonly expiresAt: number;
   verifier?: string | undefined;
@@ -81,21 +90,63 @@ export class McpRemoteAuth extends Context.Service<
 
 const signInError = (message: string) => new McpServerSignInError({ message });
 
-/** The authorization server's reason, without anything from the request it answered. */
+/** Only the OAuth error code is shown: the server's own text may echo what it was sent. */
 const authFailure = (cause: unknown) =>
   signInError(
-    cause instanceof Error && cause.message.length > 0 && cause.message.length <= 300
-      ? `The server refused the sign-in: ${cause.message}`
-      : "The server refused the sign-in.",
+    cause instanceof OAuthError && /^[a-z_]{1,64}$/u.test(cause.errorCode)
+      ? `The server refused the sign-in (${cause.errorCode}).`
+      : "The sign-in could not be completed. Check the server's address and try again.",
   );
+
+const INITIALIZE = JSON.stringify({
+  jsonrpc: "2.0",
+  id: 0,
+  method: "initialize",
+  params: {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "t3-code", version: "1" },
+  },
+});
+
+/**
+ * The metadata address and scope a server names in its `WWW-Authenticate` challenge, which a
+ * client must use over the well-known address when present.
+ */
+const readChallenge = (http: HttpClient.HttpClient, resource: string) =>
+  http
+    .execute(
+      HttpClientRequest.post(resource).pipe(
+        HttpClientRequest.setHeader("accept", "application/json, text/event-stream"),
+        HttpClientRequest.bodyText(INITIALIZE, "application/json"),
+      ),
+    )
+    .pipe(
+      Effect.map((response): PendingSignIn["challenge"] => {
+        const header = response.headers["www-authenticate"];
+        if (response.status !== 401 || header === undefined) return {};
+        // The SDK reads the challenge from a fetch Response; only the header matters to it.
+        const { resourceMetadataUrl, scope } = extractWWWAuthenticateParams(
+          new Response(null, { status: 401, headers: { "www-authenticate": header } }),
+        );
+        return {
+          ...(resourceMetadataUrl === undefined ? {} : { resourceMetadataUrl }),
+          ...(scope === undefined ? {} : { scope }),
+        };
+      }),
+      Effect.orElseSucceed((): PendingSignIn["challenge"] => ({})),
+    );
 
 const make = Effect.gen(function* () {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const http = yield* HttpClient.HttpClient;
   const random = yield* SecureRandom.SecureRandom;
   const run = Effect.runPromiseWith(yield* Effect.context<never>());
   const pending = new Map<string, PendingSignIn>();
-  // Bumped by `forget`, so a refresh that finishes afterwards cannot write its tokens back.
+  // Bumped by `forget`, so a refresh that finishes afterwards cannot write its tokens back. Each
+  // write checks it and stores under one lock, so a check cannot pass just before a sign-out.
   const generations = yield* Ref.make<ReadonlyMap<string, number>>(new Map());
+  const writes = yield* Semaphore.make(1);
 
   const read = (id: string, resource: string) =>
     secrets.get(secretName(id)).pipe(
@@ -119,9 +170,13 @@ const make = Effect.gen(function* () {
     generation: number,
     change: (stored: StoredSignIn) => StoredSignIn,
   ) {
-    if ((yield* generationOf(id)) !== generation) return;
-    const next = yield* encodeStored(change((yield* read(id, resource)) ?? { resource }));
-    yield* secrets.set(secretName(id), new TextEncoder().encode(next));
+    yield* writes.withPermits(1)(
+      Effect.gen(function* () {
+        if ((yield* generationOf(id)) !== generation) return;
+        const next = yield* encodeStored(change((yield* read(id, resource)) ?? { resource }));
+        yield* secrets.set(secretName(id), new TextEncoder().encode(next));
+      }),
+    );
   }, Effect.orDie);
 
   const provider = (
@@ -175,8 +230,10 @@ const make = Effect.gen(function* () {
 
   const start = Effect.fn("McpRemoteAuth.start")(function* (id: string, resource: string) {
     const now = yield* Clock.currentTimeMillis;
+    const challenge = yield* readChallenge(http, resource);
     const flow: PendingSignIn = {
       resource,
+      challenge,
       state: (yield* random.uuidV4()).replaceAll("-", ""),
       expiresAt: now + PENDING_TTL_MS,
     };
@@ -187,7 +244,7 @@ const make = Effect.gen(function* () {
           provider(id, resource, await run(generationOf(id)), flow, (url) => {
             authorizationUrl = url.toString();
           }),
-          { serverUrl: resource },
+          { serverUrl: resource, ...challenge },
         ),
       catch: authFailure,
     });
@@ -214,7 +271,13 @@ const make = Effect.gen(function* () {
     });
     pending.delete(id);
     const denied = callback.searchParams.get("error");
-    if (denied !== null) return yield* signInError(`The sign-in was not approved (${denied}).`);
+    if (denied !== null) {
+      return yield* signInError(
+        /^[a-z_]{1,64}$/u.test(denied)
+          ? `The sign-in was not approved (${denied}).`
+          : "The sign-in was not approved.",
+      );
+    }
     const generation = yield* generationOf(id);
     const result = yield* Effect.tryPromise({
       try: () =>
@@ -222,6 +285,7 @@ const make = Effect.gen(function* () {
           provider(id, resource, generation, flow, () => {}),
           {
             serverUrl: resource,
+            ...flow.challenge,
             authorizationCode: callback.searchParams.get("code") ?? "",
           },
         ),
@@ -233,8 +297,11 @@ const make = Effect.gen(function* () {
 
   const forget = Effect.fn("McpRemoteAuth.forget")(function* (id: string) {
     pending.delete(id);
-    yield* Ref.update(generations, (all) => new Map(all).set(id, (all.get(id) ?? 0) + 1));
-    yield* secrets.remove(secretName(id)).pipe(Effect.ignore);
+    yield* writes.withPermits(1)(
+      Ref.update(generations, (all) => new Map(all).set(id, (all.get(id) ?? 0) + 1)).pipe(
+        Effect.andThen(secrets.remove(secretName(id)).pipe(Effect.ignore)),
+      ),
+    );
   });
 
   return McpRemoteAuth.of({
@@ -251,5 +318,5 @@ const make = Effect.gen(function* () {
 export const layer: Layer.Layer<
   McpRemoteAuth,
   never,
-  ServerSecretStore.ServerSecretStore | SecureRandom.SecureRandom
+  ServerSecretStore.ServerSecretStore | SecureRandom.SecureRandom | HttpClient.HttpClient
 > = Layer.effect(McpRemoteAuth, make);

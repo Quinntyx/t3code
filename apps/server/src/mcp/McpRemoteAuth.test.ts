@@ -6,6 +6,7 @@ import { expect, it } from "@effect/vitest";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import * as Effect from "effect/Effect";
+import { FetchHttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
@@ -15,7 +16,10 @@ import { connectRemote } from "./RemoteMcpConnection.ts";
 
 const CALLBACK = "http://127.0.0.1:33418/callback";
 
-/** An authorization server with dynamic registration, and an MCP endpoint it protects. */
+/**
+ * An authorization server with dynamic registration, and an MCP endpoint it protects. Its resource
+ * metadata is only at the address its `WWW-Authenticate` challenge names, not a well-known one.
+ */
 const startFixture = Effect.acquireRelease(
   Effect.promise(
     () =>
@@ -27,23 +31,26 @@ const startFixture = Effect.acquireRelease(
         };
         const server = NodeHttp.createServer((req, res) => {
           const url = new URL(req.url ?? "/", origin);
-          if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
-            return json(res, { resource: `${origin}/mcp`, authorization_servers: [origin] });
-          }
-          if (url.pathname === "/.well-known/oauth-authorization-server") {
+          if (url.pathname === "/metadata-named-only-by-the-challenge") {
             return json(res, {
-              issuer: origin,
-              authorization_endpoint: `${origin}/authorize`,
-              token_endpoint: `${origin}/token`,
-              registration_endpoint: `${origin}/register`,
+              resource: `${origin}/mcp`,
+              authorization_servers: [`${origin}/as`],
+            });
+          }
+          if (url.pathname === "/.well-known/oauth-authorization-server/as") {
+            return json(res, {
+              issuer: `${origin}/as`,
+              authorization_endpoint: `${origin}/as/authorize`,
+              token_endpoint: `${origin}/as/token`,
+              registration_endpoint: `${origin}/as/register`,
               response_types_supported: ["code"],
               code_challenge_methods_supported: ["S256"],
             });
           }
-          if (url.pathname === "/register") {
+          if (url.pathname === "/as/register") {
             return json(res, { client_id: "t3-client", redirect_uris: [CALLBACK] }, 201);
           }
-          if (url.pathname === "/token") {
+          if (url.pathname === "/as/token") {
             let body = "";
             req.on("data", (chunk: Buffer) => (body += chunk.toString()));
             req.on("end", () => {
@@ -57,7 +64,7 @@ const startFixture = Effect.acquireRelease(
           if (url.pathname === "/mcp") {
             if (req.headers.authorization !== "Bearer good-token") {
               res.writeHead(401, {
-                "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+                "www-authenticate": `Bearer resource_metadata="${origin}/metadata-named-only-by-the-challenge"`,
               });
               return res.end();
             }
@@ -93,7 +100,7 @@ const layerMemorySecrets = Layer.sync(ServerSecretStore.ServerSecretStore, () =>
 });
 
 const layer = McpRemoteAuth.layer.pipe(
-  Layer.provide(Layer.merge(layerMemorySecrets, NodeCrypto.layer)),
+  Layer.provide(Layer.mergeAll(layerMemorySecrets, NodeCrypto.layer, FetchHttpClient.layer)),
 );
 
 const listTools = (url: string, auth: McpRemoteAuth.McpRemoteAuth["Service"]) =>
@@ -117,7 +124,7 @@ it.live("signs a remote server in with a pasted callback and connects with its t
     expect(refused.needsSignIn).toBe(true);
 
     const approval = new URL((yield* auth.start("notes", url)) ?? "");
-    expect(approval.origin + approval.pathname).toBe(`${origin}/authorize`);
+    expect(approval.origin + approval.pathname).toBe(`${origin}/as/authorize`);
     expect(approval.searchParams.get("redirect_uri")).toBe(CALLBACK);
     const state = approval.searchParams.get("state") ?? "";
 

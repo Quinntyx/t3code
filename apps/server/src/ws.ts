@@ -1487,23 +1487,7 @@ export const layerWsRpc = (
       const externalMcpServers = yield* ExternalMcpServers.ExternalMcpServers;
       const mcpCatalog = yield* McpCatalogService.McpCatalogService;
       const mcpServerStates = externalMcpServers.states.pipe(
-        Effect.map((servers) => ({
-          servers: servers.map((server) => ({
-            id: server.id,
-            phase: server.running
-              ? ("running" as const)
-              : server.starting
-                ? ("starting" as const)
-                : server.needsSignIn
-                  ? ("needs-sign-in" as const)
-                  : server.failure !== undefined
-                    ? ("error" as const)
-                    : ("stopped" as const),
-            tools: server.tools,
-            ...(server.failure === undefined ? {} : { error: server.failure }),
-            signedIn: server.signedIn,
-          })),
-        })),
+        Effect.map((servers) => ({ servers: servers.map(ExternalMcpServers.runtimeStateOf) })),
       );
       const acpRegistryRuntimeCoordinator =
         yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;

@@ -215,3 +215,31 @@ describe("McpBundleInstaller", () => {
     ),
   );
 });
+
+it.live("removes nothing at startup while the settings file cannot be read", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const config = yield* ServerConfig.ServerConfig;
+    const root = path.join(config.stateDir, "mcp-bundles");
+    yield* fs.makeDirectory(path.join(root, "installed"), { recursive: true });
+    // An unreadable file answers defaults, which name no servers.
+    const unreadableSettings = Layer.effect(
+      ServerSettings.ServerSettingsService,
+      Effect.map(ServerSettings.ServerSettingsService, (settings) => ({
+        ...settings,
+        fileReadable: Effect.succeed(false),
+      })),
+    ).pipe(Layer.provide(ServerSettings.ServerSettingsService.layerTest()));
+    yield* McpBundleInstaller.McpBundleInstaller.pipe(
+      Effect.provide(McpBundleInstaller.layer.pipe(Layer.provide(unreadableSettings))),
+    );
+    expect(yield* fs.readDirectory(root)).toEqual(["installed"]);
+  }).pipe(
+    Effect.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcpb-unreadable-" }).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
+  ),
+);

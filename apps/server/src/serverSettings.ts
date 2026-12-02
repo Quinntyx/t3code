@@ -273,6 +273,12 @@ export class ServerSettingsService extends Context.Service<
 
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    /**
+     * False while settings.json exists but cannot be parsed, when `getSettings` answers defaults.
+     * Anything that deletes data because a setting is gone must not act on those defaults.
+     */
+    readonly fileReadable: Effect.Effect<boolean>;
+
     readonly updateSettings: (
       patch: ServerSettingsPatch,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
@@ -349,6 +355,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       ),
     withSettingsSnapshot: (use) =>
       writeSemaphore.withPermits(1)(getSettings.pipe(Effect.flatMap(use))),
+    fileReadable: Effect.succeed(true),
     streamChanges: Stream.empty,
     subscribeChanges: Effect.succeed(Stream.empty),
   } satisfies ServerSettingsService["Service"];
@@ -1449,6 +1456,10 @@ const make = Effect.gen(function* () {
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
+    fileReadable: Cache.get(settingsCache, cacheKey).pipe(
+      Effect.map((loaded) => Option.isNone(loaded.parseFailure)),
+      Effect.orElseSucceed(() => false),
+    ),
     updateSettings: (patch) =>
       updateAndPersistSettings(patch, (current) =>
         ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(

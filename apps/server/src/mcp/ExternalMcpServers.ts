@@ -5,7 +5,11 @@ import {
 } from "@t3tools/shared/mcpRegistration";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
-import { McpServerSignInError, type RegisteredMcpServerEntry } from "@t3tools/contracts";
+import {
+  McpServerSignInError,
+  type McpServerRuntimeState,
+  type RegisteredMcpServerEntry,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 
@@ -84,6 +88,23 @@ export interface ExternalMcpServerState {
   readonly needsSignIn: boolean;
   readonly signedIn: boolean;
 }
+
+/** A server's state as clients see it. */
+export const runtimeStateOf = (server: ExternalMcpServerState): McpServerRuntimeState => ({
+  id: server.id,
+  phase: server.running
+    ? "running"
+    : server.starting
+      ? "starting"
+      : server.needsSignIn
+        ? "needs-sign-in"
+        : server.failure !== undefined
+          ? "error"
+          : "stopped",
+  tools: server.tools,
+  ...(server.failure === undefined ? {} : { error: server.failure }),
+  signedIn: server.signedIn,
+});
 
 interface ServerFailure {
   readonly message: string;
@@ -704,8 +725,12 @@ const make = Effect.gen(function* () {
       );
     });
     yield* Effect.forEach(toStart, forkStart, { discard: true });
-    const previous = yield* Ref.getAndSet(previousEntries, desiredById);
-    if (previous !== undefined) yield* release(previous, next.registeredMcpServers);
+    // Defaults from an unreadable settings file are not removals; the last readable set stays the
+    // baseline, so repairing the file releases nothing either.
+    if (yield* settings.fileReadable) {
+      const previous = yield* Ref.getAndSet(previousEntries, desiredById);
+      if (previous !== undefined) yield* release(previous, next.registeredMcpServers);
+    }
     // Each start announces itself when it settles.
     if (stopped || toStart.length === 0) yield* announce;
   });

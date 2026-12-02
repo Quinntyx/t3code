@@ -32,7 +32,7 @@ import {
 } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { RadioGroup, RadioGroupItem } from "../ui/radio-group";
-import { defaultToolName, newServerId } from "./CapabilitiesSettings.logic";
+import { defaultToolName, newServerId, sameListing } from "./CapabilitiesSettings.logic";
 import { McpConfigFields } from "./McpConfigFields";
 import { useSettingsScope } from "./SettingsScopeContext";
 
@@ -71,11 +71,17 @@ export function McpInstallDialog({
   const writable = targets.filter((target) =>
     readEnvironmentScope(target.environmentId, AuthSettingsWriteScope),
   );
+  const hasListing = (environmentId: EnvironmentId) =>
+    (
+      writable.find((target) => target.environmentId === environmentId)?.settings
+        .registeredMcpServers ?? []
+    ).some((entry) => sameListing(entry.metadata?.origin, item.ref));
   const defaults = writable.filter(
     (target) =>
-      scope.kind === "environment" ||
-      linkedEnvironmentIds.length === 0 ||
-      linkedEnvironmentIds.includes(target.environmentId),
+      !hasListing(target.environmentId) &&
+      (scope.kind === "environment" ||
+        linkedEnvironmentIds.length === 0 ||
+        linkedEnvironmentIds.includes(target.environmentId)),
   );
   const [chosen, setChosen] = useState<ReadonlyArray<EnvironmentId>>(
     defaults.map((target) => target.environmentId),
@@ -279,24 +285,33 @@ export function McpInstallDialog({
             {writable.length > 1 ? (
               <div className="grid gap-2">
                 <span className="text-sm font-medium">{gt("Install on")}</span>
-                {writable.map((target) => (
-                  <label
-                    key={target.environmentId}
-                    className="flex items-center gap-2 text-sm text-muted-foreground"
-                  >
-                    <Checkbox
-                      checked={chosen.includes(target.environmentId)}
-                      onCheckedChange={(checked) =>
-                        setChosen((current) =>
-                          checked
-                            ? [...current, target.environmentId]
-                            : current.filter((id) => id !== target.environmentId),
-                        )
-                      }
-                    />
-                    {target.label}
-                  </label>
-                ))}
+                {writable.map((target) => {
+                  const installed = hasListing(target.environmentId);
+                  return (
+                    <label
+                      key={target.environmentId}
+                      className="flex items-center gap-2 text-sm text-muted-foreground"
+                    >
+                      <Checkbox
+                        checked={!installed && chosen.includes(target.environmentId)}
+                        disabled={installed}
+                        onCheckedChange={(checked) =>
+                          setChosen((current) =>
+                            checked
+                              ? [...current, target.environmentId]
+                              : current.filter((id) => id !== target.environmentId),
+                          )
+                        }
+                      />
+                      {target.label}
+                      {installed ? (
+                        <span className="text-xs">
+                          <T>already installed</T>
+                        </span>
+                      ) : null}
+                    </label>
+                  );
+                })}
               </div>
             ) : null}
 
