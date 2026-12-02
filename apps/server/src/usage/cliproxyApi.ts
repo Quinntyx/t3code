@@ -142,8 +142,9 @@ type HubManagementProvider = (typeof HubProviders.Type)["providers"][number];
 // GET /v8/management/models, the hub's exposed catalog in OpenAI list form.
 const HubModels = Schema.Struct({ data: Schema.Array(Schema.Struct({ id: Schema.String })) });
 const OptionalNumber = Schema.optional(Schema.NullOr(Schema.Number));
+// Any field can be missing; a row or window without what it needs is skipped, not the whole report.
 const HubUsageWindow = Schema.Struct({
-  id: Schema.String,
+  id: Schema.optional(Schema.NullOr(Schema.String)),
   label: Schema.optional(Schema.NullOr(Schema.String)),
   used_percent: OptionalNumber,
   used: OptionalNumber,
@@ -153,9 +154,9 @@ const HubUsageWindow = Schema.Struct({
   resets_at: Schema.optional(Schema.NullOr(Schema.String)),
 });
 const HubUsageAccount = Schema.Struct({
-  id: Schema.String,
+  id: Schema.optional(Schema.NullOr(Schema.String)),
   label: Schema.optional(Schema.NullOr(Schema.String)),
-  status: Schema.String,
+  status: Schema.optional(Schema.NullOr(Schema.String)),
   plan: Schema.optional(Schema.NullOr(Schema.String)),
   checked_at: Schema.optional(Schema.NullOr(Schema.String)),
   error: Schema.optional(Schema.NullOr(Schema.String)),
@@ -163,7 +164,7 @@ const HubUsageAccount = Schema.Struct({
 });
 type HubUsageAccount = typeof HubUsageAccount.Type;
 const HubUsage = Schema.Struct({
-  provider_id: Schema.String,
+  provider_id: Schema.optional(Schema.NullOr(Schema.String)),
   accounts: Schema.Array(HubUsageAccount),
 });
 
@@ -220,6 +221,25 @@ const isNotFound = (error: unknown) =>
   error.reason._tag === "StatusCodeError" &&
   error.reason.response.status === 404;
 
+const toSourceError = (error: unknown, unexpected: string) =>
+  isUsageLimitSourceError(error)
+    ? error
+    : new UsageLimitSourceError({
+        detail:
+          HttpClientError.isHttpClientError(error) || Cause.isTimeoutError(error)
+            ? describeManagementFailure(error)
+            : unexpected,
+      });
+
+/** None when the hub lacks the endpoint (an older hub); every other failure surfaces. */
+const unlessNotFound = <A, E, R>(request: Effect.Effect<A, E, R>, unexpected: string) =>
+  request.pipe(
+    Effect.asSome,
+    Effect.catch((error) =>
+      isNotFound(error) ? Effect.succeedNone : Effect.fail(toSourceError(error, unexpected)),
+    ),
+  );
+
 const decodeConsumeResponse = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
     Schema.Struct({
@@ -270,7 +290,7 @@ interface HubProvider {
   readonly read: (input: {
     readonly account: AuthFile;
     readonly call: HubCall;
-    /** The hub's own v8 usage report for this provider, fetched once per refresh; none on hubs without it. */
+    /** The hub's own v8 report for the account's provider, fetched once per refresh; none if absent. */
     readonly hubUsage: Effect.Effect<Option.Option<HubUsage>, UsageLimitSourceError>;
     readonly checkedAt: string;
   }) => Effect.Effect<HubReading, UsageLimitSourceError | Schema.SchemaError, Digest.Digest>;
@@ -357,7 +377,10 @@ const GROK_CLI_VERSION = "1.0.77";
 const ANTIGRAVITY_SUMMARY_URL =
   "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
 
-const claudeOAuthUsageLimits = Effect.fnUntraced(function* (call: HubCall, checkedAt: string) {
+const claudeOAuthUsageLimits = Effect.fn("CliproxyApi.claudeOAuthUsage")(function* (
+  call: HubCall,
+  checkedAt: string,
+) {
   const usage = yield* decodeClaudeUsage(yield* call("https://api.anthropic.com/api/oauth/usage"));
   const model_scoped = (usage.limits ?? []).flatMap((limit) =>
     limit.kind === "weekly_scoped" && limit.scope?.model && typeof limit.percent === "number"
@@ -407,7 +430,7 @@ const HUB_PROVIDERS = new Map<string, HubProvider>([
           };
         }
         const reported = report.value.accounts.find(
-          (entry) => entry.id.trim() === account.auth_index,
+          (entry) => entry.id?.trim() === account.auth_index,
         );
         if (!reported) {
           return yield* new UsageLimitSourceError({
@@ -538,6 +561,13 @@ const hubUsageAmount = (
     : {}),
 });
 
+const noUsageAllowance = (checkedAt: string) =>
+  makeUnavailableUsageLimits({
+    checkedAt,
+    reason: "unsupported",
+    message: "The hub reports no usage allowance for this account.",
+  });
+
 const hubAccountLimits = (
   account: HubUsageAccount,
   checkedAt: string,
@@ -557,7 +587,7 @@ const hubAccountLimits = (
   const windows: ServerProviderUsageWindow[] = [];
   const amounts: Array<ServerProviderUsageAmountLine> = [];
   for (const window of account.windows ?? []) {
-    const id = window.id.trim();
+    const id = window.id?.trim();
     if (!id) continue;
     const label = window.label?.trim() || id;
     const usedPercent = hubWindowUsedPercent(window);
@@ -587,13 +617,7 @@ const hubAccountLimits = (
     const resetsAt = isoOrUndefined(window.resets_at);
     amounts.push({ id, label, amount, ...(resetsAt ? { resetsAt } : {}) });
   }
-  if (windows.length === 0 && amounts.length === 0) {
-    return makeUnavailableUsageLimits({
-      checkedAt,
-      reason: "unsupported",
-      message: "The hub reports no usage allowance for this account.",
-    });
-  }
+  if (windows.length === 0 && amounts.length === 0) return noUsageAllowance(checkedAt);
   return {
     checkedAt,
     windows,
@@ -607,7 +631,10 @@ const claudeHubAccountLimits = (
   checkedAt: string,
 ): ServerProviderUsageLimits => {
   if (account.status !== "ok") return hubAccountLimits(account, checkedAt);
-  const windows = account.windows ?? [];
+  const windows = (account.windows ?? []).flatMap((window) => {
+    const id = window.id?.trim();
+    return id ? [{ ...window, id }] : [];
+  });
   const rollingWindow = (id: string) => {
     const window = windows.find((candidate) => candidate.id === id);
     return window
@@ -621,7 +648,7 @@ const claudeHubAccountLimits = (
     const display_name = /^weekly\s*·\s*(.+)$/i.exec(window.label?.trim() ?? "")?.[1] ?? slug;
     return [{ display_name, utilization, resets_at: window.resets_at ?? null }];
   });
-  return claudeUsageResponseToLimits({
+  const { limits } = claudeUsageResponseToLimits({
     checkedAt,
     response: {
       rate_limits_available: true,
@@ -631,7 +658,8 @@ const claudeHubAccountLimits = (
         model_scoped,
       },
     },
-  }).limits;
+  });
+  return limits.windows.length === 0 ? noUsageAllowance(checkedAt) : limits;
 };
 
 export const makeCliproxyApi = Effect.gen(function* () {
@@ -722,25 +750,6 @@ export const makeCliproxyApi = Effect.gen(function* () {
       Effect.flatMap(decodeHubUsage),
     );
 
-  const nativeProviderUsage = (hub: CliproxyHub, providerId: string) =>
-    providerUsage(hub, providerId).pipe(
-      Effect.asSome,
-      Effect.catch((error) =>
-        isNotFound(error)
-          ? Effect.succeed(Option.none<HubUsage>())
-          : Effect.fail(
-              isUsageLimitSourceError(error)
-                ? error
-                : new UsageLimitSourceError({
-                    detail:
-                      HttpClientError.isHttpClientError(error) || Cause.isTimeoutError(error)
-                        ? describeManagementFailure(error)
-                        : "The hub returned an unexpected usage report.",
-                  }),
-            ),
-      ),
-    );
-
   const readAccount = Effect.fn("CliproxyApi.readAccount")(function* (
     hub: CliproxyHub,
     account: AuthFile,
@@ -810,7 +819,12 @@ export const makeCliproxyApi = Effect.gen(function* () {
       if (!hubUsage.has(account.provider)) {
         hubUsage.set(
           account.provider,
-          yield* Effect.cached(nativeProviderUsage(hub, account.provider)),
+          yield* Effect.cached(
+            unlessNotFound(
+              providerUsage(hub, account.provider),
+              "The hub returned an unexpected usage report.",
+            ),
+          ),
         );
       }
     }
@@ -887,7 +901,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
       ];
     }
     return usage.success.accounts.flatMap((account): Array<UsageLimitSourceAccount> => {
-      const id = account.id.trim();
+      const id = account.id?.trim();
       if (!id) return [];
       const label = account.label?.trim();
       const plan = account.plan?.trim();
@@ -918,27 +932,13 @@ export const makeCliproxyApi = Effect.gen(function* () {
     },
     UsageLimitSourceError
   > {
-    const providers = yield* managementRequest(hub, "v8/management/providers").pipe(
-      Effect.flatMap(decodeHubProviders),
-      Effect.map((response) => response.providers),
-      // Only a hub without the endpoint keeps the legacy reader; auth and other failures surface.
-      Effect.catch((error) =>
-        isNotFound(error)
-          ? Effect.succeed(null)
-          : Effect.fail(
-              isUsageLimitSourceError(error)
-                ? error
-                : new UsageLimitSourceError({
-                    detail:
-                      HttpClientError.isHttpClientError(error) || Cause.isTimeoutError(error)
-                        ? describeManagementFailure(error)
-                        : "The hub returned an unexpected provider list.",
-                  }),
-            ),
-      ),
+    // Only a hub without the endpoint keeps the legacy reader; auth and other failures surface.
+    const discovered = yield* unlessNotFound(
+      managementRequest(hub, "v8/management/providers").pipe(Effect.flatMap(decodeHubProviders)),
+      "The hub returned an unexpected provider list.",
     );
-    if (providers === null) return yield* readNativeAccountsWithUnmetered(hub);
-    const enabled = providers.filter((provider) => !provider.disabled);
+    if (Option.isNone(discovered)) return yield* readNativeAccountsWithUnmetered(hub);
+    const enabled = discovered.value.providers.filter((provider) => !provider.disabled);
     const native = enabled.filter((provider) => HUB_PROVIDERS.has(provider.id));
     const unmeteredProviders: ReadonlyArray<UsageLimitSourceUnmeteredProvider> = enabled
       .filter((provider) => provider.usage_supported !== true && !HUB_PROVIDERS.has(provider.id))
@@ -1070,14 +1070,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
       Effect.flatMap(decodeHubModels),
       Effect.map((response) => [...new Set(response.data.map((model) => model.id))]),
       Effect.mapError((error) =>
-        isUsageLimitSourceError(error)
-          ? error
-          : new UsageLimitSourceError({
-              detail:
-                HttpClientError.isHttpClientError(error) || Cause.isTimeoutError(error)
-                  ? describeManagementFailure(error)
-                  : "The hub returned an unexpected model list.",
-            }),
+        toSourceError(error, "The hub returned an unexpected model list."),
       ),
     );
   });
