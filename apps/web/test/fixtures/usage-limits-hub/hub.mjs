@@ -62,8 +62,6 @@ const claudeUsage = (accounts, n0) => ({
   provider_id: "claude",
   accounts: Object.entries(accounts).flatMap(([id, account]) => {
     if (account.provider !== "claude") return [];
-    if (account.state === "refused") return [{ id, status: "error", error: "refused" }];
-    if (account.state === "malformed") return [{ id, status: "ok", windows: [{ id: "weekly" }] }];
     const [session, weekly, fable] = account.windows;
     const window = (windowId, label, [used, minutes]) => ({
       id: windowId,
@@ -96,7 +94,7 @@ NodeHttp.createServer((request, response) => {
   request.on("data", (chunk) => (raw += chunk));
   request.on("end", () => {
     const { scenario, n0 } = JSON.parse(NodeFS.readFileSync(statePath, "utf8"));
-    if (request.url.endsWith("/v8/management/providers/claude/usage")) {
+    if (request.method === "GET" && request.url.endsWith("/v8/management/providers/claude/usage")) {
       return json(response, claudeUsage(scenarios[scenario] ?? {}, n0));
     }
     const v8 = request.url.match(/\/v8\/management\/(?:models|providers(?:\/([^/]+)\/usage)?)$/);
