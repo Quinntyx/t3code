@@ -1,179 +1,321 @@
-import { mcpServerIdFromName, type RegisteredMcpServerEntry } from "@t3tools/contracts";
+import {
+  AuthSettingsWriteScope,
+  type EnvironmentId,
+  type McpServerRuntimeState,
+  type RegisteredMcpServerEntry,
+} from "@t3tools/contracts";
 import { parseMcpRegistration, type ParsedMcpRegistration } from "@t3tools/shared/mcpRegistration";
+import { useAtomValue } from "@effect/atom-react";
+import { Link } from "@tanstack/react-router";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { T, useGT } from "gt-react";
 import { PlusIcon, Trash2Icon } from "lucide-react";
-import { useState } from "react";
+import { useState, type ComponentProps, type ReactNode } from "react";
 
+import { readEnvironmentScope } from "../../state/session";
+import { serverEnvironment } from "../../state/server";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
-import { defaultToolName, validateEntry } from "./CapabilitiesSettings.logic";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import {
+  defaultToolName,
+  groupInstalledServers,
+  newServerId,
+  readCustomServer,
+  validateEntry,
+  type CustomServerRead,
+} from "./CapabilitiesSettings.logic";
+import { McpDirectory } from "./McpDirectory";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
-import { SettingsScopeNotice } from "./SettingsScopeNotice";
-import { useSettingsScope } from "./SettingsScopeContext";
 import { useSearchableSetting } from "./settingsSearch";
+import { useSettingsScope } from "./SettingsScopeContext";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
+
+const EMPTY_STATES = Atom.make<
+  ReadonlyArray<{ servers: ReadonlyArray<McpServerRuntimeState> } | null>
+>([]).pipe(Atom.withLabel("web:mcp-runtime-states:empty"));
+
+const runtimeStatesAtom = Atom.family((key: string) => {
+  const environmentIds = JSON.parse(key) as ReadonlyArray<EnvironmentId>;
+  const states = environmentIds.map((environmentId) =>
+    serverEnvironment.mcpServerStates({ environmentId, input: {} }),
+  );
+  return Atom.make((get) =>
+    states.map((state) => AsyncResult.getOrElse(get(state), () => null)),
+  ).pipe(Atom.withLabel("web:mcp-runtime-states"));
+});
+
+/** Each environment's server runtimes, so a row can label the copy that lives there. */
+function useMcpRuntimeStates(environmentIds: ReadonlyArray<EnvironmentId>) {
+  const rows = useAtomValue(
+    environmentIds.length === 0 ? EMPTY_STATES : runtimeStatesAtom(JSON.stringify(environmentIds)),
+  );
+  return (environmentId: EnvironmentId, id: string) => {
+    const index = environmentIds.indexOf(environmentId);
+    const servers = (index === -1 ? null : rows[index])?.servers ?? [];
+    return servers.find((state) => state.id === id);
+  };
+}
 
 export function CapabilitiesSettingsPanel() {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
-  const { environment, scope } = useSettingsScope();
-
+  const { scope, targets, environment } = useSettingsScope();
+  const stateOf = useMcpRuntimeStates(targets.map((target) => target.environmentId));
+  const single = scope.kind === "environment";
   const entries = settings.registeredMcpServers;
+  const grouped = groupInstalledServers(
+    targets.map((target) => ({
+      environmentId: target.environmentId,
+      entries: target.settings.registeredMcpServers,
+    })),
+  );
+  const labelOf = (environmentId: EnvironmentId) =>
+    targets.find((target) => target.environmentId === environmentId)?.label ?? environmentId;
 
-  // A server runs on the machine that registered it, so its list is that machine's alone.
-  if (scope.kind !== "environment" || environment === null) {
-    return (
-      <SettingsPageContainer>
-        <SettingsSection id="capabilities" title={gt("MCP servers")}>
-          <SettingsScopeNotice target="environment" inline>
-            {gt("Choose one environment to manage the MCP servers it runs.")}
-          </SettingsScopeNotice>
-        </SettingsSection>
-      </SettingsPageContainer>
-    );
-  }
+  const remove = (id: string) => updateSettings({ registeredMcpServers: { [id]: null } });
+  const status = (environmentId: EnvironmentId, entry: RegisteredMcpServerEntry) => (
+    <ServerStatus enabled={entry.enabled} state={stateOf(environmentId, entry.id)} />
+  );
 
   return (
     <SettingsPageContainer>
-      <SettingsSection id="capabilities" title={gt("MCP servers")}>
-        <SettingsRow
-          serverScoped
-          settingKeys={["registeredMcpServers"]}
-          {...searchableSetting("mcp-servers")}
-          title={gt("Local MCP servers")}
-          description={gt(
-            "T3 Code starts each enabled server on this machine and gives its tools to agents as native tools. Only servers it can launch itself (stdio) are supported.",
-          )}
-        />
-      </SettingsSection>
+      <McpDirectory />
 
-      <RegisterServerForm
-        existing={entries}
-        onAdd={(entry) => updateSettings({ registeredMcpServers: { [entry.id]: entry } })}
-      />
-
-      <SettingsSection id="registered-servers" title={gt("Registered servers")}>
-        {entries.length === 0 ? (
+      <SettingsSection id="capabilities" title={gt("Installed")}>
+        {single && environment !== null
+          ? entries.map((entry) => (
+              <SettingsRow
+                key={entry.id}
+                id={`mcp-server-${entry.id}`}
+                title={
+                  <Link
+                    to="/settings/mcp/$serverId"
+                    params={{ serverId: entry.id }}
+                    className="hover:underline"
+                  >
+                    {entry.name}
+                  </Link>
+                }
+                description={gt("Agents call its tools as {pattern}.", {
+                  pattern: `${entry.toolName}_<tool>`,
+                })}
+                status={status(environment.environmentId, entry)}
+                control={
+                  <Switch
+                    checked={entry.enabled}
+                    onCheckedChange={(enabled) =>
+                      updateSettings({ registeredMcpServers: { [entry.id]: { enabled } } })
+                    }
+                    aria-label={gt("Run {name}", { name: entry.name })}
+                  />
+                }
+                resetAction={<RemoveButton name={entry.name} onClick={() => remove(entry.id)} />}
+              />
+            ))
+          : grouped.map((row) => (
+              <SettingsRow
+                key={row.id}
+                title={row.name}
+                status={
+                  <div className="flex flex-wrap justify-end gap-1">
+                    {row.environments.map(({ environmentId, entry }) => {
+                      const state = stateOf(environmentId, entry.id);
+                      return (
+                        <StatusBadge
+                          key={environmentId}
+                          variant={statusVariant(state, entry.enabled)}
+                          note={entry.enabled ? state?.error : undefined}
+                        >
+                          {labelOf(environmentId)} · {phaseLabel(gt, state, entry.enabled)}
+                        </StatusBadge>
+                      );
+                    })}
+                  </div>
+                }
+                control={
+                  <Switch
+                    checked={row.environments.every(({ entry }) => entry.enabled)}
+                    onCheckedChange={(enabled) =>
+                      updateSettings({ registeredMcpServers: { [row.id]: { enabled } } })
+                    }
+                    aria-label={gt("Run {name}", { name: row.name })}
+                  />
+                }
+                resetAction={<RemoveButton name={row.name} onClick={() => remove(row.id)} />}
+              />
+            ))}
+        {single ? null : (
           <SettingsRow
             {...searchableSetting("registered-servers")}
-            description={gt("No MCP servers are registered yet.")}
+            description={gt("Choose one environment to change a server's settings or sign it in.")}
           />
-        ) : (
-          entries.map((entry) => (
-            <SettingsRow
-              key={entry.id}
-              id={`mcp-server-${entry.id}`}
-              title={entry.name}
-              description={gt("Agents call its tools as {pattern}.", {
-                pattern: `${entry.toolName}_<tool>`,
-              })}
-              control={
-                <EnableSwitch
-                  checked={entry.enabled}
-                  onChange={(enabled) =>
-                    updateSettings({
-                      registeredMcpServers: { [entry.id]: { enabled } },
-                    })
-                  }
-                />
-              }
-              resetAction={
-                <Button
-                  size="icon-xs"
-                  variant="ghost-destructive"
-                  aria-label={gt("Remove {name}", { name: entry.name })}
-                  onClick={() => updateSettings({ registeredMcpServers: { [entry.id]: null } })}
-                >
-                  <Trash2Icon className="size-3.5" />
-                </Button>
-              }
-            />
-          ))
         )}
+        {single && entries.length === 0 ? (
+          <SettingsRow
+            {...searchableSetting("registered-servers")}
+            description={gt("No MCP servers are installed on this environment yet.")}
+          />
+        ) : null}
       </SettingsSection>
+
+      <AddServerForm
+        existing={entries}
+        writable={targets
+          .filter((target) => readEnvironmentScope(target.environmentId, AuthSettingsWriteScope))
+          .map((target) => target.label)}
+        onAdd={(entry) => updateSettings({ registeredMcpServers: { [entry.id]: entry } })}
+      />
     </SettingsPageContainer>
   );
 }
 
-function EnableSwitch({
-  checked,
-  onChange,
+const phaseLabel = (
+  gt: (message: string) => string,
+  state: McpServerRuntimeState | undefined,
+  enabled: boolean,
+) => {
+  const phase = enabled ? (state?.phase ?? "starting") : "off";
+  switch (phase) {
+    case "running":
+      return gt("Running");
+    case "needs-sign-in":
+      return gt("Needs sign-in");
+    case "error":
+      return gt("Error");
+    case "starting":
+      return gt("Starting");
+    default:
+      return gt("Off");
+  }
+};
+
+const statusVariant = (state: McpServerRuntimeState | undefined, enabled: boolean) => {
+  if (!enabled || state?.phase === "stopped") return "outline" as const;
+  switch (state?.phase) {
+    case "running":
+      return "success" as const;
+    case "needs-sign-in":
+      return "warning" as const;
+    case "error":
+      return "error" as const;
+    default:
+      return "info" as const;
+  }
+};
+
+function ServerStatus({
+  enabled,
+  state,
 }: {
-  checked: boolean;
-  onChange: (enabled: boolean) => void;
+  readonly enabled: boolean;
+  readonly state: McpServerRuntimeState | undefined;
 }) {
   const gt = useGT();
   return (
-    <Switch
-      checked={checked}
-      onCheckedChange={(next) => onChange(Boolean(next))}
-      aria-label={checked ? gt("Disable this server") : gt("Enable this server")}
-    />
+    <StatusBadge variant={statusVariant(state, enabled)} note={enabled ? state?.error : undefined}>
+      {phaseLabel(gt, state, enabled)}
+    </StatusBadge>
   );
 }
 
-function RegisterServerForm({
+/** A phase badge whose error, when there is one, is readable on hover and by keyboard. */
+function StatusBadge({
+  variant,
+  note,
+  children,
+}: {
+  readonly variant: ComponentProps<typeof Badge>["variant"];
+  readonly note: string | undefined;
+  readonly children: ReactNode;
+}) {
+  const badge = (
+    <Badge size="sm" variant={variant}>
+      {children}
+    </Badge>
+  );
+  if (note === undefined) return badge;
+  return (
+    <Tooltip>
+      <TooltipTrigger render={<span className="inline-flex" />}>{badge}</TooltipTrigger>
+      <TooltipPopup>{note}</TooltipPopup>
+    </Tooltip>
+  );
+}
+
+function RemoveButton({ name, onClick }: { readonly name: string; readonly onClick: () => void }) {
+  const gt = useGT();
+  return (
+    <Button
+      size="icon-xs"
+      variant="ghost-destructive"
+      aria-label={gt("Remove {name}", { name })}
+      onClick={onClick}
+    >
+      <Trash2Icon className="size-3.5" />
+    </Button>
+  );
+}
+
+interface AddDraft {
+  readonly read: CustomServerRead;
+  readonly json: unknown;
+  readonly parsed: ParsedMcpRegistration;
+}
+
+function AddServerForm({
   existing,
+  writable,
   onAdd,
 }: {
-  existing: ReadonlyArray<RegisteredMcpServerEntry>;
-  onAdd: (entry: RegisteredMcpServerEntry) => void;
+  readonly existing: ReadonlyArray<RegisteredMcpServerEntry>;
+  readonly writable: ReadonlyArray<string>;
+  readonly onAdd: (entry: RegisteredMcpServerEntry) => void;
 }) {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
-  const [document, setDocument] = useState("");
+  const [text, setText] = useState("");
   const [bundleDir, setBundleDir] = useState("");
-  const [parsed, setParsed] = useState<ParsedMcpRegistration | null>(null);
+  const [draft, setDraft] = useState<AddDraft | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [toolName, setToolName] = useState("");
 
-  const readDocument = (next: string) => {
-    setDocument(next);
+  const readText = (next: string) => {
+    setText(next);
     setError(null);
-    if (next.trim() === "") {
-      setParsed(null);
+    setDraft(null);
+    if (next.trim() === "") return;
+    const read = readCustomServer(next);
+    if (read.kind === "error") {
+      setError(read.message);
       return;
     }
-    let json: unknown;
-    try {
-      json = JSON.parse(next);
-    } catch {
-      setParsed(null);
-      setError(gt("That is not valid JSON. Paste the whole server.json or MCPB manifest.json."));
+    const json = read.kind === "url" ? read.document : read.json;
+    const parsed = parseMcpRegistration(json);
+    if (!parsed.ok) {
+      setError(parsed.message);
       return;
     }
-    const result = parseMcpRegistration(json);
-    if (!result.ok) {
-      setParsed(null);
-      setError(result.message);
-      return;
-    }
-    setParsed(result.registration);
-    setToolName(defaultToolName(result.registration.name));
+    setDraft({ read, json, parsed: parsed.registration });
+    setToolName(defaultToolName(parsed.registration.name));
   };
 
   const add = () => {
-    if (parsed === null) return;
-    let json: unknown;
-    try {
-      json = JSON.parse(document);
-    } catch {
-      setError(gt("That is not valid JSON."));
-      return;
-    }
+    if (draft === null) return;
+    const mcpb = draft.parsed.sourceKind === "mcpb";
     const candidate: RegisteredMcpServerEntry = {
-      id: mcpServerIdFromName(parsed.name),
-      name: parsed.name,
+      id: newServerId(draft.parsed.name),
+      name: draft.parsed.name,
       toolName: toolName.trim(),
       enabled: true,
-      source:
-        parsed.sourceKind === "mcpb"
-          ? { kind: "mcpb", manifest: json, bundleDir: bundleDir.trim() }
-          : { kind: "server.json", document: json },
+      source: mcpb
+        ? { kind: "mcpb", manifest: draft.json, bundleDir: bundleDir.trim() }
+        : { kind: "server.json", document: draft.json },
       config: {},
     };
     const problem = validateEntry(candidate, existing);
@@ -181,42 +323,47 @@ function RegisterServerForm({
       setError(problem);
       return;
     }
-    if (
-      parsed.sourceKind === "mcpb" &&
-      candidate.source.kind === "mcpb" &&
-      candidate.source.bundleDir === ""
-    ) {
+    if (mcpb && bundleDir.trim() === "") {
       setError(gt("Set the bundle directory the manifest's files live in."));
       return;
     }
     onAdd(candidate);
-    setDocument("");
+    setText("");
     setBundleDir("");
-    setParsed(null);
+    setDraft(null);
     setToolName("");
     setError(null);
   };
 
   return (
-    <SettingsSection id="register-mcp-server" title={gt("Add an MCP server")}>
+    <SettingsSection id="register-mcp-server" title={gt("Add a server")}>
       <SettingsRow
         {...searchableSetting("register-mcp-server")}
         title={gt("Register a server")}
-        description={gt(
-          "Paste the server.json from the MCP Registry, or an MCPB manifest.json. T3 runs it from this machine; remote servers are not supported.",
-        )}
+        description={
+          writable.length > 1
+            ? gt(
+                "Paste its server.json, an MCPB manifest.json, or its https:// address. It is added to {environments}.",
+                {
+                  environments: writable.join(", "),
+                },
+              )
+            : gt(
+                "Paste its server.json, an MCPB manifest.json, or its https:// address. T3 Code runs it from this machine.",
+              )
+        }
       >
         <div className="flex flex-col gap-2">
           <Textarea
             aria-label={gt("Server document")}
             className="min-h-32 w-full"
             spellCheck={false}
-            // oxlint-disable-next-line t3code/no-untranslated-copy -- literal JSON snippet example
+            // oxlint-disable-next-line t3code/no-untranslated-copy -- literal example
             placeholder='{"name": "io.acme/team-notes", "packages": [ … ]}'
-            value={document}
-            onChange={(event) => readDocument(event.currentTarget.value)}
+            value={text}
+            onChange={(event) => readText(event.currentTarget.value)}
           />
-          {parsed?.sourceKind === "mcpb" ? (
+          {draft?.parsed.sourceKind === "mcpb" ? (
             <Input
               aria-label={gt("Bundle directory")}
               spellCheck={false}
@@ -228,11 +375,11 @@ function RegisterServerForm({
               }}
             />
           ) : null}
-          {parsed === null ? null : (
+          {draft === null ? null : (
             <Input
               aria-label={gt("Tool name prefix")}
               spellCheck={false}
-              placeholder={defaultToolName(parsed.name)}
+              placeholder={defaultToolName(draft.parsed.name)}
               value={toolName}
               onChange={(event) => {
                 setToolName(event.currentTarget.value);
@@ -242,7 +389,7 @@ function RegisterServerForm({
           )}
           {error === null ? null : <p className="text-xs text-destructive-foreground">{error}</p>}
           <div className="flex items-center justify-end">
-            <Button size="sm" variant="secondary" disabled={parsed === null} onClick={add}>
+            <Button size="sm" variant="secondary" disabled={draft === null} onClick={add}>
               <PlusIcon className="size-3.5" />
               <T>Register</T>
             </Button>

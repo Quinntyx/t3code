@@ -1,9 +1,15 @@
 import {
   maxMcpToolPrefixLength,
   mcpServerIdFromName,
+  type EnvironmentId,
+  type McpCatalogItem,
   type RegisteredMcpServerEntry,
 } from "@t3tools/contracts";
-import { isValidMcpToolName } from "@t3tools/shared/mcpRegistration";
+import {
+  isValidMcpToolName,
+  parseMcpRegistration,
+  remoteMcpDocument,
+} from "@t3tools/shared/mcpRegistration";
 
 import { msg } from "gt-react";
 import { m } from "~/i18n/messages";
@@ -37,4 +43,101 @@ export const validateEntry = (
     return m(msg("That server is already registered."));
   }
   return null;
+};
+
+const idAlphabet = "0123456789abcdefghijklmnopqrstuvwxyz";
+
+const randomIdSuffix = () =>
+  Array.from({ length: 6 }, () => idAlphabet[Math.floor(Math.random() * idAlphabet.length)]).join(
+    "",
+  );
+
+/**
+ * A new entry's id: the name's last segment plus a random suffix, so a server removed and installed
+ * again is a different entry, and a stale form cannot edit the new one. One install shares it.
+ */
+export const newServerId = (name: string, suffix: () => string = randomIdSuffix) =>
+  `${mcpServerIdFromName(name.slice(name.lastIndexOf("/") + 1)).slice(0, 40)}-${suffix()}`;
+
+export type CustomServerRead =
+  | { readonly kind: "document"; readonly json: unknown }
+  | { readonly kind: "url"; readonly document: unknown }
+  | { readonly kind: "error"; readonly message: string };
+
+/** What the paste box holds: a server.json, an MCPB manifest, or an endpoint address. */
+export const readCustomServer = (text: string): CustomServerRead => {
+  const trimmed = text.trim();
+  if (trimmed === "") {
+    return {
+      kind: "error",
+      message: m(msg("Paste a server.json, an MCPB manifest.json, or a https:// address.")),
+    };
+  }
+  if (/^https?:\/\//iu.test(trimmed)) {
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      return { kind: "error", message: m(msg("That is not a valid address.")) };
+    }
+    return { kind: "url", document: remoteMcpDocument(url.toString(), url.hostname) };
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(trimmed);
+  } catch {
+    return {
+      kind: "error",
+      message: m(msg("That is not valid JSON. Paste the whole server.json or MCPB manifest.json.")),
+    };
+  }
+  const parsed = parseMcpRegistration(json);
+  if (!parsed.ok) return { kind: "error", message: parsed.message };
+  return { kind: "document", json };
+};
+
+/** Public results arrive per registry: the first listing of a name wins, so GitHub comes first. */
+export const mergeCatalogItems = (
+  lists: ReadonlyArray<ReadonlyArray<McpCatalogItem>>,
+): ReadonlyArray<McpCatalogItem> => {
+  const seen = new Set<string>();
+  const merged: McpCatalogItem[] = [];
+  for (const item of lists.flat()) {
+    if (seen.has(item.name)) continue;
+    seen.add(item.name);
+    merged.push(item);
+  }
+  return merged;
+};
+
+export interface InstalledServerRow {
+  readonly id: string;
+  readonly name: string;
+  readonly environments: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly entry: RegisteredMcpServerEntry;
+  }>;
+}
+
+/** One row per server id across environments, in the order the environments list them. */
+export const groupInstalledServers = (
+  perEnvironment: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly entries: ReadonlyArray<RegisteredMcpServerEntry>;
+  }>,
+): ReadonlyArray<InstalledServerRow> => {
+  const rows = new Map<
+    string,
+    { id: string; name: string; environments: InstalledServerRow["environments"][number][] }
+  >();
+  for (const { environmentId, entries } of perEnvironment) {
+    for (const entry of entries) {
+      const existing = rows.get(entry.id);
+      const row = existing ?? { id: entry.id, name: entry.name, environments: [] };
+      rows.set(entry.id, row);
+      if (row.environments.some((member) => member.environmentId === environmentId)) continue;
+      row.environments.push({ environmentId, entry });
+    }
+  }
+  return [...rows.values()];
 };

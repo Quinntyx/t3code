@@ -1,0 +1,359 @@
+import {
+  AuthSettingsWriteScope,
+  type EnvironmentId,
+  type McpCatalogItem,
+  type RegisteredMcpServerConfigValue,
+} from "@t3tools/contracts";
+import {
+  isValidMcpToolName,
+  listMcpVariants,
+  missingMcpFields,
+  parseMcpRegistration,
+  type McpConfigValue,
+  type McpVariant,
+} from "@t3tools/shared/mcpRegistration";
+import { T, useGT } from "gt-react";
+import { useState } from "react";
+
+import { readEnvironmentScope } from "../../state/session";
+import { formatEnvironmentQueryError } from "../../state/query";
+import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "../ui/dialog";
+import { Input } from "../ui/input";
+import { RadioGroup, RadioGroupItem } from "../ui/radio-group";
+import { defaultToolName, newServerId } from "./CapabilitiesSettings.logic";
+import { McpConfigFields } from "./McpConfigFields";
+import { useSettingsScope } from "./SettingsScopeContext";
+
+interface DestinationRow {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  readonly status: "pending" | "installed" | "failed";
+  readonly missing: ReadonlyArray<string>;
+  readonly message: string | null;
+}
+
+const variantKey = (variant: McpVariant) => `${variant.kind}:${variant.index}`;
+
+const variantLabel = (variant: McpVariant, gt: ReturnType<typeof useGT>) =>
+  variant.kind === "remote"
+    ? gt("Connect to {label}", { label: variant.label })
+    : gt("Run on this machine ({label})", { label: variant.label });
+
+/**
+ * Installs one directory listing on the chosen environments. The id is chosen once, so a retry
+ * finishes the same registration instead of creating a second one.
+ */
+export function McpInstallDialog({
+  item,
+  linkedEnvironmentIds,
+  onClose,
+}: {
+  readonly item: McpCatalogItem;
+  /** Empty for a public listing, which every writable environment can install. */
+  readonly linkedEnvironmentIds: ReadonlyArray<EnvironmentId>;
+  readonly onClose: () => void;
+}) {
+  const gt = useGT();
+  const { scope, targets } = useSettingsScope();
+  const install = useAtomCommand(serverEnvironment.installMcpServer, { reportFailure: false });
+  const writable = targets.filter((target) =>
+    readEnvironmentScope(target.environmentId, AuthSettingsWriteScope),
+  );
+  const defaults = writable.filter(
+    (target) =>
+      scope.kind === "environment" ||
+      linkedEnvironmentIds.length === 0 ||
+      linkedEnvironmentIds.includes(target.environmentId),
+  );
+  const [chosen, setChosen] = useState<ReadonlyArray<EnvironmentId>>(
+    defaults.map((target) => target.environmentId),
+  );
+  const variants = (item.document === undefined ? [] : listMcpVariants(item.document)).filter(
+    (variant) => variant.unsupported === undefined,
+  );
+  const [variant, setVariant] = useState<McpVariant | null>(variants[0] ?? null);
+  const [toolName, setToolName] = useState(() => defaultToolName(item.name));
+  const [values, setValues] = useState<Readonly<Record<string, McpConfigValue>>>({});
+  const [id] = useState(() => newServerId(item.name));
+  const [rows, setRows] = useState<ReadonlyArray<DestinationRow> | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const parsed =
+    item.document === undefined
+      ? null
+      : parseMcpRegistration(
+          item.document,
+          variant === null ? undefined : { kind: variant.kind, index: variant.index },
+        );
+  const fields = parsed?.ok ? parsed.registration.fields : [];
+  const missing = item.document === undefined ? [] : missingMcpFields(fields, values);
+  const destinations = writable.filter((target) => chosen.includes(target.environmentId));
+  // Checked before the first install only: afterwards the destinations hold this very prefix.
+  const toolNameProblem =
+    rows !== null
+      ? null
+      : !isValidMcpToolName(toolName)
+        ? gt("Start with a lowercase letter and use only a-z, 0-9, _ and -.")
+        : destinations.some((target) =>
+              target.settings.registeredMcpServers.some((entry) => entry.toolName === toolName),
+            )
+          ? gt("Another registered server already uses that tool name.")
+          : null;
+
+  const run = async (destinationIds: ReadonlyArray<EnvironmentId>) => {
+    const byId = new Map(writable.map((target) => [target.environmentId, target.label]));
+    const rowFor = (environmentId: EnvironmentId): DestinationRow => ({
+      environmentId,
+      label: byId.get(environmentId) ?? environmentId,
+      status: "pending",
+      missing: [],
+      message: null,
+    });
+    setBusy(true);
+    setRows((current) => [
+      ...(current ?? []).filter((row) => !destinationIds.includes(row.environmentId)),
+      ...destinationIds.map(rowFor),
+    ]);
+    const config: Record<string, RegisteredMcpServerConfigValue> = {};
+    for (const [key, value] of Object.entries(values)) {
+      if (value !== undefined) config[key] = value;
+    }
+    const results = await Promise.all(
+      destinationIds.map(async (environmentId): Promise<DestinationRow> => {
+        const label = byId.get(environmentId) ?? environmentId;
+        const result = await install({
+          environmentId,
+          input: {
+            id,
+            toolName,
+            ref: item.ref,
+            ...(variant === null ? {} : { variant: { kind: variant.kind, index: variant.index } }),
+            config,
+          },
+        });
+        if (result._tag === "Failure") {
+          return {
+            environmentId,
+            label,
+            status: "failed",
+            missing: [],
+            message: formatEnvironmentQueryError(result.cause),
+          };
+        }
+        return {
+          environmentId,
+          label,
+          status: "installed",
+          missing: result.value.missing,
+          message: null,
+        };
+      }),
+    );
+    setBusy(false);
+    setRows((current) => [
+      ...(current ?? []).filter((row) => !destinationIds.includes(row.environmentId)),
+      ...results,
+    ]);
+    if (results.every((row) => row.status === "installed" && row.missing.length === 0)) onClose();
+  };
+
+  const failed = (rows ?? []).filter((row) => row.status === "failed");
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DialogPopup className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{item.displayName}</DialogTitle>
+          {item.description === undefined ? null : (
+            <DialogDescription>{item.description}</DialogDescription>
+          )}
+        </DialogHeader>
+        <DialogPanel>
+          <div className="grid gap-4">
+            {item.repositoryUrl === undefined && item.websiteUrl === undefined ? null : (
+              <div className="flex flex-wrap gap-3 text-xs">
+                {item.repositoryUrl === undefined ? null : (
+                  <a
+                    className="text-muted-foreground hover:text-foreground"
+                    href={item.repositoryUrl}
+                    rel="noreferrer"
+                    target="_blank"
+                  >
+                    <T>Source</T>
+                  </a>
+                )}
+                {item.websiteUrl === undefined ? null : (
+                  <a
+                    className="text-muted-foreground hover:text-foreground"
+                    href={item.websiteUrl}
+                    rel="noreferrer"
+                    target="_blank"
+                  >
+                    <T>Website</T>
+                  </a>
+                )}
+              </div>
+            )}
+
+            {variants.length > 1 ? (
+              <div className="grid gap-2">
+                <span className="text-sm font-medium">{gt("How it runs")}</span>
+                <RadioGroup
+                  value={variant === null ? "" : variantKey(variant)}
+                  onValueChange={(next) => {
+                    const picked = variants.find((candidate) => variantKey(candidate) === next);
+                    setVariant(picked ?? null);
+                    setValues({});
+                  }}
+                >
+                  {variants.map((candidate) => (
+                    <label key={variantKey(candidate)} className="flex items-start gap-2 text-sm">
+                      <RadioGroupItem value={variantKey(candidate)} className="mt-0.5" />
+                      <span>{variantLabel(candidate, gt)}</span>
+                    </label>
+                  ))}
+                </RadioGroup>
+              </div>
+            ) : null}
+
+            <div className="grid gap-1.5">
+              <span className="text-sm font-medium">{gt("Tool name prefix")}</span>
+              <Input
+                size="sm"
+                spellCheck={false}
+                aria-label={gt("Tool name prefix")}
+                aria-invalid={toolNameProblem !== null}
+                value={toolName}
+                onChange={(event) => setToolName(event.currentTarget.value.trim())}
+              />
+              <p className="text-xs text-muted-foreground">
+                {toolNameProblem ??
+                  gt("Agents call its tools as {pattern}.", { pattern: `${toolName}_<tool>` })}
+              </p>
+            </div>
+
+            {item.document === undefined ? (
+              <p className="text-sm text-muted-foreground">
+                <T>This bundle's settings appear after it is installed.</T>
+              </p>
+            ) : fields.length === 0 ? null : (
+              <div className="grid gap-3">
+                <McpConfigFields
+                  fields={fields}
+                  values={values}
+                  layout="stacked"
+                  onChange={(key, value) =>
+                    setValues((current) => {
+                      const next = { ...current };
+                      if (value === undefined) delete next[key];
+                      else next[key] = value;
+                      return next;
+                    })
+                  }
+                />
+                {missing.length === 0 ? null : (
+                  <p className="text-xs text-muted-foreground">
+                    <T>It will stay off until these are set.</T>
+                  </p>
+                )}
+              </div>
+            )}
+
+            {writable.length > 1 ? (
+              <div className="grid gap-2">
+                <span className="text-sm font-medium">{gt("Install on")}</span>
+                {writable.map((target) => (
+                  <label
+                    key={target.environmentId}
+                    className="flex items-center gap-2 text-sm text-muted-foreground"
+                  >
+                    <Checkbox
+                      checked={chosen.includes(target.environmentId)}
+                      onCheckedChange={(checked) =>
+                        setChosen((current) =>
+                          checked
+                            ? [...current, target.environmentId]
+                            : current.filter((id) => id !== target.environmentId),
+                        )
+                      }
+                    />
+                    {target.label}
+                  </label>
+                ))}
+              </div>
+            ) : null}
+
+            {rows === null ? null : (
+              <ul className="grid gap-1 text-sm">
+                {rows.map((row) => (
+                  <li key={row.environmentId}>
+                    {row.status === "pending" ? (
+                      <span className="text-muted-foreground">
+                        {gt("Installing on {environment}…", { environment: row.label })}
+                      </span>
+                    ) : row.status === "failed" ? (
+                      <span className="text-destructive-foreground">
+                        {gt("{environment} failed: {message}", {
+                          environment: row.label,
+                          message: row.message ?? "",
+                        })}
+                      </span>
+                    ) : row.missing.length > 0 ? (
+                      <span className="text-warning-foreground">
+                        {gt("{environment} installed, off until set: {keys}", {
+                          environment: row.label,
+                          keys: row.missing.join(", "),
+                        })}
+                      </span>
+                    ) : (
+                      <span className="text-success-foreground">
+                        {gt("Installed on {environment}", { environment: row.label })}
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </DialogPanel>
+        <DialogFooter variant="bare">
+          <Button variant="outline" onClick={onClose}>
+            {rows === null ? <T>Cancel</T> : <T>Close</T>}
+          </Button>
+          {rows !== null && failed.length === 0 ? null : failed.length === 0 ? (
+            <Button
+              disabled={busy || toolNameProblem !== null || destinations.length === 0}
+              onClick={() => void run(destinations.map((target) => target.environmentId))}
+            >
+              <T>Install</T>
+            </Button>
+          ) : (
+            <Button
+              disabled={busy}
+              onClick={() => void run(failed.map((row) => row.environmentId))}
+            >
+              <T>Retry failed</T>
+            </Button>
+          )}
+        </DialogFooter>
+      </DialogPopup>
+    </Dialog>
+  );
+}
