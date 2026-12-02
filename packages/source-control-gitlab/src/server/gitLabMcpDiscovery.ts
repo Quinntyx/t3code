@@ -120,6 +120,10 @@ const readBody = Effect.fn("readBody")(function* <E>(
   return size > maxBytes ? undefined : text + decoder.decode();
 });
 
+// glab holds either a personal access token or an OAuth token from a web login; GitLab reads the
+// second only from `Authorization`, which takes the first too.
+const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
+
 /** @public */
 export const make = Effect.gen(function* () {
   const cli = yield* GitLabCli.GitLabCli;
@@ -174,7 +178,7 @@ export const make = Effect.gen(function* () {
     const answered = yield* httpClient
       .execute(HttpClientRequest.get(`https://${host}/api/v4/${path}`))
       .pipe(
-        withCredential({ origin: `https://${host}`, headers: { "private-token": token } }),
+        withCredential({ origin: `https://${host}`, headers: bearer(token) }),
         Effect.timeoutOption(30_000),
         Effect.mapError(() => unavailable(`Could not reach GitLab at ${host}.`)),
       );
@@ -439,7 +443,7 @@ export const make = Effect.gen(function* () {
       return yield* downloadMcpArtifact({
         httpClient,
         url,
-        credential: { origin: forgeOrigin, headers: { "private-token": token } },
+        credential: { origin: forgeOrigin, headers: bearer(token) },
         maxBytes: input.maxBytes,
         label: "GitLab",
       });

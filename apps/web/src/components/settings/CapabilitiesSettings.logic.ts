@@ -106,18 +106,23 @@ export const readCustomServer = (text: string): CustomServerRead => {
   return { kind: "document", json };
 };
 
-/** Public results arrive per registry: the first listing of a name wins, so GitHub comes first. */
+const installable = (item: McpCatalogItem) =>
+  item.variants === undefined || item.variants.some((variant) => variant.unsupported === undefined);
+
+/**
+ * Public results arrive per registry and show one listing per name: the first that T3 can
+ * install, in the order the lists come, so a listing it cannot run never hides one it can.
+ */
 export const mergeCatalogItems = (
   lists: ReadonlyArray<ReadonlyArray<McpCatalogItem>>,
 ): ReadonlyArray<McpCatalogItem> => {
-  const seen = new Set<string>();
-  const merged: McpCatalogItem[] = [];
+  const byName = new Map<string, McpCatalogItem>();
   for (const item of lists.flat()) {
-    if (seen.has(item.name)) continue;
-    seen.add(item.name);
-    merged.push(item);
+    const kept = byName.get(item.name);
+    if (kept === undefined || (!installable(kept) && installable(item)))
+      byName.set(item.name, item);
   }
-  return merged;
+  return [...byName.values()];
 };
 
 /**

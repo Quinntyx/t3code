@@ -295,19 +295,33 @@ const make = Effect.gen(function* () {
       accessToken: async () => token,
       refresh: async () => {
         const challenge = await run(readChallenge(http, resource));
-        const tokenOrigin = (await run(read(id, resource)))?.tokenOrigin;
+        const pinned = pinnedFetch((await run(read(id, resource)))?.tokenOrigin);
+        // The SDK turns a failed renewal into a plain "not authorized", whatever failed, so the
+        // requests it made say whether the server was unreachable rather than refusing.
+        let unreachable = false;
+        const watched: typeof pinned = async (input, init) => {
+          try {
+            const response = await pinned(input, init);
+            if (response.status >= 500) unreachable = true;
+            return response;
+          } catch (cause) {
+            if (!(cause instanceof RefusedRequest)) unreachable = true;
+            throw cause;
+          }
+        };
         const result = await auth(unattended, {
           serverUrl: resource,
           ...challenge,
-          fetchFn: pinnedFetch(tokenOrigin),
-        }).catch((cause: unknown) => {
-          // A network failure may pass; anything refused, by the SDK or here, means signing in again.
-          throw cause instanceof TypeError && !(cause instanceof RefusedRequest)
-            ? cause
-            : new UnauthorizedError("Sign in again.");
-        });
-        if (result !== "AUTHORIZED") throw new UnauthorizedError("Sign in again.");
-        token = (await run(read(id, resource)))?.tokens?.access_token ?? token;
+          fetchFn: watched,
+        }).catch(() => "REFUSED" as const);
+        if (result === "AUTHORIZED") {
+          token = (await run(read(id, resource)))?.tokens?.access_token ?? token;
+          return;
+        }
+        // An outage may pass, so the connection stays; anything refused means signing in again.
+        throw unreachable
+          ? new TypeError("The sign-in server could not be reached.")
+          : new UnauthorizedError("Sign in again.");
       },
       requireScope: (scope) =>
         run(update(id, resource, generation, (s) => ({ ...s, scope: scopeUnion(s.scope, scope) }))),
@@ -328,7 +342,7 @@ const make = Effect.gen(function* () {
     const kept =
       stored?.tokens !== undefined &&
       stored.tokenOrigin !== undefined &&
-      (stored.scope ?? "").split(/\s+/u).every((wanted) => wanted === "" || granted.has(wanted));
+      (scope ?? "").split(/\s+/u).every((wanted) => wanted === "" || granted.has(wanted));
     if (stored?.tokens !== undefined && !kept) {
       yield* update(id, resource, generation, ({ tokens: _tokens, ...rest }) => rest);
     }
@@ -340,18 +354,25 @@ const make = Effect.gen(function* () {
       expiresAt: now + PENDING_TTL_MS,
     };
     let authorizationUrl: string | undefined;
+    const attempt = (fetchFn: typeof oauthFetch) =>
+      auth(
+        provider(id, resource, generation, flow, (url) => {
+          authorizationUrl = url.toString();
+        }),
+        { serverUrl: resource, ...challenge, fetchFn },
+      );
     const result = yield* Effect.tryPromise({
-      try: async () =>
-        auth(
-          provider(id, resource, generation, flow, (url) => {
-            authorizationUrl = url.toString();
-          }),
-          {
-            serverUrl: resource,
-            ...challenge,
-            fetchFn: kept ? pinnedFetch(stored.tokenOrigin) : oauthFetch,
-          },
-        ),
+      try: async () => {
+        if (!kept) return attempt(oauthFetch);
+        try {
+          return await attempt(pinnedFetch(stored.tokenOrigin));
+        } catch (cause) {
+          if (!(cause instanceof RefusedRequest)) throw cause;
+          // The tokens' issuer moved; the user is here to sign in, so they start afresh there.
+          await run(update(id, resource, generation, ({ tokens: _tokens, ...rest }) => rest));
+          return attempt(oauthFetch);
+        }
+      },
       catch: authFailure,
     });
     if (result === "AUTHORIZED") return null;

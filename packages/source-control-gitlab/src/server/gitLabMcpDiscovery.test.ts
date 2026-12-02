@@ -19,7 +19,6 @@ interface Reply {
 interface Sent {
   readonly url: string;
   readonly method: string;
-  readonly privateToken: string | undefined;
   readonly authorization: string | undefined;
 }
 
@@ -133,7 +132,6 @@ function harness(
     const sent: Sent = {
       url: String(input),
       method: init?.method ?? "GET",
-      privateToken: headers["private-token"],
       authorization: headers["authorization"],
     };
     requests.push(sent);
@@ -205,7 +203,7 @@ describe("GitLab MCP discovery", () => {
       expect(result.unavailable).toEqual([]);
       expect(result.nextCursor).toBeNull();
       expect(requests.length).toBeGreaterThan(0);
-      expect(requests.every((sent) => sent.privateToken === "glpat_test")).toBe(true);
+      expect(requests.every((sent) => sent.authorization === "Bearer glpat_test")).toBe(true);
       const filtered = yield* list("manifest").pipe(Effect.provide(layer));
       expect(filtered.repositories.map((repository) => repository.repository)).toEqual([
         "group/manifest",
@@ -321,7 +319,7 @@ describe("GitLab MCP discovery", () => {
         "https://gitlab.com/api/v4/projects/group%2Frelease/releases/v1.0.0",
         "https://gitlab.com/group/release/-/releases/v1.0.0/downloads/notes.mcpb",
       ]);
-      expect(requests[1]?.privateToken).toBe("glpat_test");
+      expect(requests[1]?.authorization).toBe("Bearer glpat_test");
     });
   });
 
@@ -348,7 +346,7 @@ describe("GitLab MCP discovery", () => {
       expect(requests.map((sent) => sent.url)).toEqual([
         "https://gitlab.com/api/v4/projects/group%2Fbundle/repository/archive.zip?sha=b0b0b0",
       ]);
-      expect(requests[0]?.authorization).toBeUndefined();
+      expect(requests[0]?.authorization).toBe("Bearer glpat_test");
     });
   });
 

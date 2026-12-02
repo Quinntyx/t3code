@@ -202,7 +202,9 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
     items: [...items.values()],
     unavailable,
     loading,
-    denied: rows.length > 0 && deniedEnvironments === rows.length,
+    // With nowhere to list from, as on a connection that can change no settings, there is no
+    // section to show rather than an empty one.
+    denied: deniedEnvironments === rows.length,
     error: errors[0] ?? null,
     canLoadMore: pending.length > 0,
     loadMore: () => {

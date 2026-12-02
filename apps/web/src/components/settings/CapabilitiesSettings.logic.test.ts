@@ -131,6 +131,23 @@ describe("mergeCatalogItems", () => {
     expect(merged.map((item) => item.name)).toEqual(expected);
     if (merged.length === 3) expect(merged[1]?.ref).toMatchObject({ registry: "github" });
   });
+
+  it("keeps a listing T3 can install over an earlier one it cannot", () => {
+    const remote = (unsupported?: string) => ({
+      kind: "remote" as const,
+      index: 0,
+      label: "https://mcp.acme.dev",
+      fields: [],
+      ...(unsupported === undefined ? {} : { unsupported }),
+    });
+    const merged = mergeCatalogItems([
+      [{ ...catalogItem("a", "github"), variants: [remote("This remote uses sse.")] }],
+      [{ ...catalogItem("a", "official"), variants: [remote()] }],
+    ]);
+    expect(merged.map((item) => item.ref)).toEqual([
+      expect.objectContaining({ registry: "official" }),
+    ]);
+  });
 });
 
 describe("groupInstalledServers", () => {
