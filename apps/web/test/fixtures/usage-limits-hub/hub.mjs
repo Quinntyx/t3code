@@ -125,6 +125,8 @@ NodeHttp.createServer((request, response) => {
       const call = JSON.parse(raw);
       const account = accounts[call.auth_index];
       if (!account) return json(response, { status_code: 404, body: "{}" });
+      // Claude reads the hub's own report above; a passthrough call here is a regression.
+      if (account.provider === "claude") return json(response, { status_code: 410, body: "{}" });
       // "refused" fails every upstream call; "malformed" answers the usage call with the wrong shape.
       if (account.state === "refused") {
         return json(response, { status_code: 403, body: JSON.stringify({ error: "refused" }) });

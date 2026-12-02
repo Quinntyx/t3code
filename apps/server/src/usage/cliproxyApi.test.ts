@@ -418,9 +418,13 @@ describe("CLIProxyAPI built-in management API", () => {
     }),
   );
 
-  it.effect("reads Claude through the passthrough on a hub without its own report", () =>
+  it.effect.each([
+    { name: "without v8 discovery", v8: undefined },
+    { name: "whose discovery lists Claude", v8: { ...claudeHub([]), usage: {} } },
+  ])("reads Claude through the passthrough on a hub $name but no Claude report", ({ v8 }) =>
     Effect.gen(function* () {
       const test = fixture({
+        ...(v8 ? { v8 } : {}),
         accounts: [{ ...accounts[0]!, provider: "claude" }],
         // The usage endpoint answers 429 to requests without a Claude Code user agent.
         upstream: (request) => ({
@@ -448,9 +452,9 @@ describe("CLIProxyAPI built-in management API", () => {
         ["seven_day", 50],
         ["seven_day_fable", 80],
       ]);
-      expect(test.requests.map((request) => request.path)).toContain(
-        "/v8/management/providers/claude/usage",
-      );
+      expect(
+        test.requests.filter((request) => request.path === "/v8/management/providers/claude/usage"),
+      ).toHaveLength(1);
     }),
   );
 
@@ -644,6 +648,34 @@ describe("CLIProxyAPI built-in management API", () => {
     }),
   );
 
+  it.effect("skips only the report rows and windows that lack what they need", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: claudeAccounts,
+        v8: claudeHub([
+          { status: "ok", windows: [] },
+          { id: "b" },
+          {
+            id: " a ",
+            status: "ok",
+            windows: [
+              { label: "5-hour", used_percent: 5 },
+              { id: " weekly ", label: "Weekly", used_percent: 50 },
+            ],
+          },
+        ]),
+      });
+      const result = yield* (yield* test.api).readAccounts(config);
+      expect(
+        result[0]?.usageLimits.windows.map((window) => [window.id, window.usedPercent]),
+      ).toEqual([["seven_day", 50]]);
+      expect(result[1]?.usageLimits.unavailable).toEqual({
+        reason: "probeFailed",
+        message: "The hub could not read this account's usage.",
+      });
+    }),
+  );
+
   it.effect.each([
     {
       name: "an account missing from the report",
@@ -660,6 +692,19 @@ describe("CLIProxyAPI built-in management API", () => {
         reason: "unsupported",
         message: "The hub cannot read usage for this provider.",
       },
+    },
+    {
+      name: "an account whose report has no usable window",
+      v8: claudeHub([{ id: "a", status: "ok", windows: [{ id: "weekly", label: "Weekly" }] }]),
+      unavailable: {
+        reason: "unsupported",
+        message: "The hub reports no usage allowance for this account.",
+      },
+    },
+    {
+      name: "a failed report, without a passthrough read",
+      v8: { ...claudeHub([]), usageStatus: { claude: 500 } },
+      unavailable: { reason: "probeFailed", message: "The hub answered with HTTP 500." },
     },
   ])("reports $name as unavailable", ({ v8, unavailable }) =>
     Effect.gen(function* () {
