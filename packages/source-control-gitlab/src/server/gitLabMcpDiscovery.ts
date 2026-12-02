@@ -1,7 +1,9 @@
 import { McpCatalogError } from "@t3tools/contracts";
-import type {
-  SourceControlMcpDiscovery,
-  SourceControlMcpRepository,
+import {
+  MCP_DISCOVERY_PAGE_SIZE,
+  MCP_DISCOVERY_SCAN_LIMIT,
+  type SourceControlMcpDiscovery,
+  type SourceControlMcpRepository,
 } from "@t3tools/source-control-core/server/driver";
 import { downloadMcpArtifact } from "@t3tools/source-control-core/server/mcpDownload";
 import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
@@ -10,6 +12,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import { HttpClient, HttpClientRequest } from "effect/http";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -19,13 +22,20 @@ import * as GitLabCli from "./GitLabCli.ts";
 const MAX_ROOT_FILE_BYTES = 256 * 1024;
 const MAX_API_BYTES = 8 * 1024 * 1024;
 const MAX_PAGE_SIZE = 50;
-const MAX_PAGES = 2;
 const MAX_RELEASE_ASSETS = 25;
-const CONCURRENCY = 5;
+
+/** Where a call resumes the account's listing: one page, and the index it reached in it. */
+interface Position {
+  readonly page: number;
+  readonly offset: number;
+}
 
 const parseJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const Cursor = Schema.fromJsonString(
-  Schema.Struct({ v: Schema.Int, pages: Schema.Record(Schema.String, Schema.Int) }),
+  Schema.Struct({
+    v: Schema.Int,
+    pages: Schema.Record(Schema.String, Schema.Struct({ page: Schema.Int, offset: Schema.Int })),
+  }),
 );
 const decodeCursorJson = Schema.decodeUnknownOption(Cursor);
 const decodeCursor = (cursor: string) =>
@@ -78,9 +88,12 @@ const readRelease = (
     : { tag, assetNames: assetNames.slice(0, MAX_RELEASE_ASSETS) };
 };
 
-const matchesQuery = (repository: SourceControlMcpRepository, query: string): boolean =>
+/** Checked on the listing entry, before the project's files or releases are inspected. */
+const matchesQuery = (project: Record<string, unknown>, query: string): boolean =>
   query === "" ||
-  `${repository.repository} ${repository.description ?? ""}`.toLowerCase().includes(query);
+  `${asString(project.path_with_namespace) ?? ""} ${asString(project.description) ?? ""}`
+    .toLowerCase()
+    .includes(query);
 
 const readGlabToken = (text: string): string | undefined => {
   const token = /(?:Token\s+found|Token):\s*(\S+)/iu.exec(text)?.[1];
@@ -226,7 +239,7 @@ export const make = Effect.gen(function* () {
     return repositoryRecord;
   });
 
-  const listHost = Effect.fn("GitLabMcpDiscovery.listHost")(function* (
+  const listPage = Effect.fn("GitLabMcpDiscovery.listPage")(function* (
     host: string,
     token: string,
     page: number,
@@ -237,80 +250,115 @@ export const make = Effect.gen(function* () {
       `projects?membership=true&order_by=last_activity_at&per_page=${MAX_PAGE_SIZE}&page=${page}`,
       MAX_API_BYTES,
     );
-    const projects = asArray(json(text)).flatMap((project) => {
+    return asArray(json(text)).flatMap((project) => {
       const record = asRecord(project);
       return record === undefined ? [] : [record];
     });
-    const inspected = yield* Effect.forEach(projects, (project) => inspect(host, token, project), {
-      concurrency: CONCURRENCY,
-    });
-    return {
-      repositories: inspected.filter(
-        (repository): repository is SourceControlMcpRepository => repository !== undefined,
-      ),
-      hasNextPage: projects.length === MAX_PAGE_SIZE && page < MAX_PAGES,
-    };
+  });
+
+  /** Walks `position`'s page and the ones after it until the call's budget decides where to stop. */
+  const scanHost = Effect.fn("GitLabMcpDiscovery.listHost")(function* (input: {
+    readonly host: string;
+    readonly token: string;
+    readonly query: string;
+    readonly position: Position;
+    readonly examined: number;
+    readonly found: number;
+  }) {
+    const repositories: Array<SourceControlMcpRepository> = [];
+    let position = input.position;
+    let examined = input.examined;
+    for (;;) {
+      if (
+        input.found + repositories.length >= MCP_DISCOVERY_PAGE_SIZE ||
+        examined >= MCP_DISCOVERY_SCAN_LIMIT
+      ) {
+        break;
+      }
+      const projects = yield* listPage(input.host, input.token, position.page);
+      let index = position.offset;
+      for (; index < projects.length; index += 1) {
+        if (
+          input.found + repositories.length >= MCP_DISCOVERY_PAGE_SIZE ||
+          examined >= MCP_DISCOVERY_SCAN_LIMIT
+        ) {
+          break;
+        }
+        examined += 1;
+        const project = projects[index]!;
+        if (!matchesQuery(project, input.query)) continue;
+        const repository = yield* inspect(input.host, input.token, project).pipe(
+          Effect.orElseSucceed(() => undefined),
+        );
+        if (repository !== undefined) repositories.push(repository);
+      }
+      if (index < projects.length) {
+        position = { page: position.page, offset: index };
+        break;
+      }
+      if (projects.length < MAX_PAGE_SIZE) {
+        return { repositories, examined, position, finished: true };
+      }
+      position = { page: position.page + 1, offset: 0 };
+    }
+    return { repositories, examined, position, finished: false };
   });
 
   const listRepositories: SourceControlMcpDiscovery["listRepositories"] = Effect.fn(
     "GitLabMcpDiscovery.listRepositories",
   )(function* (input) {
     const decoding = input.cursor === undefined ? Option.none() : decodeCursor(input.cursor);
-    if (input.cursor !== undefined && (Option.isNone(decoding) || decoding.value.v !== 1)) {
+    if (input.cursor !== undefined && (Option.isNone(decoding) || decoding.value.v !== 2)) {
       return yield* new McpCatalogError({
         reason: "invalid-input",
         message: "That GitLab directory cursor is not one this server issued.",
       });
     }
-    const saved = Option.isSome(decoding) ? decoding.value.pages : {};
+    const saved: Readonly<Record<string, Position>> = Option.isSome(decoding)
+      ? decoding.value.pages
+      : {};
     const continuing = input.cursor !== undefined;
-    const hosts = (yield* authenticatedHosts).filter(
+    const targets = (yield* authenticatedHosts).filter(
       (host) => !continuing || saved[host] !== undefined,
     );
     const query = input.query.trim().toLowerCase();
-    const results = yield* Effect.forEach(
-      hosts,
-      (host) =>
-        Effect.gen(function* () {
-          const token = yield* hostToken(host);
-          if (token === undefined) {
-            return {
-              _tag: "unavailable",
-              host,
-              message: `No GitLab credential is available for ${host}.`,
-            } as const;
-          }
-          return {
-            _tag: "page",
-            host,
-            ...(yield* listHost(host, token, saved[host] ?? 1)),
-          } as const;
-        }).pipe(
-          Effect.catch((error: McpCatalogError) =>
-            Effect.succeed({ _tag: "unavailable", host, message: error.message } as const),
-          ),
-        ),
-      { concurrency: CONCURRENCY },
-    );
     const repositories: Array<SourceControlMcpRepository> = [];
     const unavailable: Array<{ readonly host: string; readonly message: string }> = [];
-    const next: Record<string, number> = {};
-    for (const result of results) {
-      if (result._tag === "unavailable") {
-        unavailable.push(result);
+    const next: Record<string, Position> = {};
+    const finished = new Set<string>();
+    let examined = 0;
+    for (const host of targets) {
+      const position = saved[host] ?? { page: 1, offset: 0 };
+      const token = yield* hostToken(host);
+      if (token === undefined) {
+        unavailable.push({ host, message: `No GitLab credential is available for ${host}.` });
+        finished.add(host);
         continue;
       }
-      for (const repository of result.repositories) {
-        if (matchesQuery(repository, query)) repositories.push(repository);
+      const scanned = yield* Effect.result(
+        scanHost({ host, token, query, position, examined, found: repositories.length }),
+      );
+      if (Result.isFailure(scanned)) {
+        unavailable.push({ host, message: scanned.failure.message });
+        finished.add(host);
+        continue;
       }
-      if (result.hasNextPage) next[result.host] = (saved[result.host] ?? 1) + 1;
+      repositories.push(...scanned.success.repositories);
+      examined = scanned.success.examined;
+      if (scanned.success.finished) finished.add(host);
+      else next[host] = scanned.success.position;
+    }
+    for (const host of targets) {
+      if (!finished.has(host) && next[host] === undefined) {
+        next[host] = saved[host] ?? { page: 1, offset: 0 };
+      }
     }
     return {
       repositories,
       nextCursor:
         Object.keys(next).length === 0
           ? null
-          : Buffer.from(encodeCursor({ v: 1, pages: next })).toString("base64url"),
+          : Buffer.from(encodeCursor({ v: 2, pages: next })).toString("base64url"),
       unavailable,
     };
   });
@@ -346,8 +394,8 @@ export const make = Effect.gen(function* () {
       }
       const project = `projects/${encodeURIComponent(input.repository)}`;
       const artifact = input.artifact;
+      const forgeOrigin = new URL(`https://${host}`).origin;
       let url: URL;
-      let credentials: Record<string, string> | undefined = { "private-token": token };
       if (artifact.kind === "archive") {
         url = new URL(
           `https://${host}/api/v4/${project}/repository/archive.zip?sha=${encodeURIComponent(artifact.commit)}`,
@@ -370,12 +418,11 @@ export const make = Effect.gen(function* () {
           );
         }
         url = new URL(href);
-        if (normalizeHost(url.host) !== host) credentials = undefined;
       }
       return yield* downloadMcpArtifact({
         httpClient,
         url,
-        ...(credentials === undefined ? {} : { credentials }),
+        credentials: { origin: forgeOrigin, headers: { "private-token": token } },
         maxBytes: input.maxBytes,
         label: "GitLab",
       });

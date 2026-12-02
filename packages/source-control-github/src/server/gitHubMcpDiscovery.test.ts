@@ -64,11 +64,14 @@ const repository = (nameWithOwner: string, overrides: Record<string, unknown> = 
   ...overrides,
 });
 
-const page = (nodes: ReadonlyArray<unknown>, hasNextPage = false) =>
+const page = (nodes: ReadonlyArray<unknown>, next: string | null = null) =>
   JSON.stringify({
     data: {
       viewer: {
-        repositories: { pageInfo: { hasNextPage, endCursor: hasNextPage ? "next" : null }, nodes },
+        repositories: {
+          pageInfo: { hasNextPage: next !== null, endCursor: next },
+          nodes,
+        },
       },
     },
   });
@@ -232,35 +235,90 @@ describe("GitHub MCP discovery", () => {
     });
   });
 
-  it.effect("keeps one page cursor per host and continues from it", () => {
-    const { layer, requests } = harness(
-      (sent) =>
-        variablesOf(sent)?.cursor === "next"
-          ? { body: page([repository("acme/second", { serverJson: blob(serverJson) })]) }
-          : {
-              body: page([repository("acme/first", { serverJson: blob(serverJson) })], true),
-            },
-      { hosts: ["github.com", "ghe.example.com"] },
+  it.effect("finds a repository whose only match is on a later page", () => {
+    const { layer, requests } = harness((sent) =>
+      variablesOf(sent)?.cursor === "page-2"
+        ? { body: page([repository("acme/needle", { serverJson: blob(serverJson) })]) }
+        : {
+            body: page(
+              Array.from({ length: 50 }, (_, index) =>
+                repository(`acme/filler-${index}`, { description: "Filler" }),
+              ),
+              "page-2",
+            ),
+          },
+    );
+
+    return Effect.gen(function* () {
+      const result = yield* list("needle").pipe(Effect.provide(layer));
+      expect(result.repositories.map((repo) => repo.repository)).toEqual(["acme/needle"]);
+      expect(result.nextCursor).toBeNull();
+      expect(requests.map((sent) => variablesOf(sent)?.cursor ?? null)).toEqual([null, "page-2"]);
+    });
+  });
+
+  it.effect("resumes after the repository where the page limit stopped it", () => {
+    const qualifying = Array.from({ length: 21 }, (_, index) =>
+      repository(`acme/gen${index}`, { serverJson: blob(serverJson) }),
+    );
+    const { layer, requests } = harness((sent) =>
+      variablesOf(sent)?.cursor === "page-2"
+        ? { body: page([repository("acme/last", { serverJson: blob(serverJson) })]) }
+        : { body: page(qualifying, "page-2") },
     );
 
     return Effect.gen(function* () {
       const initial = yield* list().pipe(Effect.provide(layer));
-      expect(initial.repositories.map((repo) => repo.repository)).toEqual([
-        "acme/first",
-        "acme/first",
-      ]);
+      expect(initial.repositories).toHaveLength(20);
+      expect(initial.repositories.at(-1)?.repository).toBe("acme/gen19");
       expect(initial.nextCursor).not.toBeNull();
+
       const continued = yield* list("", initial.nextCursor ?? "").pipe(Effect.provide(layer));
       expect(continued.repositories.map((repo) => repo.repository)).toEqual([
-        "acme/second",
-        "acme/second",
+        "acme/gen20",
+        "acme/last",
       ]);
       expect(continued.nextCursor).toBeNull();
       expect(requests.map((sent) => variablesOf(sent)?.cursor ?? null)).toEqual([
         null,
         null,
-        "next",
-        "next",
+        "page-2",
+      ]);
+    });
+  });
+
+  it.effect("sends the credential only to the forge's own origin on a redirect", () => {
+    const { layer, requests } = harness((sent) => {
+      if (sent.url.endsWith("/releases/tags/v1.2.0")) {
+        return { body: JSON.stringify({ assets: [{ id: 7, name: "notes.mcpb" }] }) };
+      }
+      if (sent.url === "https://api.github.com/repos/acme/bundle/releases/assets/7") {
+        return {
+          status: 302,
+          headers: { location: "https://objects.githubusercontent.com/bundle.mcpb" },
+          body: "",
+        };
+      }
+      return { body: "bundle-bytes", headers: { "content-type": "application/octet-stream" } };
+    });
+
+    return Effect.gen(function* () {
+      const bytes = yield* gitHubMcpDiscovery.make.pipe(
+        Effect.flatMap((made) =>
+          made.download({
+            host: "github.com",
+            repository: "acme/bundle",
+            artifact: { kind: "release-asset", tag: "v1.2.0", assetName: "notes.mcpb" },
+            maxBytes: 1_024,
+          }),
+        ),
+        Effect.provide(layer),
+      );
+      expect(new TextDecoder().decode(bytes)).toBe("bundle-bytes");
+      expect(requests.map((sent) => [sent.url, sent.authorization])).toEqual([
+        ["https://api.github.com/repos/acme/bundle/releases/tags/v1.2.0", "Bearer ghp_test"],
+        ["https://api.github.com/repos/acme/bundle/releases/assets/7", "Bearer ghp_test"],
+        ["https://objects.githubusercontent.com/bundle.mcpb", undefined],
       ]);
     });
   });

@@ -1,8 +1,10 @@
 import { McpCatalogError } from "@t3tools/contracts";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
-import type {
-  SourceControlMcpDiscovery,
-  SourceControlMcpRepository,
+import {
+  MCP_DISCOVERY_PAGE_SIZE,
+  MCP_DISCOVERY_SCAN_LIMIT,
+  type SourceControlMcpDiscovery,
+  type SourceControlMcpRepository,
 } from "@t3tools/source-control-core/server/driver";
 import { downloadMcpArtifact } from "@t3tools/source-control-core/server/mcpDownload";
 import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
@@ -24,8 +26,13 @@ import * as GitHubRest from "./GitHubRest.ts";
 const MAX_ROOT_FILE_BYTES = 256 * 1024;
 const MAX_PAGE_SIZE = 50;
 const MAX_RELEASE_ASSETS = 25;
-const CONCURRENCY = 4;
 const MAX_GRAPHQL_BYTES = 8 * 1024 * 1024;
+
+/** Where a call resumes the account's listing: one page, and the index it reached in it. */
+interface Position {
+  readonly after: string | null;
+  readonly offset: number;
+}
 
 const REPOSITORIES_QUERY = `query McpRepositories($cursor: String) {
   viewer {
@@ -55,7 +62,13 @@ const REPOSITORIES_QUERY = `query McpRepositories($cursor: String) {
 
 const parseJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const Cursor = Schema.fromJsonString(
-  Schema.Struct({ v: Schema.Int, pages: Schema.Record(Schema.String, Schema.String) }),
+  Schema.Struct({
+    v: Schema.Int,
+    pages: Schema.Record(
+      Schema.String,
+      Schema.Struct({ after: Schema.NullOr(Schema.String), offset: Schema.Int }),
+    ),
+  }),
 );
 const decodeCursorJson = Schema.decodeUnknownOption(Cursor);
 const decodeCursor = (cursor: string) =>
@@ -147,9 +160,12 @@ function readPage(document: unknown) {
   };
 }
 
-const matchesQuery = (repository: SourceControlMcpRepository, query: string): boolean =>
+/** Checked on the listing entry, before the repository's files or releases are inspected. */
+const matchesQuery = (node: Record<string, unknown> | undefined, query: string): boolean =>
   query === "" ||
-  `${repository.repository} ${repository.description ?? ""}`.toLowerCase().includes(query);
+  `${asString(node?.nameWithOwner) ?? ""} ${asString(node?.description) ?? ""}`
+    .toLowerCase()
+    .includes(query);
 
 /** The API path of an `owner/name` repository, or `undefined` when the value is not one. */
 const repositoryPath = (repository: string): string | undefined => {
@@ -249,60 +265,85 @@ export const make = Effect.gen(function* () {
     "GitHubMcpDiscovery.listRepositories",
   )(function* (input) {
     const decoding = input.cursor === undefined ? Option.none() : decodeCursor(input.cursor);
-    if (input.cursor !== undefined && (Option.isNone(decoding) || decoding.value.v !== 1)) {
+    if (input.cursor !== undefined && (Option.isNone(decoding) || decoding.value.v !== 2)) {
       return yield* new McpCatalogError({
         reason: "invalid-input",
         message: "That GitHub directory cursor is not one this server issued.",
       });
     }
-    const saved = Option.isSome(decoding) ? decoding.value.pages : {};
+    const saved: Readonly<Record<string, Position>> = Option.isSome(decoding)
+      ? decoding.value.pages
+      : {};
     const continuing = input.cursor !== undefined;
     const targets = (yield* candidateHosts).filter(
       (host) => !continuing || saved[host] !== undefined,
     );
     const query = input.query.trim().toLowerCase();
-    const results = yield* Effect.forEach(
-      targets,
-      (host) =>
-        policy
-          .request(
-            { host, operation: "mcpRepositories", resource: "graphql", allowReserve: false },
-            graphql(host, saved[host] ?? null),
-          )
-          .pipe(
-            Effect.map((page) => ({ host, page }) as const),
-            Effect.catch((error: GitHubRequestPolicy.GitHubApiError) =>
-              Effect.succeed({ host, message: error.message } as const),
-            ),
-          ),
-      { concurrency: CONCURRENCY },
-    );
     const repositories: Array<SourceControlMcpRepository> = [];
     const unavailable: Array<{ readonly host: string; readonly message: string }> = [];
-    const next: Record<string, string> = {};
-    for (const result of results) {
-      if ("message" in result) {
-        unavailable.push(result);
-        continue;
-      }
-      const page = readPage(result.page);
-      for (const node of page.nodes) {
-        const repository = toRepository(result.host, node);
-        if (repository !== undefined && matchesQuery(repository, query)) {
-          repositories.push(repository);
+    const next: Record<string, Position> = {};
+    const finished = new Set<string>();
+    let examined = 0;
+    for (const host of targets) {
+      let position = saved[host] ?? { after: null, offset: 0 };
+      while (repositories.length < MCP_DISCOVERY_PAGE_SIZE && examined < MCP_DISCOVERY_SCAN_LIMIT) {
+        const answered = yield* policy
+          .request(
+            { host, operation: "mcpRepositories", resource: "graphql", allowReserve: false },
+            graphql(host, position.after),
+          )
+          .pipe(
+            Effect.map((page) => ({ _tag: "page", page }) as const),
+            Effect.catch((error: GitHubRequestPolicy.GitHubApiError) =>
+              Effect.succeed({ _tag: "unavailable", message: error.message } as const),
+            ),
+          );
+        if (answered._tag === "unavailable") {
+          unavailable.push({ host, message: answered.message });
+          finished.add(host);
+          break;
         }
+        const page = readPage(answered.page);
+        if (page.errors.length > 0) {
+          unavailable.push({ host, message: page.errors.slice(0, 2).join(" ") });
+        }
+        let index = position.offset;
+        for (; index < page.nodes.length; index += 1) {
+          if (
+            repositories.length >= MCP_DISCOVERY_PAGE_SIZE ||
+            examined >= MCP_DISCOVERY_SCAN_LIMIT
+          ) {
+            break;
+          }
+          examined += 1;
+          const node = asRecord(page.nodes[index]);
+          if (!matchesQuery(node, query)) continue;
+          const repository = toRepository(host, node);
+          if (repository !== undefined) repositories.push(repository);
+        }
+        if (index < page.nodes.length) {
+          position = { after: position.after, offset: index };
+          break;
+        }
+        if (page.cursor === null) {
+          finished.add(host);
+          break;
+        }
+        position = { after: page.cursor, offset: 0 };
       }
-      if (page.errors.length > 0) {
-        unavailable.push({ host: result.host, message: page.errors.slice(0, 2).join(" ") });
+      if (!finished.has(host)) next[host] = position;
+    }
+    for (const host of targets) {
+      if (!finished.has(host) && next[host] === undefined) {
+        next[host] = saved[host] ?? { after: null, offset: 0 };
       }
-      if (page.cursor !== null) next[result.host] = page.cursor;
     }
     return {
       repositories,
       nextCursor:
         Object.keys(next).length === 0
           ? null
-          : Buffer.from(encodeCursor({ v: 1, pages: next })).toString("base64url"),
+          : Buffer.from(encodeCursor({ v: 2, pages: next })).toString("base64url"),
       unavailable,
     };
   });
@@ -380,9 +421,12 @@ export const make = Effect.gen(function* () {
         httpClient,
         url: new URL(url),
         credentials: {
-          authorization: `Bearer ${Redacted.value(credential.token)}`,
-          accept: "application/octet-stream",
-          "x-github-api-version": "2022-11-28",
+          origin: new URL(GitHubRequestPolicy.gitHubApiUrls(host).rest).origin,
+          headers: {
+            authorization: `Bearer ${Redacted.value(credential.token)}`,
+            accept: "application/octet-stream",
+            "x-github-api-version": "2022-11-28",
+          },
         },
         maxBytes: input.maxBytes,
         label: "GitHub",

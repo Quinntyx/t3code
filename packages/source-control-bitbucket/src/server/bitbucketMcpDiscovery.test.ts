@@ -86,6 +86,16 @@ const notFound = () =>
     responseBodyLength: 0,
   });
 
+/** The requests an MCP-qualifying repository answers. */
+const qualifying = (fullName: string): ReadonlyArray<readonly [string, string]> => {
+  const sha = `${fullName.replace(/\W/gu, "")}sha`;
+  return [
+    [`/repositories/${fullName}/refs/branches/main`, encodeJson({ target: { hash: sha } })],
+    [`/repositories/${fullName}/src/${sha}/server.json`, encodeJson({ name: fullName })],
+    [`/repositories/${fullName}/downloads?pagelen=25`, encodeJson({ values: [] })],
+  ];
+};
+
 const makeApi = (
   lookup: (path: string) => string | BitbucketApi.BitbucketApiError | undefined,
   authHeader: Redacted.Redacted<string> | undefined = Redacted.make("Bearer bb-token"),
@@ -165,32 +175,81 @@ it.effect("filters the page by a case-insensitive repository or description matc
   }),
 );
 
-it.effect("returns a cursor once the call reads its half-page of workspaces", () =>
+it.effect("finds a repository whose only match is on a later page", () =>
   Effect.gen(function* () {
     const fixture = answers();
     fixture.set(
-      "/user/workspaces?pagelen=50&page=1",
+      "/repositories/acme?role=member&sort=-updated_on&pagelen=50&page=1",
       encodeJson({
-        values: [
-          { workspace: { slug: "acme" } },
-          ...Array.from({ length: 49 }, (_, index) => ({
-            workspace: { slug: `workspace-${index + 1}` },
-          })),
-        ],
+        values: Array.from({ length: 50 }, (_, index) =>
+          repository(`acme/filler${index}`, "Filler"),
+        ),
       }),
     );
-    const discovery = yield* makeDiscovery(makeApi((path) => fixture.get(path)));
-    const page = yield* discovery.listRepositories({ query: "" });
+    fixture.set(
+      "/repositories/acme?role=member&sort=-updated_on&pagelen=50&page=2",
+      encodeJson({ values: [repository("acme/needle", "Needle server")] }),
+    );
+    for (const [path, body] of qualifying("acme/needle")) fixture.set(path, body);
+    const paths: Array<string> = [];
+    const discovery = yield* makeDiscovery(
+      makeApi((path) => {
+        paths.push(path);
+        return fixture.get(path);
+      }),
+    );
+    const page = yield* discovery.listRepositories({ query: "needle" });
 
     assert.deepStrictEqual(
       page.repositories.map((item) => item.repository),
-      ["acme/toolkit", "acme/handbook", "acme/release-bot"],
+      ["acme/needle"],
     );
-    assert.isNotNull(page.nextCursor);
+    assert.strictEqual(page.nextCursor, null);
     assert.deepStrictEqual(
-      page.unavailable.map((entry) => entry.host),
-      ["api.bitbucket.org"],
+      paths.filter((path) => path.endsWith("page=2")),
+      ["/repositories/acme?role=member&sort=-updated_on&pagelen=50&page=2"],
     );
+  }),
+);
+
+it.effect("resumes after the repository where the page limit stopped it", () =>
+  Effect.gen(function* () {
+    const generated = Array.from({ length: 21 }, (_, index) => `acme/gen${index}`);
+    const fixture = answers();
+    fixture.set(
+      "/repositories/acme?role=member&sort=-updated_on&pagelen=50&page=1",
+      encodeJson({
+        values: [
+          ...generated.map((path) => repository(path, "Bundle")),
+          ...Array.from({ length: 29 }, (_, index) =>
+            repository(`acme/plain${index}`, "Nothing published"),
+          ),
+        ],
+      }),
+    );
+    fixture.set(
+      "/repositories/acme?role=member&sort=-updated_on&pagelen=50&page=2",
+      encodeJson({ values: [repository("acme/last", "Later bundle")] }),
+    );
+    for (const [path, body] of [...generated, "acme/last"].flatMap(qualifying)) {
+      fixture.set(path, body);
+    }
+    const discovery = yield* makeDiscovery(makeApi((path) => fixture.get(path)));
+
+    const initial = yield* discovery.listRepositories({ query: "" });
+    assert.strictEqual(initial.repositories.length, 20);
+    assert.strictEqual(initial.repositories[19]?.repository, "acme/gen19");
+    assert.isNotNull(initial.nextCursor);
+
+    const continued = yield* discovery.listRepositories({
+      query: "",
+      cursor: initial.nextCursor ?? "",
+    });
+    assert.deepStrictEqual(
+      continued.repositories.map((item) => item.repository),
+      ["acme/gen20", "acme/last"],
+    );
+    assert.strictEqual(continued.nextCursor, null);
   }),
 );
 
@@ -277,7 +336,7 @@ it.effect("downloads a .mcpb download with the API credential", () =>
     assert.deepStrictEqual([...bytes], [7, 8, 9]);
     assert.deepStrictEqual(
       requests.map((request) => [request.url, request.headers["authorization"]]),
-      [["https://bb.test/release-bot.mcpb", "Bearer bb-token"]],
+      [["https://bb.test/release-bot.mcpb", undefined]],
     );
   }),
 );
@@ -297,8 +356,8 @@ it.effect("downloads a commit archive from the web origin", () =>
     });
 
     assert.deepStrictEqual(
-      requests.map((request) => request.url),
-      ["https://bitbucket.org/acme/toolkit/get/abc123.zip"],
+      requests.map((request) => [request.url, request.headers["authorization"]]),
+      [["https://bitbucket.org/acme/toolkit/get/abc123.zip", "Bearer bb-token"]],
     );
   }),
 );

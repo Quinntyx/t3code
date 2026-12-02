@@ -1,7 +1,9 @@
 import { McpCatalogError } from "@t3tools/contracts";
-import type {
-  SourceControlMcpDiscovery,
-  SourceControlMcpRepository,
+import {
+  MCP_DISCOVERY_PAGE_SIZE,
+  MCP_DISCOVERY_SCAN_LIMIT,
+  type SourceControlMcpDiscovery,
+  type SourceControlMcpRepository,
 } from "@t3tools/source-control-core/server/driver";
 import { downloadMcpArtifact } from "@t3tools/source-control-core/server/mcpDownload";
 import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
@@ -17,11 +19,9 @@ import * as BitbucketApi from "./BitbucketApi.ts";
 const DEFAULT_API_BASE_URL = "https://api.bitbucket.org/2.0";
 const WEB_BASE_URL = "https://bitbucket.org";
 const PAGE_SIZE = 50;
-const PAGES_PER_CALL = 2;
 const MAX_WORKSPACE_PAGES = 5;
 const MAX_ROOT_FILE_BYTES = 256 * 1024;
 const MAX_RELEASE_ASSETS = 25;
-const CONCURRENCY = 4;
 /** Bitbucket Cloud has no releases; `.mcpb` bundles hang off the repository's Downloads. */
 const DOWNLOADS_TAG = "downloads";
 
@@ -67,26 +67,32 @@ const failure = (error: unknown, message: string, notFoundStatus?: number) =>
     message,
   });
 
-const decodeCursor = (
-  raw: string | undefined,
-): { readonly workspace: number; readonly page: number } => {
-  if (raw === undefined) return { workspace: 0, page: 1 };
+/** Where a call resumes the account's listing: a workspace, its page, and the index reached. */
+interface Position {
+  readonly workspace: number;
+  readonly page: number;
+  readonly offset: number;
+}
+
+const decodeCursor = (raw: string | undefined): Position => {
+  if (raw === undefined) return { workspace: 0, page: 1, offset: 0 };
   const decoded = asRecord(
     parseJson(Buffer.from(raw, "base64url").toString("utf8")).pipe(Option.getOrUndefined),
   );
   const workspace = decoded?.workspace;
   const page = decoded?.page;
+  const offset = decoded?.offset;
   return {
     workspace:
       typeof workspace === "number" && Number.isInteger(workspace) && workspace >= 0
         ? workspace
         : 0,
     page: typeof page === "number" && Number.isInteger(page) && page >= 1 ? page : 1,
+    offset: typeof offset === "number" && Number.isInteger(offset) && offset >= 0 ? offset : 0,
   };
 };
 
-const encodeCursor = (state: { readonly workspace: number; readonly page: number }) =>
-  Buffer.from(JSON.stringify(state)).toString("base64url");
+const encodeCursor = (state: Position) => Buffer.from(JSON.stringify(state)).toString("base64url");
 
 const matchesQuery = (repository: Record<string, unknown>, query: string): boolean => {
   if (query === "") return true;
@@ -213,10 +219,15 @@ export const make = Effect.gen(function* () {
     const query = input.query.trim().toLowerCase();
     let workspace = cursor.workspace;
     let page = cursor.page;
-    let pagesRead = 0;
+    let offset = cursor.offset;
+    let examined = 0;
     let degraded = false;
-    const candidates: Array<Record<string, unknown>> = [];
-    while (pagesRead < PAGES_PER_CALL && workspace < workspaces.length) {
+    const repositories: Array<SourceControlMcpRepository> = [];
+    while (
+      workspace < workspaces.length &&
+      repositories.length < MCP_DISCOVERY_PAGE_SIZE &&
+      examined < MCP_DISCOVERY_SCAN_LIMIT
+    ) {
       const answer = yield* get(
         `/repositories/${encodeURIComponent(workspaces[workspace]!)}?role=member&sort=-updated_on&pagelen=${PAGE_SIZE}&page=${page}`,
       ).pipe(Effect.result);
@@ -225,28 +236,37 @@ export const make = Effect.gen(function* () {
         break;
       }
       const values = pageValues(answer.success.body);
-      pagesRead += 1;
-      for (const entry of values) {
-        const repository = asRecord(entry);
-        if (repository !== undefined && matchesQuery(repository, query))
-          candidates.push(repository);
+      let index = offset;
+      for (; index < values.length; index += 1) {
+        if (
+          repositories.length >= MCP_DISCOVERY_PAGE_SIZE ||
+          examined >= MCP_DISCOVERY_SCAN_LIMIT
+        ) {
+          break;
+        }
+        examined += 1;
+        const repository = asRecord(values[index]);
+        if (repository === undefined || !matchesQuery(repository, query)) continue;
+        const inspected = yield* inspectRepository(host, repository).pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        if (inspected !== null) repositories.push(inspected);
       }
+      if (index < values.length) {
+        offset = index;
+        break;
+      }
+      offset = 0;
       if (values.length < PAGE_SIZE) {
         workspace += 1;
         page = 1;
       } else {
         page += 1;
-        break;
       }
     }
-    const found = yield* Effect.forEach(
-      candidates,
-      (repository) => inspectRepository(host, repository).pipe(Effect.orElseSucceed(() => null)),
-      { concurrency: CONCURRENCY },
-    );
     return {
-      repositories: found.filter((item): item is SourceControlMcpRepository => item !== null),
-      nextCursor: workspace < workspaces.length ? encodeCursor({ workspace, page }) : null,
+      repositories,
+      nextCursor: workspace < workspaces.length ? encodeCursor({ workspace, page, offset }) : null,
       unavailable:
         degraded || moreWorkspaces || partialWorkspaces
           ? [
@@ -325,17 +345,24 @@ export const make = Effect.gen(function* () {
       });
     }
     const artifact = input.artifact;
-    const url =
-      artifact.kind === "archive"
-        ? new URL(
-            `${WEB_BASE_URL}/${input.repository.split("/").map(encodeURIComponent).join("/")}/get/${encodeURIComponent(artifact.commit)}.zip`,
-          )
-        : yield* assetUrl(input.repository, artifact.assetName);
+    const fromWeb = artifact.kind === "archive";
+    const url = fromWeb
+      ? new URL(
+          `${WEB_BASE_URL}/${input.repository.split("/").map(encodeURIComponent).join("/")}/get/${encodeURIComponent(artifact.commit)}.zip`,
+        )
+      : yield* assetUrl(input.repository, artifact.assetName);
     const credentials = yield* authHeaders;
     return yield* downloadMcpArtifact({
       httpClient,
       url,
-      ...(credentials === undefined ? {} : { credentials }),
+      ...(credentials === undefined
+        ? {}
+        : {
+            credentials: {
+              origin: new URL(fromWeb ? WEB_BASE_URL : apiBase).origin,
+              headers: credentials,
+            },
+          }),
       maxBytes: input.maxBytes,
       label: "Bitbucket",
     });

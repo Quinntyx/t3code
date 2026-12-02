@@ -1,7 +1,9 @@
 import { McpCatalogError } from "@t3tools/contracts";
-import type {
-  SourceControlMcpDiscovery,
-  SourceControlMcpRepository,
+import {
+  MCP_DISCOVERY_PAGE_SIZE,
+  MCP_DISCOVERY_SCAN_LIMIT,
+  type SourceControlMcpDiscovery,
+  type SourceControlMcpRepository,
 } from "@t3tools/source-control-core/server/driver";
 import { downloadMcpArtifact } from "@t3tools/source-control-core/server/mcpDownload";
 import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
@@ -18,10 +20,14 @@ import * as NodePath from "node:path";
 import * as ForgejoCli from "./ForgejoCli.ts";
 
 const PAGE_SIZE = 50;
-const PAGES_PER_CALL = 2;
 const MAX_ROOT_FILE_BYTES = 256 * 1024;
 const MAX_RELEASE_ASSETS = 25;
-const CONCURRENCY = 4;
+
+/** Where a call resumes the account's listing: one page, and the index it reached in it. */
+interface Position {
+  readonly page: number;
+  readonly offset: number;
+}
 
 const parseJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const parseKeys = Schema.decodeUnknownOption(ForgejoCli.ForgejoKeysSchema);
@@ -67,20 +73,31 @@ interface HostLogin {
   readonly name: string;
 }
 
-const decodeCursor = (raw: string | undefined): Readonly<Record<string, number>> => {
+const decodeCursor = (raw: string | undefined): Readonly<Record<string, Position>> => {
   if (raw === undefined) return {};
   const decoded = asRecord(
     parseJson(Buffer.from(raw, "base64url").toString("utf8")).pipe(Option.getOrUndefined),
   );
-  return Object.fromEntries(
-    Object.entries(decoded ?? {}).filter(
-      (entry): entry is [string, number] =>
-        typeof entry[1] === "number" && Number.isInteger(entry[1]) && entry[1] >= 1,
-    ),
-  );
+  const positions: Record<string, Position> = {};
+  for (const [host, entry] of Object.entries(decoded ?? {})) {
+    const position = asRecord(entry);
+    const page = position?.page;
+    const offset = position?.offset;
+    if (
+      typeof page === "number" &&
+      Number.isInteger(page) &&
+      page >= 1 &&
+      typeof offset === "number" &&
+      Number.isInteger(offset) &&
+      offset >= 0
+    ) {
+      positions[host] = { page, offset };
+    }
+  }
+  return positions;
 };
 
-const encodeCursor = (pages: Readonly<Record<string, number>>): string | null =>
+const encodeCursor = (pages: Readonly<Record<string, Position>>): string | null =>
   Object.keys(pages).length === 0 ? null : Buffer.from(JSON.stringify(pages)).toString("base64url");
 
 const latestRelease = (text: string | undefined): SourceControlMcpRepository["release"] => {
@@ -227,18 +244,28 @@ export const make = Effect.gen(function* () {
       ? "Install the Forgejo CLI (`fj`) or Gitea CLI (`tea`) and log in to browse repositories."
       : "Could not list the account's repositories on this server.";
 
-  const listHost = Effect.fn("ForgejoMcpDiscovery.listHost")(function* (input: {
+  /** Walks `position`'s page and the ones after it until the call's budget decides where to stop. */
+  const scanHost = Effect.fn("ForgejoMcpDiscovery.listHost")(function* (input: {
     readonly login: HostLogin;
-    readonly page: number;
+    readonly position: Position;
     readonly query: string;
+    readonly examined: number;
+    readonly found: number;
   }) {
     const repositories: Array<SourceControlMcpRepository> = [];
-    let nextPage: number | null = null;
-    for (let index = 0; index < PAGES_PER_CALL; index += 1) {
-      const page = input.page + index;
-      const listing = yield* api(input.login, `user/repos?limit=${PAGE_SIZE}&page=${page}`).pipe(
-        Effect.result,
-      );
+    let position = input.position;
+    let examined = input.examined;
+    for (;;) {
+      if (
+        input.found + repositories.length >= MCP_DISCOVERY_PAGE_SIZE ||
+        examined >= MCP_DISCOVERY_SCAN_LIMIT
+      ) {
+        break;
+      }
+      const listing = yield* api(
+        input.login,
+        `user/repos?limit=${PAGE_SIZE}&page=${position.page}`,
+      ).pipe(Effect.result);
       if (listing._tag === "Failure") {
         yield* Effect.logWarning("could not list Forgejo repositories for MCP servers", {
           host: input.login.host,
@@ -246,34 +273,40 @@ export const make = Effect.gen(function* () {
           detail: String(asRecord(listing.failure)?.detail ?? ""),
         });
         return {
-          host: input.login.host,
           repositories,
-          nextPage: null,
+          examined,
+          position,
+          finished: true,
           message: unavailableMessage(listing.failure),
         };
       }
       const entries = asArray(asJson(listing.success.stdout));
-      const found = yield* Effect.forEach(
-        entries,
-        (entry) => {
-          const repository = asRecord(entry);
-          if (repository === undefined || !matchesQuery(repository, input.query)) {
-            return Effect.succeed(null);
-          }
-          return inspectRepository(input.login, repository).pipe(Effect.orElseSucceed(() => null));
-        },
-        { concurrency: CONCURRENCY },
-      );
-      repositories.push(
-        ...found.filter((item): item is SourceControlMcpRepository => item !== null),
-      );
-      if (entries.length < PAGE_SIZE) {
-        nextPage = null;
+      let index = position.offset;
+      for (; index < entries.length; index += 1) {
+        if (
+          input.found + repositories.length >= MCP_DISCOVERY_PAGE_SIZE ||
+          examined >= MCP_DISCOVERY_SCAN_LIMIT
+        ) {
+          break;
+        }
+        examined += 1;
+        const repository = asRecord(entries[index]);
+        if (repository === undefined || !matchesQuery(repository, input.query)) continue;
+        const inspected = yield* inspectRepository(input.login, repository).pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        if (inspected !== null) repositories.push(inspected);
+      }
+      if (index < entries.length) {
+        position = { page: position.page, offset: index };
         break;
       }
-      nextPage = page + 1;
+      if (entries.length < PAGE_SIZE) {
+        return { repositories, examined, position, finished: true, message: undefined };
+      }
+      position = { page: position.page + 1, offset: 0 };
     }
-    return { host: input.login.host, repositories, nextPage, message: undefined };
+    return { repositories, examined, position, finished: false, message: undefined };
   });
 
   const loginFor = Effect.fn("ForgejoMcpDiscovery.loginFor")(function* (host: string) {
@@ -285,23 +318,40 @@ export const make = Effect.gen(function* () {
     "ForgejoMcpDiscovery.listRepositories",
   )(function* (input) {
     const logins = yield* authenticatedLogins;
-    const pages = decodeCursor(input.cursor);
+    const saved = decodeCursor(input.cursor);
+    const continuing = input.cursor !== undefined;
+    const targets = logins.filter((login) => !continuing || saved[login.host] !== undefined);
     const query = input.query.trim().toLowerCase();
-    const results = yield* Effect.forEach(
-      logins,
-      (login) => listHost({ login, page: pages[login.host] ?? 1, query }),
-      { concurrency: CONCURRENCY },
-    );
-    const nextPages: Record<string, number> = {};
-    for (const result of results) {
-      if (result.nextPage !== null) nextPages[result.host] = result.nextPage;
+    const repositories: Array<SourceControlMcpRepository> = [];
+    const unavailable: Array<{ readonly host: string; readonly message: string }> = [];
+    const next: Record<string, Position> = {};
+    const finished = new Set<string>();
+    let examined = 0;
+    for (const login of targets) {
+      const scanned = yield* scanHost({
+        login,
+        position: saved[login.host] ?? { page: 1, offset: 0 },
+        query,
+        examined,
+        found: repositories.length,
+      });
+      if (scanned.message !== undefined) {
+        unavailable.push({ host: login.host, message: scanned.message });
+      }
+      repositories.push(...scanned.repositories);
+      examined = scanned.examined;
+      if (scanned.finished) finished.add(login.host);
+      else next[login.host] = scanned.position;
+    }
+    for (const login of targets) {
+      if (!finished.has(login.host) && next[login.host] === undefined) {
+        next[login.host] = saved[login.host] ?? { page: 1, offset: 0 };
+      }
     }
     return {
-      repositories: results.flatMap((result) => result.repositories),
-      nextCursor: encodeCursor(nextPages),
-      unavailable: results.flatMap((result) =>
-        result.message === undefined ? [] : [{ host: result.host, message: result.message }],
-      ),
+      repositories,
+      nextCursor: encodeCursor(next),
+      unavailable,
     };
   });
 
@@ -395,14 +445,17 @@ export const make = Effect.gen(function* () {
             )
           : yield* assetUrl(login, input.repository, input.artifact.tag, input.artifact.assetName);
       const token = yield* tokenFor(login);
-      const credentials =
-        token === undefined || url.origin !== new URL(login.url).origin
-          ? undefined
-          : { authorization: `token ${token}` };
       return yield* downloadMcpArtifact({
         httpClient,
         url,
-        ...(credentials === undefined ? {} : { credentials }),
+        ...(token === undefined
+          ? {}
+          : {
+              credentials: {
+                origin: new URL(login.url).origin,
+                headers: { authorization: `token ${token}` },
+              },
+            }),
         maxBytes: input.maxBytes,
         label: "Forgejo",
       });
