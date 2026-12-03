@@ -59,8 +59,6 @@ export interface RemoteSignIn {
   readonly requireScope: (scope: string) => Promise<void>;
 }
 
-const isRefused = (cause: unknown) => cause instanceof StreamableHTTPError && cause.code === 401;
-
 /** The server no longer knows the session, as after a restart; a new one may succeed. */
 const isLostSession = (cause: unknown) =>
   cause instanceof StreamableHTTPError && cause.code === 404;
@@ -99,36 +97,48 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
         : { ...input.headers, authorization: `Bearer ${token}` };
     },
   });
+  // Renewal and refusals are handled here, beneath the SDK, so every request it makes is covered,
+  // the background notification stream included. Only the token the server refused is renewed,
+  // once for every request that sent it: a refresh token is often good for one exchange.
+  let refreshing: Promise<void> | undefined;
   const fetch: typeof bound = async (url, init) => {
-    const response = await bound(url, init);
+    const sent = await signIn?.accessToken();
+    let response = await bound(url, init);
+    if (signIn !== undefined && response.status === 401) {
+      await response.body?.cancel();
+      try {
+        if ((await signIn.accessToken()) === sent) {
+          refreshing ??= signIn.refresh().finally(() => {
+            refreshing = undefined;
+          });
+          await refreshing;
+        }
+      } catch (cause) {
+        if (cause instanceof UnauthorizedError) {
+          Deferred.doneUnsafe(
+            ended,
+            Effect.succeed(
+              new RemoteMcpError({
+                message: "The server needs you to sign in.",
+                needsSignIn: true,
+              }),
+            ),
+          );
+        }
+        throw cause;
+      }
+      response = await bound(url, init);
+    }
     // Seen on any request, the background stream included, so it ends the connection at once.
-    if (signIn !== undefined && response.status === 403) {
+    if (response.status === 403) {
       const { error, scope } = extractWWWAuthenticateParams(response);
       if (error === "insufficient_scope") {
         scopeRequired = true;
-        if (scope !== undefined) await signIn.requireScope(scope);
+        if (scope !== undefined) await signIn?.requireScope(scope);
         Deferred.doneUnsafe(ended, Effect.succeed(scopeError));
       }
     }
     return response;
-  };
-
-  // Only the token the server refused is renewed, once for every request that sent it: a refresh
-  // token is often good for one exchange.
-  let refreshing: Promise<void> | undefined;
-  const renewed = async <A>(attempt: () => Promise<A>): Promise<A> => {
-    const sent = await signIn?.accessToken();
-    try {
-      return await attempt();
-    } catch (cause) {
-      if (signIn === undefined || !isRefused(cause)) throw cause;
-      if ((await signIn.accessToken()) !== sent) return await attempt();
-      refreshing ??= signIn.refresh().finally(() => {
-        refreshing = undefined;
-      });
-      await refreshing;
-      return await attempt();
-    }
   };
 
   // Every client this connection creates, still connecting or not, closes with its scope; one that
@@ -146,7 +156,7 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
     void client.close().catch(() => undefined);
   };
 
-  const openOnce = async () => {
+  const open = async () => {
     const client = new Client({ name: "t3-code", version: "1" }, { capabilities: {} });
     client.fallbackNotificationHandler = async (notification) => {
       await run(input.onNotification(notification.method, notification.params));
@@ -164,7 +174,6 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
     }
     return client;
   };
-  const open = () => renewed(openOnce);
 
   /** A failure as clients see it: a refused scope, wherever it happened, asks to sign in again. */
   const failureOf = (cause: unknown, errorText: "own" | "fixed" = "fixed") =>
@@ -212,13 +221,13 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
       try: async () => {
         const client = current;
         try {
-          return { value: await renewed(() => request(client)) } as const;
+          return { value: await request(client) } as const;
         } catch (cause) {
           if (!isLostSession(cause)) throw cause;
           const fresh = await replace(client).catch((reopen: unknown) => {
             throw { reopen };
           });
-          return { value: await renewed(() => request(fresh)) } as const;
+          return { value: await request(fresh) } as const;
         }
       },
       catch: (thrown) => {

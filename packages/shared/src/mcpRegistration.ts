@@ -673,8 +673,11 @@ const mcpFieldView = (field: McpConfigField): McpConfigFieldView => ({
   type: field.type,
   required: field.required,
   secret: field.secret,
-  ...(field.default !== undefined && isVisible(field) ? { default: field.default } : {}),
+  ...(field.default !== undefined && isVisible(field) && mcpConfigValueFits(field.default, field)
+    ? { default: field.default }
+    : {}),
   hasDefault: field.default !== undefined,
+  readable: isVisible(field),
   ...(field.choices === undefined ? {} : { choices: field.choices }),
   ...(field.multiple === undefined ? {} : { multiple: field.multiple }),
   ...(field.min === undefined ? {} : { min: field.min }),

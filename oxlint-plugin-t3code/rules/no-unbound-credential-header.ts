@@ -4,6 +4,20 @@ import { defineRule, type ESTree } from "@oxlint/plugins";
 const CREDENTIAL_HEADER = /^(proxy-)?authorization$|^cookie$|token|key|secret|password/iu;
 const ALWAYS = new Set(["bearerToken", "basicAuth"]);
 const SETTERS = new Set(["setHeader", "setHeaders"]);
+// Constructors whose options can carry headers: `get(url, { headers })` and the like.
+const CONSTRUCTORS = new Set(["get", "post", "put", "patch", "del", "head", "options", "make"]);
+
+/** The `headers` an options object gives, or the object itself when the rule cannot read it. */
+const optionHeaders = (options: ESTree.Node | undefined): ESTree.Node | undefined => {
+  if (options === undefined) return undefined;
+  if (options.type !== "ObjectExpression") return options;
+  for (const property of options.properties) {
+    if (property.type !== "Property") return options;
+    const key = property.key.type === "Identifier" ? property.key.name : literalText(property.key);
+    if (key === "headers") return property.value;
+  }
+  return undefined;
+};
 
 /** The `HttpClientRequest` combinator `node` calls; responses and other headers are not requests. */
 const requestCombinator = (node: ESTree.Node): string | undefined => {
@@ -30,6 +44,9 @@ const mayCarryCredential = (setter: string, argument: ESTree.Node | undefined): 
   });
 };
 
+const MESSAGE =
+  "Send a credential through withCredential or credentialedFetch, which attach it only to its own origin and judge every redirect again. A header set on the request goes wherever the request is redirected.";
+
 export default defineRule({
   meta: {
     type: "problem",
@@ -43,6 +60,12 @@ export default defineRule({
       CallExpression(node) {
         const name = requestCombinator(node.callee);
         if (name === undefined) return;
+        if (CONSTRUCTORS.has(name)) {
+          const headers = optionHeaders(node.arguments[1]);
+          if (headers === undefined || !mayCarryCredential("setHeaders", headers)) return;
+          context.report({ node: node.callee, message: MESSAGE });
+          return;
+        }
         if (
           !ALWAYS.has(name) &&
           !(SETTERS.has(name) && mayCarryCredential(name, node.arguments[0]))
@@ -50,8 +73,7 @@ export default defineRule({
           return;
         context.report({
           node: node.callee,
-          message:
-            "Send a credential through withCredential or credentialedFetch, which attach it only to its own origin and judge every redirect again. A header set on the request goes wherever the request is redirected.",
+          message: MESSAGE,
         });
       },
     };

@@ -177,7 +177,8 @@ it.live("signs a remote server in with a pasted callback and connects with its t
     expect(yield* listTools(url, auth)).toEqual(["echo"]);
 
     // The sign-in belongs to the endpoint it was made for.
-    expect(yield* auth.connection("notes", `${origin}/other`)).toBeUndefined();
+    const elsewhere = yield* auth.connection("notes", `${origin}/other`);
+    expect(yield* Effect.promise(() => elsewhere.accessToken())).toBeUndefined();
 
     yield* auth.forget("notes");
     expect(yield* auth.signedIn("notes")).toBe(false);

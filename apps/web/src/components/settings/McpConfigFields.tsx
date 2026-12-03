@@ -142,7 +142,7 @@ function FieldControl({
 
   // The server keeps every saved text value to itself, so a saved one can be replaced or cleared,
   // never shown. Secrets are also typed masked.
-  if (field.secret || (!live && (field.type === "string" || field.type === "path"))) {
+  if (field.secret || (!live && !field.readable)) {
     const type = field.secret ? "password" : "text";
     if (live) {
       return (

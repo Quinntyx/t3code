@@ -172,5 +172,22 @@ it.live("renews a refused sign-in once for every request waiting on it", () =>
       }),
     );
     expect(refused.needsSignIn).toBe(true);
+
+    // An endpoint key with too little scope, before any sign-in, is kept for the first one.
+    const keyed = yield* Effect.flip(
+      connectRemote({
+        url: endpoint.url,
+        headers: { authorization: `Bearer ${token}` },
+        signIn: {
+          accessToken: async () => undefined,
+          refresh: async () => {},
+          requireScope: async (scope) => {
+            required.push(scope);
+          },
+        },
+        onNotification: () => Effect.void,
+      }),
+    );
+    expect(keyed.needsSignIn).toBe(true);
   }).pipe(Effect.scoped),
 );

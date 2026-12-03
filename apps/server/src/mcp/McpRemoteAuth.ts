@@ -88,8 +88,8 @@ const encodeStored = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 export class McpRemoteAuth extends Context.Service<
   McpRemoteAuth,
   {
-    /** The sign-in an unattended connection sends, or none when `id` has none for `resource`. */
-    readonly connection: (id: string, resource: string) => Effect.Effect<RemoteSignIn | undefined>;
+    /** The sign-in an unattended connection sends, renews and records refused scopes for. */
+    readonly connection: (id: string, resource: string) => Effect.Effect<RemoteSignIn>;
     /** Whether `forget` has a sign-in to delete, whatever endpoint it was made for. */
     readonly signedIn: (id: string) => Effect.Effect<boolean>;
     /** The approval page, or null when the stored sign-in still works. */
@@ -301,11 +301,12 @@ const make = Effect.gen(function* () {
     // Every operation takes its generation before anything it awaits, so a sign-out during the
     // wait invalidates it rather than lending it the new generation.
     const generation = yield* generationOf(id);
+    // Every remote connection has one, signed in or not, so a scope it is refused before its first
+    // sign-in is still kept for that sign-in to ask for.
     const stored = yield* read(id, resource);
-    if (stored?.tokens === undefined) return undefined;
     const unattended = provider(id, resource, generation, undefined, () => {});
     // Read once and kept: every request sends it, and only `refresh` replaces it.
-    let token = stored.tokens.access_token;
+    let token = stored?.tokens?.access_token;
     return {
       accessToken: async () => token,
       refresh: async () => {

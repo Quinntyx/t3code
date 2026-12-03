@@ -86,6 +86,8 @@ export const McpConfigFieldView = Schema.Struct({
   /** Only for a number, switch or choice; a text default stays on the server. */
   default: Schema.optionalKey(RegisteredMcpServerConfigValue),
   hasDefault: Schema.Boolean,
+  /** Whether a saved value is sent back; when not, it can only be replaced or cleared. */
+  readable: Schema.Boolean,
   choices: Schema.optionalKey(Schema.Array(Schema.String)),
   multiple: Schema.optionalKey(Schema.Boolean),
   min: Schema.optionalKey(Schema.Number),

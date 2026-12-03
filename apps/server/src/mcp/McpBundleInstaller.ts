@@ -173,7 +173,6 @@ const findManifest = Effect.fn("McpBundleInstaller.findManifest")(function* (
   return { manifest: yield* readManifestJson(nested, fs), rootDir: path.join(stagingDir, only) };
 });
 
-/** The bundle directory a registration owns, or none for a server that runs no bundle. */
 /**
  * The bundle directory `entry` runs from, resolved: a pasted one is typed by hand, so two
  * spellings of one directory must compare equal before anything is kept or deleted by it.

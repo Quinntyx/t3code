@@ -25,6 +25,7 @@ import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -271,8 +272,9 @@ const connect = Effect.fn("ExternalMcpServers.connect")(function* (
       Effect.mapError(
         (cause) =>
           new ExternalMcpServerError({
-            // The error's message quotes the command line, so only its reason (NotFound…) is kept.
-            message: `Could not start ${launch.command} (${"reason" in cause ? String(cause.reason) : "unknown"}).`,
+            // A resolved launch can carry a saved value, so its text never reaches a message;
+            // only the error's reason (NotFound…) is kept.
+            message: `Could not start the server process (${"reason" in cause ? String(cause.reason) : "unknown"}).`,
           }),
       ),
     );
@@ -280,7 +282,7 @@ const connect = Effect.fn("ExternalMcpServers.connect")(function* (
   const replies = new Map<number, Deferred.Deferred<JsonRpcReply>>();
   const exited = yield* Deferred.make<string>();
   // Added first so it runs last: a stop that interrupts the exit watch still settles `exited`.
-  yield* Effect.addFinalizer(() => Deferred.succeed(exited, `${launch.command} stopped.`));
+  yield* Effect.addFinalizer(() => Deferred.succeed(exited, "The server process stopped."));
   let nextId = 1;
 
   // One queued writer keeps stdin open for the child's lifetime. Ending the sink would close it.
@@ -382,7 +384,7 @@ const connect = Effect.fn("ExternalMcpServers.connect")(function* (
       }),
     ),
     // A server that closes its output can answer nothing more, even if its process lingers.
-    Effect.andThen(Deferred.succeed(exited, `${launch.command} closed its output.`)),
+    Effect.andThen(Deferred.succeed(exited, "The server process closed its output.")),
     Effect.forkScoped,
   );
 
@@ -390,8 +392,8 @@ const connect = Effect.fn("ExternalMcpServers.connect")(function* (
   // failure quotes the whole command line, which can carry a secret, so it is not passed on.
   yield* child.exitCode.pipe(
     Effect.matchEffect({
-      onSuccess: (code) => Deferred.succeed(exited, `${launch.command} exited (${code}).`),
-      onFailure: () => Deferred.succeed(exited, `${launch.command} was killed by a signal.`),
+      onSuccess: (code) => Deferred.succeed(exited, `The server process exited (${code}).`),
+      onFailure: () => Deferred.succeed(exited, "The server process was killed by a signal."),
     }),
     Effect.forkScoped,
   );
@@ -574,8 +576,6 @@ const make = Effect.gen(function* () {
   const start = Effect.fn("ExternalMcpServers.start")(function* (entry: RegisteredMcpServerEntry) {
     const resolved = connectionOf(entry, host);
     if (!resolved.ok) return yield* new ExternalMcpServerError({ message: resolved.message });
-    const label =
-      resolved.connection.kind === "stdio" ? resolved.connection.launch.command : entry.name;
 
     const scope = yield* Scope.fork(serviceScope, "sequential");
     // One deadline covers the handshake and every page of the listing. Until the child is
@@ -588,7 +588,7 @@ const make = Effect.gen(function* () {
         duration: START_TIMEOUT,
         orElse: () =>
           new ExternalMcpServerError({
-            message: `${label} did not start in time.`,
+            message: `${entry.name} did not start in time.`,
           }),
       }),
       Effect.map(({ connection, tools }) => ({
@@ -713,6 +713,10 @@ const make = Effect.gen(function* () {
   });
 
   /** Each settings value in turn, so an off-and-on pair is seen as such and retries a failure. */
+  // A settings change and an explicit restart both stop and start servers; taking turns keeps one
+  // from recording state over a process the other just launched.
+  const lifecycle = yield* Semaphore.make(1);
+
   const reconcile = Effect.fn("ExternalMcpServers.reconcile")(function* (next: {
     readonly registeredMcpServers: ReadonlyArray<RegisteredMcpServerEntry>;
   }) {
@@ -753,7 +757,7 @@ const make = Effect.gen(function* () {
     }
     // Each start announces itself when it settles.
     if (stopped || toStart.length === 0) yield* announce;
-  });
+  }, lifecycle.withPermits(1));
 
   const restart = Effect.fn("ExternalMcpServers.restart")(function* (id: string) {
     yield* FiberMap.remove(starts, id);
@@ -766,7 +770,7 @@ const make = Effect.gen(function* () {
     const entry = (yield* configuredEntries).find((candidate) => candidate.id === id);
     if (entry?.enabled === true) yield* forkStart(entry);
     else yield* announce;
-  });
+  }, lifecycle.withPermits(1));
 
   const remoteEndpoint = Effect.fn("ExternalMcpServers.remoteEndpoint")(function* (id: string) {
     const entry = (yield* configuredEntries).find((candidate) => candidate.id === id);

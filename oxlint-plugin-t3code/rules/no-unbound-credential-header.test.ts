@@ -31,4 +31,14 @@ describe("t3code/no-unbound-credential-header", () => {
   );
 
   rule.invalid("reports a bearer token", `const request = HttpClientRequest.bearerToken(token);`);
+
+  rule.invalid(
+    "reports a credential given as a request option",
+    `const request = HttpClientRequest.get(url, { headers: { authorization: token } });`,
+  );
+
+  rule.valid(
+    "allows request options without credential headers",
+    `const request = HttpClientRequest.get(url, { headers: { accept: "application/json" } });`,
+  );
 });
