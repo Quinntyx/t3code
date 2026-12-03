@@ -477,6 +477,14 @@ const make = Effect.gen(function* () {
                 }),
               )
           : resolved;
+      // A bundle names the platforms it runs on; the file name it was picked by is only a guess.
+      const platforms = asArray(
+        asRecord(asRecord(source.kind === "mcpb" ? source.manifest : undefined)?.compatibility)
+          ?.platforms,
+      ).filter((platform) => typeof platform === "string");
+      if (platforms.length > 0 && !platforms.includes(host.platform)) {
+        return yield* failure("unsupported", `This bundle does not run on ${host.platform}.`);
+      }
       const parsed = parseSource(source);
       if (!parsed.ok) return yield* failure("unsupported", parsed.message);
       const { registration } = parsed;

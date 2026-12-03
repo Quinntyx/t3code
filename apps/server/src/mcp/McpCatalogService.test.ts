@@ -98,7 +98,14 @@ const layerCatalog = (
             install: ({ id }) =>
               Effect.succeed({
                 bundleDir: `/bundles/${id}`,
-                manifest: { name: "native", server: { mcp_config: { command: "./native" } } },
+                manifest: {
+                  name: "native",
+                  server: { mcp_config: { command: "./native" } },
+                  // One install in the tests ships a bundle that declares a single platform.
+                  ...(id.startsWith("linux-only")
+                    ? { compatibility: { platforms: ["linux"] } }
+                    : {}),
+                },
               }),
             discard: () => Effect.void,
           }),
@@ -204,6 +211,18 @@ describe("McpCatalogService", () => {
         }
         yield* install;
         expect(requested.at(-1)).toBe(`https://downloads.acme.dev/${downloads}`);
+        if (platform !== "darwin") return;
+        // A bundle that declares other platforms is refused, whatever its file is named.
+        const declared = yield* Effect.flip(
+          catalog.install({
+            id: "linux-only-native",
+            toolName: "linux_only",
+            ref: { kind: "registry", registry: "official", name: bundled.name, version: "1.0.0" },
+            variant: { kind: "bundle", index: 0 },
+            config: {},
+          }),
+        );
+        expect(declared.message).toContain("does not run on darwin");
       }).pipe(
         // The service reads the machine when it is built, so these wrap the layer too.
         Effect.provide(layerCatalog()),

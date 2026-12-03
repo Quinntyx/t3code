@@ -166,20 +166,58 @@ export function redactServerSettingsForClient(
   return {
     ...shaped,
     secretProviders: withoutUnknownSecretProviderConfigs(shaped),
-    // Clients get a view of each server's source in place of the document, and only the values
-    // whose type cannot carry a credential.
+    // Clients get a view of each server's source in place of the document. Every saved value is
+    // only marked as set, whatever its type, unless the view's own rule shows it.
     registeredMcpServers: shaped.registeredMcpServers.map((entry) => {
       const source = settings.registeredMcpServers.find((stored) => stored.id === entry.id);
-      if (source === undefined) return entry;
-      const parsed = parseSource(source.source);
+      const parsed = source === undefined ? undefined : parseSource(source.source);
+      const marked = Object.fromEntries(
+        Object.entries(entry.config).map(([key, value]) => [
+          key,
+          Array.isArray(value)
+            ? value.length === 0
+              ? []
+              : [SECRET_REDACTED]
+            : value === ""
+              ? ""
+              : SECRET_REDACTED,
+        ]),
+      );
       return {
         ...entry,
         config: {
-          ...entry.config,
-          ...(parsed.ok ? visibleMcpConfig(parsed.registration.fields, source.config) : {}),
+          ...marked,
+          ...(source !== undefined && parsed?.ok === true
+            ? visibleMcpConfig(parsed.registration.fields, source.config)
+            : {}),
         },
-        view: mcpRegistrationView(source.source),
+        ...(source === undefined ? {} : { view: mcpRegistrationView(source.source) }),
       };
+    }),
+  };
+}
+
+/**
+ * A client shown a number or switch as only "set" may send that marker back with a whole entry;
+ * it keeps the saved value rather than becoming text.
+ */
+function withEchoedMcpValues(current: ServerSettings, next: ServerSettings): ServerSettings {
+  const saved = new Map(current.registeredMcpServers.map((entry) => [entry.id, entry.config]));
+  return {
+    ...next,
+    registeredMcpServers: next.registeredMcpServers.map((entry) => {
+      const before = saved.get(entry.id);
+      if (before === undefined) return entry;
+      const config = Object.fromEntries(
+        Object.entries(entry.config).map(([key, value]) => {
+          const kept = before[key];
+          return value === SECRET_REDACTED &&
+            (typeof kept === "number" || typeof kept === "boolean")
+            ? [key, kept]
+            : [key, value];
+        }),
+      );
+      return { ...entry, config };
     }),
   };
 }
@@ -1127,42 +1165,45 @@ const make = Effect.gen(function* () {
       const keptSecretNames = new Set<string>();
       const writtenSecretNames = new Set<string>();
       const inlineWrites = new Map<string, SecretChange>();
-      const settings = mapSettingsSecrets(withEchoedSecretReferences(current, next), (secret) => {
-        const metadata = {
-          secretName: secret.secretName,
-          ...(secret.providerInstanceId !== undefined
-            ? { providerInstanceId: secret.providerInstanceId }
-            : {}),
-          ...(secret.environmentVariable !== undefined
-            ? { environmentVariable: secret.environmentVariable }
-            : {}),
-        };
-        if (!secret.sensitive) {
-          changes.push({ ...metadata, kind: "remove", operation: "remove-secret" });
-          return { value: secret.value, redacted: false };
-        }
-        if (secret.redacted) {
-          keptSecretNames.add(secret.secretName);
-          nextSecretNames.add(secret.secretName);
-          const inlineValue = inlineValues.get(secret.secretName);
-          if (inlineValue !== undefined) {
-            inlineWrites.set(secret.secretName, {
-              ...metadata,
-              kind: "write",
-              value: textEncoder.encode(inlineValue),
-            });
+      const settings = mapSettingsSecrets(
+        withEchoedSecretReferences(current, withEchoedMcpValues(current, next)),
+        (secret) => {
+          const metadata = {
+            secretName: secret.secretName,
+            ...(secret.providerInstanceId !== undefined
+              ? { providerInstanceId: secret.providerInstanceId }
+              : {}),
+            ...(secret.environmentVariable !== undefined
+              ? { environmentVariable: secret.environmentVariable }
+              : {}),
+          };
+          if (!secret.sensitive) {
+            changes.push({ ...metadata, kind: "remove", operation: "remove-secret" });
+            return { value: secret.value, redacted: false };
           }
+          if (secret.redacted) {
+            keptSecretNames.add(secret.secretName);
+            nextSecretNames.add(secret.secretName);
+            const inlineValue = inlineValues.get(secret.secretName);
+            if (inlineValue !== undefined) {
+              inlineWrites.set(secret.secretName, {
+                ...metadata,
+                kind: "write",
+                value: textEncoder.encode(inlineValue),
+              });
+            }
+            return { value: "", redacted: true };
+          }
+          if (secret.value.length === 0) {
+            changes.push({ ...metadata, kind: "remove", operation: "remove-secret" });
+            return { value: "", redacted: false };
+          }
+          nextSecretNames.add(secret.secretName);
+          writtenSecretNames.add(secret.secretName);
+          changes.push({ ...metadata, kind: "write", value: textEncoder.encode(secret.value) });
           return { value: "", redacted: true };
-        }
-        if (secret.value.length === 0) {
-          changes.push({ ...metadata, kind: "remove", operation: "remove-secret" });
-          return { value: "", redacted: false };
-        }
-        nextSecretNames.add(secret.secretName);
-        writtenSecretNames.add(secret.secretName);
-        changes.push({ ...metadata, kind: "write", value: textEncoder.encode(secret.value) });
-        return { value: "", redacted: true };
-      });
+        },
+      );
       // A legacy inline value only moves to the store when no row in this save replaces it.
       for (const [secretName, change] of inlineWrites) {
         if (!writtenSecretNames.has(secretName)) changes.push(change);

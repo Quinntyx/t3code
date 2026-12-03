@@ -37,6 +37,18 @@ describe("t3code/no-unbound-credential-header", () => {
     `const request = HttpClientRequest.get(url, { headers: { authorization: token } });`,
   );
 
+  rule.invalid(
+    "reports a credential given to a client instance's request",
+    `const response = httpClient.get(url, { headers: { authorization: token } });`,
+  );
+
+  rule.invalid(
+    "reports a credential given to fetch",
+    `const response = fetch(url, { headers: { "private-token": token } });`,
+  );
+
+  rule.valid("allows a map lookup", `const value = cache.get(key);`);
+
   rule.valid(
     "allows request options without credential headers",
     `const request = HttpClientRequest.get(url, { headers: { accept: "application/json" } });`,

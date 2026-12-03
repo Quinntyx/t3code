@@ -290,14 +290,27 @@ describe("GitLab MCP discovery", () => {
     });
   });
 
-  it.effect("downloads a release asset from the host the link names", () => {
+  it.effect("downloads a release asset through the API, not the link's browser route", () => {
+    const api =
+      "https://gitlab.com/api/v4/projects/group%2Frelease/releases/v1.0.0/downloads/bin/notes.mcpb";
     const { layer, requests } = harness((sent) => {
-      if (sent.url === "https://gitlab.com/group/release/-/releases/v1.0.0/downloads/notes.mcpb") {
+      if (sent.url === api) {
         return { body: "mcpb-bytes", headers: { "content-type": "application/octet-stream" } };
       }
       const path = sent.url.replace(/^https:\/\/[^/]+\/api\/v4\//u, "");
       if (path === `projects/${encodeURIComponent("group/release")}/releases/v1.0.0`) {
-        return json({ assets: { links: [release.assets.links[0]] } });
+        // A project upload answers a token with a sign-in page; its release path does not.
+        return json({
+          assets: {
+            links: [
+              {
+                name: "notes.mcpb",
+                url: "https://gitlab.com/-/project/7/uploads/abc/notes.mcpb",
+                direct_asset_path: "/bin/notes.mcpb",
+              },
+            ],
+          },
+        });
       }
       return restAnswer(sent);
     });
@@ -317,7 +330,7 @@ describe("GitLab MCP discovery", () => {
       expect(decrypt(bytes)).toBe("mcpb-bytes");
       expect(requests.map((sent) => sent.url)).toEqual([
         "https://gitlab.com/api/v4/projects/group%2Frelease/releases/v1.0.0",
-        "https://gitlab.com/group/release/-/releases/v1.0.0/downloads/notes.mcpb",
+        api,
       ]);
       expect(requests[1]?.authorization).toBe("Bearer glpat_test");
     });

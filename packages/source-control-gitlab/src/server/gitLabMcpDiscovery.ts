@@ -432,13 +432,21 @@ export const make = Effect.gen(function* () {
         const link = links.find(
           (candidate) => asString(asRecord(candidate)?.name) === artifact.assetName,
         );
+        // A link's own address can be a browser route, such as a project upload, that answers a
+        // token with a sign-in page; its release path downloads through the API with the token.
+        const assetPath = asString(asRecord(link)?.direct_asset_path)?.replace(/^\/+/u, "");
         const href = asString(asRecord(link)?.url) ?? asString(asRecord(link)?.direct_asset_url);
-        if (href === undefined) {
+        if (assetPath !== undefined && assetPath !== "") {
+          url = new URL(
+            `https://${host}/api/v4/${project}/releases/${encodeURIComponent(artifact.tag)}/downloads/${assetPath.split("/").map(encodeURIComponent).join("/")}`,
+          );
+        } else if (href !== undefined) {
+          url = new URL(href);
+        } else {
           return yield* notFound(
             `GitLab has no release asset ${artifact.assetName} under ${artifact.tag}.`,
           );
         }
-        url = new URL(href);
       }
       return yield* downloadMcpArtifact({
         httpClient,

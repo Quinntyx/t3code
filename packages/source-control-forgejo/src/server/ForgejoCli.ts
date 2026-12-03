@@ -1,3 +1,4 @@
+import { parse as parseYaml } from "yaml";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -130,45 +131,21 @@ function teaConfigPaths(input: {
   ];
 }
 
-const unquoteYamlScalar = (raw: string): string => {
-  const trimmed = raw.trim();
-  return (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-    ? trimmed.slice(1, -1)
-    : trimmed;
-};
+const asText = (value: unknown) => (typeof value === "string" ? value : undefined);
 
-/** Reads the token for one `tea` login from `tea`'s flat YAML `logins:` list. */
+/** Reads the token for one `tea` login from `tea`'s YAML `logins:` list. */
 function parseTeaToken(raw: string, loginName: string, host: string): string | undefined {
-  let inLogins = false;
-  let current: { name?: string; url?: string; token?: string } | null = null;
-  const entries: Array<{ name?: string; url?: string; token?: string }> = [];
-  for (const line of raw.split(/\r?\n/u)) {
-    if (/^logins:\s*(?:#.*)?$/u.test(line)) {
-      inLogins = true;
-      continue;
-    }
-    if (!inLogins) continue;
-    // Go's YAML serializer emits unindented `- name: ...` sequence entries under `logins:`.
-    const itemMatch = /^\s*-\s*(?:([a-z_]+):\s*(.*))?$/u.exec(line);
-    if (itemMatch) {
-      if (current !== null) entries.push(current);
-      current = {};
-      const key = itemMatch[1];
-      if (key === "name" || key === "url" || key === "token") {
-        current[key] = unquoteYamlScalar(itemMatch[2] ?? "");
-      }
-      continue;
-    }
-    if (/^\S/u.test(line) && !line.startsWith("#")) break;
-    const fieldMatch = /^\s+([a-z_]+):\s*(.*)$/u.exec(line);
-    if (fieldMatch && current !== null) {
-      const key = fieldMatch[1]!;
-      const value = unquoteYamlScalar(fieldMatch[2] ?? "");
-      if (key === "name" || key === "url" || key === "token") current[key] = value;
-    }
+  let config: unknown;
+  try {
+    config = parseYaml(raw);
+  } catch {
+    return undefined;
   }
-  if (current !== null) entries.push(current);
+  const logins = (config as { logins?: unknown } | null)?.logins;
+  const entries = (Array.isArray(logins) ? logins : []).map((entry: unknown) => {
+    const record = (entry ?? {}) as Record<string, unknown>;
+    return { name: asText(record.name), url: asText(record.url), token: asText(record.token) };
+  });
   return (
     entries.find((entry) => entry.name === loginName && entry.token)?.token ??
     entries.find((entry) => {

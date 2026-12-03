@@ -57,6 +57,8 @@ interface StoredSignIn {
   readonly scope?: string | undefined;
   /** Where the tokens were issued; their refresh token goes nowhere else. */
   readonly tokenOrigin?: string | undefined;
+  /** The metadata address a refused request's challenge named, for a sign-in to start from. */
+  readonly resourceMetadataUrl?: string | undefined;
 }
 
 /** Each scope in either space-separated list, once. */
@@ -309,8 +311,22 @@ const make = Effect.gen(function* () {
     let token = stored?.tokens?.access_token;
     return {
       accessToken: async () => token,
-      refresh: async () => {
-        const challenge = await run(readChallenge(http, resource));
+      refresh: async (refused) => {
+        if (refused.resourceMetadataUrl !== undefined) {
+          const named = refused.resourceMetadataUrl.href;
+          await run(
+            update(id, resource, generation, (s) => ({ ...s, resourceMetadataUrl: named }), false),
+          );
+        }
+        // The refused request's challenge names the metadata to use; a server that let it through
+        // to a protected call may not challenge a fresh probe the same way.
+        const challenge =
+          refused.resourceMetadataUrl === undefined
+            ? await run(readChallenge(http, resource))
+            : {
+                resourceMetadataUrl: refused.resourceMetadataUrl,
+                ...(refused.scope === undefined ? {} : { scope: refused.scope }),
+              };
         const pinned = pinnedFetch((await run(read(id, resource)))?.tokenOrigin);
         // The SDK turns a failed renewal into a plain "not authorized", whatever failed, so the
         // requests it made say whether the server was unreachable rather than refusing.
@@ -355,7 +371,14 @@ const make = Effect.gen(function* () {
   const start = Effect.fn("McpRemoteAuth.start")(function* (id: string, resource: string) {
     const generation = yield* generationOf(id);
     const now = yield* Clock.currentTimeMillis;
-    const asked = yield* readChallenge(http, resource);
+    const probed = yield* readChallenge(http, resource);
+    // A server may let a fresh probe through and challenge only a protected call; the address that
+    // call's challenge named is kept for this.
+    const remembered = (yield* read(id, resource))?.resourceMetadataUrl;
+    const asked =
+      probed.resourceMetadataUrl === undefined && remembered !== undefined
+        ? { ...probed, resourceMetadataUrl: new URL(remembered) }
+        : probed;
     // A scope a request was refused for is asked for too, so signing in again grants it. Tokens
     // without it are dropped first, or the SDK would renew them as they are and call it done.
     const stored = yield* read(id, resource);

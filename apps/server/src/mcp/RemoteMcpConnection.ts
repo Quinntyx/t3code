@@ -53,8 +53,14 @@ const remoteError = (cause: unknown, errorText: "own" | "fixed" = "fixed") => {
 /** A stored OAuth sign-in a connection sends, and renews when the server refuses it. */
 export interface RemoteSignIn {
   readonly accessToken: () => Promise<string | undefined>;
-  /** Renews the access token; fails with `UnauthorizedError` when only signing in again would. */
-  readonly refresh: () => Promise<void>;
+  /**
+   * Renews the access token, using the challenge of the request that was refused; fails with
+   * `UnauthorizedError` when only signing in again would.
+   */
+  readonly refresh: (challenge: {
+    readonly resourceMetadataUrl?: URL | undefined;
+    readonly scope?: string | undefined;
+  }) => Promise<void>;
   /** Records a scope the server refused a request for, for the next sign-in to ask for. */
   readonly requireScope: (scope: string) => Promise<void>;
 }
@@ -105,10 +111,11 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
     const sent = await signIn?.accessToken();
     let response = await bound(url, init);
     if (signIn !== undefined && response.status === 401) {
+      const challenge = extractWWWAuthenticateParams(response);
       await response.body?.cancel();
       try {
         if ((await signIn.accessToken()) === sent) {
-          refreshing ??= signIn.refresh().finally(() => {
+          refreshing ??= signIn.refresh(challenge).finally(() => {
             refreshing = undefined;
           });
           await refreshing;
@@ -128,6 +135,16 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
         throw cause;
       }
       response = await bound(url, init);
+      // Refused again with a renewed token: only signing in again can help, whichever request
+      // it was, so the connection ends rather than staying listed as running.
+      if (response.status === 401) {
+        Deferred.doneUnsafe(
+          ended,
+          Effect.succeed(
+            new RemoteMcpError({ message: "The server needs you to sign in.", needsSignIn: true }),
+          ),
+        );
+      }
     }
     // Seen on any request, the background stream included, so it ends the connection at once.
     if (response.status === 403) {

@@ -1575,10 +1575,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             ?.view?.fields.map((field) => field.key),
           ["NOTES_TOKEN"],
         );
+        // A value no field declares is only marked as set, whatever its type.
         assert.propertyVal(
           client.registeredMcpServers.find((server) => server.id === "unrunnable")?.config,
           "LIMIT",
-          3,
+          SECRET_REDACTED,
         );
         assert.include(JSON.stringify(client), "me@example.test");
         const echoed = yield* service.updateSettings({
@@ -1591,6 +1592,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           ),
         });
         for (const value of values) assert.include(JSON.stringify(echoed), value);
+        assert.propertyVal(
+          echoed.registeredMcpServers.find((server) => server.id === "unrunnable")?.config,
+          "LIMIT",
+          3,
+        );
         const renamed = yield* service.updateProviderInstance({
           operation: "upsert",
           instanceId,

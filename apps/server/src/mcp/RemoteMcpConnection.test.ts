@@ -36,7 +36,9 @@ const startEndpoint = Effect.acquireRelease(
           const key = req.headers["x-api-key"];
           keysSeen.push(typeof key === "string" ? key : undefined);
           if (key !== "k" && req.headers.authorization !== `Bearer ${bearer}`) {
-            res.writeHead(401);
+            res.writeHead(401, {
+              "www-authenticate": 'Bearer resource_metadata="https://auth.example/meta"',
+            });
             return res.end();
           }
           if (scopeNeeded !== undefined && key !== "k") {
@@ -129,8 +131,10 @@ it.live("renews a refused sign-in once for every request waiting on it", () =>
       headers: {},
       signIn: {
         accessToken: async () => token,
-        refresh: async () => {
+        refresh: async (challenge) => {
           refreshes += 1;
+          // Renewal works from the refused request's own challenge.
+          expect(challenge.resourceMetadataUrl?.href).toBe("https://auth.example/meta");
           token = "t2";
         },
         requireScope: async (scope) => {
@@ -149,6 +153,22 @@ it.live("renews a refused sign-in once for every request waiting on it", () =>
       [{ type: "text", text: "echoed" }],
     ]);
     expect(refreshes).toBe(1);
+
+    // A renewed token the server still refuses ends the connection asking to sign in.
+    const stale = yield* connectRemote({
+      url: endpoint.url,
+      headers: {},
+      signIn: {
+        accessToken: async () => "t2",
+        refresh: async () => {},
+        requireScope: async () => {},
+      },
+      onNotification: () => Effect.void,
+    });
+    endpoint.rotate("t3");
+    yield* Effect.flip(stale.callTool("echo", {}));
+    expect((yield* stale.ended).needsSignIn).toBe(true);
+    endpoint.rotate("t2");
 
     // A scope the sign-in lacks is kept for the next sign-in, which the connection now asks for.
     endpoint.requireScope("notes:write");

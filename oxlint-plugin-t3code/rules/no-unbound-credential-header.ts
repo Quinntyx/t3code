@@ -19,6 +19,17 @@ const optionHeaders = (options: ESTree.Node | undefined): ESTree.Node | undefine
   return undefined;
 };
 
+/** An options object's own `headers` property, when it names one. */
+const namedHeaders = (options: ESTree.Node | undefined): ESTree.Node | undefined => {
+  if (options?.type !== "ObjectExpression") return undefined;
+  for (const property of options.properties) {
+    if (property.type !== "Property" || property.computed) continue;
+    const key = property.key.type === "Identifier" ? property.key.name : literalText(property.key);
+    if (key === "headers") return property.value;
+  }
+  return undefined;
+};
+
 /** The `HttpClientRequest` combinator `node` calls; responses and other headers are not requests. */
 const requestCombinator = (node: ESTree.Node): string | undefined => {
   if (node.type !== "MemberExpression" || node.computed) return undefined;
@@ -59,7 +70,22 @@ export default defineRule({
     return {
       CallExpression(node) {
         const name = requestCombinator(node.callee);
-        if (name === undefined) return;
+        if (name === undefined) {
+          // Any client's `get(url, { headers })`, or `fetch(url, { headers })`: reported when the
+          // headers it can read name a credential, since these calls are not only HTTP requests.
+          const callee = node.callee;
+          const viaOptions =
+            (callee.type === "Identifier" && callee.name === "fetch") ||
+            (callee.type === "MemberExpression" &&
+              !callee.computed &&
+              callee.property.type === "Identifier" &&
+              CONSTRUCTORS.has(callee.property.name));
+          const headers = viaOptions ? namedHeaders(node.arguments[1]) : undefined;
+          if (headers?.type === "ObjectExpression" && mayCarryCredential("setHeaders", headers)) {
+            context.report({ node: node.callee, message: MESSAGE });
+          }
+          return;
+        }
         if (CONSTRUCTORS.has(name)) {
           const headers = optionHeaders(node.arguments[1]);
           if (headers === undefined || !mayCarryCredential("setHeaders", headers)) return;
