@@ -181,15 +181,16 @@ export const bundleDirOf = (entry: RegisteredMcpServerEntry) =>
   entry.source.kind === "mcpb" ? NodePath.resolve(entry.source.bundleDir) : undefined;
 
 /**
- * Unpacks MCPB bundles into `<stateDir>/mcp-bundles/<server id>`. Each install gets a directory
- * of its own, which the registration then names; `ExternalMcpServers` deletes it once no
+ * Unpacks MCPB bundles into `<stateDir>/mcp-bundles/<server id>-<random>`. Each install gets a
+ * directory of its own, which the registration then names, so an update unpacks beside the bundle
+ * still running; `ExternalMcpServers` deletes it once no
  * registration does, and startup removes any an interrupted install left behind.
  */
 export class McpBundleInstaller extends Context.Service<
   McpBundleInstaller,
   {
     readonly root: string;
-    /** Verifies and unpacks a bundle or repository zip for `id`; the directory must be new. */
+    /** Verifies and unpacks a bundle or repository zip for `id` into a new directory. */
     readonly install: (input: {
       readonly id: string;
       readonly bytes: Uint8Array;
@@ -235,7 +236,7 @@ const make = Effect.gen(function* () {
     ) {
       return yield* failure("unsupported", "The bundle does not match its published SHA-256.");
     }
-    const bundleDir = path.join(root, input.id);
+    const bundleDir = path.join(root, `${input.id}-${NodeCrypto.randomBytes(4).toString("hex")}`);
     if (path.dirname(bundleDir) !== root || (yield* fs.exists(bundleDir).pipe(Effect.orDie))) {
       return yield* failure("install-failed", "A bundle for this server id already exists.");
     }

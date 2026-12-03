@@ -3,7 +3,6 @@ import {
   mcpServerIdFromName,
   type EnvironmentId,
   type McpCatalogItem,
-  type McpCatalogRef,
   type RegisteredMcpServerEntry,
 } from "@t3tools/contracts";
 import {
@@ -123,25 +122,6 @@ export const mergeCatalogItems = (
       byName.set(item.name, item);
   }
   return [...byName.values()];
-};
-
-/**
- * Whether a registered entry came from the same listing as `ref`. A registry listing is the same
- * server at another version, and a repository listing is the same file at another commit.
- */
-export const sameListing = (origin: McpCatalogRef | undefined, ref: McpCatalogRef): boolean => {
-  if (origin === undefined) return false;
-  if (origin.kind === "registry" && ref.kind === "registry") {
-    return origin.registry === ref.registry && origin.name === ref.name;
-  }
-  if (origin.kind === "repository" && ref.kind === "repository") {
-    return (
-      origin.provider === ref.provider &&
-      origin.host === ref.host &&
-      origin.repository === ref.repository
-    );
-  }
-  return false;
 };
 
 export interface InstalledServerRow {

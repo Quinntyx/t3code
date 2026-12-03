@@ -22,6 +22,7 @@ import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
 import { McpConfigFields } from "./McpConfigFields";
 import { McpServerSignInDialog } from "./McpServerSignInDialog";
+import { useMcpListingUpdate, useMcpServerUpdate } from "./mcpServerUpdate";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 import { SettingsScopeNotice } from "./SettingsScopeNotice";
@@ -98,6 +99,9 @@ function ServerDetail({
     serverEnvironment.mcpServerSignInStart.permissionAtom(environmentId),
   );
   const canSignOut = useAtomValue(serverEnvironment.mcpServerSignOut.permissionAtom(environmentId));
+  const canUpdate = useAtomValue(serverEnvironment.updateMcpServer.permissionAtom(environmentId));
+  const available = useMcpListingUpdate(environmentId, entry);
+  const updater = useMcpServerUpdate();
   // The approval page, once the server hands one out.
   const [authorizationUrl, setAuthorizationUrl] = useState<string | null>(null);
   const runtime = AsyncResult.getOrElse(states, () => ({ servers: [] })).servers.find(
@@ -159,6 +163,35 @@ function ServerDetail({
             />
           }
         />
+        {entry.metadata?.origin === undefined ? null : (
+          <SettingsRow
+            serverScoped
+            settingKeys={["registeredMcpServers"]}
+            title={gt("Version")}
+            description={
+              entry.metadata.version ??
+              (entry.metadata.origin.kind === "registry"
+                ? entry.metadata.origin.version
+                : entry.metadata.origin.commit.slice(0, 7))
+            }
+            control={
+              available === null ? null : (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={!canUpdate || updater.busy}
+                  onClick={() =>
+                    void updater.run(available.item, available.version, [
+                      { environmentId, id: entry.id, label: entry.name },
+                    ])
+                  }
+                >
+                  {gt("Update to {version}", { version: available.version })}
+                </Button>
+              )
+            }
+          />
+        )}
       </SettingsSection>
 
       {remoteUrl === null ? null : (

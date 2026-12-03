@@ -13,6 +13,8 @@ Choose **Install**. If the server declares settings, such as an API key, fill th
 
 Under **All environments**, one install goes to every environment you tick. Each environment fetches the server with its own access, so a private repository only installs where that environment's account can read it, and each environment reports its own result.
 
+When the directory lists a newer version of a server you installed from it, the listing and the server's page show **Update to** that version. An update keeps the server's tool name, its on/off switch, its sign-in and every setting the new version still takes. If the new version needs a setting the old one didn't, the server stays off until you set it. A repository's version is its latest release tag, or the `version` in its `server.json` or `manifest.json`.
+
 ## Add a server yourself
 
 Under **Add a server**, paste a `server.json`, an MCPB `manifest.json` (with the directory its files live in), or the address of a remote server. A server added by its address gets an optional **Authorization** setting, for an endpoint that takes a key such as `Bearer <key>` instead of a sign-in.

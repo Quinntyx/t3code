@@ -37,6 +37,24 @@ const notes = {
   remotes: [{ type: "streamable-http", url: "https://mcp.acme.dev/mcp" }],
 };
 
+/** The next version moves the npm package first, needs a new setting and drops another. */
+const notesNext = {
+  ...notes,
+  version: "2.0.0",
+  packages: [
+    {
+      ...notes.packages[1],
+      version: "2.0.0",
+      environmentVariables: [
+        { name: "NOTES_TOKEN", isSecret: true, isRequired: true },
+        { name: "NOTES_REGION", isRequired: true },
+        { name: "NOTES_SPACE", isRequired: true },
+      ],
+    },
+    notes.packages[0],
+  ],
+};
+
 /** One bundle per platform, as some listings publish; each environment takes its own. */
 const bundled = {
   name: "io.acme/native",
@@ -59,7 +77,13 @@ const layerHttp = Layer.succeed(
         return HttpClientResponse.fromWeb(request, new Response("bundle bytes"));
       }
       const body = request.url.includes("/versions/")
-        ? { server: request.url.includes("native") ? bundled : notes }
+        ? {
+            server: request.url.includes("native")
+              ? bundled
+              : request.url.endsWith("/2.0.0")
+                ? notesNext
+                : notes,
+          }
         : { servers: [{ server: notes }], metadata: { nextCursor: "page-2" } };
       return HttpClientResponse.fromWeb(request, new Response(JSON.stringify(body)));
     }),
@@ -160,7 +184,7 @@ describe("McpCatalogService", () => {
         enabled: false,
         config: {},
         name: "Acme Notes",
-        metadata: { origin: ref },
+        metadata: { origin: ref, version: "1.2.0" },
         source: { kind: "server.json", document: notes, variant: { kind: "package", index: 1 } },
       });
 
@@ -182,6 +206,37 @@ describe("McpCatalogService", () => {
         }),
       );
       expect(other.reason).toBe("conflict");
+    }).pipe(Effect.provide(layerCatalog())),
+  );
+
+  it.effect("updates a server to another version, keeping what the new version still takes", () =>
+    Effect.gen(function* () {
+      const catalog = yield* McpCatalogService.McpCatalogService;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* catalog.install({
+        id: "notes-a1b2c3",
+        toolName: "team_notes",
+        ref,
+        variant: { kind: "package", index: 1 },
+        config: { NOTES_TOKEN: "mine", NOTES_REGION: "eu", NOTES_LIMIT: 5 },
+      });
+      const next = { ...ref, version: "2.0.0" };
+      const result = yield* catalog.update({ id: "notes-a1b2c3", ref: next });
+      // The new required setting keeps it off until it is set, as an install would.
+      expect(result).toEqual({ id: "notes-a1b2c3", enabled: false, missing: ["NOTES_SPACE"] });
+      expect((yield* settings.getSettings).registeredMcpServers[0]).toMatchObject({
+        toolName: "team_notes",
+        config: { NOTES_TOKEN: "mine", NOTES_REGION: "eu" },
+        metadata: { origin: next, version: "2.0.0" },
+        // The npm package it ran, wherever the new version lists it.
+        source: { document: notesNext, variant: { kind: "package", index: 0 } },
+      });
+      expect(yield* catalog.update({ id: "notes-a1b2c3", ref: next })).toEqual(result);
+
+      const other = yield* Effect.flip(
+        catalog.update({ id: "notes-a1b2c3", ref: { ...next, name: "io.acme/other" } }),
+      );
+      expect(other.reason).toBe("invalid-input");
     }).pipe(Effect.provide(layerCatalog())),
   );
 
@@ -279,6 +334,7 @@ describe("McpCatalogService", () => {
           }),
         ]);
         expect(result.items[0]?.variants).toBeUndefined();
+        expect(result.items[0]?.version).toBe("v1");
       }).pipe(
         Effect.provide(
           layerCatalog([], {

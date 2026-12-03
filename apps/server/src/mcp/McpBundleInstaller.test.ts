@@ -119,14 +119,15 @@ describe("McpBundleInstaller", () => {
       const sha256 = NodeCrypto.createHash("sha256").update(bytes).digest("hex");
       const installed = yield* bundles.install({ id: "acme-1a2b3c", bytes, sha256 });
 
-      expect(installed.bundleDir).toBe(path.join(bundles.root, "acme-1a2b3c"));
+      expect(path.dirname(installed.bundleDir)).toBe(bundles.root);
+      expect(path.basename(installed.bundleDir)).toMatch(/^acme-1a2b3c-[0-9a-f]{8}$/u);
       expect(installed.manifest).toMatchObject({ name: "acme-tools" });
       // setuid never survives; the execute bit does.
       expect((yield* fs.stat(path.join(installed.bundleDir, "server.js"))).mode & 0o7777).toBe(
         0o755,
       );
       // Nothing but the installed directory is left in the root.
-      expect(yield* fs.readDirectory(bundles.root)).toEqual(["acme-1a2b3c"]);
+      expect(yield* fs.readDirectory(bundles.root)).toEqual([path.basename(installed.bundleDir)]);
     }).pipe(Effect.provide(layerInstaller())),
   );
 

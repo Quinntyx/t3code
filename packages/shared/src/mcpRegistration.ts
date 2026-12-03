@@ -1,6 +1,8 @@
 import {
+  type McpCatalogRef,
   type McpConfigFieldView,
   type McpVariantView,
+  type RegisteredMcpServerMetadata,
   type RegisteredMcpServerView,
   maxMcpToolPrefixLength,
 } from "@t3tools/contracts";
@@ -738,6 +740,39 @@ export function mcpRegistrationView(source: ConnectionEntry["source"]): Register
 }
 
 /** The document T3 stores for a server added by its endpoint address alone. */
+/**
+ * Whether a registered entry came from the same listing as `ref`. A registry listing is the same
+ * server at another version, and a repository listing is the same file at another commit.
+ */
+export const sameMcpListing = (origin: McpCatalogRef | undefined, ref: McpCatalogRef): boolean => {
+  if (origin === undefined) return false;
+  if (origin.kind === "registry" && ref.kind === "registry") {
+    return origin.registry === ref.registry && origin.name === ref.name;
+  }
+  if (origin.kind === "repository" && ref.kind === "repository") {
+    return (
+      origin.provider === ref.provider &&
+      origin.host === ref.host &&
+      origin.repository === ref.repository
+    );
+  }
+  return false;
+};
+
+/**
+ * The version `item` would update an install with `metadata` to: set only when it lists the same
+ * server at another version. An install from before versions were kept compares its registry ref.
+ */
+export const mcpUpdateVersion = (
+  metadata: RegisteredMcpServerMetadata | undefined,
+  item: { readonly ref: McpCatalogRef; readonly version?: string | undefined },
+): string | undefined => {
+  if (!sameMcpListing(metadata?.origin, item.ref) || item.version === undefined) return undefined;
+  const origin = metadata?.origin;
+  const installed = metadata?.version ?? (origin?.kind === "registry" ? origin.version : undefined);
+  return installed === undefined || installed === item.version ? undefined : item.version;
+};
+
 export function remoteMcpDocument(url: string, name: string) {
   // An optional key, for an endpoint that takes one in place of signing in.
   const authorization = { name: "Authorization", isSecret: true };

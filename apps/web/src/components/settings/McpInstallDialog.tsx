@@ -5,7 +5,11 @@ import {
   type McpVariantView as McpVariant,
   type RegisteredMcpServerConfigValue,
 } from "@t3tools/contracts";
-import { isValidMcpToolName, type McpConfigValue } from "@t3tools/shared/mcpRegistration";
+import {
+  isValidMcpToolName,
+  sameMcpListing,
+  type McpConfigValue,
+} from "@t3tools/shared/mcpRegistration";
 import { T, useGT } from "gt-react";
 import { useState } from "react";
 
@@ -26,7 +30,7 @@ import {
 } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { RadioGroup, RadioGroupItem } from "../ui/radio-group";
-import { defaultToolName, newServerId, sameListing } from "./CapabilitiesSettings.logic";
+import { defaultToolName, newServerId } from "./CapabilitiesSettings.logic";
 import { McpConfigFields } from "./McpConfigFields";
 import { useSettingsScope } from "./SettingsScopeContext";
 
@@ -71,7 +75,7 @@ export function McpInstallDialog({
     (
       writable.find((target) => target.environmentId === environmentId)?.settings
         .registeredMcpServers ?? []
-    ).some((entry) => sameListing(entry.metadata?.origin, item.ref));
+    ).some((entry) => sameMcpListing(entry.metadata?.origin, item.ref));
   const defaults = writable.filter(
     (target) =>
       !hasListing(target.environmentId) &&

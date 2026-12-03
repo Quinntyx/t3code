@@ -91,6 +91,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.serverAcceptAcpRegistryUrlAuth]: "server",
   [WS_METHODS.serverSearchMcpCatalog]: "server",
   [WS_METHODS.serverInstallMcpServer]: "server",
+  [WS_METHODS.serverUpdateMcpServer]: "server",
   [WS_METHODS.serverRestartMcpServer]: "server",
   [WS_METHODS.serverSubscribeMcpServerStates]: "server",
   [WS_METHODS.serverMcpServerSignInStart]: "server",

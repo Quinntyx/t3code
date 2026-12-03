@@ -45,6 +45,8 @@ export type McpCatalogRef = typeof McpCatalogRef.Type;
 /** Where a directory install came from; absent on pasted servers. */
 export const RegisteredMcpServerMetadata = Schema.Struct({
   origin: Schema.optionalKey(McpCatalogRef),
+  /** The version installed, as its listing names it, so a newer listing can offer an update. */
+  version: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type RegisteredMcpServerMetadata = typeof RegisteredMcpServerMetadata.Type;
 

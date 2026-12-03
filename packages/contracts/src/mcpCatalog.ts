@@ -65,6 +65,13 @@ export const McpCatalogInstallInput = Schema.Struct({
 });
 export type McpCatalogInstallInput = typeof McpCatalogInstallInput.Type;
 
+/** Moves an installed server to `ref`, a newer listing of the server it was installed from. */
+export const McpServerUpdateInput = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  ref: McpCatalogRef,
+});
+export type McpServerUpdateInput = typeof McpServerUpdateInput.Type;
+
 export const McpCatalogInstallResult = Schema.Struct({
   id: TrimmedNonEmptyString,
   enabled: Schema.Boolean,

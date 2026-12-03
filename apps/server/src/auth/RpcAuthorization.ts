@@ -111,6 +111,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.serverSearchMcpCatalog]: AuthOrchestrationReadScope,
   [WS_METHODS.serverSubscribeMcpServerStates]: AuthOrchestrationReadScope,
   [WS_METHODS.serverInstallMcpServer]: AuthSettingsWriteScope,
+  [WS_METHODS.serverUpdateMcpServer]: AuthSettingsWriteScope,
   [WS_METHODS.serverRestartMcpServer]: AuthSettingsWriteScope,
   [WS_METHODS.serverMcpServerSignInStart]: AuthProvidersManageScope,
   [WS_METHODS.serverMcpServerSignInComplete]: AuthProvidersManageScope,

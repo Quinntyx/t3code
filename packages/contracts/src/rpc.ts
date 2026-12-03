@@ -82,6 +82,7 @@ import {
   McpCatalogInstallResult,
   McpCatalogSearchInput,
   McpCatalogSearchResult,
+  McpServerUpdateInput,
   McpServerIdInput,
   McpServerRuntimeStates,
   McpServerSignInCompleteInput,
@@ -740,6 +741,7 @@ export const WS_METHODS = {
   serverAcceptAcpRegistryUrlAuth: "server.acceptAcpRegistryUrlAuth",
   serverSearchMcpCatalog: "server.searchMcpCatalog",
   serverInstallMcpServer: "server.installMcpServer",
+  serverUpdateMcpServer: "server.updateMcpServer",
   serverRestartMcpServer: "server.restartMcpServer",
   serverSubscribeMcpServerStates: "server.subscribeMcpServerStates",
   serverMcpServerSignInStart: "server.mcpServerSignInStart",
@@ -1257,6 +1259,12 @@ const WsServerSearchMcpCatalogRpc = Rpc.make(WS_METHODS.serverSearchMcpCatalog, 
 
 const WsServerInstallMcpServerRpc = Rpc.make(WS_METHODS.serverInstallMcpServer, {
   payload: McpCatalogInstallInput,
+  success: McpCatalogInstallResult,
+  error: Schema.Union([McpCatalogError, EnvironmentAuthorizationError]),
+});
+
+const WsServerUpdateMcpServerRpc = Rpc.make(WS_METHODS.serverUpdateMcpServer, {
+  payload: McpServerUpdateInput,
   success: McpCatalogInstallResult,
   error: Schema.Union([McpCatalogError, EnvironmentAuthorizationError]),
 });
@@ -3268,6 +3276,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsSubscribeServerLifecycleRpc,
   WsServerSearchMcpCatalogRpc,
   WsServerInstallMcpServerRpc,
+  WsServerUpdateMcpServerRpc,
   WsServerRestartMcpServerRpc,
   WsServerSubscribeMcpServerStatesRpc,
   WsServerMcpServerSignInStartRpc,

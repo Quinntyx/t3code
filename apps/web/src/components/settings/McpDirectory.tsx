@@ -5,6 +5,7 @@ import {
   type McpCatalogSource,
   type McpCatalogUnavailable,
 } from "@t3tools/contracts";
+import { mcpUpdateVersion, sameMcpListing } from "@t3tools/shared/mcpRegistration";
 import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult, Atom } from "effect/reactivity";
 import * as Cause from "effect/Cause";
@@ -15,13 +16,13 @@ import { useState, type ReactNode } from "react";
 import { readEnvironmentScope } from "../../state/session";
 import { formatEnvironmentQueryError } from "../../state/query";
 import { useDebouncedValue } from "../../state/queries";
-import { serverEnvironment } from "../../state/server";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { DiscoveryList } from "../ui/discovery-list";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
-import { mergeCatalogItems, sameListing } from "./CapabilitiesSettings.logic";
+import { mergeCatalogItems } from "./CapabilitiesSettings.logic";
 import { McpInstallDialog } from "./McpInstallDialog";
+import { catalogPageAtom, useMcpServerUpdate } from "./mcpServerUpdate";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsSection } from "./settingsLayout";
 
@@ -31,19 +32,6 @@ const isAuthorizationError = (error: unknown): boolean =>
   typeof error === "object" &&
   error !== null &&
   (error as { _tag?: unknown })._tag === "EnvironmentAuthorizationError";
-
-const catalogPageAtom = (key: string) => {
-  const [environmentId, source, query, cursor] = JSON.parse(key) as [
-    EnvironmentId,
-    McpCatalogSource,
-    string,
-    string | null,
-  ];
-  return serverEnvironment.searchMcpCatalog({
-    environmentId,
-    input: { source, query, ...(cursor === null ? {} : { cursor }) },
-  });
-};
 
 const EMPTY_CATALOG_PAGES_ATOM = Atom.make<
   ReadonlyArray<Atom.Type<ReturnType<typeof catalogPageAtom>>>
@@ -265,7 +253,19 @@ export function McpDirectory() {
   );
   const hasListing = (environmentId: EnvironmentId, item: McpCatalogItem) =>
     (entriesByEnvironment.get(environmentId) ?? []).some((entry) =>
-      sameListing(entry.metadata?.origin, item.ref),
+      sameMcpListing(entry.metadata?.origin, item.ref),
+    );
+  const updater = useMcpServerUpdate();
+  /** The installs of `item`'s server among `environmentIds` that `item` is a newer version of. */
+  const outdated = (item: McpCatalogItem, environmentIds: ReadonlyArray<EnvironmentId>) =>
+    targets.flatMap((target) =>
+      environmentIds.includes(target.environmentId)
+        ? target.settings.registeredMcpServers.flatMap((entry) =>
+            mcpUpdateVersion(entry.metadata, item) === undefined
+              ? []
+              : [{ environmentId: target.environmentId, id: entry.id, label: target.label }],
+          )
+        : [],
     );
 
   /**
@@ -280,7 +280,9 @@ export function McpDirectory() {
     // An environment this connection cannot change is browsed, not installed to.
     if (installOn.length === 0) return null;
     const installed = installOn.filter((environmentId) => hasListing(environmentId, item)).length;
-    if (installed > 0 && installed === installOn.length) {
+    const updates = item.version === undefined ? [] : outdated(item, installOn);
+    const everywhere = installed > 0 && installed === installOn.length;
+    if (everywhere && updates.length === 0) {
       return (
         <span className="text-sm text-muted-foreground">
           <T>Installed</T>
@@ -289,14 +291,26 @@ export function McpDirectory() {
     }
     return (
       <div className="flex flex-col items-end gap-1">
-        <Button
-          size="sm"
-          variant="secondary"
-          onClick={() => setInstalling({ item, environmentIds: linked })}
-        >
-          <T>Install</T>
-        </Button>
-        {installed === 0 ? null : (
+        {updates.length === 0 || item.version === undefined ? null : (
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={updater.busy}
+            onClick={() => void updater.run(item, item.version ?? "", updates)}
+          >
+            {gt("Update to {version}", { version: item.version })}
+          </Button>
+        )}
+        {everywhere ? null : (
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => setInstalling({ item, environmentIds: linked })}
+          >
+            <T>Install</T>
+          </Button>
+        )}
+        {installed === 0 || everywhere ? null : (
           <span className="text-xs text-muted-foreground">
             {gt("Installed on {count} of {total}", {
               count: String(installed),

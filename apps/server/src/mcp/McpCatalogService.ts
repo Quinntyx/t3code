@@ -7,6 +7,7 @@ import {
   type McpCatalogSearchInput,
   type McpCatalogSearchResult,
   type McpCatalogUnavailable,
+  type McpServerUpdateInput,
   type RegisteredMcpServerEntry,
   type RegisteredMcpServerMetadata,
   type RegisteredMcpServerSource,
@@ -18,6 +19,8 @@ import {
   mcpConfigValueFits,
   missingMcpFields,
   listMcpVariants,
+  sameMcpListing,
+  type McpConfigField,
   mcpListingVariants,
   parseMcpRegistration,
   parseSource,
@@ -73,6 +76,10 @@ const decodeCursor = (cursor: string | undefined) =>
   {};
 const encodeCursor = (state: Readonly<Record<string, string>>) =>
   Object.keys(state).length === 0 ? null : Buffer.from(JSON.stringify(state)).toString("base64url");
+
+/** Whether two refs name the same listing at the same version or commit. */
+const sameRef = (left: McpCatalogRef | undefined, right: McpCatalogRef) =>
+  JSON.stringify(left) === JSON.stringify(right);
 
 /** A registry entry wraps its `server.json` as `server`, beside registry metadata. */
 const serverOf = (entry: unknown) => {
@@ -143,6 +150,35 @@ const pickBundle = (names: ReadonlyArray<string>, platform: string, arch: string
 const noBundleForHere = (platform: string, arch: string) =>
   failure("unsupported", `This server publishes no bundle for ${platform} ${arch}.`);
 
+/**
+ * The version a listing installs, compared to offer updates: the registry's, a release's tag, or
+ * the version the repository's own document declares.
+ */
+const versionOf = (ref: McpCatalogRef, document: unknown) =>
+  ref.kind === "registry"
+    ? ref.version
+    : ref.artifact.kind === "release-asset"
+      ? ref.artifact.tag
+      : asString(asRecord(document)?.version)?.trim() || undefined;
+
+/**
+ * The variant of a new version that matches the one `entry` runs: the same package or remote
+ * where it still is one, else the first usable of its kind. Bundles are picked by platform anyway.
+ */
+const sameKindVariant = (
+  entry: RegisteredMcpServerEntry,
+  document: unknown,
+): McpVariantRef | undefined => {
+  const previous: McpVariantRef | undefined =
+    entry.source.kind === "server.json" ? entry.source.variant : { kind: "bundle", index: 0 };
+  if (previous === undefined) return undefined;
+  const usable = listMcpVariants(document).filter(
+    (variant) => variant.kind === previous.kind && variant.unsupported === undefined,
+  );
+  const kept = usable.find((variant) => variant.index === previous.index) ?? usable[0];
+  return kept === undefined ? previous : { kind: kept.kind, index: kept.index };
+};
+
 const repositoryItem = (
   provider: SourceControlProviderKind,
   repo: SourceControlMcpRepository,
@@ -186,19 +222,34 @@ const repositoryItem = (
   if (choice === undefined) return undefined;
   const named = parseMcpRegistration(choice.document ?? manifest);
   const displayName = named.ok ? named.registration.name : repo.repository;
+  const version = versionOf(choice.ref, choice.document);
   return {
     ref: choice.ref,
     name: repo.repository,
     displayName,
     ...(repo.description === undefined ? {} : { description: repo.description }),
+    ...(version === undefined ? {} : { version }),
     repositoryUrl: repo.url,
     ...(choice.document === undefined ? {} : { variants: mcpListingVariants(choice.document) }),
   };
 };
 
-type Resolved =
-  | RegisteredMcpServerSource
-  | { readonly kind: "bundle"; readonly bytes: Uint8Array; readonly sha256?: string | undefined };
+/** What a ref resolves to, with the document its version is read from. */
+interface Resolved {
+  readonly found:
+    | RegisteredMcpServerSource
+    | { readonly kind: "bundle"; readonly bytes: Uint8Array; readonly sha256?: string | undefined };
+  /** The server.json the bundle was listed in; a bundle without one is described by its manifest. */
+  readonly listedIn?: unknown;
+}
+
+/** A resolved source, unpacked and checked, as a registration would save it. */
+interface Prepared {
+  readonly source: RegisteredMcpServerSource;
+  readonly fields: ReadonlyArray<McpConfigField>;
+  readonly name: string;
+  readonly version: string | undefined;
+}
 
 export class McpCatalogService extends Context.Service<
   McpCatalogService,
@@ -209,6 +260,13 @@ export class McpCatalogService extends Context.Service<
     /** Resolves `ref` with this environment's own access and registers it as a new server. */
     readonly install: (
       input: McpCatalogInstallInput,
+    ) => Effect.Effect<McpCatalogInstallResult, McpCatalogError>;
+    /**
+     * Resolves `ref`, another version of the listing a server was installed from, and moves the
+     * server to it, keeping its tool name, its switch and every setting the new version still takes.
+     */
+    readonly update: (
+      input: McpServerUpdateInput,
     ) => Effect.Effect<McpCatalogInstallResult, McpCatalogError>;
   }
 >()("t3/mcp/McpCatalogService") {}
@@ -328,12 +386,11 @@ const make = Effect.gen(function* () {
    */
   const resolve = Effect.fn("McpCatalogService.resolve")(function* (
     ref: McpCatalogRef,
-    variant: McpVariantRef | undefined,
+    variantOf: (document: unknown) => McpVariantRef | undefined,
   ) {
-    const unpack = (bytes: Uint8Array, sha256?: string): Resolved => ({
-      kind: "bundle",
-      bytes,
-      sha256,
+    const unpack = (bytes: Uint8Array, sha256?: string, listedIn?: unknown): Resolved => ({
+      found: { kind: "bundle", bytes, sha256 },
+      listedIn,
     });
     /**
      * A server.json's chosen variant: stored as it is, or, for a bundle, fetched with `download`
@@ -343,16 +400,20 @@ const make = Effect.gen(function* () {
       document: unknown,
       download: (url: URL) => Effect.Effect<Uint8Array, McpCatalogError>,
     ) {
-      const parsed = parseMcpRegistration(document, variant);
+      const parsed = parseMcpRegistration(document, variantOf(document));
       if (!parsed.ok) return yield* failure("unsupported", parsed.message);
       const chosen = parsed.registration.variant;
       if (chosen?.kind !== "bundle") {
-        const source: Resolved = {
-          kind: "server.json",
-          document,
-          ...(chosen === undefined ? {} : { variant: { kind: chosen.kind, index: chosen.index } }),
+        const resolved: Resolved = {
+          found: {
+            kind: "server.json",
+            document,
+            ...(chosen === undefined
+              ? {}
+              : { variant: { kind: chosen.kind, index: chosen.index } }),
+          },
         };
-        return source;
+        return resolved;
       }
       // A listing may publish one bundle per platform; this environment takes its own.
       // Only bundles the directory offered compete, matched by their file name, not their URL's
@@ -377,7 +438,7 @@ const make = Effect.gen(function* () {
       const pkg = bundles.find((bundle) => bundle.identifier === picked)?.pkg;
       const url = URL.parse(picked);
       if (url === null) return yield* failure("unsupported", "The bundle has no download address.");
-      return unpack(yield* download(url), asString(pkg?.fileSha256));
+      return unpack(yield* download(url), asString(pkg?.fileSha256), document);
     });
 
     if (ref.kind === "registry") {
@@ -428,6 +489,42 @@ const make = Effect.gen(function* () {
     Effect.mapError(() => failure("unavailable", "Settings could not be read.")),
   );
 
+  const resultOf = (entry: RegisteredMcpServerEntry): McpCatalogInstallResult => {
+    const parsed = parseSource(entry.source);
+    const missing = parsed.ok ? missingMcpFields(parsed.registration.fields, entry.config) : [];
+    return { id: entry.id, enabled: entry.enabled, missing: missing.map((field) => field.key) };
+  };
+
+  /** The values of `config` that fit `prepared`, checked against what was resolved here. */
+  const configFor = (prepared: Prepared, config: Readonly<Record<string, unknown>>) => {
+    const kept: Record<string, McpConfigValue> = Object.fromEntries(
+      prepared.fields.flatMap((field) => {
+        const value = config[field.key];
+        return value !== undefined && mcpConfigValueFits(value, field)
+          ? [[field.key, value as McpConfigValue] as const]
+          : [];
+      }),
+    );
+    return { config: kept, missing: missingMcpFields(prepared.fields, kept).map((f) => f.key) };
+  };
+
+  const metadataOf = (ref: McpCatalogRef, prepared: Prepared): RegisteredMcpServerMetadata => ({
+    origin: ref,
+    ...(prepared.version === undefined ? {} : { version: prepared.version }),
+  });
+
+  const saveEntry = (entry: RegisteredMcpServerEntry) =>
+    settings.updateSettings({ registeredMcpServers: { [entry.id]: entry } }).pipe(
+      Effect.mapError(() => failure("install-failed", "The server could not be saved.")),
+      Effect.flatMap((saved) =>
+        saved.registeredMcpServers.some((kept) => kept.id === entry.id)
+          ? Effect.void
+          : Effect.fail(
+              failure("conflict", `The tool prefix ${entry.toolName} is already used here.`),
+            ),
+      ),
+    );
+
   /**
    * Null when `input` may be registered. An id already registered from the same listing is the
    * same install, answered again, as when a retry follows a response that was lost.
@@ -438,45 +535,46 @@ const make = Effect.gen(function* () {
   ): McpCatalogInstallResult | McpCatalogError | null => {
     const same = existing.find((entry) => entry.id === input.id);
     if (same !== undefined) {
-      if (JSON.stringify(same.metadata?.origin) !== JSON.stringify(input.ref)) {
-        return failure("conflict", "A server with this id is already installed here.");
-      }
-      const parsed = parseSource(same.source);
-      const missing = parsed.ok ? missingMcpFields(parsed.registration.fields, same.config) : [];
-      return { id: same.id, enabled: same.enabled, missing: missing.map((field) => field.key) };
+      return sameRef(same.metadata?.origin, input.ref)
+        ? resultOf(same)
+        : failure("conflict", "A server with this id is already installed here.");
     }
     return existing.some((entry) => entry.toolName === input.toolName)
       ? failure("conflict", `The tool prefix ${input.toolName} is already used here.`)
       : null;
   };
 
-  // Held from the final check to the write, so two installs cannot both claim an id or prefix.
+  // Held from the final check to the write, so two requests cannot both claim an id or prefix.
   const registering = yield* Semaphore.make(1);
 
-  const install = Effect.fn("McpCatalogService.install")(function* (input: McpCatalogInstallInput) {
-    if (!ID_PATTERN.test(input.id))
-      return yield* failure("invalid-input", "The server id is not valid.");
-    if (!isValidMcpToolName(input.toolName))
-      return yield* failure("invalid-input", "The tool prefix is not valid.");
-    const early = conflictOf(yield* registered, input);
-    if (isMcpCatalogError(early)) return yield* early;
-    if (early !== null) return early;
-    const resolved = yield* resolve(input.ref, input.variant);
-    // Set once this install has made a bundle directory, which it then owns until it is saved.
+  /**
+   * Unpacks `resolved` if it is a bundle and checks it runs here, then saves what `save` makes of
+   * it while no other request can. A bundle directory `save` does not keep is deleted, so a failed,
+   * refused or repeated request leaves none behind.
+   */
+  const register = (
+    id: string,
+    ref: McpCatalogRef,
+    resolved: Resolved,
+    save: (
+      prepared: Prepared,
+    ) => Effect.Effect<
+      { readonly result: McpCatalogInstallResult; readonly saved: boolean },
+      McpCatalogError
+    >,
+  ) => {
     let bundleDir: string | undefined;
-
-    return yield* Effect.gen(function* () {
+    return Effect.gen(function* () {
+      const { found } = resolved;
       const source: RegisteredMcpServerSource =
-        resolved.kind === "bundle"
-          ? yield* bundles
-              .install({ id: input.id, bytes: resolved.bytes, sha256: resolved.sha256 })
-              .pipe(
-                Effect.map(({ bundleDir: dir, manifest }) => {
-                  bundleDir = dir;
-                  return { kind: "mcpb", manifest, bundleDir: dir } as const;
-                }),
-              )
-          : resolved;
+        found.kind === "bundle"
+          ? yield* bundles.install({ id, bytes: found.bytes, sha256: found.sha256 }).pipe(
+              Effect.map(({ bundleDir: dir, manifest }) => {
+                bundleDir = dir;
+                return { kind: "mcpb", manifest, bundleDir: dir } as const;
+              }),
+            )
+          : found;
       // A bundle names the platforms it runs on; the file name it was picked by is only a guess.
       const platforms = asArray(
         asRecord(asRecord(source.kind === "mcpb" ? source.manifest : undefined)?.compatibility)
@@ -487,59 +585,97 @@ const make = Effect.gen(function* () {
       }
       const parsed = parseSource(source);
       if (!parsed.ok) return yield* failure("unsupported", parsed.message);
-      const { registration } = parsed;
-      // Values are checked against what was actually resolved here, not the listing the form showed.
-      const config: Record<string, McpConfigValue> = Object.fromEntries(
-        registration.fields.flatMap((field) => {
-          const value = input.config[field.key];
-          return value !== undefined && mcpConfigValueFits(value, field)
-            ? [[field.key, value] as const]
-            : [];
-        }),
-      );
-      const missing = missingMcpFields(registration.fields, config).map((field) => field.key);
       const document = source.kind === "server.json" ? asRecord(source.document) : undefined;
-      const metadata: RegisteredMcpServerMetadata = { origin: input.ref };
-      const entry: RegisteredMcpServerEntry = {
-        id: input.id,
-        // The registry title, such as "Context7", rather than its id `io.github.upstash/context7`.
-        name: asString(document?.title)?.trim() || registration.name,
-        toolName: input.toolName,
-        enabled: missing.length === 0,
-        source,
-        config,
-        metadata,
-      };
-      return yield* registering.withPermits(1)(
-        Effect.gen(function* () {
-          // Another request of this same install may have saved it meanwhile.
-          const conflict = conflictOf(yield* registered, input);
-          if (conflict !== null)
-            return yield* isMcpCatalogError(conflict) ? conflict : Effect.succeed(conflict);
-          // A save that failed or was refused kept nothing, so its bundle is deleted below.
-          const saved = yield* settings
-            .updateSettings({ registeredMcpServers: { [entry.id]: entry } })
-            .pipe(
-              Effect.mapError(() => failure("install-failed", "The server could not be saved.")),
-            );
-          if (!saved.registeredMcpServers.some((kept) => kept.id === entry.id)) {
-            return yield* failure(
-              "conflict",
-              `The tool prefix ${input.toolName} is already used here.`,
-            );
-          }
-          return {
-            id: entry.id,
-            enabled: entry.enabled,
-            missing,
-          } satisfies McpCatalogInstallResult;
+      const { result, saved } = yield* registering.withPermits(1)(
+        save({
+          source,
+          fields: parsed.registration.fields,
+          // The registry title, such as "Context7", rather than its id `io.github.upstash/context7`.
+          name: asString(document?.title)?.trim() || parsed.registration.name,
+          version: versionOf(
+            ref,
+            source.kind === "server.json"
+              ? source.document
+              : (resolved.listedIn ?? source.manifest),
+          ),
         }),
       );
+      if (!saved && bundleDir !== undefined) yield* bundles.discard(bundleDir);
+      return result;
     }).pipe(
       Effect.onError(() => (bundleDir === undefined ? Effect.void : bundles.discard(bundleDir))),
-      // Unpacking, saving and cleanup run to the end together: a cancelled install cannot delete the
-      // bundle of a registration that was saved, nor leave one that was not.
+      // Unpacking, saving and cleanup run to the end together: a cancelled request cannot delete
+      // the bundle of a registration that was saved, nor leave one that was not.
       Effect.uninterruptible,
+    );
+  };
+
+  const install = Effect.fn("McpCatalogService.install")(function* (input: McpCatalogInstallInput) {
+    if (!ID_PATTERN.test(input.id))
+      return yield* failure("invalid-input", "The server id is not valid.");
+    if (!isValidMcpToolName(input.toolName))
+      return yield* failure("invalid-input", "The tool prefix is not valid.");
+    const early = conflictOf(yield* registered, input);
+    if (isMcpCatalogError(early)) return yield* early;
+    if (early !== null) return early;
+    const resolved = yield* resolve(input.ref, () => input.variant);
+    return yield* register(input.id, input.ref, resolved, (prepared) =>
+      Effect.gen(function* () {
+        // Another request of this same install may have saved it meanwhile.
+        const conflict = conflictOf(yield* registered, input);
+        if (isMcpCatalogError(conflict)) return yield* conflict;
+        if (conflict !== null) return { result: conflict, saved: false };
+        const { config, missing } = configFor(prepared, input.config);
+        const entry: RegisteredMcpServerEntry = {
+          id: input.id,
+          name: prepared.name,
+          toolName: input.toolName,
+          enabled: missing.length === 0,
+          source: prepared.source,
+          config,
+          metadata: metadataOf(input.ref, prepared),
+        };
+        yield* saveEntry(entry);
+        return { result: { id: entry.id, enabled: entry.enabled, missing }, saved: true };
+      }),
+    );
+  });
+
+  const update = Effect.fn("McpCatalogService.update")(function* (input: McpServerUpdateInput) {
+    const notInstalled = failure("not-found", "This server is not installed here.");
+    const current = (yield* registered).find((entry) => entry.id === input.id);
+    if (current === undefined) return yield* notInstalled;
+    const origin = current.metadata?.origin;
+    if (origin === undefined || !sameMcpListing(origin, input.ref)) {
+      return yield* failure("invalid-input", "That listing is not the one this server came from.");
+    }
+    // Already there, as when a retry follows a response that was lost.
+    if (sameRef(origin, input.ref)) return resultOf(current);
+    const resolved = yield* resolve(input.ref, (document) => sameKindVariant(current, document));
+    return yield* register(input.id, input.ref, resolved, (prepared) =>
+      Effect.gen(function* () {
+        // Read again, so a setting changed while the new version downloaded is kept.
+        const latest = (yield* registered).find((entry) => entry.id === input.id);
+        if (latest === undefined) return yield* notInstalled;
+        if (sameRef(latest.metadata?.origin, input.ref)) {
+          return { result: resultOf(latest), saved: false };
+        }
+        if (!sameRef(latest.metadata?.origin, origin)) {
+          return yield* failure("conflict", "The server changed while it updated. Try again.");
+        }
+        const { config, missing } = configFor(prepared, latest.config);
+        const entry: RegisteredMcpServerEntry = {
+          ...latest,
+          name: prepared.name,
+          // A setting the new version needs keeps it off until it is set, as after an install.
+          enabled: latest.enabled && missing.length === 0,
+          source: prepared.source,
+          config,
+          metadata: metadataOf(input.ref, prepared),
+        };
+        yield* saveEntry(entry);
+        return { result: { id: entry.id, enabled: entry.enabled, missing }, saved: true };
+      }),
     );
   });
 
@@ -550,6 +686,7 @@ const make = Effect.gen(function* () {
         : yield* searchRegistry(input.source, input.query, input.cursor);
     }),
     install,
+    update,
   });
 });
 

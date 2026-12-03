@@ -1,13 +1,16 @@
+import { SourceControlProviderKind, type McpCatalogRef } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   isValidMcpToolName,
   parseMcpRegistration,
   listMcpVariants,
+  mcpUpdateVersion,
   mcpListingVariants,
   mcpRegistrationView,
   remoteMcpDocument,
   resolveMcpConnection,
+  sameMcpListing,
   visibleMcpConfig,
   type McpConfigValue,
 } from "./mcpRegistration.ts";
@@ -672,5 +675,81 @@ describe("isValidMcpToolName", () => {
     { name: "n".repeat(21), valid: false },
   ])("$name is valid: $valid", ({ name, valid }) => {
     expect(isValidMcpToolName(name)).toBe(valid);
+  });
+});
+
+describe("sameMcpListing", () => {
+  const registry = (registry: "official" | "github", version: string): McpCatalogRef => ({
+    kind: "registry",
+    registry,
+    name: "io.acme/notes",
+    version,
+  });
+  const repository = (host: string, commit: string, assetName = "notes.mcpb"): McpCatalogRef => ({
+    kind: "repository",
+    provider: SourceControlProviderKind.make("github"),
+    host,
+    repository: "acme/notes",
+    commit,
+    artifact: { kind: "release-asset", tag: "v1", assetNames: [assetName] },
+  });
+
+  it.each([
+    { origin: registry("github", "1.0.0"), ref: registry("github", "2.0.0"), same: true },
+    { origin: registry("github", "1.0.0"), ref: registry("official", "1.0.0"), same: false },
+    {
+      origin: repository("github.com", "abc123", "notes.mcpb"),
+      ref: repository("github.com", "def456", "notes-linux-x64.mcpb"),
+      same: true,
+    },
+    {
+      origin: repository("github.com", "abc123"),
+      ref: repository("gitlab.com", "abc123"),
+      same: false,
+    },
+    { origin: undefined, ref: registry("github", "1.0.0"), same: false },
+    { origin: registry("github", "1.0.0"), ref: repository("github.com", "abc123"), same: false },
+    { origin: repository("github.com", "abc123"), ref: registry("github", "1.0.0"), same: false },
+  ])("compares an origin with another listing", ({ origin, ref, same }) => {
+    expect(sameMcpListing(origin, ref)).toBe(same);
+  });
+});
+
+describe("mcpUpdateVersion", () => {
+  const origin: McpCatalogRef = {
+    kind: "registry",
+    registry: "official",
+    name: "io.acme/notes",
+    version: "1.0.0",
+  };
+  it.each([
+    {
+      label: "a newer version",
+      metadata: { origin, version: "1.0.0" },
+      version: "1.1.0",
+      update: "1.1.0",
+    },
+    {
+      label: "the installed version",
+      metadata: { origin, version: "1.1.0" },
+      version: "1.1.0",
+      update: undefined,
+    },
+    {
+      label: "an install from before versions were kept",
+      metadata: { origin },
+      version: "1.1.0",
+      update: "1.1.0",
+    },
+    {
+      label: "a listing with no version",
+      metadata: { origin, version: "1.0.0" },
+      version: undefined,
+      update: undefined,
+    },
+    { label: "a pasted server", metadata: undefined, version: "1.1.0", update: undefined },
+  ])("offers $label as $update", ({ metadata, version, update }) => {
+    const item = { ref: { ...origin, version: version ?? "1.0.0" }, version };
+    expect(mcpUpdateVersion(metadata, item)).toBe(update);
   });
 });
