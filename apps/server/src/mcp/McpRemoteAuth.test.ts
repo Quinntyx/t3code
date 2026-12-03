@@ -212,6 +212,27 @@ it.live(
     ),
 );
 
+it.live("never lets an unattended write replace a sign-in made for another endpoint", () =>
+  Effect.gen(function* () {
+    const { origin } = yield* startFixture;
+    const url = `${origin}/mcp`;
+    const auth = yield* McpRemoteAuth.McpRemoteAuth;
+    const secrets = yield* ServerSecretStore.ServerSecretStore;
+    const state = new URL((yield* auth.start("notes", url)) ?? "").searchParams.get("state");
+    yield* auth.complete("notes", url, `${CALLBACK}?code=approved&state=${state}`);
+    const signIn = yield* auth.connection("notes", url);
+
+    // The endpoint moved and was signed in to there while this connection was still running.
+    const moved = JSON.stringify({ resource: `${origin}/moved`, tokens: { access_token: "b" } });
+    yield* secrets.set(registeredMcpOAuthSecretName("notes"), new TextEncoder().encode(moved));
+    yield* Effect.promise(() => signIn!.requireScope("notes:write"));
+    const kept = yield* secrets.get(registeredMcpOAuthSecretName("notes"));
+    expect(Option.map(kept, (bytes) => new TextDecoder().decode(bytes))).toEqual(
+      Option.some(moved),
+    );
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
 it.live("sends a refresh token only to the origin that issued it", () =>
   Effect.gen(function* () {
     const { origin } = yield* startFixture;

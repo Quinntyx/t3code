@@ -189,6 +189,10 @@ describe("McpBundleInstaller", () => {
         expect(yield* fs.readDirectory(root)).toEqual(["kept"]);
         yield* bundles.discard(outside);
         expect(yield* fs.exists(outside)).toBe(true);
+        // Spellings that resolve to the root or above it name nothing the installer made.
+        yield* bundles.discard(`${root}/..`);
+        yield* bundles.discard(`${root}/kept/..`);
+        expect(yield* fs.readDirectory(root)).toEqual(["kept"]);
         yield* bundles.discard(path.join(root, "kept"));
         expect(yield* fs.readDirectory(root)).toEqual([]);
       }).pipe(

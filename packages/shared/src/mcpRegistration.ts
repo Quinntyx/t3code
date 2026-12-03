@@ -659,7 +659,11 @@ export const parseSource = (source: ConnectionEntry["source"]): McpRegistrationR
 // Only a number, a switch, or one of a listing's own choices cannot carry a credential, so clients
 // may see those. Any other text stays on the server, whatever type the listing gives it.
 const VISIBLE_TYPES: ReadonlySet<McpConfigValueType> = new Set(["number", "boolean", "choice"]);
-const isVisible = (field: McpConfigField) => !field.secret && VISIBLE_TYPES.has(field.type);
+// A list is checked item by item only against choices, so only a list of choices is shown.
+const isVisible = (field: McpConfigField) =>
+  !field.secret &&
+  VISIBLE_TYPES.has(field.type) &&
+  (field.multiple !== true || field.type === "choice");
 
 /** `field` as clients see it: its default only when its type cannot carry a credential. */
 const mcpFieldView = (field: McpConfigField): McpConfigFieldView => ({

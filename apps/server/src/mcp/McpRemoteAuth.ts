@@ -215,15 +215,23 @@ const make = Effect.gen(function* () {
   const generationOf = (id: string) =>
     Ref.get(generations).pipe(Effect.map((all) => all.get(id) ?? 0));
 
+  /**
+   * Writes `id`'s sign-in for `resource`, unless a sign-out came since `generation`. Only a
+   * sign-in the user started may replace one made for another endpoint: an unattended write for an
+   * endpoint the server has left would otherwise undo a sign-in made at its new one.
+   */
   const update = Effect.fn("McpRemoteAuth.update")(function* (
     id: string,
     resource: string,
     generation: number,
     change: (stored: StoredSignIn) => StoredSignIn,
+    attended = true,
   ) {
     yield* writes.withPermits(1)(
       Effect.gen(function* () {
         if ((yield* generationOf(id)) !== generation) return;
+        const existing = yield* readAny(id);
+        if (!attended && existing !== undefined && existing.resource !== resource) return;
         const changed = change((yield* read(id, resource)) ?? { resource });
         yield* secrets.set(secretName(id), new TextEncoder().encode(yield* encodeStored(changed)));
         holding.set(id, changed.tokens !== undefined);
@@ -258,7 +266,8 @@ const make = Effect.gen(function* () {
         }),
     clientInformation: () => run(read(id, resource).pipe(Effect.map((s) => s?.clientInformation))),
     tokens: () => run(read(id, resource).pipe(Effect.map((s) => s?.tokens))),
-    saveTokens: (tokens) => run(update(id, resource, generation, (s) => ({ ...s, tokens }))),
+    saveTokens: (tokens) =>
+      run(update(id, resource, generation, (s) => ({ ...s, tokens }), flow !== undefined)),
     redirectToAuthorization: onRedirect,
     saveCodeVerifier: (verifier) => {
       if (flow !== undefined) flow.verifier = verifier;
@@ -269,13 +278,19 @@ const make = Effect.gen(function* () {
     },
     invalidateCredentials: (scope) =>
       run(
-        update(id, resource, generation, (s) => ({
-          resource: s.resource,
-          ...(scope === "all" || scope === "client"
-            ? {}
-            : { clientInformation: s.clientInformation }),
-          ...(scope === "all" || scope === "tokens" ? {} : { tokens: s.tokens }),
-        })),
+        update(
+          id,
+          resource,
+          generation,
+          (s) => ({
+            resource: s.resource,
+            ...(scope === "all" || scope === "client"
+              ? {}
+              : { clientInformation: s.clientInformation }),
+            ...(scope === "all" || scope === "tokens" ? {} : { tokens: s.tokens }),
+          }),
+          flow !== undefined,
+        ),
       ),
   });
 
@@ -324,7 +339,15 @@ const make = Effect.gen(function* () {
           : new UnauthorizedError("Sign in again.");
       },
       requireScope: (scope) =>
-        run(update(id, resource, generation, (s) => ({ ...s, scope: scopeUnion(s.scope, scope) }))),
+        run(
+          update(
+            id,
+            resource,
+            generation,
+            (s) => ({ ...s, scope: scopeUnion(s.scope, scope) }),
+            false,
+          ),
+        ),
     } satisfies RemoteSignIn;
   });
 

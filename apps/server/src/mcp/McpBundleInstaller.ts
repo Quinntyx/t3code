@@ -9,6 +9,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as NodeCrypto from "node:crypto";
+import * as NodePath from "node:path";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -173,8 +174,12 @@ const findManifest = Effect.fn("McpBundleInstaller.findManifest")(function* (
 });
 
 /** The bundle directory a registration owns, or none for a server that runs no bundle. */
+/**
+ * The bundle directory `entry` runs from, resolved: a pasted one is typed by hand, so two
+ * spellings of one directory must compare equal before anything is kept or deleted by it.
+ */
 export const bundleDirOf = (entry: RegisteredMcpServerEntry) =>
-  entry.source.kind === "mcpb" ? entry.source.bundleDir : undefined;
+  entry.source.kind === "mcpb" ? NodePath.resolve(entry.source.bundleDir) : undefined;
 
 /**
  * Unpacks MCPB bundles into `<stateDir>/mcp-bundles/<server id>`. Each install gets a directory
@@ -203,7 +208,7 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const settings = yield* ServerSettings.ServerSettingsService;
-  const root = path.join((yield* ServerConfig.ServerConfig).stateDir, "mcp-bundles");
+  const root = path.resolve((yield* ServerConfig.ServerConfig).stateDir, "mcp-bundles");
   yield* fs.makeDirectory(root, { recursive: true }).pipe(Effect.orDie);
 
   // Runs before any install can: the only time a directory without a registration is garbage.
@@ -283,8 +288,10 @@ const make = Effect.gen(function* () {
     root,
     install,
     discard: Effect.fn("McpBundleInstaller.discard")(function* (bundleDir) {
-      if (path.dirname(bundleDir) !== root) return;
-      yield* fs.remove(bundleDir, { recursive: true }).pipe(Effect.ignore);
+      // Only a directory of the installer's own: one level below its root, once resolved.
+      const dir = path.resolve(bundleDir);
+      if (path.dirname(dir) !== root || dir === root) return;
+      yield* fs.remove(dir, { recursive: true }).pipe(Effect.ignore);
     }),
   });
 });

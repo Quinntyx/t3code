@@ -598,6 +598,7 @@ describe("what clients are shown", () => {
           { name: "PORT", format: "number", default: "8080" },
           { name: "ROOT", format: "filepath", default: "/srv/notes" },
           { name: "MODE", choices: ["fast", "safe"], default: "safe" },
+          { name: "PORTS", format: "number", isRepeated: true },
         ],
       }),
     ],
@@ -625,6 +626,7 @@ describe("what clients are shown", () => {
         ["PORT", 8080, true],
         ["ROOT", undefined, true],
         ["MODE", "safe", true],
+        ["PORTS", undefined, false],
       ],
     );
   });
@@ -638,6 +640,8 @@ describe("what clients are shown", () => {
           PORT: 9090,
           ROOT: "/data",
           MODE: "fast",
+          // A list is not checked item by item, so a list of numbers could hold any text.
+          PORTS: ["sk-not-a-number"],
         }),
     ).toEqual({ PORT: 9090, MODE: "fast" });
     // A value that is not one of the choices is not a choice, so it stays hidden.

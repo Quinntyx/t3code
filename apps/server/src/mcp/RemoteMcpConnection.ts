@@ -85,6 +85,10 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
   // Set once the server refuses a request for a scope this sign-in lacks; only signing in again,
   // asking for that scope, can help, so the connection ends asking for it.
   let scopeRequired = false;
+  const scopeError = new RemoteMcpError({
+    message: "The server needs more access. Sign in again to grant it.",
+    needsSignIn: true,
+  });
   const bound = credentialedFetch({
     origin: endpoint.origin,
     pathname: endpoint.pathname,
@@ -97,11 +101,13 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
   });
   const fetch: typeof bound = async (url, init) => {
     const response = await bound(url, init);
+    // Seen on any request, the background stream included, so it ends the connection at once.
     if (signIn !== undefined && response.status === 403) {
       const { error, scope } = extractWWWAuthenticateParams(response);
-      if (error === "insufficient_scope" && scope !== undefined) {
+      if (error === "insufficient_scope") {
         scopeRequired = true;
-        await signIn.requireScope(scope);
+        if (scope !== undefined) await signIn.requireScope(scope);
+        Deferred.doneUnsafe(ended, Effect.succeed(scopeError));
       }
     }
     return response;
@@ -162,12 +168,7 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
 
   /** A failure as clients see it: a refused scope, wherever it happened, asks to sign in again. */
   const failureOf = (cause: unknown, errorText: "own" | "fixed" = "fixed") =>
-    scopeRequired
-      ? new RemoteMcpError({
-          message: "The server needs more access. Sign in again to grant it.",
-          needsSignIn: true,
-        })
-      : remoteError(cause, errorText);
+    scopeRequired ? scopeError : remoteError(cause, errorText);
 
   let current = yield* Effect.tryPromise({ try: open, catch: (cause) => failureOf(cause) });
   const watchClose = (client: Client) => {
