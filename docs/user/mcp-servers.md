@@ -13,7 +13,7 @@ Choose **Install**. If the server declares settings, such as an API key, fill th
 
 Under **All environments**, one install goes to every environment you tick. Each environment fetches the server with its own access, so a private repository only installs where that environment's account can read it, and each environment reports its own result.
 
-When the directory lists a newer version of a server you installed from it, the listing and the server's page show **Update to** that version. An update keeps the server's tool name, its on/off switch, its sign-in and every setting the new version still takes. If the new version needs a setting the old one didn't, the server stays off until you set it. A repository's version is its latest release tag, or the `version` in its `server.json` or `manifest.json`.
+When the directory lists a newer version of a server you installed from it, the listing shows **Update to** that version, and so does the page of a server from a registry. An update runs the same package or remote endpoint as before and keeps the server's tool name, its on/off switch, its sign-in and every setting the new version still takes. If the endpoint's address changed, you enter its keys again. If the new version needs a setting the old one didn't, the server stays off until you set it. A repository's version is its latest release tag, or the `version` in its `server.json` or `manifest.json`.
 
 ## Add a server yourself
 

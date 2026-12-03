@@ -733,6 +733,19 @@ describe("serverSettings helpers", () => {
       ["notes", "notes"],
       ["calendar", "cal"],
     ]);
+
+    // An update replaces the source as an edit: it keeps the switch and values set meanwhile, and
+    // a server removed meanwhile stays removed.
+    const source = { kind: "server.json" as const, document: { name: "acme/Notes", version: "2" } };
+    const updated = applyServerSettingsPatch(removed, {
+      registeredMcpServers: { notes: { source, config: { HOME: null } }, mail: { source } },
+    });
+    expect(
+      updated.registeredMcpServers.map((entry) => [entry.id, entry.enabled, entry.source]),
+    ).toEqual([
+      ["notes", false, source],
+      ["calendar", true, calendar.source],
+    ]);
   });
 
   it("ignores an add or edit that would give two servers the same tool prefix", () => {

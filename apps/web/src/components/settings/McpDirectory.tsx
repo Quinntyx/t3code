@@ -247,23 +247,40 @@ export function McpDirectory() {
     debounced,
   );
   const publicItems = mergeCatalogItems([github.items, official.items]);
+  // Both registries can list one server; a row stands for every listing of its name, so an install
+  // from either is seen as installed and offered its own update.
+  const listingsOf = (item: McpCatalogItem) =>
+    item.ref.kind === "registry"
+      ? [...github.items, ...official.items].filter((other) => other.name === item.name)
+      : [item];
   const writableIds = writable.map((target) => target.environmentId);
   const entriesByEnvironment = new Map(
     targets.map((target) => [target.environmentId, target.settings.registeredMcpServers]),
   );
   const hasListing = (environmentId: EnvironmentId, item: McpCatalogItem) =>
     (entriesByEnvironment.get(environmentId) ?? []).some((entry) =>
-      sameMcpListing(entry.metadata?.origin, item.ref),
+      listingsOf(item).some((listing) => sameMcpListing(entry.metadata?.origin, listing.ref)),
     );
   const updater = useMcpServerUpdate();
-  /** The installs of `item`'s server among `environmentIds` that `item` is a newer version of. */
+  /** The installs among `environmentIds` that a listing of `item`'s server is a newer version of. */
   const outdated = (item: McpCatalogItem, environmentIds: ReadonlyArray<EnvironmentId>) =>
     targets.flatMap((target) =>
       environmentIds.includes(target.environmentId)
         ? target.settings.registeredMcpServers.flatMap((entry) =>
-            mcpUpdateVersion(entry.metadata, item) === undefined
-              ? []
-              : [{ environmentId: target.environmentId, id: entry.id, label: target.label }],
+            listingsOf(item).flatMap((listing) => {
+              const version = mcpUpdateVersion(entry.metadata, listing);
+              return version === undefined
+                ? []
+                : [
+                    {
+                      environmentId: target.environmentId,
+                      id: entry.id,
+                      label: target.label,
+                      item: listing,
+                      version,
+                    },
+                  ];
+            }),
           )
         : [],
     );
@@ -280,7 +297,7 @@ export function McpDirectory() {
     // An environment this connection cannot change is browsed, not installed to.
     if (installOn.length === 0) return null;
     const installed = installOn.filter((environmentId) => hasListing(environmentId, item)).length;
-    const updates = item.version === undefined ? [] : outdated(item, installOn);
+    const updates = outdated(item, installOn);
     const everywhere = installed > 0 && installed === installOn.length;
     if (everywhere && updates.length === 0) {
       return (
@@ -291,14 +308,14 @@ export function McpDirectory() {
     }
     return (
       <div className="flex flex-col items-end gap-1">
-        {updates.length === 0 || item.version === undefined ? null : (
+        {updates[0] === undefined ? null : (
           <Button
             size="sm"
             variant="secondary"
             disabled={updater.busy}
-            onClick={() => void updater.run(item, item.version ?? "", updates)}
+            onClick={() => void updater.run(updates)}
           >
-            {gt("Update to {version}", { version: item.version })}
+            {gt("Update to {version}", { version: updates[0].version })}
           </Button>
         )}
         {everywhere ? null : (

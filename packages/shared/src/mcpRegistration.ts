@@ -739,7 +739,6 @@ export function mcpRegistrationView(source: ConnectionEntry["source"]): Register
   };
 }
 
-/** The document T3 stores for a server added by its endpoint address alone. */
 /**
  * Whether a registered entry came from the same listing as `ref`. A registry listing is the same
  * server at another version, and a repository listing is the same file at another commit.
@@ -759,20 +758,66 @@ export const sameMcpListing = (origin: McpCatalogRef | undefined, ref: McpCatalo
   return false;
 };
 
+/** Whether `ref` can update an install from `origin`: the same listing, installed the same way. */
+export const isMcpUpdatePath = (origin: McpCatalogRef | undefined, ref: McpCatalogRef): boolean =>
+  sameMcpListing(origin, ref) &&
+  (origin?.kind !== "repository" ||
+    ref.kind !== "repository" ||
+    origin.artifact.kind === ref.artifact.kind);
+
+/**
+ * A variant's identity across versions: its registry and package, or a remote's origin. All
+ * bundles are one, since each machine picks its own file.
+ */
+export const mcpVariantKey = (variant: Pick<McpVariant, "kind" | "label">): string =>
+  variant.kind === "bundle" ? "bundle" : `${variant.kind} ${variant.label}`;
+
 /**
  * The version `item` would update an install with `metadata` to: set only when it lists the same
- * server at another version. An install from before versions were kept compares its registry ref.
+ * server, installed the same way, at another version that still offers the variant it runs.
  */
 export const mcpUpdateVersion = (
   metadata: RegisteredMcpServerMetadata | undefined,
-  item: { readonly ref: McpCatalogRef; readonly version?: string | undefined },
+  item: {
+    readonly ref: McpCatalogRef;
+    readonly version?: string | undefined;
+    readonly variants?:
+      | ReadonlyArray<Pick<McpVariantView, "kind" | "label" | "unsupported">>
+      | undefined;
+  },
 ): string | undefined => {
-  if (!sameMcpListing(metadata?.origin, item.ref) || item.version === undefined) return undefined;
-  const origin = metadata?.origin;
-  const installed = metadata?.version ?? (origin?.kind === "registry" ? origin.version : undefined);
-  return installed === undefined || installed === item.version ? undefined : item.version;
+  if (
+    metadata?.version === undefined ||
+    item.version === undefined ||
+    item.version === metadata.version ||
+    !isMcpUpdatePath(metadata.origin, item.ref)
+  ) {
+    return undefined;
+  }
+  // A release listing is described by its bundle alone, which installs as a bundle.
+  const offered =
+    item.variants === undefined
+      ? metadata.variant === "bundle"
+      : item.variants.some(
+          (variant) =>
+            variant.unsupported === undefined && mcpVariantKey(variant) === metadata.variant,
+        );
+  return offered ? item.version : undefined;
 };
 
+/**
+ * Where a source sends its settings: a remote's address as published, or undefined for a local
+ * process. A value entered for one address goes to another only when the user enters it again.
+ */
+export const mcpValueDestination = (source: ConnectionEntry["source"]): string | undefined => {
+  if (source.kind !== "server.json") return undefined;
+  const parsed = parseSource(source);
+  const variant = parsed.ok ? parsed.registration.variant : undefined;
+  if (variant?.kind !== "remote") return undefined;
+  return asString(asRecord(variantRaw(asRecord(source.document) ?? {}, variant))?.url) ?? "";
+};
+
+/** The document T3 stores for a server added by its endpoint address alone. */
 export function remoteMcpDocument(url: string, name: string) {
   // An optional key, for an endpoint that takes one in place of signing in.
   const authorization = { name: "Authorization", isSecret: true };

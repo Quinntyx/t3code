@@ -34,8 +34,9 @@ const NO_LISTING_ATOM = Atom.make<Atom.Type<ReturnType<typeof catalogPageAtom>>>
 ).pipe(Atom.withLabel("web:mcp-listing-update:none"));
 
 /**
- * The newer listing of the server `entry` was installed from, found by searching its directory
- * for it; null while searching, when it is current, or when it came from no directory.
+ * The newer listing of the registry server `entry` was installed from, found by searching that
+ * registry for its name; null while searching or when it is current. A repository install updates
+ * from the directory, since finding one repository can take several forge searches.
  */
 export function useMcpListingUpdate(
   environmentId: EnvironmentId,
@@ -43,15 +44,9 @@ export function useMcpListingUpdate(
 ): { readonly item: McpCatalogItem; readonly version: string } | null {
   const origin = entry.metadata?.origin;
   const result = useAtomValue(
-    origin === undefined
+    origin?.kind !== "registry"
       ? NO_LISTING_ATOM
-      : catalogPageAtom(
-          JSON.stringify(
-            origin.kind === "registry"
-              ? [environmentId, origin.registry, origin.name, null]
-              : [environmentId, "linked", origin.repository.split("/").at(-1) ?? "", null],
-          ),
-        ),
+      : catalogPageAtom(JSON.stringify([environmentId, origin.registry, origin.name, null])),
   );
   for (const item of AsyncResult.getOrElse(result, () => null)?.items ?? []) {
     const version = mcpUpdateVersion(entry.metadata, item);
@@ -60,28 +55,25 @@ export function useMcpListingUpdate(
   return null;
 }
 
-/** Updates each of `targets` to `item`, reporting each environment's result as a toast. */
+/** Updates each install in `targets` to its listing, reporting each result as a toast. */
 export function useMcpServerUpdate() {
   const gt = useGT();
   const update = useAtomCommand(serverEnvironment.updateMcpServer, { reportFailure: false });
   const [busy, setBusy] = useState(false);
   const run = async (
-    item: McpCatalogItem,
-    version: string,
     targets: ReadonlyArray<{
       readonly environmentId: EnvironmentId;
       readonly id: string;
       readonly label: string;
+      readonly item: McpCatalogItem;
+      readonly version: string;
     }>,
   ) => {
     setBusy(true);
     await Promise.all(
-      targets.map(async (target) => {
-        const result = await update({
-          environmentId: target.environmentId,
-          input: { id: target.id, ref: item.ref },
-        });
-        const where = targets.length > 1 ? target.label : item.displayName;
+      targets.map(async ({ environmentId, id, label, item, version }) => {
+        const result = await update({ environmentId, input: { id, ref: item.ref } });
+        const where = targets.length > 1 ? label : item.displayName;
         if (result._tag === "Failure") {
           toastManager.add({
             type: "error",

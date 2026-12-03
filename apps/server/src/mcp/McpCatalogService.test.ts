@@ -34,10 +34,19 @@ const notes = {
       ],
     },
   ],
-  remotes: [{ type: "streamable-http", url: "https://mcp.acme.dev/mcp" }],
+  remotes: [
+    {
+      type: "streamable-http",
+      url: "https://mcp.acme.dev/mcp",
+      headers: [{ name: "X-Api-Key", isSecret: true, isRequired: true }],
+    },
+  ],
 };
 
-/** The next version moves the npm package first, needs a new setting and drops another. */
+/**
+ * The next version lists the npm package first and a runnable pypi package where npm was. It needs
+ * a new setting, drops another, and moves its endpoint to another path.
+ */
 const notesNext = {
   ...notes,
   version: "2.0.0",
@@ -51,8 +60,14 @@ const notesNext = {
         { name: "NOTES_SPACE", isRequired: true },
       ],
     },
-    notes.packages[0],
+    {
+      registryType: "pypi",
+      identifier: "acme-notes",
+      version: "2.0.0",
+      transport: { type: "stdio" },
+    },
   ],
+  remotes: [{ ...notes.remotes[0], url: "https://mcp.acme.dev/v2/mcp" }],
 };
 
 /** One bundle per platform, as some listings publish; each environment takes its own. */
@@ -213,6 +228,10 @@ describe("McpCatalogService", () => {
     Effect.gen(function* () {
       const catalog = yield* McpCatalogService.McpCatalogService;
       const settings = yield* ServerSettings.ServerSettingsService;
+      const saved = (id: string) =>
+        settings.getSettings.pipe(
+          Effect.map((current) => current.registeredMcpServers.find((entry) => entry.id === id)),
+        );
       yield* catalog.install({
         id: "notes-a1b2c3",
         toolName: "team_notes",
@@ -220,18 +239,35 @@ describe("McpCatalogService", () => {
         variant: { kind: "package", index: 1 },
         config: { NOTES_TOKEN: "mine", NOTES_REGION: "eu", NOTES_LIMIT: 5 },
       });
+      const installed = yield* saved("notes-a1b2c3");
       const next = { ...ref, version: "2.0.0" };
       const result = yield* catalog.update({ id: "notes-a1b2c3", ref: next });
       // The new required setting keeps it off until it is set, as an install would.
       expect(result).toEqual({ id: "notes-a1b2c3", enabled: false, missing: ["NOTES_SPACE"] });
-      expect((yield* settings.getSettings).registeredMcpServers[0]).toMatchObject({
+      const updated = yield* saved("notes-a1b2c3");
+      expect(updated).toMatchObject({
         toolName: "team_notes",
-        config: { NOTES_TOKEN: "mine", NOTES_REGION: "eu" },
-        metadata: { origin: next, version: "2.0.0" },
-        // The npm package it ran, wherever the new version lists it.
+        metadata: { origin: next, version: "2.0.0", variant: installed?.metadata?.variant },
+        // The npm package it ran, not the pypi package now listed where npm was.
         source: { document: notesNext, variant: { kind: "package", index: 0 } },
       });
+      expect(updated?.config).toEqual({ NOTES_TOKEN: "mine", NOTES_REGION: "eu" });
       expect(yield* catalog.update({ id: "notes-a1b2c3", ref: next })).toEqual(result);
+
+      // A key entered for one endpoint is not sent to the address the new version moved it to.
+      yield* catalog.install({
+        id: "notes-remote",
+        toolName: "notes_remote",
+        ref,
+        variant: { kind: "remote", index: 0 },
+        config: { "X-Api-Key": "key" },
+      });
+      expect(yield* catalog.update({ id: "notes-remote", ref: next })).toEqual({
+        id: "notes-remote",
+        enabled: false,
+        missing: ["X-Api-Key"],
+      });
+      expect((yield* saved("notes-remote"))?.config).toEqual({});
 
       const other = yield* Effect.flip(
         catalog.update({ id: "notes-a1b2c3", ref: { ...next, name: "io.acme/other" } }),

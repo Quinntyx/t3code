@@ -274,7 +274,7 @@ function mergeRegisteredMcpServers(
     }
     const change = patch[entry.id]!;
     if (change === null) continue;
-    if ("source" in change) {
+    if ("id" in change) {
       next.push(storedMcpServerEntry(change));
       continue;
     }
@@ -294,7 +294,7 @@ function mergeRegisteredMcpServers(
   }
   const existing = new Set(current.map((entry) => entry.id));
   for (const [id, change] of Object.entries(patch)) {
-    if (change !== null && "source" in change && !existing.has(id)) {
+    if (change !== null && "id" in change && !existing.has(id)) {
       next.push(storedMcpServerEntry(change));
     }
   }

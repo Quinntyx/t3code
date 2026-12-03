@@ -6,6 +6,7 @@ import {
   parseMcpRegistration,
   listMcpVariants,
   mcpUpdateVersion,
+  mcpVariantKey,
   mcpListingVariants,
   mcpRegistrationView,
   remoteMcpDocument,
@@ -722,34 +723,67 @@ describe("mcpUpdateVersion", () => {
     name: "io.acme/notes",
     version: "1.0.0",
   };
+  const npm = { kind: "package" as const, label: "npm @acme/notes" };
+  const metadata = { origin, version: "1.0.0", variant: mcpVariantKey(npm) };
+  const release = (kind: "release-asset" | "server-json"): McpCatalogRef => ({
+    kind: "repository",
+    provider: SourceControlProviderKind.make("github"),
+    host: "github.com",
+    repository: "acme/notes",
+    commit: "abc123",
+    artifact:
+      kind === "release-asset"
+        ? { kind, tag: "v1.0.0", assetNames: ["notes.mcpb"] }
+        : { kind: "server-json" },
+  });
   it.each([
-    {
-      label: "a newer version",
-      metadata: { origin, version: "1.0.0" },
-      version: "1.1.0",
-      update: "1.1.0",
-    },
+    { label: "a newer version", metadata, variants: [npm], version: "1.1.0", update: "1.1.0" },
     {
       label: "the installed version",
-      metadata: { origin, version: "1.1.0" },
+      metadata,
+      variants: [npm],
+      version: "1.0.0",
+      update: undefined,
+    },
+    {
+      label: "a version without the package it runs",
+      metadata,
+      variants: [{ kind: "package" as const, label: "pypi acme-notes" }],
       version: "1.1.0",
       update: undefined,
     },
     {
-      label: "an install from before versions were kept",
-      metadata: { origin },
+      label: "a version whose package it runs is unsupported",
+      metadata,
+      variants: [{ ...npm, unsupported: "no" }],
       version: "1.1.0",
-      update: "1.1.0",
-    },
-    {
-      label: "a listing with no version",
-      metadata: { origin, version: "1.0.0" },
-      version: undefined,
       update: undefined,
     },
-    { label: "a pasted server", metadata: undefined, version: "1.1.0", update: undefined },
-  ])("offers $label as $update", ({ metadata, version, update }) => {
-    const item = { ref: { ...origin, version: version ?? "1.0.0" }, version };
+    {
+      label: "a release of a release install",
+      metadata: { origin: release("release-asset"), version: "v1.0.0", variant: "bundle" },
+      ref: release("release-asset"),
+      variants: undefined,
+      version: "v1.1.0",
+      update: "v1.1.0",
+    },
+    {
+      label: "a server.json listing of a release install",
+      metadata: { origin: release("release-asset"), version: "v1.0.0", variant: "bundle" },
+      ref: release("server-json"),
+      variants: [{ kind: "bundle" as const, label: "mcpb notes.mcpb" }],
+      version: "1.0.0",
+      update: undefined,
+    },
+    {
+      label: "a pasted server",
+      metadata: undefined,
+      variants: [npm],
+      version: "1.1.0",
+      update: undefined,
+    },
+  ])("offers $label as $update", ({ metadata, ref, variants, version, update }) => {
+    const item = { ref: ref ?? { ...origin, version }, version, variants };
     expect(mcpUpdateVersion(metadata, item)).toBe(update);
   });
 });

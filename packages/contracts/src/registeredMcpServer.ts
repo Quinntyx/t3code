@@ -47,6 +47,8 @@ export const RegisteredMcpServerMetadata = Schema.Struct({
   origin: Schema.optionalKey(McpCatalogRef),
   /** The version installed, as its listing names it, so a newer listing can offer an update. */
   version: Schema.optionalKey(TrimmedNonEmptyString),
+  /** The package or remote it runs, as `mcpVariantKey` names it; an update runs the same one. */
+  variant: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type RegisteredMcpServerMetadata = typeof RegisteredMcpServerMetadata.Type;
 
@@ -137,8 +139,14 @@ export const RegisteredMcpServerEntry = Schema.Struct({
 });
 export type RegisteredMcpServerEntry = typeof RegisteredMcpServerEntry.Type;
 
-/** A change to an existing entry: only the fields it names, so two edits cannot undo each other. */
+/**
+ * A change to an existing entry: only the fields it names, so two edits cannot undo each other,
+ * and never one that adds back an entry removed meanwhile. An update replaces the source this way.
+ */
 export const RegisteredMcpServerEdit = Schema.Struct({
+  name: Schema.optionalKey(TrimmedNonEmptyString),
+  source: Schema.optionalKey(RegisteredMcpServerSource),
+  metadata: Schema.optionalKey(RegisteredMcpServerMetadata),
   enabled: Schema.optionalKey(Schema.Boolean),
   toolName: Schema.optionalKey(TrimmedNonEmptyString),
   /** Merged per key; null clears a value. */

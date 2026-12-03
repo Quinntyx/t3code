@@ -163,17 +163,12 @@ function ServerDetail({
             />
           }
         />
-        {entry.metadata?.origin === undefined ? null : (
+        {entry.metadata?.version === undefined ? null : (
           <SettingsRow
             serverScoped
             settingKeys={["registeredMcpServers"]}
             title={gt("Version")}
-            description={
-              entry.metadata.version ??
-              (entry.metadata.origin.kind === "registry"
-                ? entry.metadata.origin.version
-                : entry.metadata.origin.commit.slice(0, 7))
-            }
+            description={entry.metadata.version}
             control={
               available === null ? null : (
                 <Button
@@ -181,8 +176,8 @@ function ServerDetail({
                   variant="secondary"
                   disabled={!canUpdate || updater.busy}
                   onClick={() =>
-                    void updater.run(available.item, available.version, [
-                      { environmentId, id: entry.id, label: entry.name },
+                    void updater.run([
+                      { environmentId, id: entry.id, label: entry.name, ...available },
                     ])
                   }
                 >
