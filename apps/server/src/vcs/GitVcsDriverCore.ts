@@ -296,6 +296,18 @@ const PORCELAIN_V2_FIELDS_BEFORE_PATH: Record<string, number> = {
   "!": 1,
 };
 
+// Groups `ls-files --stage -z` records by path, keeping each NUL-terminated `--index-info` line.
+function indexEntriesByPath(stdout: string): Map<string, string> {
+  const entries = new Map<string, string>();
+  for (const record of stdout.split("\0")) {
+    const tab = record.indexOf("\t");
+    if (tab === -1) continue;
+    const file = record.slice(tab + 1);
+    entries.set(file, `${entries.get(file) ?? ""}${record}\0`);
+  }
+  return entries;
+}
+
 function parsePorcelainPath(record: string): string | null {
   const fieldsBeforePath = PORCELAIN_V2_FIELDS_BEFORE_PATH[record[0] ?? ""];
   if (fieldsBeforePath === undefined) return null;
@@ -3820,6 +3832,118 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
     });
 
+  // Keep the index mtime so Git's racy-clean check still distrusts entries from that second.
+  const copyIndexFile = Effect.fnUntraced(function* (from: string, to: string) {
+    const { mtime } = yield* fileSystem.stat(from);
+    yield* fileSystem.copyFile(from, to);
+    const indexTime = Option.match(mtime, {
+      onNone: () => 0,
+      onSome: (date) => Math.max(0, Math.floor(date.getTime() / 1000)),
+    });
+    yield* fileSystem.utimes(to, indexTime, indexTime);
+  });
+
+  // A failed git commit rolls back its index lock. Staging into the real index beforehand needs
+  // the same rollback, or a rejected commit replaces what the user had staged.
+  const snapshotCommitIndex = Effect.fn("GitVcsDriver.commit.snapshotIndex")(
+    function* (cwd: string) {
+      const indexLocation = yield* runGitStdout("GitVcsDriver.commit.snapshotIndex", cwd, [
+        "rev-parse",
+        "--git-path",
+        "index",
+      ]);
+      const physicalCwd = yield* fileSystem.realPath(cwd);
+      const indexLink = path.resolve(physicalCwd, indexLocation.replace(/\n$/, ""));
+      if (!(yield* fileSystem.exists(indexLink))) return undefined;
+      const indexPath = yield* fileSystem.realPath(indexLink);
+      const directory = yield* fileSystem.makeTempDirectoryScoped({
+        directory: path.dirname(indexPath),
+        prefix: "t3code-commit-index-",
+      });
+      const backup = path.join(directory, "index");
+      yield* copyIndexFile(indexPath, backup);
+      // A split index only points at its sharedindex base, which staging may expire. Unsplit it.
+      yield* runGit(
+        "GitVcsDriver.commit.snapshotIndex",
+        cwd,
+        ["-c", "core.splitIndex=false", "update-index", "--no-split-index"],
+        { env: { GIT_INDEX_FILE: backup } },
+      );
+      const readHead = executeGit(
+        "GitVcsDriver.commit.snapshotIndex",
+        cwd,
+        ["rev-parse", "--verify", "--quiet", "HEAD"],
+        { allowNonZeroExit: true },
+      ).pipe(Effect.map((result) => result.stdout.trim()));
+      const head = yield* readHead;
+      const lockPath = `${indexPath}.lock`;
+      // The rename replaces the whole index, so compare and patch it from the repository root.
+      const root = (yield* runGitStdout("GitVcsDriver.commit.snapshotIndex", cwd, [
+        "rev-parse",
+        "--show-toplevel",
+      ])).replace(/\n$/, "");
+      const listEntries = executeGit(
+        "GitVcsDriver.commit.snapshotIndex",
+        root,
+        ["ls-files", "--stage", "-z"],
+        { maxOutputBytes: Number.POSITIVE_INFINITY },
+      ).pipe(Effect.map((result) => indexEntriesByPath(result.stdout)));
+      let staged: Map<string, string> | undefined;
+      const restore = Effect.acquireUseRelease(
+        fileSystem.writeFile(lockPath, new Uint8Array(), { flag: "wx" }),
+        () =>
+          Effect.gen(function* () {
+            // The index belongs to whatever is checked out now; a stale snapshot would undo a switch.
+            if ((yield* readHead) !== head) return;
+            if (staged !== undefined) {
+              // Git unlocks the index while pre-commit runs. Keep entries others staged meanwhile.
+              const current = yield* listEntries;
+              const records: string[] = [];
+              for (const file of new Set([...staged.keys(), ...current.keys()])) {
+                const entries = current.get(file);
+                const stagedEntries = staged.get(file);
+                if (entries === stagedEntries) continue;
+                // Mode 0 removes the path; any full-length object id is accepted with it.
+                const objectId = (entries ?? stagedEntries ?? "").split(" ")[1];
+                records.push(`0 ${objectId}\t${file}\0`, entries ?? "");
+              }
+              if (records.length > 0) {
+                yield* runGit(
+                  "GitVcsDriver.commit.snapshotIndex",
+                  root,
+                  ["-c", "core.splitIndex=false", "update-index", "-z", "--index-info"],
+                  { env: { GIT_INDEX_FILE: backup }, stdin: records.join("") },
+                );
+              }
+            }
+            yield* fileSystem.rename(backup, indexPath).pipe(Effect.uninterruptible);
+          }),
+        () => fileSystem.remove(lockPath).pipe(Effect.ignore({ log: "Debug" })),
+      ).pipe(Effect.ignore({ log: true }));
+      return {
+        recordStaged: listEntries.pipe(
+          Effect.map((entries) => {
+            staged = entries;
+          }),
+        ),
+        restore,
+      };
+    },
+    (effect, cwd) =>
+      effect.pipe(
+        Effect.catchTags({
+          PlatformError: (cause) =>
+            new GitCommandError({
+              operation: "GitVcsDriver.commit.snapshotIndex",
+              command: "git commit",
+              cwd,
+              detail: "Could not save the Git index before staging the commit.",
+              cause,
+            }),
+        }),
+      ),
+  );
+
   const commit: GitVcsDriver.GitVcsDriver["Service"]["commit"] = Effect.fn("commit")(function* (
     cwd,
     subject,
@@ -3852,101 +3976,109 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         });
       }
     }
-    const partialCommitPaths =
-      options?.stage !== undefined
-        ? yield* stageCommitChanges(cwd, options.stage.filePaths)
-        : undefined;
-    // Preserved unselected conflicts always show as index changes, so only selected paths count.
-    const selectedPaths = partialCommitPaths && new Set(options?.stage?.filePaths);
-    const hasStagedChanges = selectedPaths
-      ? (yield* runGitStdoutWithOptions(
-          "GitVcsDriver.commit.stagedChanges",
-          cwd,
-          [...diffCached, "--no-renames", "--name-only", "-z"],
-          { maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES },
-        ))
-          .split("\0")
-          .some((file) => file.length > 0 && selectedPaths.has(file))
-      : (yield* executeGit("GitVcsDriver.commit.stagedChanges", cwd, [...diffCached, "--quiet"], {
-          allowNonZeroExit: true,
-        })).exitCode !== 0;
-    if (!hasStagedChanges) {
-      // Like git commit, a merge resolved to HEAD's tree still records its merge commit.
-      const mergeHeadPath = yield* runGitStdout("GitVcsDriver.commit.mergeHead", cwd, [
-        "rev-parse",
-        "--git-path",
-        "MERGE_HEAD",
-      ]);
-      const merging = yield* fileSystem.realPath(cwd).pipe(
-        Effect.orElseSucceed(() => cwd),
-        Effect.flatMap((physicalCwd) =>
-          fileSystem.exists(path.resolve(physicalCwd, mergeHeadPath.trim())),
-        ),
-        Effect.mapError(
-          (cause) =>
-            new GitCommandError({
-              operation: "GitVcsDriver.commit.mergeHead",
-              command: "git commit",
-              cwd,
-              detail: "Could not check whether a merge is in progress.",
-              cause,
-            }),
-        ),
-      );
-      if (!merging) {
-        return yield* new GitVcsDriver.GitNothingToCommitError({
-          operation: "GitVcsDriver.commit",
-          cwd,
-          detail: "Staging found no changes.",
-        });
+    const { commitSha } = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const snapshot = options?.stage !== undefined ? yield* snapshotCommitIndex(cwd) : undefined;
+        return yield* Effect.gen(function* () {
+      const partialCommitPaths =
+        options?.stage !== undefined
+          ? yield* stageCommitChanges(cwd, options.stage.filePaths)
+          : undefined;
+        if (snapshot) yield* snapshot.recordStaged;
+      // Preserved unselected conflicts always show as index changes, so only selected paths count.
+      const selectedPaths = partialCommitPaths && new Set(options?.stage?.filePaths);
+      const hasStagedChanges = selectedPaths
+        ? (yield* runGitStdoutWithOptions(
+            "GitVcsDriver.commit.stagedChanges",
+            cwd,
+            [...diffCached, "--no-renames", "--name-only", "-z"],
+            { maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES },
+          ))
+            .split("\0")
+            .some((file) => file.length > 0 && selectedPaths.has(file))
+        : (yield* executeGit("GitVcsDriver.commit.stagedChanges", cwd, [...diffCached, "--quiet"], {
+            allowNonZeroExit: true,
+          })).exitCode !== 0;
+      if (!hasStagedChanges) {
+        // Like git commit, a merge resolved to HEAD's tree still records its merge commit.
+        const mergeHeadPath = yield* runGitStdout("GitVcsDriver.commit.mergeHead", cwd, [
+          "rev-parse",
+          "--git-path",
+          "MERGE_HEAD",
+        ]);
+        const merging = yield* fileSystem.realPath(cwd).pipe(
+          Effect.orElseSucceed(() => cwd),
+          Effect.flatMap((physicalCwd) =>
+            fileSystem.exists(path.resolve(physicalCwd, mergeHeadPath.trim())),
+          ),
+          Effect.mapError(
+            (cause) =>
+              new GitCommandError({
+                operation: "GitVcsDriver.commit.mergeHead",
+                command: "git commit",
+                cwd,
+                detail: "Could not check whether a merge is in progress.",
+                cause,
+              }),
+          ),
+        );
+        if (!merging) {
+          return yield* new GitVcsDriver.GitNothingToCommitError({
+            operation: "GitVcsDriver.commit",
+            cwd,
+            detail: "Staging found no changes.",
+          });
+        }
       }
-    }
-    const args = ["commit", "-m", subject];
-    const trimmedBody = body.trim();
-    if (trimmedBody.length > 0) {
-      args.push("-m", trimmedBody);
-    }
-    const onlyFromStdin = partialCommitPaths ? yield* supportsPathspecFromFile(cwd) : false;
-    const onlyPathspecArgs = onlyFromStdin
-      ? ["--pathspec-from-file=-", "--pathspec-file-nul"]
-      : ["--", ...(partialCommitPaths ?? [])];
-    const onlyPathspecStdin =
-      partialCommitPaths && onlyFromStdin
-        ? { stdin: partialCommitPaths.map((pathspec) => `${pathspec}\0`).join("") }
-        : {};
-    if (partialCommitPaths) {
-      args.push("--only", ...onlyPathspecArgs);
-    }
-    const progress =
-      options?.progress?.onOutputLine === undefined
-        ? options?.progress
-        : {
-            ...options.progress,
-            onStdoutLine: (line: string) =>
-              options.progress?.onOutputLine?.({ stream: "stdout", text: line }) ?? Effect.void,
-            onStderrLine: (line: string) =>
-              options.progress?.onOutputLine?.({ stream: "stderr", text: line }) ?? Effect.void,
-          };
-    yield* executeGit("GitVcsDriver.commit.commit", cwd, args, {
-      maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES,
-      ...onlyPathspecStdin,
-      ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-      ...(progress ? { progress } : {}),
-    }).pipe(Effect.asVoid);
-    if (partialCommitPaths) {
-      // --only runs hooks on a temporary index, so a hook's `git add` never reaches the real one.
-      yield* runGit(
-        "GitVcsDriver.commit.syncSelectedIndex",
-        cwd,
-        ["reset", "--quiet", "HEAD", ...onlyPathspecArgs],
-        onlyPathspecStdin,
-      );
-    }
-    const commitSha = yield* runGitStdout("GitVcsDriver.commit.revParseHead", cwd, [
-      "rev-parse",
-      "HEAD",
-    ]).pipe(Effect.map((stdout) => stdout.trim()));
+      const args = ["commit", "-m", subject];
+      const trimmedBody = body.trim();
+      if (trimmedBody.length > 0) {
+        args.push("-m", trimmedBody);
+      }
+      const onlyFromStdin = partialCommitPaths ? yield* supportsPathspecFromFile(cwd) : false;
+      const onlyPathspecArgs = onlyFromStdin
+        ? ["--pathspec-from-file=-", "--pathspec-file-nul"]
+        : ["--", ...(partialCommitPaths ?? [])];
+      const onlyPathspecStdin =
+        partialCommitPaths && onlyFromStdin
+          ? { stdin: partialCommitPaths.map((pathspec) => `${pathspec}\0`).join("") }
+          : {};
+      if (partialCommitPaths) {
+        args.push("--only", ...onlyPathspecArgs);
+      }
+      const progress =
+        options?.progress?.onOutputLine === undefined
+          ? options?.progress
+          : {
+              ...options.progress,
+              onStdoutLine: (line: string) =>
+                options.progress?.onOutputLine?.({ stream: "stdout", text: line }) ?? Effect.void,
+              onStderrLine: (line: string) =>
+                options.progress?.onOutputLine?.({ stream: "stderr", text: line }) ?? Effect.void,
+            };
+      yield* executeGit("GitVcsDriver.commit.commit", cwd, args, {
+        maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES,
+        ...onlyPathspecStdin,
+        ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        ...(progress ? { progress } : {}),
+      }).pipe(Effect.asVoid);
+      if (partialCommitPaths) {
+        // --only runs hooks on a temporary index, so a hook's `git add` never reaches the real one.
+        yield* runGit(
+          "GitVcsDriver.commit.syncSelectedIndex",
+          cwd,
+          ["reset", "--quiet", "HEAD", ...onlyPathspecArgs],
+          onlyPathspecStdin,
+        );
+      }
+      const commitSha = yield* runGitStdout("GitVcsDriver.commit.revParseHead", cwd, [
+        "rev-parse",
+        "HEAD",
+      ]).pipe(Effect.map((stdout) => stdout.trim()));
 
+      return { commitSha };        }).pipe(Effect.onError(() => snapshot?.restore ?? Effect.void));
+      }),
+    );
     return { commitSha };
   });
 
