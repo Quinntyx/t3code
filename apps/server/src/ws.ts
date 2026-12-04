@@ -2282,6 +2282,7 @@ export const layerWsRpc = (
                         cause,
                       }),
                     ThreadManagementDelegationModelDisabledError: (cause) =>
+                    ThreadLaunchRepositoryUnusableError: (cause) =>
                       new OrchestrationV2ThreadLaunchError({
                         commandId: input.commandId,
                         projectId: input.projectId,
