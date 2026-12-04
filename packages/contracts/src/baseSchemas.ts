@@ -44,7 +44,7 @@ function isAsciiWhitespace(code: number): boolean {
 
 // The CLI tokenizer splits on ASCII whitespace only, so pasted padding such as U+00A0 would
 // become a token. A trailing backslash-escaped space stays part of the last argument.
-function trimUnescapedCliArgEdges(launchArgs: string): string {
+export function trimUnescapedCliArgEdges(launchArgs: string): string {
   const start = launchArgs.trimStart();
   const trimmed = start.trimEnd();
   return trimmed.length < start.length && trimmed.endsWith("\\")
