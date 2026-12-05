@@ -277,15 +277,12 @@ function mergeRegisteredMcpServers(
             ),
     };
   });
-  // Two servers sharing a tool prefix would hide one's tools behind the other's, so an edit that
-  // would make a duplicate keeps the entry's prefix as it was.
-  return edited.map((entry, index) => {
-    const before = current[index]!;
-    return entry.toolName !== before.toolName &&
-      edited.some((other) => other.id !== entry.id && other.toolName === entry.toolName)
-      ? { ...entry, toolName: before.toolName }
-      : entry;
-  });
+  // Two servers sharing a tool prefix would hide one's tools behind the other's, so a patch whose
+  // renames would leave a duplicate renames nothing; reverting only some could make another.
+  const prefixes = edited.map((entry) => entry.toolName);
+  return new Set(prefixes).size === prefixes.length
+    ? edited
+    : edited.map((entry, index) => ({ ...entry, toolName: current[index]!.toolName }));
 }
 
 // Secret persistence keys tokens by trimmed, lowercased host, so merge on the same key.

@@ -37,37 +37,35 @@ const isRunning = (pid: number) => {
 
 type Entry = ServerSettingsType["registeredMcpServers"][number];
 
-const FIXTURE_SETTINGS = [
-  "FIXTURE_START_FAILURE",
-  "FIXTURE_PID_FILE",
-  "FIXTURE_REQUESTS_BEFORE_LIST",
-  "FIXTURE_PAGINATE",
-  "FIXTURE_TOOL_NAMES",
-  "FIXTURE_LABEL",
-  "FIXTURE_SILENT",
-];
-
-/** A bundle that runs the fixture script with this Node, so nothing is fetched. */
+/** A stdio package whose command is the fixture script itself, so no registry is fetched. */
 const entry = (overrides: Partial<Entry> = {}): Entry => ({
   id: "fixture",
   name: "Fixture",
   toolName: "fixture",
   enabled: true,
   source: {
-    kind: "mcpb",
-    bundleDir: NodePath.dirname(fixture),
-    manifest: {
-      manifest_version: "0.3",
-      name: "fixture",
-      server: {
-        mcp_config: {
-          command: process.execPath,
-          args: [fixture],
-          // Absent, the fixture starts; set, FIXTURE_START_FAILURE fails it while starting.
-          env: Object.fromEntries(FIXTURE_SETTINGS.map((key) => [key, `\${user_config.${key}}`])),
+    kind: "server.json",
+    document: {
+      schemaVersion: "2025-09-29",
+      name: "acme/fixture",
+      packages: [
+        {
+          registryType: "npm",
+          identifier: fixture,
+          runtimeHint: process.execPath,
+          transport: { type: "stdio" },
+          // Absent, the fixture starts; set, it fails while starting, as a broken server does.
+          environmentVariables: [
+            { name: "FIXTURE_START_FAILURE" },
+            { name: "FIXTURE_PID_FILE" },
+            { name: "FIXTURE_REQUESTS_BEFORE_LIST" },
+            { name: "FIXTURE_PAGINATE" },
+            { name: "FIXTURE_TOOL_NAMES" },
+            { name: "FIXTURE_LABEL" },
+            { name: "FIXTURE_SILENT" },
+          ],
         },
-      },
-      user_config: Object.fromEntries(FIXTURE_SETTINGS.map((key) => [key, { type: "string" }])),
+      ],
     },
   },
   config: {},

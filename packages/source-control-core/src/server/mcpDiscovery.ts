@@ -37,3 +37,21 @@ export const matchesMcpQuery = (
   query: string,
 ): boolean =>
   query === "" || `${fullName ?? ""} ${description ?? ""}`.toLowerCase().includes(query);
+
+/**
+ * Whether `url` is one of `repository`'s own addresses on its forge: its web pages, downloads and
+ * API routes. A token goes only there, since another repository's address could be one it reads.
+ */
+export const isRepositoryAddress = (url: URL, forgeOrigin: string, repository: string): boolean => {
+  if (url.origin !== forgeOrigin) return false;
+  let path: string;
+  try {
+    path = decodeURIComponent(url.pathname).toLowerCase();
+  } catch {
+    return false;
+  }
+  const own = repository.toLowerCase();
+  return [`/${own}/`, `/api/v1/repos/${own}/`, `/api/v4/projects/${own}/`].some((prefix) =>
+    path.startsWith(prefix),
+  );
+};

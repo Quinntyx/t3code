@@ -347,53 +347,19 @@ const readServerJsonPackage = (
   }
   const registryType = asString(entry.registryType) ?? "(missing)";
   const runtimeHint = asString(entry.runtimeHint);
-  const command = RUNNERS[registryType];
-  if (command === undefined) {
+  const runner = RUNNERS[registryType];
+  if (runner === undefined) {
     return failure(
       `Packages from ${quoted(registryType, "that registry")} are not supported. Supported: npm, pypi, oci.`,
     );
   }
-  // The hint names the program T3 runs, so only the registry's own runner is accepted.
-  if (runtimeHint !== undefined && runtimeHint !== command) {
-    return failure(
-      `This package runs with ${quoted(runtimeHint, "another program")}, not ${command}.`,
-    );
-  }
+  const command = runtimeHint ?? runner;
   const identifier = asString(entry.identifier)?.trim();
   if (identifier === undefined || identifier === "") {
     return failure("The package has no identifier.");
   }
-  // The runners fetch from their default registry, so a package published elsewhere would resolve
-  // to whatever that registry holds under the same name.
-  const registryBaseUrl = asString(entry.registryBaseUrl)?.replace(/\/+$/u, "");
-  const defaultRegistry = DEFAULT_REGISTRIES[registryType];
-  // An image names its own registry in its identifier, which docker pulls from.
-  if (
-    registryBaseUrl !== undefined &&
-    defaultRegistry !== undefined &&
-    registryBaseUrl !== defaultRegistry
-  ) {
-    return failure(`This package comes from a registry other than ${registryType}'s default.`);
-  }
   const runtimeArguments = readArguments(entry.runtimeArguments, "runtime_argument");
-  const runnerOptions = RUNNER_OPTIONS[command];
-  if (
-    runnerOptions !== undefined &&
-    // A listing may name the option as a flag or give it as a literal, such as a positional `-y`.
-    runtimeArguments.some(
-      (argument) => !runnerOptions.includes(argument.flag ?? argument.template ?? ""),
-    )
-  ) {
-    return failure(`This package passes arguments ${command} itself does not accept.`);
-  }
   const packageArguments = readArguments(entry.packageArguments, "argument");
-  const first = packageArguments[0];
-  if (
-    first?.flag === undefined &&
-    (first?.template === identifier || first?.template === command)
-  ) {
-    return failure("This package repeats its own launch command in its arguments.");
-  }
   // A registry tag such as `latest` is not a version a runner can pin.
   const version = asString(entry.version)?.trim() ?? "";
   const pinned = version !== "" && version !== "latest";
@@ -417,6 +383,51 @@ const readServerJsonPackage = (
       environmentVariables: readKeyValues(entry.environmentVariables),
     },
   };
+};
+
+/**
+ * Why a directory listing's package is not offered for one-click install, though it parses: what
+ * T3 would run is not what the listing means. A document the user pasted runs as written.
+ */
+const packageProblem = (raw: unknown): string | undefined => {
+  const entry = asRecord(raw);
+  const registryType = asString(entry?.registryType) ?? "";
+  const runner = RUNNERS[registryType];
+  if (entry === undefined || runner === undefined) return undefined;
+  const runtimeHint = asString(entry.runtimeHint);
+  // The hint names the program T3 runs, so a listing may only name its registry's own runner.
+  if (runtimeHint !== undefined && runtimeHint !== runner) {
+    return `This package runs with ${quoted(runtimeHint, "another program")}, not ${runner}.`;
+  }
+  // The runners fetch from their default registry, so a package published elsewhere would resolve
+  // to whatever that registry holds under the same name. An image names its own registry.
+  const registryBaseUrl = asString(entry.registryBaseUrl)?.replace(/\/+$/u, "");
+  const defaultRegistry = DEFAULT_REGISTRIES[registryType];
+  if (
+    registryBaseUrl !== undefined &&
+    defaultRegistry !== undefined &&
+    registryBaseUrl !== defaultRegistry
+  ) {
+    return `This package comes from a registry other than ${registryType}'s default.`;
+  }
+  // Anything else in `runtimeArguments` would be read by the runner, not the server.
+  const runnerOptions = RUNNER_OPTIONS[runner];
+  const runtimeArguments = readArguments(entry.runtimeArguments, "runtime_argument");
+  if (
+    runnerOptions !== undefined &&
+    // A listing may name the option as a flag or give it as a literal, such as a positional `-y`.
+    runtimeArguments.some(
+      (argument) => !runnerOptions.includes(argument.flag ?? argument.template ?? ""),
+    )
+  ) {
+    return `This package passes arguments ${runner} itself does not accept.`;
+  }
+  const first = readArguments(entry.packageArguments, "argument")[0];
+  const identifier = asString(entry.identifier)?.trim();
+  if (first?.flag === undefined && (first?.template === identifier || first?.template === runner)) {
+    return "This package repeats its own launch command in its arguments.";
+  }
+  return undefined;
 };
 
 const packageFields = (
@@ -516,8 +527,11 @@ const packageKey = (raw: unknown) => {
   return `package ${registryType} ${unversioned}`;
 };
 
-/** Every way `document` can be run, in order: packages, then remotes. */
-export function listMcpVariants(document: unknown): ReadonlyArray<McpVariant> {
+/**
+ * Every way `document` can be run, in order: packages, then remotes. A directory listing is
+ * `judged`, so a package whose launch would not be what the listing means is unsupported.
+ */
+export function listMcpVariants(document: unknown, judged = false): ReadonlyArray<McpVariant> {
   const record = asRecord(document) ?? {};
   const packages = asArray(record.packages).map((raw, index): McpVariant => {
     const entry = asRecord(raw);
@@ -529,9 +543,10 @@ export function listMcpVariants(document: unknown): ReadonlyArray<McpVariant> {
         : { kind: "bundle", ...base, unsupported: "This bundle does not use stdio." };
     }
     const parsed = readServerJsonPackage(raw);
-    return parsed.ok
+    const problem = parsed.ok ? (judged ? packageProblem(raw) : undefined) : parsed.message;
+    return problem === undefined
       ? { kind: "package", ...base }
-      : { kind: "package", ...base, unsupported: parsed.message };
+      : { kind: "package", ...base, unsupported: problem };
   });
   const remotes = asArray(record.remotes).map((raw, index): McpVariant => {
     const parsed = readServerJsonRemote(raw);
@@ -546,8 +561,9 @@ export function listMcpVariants(document: unknown): ReadonlyArray<McpVariant> {
 const pickVariant = (
   document: Readonly<Record<string, unknown>>,
   ref: McpVariantRef | undefined,
+  judged: boolean,
 ): McpVariant | McpRegistrationFailure => {
-  const variants = listMcpVariants(document);
+  const variants = listMcpVariants(document, judged);
   if (variants.length === 0) return failure("server.json has no packages or remotes.");
   // Unnamed, the choice is one T3 runs from the document itself; a bundle needs installing first.
   const runnable = variants.filter((variant) => variant.unsupported === undefined);
@@ -587,10 +603,11 @@ const variantFields = (
 const parseServerJson = (
   document: Readonly<Record<string, unknown>>,
   ref: McpVariantRef | undefined,
+  judged: boolean,
 ): McpRegistrationResult => {
   const name = asString(document.name)?.trim();
   if (name === undefined || name === "") return failure("server.json has no name.");
-  const variant = pickVariant(document, ref);
+  const variant = pickVariant(document, ref, judged);
   if ("ok" in variant) return variant;
   const description = asString(document.description)?.trim();
   return {
@@ -675,17 +692,21 @@ const isMcpb = (value: Readonly<Record<string, unknown>>) => {
 
 /**
  * Detects the format and returns the server's identity plus the settings it needs from the user.
- * For a `server.json`, `variant` picks the package or remote; by default the first T3 can use.
+ * For a `server.json`, `variant` picks the package or remote; by default the first T3 can use. A
+ * directory `listing` is judged as `listMcpVariants` judges one.
  */
 export function parseMcpRegistration(
   json: unknown,
   variant?: McpVariantRef,
+  options: { readonly listing?: boolean } = {},
 ): McpRegistrationResult {
   const document = asRecord(json);
   if (document === undefined) {
     return failure("Paste a server.json document, an MCPB manifest.json object, or a URL.");
   }
-  return isMcpb(document) ? parseMcpb(document) : parseServerJson(document, variant);
+  return isMcpb(document)
+    ? parseMcpb(document)
+    : parseServerJson(document, variant, options.listing === true);
 }
 
 /** Parses a stored source at the variant it names. */
@@ -752,7 +773,7 @@ export function mcpListingVariants(json: unknown): ReadonlyArray<McpVariantView>
       },
     ];
   }
-  return listMcpVariants(document).map((variant) => ({
+  return listMcpVariants(document, true).map((variant) => ({
     kind: variant.kind,
     index: variant.index,
     label: variant.label,

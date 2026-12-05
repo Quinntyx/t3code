@@ -32,7 +32,6 @@ import type {
   SourceControlMcpArtifact,
   SourceControlMcpRepository,
 } from "@t3tools/source-control-core/server/driver";
-import { isPublicAddress } from "@t3tools/source-control-core/server/credentialedFetch";
 import { downloadMcpArtifact } from "@t3tools/source-control-core/server/mcpDownload";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
@@ -183,7 +182,7 @@ const variantGone = (key: string | undefined) =>
  * it, so every environment and every version picks the same package or endpoint.
  */
 const keyedVariant = (key: string | undefined, document: unknown) => {
-  const found = listMcpVariants(document).find(
+  const found = listMcpVariants(document, true).find(
     (variant) => variant.unsupported === undefined && variant.key === key,
   );
   return found === undefined
@@ -458,7 +457,7 @@ const make = Effect.gen(function* () {
     ) {
       const wanted = variantOf(document);
       if (isMcpCatalogError(wanted)) return yield* wanted;
-      const parsed = parseMcpRegistration(document, wanted);
+      const parsed = parseMcpRegistration(document, wanted, { listing: true });
       if (!parsed.ok) return yield* failure("unsupported", parsed.message);
       const chosen = parsed.registration.variant;
       if (chosen?.kind !== "bundle") {
@@ -477,7 +476,7 @@ const make = Effect.gen(function* () {
       // Only bundles the directory offered compete, matched by their file name, not their URL's
       // path, which can name the repository rather than the platform.
       const packages = asArray(asRecord(document)?.packages);
-      const bundles = listMcpVariants(document).flatMap((candidate) => {
+      const bundles = listMcpVariants(document, true).flatMap((candidate) => {
         const pkg = asRecord(packages[candidate.index]);
         const identifier = asString(pkg?.identifier);
         return candidate.kind === "bundle" &&
@@ -499,30 +498,21 @@ const make = Effect.gen(function* () {
       return unpack(yield* download(url), asString(pkg?.fileSha256), document);
     });
 
-    /** A listing names any address, so it gets no request to this machine or its network. */
-    const publicOnly = Effect.fn("McpCatalogService.publicOnly")(function* (
-      url: URL,
-      download: (url: URL) => Effect.Effect<Uint8Array, McpCatalogError>,
-    ) {
-      if (!isPublicAddress(url)) {
-        return yield* failure("unsupported", "The bundle's address is not a public HTTPS address.");
-      }
-      return yield* download(url);
-    });
-
     if (ref.kind === "registry") {
       const url = new URL(
         `${REGISTRIES[ref.registry]}/${encodeURIComponent(ref.name)}/versions/${encodeURIComponent(ref.version)}`,
       );
       return yield* fromServerJson(serverOf(yield* fetchJson(url, "The registry")), (bundle) =>
-        publicOnly(bundle, (address) =>
-          downloadMcpArtifact({
-            httpClient: http,
-            url: address,
-            maxBytes: McpBundleInstaller.MAX_MCPB_BYTES,
-            label: address.host,
-          }),
-        ),
+        // Installing runs the bundle anyway, so its address is not vetted beyond being HTTPS,
+        // which every redirect must stay too.
+        bundle.protocol === "https:"
+          ? downloadMcpArtifact({
+              httpClient: http,
+              url: bundle,
+              maxBytes: McpBundleInstaller.MAX_MCPB_BYTES,
+              label: bundle.host,
+            })
+          : Effect.fail(failure("unsupported", "The bundle's address is not HTTPS.")),
       );
     }
     const discovery = discoveryFor(ref.provider);
@@ -532,18 +522,12 @@ const make = Effect.gen(function* () {
     if (ref.artifact.kind === "server-json") {
       return yield* fromServerJson(
         yield* discovery.readRootFile({ ...target, commit: ref.commit, path: "server.json" }),
-        (bundle) => {
-          const download = (address: URL) =>
-            discovery.download({
-              ...target,
-              artifact: { kind: "url", url: address.href },
-              maxBytes: McpBundleInstaller.MAX_MCPB_BYTES,
-            });
-          // The repository's own forge may be served on the user's network; anywhere else may not.
-          return bundle.hostname === ref.host || bundle.host === ref.host
-            ? download(bundle)
-            : publicOnly(bundle, download);
-        },
+        (bundle) =>
+          discovery.download({
+            ...target,
+            artifact: { kind: "url", url: bundle.href },
+            maxBytes: McpBundleInstaller.MAX_MCPB_BYTES,
+          }),
       );
     }
     let artifact: SourceControlMcpArtifact = { kind: "archive", commit: ref.commit };

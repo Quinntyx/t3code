@@ -1,6 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import { isMcpbManifest, MAX_ROOT_FILE_BYTES, parseRootJson } from "./mcpDiscovery.ts";
+import {
+  isMcpbManifest,
+  isRepositoryAddress,
+  MAX_ROOT_FILE_BYTES,
+  parseRootJson,
+} from "./mcpDiscovery.ts";
 
 describe("parseRootJson", () => {
   it.each([
@@ -29,5 +34,22 @@ describe("isMcpbManifest", () => {
     },
   ])("tells $label", ({ value, is }) => {
     expect(isMcpbManifest(value)).toBe(is);
+  });
+});
+
+describe("isRepositoryAddress", () => {
+  const forge = "https://git.example.com";
+  it.each([
+    { url: "https://git.example.com/acme/notes/releases/download/v1/n.mcpb", own: true },
+    { url: "https://git.example.com/api/v1/repos/acme/notes/releases/1/assets/2", own: true },
+    {
+      url: "https://git.example.com/api/v4/projects/acme%2Fnotes/repository/archive.zip",
+      own: true,
+    },
+    { url: "https://git.example.com/acme/notes-private/archive/main.zip", own: false },
+    { url: "https://git.example.com/acme/other/releases/download/v1/n.mcpb", own: false },
+    { url: "https://cdn.example.com/acme/notes/n.mcpb", own: false },
+  ])("tells whether $url is the repository's own", ({ url, own }) => {
+    expect(isRepositoryAddress(new URL(url), forge, "acme/notes")).toBe(own);
   });
 });

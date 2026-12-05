@@ -28,18 +28,16 @@ const defaultTools = [
 
 // A test can rename the tools to exercise emitted-name collisions; behavior still follows the
 // default name at the same position.
-// The bundle's manifest passes every setting, so one left unset arrives empty.
-const setting = (name) => process.env[name] || undefined;
-const toolNames = setting("FIXTURE_TOOL_NAMES")?.split(",") ?? [];
+const toolNames = process.env.FIXTURE_TOOL_NAMES?.split(",") ?? [];
 const tools = defaultTools.map((tool, index) => ({ ...tool, name: toolNames[index] ?? tool.name }));
 const defaultNameOf = new Map(tools.map((tool, index) => [tool.name, defaultTools[index].name]));
-const label = setting("FIXTURE_LABEL");
+const label = process.env.FIXTURE_LABEL;
 
 // A test sets this to make startup fail after the child exists, as a broken server does.
-const failingTool = setting("FIXTURE_START_FAILURE");
+const failingTool = process.env.FIXTURE_START_FAILURE;
 // A test sets this to learn the child it should see stopped when the service scope closes.
-if (setting("FIXTURE_PID_FILE") !== undefined) {
-  require("node:fs").writeFileSync(setting("FIXTURE_PID_FILE"), String(process.pid));
+if (process.env.FIXTURE_PID_FILE !== undefined) {
+  require("node:fs").writeFileSync(process.env.FIXTURE_PID_FILE, String(process.pid));
 }
 
 const reply = (id, result) =>
@@ -51,8 +49,8 @@ if (failingTool !== undefined) {
 }
 
 // A test sets these to exercise the protocol around listing: a server request mid-request and pages.
-const requestsBeforeList = setting("FIXTURE_REQUESTS_BEFORE_LIST")?.split(",") ?? [];
-const paginate = setting("FIXTURE_PAGINATE") === "1";
+const requestsBeforeList = process.env.FIXTURE_REQUESTS_BEFORE_LIST?.split(",") ?? [];
+const paginate = process.env.FIXTURE_PAGINATE === "1";
 /** The tools/list request waiting on our own requests, keyed by the id they reuse. */
 const awaiting = new Map();
 
@@ -85,7 +83,7 @@ readline
       return rest.length > 0 ? askNext(message.id, cursor, rest) : answerList(message.id, cursor);
     }
     // A test sets this to stand in for a server stuck in a first download.
-    if (message.method === "initialize" && setting("FIXTURE_SILENT") === "1") return;
+    if (message.method === "initialize" && process.env.FIXTURE_SILENT === "1") return;
     if (message.method === "initialize") {
       return reply(message.id, {
         protocolVersion: "2025-06-18",

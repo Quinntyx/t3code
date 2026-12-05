@@ -297,6 +297,24 @@ describe("parseMcpRegistration", () => {
       message: "Packages from nuget are not supported",
     },
     {
+      label: "a package without an identifier",
+      document: serverJson([stdioPackage({ identifier: " " })]),
+      message: "no identifier",
+    },
+    {
+      label: "an MCPB manifest without a command",
+      document: { ...mcpbManifest, server: { mcp_config: { command: " " } } },
+      message: "no server.mcp_config command",
+    },
+  ])("refuses $label", ({ document, message }) => {
+    const result = parseMcpRegistration(document);
+    expect(result.ok).toBe(false);
+    expect(result.ok ? "" : result.message).toContain(message);
+  });
+
+  // Judgement on what a directory offers; a document the user pasted runs as written, as on main.
+  it.each([
+    {
       // npx would read `--read-only` itself, so the server would never see it.
       label: "server flags passed to the runner",
       document: serverJson([
@@ -326,20 +344,10 @@ describe("parseMcpRegistration", () => {
       ]),
       message: "repeats its own launch command",
     },
-    {
-      label: "a package without an identifier",
-      document: serverJson([stdioPackage({ identifier: " " })]),
-      message: "no identifier",
-    },
-    {
-      label: "an MCPB manifest without a command",
-      document: { ...mcpbManifest, server: { mcp_config: { command: " " } } },
-      message: "no server.mcp_config command",
-    },
-  ])("refuses $label", ({ document, message }) => {
-    const result = parseMcpRegistration(document);
-    expect(result.ok).toBe(false);
+  ])("does not offer a listing with $label", ({ document, message }) => {
+    const result = parseMcpRegistration(document, undefined, { listing: true });
     expect(result.ok ? "" : result.message).toContain(message);
+    expect(parseMcpRegistration(document).ok).toBe(true);
   });
 });
 

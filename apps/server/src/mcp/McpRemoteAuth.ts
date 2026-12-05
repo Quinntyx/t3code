@@ -9,6 +9,7 @@ import {
   UnauthorizedError,
 } from "@modelcontextprotocol/sdk/client/auth.js";
 import { OAuthError, ServerError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { checkResourceAllowed } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
 import type {
   AuthorizationServerMetadata,
   OAuthClientInformationMixed,
@@ -133,8 +134,20 @@ const authFailure = (cause: unknown) =>
         : "The sign-in could not be completed. Check the server's address and try again.",
   );
 
-// Codes, verifiers and refresh tokens travel in request bodies, so a redirect of one is refused.
-const oauthFetch = credentialedFetch({ origin: "null", headers: {} });
+const OAUTH_REQUEST_TIMEOUT_MS = 30_000;
+const unboundFetch = credentialedFetch({ origin: "null", headers: {} });
+
+/**
+ * Codes, verifiers and refresh tokens travel in request bodies, so a redirect of one is refused.
+ * Each request has a deadline: it can hold a server's sign-in lock, which sign-out waits on.
+ */
+const oauthFetch: typeof unboundFetch = (input, init) => {
+  const deadline = AbortSignal.timeout(OAUTH_REQUEST_TIMEOUT_MS);
+  return unboundFetch(input, {
+    ...init,
+    signal: init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline,
+  });
+};
 
 const make = Effect.gen(function* () {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
@@ -275,8 +288,11 @@ const make = Effect.gen(function* () {
           fetchFn: oauthFetch,
         });
         const named = info.resourceMetadata?.resource;
-        // A resource's metadata may only describe the server it was fetched for.
-        if (named !== undefined && new URL(named).origin !== new URL(resource).origin) {
+        // A resource's metadata may only describe the endpoint it was fetched for, or a parent.
+        if (
+          named !== undefined &&
+          !checkResourceAllowed({ requestedResource: resource, configuredResource: named })
+        ) {
           throw new RefusedRequest("The server's sign-in metadata names another server.");
         }
         const scope =

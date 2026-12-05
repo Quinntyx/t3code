@@ -721,6 +721,16 @@ describe("serverSettings helpers", () => {
       registeredMcpServers: { mail: { toolName: "notes" } },
     });
     expect(renamed.registeredMcpServers.map((entry) => entry.toolName)).toEqual(["notes", "mail"]);
+    // Renaming notes to mail's prefix while mail takes notes' leaves no duplicate, so both stand;
+    // one rename that collides drops every rename in the patch.
+    const swapped = applyServerSettingsPatch(edited, {
+      registeredMcpServers: { notes: { toolName: "mail" }, mail: { toolName: "notes" } },
+    });
+    expect(swapped.registeredMcpServers.map((entry) => entry.toolName)).toEqual(["mail", "notes"]);
+    const chained = applyServerSettingsPatch(edited, {
+      registeredMcpServers: { notes: { toolName: "c" }, mail: { toolName: "c" } },
+    });
+    expect(chained.registeredMcpServers.map((entry) => entry.toolName)).toEqual(["notes", "mail"]);
   });
 
   it("upserts and removes secretProviders per entry so concurrent edits cannot clobber", () => {

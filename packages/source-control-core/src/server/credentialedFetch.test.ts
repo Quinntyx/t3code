@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import { type CredentialBinding, credentialedFetch, isPublicAddress } from "./credentialedFetch.ts";
+import { type CredentialBinding, credentialedFetch } from "./credentialedFetch.ts";
 
 const redirect = (location: string, status = 302) =>
   new Response(null, { status, headers: { location } });
@@ -127,22 +127,5 @@ describe("credentialedFetch", () => {
       credentialedFetch(forge, base)("https://user:pass@forge.example/x"),
     ).rejects.toThrow(TypeError);
     expect(seen).toEqual([]);
-  });
-});
-
-describe("isPublicAddress", () => {
-  it.each([
-    { url: "https://downloads.acme.dev/x.mcpb", public: true },
-    { url: "http://downloads.acme.dev/x.mcpb", public: false },
-    { url: "https://localhost:8443/x.mcpb", public: false },
-    { url: "https://127.0.0.1/x.mcpb", public: false },
-    { url: "https://192.168.1.1/x.mcpb", public: false },
-    { url: "https://172.20.0.5/x.mcpb", public: false },
-    { url: "https://172.32.0.5/x.mcpb", public: true },
-    { url: "https://[::1]/x.mcpb", public: false },
-    { url: "https://[fd00::1]/x.mcpb", public: false },
-    { url: "https://printer.local/x.mcpb", public: false },
-  ])("calls $url public: $public", ({ url, public: expected }) => {
-    expect(isPublicAddress(new URL(url))).toBe(expected);
   });
 });

@@ -507,7 +507,13 @@ export const make = Effect.gen(function* () {
           message: `GitHub cannot download ${artifact.url}.`,
         });
       }
-      return yield* fetchBytes(url);
+      // Any other address could name another repository the token reads, so it goes without one.
+      return yield* downloadMcpArtifact({
+        httpClient,
+        url,
+        maxBytes: input.maxBytes,
+        label: url.host,
+      });
     },
   );
 

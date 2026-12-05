@@ -306,7 +306,8 @@ describe("GitLab MCP discovery", () => {
               {
                 name: "notes.mcpb",
                 url: "https://gitlab.com/-/project/7/uploads/abc/notes.mcpb",
-                direct_asset_path: "/bin/notes.mcpb",
+                direct_asset_url:
+                  "https://gitlab.com/group/release/-/releases/v1.0.0/downloads/bin/notes.mcpb",
               },
             ],
           },
