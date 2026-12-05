@@ -835,7 +835,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     ProviderInstanceRegistryHydration.layer.pipe(
       Layer.provide(SqlitePersistence.layerConfig),
       // The Claude adapter reads it when hydration builds the instance.
-      Layer.provide(ProxyUsageLedger.layerTagging),
+      Layer.provide(ProxyUsageLedger.layerTagging.pipe(Layer.provide(ProxyUsageLedger.layer))),
     ),
   ),
   // One gate for the server, below hydration so the Claude adapter sees it: layers memoize by

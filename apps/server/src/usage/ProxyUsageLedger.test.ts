@@ -21,8 +21,9 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ProxyUsageLedger from "./ProxyUsageLedger.ts";
 import {
   decodeProxyUsageRequestsPage,
-  proxyUsageRow,
+  proxyUsageRecord,
   proxyUsageTag,
+  servedByHub,
   withProxyUsageTagHeader,
   type ProxyUsageRequest,
 } from "./proxyUsage.ts";
@@ -38,10 +39,15 @@ const tag = proxyUsageTag({
   providerInstanceId: claude,
   threadId: thread,
 })!;
-const request = (seq: number, input: number, agentId: string | null = null): ProxyUsageRequest => ({
+const request = (
+  seq: number,
+  input: number,
+  agentId: string | null = null,
+  requestTag = tag,
+): ProxyUsageRequest => ({
   ...contractPage.requests[0]!,
   seq,
-  tag,
+  tag: requestTag,
   agent_id: agentId,
   tokens: {
     quality: "complete",
@@ -55,28 +61,32 @@ const request = (seq: number, input: number, agentId: string | null = null): Pro
 });
 
 describe("proxy usage wire contract", () => {
-  it.effect("decodes the contract's example page and maps its tokens onto T3's totals", () =>
+  it.effect("decodes the contract's example page into a stored record", () =>
     Effect.gen(function* () {
       const page = yield* decodeProxyUsageRequestsPage(contractPage);
       expect(page.next_cursor).toBe(48213);
-      expect(proxyUsageRow(page.requests[0]!, "t3:1:env-uuid:", 1_000)).toEqual({
+      const record = proxyUsageRecord(page.ledger_id, page.requests[0]!, "t3:1:env-uuid:");
+      expect(record).toMatchObject({
+        ledgerId: "0b6f6f0e-3c56-4d0c-9a53-3f2f8a1f5a11",
+        seq: 48213,
         threadId: "thread-uuid",
         driver: "claudeAgent",
         providerInstanceId: "claudeAgent",
-        model: "claude-opus-5-5",
-        agentId: null,
-        startedAtMs: Date.parse("2026-12-05T11:20:01.118Z") - 1_000,
-        finishedAtMs: Date.parse("2026-12-05T11:20:09.541Z") - 1_000,
-        totals: {
-          uncachedInputTokens: 1200,
-          cachedInputTokens: 84000,
-          cacheCreationTokens: 3100,
-          outputTokens: 950,
-          reasoningTokens: 400,
-        },
+        startedAtMs: Date.parse("2026-12-05T11:20:01.118Z"),
+        finishedAtMs: Date.parse("2026-12-05T11:20:09.541Z"),
       });
     }),
   );
+
+  it("drops rows it cannot attribute or that carry nothing", () => {
+    expect(
+      proxyUsageRecord("l", request(1, 5, null, "t3:1:env-1:Bad Driver:x:t"), "t3:1:env-1:"),
+    ).toBeNull();
+    expect(
+      proxyUsageRecord("l", request(1, 5, null, "t3:1:other:claudeAgent:c:t"), "t3:1:env-1:"),
+    ).toBeNull();
+    expect(proxyUsageRecord("l", request(1, 0), "t3:1:env-1:")).toBeNull();
+  });
 
   it("keeps a thread id with colons whole and replaces only the tag line among custom headers", () => {
     expect(tag).toBe(`t3:1:env-1:claudeAgent:claudeAgent:${thread}`);
@@ -84,32 +94,37 @@ describe("proxy usage wire contract", () => {
       `X-Team: core\nX-Other: 1\nX-Usage-Tag: ${tag}`,
     );
   });
+
+  it("matches an endpoint to a hub by origin and path", () => {
+    expect(servedByHub("http://hub.test:8317", "http://hub.test:8317/management.html")).toBe(true);
+    expect(servedByHub("https://gw.test/cliproxy/v1", "https://gw.test/cliproxy/")).toBe(true);
+    expect(servedByHub("https://gw.test/litellm", "https://gw.test/cliproxy")).toBe(false);
+    expect(servedByHub("http://other.test:8317", "http://hub.test:8317")).toBe(false);
+  });
 });
 
-function harness(serve: (url: URL) => Response) {
-  const queries: Array<string> = [];
+function harness(
+  serve: (url: URL) => Response,
+  urls: ReadonlyArray<string> = ["http://hub.test:8317/management.html"],
+) {
+  const queries: Array<URLSearchParams> = [];
   const http = HttpClient.make((incoming) =>
     Effect.sync(() => {
       const url = new URL(incoming.url);
-      queries.push(url.search);
+      queries.push(url.searchParams);
       return HttpClientResponse.fromWeb(incoming, serve(url));
     }),
   );
-  const layer = Layer.merge(
-    Layer.effect(ProxyUsageLedger.ProxyUsageLedger, ProxyUsageLedger.make),
-    Layer.effect(ProxyUsageLedger.ProxyUsageTagging, ProxyUsageLedger.makeTagging),
-  ).pipe(
+  const layer = Layer.effect(ProxyUsageLedger.ProxyUsageLedger, ProxyUsageLedger.make).pipe(
     Layer.provide([
       ProxyUsageRequests.layer,
       ServerSettings.layerTest({
-        usageLimitSources: {
-          [UsageLimitSourceId.make("hub")]: {
-            kind: "cliproxy",
-            url: "http://hub.test:8317/management.html",
-            managementKey: "secret",
-            enabled: true,
-          },
-        },
+        usageLimitSources: Object.fromEntries(
+          urls.map((url, index) => [
+            UsageLimitSourceId.make(`hub-${index}`),
+            { kind: "cliproxy" as const, url, managementKey: "secret", enabled: true },
+          ]),
+        ),
       }),
       Layer.succeed(SecretResolver.SecretResolver, {
         label: (provider) => Effect.succeed(provider),
@@ -131,61 +146,61 @@ function harness(serve: (url: URL) => Response) {
   return { queries, layer };
 }
 
+const totalsByGroup = (
+  rows: ReadonlyArray<{ delegate: boolean; totals: { uncachedInputTokens: number } }>,
+) => ({
+  main: rows
+    .filter((row) => !row.delegate)
+    .reduce((sum, row) => sum + row.totals.uncachedInputTokens, 0),
+  delegates: rows
+    .filter((row) => row.delegate)
+    .reduce((sum, row) => sum + row.totals.uncachedInputTokens, 0),
+});
+
 describe("ProxyUsageLedger", () => {
-  it.effect(
-    "imports pages once, resumes from its cursor, and restarts when the ledger is recreated",
-    () => {
-      let ledgerId = "ledger-a";
-      const pages = new Map<string, unknown>([
-        ["0", { requests: [request(1, 10), request(2, 0)], next_cursor: 2, has_more: true }],
-        ["2", { requests: [request(3, 30, "native-subagent")], next_cursor: 3, has_more: false }],
-      ]);
-      const { queries, layer } = harness((url) => {
+  it.effect("stores each hub request once, across settings entries and ledger resets", () => {
+    let ledgerId = "ledger-a";
+    const pages = new Map<string, unknown>([
+      ["0", { requests: [request(1, 10), request(2, 0)], next_cursor: 2, has_more: true }],
+      ["2", { requests: [request(3, 30, "native-subagent")], next_cursor: 3, has_more: false }],
+    ]);
+    // Two settings entries for the same hub, as when one is added again under a new name.
+    const { queries, layer } = harness(
+      (url) => {
         const after = url.searchParams.get("after")!;
         const page = pages.get(after) ?? {
           requests: [],
           next_cursor: Number(after),
           has_more: false,
         };
-        return Response.json({
-          ...contractPage,
-          ledger_id: ledgerId,
-          // The hub's clock runs a minute ahead of T3's test clock, which starts at zero.
-          server_time: "1970-01-01T00:01:00.000Z",
-          ...page,
-        });
+        return Response.json({ ...contractPage, ledger_id: ledgerId, ...page });
+      },
+      ["http://hub.test:8317", "http://hub.test:8317/management.html"],
+    );
+    return Effect.gen(function* () {
+      const ledger = yield* ProxyUsageLedger.ProxyUsageLedger;
+      yield* ledger.sync;
+      const first = yield* ledger.read([thread]);
+      expect(totalsByGroup(first.rows)).toEqual({ main: 10, delegates: 30 });
+      expect(first.importedThroughMs).not.toBeNull();
+      expect(queries.every((query) => query.get("tag_prefix") === "t3:1:env-1:")).toBe(true);
+
+      // A later import resumes from the cursor instead of reading everything again.
+      const before = queries.length;
+      yield* ledger.sync;
+      expect(queries.slice(before).map((query) => query.get("after"))).toEqual(["3", "3"]);
+
+      ledgerId = "ledger-b";
+      yield* ledger.sync;
+      // The recreated ledger's rows reuse sequence numbers without replacing the old ones.
+      expect(totalsByGroup((yield* ledger.read([thread])).rows)).toEqual({
+        main: 20,
+        delegates: 60,
       });
-      return Effect.gen(function* () {
-        const ledger = yield* ProxyUsageLedger.ProxyUsageLedger;
-        yield* ledger.sync;
-        const rows = yield* ledger.rowsForThreads([thread]);
-        expect(rows.map((row) => [row.totals.uncachedInputTokens, row.agentId])).toEqual([
-          [10, null],
-          [30, "native-subagent"],
-        ]);
-        expect(rows[0]!.startedAtMs).toBe(
-          Date.parse(contractPage.requests[0]!.started_at) - 60_000,
-        );
+    }).pipe(Effect.provide(layer));
+  });
 
-        yield* ledger.sync;
-        ledgerId = "ledger-b";
-        yield* ledger.sync;
-        expect(queries.map((query) => new URLSearchParams(query).get("after"))).toEqual([
-          "0",
-          "2",
-          "3",
-          "3",
-          "0",
-          "2",
-        ]);
-        expect(new URLSearchParams(queries[0]).get("tag_prefix")).toBe("t3:1:env-1:");
-        // The recreated ledger's rows reuse sequence numbers without replacing the old ones.
-        expect(yield* ledger.rowsForThreads([thread])).toHaveLength(4);
-      }).pipe(Effect.provide(layer));
-    },
-  );
-
-  it.effect("tags only an endpoint on a hub whose ledger answers", () => {
+  it.effect("tags only an endpoint on a hub whose ledger answers, and rechecks a refusal", () => {
     let status = 503;
     const { layer } = harness(() =>
       status === 200
@@ -198,14 +213,13 @@ describe("ProxyUsageLedger", () => {
       threadId: thread,
     };
     return Effect.gen(function* () {
-      const tagging = yield* ProxyUsageLedger.ProxyUsageTagging;
-      expect(yield* tagging.tagFor({ ...input, baseUrl: "http://hub.test:8317" })).toBeNull();
+      const ledger = yield* ProxyUsageLedger.ProxyUsageLedger;
+      expect(yield* ledger.tagFor({ ...input, baseUrl: "http://hub.test:8317" })).toBeNull();
       status = 200;
-      expect(yield* tagging.tagFor({ ...input, baseUrl: "http://other.test:8317" })).toBeNull();
-      // A refusal is remembered briefly, then checked again.
-      expect(yield* tagging.tagFor({ ...input, baseUrl: "http://hub.test:8317" })).toBeNull();
+      expect(yield* ledger.tagFor({ ...input, baseUrl: "http://other.test:8317" })).toBeNull();
+      expect(yield* ledger.tagFor({ ...input, baseUrl: "http://hub.test:8317" })).toBeNull();
       yield* TestClock.adjust("61 seconds");
-      expect(yield* tagging.tagFor({ ...input, baseUrl: "http://hub.test:8317/" })).toBe(tag);
+      expect(yield* ledger.tagFor({ ...input, baseUrl: "http://hub.test:8317/" })).toBe(tag);
     }).pipe(Effect.provide(layer));
   });
 });

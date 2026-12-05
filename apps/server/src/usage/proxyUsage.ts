@@ -1,10 +1,11 @@
-import type {
-  EnvironmentId,
+import {
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
-  UsageTokenTotals,
+  type EnvironmentId,
+  type UsageTokenTotals,
 } from "@t3tools/contracts";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 // Wire contract v1 of CLIProxyAPI's GET /v8/management/observability/usage/requests.
@@ -24,20 +25,6 @@ export function proxyUsageTag(input: {
 }): string | null {
   const tag = `${proxyUsageTagPrefix(input.environmentId)}${input.driver}:${input.providerInstanceId}:${input.threadId}`;
   return TAG_PATTERN.test(tag) ? tag : null;
-}
-
-interface ProxyUsageTagParts {
-  readonly driver: string;
-  readonly providerInstanceId: string;
-  readonly threadId: string;
-}
-
-function parseProxyUsageTag(tag: string, prefix: string): ProxyUsageTagParts | null {
-  if (!tag.startsWith(prefix)) return null;
-  const [driver, providerInstanceId, ...thread] = tag.slice(prefix.length).split(":");
-  const threadId = thread.join(":");
-  if (!driver || !providerInstanceId || !threadId) return null;
-  return { driver, providerInstanceId, threadId };
 }
 
 const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
@@ -83,60 +70,77 @@ export type ProxyUsageRequestsPage = typeof ProxyUsageRequestsPage.Type;
 
 export const decodeProxyUsageRequestsPage = Schema.decodeUnknownEffect(ProxyUsageRequestsPage);
 
-/** One proxied upstream attempt attributed to a T3 thread, on T3's clock. */
+/** One ledger row as stored, keyed by the hub's own identity for it. */
+export interface ProxyUsageRecord {
+  readonly ledgerId: string;
+  readonly seq: number;
+  readonly threadId: ThreadId;
+  readonly driver: ProviderDriverKind;
+  readonly providerInstanceId: ProviderInstanceId;
+  readonly request: ProxyUsageRequest;
+  /** The hub's clock; T3 does not correct for skew. */
+  readonly startedAtMs: number;
+  readonly finishedAtMs: number;
+}
+
+const decodeThreadId = Schema.decodeUnknownOption(ThreadId);
+const decodeDriver = Schema.decodeUnknownOption(ProviderDriverKind);
+const decodeInstanceId = Schema.decodeUnknownOption(ProviderInstanceId);
+
+/** Null for a row this environment cannot attribute or place in time, or that carries no tokens. */
+export function proxyUsageRecord(
+  ledgerId: string,
+  request: ProxyUsageRequest,
+  tagPrefix: string,
+): ProxyUsageRecord | null {
+  if (!request.tag.startsWith(tagPrefix)) return null;
+  const [driver, providerInstanceId, ...thread] = request.tag.slice(tagPrefix.length).split(":");
+  const parts = Option.all({
+    threadId: decodeThreadId(thread.join(":")),
+    driver: decodeDriver(driver),
+    providerInstanceId: decodeInstanceId(providerInstanceId),
+  });
+  const startedAtMs = Date.parse(request.started_at);
+  const finishedAtMs = Date.parse(request.finished_at);
+  const { tokens } = request;
+  const counted =
+    tokens.input_uncached +
+    tokens.cache_read +
+    tokens.cache_write +
+    tokens.output +
+    tokens.unclassified;
+  if (
+    Option.isNone(parts) ||
+    Number.isNaN(startedAtMs) ||
+    Number.isNaN(finishedAtMs) ||
+    counted === 0
+  ) {
+    return null;
+  }
+  return {
+    ledgerId,
+    seq: request.seq,
+    ...parts.value,
+    request,
+    startedAtMs,
+    finishedAtMs: Math.max(startedAtMs, finishedAtMs),
+  };
+}
+
+/** A thread's requests to one model in one minute, summed, as the usage panel reads them. */
 export interface ProxyUsageRow {
   readonly threadId: ThreadId;
   readonly driver: ProviderDriverKind;
   readonly providerInstanceId: ProviderInstanceId;
   readonly model: string;
-  /** Claude Code's native subagent id; null for the main loop and its helper calls. */
-  readonly agentId: string | null;
+  /** Claude Code's native subagents; the main loop and its helper calls are not delegates. */
+  readonly delegate: boolean;
+  readonly serviceTier: string | null;
   readonly startedAtMs: number;
   readonly finishedAtMs: number;
   readonly totals: UsageTokenTotals;
-}
-
-/**
- * Rows another environment or an unrecognised tag produced, or that carry no tokens, are left
- * out. `clockOffsetMs` is the proxy clock minus T3's, so times land on T3's clock.
- */
-export function proxyUsageRow(
-  request: ProxyUsageRequest,
-  prefix: string,
-  clockOffsetMs: number,
-): ProxyUsageRow | null {
-  const parts = parseProxyUsageTag(request.tag, prefix);
-  const startedAtMs = Date.parse(request.started_at);
-  const finishedAtMs = Date.parse(request.finished_at);
-  if (parts === null || Number.isNaN(startedAtMs) || Number.isNaN(finishedAtMs)) return null;
-  const { tokens } = request;
-  const totals: UsageTokenTotals = {
-    // Tokens the proxy could not classify are still billed input.
-    uncachedInputTokens: tokens.input_uncached + tokens.unclassified,
-    cachedInputTokens: tokens.cache_read,
-    cacheCreationTokens: tokens.cache_write,
-    outputTokens: tokens.output,
-    reasoningTokens: Math.min(tokens.reasoning, tokens.output),
-  };
-  if (
-    totals.uncachedInputTokens +
-      totals.cachedInputTokens +
-      totals.cacheCreationTokens +
-      totals.outputTokens ===
-    0
-  ) {
-    return null;
-  }
-  return {
-    threadId: parts.threadId as ThreadId,
-    driver: parts.driver as ProviderDriverKind,
-    providerInstanceId: parts.providerInstanceId as ProviderInstanceId,
-    model: request.response_model ?? request.model,
-    agentId: request.agent_id,
-    startedAtMs: startedAtMs - clockOffsetMs,
-    finishedAtMs: Math.max(startedAtMs, finishedAtMs) - clockOffsetMs,
-    totals,
-  };
+  /** The hub could not classify some tokens, so these totals are a floor. */
+  readonly incomplete: boolean;
 }
 
 const CUSTOM_HEADER_LINE = /^\s*([^:\s]+)\s*:/;
@@ -154,4 +158,15 @@ export function withProxyUsageTagHeader(existing: string | undefined, tag: strin
         CUSTOM_HEADER_LINE.exec(line)?.[1]?.toLowerCase() !== "x-usage-tag",
     );
   return [...kept, `X-Usage-Tag: ${tag}`].join("\n");
+}
+
+/** Whether a provider's inference endpoint is served by the hub at `hubUrl`, path included. */
+export function servedByHub(baseUrl: string, hubUrl: string): boolean {
+  const base = URL.parse(baseUrl);
+  const hub = URL.parse(hubUrl);
+  if (base === null || hub === null || !/^https?:$/.test(hub.protocol)) return false;
+  // Users often paste the hub's web panel URL, which ends in management.html.
+  const hubPath = hub.pathname.replace(/(\/management\.html)?\/*$/i, "/");
+  const basePath = base.pathname.replace(/\/*$/, "/");
+  return base.origin === hub.origin && basePath.startsWith(hubPath);
 }

@@ -145,19 +145,41 @@ export function delegateThreadIds(
   return found;
 }
 
-// Proxy and T3 clocks and request starts drift from a turn's recorded span by a few seconds.
-const PROXY_SPAN_MARGIN_MS = 5_000;
+export interface ThreadProxyUsage {
+  readonly rows: ReadonlyArray<ProxyUsageRow>;
+  /** Hub-metered requests that ended before this time are all in `rows`; null before any import. */
+  readonly importedThroughMs: number | null;
+}
+
+const NO_PROXY_USAGE: ThreadProxyUsage = { rows: [], importedThroughMs: null };
+
+/** When the latest settled hub-metered turn ended, so a read knows how far the import must reach. */
+export function latestHubMeteredTurnEndMs(
+  records: ReadonlyArray<Pick<ThreadUsageRecords, "providerTurns">>,
+): number | null {
+  let latest: number | null = null;
+  for (const turn of records.flatMap((entry) => entry.providerTurns)) {
+    if (turn.turnTokenUsage?.meteredBy !== "hub" || turn.completedAt === null) continue;
+    latest = Math.max(latest ?? 0, DateTime.toEpochMillis(turn.completedAt));
+  }
+  return latest;
+}
+
+function tierSpeed(tier: string | null): UsageSpeed {
+  if (tier === "priority" || tier === "fast") return "fast";
+  return tier === "ultrafast" ? "ultrafast" : "standard";
+}
 
 /**
  * Turns the provider reported usage for. A fork's inherited turns belong to its source's runs.
- * A turn with proxy rows inside its span is counted from those rows instead of its own report;
- * rows outside every turn, such as a background subagent finishing later, add to the total.
+ * A turn whose requests went through a hub (`meteredBy: "hub"`) counts only through the hub's
+ * rows; the thread's rows all count, whenever they ran.
  */
 export function threadUsageTurns(
   group: ThreadUsageGroup,
   records: ThreadUsageRecords,
   nowMs: number,
-  proxyRows: ReadonlyArray<ProxyUsageRow> = [],
+  proxy: ThreadProxyUsage = NO_PROXY_USAGE,
 ): {
   readonly turns: ReadonlyArray<ThreadUsageTurn>;
   /** Groups with usage a provider could not measure, kept apart from rows so it never counts. */
@@ -181,47 +203,41 @@ export function threadUsageTurns(
       turn.startedAt === null ? completedAtMs : DateTime.toEpochMillis(turn.startedAt);
     return [{ turn, attempt, run, driver, startedAtMs, completedAtMs }];
   });
-  const rows = proxyRows
-    .filter((row) => row.threadId === records.thread.id)
-    .toSorted((left, right) => left.startedAtMs - right.startedAtMs);
-  const ordered = spans.toSorted((left, right) => left.startedAtMs - right.startedAtMs);
-  const covered = new Set<(typeof spans)[number]>();
-  // One pass over both in start order; spans that ended before a row cannot hold later rows.
-  let firstOpen = 0;
-  for (const row of rows) {
-    while (
-      firstOpen < ordered.length &&
-      ordered[firstOpen]!.completedAtMs + PROXY_SPAN_MARGIN_MS < row.startedAtMs
+  const hubSpans = spans.filter((span) => span.turn.turnTokenUsage?.meteredBy === "hub");
+  for (const span of hubSpans) {
+    // Its requests may still be on the hub, so what has arrived is a floor.
+    if (
+      span.turn.completedAt === null ||
+      proxy.importedThroughMs === null ||
+      span.completedAtMs > proxy.importedThroughMs
     ) {
-      firstOpen++;
+      incompleteGroups.add(group);
     }
-    let span: (typeof spans)[number] | undefined;
-    for (
-      let index = firstOpen;
-      index < ordered.length &&
-      ordered[index]!.startedAtMs - PROXY_SPAN_MARGIN_MS <= row.startedAtMs;
-      index++
-    ) {
-      const candidate = ordered[index]!;
-      if (
-        candidate.attempt.providerInstanceId !== row.providerInstanceId ||
-        candidate.completedAtMs + PROXY_SPAN_MARGIN_MS < row.startedAtMs
-      ) {
-        continue;
-      }
-      covered.add(candidate);
-      span ??= candidate;
-    }
+  }
+  // Claude's fast mode is a request option the hub does not record, so a main-agent request on
+  // a fast run's own model is priced as the run was.
+  const fastSpans = hubSpans.filter((span) => usageSpeed(span.run.modelSelection) !== "standard");
+  for (const row of proxy.rows) {
+    if (row.threadId !== records.thread.id) continue;
+    const rowGroup = row.delegate ? "delegates" : group;
+    if (row.incomplete) incompleteGroups.add(rowGroup);
+    const run = row.delegate
+      ? undefined
+      : fastSpans.find(
+          (span) =>
+            span.attempt.providerInstanceId === row.providerInstanceId &&
+            (span.turn.model ?? span.run.modelSelection.model) === row.model &&
+            row.startedAtMs >= span.startedAtMs &&
+            row.startedAtMs <= span.completedAtMs,
+        )?.run;
+    const speed = tierSpeed(row.serviceTier);
     turns.push({
-      group: row.agentId === null ? group : "delegates",
+      group: rowGroup,
       threadId: records.thread.id,
       providerInstanceId: row.providerInstanceId,
       driver: row.driver,
       model: row.model,
-      speed:
-        span === undefined || row.agentId !== null
-          ? "standard"
-          : usageSpeed(span.run.modelSelection),
+      speed: speed === "standard" && run !== undefined ? usageSpeed(run.modelSelection) : speed,
       startedAtMs: row.startedAtMs,
       completedAtMs: row.finishedAtMs,
       totals: row.totals,
@@ -231,7 +247,7 @@ export function threadUsageTurns(
     const { turn, attempt, run, driver, startedAtMs, completedAtMs } = span;
     const usage = turn.turnTokenUsage;
     if (usage === undefined || usage.usageStatus === "unavailable" || usage.localCommand) continue;
-    if (covered.has(span)) continue;
+    if (usage.meteredBy === "hub") continue;
     const mainModel =
       usage.models?.length === 1 ? usage.models[0]! : (turn.model ?? run.modelSelection.model);
     const speed = usageSpeed(run.modelSelection);
@@ -348,10 +364,9 @@ export function buildThreadUsage(input: {
   if (turns.length === 0 || starts.length === 0) {
     return { startedAt: null, bucketMs: MINUTE_MS, models: [], series: [], compactedAt: [] };
   }
-  const firstMs = Math.min(...starts);
-  const lastMs = Math.max(
-    ...turns.map((turn) => turn.completedAtMs),
-    ...compactedAt,
+  const firstMs = starts.reduce((min, ms) => Math.min(min, ms), Number.POSITIVE_INFINITY);
+  const lastMs = [...turns.map((turn) => turn.completedAtMs), ...compactedAt].reduce(
+    (max, ms) => Math.max(max, ms),
     input.active ? input.nowMs : firstMs,
   );
   const bucketMs = bucketStep(Math.max(1, lastMs - firstMs));

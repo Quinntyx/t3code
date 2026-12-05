@@ -10,6 +10,7 @@ import * as ProxyUsageLedger from "./ProxyUsageLedger.ts";
 import {
   buildThreadUsage,
   delegateThreadIds,
+  latestHubMeteredTurnEndMs,
   threadRunDurationMs,
   threadRunDurationReadAtMs,
   threadUsageTurns,
@@ -38,9 +39,7 @@ const make = Effect.gen(function* () {
       });
       const family = (yield* decodeFamily).threads;
       const delegates = delegateThreadIds(threadId, family);
-      // A slow hub must not hold the panel; its import keeps running for the next read.
-      yield* proxyUsage.sync.pipe(Effect.timeout("2 seconds"), Effect.ignore);
-      const [[main, mainBeforeReadMs], children, pricing, proxyRows] = yield* Effect.all(
+      const [[main, mainBeforeReadMs], children, pricing] = yield* Effect.all(
         [
           Clock.currentTimeMillis.pipe(
             Effect.flatMap((beforeReadMs) =>
@@ -55,15 +54,17 @@ const make = Effect.gen(function* () {
             concurrency: 4,
           }),
           usage.pricingTables,
-          proxyUsage.rowsForThreads([threadId, ...delegates]),
         ],
         { concurrency: "unbounded" },
       );
+      const hubMeteredUntilMs = latestHubMeteredTurnEndMs([main, ...children]);
+      if (hubMeteredUntilMs !== null) yield* proxyUsage.catchUp(hubMeteredUntilMs);
+      const proxy = yield* proxyUsage.read([threadId, ...delegates]);
       const nowMs = yield* Clock.currentTimeMillis;
       const counted = new Set([threadId, ...delegates]);
       const usages = [
-        threadUsageTurns("main", main, nowMs, proxyRows),
-        ...children.map((records) => threadUsageTurns("delegates", records, nowMs, proxyRows)),
+        threadUsageTurns("main", main, nowMs, proxy),
+        ...children.map((records) => threadUsageTurns("delegates", records, nowMs, proxy)),
       ];
       const result = buildThreadUsage({
         turns: usages.flatMap((usage) => usage.turns),

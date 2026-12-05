@@ -3861,6 +3861,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly offer?: (message: SDKUserMessage) => Effect.Effect<void>;
     readonly promptSuggestions?: boolean;
     readonly routeModelCatalog?: ClaudeAdapterV2.ClaudeAdapterV2Options["routeModelCatalog"];
+    readonly usageTagging?: ClaudeAdapterV2.ClaudeAdapterV2Options["usageTagging"];
   }) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -3927,6 +3928,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         idAllocator,
         ...(options?.onSessionInit ? { onSessionInit: options.onSessionInit } : {}),
         ...(options?.routeModelCatalog ? { routeModelCatalog: options.routeModelCatalog } : {}),
+        ...(options?.usageTagging ? { usageTagging: options.usageTagging } : {}),
         continuationRequests: {
           offer: (request) =>
             Effect.sync(() => {
@@ -5627,6 +5629,65 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ),
           ),
         ),
+    );
+
+    it.effect("adds the usage tag to the user's own custom headers only for a hub endpoint", () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-usage-tag-" });
+        const openedHeaders = (baseUrl: string) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              yield* fileSystem.writeFileString(
+                path.join(home, "settings.json"),
+                JSON.stringify({
+                  env: { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_CUSTOM_HEADERS: "X-Team: core" },
+                }),
+              );
+              const harness = yield* makeWakeHarnessWithOptions({
+                settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: home },
+                usageTagging: {
+                  tagFor: (input) =>
+                    Effect.succeed(
+                      input.baseUrl === "http://hub.test:8317"
+                        ? `t3:1:env:${input.threadId}`
+                        : null,
+                    ),
+                },
+              });
+              yield* harness.runtime.startTurn(
+                makeClaudeTestTurnInput({
+                  threadId: harness.threadId,
+                  providerThread: harness.providerThread,
+                  now: yield* DateTime.now,
+                  attemptId: RunAttemptId.make("attempt-usage-tag"),
+                  text: "Run git status.",
+                  attachments: [],
+                  runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+                }),
+              );
+              const settings = harness.getOpenedOptions()?.settings;
+              return {
+                threadId: harness.threadId,
+                headers:
+                  typeof settings === "object" ? settings.env?.ANTHROPIC_CUSTOM_HEADERS : undefined,
+              };
+            }),
+          );
+        const tagged = yield* openedHeaders("http://hub.test:8317");
+        assert.equal(tagged.headers, `X-Team: core\nX-Usage-Tag: t3:1:env:${tagged.threadId}`);
+        assert.isUndefined((yield* openedHeaders("https://api.anthropic.com")).headers);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
     );
 
     it.effect("pins tool search on when the user's Claude settings choose auto", () =>

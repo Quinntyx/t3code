@@ -84,6 +84,9 @@ const TurnTokenUsageCommonFields = {
   subagentUsage: Schema.optional(Schema.Array(TurnModelTokenUsage)),
   // The ledger could not measure all usage beyond the main agent; any counts above are a floor.
   otherUsageStatus: Schema.optional(Schema.Literal("partial")),
+  // Every request went through a CLIProxyAPI hub tagged with this thread, so the hub's request
+  // ledger is the count of record and the counts above are only the provider's own report.
+  meteredBy: Schema.optional(Schema.Literal("hub")),
 };
 export const TurnTokenUsage = Schema.Union([
   Schema.Struct({

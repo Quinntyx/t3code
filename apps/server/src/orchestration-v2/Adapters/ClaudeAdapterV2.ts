@@ -142,6 +142,7 @@ import {
   type RunId,
   type ThreadId,
   type TurnModelTokenUsage,
+  type TurnTokenUsage,
   resolveIdleCompaction,
   isDelegatedAppThread,
 } from "@t3tools/contracts";
@@ -2332,6 +2333,15 @@ function claudeLiveSelectionFlagSettings(
     fastMode: selection.settings.fastMode ?? null,
     ultracode: selection.settings.ultracode ?? null,
   };
+}
+
+function withUsageMetering<Usage extends TurnTokenUsage | undefined>(
+  context: { readonly usageTagged: boolean },
+  usage: Usage,
+): Usage {
+  return usage === undefined || !context.usageTagged
+    ? usage
+    : ({ ...usage, meteredBy: "hub" } as Usage);
 }
 
 // A delegated child is its own SDK session, so Claude Code gives it the main-conversation cache
@@ -5404,6 +5414,8 @@ interface ActiveClaudeTurnContext {
   usageArrival: number | undefined;
   // The attached process's ledger names, which live in that process's context.
   readonly ledgerModelNames: ReadonlyMap<string, string>;
+  // The attached process sends this thread's usage tag to a CLIProxyAPI hub.
+  readonly usageTagged: boolean;
   readonly rootModels: Set<string>;
   // The open segment's root and subagent messages' usage by id.
   readonly mainMessages: Map<string, TurnModelTokenUsage>;
@@ -5507,6 +5519,7 @@ interface ClaudeLiveQueryContext {
   unsealedResults: Array<SDKMessage>;
   // The model this process's ledger names each raw model id.
   readonly ledgerModelNames: Map<string, string>;
+  readonly usageTagged: boolean;
   // Messages a window of this process already settled; background subagents can replay them.
   readonly sealedMessageIds: Set<string>;
   // Per process, not per session: a relative temp dir follows the cwd this CLI
@@ -6745,14 +6758,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           context.subagentsByTaskId.size > 0 || context.subagentsByToolUseId.size > 0;
 
         const liveTurnTokenUsage = (context: ActiveClaudeTurnContext) =>
-          liveClaudeTurnTokenUsage({
-            sealedSegments: context.sealedSegments,
-            mainMessages: context.mainMessages,
-            subagentMessages: context.subagentMessages,
-            hasSubagents: turnHasSubagents(context),
-            ledgerModelNames: context.ledgerModelNames,
-            rootModels: context.rootModels,
-          });
+          withUsageMetering(
+            context,
+            liveClaudeTurnTokenUsage({
+              sealedSegments: context.sealedSegments,
+              mainMessages: context.mainMessages,
+              subagentMessages: context.subagentMessages,
+              hasSubagents: turnHasSubagents(context),
+              ledgerModelNames: context.ledgerModelNames,
+              rootModels: context.rootModels,
+            }),
+          );
 
         const recordTurnMessageUsage = (
           context: ActiveClaudeTurnContext,
@@ -10243,14 +10259,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     status: input.status,
                     completedAt: input.completedAt,
                   }),
-                  turnTokenUsage: claudeTurnTokenUsage(
-                    [...input.context.sealedSegments, lastSegment],
-                    {
+                  turnTokenUsage: withUsageMetering(
+                    input.context,
+                    claudeTurnTokenUsage([...input.context.sealedSegments, lastSegment], {
                       hasSubagents: turnHasSubagents(input.context),
                       status: input.status,
                       rootModels: input.context.rootModels,
                       ledgerModelNames: input.context.ledgerModelNames,
-                    },
+                    }),
                   ),
                 },
               }),
@@ -13913,6 +13929,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             resultsArrived: 0,
             unsealedResults: [],
             ledgerModelNames: new Map(),
+            usageTagged: customHeaders !== undefined,
             sealedMessageIds: new Set(),
             taskOutputRoot: claudeTaskOutputRoot(
               adapterOptions.environment,
@@ -14243,6 +14260,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               turnUsageDirty: false,
               usageArrival: undefined,
               ledgerModelNames: querySession.ledgerModelNames,
+              usageTagged: querySession.usageTagged,
               rootModels: new Set(),
               mainMessages: new Map(),
               subagentMessages: new Map(),

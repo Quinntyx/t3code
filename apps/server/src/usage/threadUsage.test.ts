@@ -145,17 +145,19 @@ describe("thread usage", () => {
     ]);
   });
 
-  it("counts a turn from its proxy rows instead of its own report, never both", () => {
+  it("counts a hub-metered turn only from the hub's rows and flags what has not arrived", () => {
+    const hub = (turnUsage: TurnTokenUsage): TurnTokenUsage => ({ ...turnUsage, meteredBy: "hub" });
     const row = (
       minutes: number,
       input: number,
-      options: { agentId?: string; instance?: ProviderInstanceId; thread?: string } = {},
+      options: { delegate?: boolean; model?: string; incomplete?: boolean; thread?: string } = {},
     ): ProxyUsageRow => ({
       threadId: ThreadId.make(options.thread ?? "main"),
       driver: ProviderDriverKind.make("claudeAgent"),
-      providerInstanceId: options.instance ?? claude,
-      model: "claude-opus-5-5",
-      agentId: options.agentId ?? null,
+      providerInstanceId: claude,
+      model: options.model ?? "claude-opus-5-5",
+      delegate: options.delegate ?? false,
+      serviceTier: null,
       startedAtMs: T0 + minutes * MINUTE,
       finishedAtMs: T0 + minutes * MINUTE + 1_000,
       totals: {
@@ -165,34 +167,59 @@ describe("thread usage", () => {
         outputTokens: 0,
         reasoningTokens: 0,
       },
+      incomplete: options.incomplete ?? false,
     });
-    const { turns } = threadUsageTurns(
-      "main",
-      records("main", claude, "claude-opus-5-5", [
-        { from: 0, to: 2, usage: usage(1_000, 0) },
-        { from: 3, to: 4, usage: usage(2_000, 0) },
-        { from: 5, to: 6, usage: usage(3_000, 0) },
-      ]),
-      T0 + 10 * MINUTE,
-      [
-        row(0.5, 10),
-        row(1, 20, { agentId: "native-subagent" }),
-        row(5.5, 30, { instance: codex }),
-        row(9, 40),
-        row(1, 50, { thread: "other" }),
-      ],
-    );
-    expect(
-      turns.map((turn) => [turn.group, turn.providerInstanceId, turn.totals.uncachedInputTokens]),
-    ).toEqual([
-      ["main", claude, 10],
-      ["delegates", claude, 20],
-      ["main", codex, 30],
-      // Outside every turn, such as a background subagent finishing later.
-      ["main", claude, 40],
-      ["main", claude, 2_000],
-      ["main", claude, 3_000],
+    const base = records("main", claude, "claude-opus-5-5", [
+      // Ran before its process was tagged, so only its own report counts.
+      { from: 0, to: 2, usage: usage(1_000, 0) },
+      { from: 3, to: 4, usage: hub(usage(2_000, 0)) },
+      { from: 5, to: 6, usage: hub(usage(3_000, 0)) },
     ]);
+    const threadRecords: ThreadUsageRecords = {
+      ...base,
+      runs: base.runs.map((run, index) =>
+        index === 1
+          ? {
+              ...run,
+              modelSelection: { ...run.modelSelection, options: [{ id: "fastMode", value: true }] },
+            }
+          : run,
+      ),
+    };
+    const rows = [
+      row(3.5, 10),
+      row(3.5, 20, { delegate: true }),
+      row(3.6, 30, { model: "claude-haiku-5-5" }),
+      // Outside every turn, such as a background subagent finishing later.
+      row(9, 40),
+      row(1, 50, { thread: "other" }),
+    ];
+    const settled = threadUsageTurns("main", threadRecords, T0 + 10 * MINUTE, {
+      rows,
+      importedThroughMs: T0 + 10 * MINUTE,
+    });
+    expect(
+      settled.turns.map((turn) => [turn.group, turn.speed, turn.totals.uncachedInputTokens]),
+    ).toEqual([
+      ["main", "fast", 10],
+      ["delegates", "standard", 20],
+      ["main", "standard", 30],
+      ["main", "standard", 40],
+      ["main", "standard", 1_000],
+    ]);
+    expect(settled.incompleteGroups).toEqual([]);
+    expect(
+      threadUsageTurns("main", threadRecords, T0 + 10 * MINUTE, {
+        rows,
+        importedThroughMs: T0 + 5.5 * MINUTE,
+      }).incompleteGroups,
+    ).toEqual(["main"]);
+    expect(
+      threadUsageTurns("main", threadRecords, T0 + 10 * MINUTE, {
+        rows: [row(3.5, 10, { delegate: true, incomplete: true })],
+        importedThroughMs: T0 + 10 * MINUTE,
+      }).incompleteGroups,
+    ).toEqual(["delegates"]);
   });
 
   it("uses a reported model rather than pricing an automatic selection literally", () => {
