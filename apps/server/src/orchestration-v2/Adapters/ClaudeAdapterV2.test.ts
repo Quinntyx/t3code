@@ -117,6 +117,7 @@ import { AGENT_FEEDBACK_INSTRUCTIONS } from "@t3tools/provider-core/server/runti
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import type { ProxyUsageObservation } from "../../usage/proxyUsage.ts";
 import * as ClaudeAdapterV2 from "./ClaudeAdapterV2.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
@@ -5654,6 +5655,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                         ? { tag: `t3:1:env:${input.threadId}`, sourceId: "hub" }
                         : null,
                     ),
+                  observe: () => {},
                 },
               });
               yield* harness.runtime.startTurn(
@@ -11010,12 +11012,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
-  it.effect("marks every usage report of a tagged process with the hub that meters it", () =>
+  it.effect("reports each response of a tagged process once, against its turn", () =>
     Effect.gen(function* () {
+      const observed: Array<ProxyUsageObservation> = [];
       const harness = yield* makeWakeHarnessWithOptions({
         environment: { ANTHROPIC_BASE_URL: "http://hub.test:8317" },
         usageTagging: {
           tagFor: (input) => Effect.succeed({ tag: `t3:1:env:${input.threadId}`, sourceId: "hub" }),
+          observe: (observation) => {
+            observed.push(observation);
+          },
         },
       });
       yield* harness.runtime.startTurn(
@@ -11040,14 +11046,17 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* Queue.offer(harness.sdkMessages, frame);
       }
       assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
-      const reports = harness.events.flatMap((event) =>
-        event.type === "provider_turn.updated" && event.providerTurn.turnTokenUsage !== undefined
-          ? [[event.providerTurn.status, event.providerTurn.turnTokenUsage.meteredByHub]]
-          : [],
+      const turnIds = harness.events.flatMap((event) =>
+        event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
       );
-      assert.isTrue(reports.some(([status]) => status === "running"));
-      assert.isTrue(reports.some(([status]) => status === "completed"));
-      assert.deepEqual(new Set(reports.map(([, hub]) => hub)), new Set(["hub"]));
+      assert.deepEqual(observed, [
+        {
+          responseId: "msg_hub",
+          threadId: harness.threadId,
+          providerTurnId: turnIds[0]!,
+          sourceId: "hub",
+        },
+      ]);
     }).pipe(
       Effect.provide(
         Layer.mergeAll(

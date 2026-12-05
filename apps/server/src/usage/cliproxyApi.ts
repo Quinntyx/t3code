@@ -988,6 +988,8 @@ export const makeCliproxyApi = Effect.gen(function* () {
     );
   });
 
+  // The deadline covers the body too: a hub that stalls after its headers must not hold the
+  // import open.
   const readUsageRequests = Effect.fn("CliproxyApi.readUsageRequests")(function* (
     hub: CliproxyHub,
     query: { readonly after: number; readonly limit: number; readonly tagPrefix: string },
@@ -998,13 +1000,11 @@ export const makeCliproxyApi = Effect.gen(function* () {
       tag_prefix: query.tagPrefix,
     });
     const url = yield* managementUrl(hub, `${PROXY_USAGE_REQUESTS_PATH}?${params}`);
-    const response = yield* client
-      .execute(
-        HttpClientRequest.get(url).pipe(
-          HttpClientRequest.setHeader("Authorization", `Bearer ${hub.managementKey}`),
-        ),
-      )
-      .pipe(Effect.timeout("15 seconds"));
+    const response = yield* client.execute(
+      HttpClientRequest.get(url).pipe(
+        HttpClientRequest.setHeader("Authorization", `Bearer ${hub.managementKey}`),
+      ),
+    );
     // A hub without the route, or with its ledger off, holds no tagged requests. Any other 503
     // is an outage.
     if (response.status === 404) return "disabled" as const;
@@ -1014,7 +1014,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
     }
     const ok = yield* HttpClientResponse.filterStatusOk(response);
     return yield* decodeProxyUsageRequestsPage(yield* ok.json);
-  });
+  }, Effect.timeout("15 seconds"));
 
   return {
     readAccounts,

@@ -3,6 +3,7 @@ import {
   ProviderInstanceId,
   ThreadId,
   type EnvironmentId,
+  type ProviderTurnId,
   type UsageTokenTotals,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -142,20 +143,38 @@ export function proxyUsageRecord(
   };
 }
 
-/** A thread's requests to one model in one minute, summed, as the usage panel reads them. */
+/** One stored request, as the usage panel reads it. */
 export interface ProxyUsageRow {
   readonly threadId: ThreadId;
   readonly driver: ProviderDriverKind;
   readonly providerInstanceId: ProviderInstanceId;
+  /** The turn the Claude adapter saw this response in; null for calls it never sees. */
+  readonly providerTurnId: ProviderTurnId | null;
   readonly model: string;
   /** Claude Code's native subagents; the main loop and its helper calls are not delegates. */
   readonly delegate: boolean;
-  readonly serviceTier: string | null;
   readonly startedAtMs: number;
   readonly finishedAtMs: number;
   readonly totals: UsageTokenTotals;
   /** The hub could not classify some tokens, so these totals are a floor. */
   readonly incomplete: boolean;
+}
+
+/** A response the Claude adapter saw in a turn of a tagged process. */
+export interface ProxyUsageObservation {
+  readonly responseId: string;
+  readonly threadId: ThreadId;
+  readonly providerTurnId: ProviderTurnId;
+  /** The usage limit source whose hub the process was tagged for. */
+  readonly sourceId: string;
+}
+
+/** How many of a turn's responses have a hub row yet. */
+export interface ProxyUsageTurnCoverage {
+  readonly providerTurnId: ProviderTurnId;
+  readonly sourceId: string;
+  readonly observed: number;
+  readonly matched: number;
 }
 
 const CUSTOM_HEADER_LINE = /^\s*([^:\s]+)\s*:/;
@@ -175,13 +194,15 @@ export function withProxyUsageTagHeader(existing: string | undefined, tag: strin
   return [...kept, `X-Usage-Tag: ${tag}`].join("\n");
 }
 
-/** Whether a provider's inference endpoint is served by the hub at `hubUrl`, path included. */
+/**
+ * Whether a provider's inference endpoint is the hub's own address. Only an exact match counts: a
+ * gateway can serve the hub and another backend under different paths of one origin.
+ */
 export function servedByHub(baseUrl: string, hubUrl: string): boolean {
   const base = URL.parse(baseUrl);
   const hub = URL.parse(hubUrl);
   if (base === null || hub === null || !/^https?:$/.test(hub.protocol)) return false;
   // Users often paste the hub's web panel URL, which ends in management.html.
-  const hubPath = hub.pathname.replace(/(\/management\.html)?\/*$/i, "/");
-  const basePath = base.pathname.replace(/\/*$/, "/");
-  return base.origin === hub.origin && basePath.startsWith(hubPath);
+  const hubPath = hub.pathname.replace(/(\/management\.html)?\/*$/i, "");
+  return base.origin === hub.origin && base.pathname.replace(/\/*$/, "") === hubPath;
 }

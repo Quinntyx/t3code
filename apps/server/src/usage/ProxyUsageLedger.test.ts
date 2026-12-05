@@ -4,6 +4,7 @@ import {
   EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderTurnId,
   ThreadId,
   UsageLimitSourceId,
 } from "@t3tools/contracts";
@@ -97,7 +98,10 @@ describe("proxy usage wire contract", () => {
 
   it("matches an endpoint to a hub by origin and path", () => {
     expect(servedByHub("http://hub.test:8317", "http://hub.test:8317/management.html")).toBe(true);
-    expect(servedByHub("https://gw.test/cliproxy/v1", "https://gw.test/cliproxy/")).toBe(true);
+    expect(servedByHub("https://gw.test/cliproxy/", "https://gw.test/cliproxy")).toBe(true);
+    // Another backend under the hub's path is not the hub.
+    expect(servedByHub("https://gw.test/cliproxy/v1", "https://gw.test/cliproxy/")).toBe(false);
+    expect(servedByHub("https://gw.test/anthropic", "https://gw.test/")).toBe(false);
     expect(servedByHub("https://gw.test/litellm", "https://gw.test/cliproxy")).toBe(false);
     expect(servedByHub("http://other.test:8317", "http://hub.test:8317")).toBe(false);
   });
@@ -182,7 +186,7 @@ describe("ProxyUsageLedger", () => {
       yield* ledger.sync;
       const first = yield* ledger.read([thread]);
       expect(totalsByGroup(first.rows)).toEqual({ main: 10, delegates: 30 });
-      expect(first.hubs.get("hub-0")).toMatchObject({ answering: true, drainedAtMs: 0, gaps: [] });
+      expect(first.hubs.get("hub-0")).toEqual({ answering: true, drainedAtMs: 0 });
       expect(queries.every((query) => query.get("tag_prefix") === "t3:1:env-1:")).toBe(true);
 
       // A later import resumes from the cursor instead of reading everything again.
@@ -200,26 +204,47 @@ describe("ProxyUsageLedger", () => {
     }).pipe(Effect.provide(layer));
   });
 
-  it.effect("records rows the hub dropped and refuses a page that does not advance", () => {
-    let page: unknown = { requests: [request(1, 10)], next_cursor: 1, has_more: false };
+  it.effect("joins rows to the turns that saw their responses and counts what is missing", () => {
+    const answered = (seq: number, responseId: string | null, input: number) => ({
+      ...request(seq, input),
+      response_id: responseId,
+    });
+    let page: unknown = {
+      // A helper call no turn saw, and one of the turn's two responses.
+      requests: [answered(1, "msg_1", 10), answered(2, null, 5)],
+      next_cursor: 2,
+      has_more: false,
+    };
     const { layer } = harness(() =>
       Response.json({ ...contractPage, oldest_seq: 1, ...(page as object) }),
     );
+    const turn = ProviderTurnId.make("turn-1");
     return Effect.gen(function* () {
       const ledger = yield* ProxyUsageLedger.ProxyUsageLedger;
+      for (const responseId of ["msg_1", "msg_2", "msg_1"]) {
+        ledger.observe({ responseId, threadId: thread, providerTurnId: turn, sourceId: "hub-0" });
+      }
       yield* ledger.sync;
-      yield* TestClock.adjust("10 minutes");
-      // The hub pruned everything after seq 1 before T3 read it again.
-      page = { requests: [request(9, 90)], oldest_seq: 9, next_cursor: 9, has_more: false };
-      yield* ledger.sync;
-      expect((yield* ledger.read([thread])).hubs.get("hub-0")?.gaps).toEqual([
-        { fromMs: 0, toMs: 600_000 },
+      const first = yield* ledger.read([thread]);
+      expect(first.coverage).toEqual([
+        { providerTurnId: turn, sourceId: "hub-0", observed: 2, matched: 1 },
       ]);
-      page = { requests: [request(5, 50)], oldest_seq: 1, next_cursor: 5, has_more: false };
+      expect(
+        first.rows
+          .map((row) => [row.providerTurnId, row.totals.uncachedInputTokens])
+          .toSorted(([, a], [, b]) => Number(a) - Number(b)),
+      ).toEqual([
+        [null, 5],
+        [turn, 10],
+      ]);
+
+      // A page that does not move past the cursor is refused without storing anything.
+      page = { requests: [answered(2, "msg_2", 20)], next_cursor: 2, has_more: false };
       yield* ledger.sync;
-      const after = yield* ledger.read([thread]);
-      expect(totalsByGroup(after.rows)).toEqual({ main: 100, delegates: 0 });
-      expect(after.hubs.get("hub-0")?.answering).toBe(false);
+      expect((yield* ledger.read([thread])).coverage[0]?.matched).toBe(1);
+      page = { requests: [answered(3, "msg_2", 20)], next_cursor: 3, has_more: false };
+      yield* ledger.sync;
+      expect((yield* ledger.read([thread])).coverage[0]?.matched).toBe(2);
     }).pipe(Effect.provide(layer));
   });
 

@@ -49,12 +49,22 @@ export default Effect.gen(function* () {
       PRIMARY KEY (source_id, url)
     )
   `;
-  // T3 time spans in which a hub dropped rows before T3 imported them.
   yield* sql`
-    CREATE TABLE IF NOT EXISTS proxy_usage_gaps (
-      source_id TEXT NOT NULL,
-      from_ms INTEGER NOT NULL,
-      to_ms INTEGER NOT NULL
+    CREATE INDEX IF NOT EXISTS proxy_usage_requests_response_idx
+    ON proxy_usage_requests(response_id)
+  `;
+  // The responses the Claude adapter saw in each turn of a tagged process, so a hub row joins its
+  // turn by response id and a turn is complete once every response it saw has a row.
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS proxy_usage_responses (
+      response_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      provider_turn_id TEXT NOT NULL,
+      source_id TEXT NOT NULL
     )
+  `;
+  yield* sql`
+    CREATE INDEX IF NOT EXISTS proxy_usage_responses_thread_idx
+    ON proxy_usage_responses(thread_id)
   `;
 });

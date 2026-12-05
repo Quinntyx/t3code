@@ -3,6 +3,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
+  ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
@@ -78,6 +79,7 @@ function records(
       { id: providerThreadId, driver: ProviderDriverKind.make(String(instanceId)) },
     ],
     providerTurns: turns.map((turn, index) => ({
+      id: ProviderTurnId.make(`${threadId}:turn:${index}`),
       providerThreadId,
       runAttemptId: RunAttemptId.make(`${threadId}:attempt:${index}`),
       startedAt: at(turn.from),
@@ -146,22 +148,19 @@ describe("thread usage", () => {
     ]);
   });
 
-  it("counts a hub-metered turn only from its hub's rows and flags what has not arrived", () => {
-    const hub = (turnUsage: TurnTokenUsage): TurnTokenUsage => ({
-      ...turnUsage,
-      meteredByHub: "hub",
-    });
+  it("counts a turn from its hub rows once every response it saw has one, its own report until then", () => {
+    const turnId = (index: number) => ProviderTurnId.make(`main:turn:${index}`);
     const row = (
       minutes: number,
       input: number,
-      options: { delegate?: boolean; model?: string; incomplete?: boolean; thread?: string } = {},
+      options: { turn?: number; delegate?: boolean; incomplete?: boolean; thread?: string } = {},
     ): ProxyUsageRow => ({
       threadId: ThreadId.make(options.thread ?? "main"),
       driver: ProviderDriverKind.make("claudeAgent"),
       providerInstanceId: claude,
-      model: options.model ?? "claude-opus-5-5",
+      providerTurnId: options.turn === undefined ? null : turnId(options.turn),
+      model: "claude-opus-5-5",
       delegate: options.delegate ?? false,
-      serviceTier: null,
       startedAtMs: T0 + minutes * MINUTE,
       finishedAtMs: T0 + minutes * MINUTE + 1_000,
       totals: {
@@ -174,10 +173,26 @@ describe("thread usage", () => {
       incomplete: options.incomplete ?? false,
     });
     const base = records("main", claude, "claude-opus-5-5", [
-      // Ran before its process was tagged, so only its own report counts.
+      // Ran untagged, so only its own report exists.
       { from: 0, to: 2, usage: usage(1_000, 0) },
-      { from: 3, to: 4, usage: hub(usage(2_000, 0)) },
-      { from: 5, to: 6, usage: hub(usage(3_000, 0)) },
+      { from: 3, to: 4, usage: usage(2_000, 0) },
+      {
+        from: 5,
+        to: 6,
+        // The hub rows of calls no turn saw already carry its subagents.
+        usage: {
+          ...usage(3_000, 0),
+          subagentUsage: [
+            {
+              model: "claude-opus-5-5",
+              inputTokens: 500,
+              cachedInputTokens: 0,
+              cacheCreationTokens: 0,
+              outputTokens: 0,
+            },
+          ],
+        },
+      },
     ]);
     const threadRecords: ThreadUsageRecords = {
       ...base,
@@ -191,49 +206,62 @@ describe("thread usage", () => {
       ),
     };
     const rows = [
-      // The upstream answered with a dated id for the fast run's model.
-      row(3.5, 10, { model: "claude-opus-5-5-20261101" }),
-      row(3.5, 20, { delegate: true }),
-      row(3.6, 30, { model: "claude-haiku-5-5" }),
-      // Outside every turn, such as a background subagent finishing later.
+      row(3.5, 10, { turn: 1 }),
+      row(3.5, 20, { turn: 1, delegate: true }),
+      row(5.5, 30, { turn: 2 }),
+      // Calls no turn saw: a helper call, and a background subagent finishing later.
+      row(3.6, 7),
       row(9, 40),
       row(1, 50, { thread: "other" }),
     ];
-    const read = (hubImport?: Partial<ProxyUsageHubImport>) =>
+    const coverage = (secondTurnMatched: number) => [
+      { providerTurnId: turnId(1), sourceId: "hub", observed: 2, matched: 2 },
+      { providerTurnId: turnId(2), sourceId: "hub", observed: 2, matched: secondTurnMatched },
+    ];
+    const read = (hub: Partial<ProxyUsageHubImport> | null, secondTurnMatched = 1) =>
       threadUsageTurns("main", threadRecords, T0 + 10 * MINUTE, {
         rows,
+        coverage: coverage(secondTurnMatched),
         hubs:
-          hubImport === undefined
+          hub === null
             ? new Map()
-            : new Map([["hub", { answering: true, drainedAtMs: null, gaps: [], ...hubImport }]]),
+            : new Map([["hub", { answering: true, drainedAtMs: null, ...hub }]]),
       });
-    const settled = read({ drainedAtMs: T0 + 10 * MINUTE });
-    expect(
-      settled.turns.map((turn) => [turn.group, turn.speed, turn.totals.uncachedInputTokens]),
-    ).toEqual([
+    const summary = (result: ReturnType<typeof threadUsageTurns>) =>
+      result.turns.map((turn) => [turn.group, turn.speed, turn.totals.uncachedInputTokens]);
+
+    // The last import began before the third turn's rows could all have been written.
+    const waiting = read({ drainedAtMs: T0 + 5.5 * MINUTE });
+    expect(summary(waiting)).toEqual([
+      ["main", "fast", 10],
+      ["delegates", "standard", 20],
+      ["main", "standard", 7],
+      ["main", "standard", 40],
+      ["main", "standard", 1_000],
+      ["main", "standard", 3_000],
+    ]);
+    expect([waiting.incompleteGroups, waiting.pendingSinceMs]).toEqual([["main"], T0 + 6 * MINUTE]);
+    // Still missing after an import that saw everything: lost, so a floor with nothing to wait for.
+    const lost = read({ drainedAtMs: T0 + 10 * MINUTE });
+    expect([lost.incompleteGroups, lost.pendingSinceMs]).toEqual([["main"], null]);
+    expect(read({ answering: false }).pendingSinceMs).toBeNull();
+    expect(read(null).pendingSinceMs).toBeNull();
+
+    const complete = read({ drainedAtMs: T0 + 10 * MINUTE }, 2);
+    expect(summary(complete)).toEqual([
       ["main", "fast", 10],
       ["delegates", "standard", 20],
       ["main", "standard", 30],
+      ["main", "standard", 7],
       ["main", "standard", 40],
       ["main", "standard", 1_000],
     ]);
-    expect([settled.incompleteGroups, settled.pendingSinceMs]).toEqual([[], null]);
-    // The last import began before the second turn's rows could have been written.
-    const behind = read({ drainedAtMs: T0 + 5.5 * MINUTE });
-    expect([behind.incompleteGroups, behind.pendingSinceMs]).toEqual([["main"], T0 + 6 * MINUTE]);
-    // An unreachable hub leaves a floor but nothing to wait for.
-    expect(read({ answering: false }).pendingSinceMs).toBeNull();
-    // Rows the hub dropped stay missing, so that turn stays a floor without a pending import.
-    const lost = read({
-      drainedAtMs: T0 + 10 * MINUTE,
-      gaps: [{ fromMs: T0 + 3.2 * MINUTE, toMs: T0 + 3.4 * MINUTE }],
-    });
-    expect([lost.incompleteGroups, lost.pendingSinceMs]).toEqual([["main"], null]);
-    // A removed hub's imported rows are final.
-    expect(read().incompleteGroups).toEqual([]);
+    expect([complete.incompleteGroups, complete.pendingSinceMs]).toEqual([[], null]);
+
     expect(
       threadUsageTurns("main", threadRecords, T0 + 10 * MINUTE, {
-        rows: [row(3.5, 10, { delegate: true, incomplete: true })],
+        rows: [row(9, 10, { delegate: true, incomplete: true })],
+        coverage: [],
         hubs: new Map(),
       }).incompleteGroups,
     ).toEqual(["delegates"]);

@@ -11,6 +11,7 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
@@ -27,7 +28,9 @@ import {
   proxyUsageTagPrefix,
   proxyUsageTokenCount,
   servedByHub,
+  type ProxyUsageObservation,
   type ProxyUsageRow,
+  type ProxyUsageTurnCoverage,
 } from "./proxyUsage.ts";
 import { readSourceManagementKey } from "./UsageLimitSources.ts";
 
@@ -68,8 +71,10 @@ export interface ProxyUsageTag {
 }
 
 export interface ProxyUsageTaggingService {
-  /** Null unless the endpoint is a hub whose request ledger answers. */
+  /** Null unless the endpoint is the address of a hub whose request ledger answers. */
   readonly tagFor: (input: ProxyUsageTagInput) => Effect.Effect<ProxyUsageTag | null>;
+  /** Records a response a tagged process received; returns at once and never fails. */
+  readonly observe: (observation: ProxyUsageObservation) => void;
 }
 
 /** What T3 knows about one enabled hub that keeps a request ledger. */
@@ -78,8 +83,6 @@ export interface ProxyUsageHubImport {
   readonly answering: boolean;
   /** T3 time at which the last import that reached the end of the hub's ledger began. */
   readonly drainedAtMs: number | null;
-  /** T3 time spans whose rows the hub dropped before T3 imported them. */
-  readonly gaps: ReadonlyArray<ProxyUsageRequests.ProxyUsageGap>;
 }
 
 /**
@@ -96,6 +99,7 @@ export class ProxyUsageLedger extends Context.Service<
     readonly read: (threadIds: ReadonlyArray<ThreadId>) => Effect.Effect<
       {
         readonly rows: ReadonlyArray<ProxyUsageRow>;
+        readonly coverage: ReadonlyArray<ProxyUsageTurnCoverage>;
         /** By source id. A hub missing here was removed, disabled or has its ledger off. */
         readonly hubs: ReadonlyMap<string, ProxyUsageHubImport>;
       },
@@ -166,11 +170,8 @@ export const make = Effect.gen(function* () {
       }
       const id = response.ledger_id;
       ledgerId = id;
-      const gap =
-        after > 0 && after + 1 < response.oldest_seq
-          ? { fromMs: stored?.drainedAtMs ?? 0, toMs: startedAtMs }
-          : undefined;
-      if (gap !== undefined) {
+      // The lost rows' turns stay short of rows, so they fall back to Claude's own figures.
+      if (after > 0 && after + 1 < response.oldest_seq) {
         yield* Effect.logWarning("proxy usage rows expired on the hub before T3 imported them", {
           hub: hub.config.url,
           after,
@@ -196,23 +197,37 @@ export const make = Effect.gen(function* () {
         cursor: response.next_cursor,
         records,
         ...(response.has_more ? {} : { drainedAtMs: startedAtMs }),
-        ...(gap === undefined ? {} : { gap }),
       });
       after = response.next_cursor;
       if (!response.has_more) return;
     }
   });
 
+  // Responses arrive while a turn streams and are written in one batch by the next read or import.
+  const observations = yield* Queue.unbounded<ProxyUsageObservation>();
+  const flushObservations = Queue.clear(observations).pipe(
+    Effect.flatMap((batch) => (batch.length === 0 ? Effect.void : repository.observe(batch))),
+  );
+
   const runImport = Effect.gen(function* () {
+    yield* flushObservations.pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("proxy usage responses not recorded", { cause }),
+      ),
+    );
     const tagPrefix = proxyUsageTagPrefix(yield* environment.getEnvironmentId);
     yield* Effect.forEach(
       yield* enabledHubs,
       (hub) =>
         importHub(hub, tagPrefix).pipe(
           Effect.catchCause((cause) =>
-            record(hub, "unreachable").pipe(
-              Effect.andThen(Effect.logDebug("proxy usage import failed", { cause })),
-            ),
+            Effect.gen(function* () {
+              const before = (yield* Ref.get(health)).get(healthKey(hub))?.state;
+              yield* record(hub, "unreachable");
+              // A wrong key or a broken hub should be visible once, not on every retry.
+              const log = before === "unreachable" ? Effect.logDebug : Effect.logWarning;
+              yield* log("proxy usage import failed", { hub: hub.config.url, cause });
+            }),
           ),
         ),
       { concurrency: 4, discard: true },
@@ -259,20 +274,32 @@ export const make = Effect.gen(function* () {
   });
 
   const read = Effect.fn("ProxyUsageLedger.read")(function* (threadIds: ReadonlyArray<ThreadId>) {
+    yield* flushObservations;
+    const nowMs = yield* Clock.currentTimeMillis;
     const current = yield* Ref.get(health);
     const hubs = new Map<string, ProxyUsageHubImport>();
     for (const hub of yield* enabledHubs) {
-      const state = current.get(healthKey(hub))?.state;
-      if (state === "disabled") continue;
+      const entry = current.get(healthKey(hub));
+      if (entry?.state === "disabled") continue;
       const stored = yield* repository.importState({ sourceId: hub.sourceId, url: hub.config.url });
       hubs.set(hub.sourceId, {
-        answering: state !== "unreachable",
+        // Before the first answer the startup import is on its way; a stuck import goes stale.
+        answering:
+          entry === undefined ||
+          (entry.state === "answering" && nowMs - entry.checkedAtMs < FRESH_FOR_MS.answering),
         drainedAtMs: stored?.drainedAtMs ?? null,
-        gaps: yield* repository.gaps(hub.sourceId),
       });
     }
-    return { rows: yield* repository.rowsForThreads(threadIds), hubs };
+    return {
+      rows: yield* repository.rowsForThreads(threadIds),
+      coverage: yield* repository.coverageForThreads(threadIds),
+      hubs,
+    };
   });
+
+  const observe = (observation: ProxyUsageObservation) => {
+    Queue.offerUnsafe(observations, observation);
+  };
 
   const tagFor = Effect.fn("ProxyUsageLedger.tagFor")(function* (input: ProxyUsageTagInput) {
     const { baseUrl } = input;
@@ -317,7 +344,7 @@ export const make = Effect.gen(function* () {
   );
   yield* sync.pipe(Effect.forkScoped);
 
-  return ProxyUsageLedger.of({ sync, importAfter, read, tagFor });
+  return ProxyUsageLedger.of({ sync, importAfter, read, tagFor, observe });
 });
 
 export const layer = Layer.effect(ProxyUsageLedger, make).pipe(
@@ -329,7 +356,7 @@ export const layer = Layer.effect(ProxyUsageLedger, make).pipe(
 export class ProxyUsageTagging extends Context.Reference<ProxyUsageTaggingService>(
   "t3/usage/ProxyUsageTagging",
   {
-    defaultValue: () => ({ tagFor: () => Effect.succeed(null) }),
+    defaultValue: () => ({ tagFor: () => Effect.succeed(null), observe: () => {} }),
   },
 ) {}
 
@@ -337,6 +364,6 @@ export const layerTagging = Layer.effect(
   ProxyUsageTagging,
   Effect.gen(function* () {
     const ledger = yield* ProxyUsageLedger;
-    return { tagFor: ledger.tagFor };
+    return { tagFor: ledger.tagFor, observe: ledger.observe };
   }),
 );

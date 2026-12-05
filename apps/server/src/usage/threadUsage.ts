@@ -8,6 +8,7 @@ import type {
   OrchestrationV2ThreadShell,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderTurnId,
   ThreadId,
   ThreadUsage,
   ThreadUsageGroup,
@@ -27,7 +28,7 @@ import {
 import * as DateTime from "effect/DateTime";
 
 import type { ProxyUsageHubImport } from "./ProxyUsageLedger.ts";
-import type { ProxyUsageRow } from "./proxyUsage.ts";
+import type { ProxyUsageRow, ProxyUsageTurnCoverage } from "./proxyUsage.ts";
 import { priceUsage, type RateTable } from "./usagePricing.ts";
 
 const MINUTE_MS = 60_000;
@@ -69,7 +70,13 @@ export interface ThreadUsageRecords {
   readonly providerTurns: ReadonlyArray<
     Pick<
       OrchestrationV2ProviderTurn,
-      "providerThreadId" | "runAttemptId" | "startedAt" | "completedAt" | "turnTokenUsage" | "model"
+      | "id"
+      | "providerThreadId"
+      | "runAttemptId"
+      | "startedAt"
+      | "completedAt"
+      | "turnTokenUsage"
+      | "model"
     >
   >;
 }
@@ -148,31 +155,24 @@ export function delegateThreadIds(
 
 export interface ThreadProxyUsage {
   readonly rows: ReadonlyArray<ProxyUsageRow>;
-  /** By usage limit source id; a hub missing here was removed or turned off, so its rows are final. */
+  readonly coverage: ReadonlyArray<ProxyUsageTurnCoverage>;
+  /** By usage limit source id; a hub missing here was removed or turned off. */
   readonly hubs: ReadonlyMap<string, ProxyUsageHubImport>;
 }
 
-const NO_PROXY_USAGE: ThreadProxyUsage = { rows: [], hubs: new Map() };
+const NO_PROXY_USAGE: ThreadProxyUsage = { rows: [], coverage: [], hubs: new Map() };
 
 /**
  * A turn ends only after Claude has the hub's last response, and the hub writes that request's row
- * as it answers, so an import beginning this long after the turn ended holds all of its rows.
+ * as it answers, so an import beginning this long after the turn ended has seen all of its rows.
  */
 export const HUB_ROW_WRITE_GRACE_MS = 1_000;
 
-// Upstreams often answer with a dated id for the model the run asked for.
-const sameModel = (left: string, right: string) =>
-  left === right || left.startsWith(`${right}-`) || right.startsWith(`${left}-`);
-
-function tierSpeed(tier: string | null): UsageSpeed {
-  if (tier === "priority" || tier === "fast") return "fast";
-  return tier === "ultrafast" ? "ultrafast" : "standard";
-}
-
 /**
  * Turns the provider reported usage for. A fork's inherited turns belong to its source's runs.
- * A turn whose requests went through a hub (`meteredByHub`) counts only through the hub's
- * rows; the thread's rows all count, whenever they ran.
+ * A turn whose every response has a hub row counts from those rows instead of its own report;
+ * until then its own report stands in. Rows of calls no turn saw, such as helper calls and
+ * compaction, always count.
  */
 export function threadUsageTurns(
   group: ThreadUsageGroup,
@@ -183,7 +183,7 @@ export function threadUsageTurns(
   readonly turns: ReadonlyArray<ThreadUsageTurn>;
   /** Groups with usage a provider could not measure, kept apart from rows so it never counts. */
   readonly incompleteGroups: ReadonlyArray<ThreadUsageGroup>;
-  /** When the latest settled hub-metered turn whose rows are still on the hub ended. */
+  /** When the latest settled turn still waiting for hub rows ended. */
   readonly pendingSinceMs: number | null;
 } {
   const runs = new Map(records.runs.map((run) => [run.id, run]));
@@ -204,47 +204,42 @@ export function threadUsageTurns(
       turn.startedAt === null ? completedAtMs : DateTime.toEpochMillis(turn.startedAt);
     return [{ turn, attempt, run, driver, startedAtMs, completedAtMs }];
   });
-  const hubSpans = spans.filter((span) => span.turn.turnTokenUsage?.meteredByHub !== undefined);
+  const coverage = new Map(proxy.coverage.map((entry) => [entry.providerTurnId, entry]));
+  const fromHub = new Map<ProviderTurnId, (typeof spans)[number]>();
   let pendingSinceMs: number | null = null;
-  for (const span of hubSpans) {
-    const hub = proxy.hubs.get(span.turn.turnTokenUsage!.meteredByHub!);
-    if (hub === undefined) continue;
-    const lost = hub.gaps.some(
-      (gap) => span.startedAtMs <= gap.toMs && span.completedAtMs >= gap.fromMs,
-    );
-    const imported =
+  for (const span of spans) {
+    const covered = coverage.get(span.turn.id);
+    if (covered === undefined) continue;
+    if (span.turn.completedAt !== null && covered.matched >= covered.observed) {
+      fromHub.set(span.turn.id, span);
+      continue;
+    }
+    incompleteGroups.add(group);
+    const hub = proxy.hubs.get(covered.sourceId);
+    if (
       span.turn.completedAt !== null &&
-      hub.drainedAtMs !== null &&
-      hub.drainedAtMs >= span.completedAtMs + HUB_ROW_WRITE_GRACE_MS;
-    if (lost || !imported) incompleteGroups.add(group);
-    if (!lost && !imported && span.turn.completedAt !== null && hub.answering) {
+      hub?.answering === true &&
+      (hub.drainedAtMs === null || hub.drainedAtMs < span.completedAtMs + HUB_ROW_WRITE_GRACE_MS)
+    ) {
       pendingSinceMs = Math.max(pendingSinceMs ?? 0, span.completedAtMs);
     }
   }
-  // Claude's fast mode is a request option the hub does not record, so a main-agent request on
-  // a fast run's own model is priced as the run was.
-  const fastSpans = hubSpans.filter((span) => usageSpeed(span.run.modelSelection) !== "standard");
+  const spanIds = new Set(spans.map((span) => span.turn.id));
   for (const row of proxy.rows) {
     if (row.threadId !== records.thread.id) continue;
+    const linked = row.providerTurnId !== null && spanIds.has(row.providerTurnId);
+    const span = linked ? fromHub.get(row.providerTurnId!) : undefined;
+    // That turn's own report stands in until all of its rows arrive.
+    if (linked && span === undefined) continue;
     const rowGroup = row.delegate ? "delegates" : group;
     if (row.incomplete) incompleteGroups.add(rowGroup);
-    const run = row.delegate
-      ? undefined
-      : fastSpans.find(
-          (span) =>
-            span.attempt.providerInstanceId === row.providerInstanceId &&
-            sameModel(span.turn.model ?? span.run.modelSelection.model, row.model) &&
-            row.startedAtMs >= span.startedAtMs &&
-            row.startedAtMs <= span.completedAtMs,
-        )?.run;
-    const speed = tierSpeed(row.serviceTier);
     turns.push({
       group: rowGroup,
       threadId: records.thread.id,
       providerInstanceId: row.providerInstanceId,
       driver: row.driver,
       model: row.model,
-      speed: speed === "standard" && run !== undefined ? usageSpeed(run.modelSelection) : speed,
+      speed: span === undefined || row.delegate ? "standard" : usageSpeed(span.run.modelSelection),
       startedAtMs: row.startedAtMs,
       completedAtMs: row.finishedAtMs,
       totals: row.totals,
@@ -254,12 +249,15 @@ export function threadUsageTurns(
     const { turn, attempt, run, driver, startedAtMs, completedAtMs } = span;
     const usage = turn.turnTokenUsage;
     if (usage === undefined || usage.usageStatus === "unavailable" || usage.localCommand) continue;
-    if (usage.meteredByHub !== undefined) continue;
+    if (fromHub.has(turn.id)) continue;
+    // A tagged turn still short of rows keeps only its main agent's report: the hub rows of calls
+    // no turn saw already carry its subagents and compaction.
+    const tagged = coverage.has(turn.id);
     const mainModel =
       usage.models?.length === 1 ? usage.models[0]! : (turn.model ?? run.modelSelection.model);
     const speed = usageSpeed(run.modelSelection);
     // Unmeasured usage beyond the main agent belongs with the delegates, as measured usage does.
-    if (usage.otherUsageStatus !== undefined) incompleteGroups.add("delegates");
+    if (usage.otherUsageStatus !== undefined && !tagged) incompleteGroups.add("delegates");
     // Running turns stay partial until they settle; a settled partial turn's main counts are a floor.
     if (
       usage.usageStatus === "partial" &&
@@ -274,7 +272,7 @@ export function threadUsageTurns(
         group,
         speed,
       })),
-      ...(usage.subagentUsage ?? []).map((subagent) => ({
+      ...(tagged ? [] : (usage.subagentUsage ?? [])).map((subagent) => ({
         ...subagent,
         group: "delegates" as const,
         speed: "standard" as const,
