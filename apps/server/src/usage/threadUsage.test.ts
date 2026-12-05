@@ -19,6 +19,7 @@ import {
   threadUsageTurns,
   type ThreadUsageRecords,
 } from "./threadUsage.ts";
+import type { ProxyUsageRow } from "./proxyUsage.ts";
 import { createOverrideRateTable } from "./usagePricing.ts";
 
 const MINUTE = 60_000;
@@ -141,6 +142,56 @@ describe("thread usage", () => {
         outputTokens: 100,
         reasoningTokens: 100,
       },
+    ]);
+  });
+
+  it("counts a turn from its proxy rows instead of its own report, never both", () => {
+    const row = (
+      minutes: number,
+      input: number,
+      options: { agentId?: string; instance?: ProviderInstanceId; thread?: string } = {},
+    ): ProxyUsageRow => ({
+      threadId: ThreadId.make(options.thread ?? "main"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: options.instance ?? claude,
+      model: "claude-opus-5-5",
+      agentId: options.agentId ?? null,
+      startedAtMs: T0 + minutes * MINUTE,
+      finishedAtMs: T0 + minutes * MINUTE + 1_000,
+      totals: {
+        uncachedInputTokens: input,
+        cachedInputTokens: 0,
+        cacheCreationTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+      },
+    });
+    const { turns } = threadUsageTurns(
+      "main",
+      records("main", claude, "claude-opus-5-5", [
+        { from: 0, to: 2, usage: usage(1_000, 0) },
+        { from: 3, to: 4, usage: usage(2_000, 0) },
+        { from: 5, to: 6, usage: usage(3_000, 0) },
+      ]),
+      T0 + 10 * MINUTE,
+      [
+        row(0.5, 10),
+        row(1, 20, { agentId: "native-subagent" }),
+        row(5.5, 30, { instance: codex }),
+        row(9, 40),
+        row(1, 50, { thread: "other" }),
+      ],
+    );
+    expect(
+      turns.map((turn) => [turn.group, turn.providerInstanceId, turn.totals.uncachedInputTokens]),
+    ).toEqual([
+      ["main", claude, 10],
+      ["delegates", claude, 20],
+      ["main", codex, 30],
+      // Outside every turn, such as a background subagent finishing later.
+      ["main", claude, 40],
+      ["main", claude, 2_000],
+      ["main", claude, 3_000],
     ]);
   });
 

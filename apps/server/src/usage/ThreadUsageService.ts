@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProxyUsageLedger from "./ProxyUsageLedger.ts";
 import {
   buildThreadUsage,
   delegateThreadIds,
@@ -27,6 +28,7 @@ export class ThreadUsageService extends Context.Service<
 const make = Effect.gen(function* () {
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const usage = yield* UsageService.UsageService;
+  const proxyUsage = yield* ProxyUsageLedger.ProxyUsageLedger;
 
   const read = Effect.fn("ThreadUsageService.read")(
     function* (threadId: ThreadId) {
@@ -36,7 +38,9 @@ const make = Effect.gen(function* () {
       });
       const family = (yield* decodeFamily).threads;
       const delegates = delegateThreadIds(threadId, family);
-      const [[main, mainBeforeReadMs], children, pricing] = yield* Effect.all(
+      // A slow hub must not hold the panel; its import keeps running for the next read.
+      yield* proxyUsage.sync.pipe(Effect.timeout("2 seconds"), Effect.ignore);
+      const [[main, mainBeforeReadMs], children, pricing, proxyRows] = yield* Effect.all(
         [
           Clock.currentTimeMillis.pipe(
             Effect.flatMap((beforeReadMs) =>
@@ -51,14 +55,15 @@ const make = Effect.gen(function* () {
             concurrency: 4,
           }),
           usage.pricingTables,
+          proxyUsage.rowsForThreads([threadId, ...delegates]),
         ],
         { concurrency: "unbounded" },
       );
       const nowMs = yield* Clock.currentTimeMillis;
       const counted = new Set([threadId, ...delegates]);
       const usages = [
-        threadUsageTurns("main", main, nowMs),
-        ...children.map((records) => threadUsageTurns("delegates", records, nowMs)),
+        threadUsageTurns("main", main, nowMs, proxyRows),
+        ...children.map((records) => threadUsageTurns("delegates", records, nowMs, proxyRows)),
       ];
       const result = buildThreadUsage({
         turns: usages.flatMap((usage) => usage.turns),

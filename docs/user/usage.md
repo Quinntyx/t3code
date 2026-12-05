@@ -77,6 +77,13 @@ replaced by the exact figure when the turn finishes. An interrupted or failed tu
 per-turn usage show nothing here, and other providers' native subagents may count toward the main
 agent or not appear at all.
 
+When Claude Code sends its requests through a [CLIProxyAPI hub](#connect-a-cliproxyapi-hub) you
+connected, and the hub has its request ledger on (`observability.usage.request-ledger.enabled:
+true` in its config), Consumption counts what the hub metered for each request instead of what
+Claude reported. That includes compaction and helper calls Claude never reports, and each request
+is charted at the time it ran. A thread started before the hub's ledger was on keeps Claude's own
+figures for those turns.
+
 Choose whether the card shows it under **Consumption** in Settings → Appearance → Thread details,
 or by right-clicking the card. The sidebar hover on a thread shows how long it worked and its
 estimated cost.

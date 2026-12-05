@@ -36,6 +36,7 @@ import {
   makeUnavailableUsageLimits,
   makeUsageLimits,
 } from "@t3tools/provider-core/server/usageLimits";
+import { decodeProxyUsageRequestsPage, PROXY_USAGE_REQUESTS_PATH } from "./proxyUsage.ts";
 
 /** A hub with its management key already read from wherever the setting keeps it. */
 export interface CliproxyHub {
@@ -980,5 +981,25 @@ export const makeCliproxyApi = Effect.gen(function* () {
     );
   });
 
-  return { readAccounts, readSourceUsage, readModels, consume, clearAccountCooldowns };
+  const readUsageRequests = Effect.fn("CliproxyApi.readUsageRequests")(function* (
+    hub: CliproxyHub,
+    query: { readonly after: number; readonly limit: number; readonly tagPrefix: string },
+  ) {
+    const params = new URLSearchParams({
+      after: String(query.after),
+      limit: String(query.limit),
+      tag_prefix: query.tagPrefix,
+    });
+    const response = yield* managementRequest(hub, `${PROXY_USAGE_REQUESTS_PATH}?${params}`);
+    return yield* decodeProxyUsageRequestsPage(response);
+  });
+
+  return {
+    readAccounts,
+    readSourceUsage,
+    readModels,
+    readUsageRequests,
+    consume,
+    clearAccountCooldowns,
+  };
 });

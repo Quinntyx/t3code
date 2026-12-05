@@ -96,6 +96,7 @@ describe("V2 preview upgrade", () => {
         [114, "WaitingEmailRequestIndex"],
         [115, "ScratchDocuments"],
         [116, "CohortPendingRecoveryIndex"],
+        [117, "ProxyUsageRequests"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);
@@ -235,6 +236,7 @@ describe("V2 preview upgrade", () => {
         [114, "WaitingEmailRequestIndex"],
         [115, "ScratchDocuments"],
         [116, "CohortPendingRecoveryIndex"],
+        [117, "ProxyUsageRequests"],
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );

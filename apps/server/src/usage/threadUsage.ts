@@ -26,6 +26,7 @@ import {
 } from "@t3tools/shared/model";
 import * as DateTime from "effect/DateTime";
 
+import type { ProxyUsageRow } from "./proxyUsage.ts";
 import { priceUsage, type RateTable } from "./usagePricing.ts";
 
 const MINUTE_MS = 60_000;
@@ -144,11 +145,19 @@ export function delegateThreadIds(
   return found;
 }
 
-/** Turns the provider reported usage for. A fork's inherited turns belong to its source's runs. */
+// Proxy and T3 clocks and request starts drift from a turn's recorded span by a few seconds.
+const PROXY_SPAN_MARGIN_MS = 5_000;
+
+/**
+ * Turns the provider reported usage for. A fork's inherited turns belong to its source's runs.
+ * A turn with proxy rows inside its span is counted from those rows instead of its own report;
+ * rows outside every turn, such as a background subagent finishing later, add to the total.
+ */
 export function threadUsageTurns(
   group: ThreadUsageGroup,
   records: ThreadUsageRecords,
   nowMs: number,
+  proxyRows: ReadonlyArray<ProxyUsageRow> = [],
 ): {
   readonly turns: ReadonlyArray<ThreadUsageTurn>;
   /** Groups with usage a provider could not measure, kept apart from rows so it never counts. */
@@ -159,19 +168,70 @@ export function threadUsageTurns(
   const drivers = new Map(records.providerThreads.map((thread) => [thread.id, thread.driver]));
   const turns: ThreadUsageTurn[] = [];
   const incompleteGroups = new Set<ThreadUsageGroup>();
-  for (const turn of records.providerTurns) {
-    const usage = turn.turnTokenUsage;
-    if (usage === undefined || usage.usageStatus === "unavailable" || usage.localCommand) continue;
+  const spans = records.providerTurns.flatMap((turn) => {
     const attempt = turn.runAttemptId === null ? undefined : attempts.get(turn.runAttemptId);
     const run = attempt === undefined ? undefined : runs.get(attempt.runId);
     const driver = drivers.get(turn.providerThreadId);
     if (attempt === undefined || run?.threadId !== records.thread.id || driver === undefined) {
-      continue;
+      return [];
     }
     const completedAtMs =
       turn.completedAt === null ? nowMs : DateTime.toEpochMillis(turn.completedAt);
     const startedAtMs =
       turn.startedAt === null ? completedAtMs : DateTime.toEpochMillis(turn.startedAt);
+    return [{ turn, attempt, run, driver, startedAtMs, completedAtMs }];
+  });
+  const rows = proxyRows
+    .filter((row) => row.threadId === records.thread.id)
+    .toSorted((left, right) => left.startedAtMs - right.startedAtMs);
+  const ordered = spans.toSorted((left, right) => left.startedAtMs - right.startedAtMs);
+  const covered = new Set<(typeof spans)[number]>();
+  // One pass over both in start order; spans that ended before a row cannot hold later rows.
+  let firstOpen = 0;
+  for (const row of rows) {
+    while (
+      firstOpen < ordered.length &&
+      ordered[firstOpen]!.completedAtMs + PROXY_SPAN_MARGIN_MS < row.startedAtMs
+    ) {
+      firstOpen++;
+    }
+    let span: (typeof spans)[number] | undefined;
+    for (
+      let index = firstOpen;
+      index < ordered.length &&
+      ordered[index]!.startedAtMs - PROXY_SPAN_MARGIN_MS <= row.startedAtMs;
+      index++
+    ) {
+      const candidate = ordered[index]!;
+      if (
+        candidate.attempt.providerInstanceId !== row.providerInstanceId ||
+        candidate.completedAtMs + PROXY_SPAN_MARGIN_MS < row.startedAtMs
+      ) {
+        continue;
+      }
+      covered.add(candidate);
+      span ??= candidate;
+    }
+    turns.push({
+      group: row.agentId === null ? group : "delegates",
+      threadId: records.thread.id,
+      providerInstanceId: row.providerInstanceId,
+      driver: row.driver,
+      model: row.model,
+      speed:
+        span === undefined || row.agentId !== null
+          ? "standard"
+          : usageSpeed(span.run.modelSelection),
+      startedAtMs: row.startedAtMs,
+      completedAtMs: row.finishedAtMs,
+      totals: row.totals,
+    });
+  }
+  for (const span of spans) {
+    const { turn, attempt, run, driver, startedAtMs, completedAtMs } = span;
+    const usage = turn.turnTokenUsage;
+    if (usage === undefined || usage.usageStatus === "unavailable" || usage.localCommand) continue;
+    if (covered.has(span)) continue;
     const mainModel =
       usage.models?.length === 1 ? usage.models[0]! : (turn.model ?? run.modelSelection.model);
     const speed = usageSpeed(run.modelSelection);

@@ -88,6 +88,8 @@ import {
 } from "@t3tools/shared/mcpApp";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as ProviderProcesses from "../../process/providerProcesses.ts";
+import * as ProxyUsageLedger from "../../usage/ProxyUsageLedger.ts";
+import { withProxyUsageTagHeader } from "../../usage/proxyUsage.ts";
 import * as SpawnWorker from "../../process/SpawnWorker.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
@@ -2446,6 +2448,8 @@ export function makeClaudeQueryOptions(input: {
   readonly appendSystemPromptFileText?: string;
   // Flag settings, because a user's settings.json env beats the process env in Claude Code.
   readonly toolSearchOverride?: "true";
+  /** The effective ANTHROPIC_CUSTOM_HEADERS with this thread's usage tag added. */
+  readonly customHeaders?: string;
 }): ClaudeAgentSdkQueryOptions {
   const compiledSelection = compileClaudeModelSelection(input.modelSelection, input.modelCatalog);
   const {
@@ -2517,6 +2521,7 @@ export function makeClaudeQueryOptions(input: {
   // A settings file path cannot take extra keys, so it goes through unchanged.
   const effectiveQuerySettings =
     (input.toolSearchOverride === undefined &&
+      input.customHeaders === undefined &&
       aliasOverrideEnv === undefined &&
       autoCompactWindow === undefined) ||
     typeof compactQuerySettings === "string"
@@ -2533,6 +2538,9 @@ export function makeClaudeQueryOptions(input: {
             ...(input.toolSearchOverride === undefined
               ? {}
               : { ENABLE_TOOL_SEARCH: input.toolSearchOverride }),
+            ...(input.customHeaders === undefined
+              ? {}
+              : { ANTHROPIC_CUSTOM_HEADERS: input.customHeaders }),
           },
         } as ClaudeSdkSettings);
   const deviceInstructions = input.mcpServers !== undefined && input.deviceToolsAvailable === true;
@@ -5906,6 +5914,8 @@ export interface ClaudeAdapterV2Options {
   readonly random: SecureRandom.SecureRandom["Service"];
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
   readonly queryRunner: ClaudeAgentSdkQueryRunnerShape;
+  /** Tags a thread's requests through a CLIProxyAPI hub; absent means never tag. */
+  readonly usageTagging?: ProxyUsageLedger.ProxyUsageTaggingService;
   readonly scopedLimitNames?: Ref.Ref<ClaudeScopedLimitNames>;
   readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
   /**
@@ -6084,6 +6094,24 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     resolveClaudeEnv(cwd, launchArgSettings, "ENABLE_TOOL_SEARCH").pipe(
       Effect.map(claudeToolSearchOverride),
     );
+  const resolveProxyUsageHeaders = Effect.fn("ClaudeAdapterV2.resolveProxyUsageHeaders")(function* (
+    cwd: string | null,
+    launchArgSettings: ClaudeSdkSettings | undefined,
+    threadId: ThreadId,
+  ) {
+    if (adapterOptions.usageTagging === undefined) return undefined;
+    const tag = yield* adapterOptions.usageTagging.tagFor({
+      baseUrl: yield* resolveClaudeEnv(cwd, launchArgSettings, "ANTHROPIC_BASE_URL"),
+      driver: CLAUDE_PROVIDER,
+      providerInstanceId: adapterOptions.instanceId,
+      threadId,
+    });
+    if (tag === null) return undefined;
+    return withProxyUsageTagHeader(
+      yield* resolveClaudeEnv(cwd, launchArgSettings, "ANTHROPIC_CUSTOM_HEADERS"),
+      tag,
+    );
+  });
 
   const resolveAutoCompactWindow = Effect.fn("ClaudeAdapterV2.resolveAutoCompactWindow")(function* (
     cwd: string | null,
@@ -13715,7 +13743,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           // Read before closing the live process so a bad path leaves it running.
-          const [appendSystemPromptFileText, toolSearchOverride] = yield* Effect.all(
+          const [appendSystemPromptFileText, toolSearchOverride, customHeaders] = yield* Effect.all(
             [
               readClaudeAppendSystemPromptFile({
                 settings: adapterOptions.settings,
@@ -13724,6 +13752,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 path,
               }),
               resolveToolSearchOverride(turnInput.runtimePolicy.cwd, launchArgSettings),
+              resolveProxyUsageHeaders(
+                turnInput.runtimePolicy.cwd,
+                launchArgSettings,
+                turnInput.appThread.id,
+              ),
             ],
             { concurrency: "unbounded" },
           );
@@ -13795,6 +13828,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             supportedDialogKinds: ["resume_return"],
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
+            ...(customHeaders === undefined ? {} : { customHeaders }),
           });
           const resolvedTurnCwd = yield* fileSystem
             .realPath(turnInput.runtimePolicy.cwd ?? ".")
@@ -15646,6 +15680,7 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
     const serverConfig = yield* ServerConfig.ServerConfig;
     const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
+    const usageTagging = yield* ProxyUsageLedger.ProxyUsageTagging;
     const baseEnvironment = yield* mergeClaudeProcessEnvironment(
       config,
       environment,
@@ -15670,6 +15705,7 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
       queryRunner,
       continuationRequests,
       installationGate,
+      usageTagging,
       ...hooks,
     });
   },
