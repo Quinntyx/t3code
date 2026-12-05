@@ -36,30 +36,7 @@ type HubModel = {
   readonly name?: string;
   readonly context_window?: number;
   readonly max_tokens?: number;
-  readonly service_tiers?: unknown;
 };
-
-type ServiceTier = { readonly id: string; readonly name: string; readonly description?: string };
-
-function serviceTiersOf(value: unknown): ServiceTier[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const tiers = value.flatMap((tier) =>
-    typeof tier?.id === "string" && tier.id.length > 0
-      ? [
-          {
-            id: tier.id,
-            name: typeof tier.name === "string" ? tier.name : tier.id,
-            ...(typeof tier.description === "string" ? { description: tier.description } : {}),
-          },
-        ]
-      : [],
-  );
-  return tiers.length > 0 ? tiers : undefined;
-}
-
-function withServiceTiers<T extends object>(model: T, tiers: ServiceTier[] | undefined) {
-  return tiers ? { ...model, serviceTiers: tiers } : model;
-}
 
 function hubs(): Array<[string, Hub]> {
   const found = new Map<string, Hub>();
@@ -98,37 +75,15 @@ async function listModels(baseUrl: string, api: string, apiKey: string, signal: 
 }
 
 function toPiModel(model: HubModel) {
-  return withServiceTiers(
-    {
-      id: model.id,
-      name: model.name ?? model.id,
-      reasoning: false,
-      input: ["text", "image"] as const,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: model.context_window ?? DEFAULT_CONTEXT_WINDOW,
-      maxTokens: model.max_tokens ?? DEFAULT_MAX_TOKENS,
-    },
-    serviceTiersOf(model.service_tiers),
-  );
-}
-
-type HubCatalog = {
-  readonly url: string;
-  readonly models: ReadonlyArray<{ readonly id: string; readonly serviceTiers?: unknown }>;
-};
-
-function hubCatalogs(): HubCatalog[] {
-  try {
-    const parsed: unknown = JSON.parse(process.env.${PI_T3_HUB_MODELS_ENV} ?? "[]");
-    return Array.isArray(parsed)
-      ? parsed.filter(
-          (entry): entry is HubCatalog =>
-            typeof entry?.url === "string" && Array.isArray(entry.models),
-        )
-      : [];
-  } catch {
-    return [];
-  }
+  return {
+    id: model.id,
+    name: model.name ?? model.id,
+    reasoning: false,
+    input: ["text", "image"] as const,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: model.context_window ?? DEFAULT_CONTEXT_WINDOW,
+    maxTokens: model.max_tokens ?? DEFAULT_MAX_TOKENS,
+  };
 }
 
 function originOf(url: string | undefined): string | undefined {
@@ -139,58 +94,79 @@ function originOf(url: string | undefined): string | undefined {
   }
 }
 
-type RegistryModel = ReturnType<ExtensionContext["modelRegistry"]["getAll"]>[number];
+type CatalogModel = { readonly id: string; readonly serviceTiers?: ReadonlyArray<unknown> };
+type Catalog = Map<string, CatalogModel>;
 
-// A provider in models.json whose base URL is on a hub's host gains the hub's other models. Each
-// added model copies the shape of one the user configured there; listing it keeps its own. Hub
-// speed tiers reach every model that does not set its own \`serviceTiers\`, and never come from the
-// template, so one model's Fast tier cannot leak onto another.
-function addHubModels(pi: ExtensionAPI, models: ReadonlyArray<RegistryModel>) {
-  const catalogs = new Map<string, HubCatalog>();
-  for (const catalog of hubCatalogs()) {
-    const origin = originOf(catalog.url);
-    if (origin) catalogs.set(origin, catalog);
+// Keyed by origin, since a provider matches a hub by host and port; hubs on one origin merge.
+function hubCatalogs(): Map<string, Catalog> {
+  const catalogs = new Map<string, Catalog>();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(process.env.${PI_T3_HUB_MODELS_ENV} ?? "[]");
+  } catch {
+    return catalogs;
   }
+  if (!Array.isArray(parsed)) return catalogs;
+  for (const entry of parsed) {
+    const origin = originOf(typeof entry?.url === "string" ? entry.url : undefined);
+    if (!origin || !Array.isArray(entry.models)) continue;
+    const catalog: Catalog = catalogs.get(origin) ?? new Map();
+    for (const model of entry.models) {
+      if (typeof model?.id !== "string" || catalog.has(model.id)) continue;
+      const tiers = Array.isArray(model.serviceTiers) && model.serviceTiers.length > 0;
+      catalog.set(model.id, tiers ? { id: model.id, serviceTiers: model.serviceTiers } : { id: model.id });
+    }
+    catalogs.set(origin, catalog);
+  }
+  return catalogs;
+}
+
+type Registry = ExtensionContext["modelRegistry"];
+type RegistryModel = ReturnType<Registry["getAll"]>[number] & { readonly serviceTiers?: unknown };
+
+// A provider with models on a hub's host gains the hub's other models, each cloned from one of
+// its models on that host. Hub speed tiers reach models on that host without their own and never
+// come from the template. Re-registering a provider another extension registered natively would
+// replace its implementation, so those are left alone.
+function addHubModels(pi: ExtensionAPI, registry: Registry) {
+  const catalogs = hubCatalogs();
   if (catalogs.size === 0) return;
   const byProvider = new Map<string, RegistryModel[]>();
-  for (const model of models) {
+  for (const model of registry.getAll() as RegistryModel[]) {
     byProvider.set(model.provider, [...(byProvider.get(model.provider) ?? []), model]);
   }
   for (const [provider, existing] of byProvider) {
-    const catalog = existing
-      .map((model) => catalogs.get(originOf(model.baseUrl) ?? ""))
-      .find((entry) => entry !== undefined);
-    if (!catalog || !existing[0]) continue;
-    const { serviceTiers: _templateTiers, ...template } = existing[0];
-    const tiersById = new Map(
-      catalog.models.map((model) => [model.id, serviceTiersOf(model.serviceTiers)]),
-    );
+    if (registry.getRegisteredNativeProvider?.(provider)) continue;
+    const catalogOf = (model: RegistryModel) => catalogs.get(originOf(model.baseUrl) ?? "");
     let tiered = false;
     const kept = existing.map((model) => {
-      const tiers = tiersById.get(model.id);
+      const tiers = catalogOf(model)?.get(model.id)?.serviceTiers;
       if (!tiers || model.serviceTiers !== undefined) return model;
       tiered = true;
-      return withServiceTiers(model, tiers);
+      return { ...model, serviceTiers: tiers };
     });
     const known = new Set(existing.map((model) => model.id));
-    const added = catalog.models.filter((model) => !known.has(model.id));
+    const cloned = new Set<Catalog>();
+    const added: RegistryModel[] = [];
+    for (const source of existing) {
+      const catalog = catalogOf(source);
+      if (!catalog || cloned.has(catalog)) continue;
+      cloned.add(catalog);
+      const { serviceTiers: _sourceTiers, ...template } = source;
+      for (const model of catalog.values()) {
+        if (known.has(model.id)) continue;
+        known.add(model.id);
+        added.push({
+          ...template,
+          id: model.id,
+          name: model.id,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          ...(model.serviceTiers ? { serviceTiers: model.serviceTiers } : {}),
+        });
+      }
+    }
     if (!tiered && added.length === 0) continue;
-    pi.registerProvider(provider, {
-      models: [
-        ...kept,
-        ...added.map((model) =>
-          withServiceTiers(
-            {
-              ...template,
-              id: model.id,
-              name: model.id,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-            },
-            tiersById.get(model.id),
-          ),
-        ),
-      ],
-    });
+    pi.registerProvider(provider, { models: [...kept, ...added] });
   }
 }
 
@@ -198,7 +174,7 @@ function addHubModels(pi: ExtensionAPI, models: ReadonlyArray<RegistryModel>) {
 // separate refresh; a hub that is down only costs the timeout, never a failed startup.
 export default async function registerDiscoveredServices(pi: ExtensionAPI) {
   // Pi binds extensions, and so fires session_start, before RPC mode reads its first command.
-  pi.on("session_start", (_event, ctx) => addHubModels(pi, ctx.modelRegistry.getAll()));
+  pi.on("session_start", (_event, ctx) => addHubModels(pi, ctx.modelRegistry));
   for (const [slug, hub] of hubs()) {
     const baseUrl = hub.BASE_URL;
     if (!baseUrl) continue;

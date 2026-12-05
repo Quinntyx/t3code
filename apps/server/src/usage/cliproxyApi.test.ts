@@ -1019,12 +1019,20 @@ describe("CLIProxyAPI v8 provider discovery", () => {
             data: [
               {
                 id: "gpt-6.2-sol",
-                service_tiers: [{ id: "priority", name: "Fast", description: "2x speed" }],
+                service_tiers: [
+                  { id: "priority", name: "Fast", description: "2x speed" },
+                  { id: "ultrafast", name: null, description: null },
+                  { id: "priority", name: "Duplicate" },
+                  { id: 7 },
+                  { id: " " },
+                  null,
+                ],
               },
               { id: "deepseek-v4.1-flash-1017", service_tiers: [{ id: "fast" }] },
               { id: "deepseek-v4.1-flash-1017" },
               { id: "mimo-v2.6-pro", service_tiers: [] },
               { id: "explode-mid", service_tiers: null },
+              { id: "z-ai/glm-5.3-flash", service_tiers: "fast" },
             ],
           },
         },
@@ -1032,11 +1040,15 @@ describe("CLIProxyAPI v8 provider discovery", () => {
       expect(yield* tiered.readModels(config)).toEqual([
         {
           id: "gpt-6.2-sol",
-          serviceTiers: [{ id: "priority", name: "Fast", description: "2x speed" }],
+          serviceTiers: [
+            { id: "priority", name: "Fast", description: "2x speed" },
+            { id: "ultrafast", name: "ultrafast" },
+          ],
         },
         { id: "deepseek-v4.1-flash-1017", serviceTiers: [{ id: "fast", name: "fast" }] },
         { id: "mimo-v2.6-pro" },
         { id: "explode-mid" },
+        { id: "z-ai/glm-5.3-flash" },
       ]);
       const legacy = yield* fixture().api;
       expect((yield* Effect.flip(legacy.readModels(config))).detail).toBe(

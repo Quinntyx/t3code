@@ -2,8 +2,12 @@
 import * as NodeModule from "node:module";
 import * as NodeVM from "node:vm";
 import { assert, describe, it } from "@effect/vitest";
+import type { HubModelCatalog } from "@t3tools/provider-core/server/ProviderHost";
 
-import { PI_T3_DISCOVER_EXTENSION_SOURCE } from "./discoverExtensionSource.ts";
+import {
+  PI_T3_DISCOVER_EXTENSION_SOURCE,
+  withHubModelsEnvironment,
+} from "./discoverExtensionSource.ts";
 
 interface RegistryModel {
   readonly provider: string;
@@ -11,7 +15,11 @@ interface RegistryModel {
   readonly [key: string]: unknown;
 }
 
-async function startSession(env: Record<string, string>, models: ReadonlyArray<RegistryModel>) {
+async function startSession(
+  env: NodeJS.ProcessEnv,
+  models: ReadonlyArray<RegistryModel>,
+  nativeProviders: ReadonlyArray<string> = [],
+) {
   const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
   const registered: Array<{ name: string; config: { models: ReadonlyArray<RegistryModel> } }> = [];
   const source = NodeModule.stripTypeScriptTypes(
@@ -32,10 +40,21 @@ async function startSession(env: Record<string, string>, models: ReadonlyArray<R
   });
   handlers.get("session_start")?.(
     { type: "session_start" },
-    { modelRegistry: { getAll: () => models } },
+    {
+      modelRegistry: {
+        getAll: () => models,
+        getRegisteredNativeProvider: (name: string) =>
+          nativeProviders.includes(name) ? { id: name } : undefined,
+      },
+    },
   );
   return registered;
 }
+
+const hubEnv = (catalogs: ReadonlyArray<HubModelCatalog>) => withHubModelsEnvironment({}, catalogs);
+const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+const fast = [{ id: "fast", name: "Fast" }];
+const priority = [{ id: "priority", name: "Fast" }];
 
 const sol = {
   provider: "cliproxyapi",
@@ -55,94 +74,115 @@ const direct = {
   api: "openai-completions",
   baseUrl: "https://openrouter.ai/api/v1",
 };
+const clone = (template: RegistryModel, id: string) => ({
+  ...template,
+  id,
+  name: id,
+  cost: zeroCost,
+});
 
 describe("Pi hub model catalogs", () => {
   it("adds a hub's unlisted models to each provider on that hub's host", async () => {
-    const env = {
-      T3_HUB_MODELS: JSON.stringify([
-        {
-          url: "http://hub.test:8317/management.html",
-          models: [
-            { id: "gpt-6.1-sol" },
-            { id: "my-custom-model" },
-            { id: "my-custom-model:fast" },
-          ],
-        },
-      ]),
-    };
+    const env = hubEnv([
+      {
+        url: "http://hub.test:8317/management.html",
+        models: [{ id: "gpt-6.1-sol" }, { id: "my-custom-model" }, { id: "my-custom-model:fast" }],
+      },
+    ]);
 
-    const registered = await startSession(env, [sol, direct]);
-
-    assert.deepEqual(registered, [
+    assert.deepEqual(await startSession(env, [sol, direct]), [
       {
         name: "cliproxyapi",
         config: {
-          models: [
-            sol,
-            ...["my-custom-model", "my-custom-model:fast"].map((id) => ({
-              ...sol,
-              id,
-              name: id,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-            })),
-          ],
+          models: [sol, clone(sol, "my-custom-model"), clone(sol, "my-custom-model:fast")],
         },
       },
     ]);
   });
 
-  it("leaves providers alone without a catalog or with nothing new in it", async () => {
+  it("leaves providers alone without a usable catalog or with nothing new in it", async () => {
     assert.deepEqual(await startSession({}, [sol, direct]), []);
-    const known = JSON.stringify([
-      { url: "http://hub.test:8317", models: [{ id: "gpt-6.1-sol" }] },
-    ]);
-    assert.deepEqual(await startSession({ T3_HUB_MODELS: known }, [sol, direct]), []);
+    const known = hubEnv([{ url: "http://hub.test:8317", models: [{ id: "gpt-6.1-sol" }] }]);
+    assert.deepEqual(await startSession(known, [sol, direct]), []);
     assert.deepEqual(await startSession({ T3_HUB_MODELS: "not json" }, [sol, direct]), []);
+    const malformed = JSON.stringify([
+      null,
+      { url: 7, models: [{ id: "x" }] },
+      {
+        url: "http://hub.test:8317",
+        models: ["legacy-id", null, { id: 7 }, { id: "gpt-6.1-sol" }],
+      },
+    ]);
+    assert.deepEqual(await startSession({ T3_HUB_MODELS: malformed }, [sol, direct]), []);
   });
 
   it("gives hub speed tiers to models without their own and never copies the template's", async () => {
-    const fast = [{ id: "fast", name: "Fast" }];
-    const priority = [{ id: "priority", name: "Fast" }];
     const sun = { ...sol, id: "gpt-6.1-sun", serviceTiers: priority };
     const optedOut = { ...sol, id: "gpt-6.1-mini", serviceTiers: [] };
-    const env = {
-      T3_HUB_MODELS: JSON.stringify([
-        {
-          url: "http://hub.test:8317",
-          models: [
-            { id: "gpt-6.1-sun", serviceTiers: [{ id: "ultrafast", name: "Ultrafast" }] },
-            { id: "gpt-6.1-sol", serviceTiers: priority },
-            { id: "gpt-6.1-mini", serviceTiers: priority },
-            { id: "deepseek-v4.1-flash-1017", serviceTiers: fast },
-            { id: "z-ai/glm-5.3-flash" },
-          ],
-        },
-      ]),
-    };
+    const env = hubEnv([
+      {
+        url: "http://hub.test:8317",
+        models: [
+          { id: "gpt-6.1-sun", serviceTiers: [{ id: "ultrafast", name: "Ultrafast" }] },
+          { id: "gpt-6.1-sol", serviceTiers: priority },
+          { id: "gpt-6.1-mini", serviceTiers: priority },
+          { id: "deepseek-v4.1-flash-1017", serviceTiers: fast },
+          { id: "z-ai/glm-5.3-flash" },
+        ],
+      },
+    ]);
 
     const [registered] = await startSession(env, [sun, sol, optedOut]);
 
-    const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     const { serviceTiers: _sunTiers, ...template } = sun;
     assert.deepEqual(registered?.config.models, [
       sun,
       { ...sol, serviceTiers: priority },
       optedOut,
-      {
-        ...template,
-        id: "deepseek-v4.1-flash-1017",
-        name: "deepseek-v4.1-flash-1017",
-        cost: zero,
-        serviceTiers: fast,
-      },
-      { ...template, id: "z-ai/glm-5.3-flash", name: "z-ai/glm-5.3-flash", cost: zero },
+      { ...clone(template, "deepseek-v4.1-flash-1017"), serviceTiers: fast },
+      clone(template, "z-ai/glm-5.3-flash"),
     ]);
 
-    const tiersOnly = JSON.stringify([
+    const tiersOnly = hubEnv([
       { url: "http://hub.test:8317", models: [{ id: "gpt-6.1-sol", serviceTiers: priority }] },
     ]);
-    assert.deepEqual(await startSession({ T3_HUB_MODELS: tiersOnly }, [sol]), [
+    assert.deepEqual(await startSession(tiersOnly, [sol]), [
       { name: "cliproxyapi", config: { models: [{ ...sol, serviceTiers: priority }] } },
     ]);
+  });
+
+  it("matches each model to its own hub and clones only from models on that hub", async () => {
+    const other = { ...sol, id: "gpt-6.1-sol", baseUrl: "http://other.test:9000/v1" };
+    const onHub = { ...sol, id: "gpt-6.1-mini" };
+    const env = hubEnv([
+      { url: "http://other.test:9000/a", models: [{ id: "other-a" }] },
+      {
+        url: "http://hub.test:8317",
+        models: [{ id: "gpt-6.1-sol", serviceTiers: priority }, { id: "hub-only" }],
+      },
+      { url: "http://other.test:9000/b", models: [{ id: "other-a" }, { id: "other-b" }] },
+    ]);
+
+    assert.deepEqual(await startSession(env, [other, onHub]), [
+      {
+        name: "cliproxyapi",
+        config: {
+          models: [
+            other,
+            onHub,
+            clone(other, "other-a"),
+            clone(other, "other-b"),
+            clone(onHub, "hub-only"),
+          ],
+        },
+      },
+    ]);
+  });
+
+  it("never re-registers a provider another extension registered natively", async () => {
+    const env = hubEnv([
+      { url: "http://hub.test:8317", models: [{ id: "gpt-6.1-sol", serviceTiers: priority }] },
+    ]);
+    assert.deepEqual(await startSession(env, [sol], ["cliproxyapi"]), []);
   });
 });
