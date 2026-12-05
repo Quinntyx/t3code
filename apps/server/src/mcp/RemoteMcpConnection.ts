@@ -52,22 +52,28 @@ const remoteError = (cause: unknown, errorText: "own" | "fixed" = "fixed") => {
 
 /** A stored OAuth sign-in a connection sends, and renews when the server refuses it. */
 export interface RemoteSignIn {
-  readonly accessToken: () => Promise<string | undefined>;
-  /**
-   * Renews the access token, using the challenge of the request that was refused; fails with
-   * `UnauthorizedError` when only signing in again would.
-   */
-  readonly refresh: (challenge: {
+  readonly accessToken: () => string | undefined;
+  /** Renews the access token; fails with `UnauthorizedError` when only signing in again would. */
+  readonly refresh: () => Promise<void>;
+  /** Notes what a refused request's challenge asked for, for the next sign-in. */
+  readonly refused: (challenge: {
     readonly resourceMetadataUrl?: URL | undefined;
     readonly scope?: string | undefined;
-  }) => Promise<void>;
-  /** Records a scope the server refused a request for, for the next sign-in to ask for. */
-  readonly requireScope: (scope: string) => Promise<void>;
+  }) => void;
 }
 
 /** The server no longer knows the session, as after a restart; a new one may succeed. */
 const isLostSession = (cause: unknown) =>
   cause instanceof StreamableHTTPError && cause.code === 404;
+
+const signInAgain = new RemoteMcpError({
+  message: "The server needs you to sign in.",
+  needsSignIn: true,
+});
+const scopeError = new RemoteMcpError({
+  message: "The server needs more access. Sign in again to grant it.",
+  needsSignIn: true,
+});
 
 /**
  * A Streamable HTTP connection to a remote MCP server, shaped like the stdio one: list tools,
@@ -78,81 +84,61 @@ const isLostSession = (cause: unknown) =>
 export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* (input: {
   readonly url: string;
   readonly headers: Readonly<Record<string, string>>;
-  readonly signIn: RemoteSignIn | undefined;
+  readonly signIn: RemoteSignIn;
   readonly onNotification: (method: string, params: unknown) => Effect.Effect<void>;
 }) {
   const ended = yield* Deferred.make<RemoteMcpError>();
+  const end = (error: RemoteMcpError) => Deferred.doneUnsafe(ended, Effect.succeed(error));
   const run = Effect.runPromiseWith(yield* Effect.context<never>());
   const endpoint = new URL(input.url);
-  // The server's own headers, such as an API key, and the sign-in go to the endpoint alone.
-  const signIn = input.signIn;
+  const { signIn } = input;
   // Set once the server refuses a request for a scope this sign-in lacks; only signing in again,
   // asking for that scope, can help, so the connection ends asking for it.
   let scopeRequired = false;
-  const scopeError = new RemoteMcpError({
-    message: "The server needs more access. Sign in again to grant it.",
-    needsSignIn: true,
-  });
+  // The server's own headers, such as an API key, and the sign-in go to the endpoint alone.
   const bound = credentialedFetch({
     origin: endpoint.origin,
     pathname: endpoint.pathname,
     headers: async () => {
-      const token = await signIn?.accessToken();
+      const token = signIn.accessToken();
       return token === undefined
         ? input.headers
         : { ...input.headers, authorization: `Bearer ${token}` };
     },
   });
   // Renewal and refusals are handled here, beneath the SDK, so every request it makes is covered,
-  // the background notification stream included. Only the token the server refused is renewed,
-  // once for every request that sent it: a refresh token is often good for one exchange.
+  // the background notification stream included. Requests refused together share one renewal.
   let refreshing: Promise<void> | undefined;
   const fetch: typeof bound = async (url, init) => {
-    const sent = await signIn?.accessToken();
+    const sent = signIn.accessToken();
     let response = await bound(url, init);
-    if (signIn !== undefined && response.status === 401) {
-      const challenge = extractWWWAuthenticateParams(response);
+    if (response.status === 401) {
+      signIn.refused(extractWWWAuthenticateParams(response));
       await response.body?.cancel();
       try {
-        if ((await signIn.accessToken()) === sent) {
-          refreshing ??= signIn.refresh(challenge).finally(() => {
+        // A request sent before a renewal finished just goes again with the renewed token.
+        if (signIn.accessToken() === sent) {
+          refreshing ??= signIn.refresh().finally(() => {
             refreshing = undefined;
           });
           await refreshing;
         }
       } catch (cause) {
-        if (cause instanceof UnauthorizedError) {
-          Deferred.doneUnsafe(
-            ended,
-            Effect.succeed(
-              new RemoteMcpError({
-                message: "The server needs you to sign in.",
-                needsSignIn: true,
-              }),
-            ),
-          );
-        }
+        if (cause instanceof UnauthorizedError) end(signInAgain);
         throw cause;
       }
       response = await bound(url, init);
       // Refused again with a renewed token: only signing in again can help, whichever request
       // it was, so the connection ends rather than staying listed as running.
-      if (response.status === 401) {
-        Deferred.doneUnsafe(
-          ended,
-          Effect.succeed(
-            new RemoteMcpError({ message: "The server needs you to sign in.", needsSignIn: true }),
-          ),
-        );
-      }
+      if (response.status === 401) end(signInAgain);
     }
     // Seen on any request, the background stream included, so it ends the connection at once.
     if (response.status === 403) {
       const { error, scope } = extractWWWAuthenticateParams(response);
       if (error === "insufficient_scope") {
         scopeRequired = true;
-        if (scope !== undefined) await signIn?.requireScope(scope);
-        Deferred.doneUnsafe(ended, Effect.succeed(scopeError));
+        signIn.refused({ scope });
+        end(scopeError);
       }
     }
     return response;
@@ -201,12 +187,7 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
     // Only the client in use ends the connection; one replaced after a lost session does not.
     client.onclose = () => {
       if (client !== current) return;
-      Deferred.doneUnsafe(
-        ended,
-        Effect.succeed(
-          new RemoteMcpError({ message: "The connection closed.", needsSignIn: false }),
-        ),
-      );
+      end(new RemoteMcpError({ message: "The connection closed.", needsSignIn: false }));
     };
   };
   watchClose(current);

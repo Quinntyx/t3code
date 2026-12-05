@@ -55,12 +55,28 @@ export const McpCatalogSearchResult = Schema.Struct({
 });
 export type McpCatalogSearchResult = typeof McpCatalogSearchResult.Type;
 
+/** What to install: a directory listing, resolved by each destination, or a pasted document. */
+export const McpInstallSource = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("listing"),
+    ref: McpCatalogRef,
+    variant: Schema.optionalKey(McpVariantRef),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("document"),
+    /** A `server.json` or an MCPB manifest, as pasted. */
+    document: Schema.Unknown,
+    /** Where a pasted MCPB manifest's files are on the destination machine. */
+    bundleDir: Schema.optionalKey(TrimmedNonEmptyString),
+  }),
+]);
+export type McpInstallSource = typeof McpInstallSource.Type;
+
 export const McpCatalogInstallInput = Schema.Struct({
   /** Chosen by the client once per install and shared by every destination; must be new here. */
   id: TrimmedNonEmptyString.check(Schema.isMaxLength(80)),
   toolName: TrimmedNonEmptyString,
-  ref: McpCatalogRef,
-  variant: Schema.optionalKey(McpVariantRef),
+  source: McpInstallSource,
   config: Schema.Record(Schema.String, RegisteredMcpServerConfigValue),
 });
 export type McpCatalogInstallInput = typeof McpCatalogInstallInput.Type;
@@ -111,8 +127,8 @@ export const McpServerIdInput = Schema.Struct({ id: TrimmedNonEmptyString });
 export type McpServerIdInput = typeof McpServerIdInput.Type;
 
 export const McpServerSignInStartResult = Schema.Struct({
-  /** The page to approve the sign-in on; null when the stored sign-in still works. */
-  authorizationUrl: Schema.NullOr(TrimmedNonEmptyString),
+  /** The page to approve the sign-in on. */
+  authorizationUrl: TrimmedNonEmptyString,
 });
 export type McpServerSignInStartResult = typeof McpServerSignInStartResult.Type;
 

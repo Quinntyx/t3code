@@ -140,13 +140,10 @@ export const RegisteredMcpServerEntry = Schema.Struct({
 export type RegisteredMcpServerEntry = typeof RegisteredMcpServerEntry.Type;
 
 /**
- * A change to an existing entry: only the fields it names, so two edits cannot undo each other,
- * and never one that adds back an entry removed meanwhile. An update replaces the source this way.
+ * A client's change to an existing entry: only the fields it names, so two edits cannot undo each
+ * other. Adding, updating and removing a server go through `McpCatalogService` instead.
  */
 export const RegisteredMcpServerEdit = Schema.Struct({
-  name: Schema.optionalKey(TrimmedNonEmptyString),
-  source: Schema.optionalKey(RegisteredMcpServerSource),
-  metadata: Schema.optionalKey(RegisteredMcpServerMetadata),
   enabled: Schema.optionalKey(Schema.Boolean),
   toolName: Schema.optionalKey(TrimmedNonEmptyString),
   /** Merged per key; null clears a value. */

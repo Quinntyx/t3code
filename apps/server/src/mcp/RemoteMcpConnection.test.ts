@@ -102,7 +102,7 @@ it.live(
       const connection = yield* connectRemote({
         url: endpoint.url,
         headers: { "x-api-key": "k" },
-        signIn: undefined,
+        signIn: { accessToken: () => undefined, refresh: async () => {}, refused: () => {} },
         onNotification: () => Effect.void,
       });
       const [echo] = yield* connection.listTools;
@@ -126,19 +126,23 @@ it.live("renews a refused sign-in once for every request waiting on it", () =>
     let token = "t1";
     let refreshes = 0;
     const required: Array<string> = [];
+    const challenges: Array<string | undefined> = [];
+    const refused = (challenge: { readonly scope?: string | undefined }) => {
+      if (challenge.scope !== undefined) required.push(challenge.scope);
+    };
     const connection = yield* connectRemote({
       url: endpoint.url,
       headers: {},
       signIn: {
-        accessToken: async () => token,
-        refresh: async (challenge) => {
+        accessToken: () => token,
+        refresh: async () => {
           refreshes += 1;
-          // Renewal works from the refused request's own challenge.
-          expect(challenge.resourceMetadataUrl?.href).toBe("https://auth.example/meta");
           token = "t2";
         },
-        requireScope: async (scope) => {
-          required.push(scope);
+        // The refused request's challenge is kept for the next sign-in.
+        refused: (challenge) => {
+          challenges.push(challenge.resourceMetadataUrl?.href);
+          refused(challenge);
         },
       },
       onNotification: () => Effect.void,
@@ -153,16 +157,13 @@ it.live("renews a refused sign-in once for every request waiting on it", () =>
       [{ type: "text", text: "echoed" }],
     ]);
     expect(refreshes).toBe(1);
+    expect(challenges).toContain("https://auth.example/meta");
 
     // A renewed token the server still refuses ends the connection asking to sign in.
     const stale = yield* connectRemote({
       url: endpoint.url,
       headers: {},
-      signIn: {
-        accessToken: async () => "t2",
-        refresh: async () => {},
-        requireScope: async () => {},
-      },
+      signIn: { accessToken: () => "t2", refresh: async () => {}, refused: () => {} },
       onNotification: () => Effect.void,
     });
     endpoint.rotate("t3");
@@ -177,34 +178,22 @@ it.live("renews a refused sign-in once for every request waiting on it", () =>
     expect((yield* connection.ended).needsSignIn).toBe(true);
 
     // Refused while connecting, as after the server raised its scope while T3 was off, it is the same.
-    const refused = yield* Effect.flip(
+    const rejected = yield* Effect.flip(
       connectRemote({
         url: endpoint.url,
         headers: {},
-        signIn: {
-          accessToken: async () => token,
-          refresh: async () => {},
-          requireScope: async (scope) => {
-            required.push(scope);
-          },
-        },
+        signIn: { accessToken: () => token, refresh: async () => {}, refused },
         onNotification: () => Effect.void,
       }),
     );
-    expect(refused.needsSignIn).toBe(true);
+    expect(rejected.needsSignIn).toBe(true);
 
     // An endpoint key with too little scope, before any sign-in, is kept for the first one.
     const keyed = yield* Effect.flip(
       connectRemote({
         url: endpoint.url,
         headers: { authorization: `Bearer ${token}` },
-        signIn: {
-          accessToken: async () => undefined,
-          refresh: async () => {},
-          requireScope: async (scope) => {
-            required.push(scope);
-          },
-        },
+        signIn: { accessToken: () => undefined, refresh: async () => {}, refused },
         onNotification: () => Effect.void,
       }),
     );

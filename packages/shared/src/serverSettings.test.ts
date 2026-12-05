@@ -680,7 +680,7 @@ describe("serverSettings helpers", () => {
     expect(Object.keys(removed.usageLimitSources)).toEqual([hubB]);
   });
 
-  it("adds, edits and removes registered MCP servers so concurrent edits cannot clobber", () => {
+  it("edits registered MCP servers per field so concurrent edits cannot clobber", () => {
     const server = (id: string, name: string, enabled = true) => ({
       id,
       name,
@@ -692,85 +692,34 @@ describe("serverSettings helpers", () => {
       },
       config: {},
     });
-    const notes = server("notes", "Notes");
-    const calendar = server("calendar", "Calendar");
     const current = {
       ...DEFAULT_SERVER_SETTINGS,
-      registeredMcpServers: [notes, server("mail", "Mail", false)],
+      registeredMcpServers: [server("notes", "Notes"), server("mail", "Mail", false)],
     };
 
-    const added = applyServerSettingsPatch(current, {
-      registeredMcpServers: { calendar },
-    });
-    expect(added.registeredMcpServers.map((entry) => entry.id)).toEqual([
-      "notes",
-      "mail",
-      "calendar",
-    ]);
-
-    // Two edits made from the same snapshot, as a field's blur and a toggle's click are.
-    const edited = [
+    // Two edits made from the same snapshot, as a field's blur and a toggle's click are. An edit of
+    // a server removed meanwhile adds nothing back.
+    const edits: ReadonlyArray<NonNullable<ServerSettingsPatch["registeredMcpServers"]>> = [
       { notes: { config: { REGION: "eu", HOME: "/notes" } } },
       { notes: { enabled: false } },
-      { notes: { config: { HOME: null } } },
-    ].reduce(
+      { notes: { config: { HOME: null } }, gone: { enabled: true } },
+    ];
+    const edited = edits.reduce<ServerSettings>(
       (settings, registeredMcpServers) =>
         applyServerSettingsPatch(settings, { registeredMcpServers }),
-      added,
+      current,
     );
     expect(
       edited.registeredMcpServers.map((entry) => [entry.id, entry.enabled, entry.config]),
     ).toEqual([
       ["notes", false, { REGION: "eu" }],
       ["mail", false, {}],
-      ["calendar", true, {}],
     ]);
 
-    const removed = applyServerSettingsPatch(edited, {
-      registeredMcpServers: { mail: null, calendar: { ...calendar, toolName: "cal" } },
+    // Two servers sharing a tool prefix would hide one's tools, so that rename is not taken.
+    const renamed = applyServerSettingsPatch(edited, {
+      registeredMcpServers: { mail: { toolName: "notes" } },
     });
-    expect(removed.registeredMcpServers.map((entry) => [entry.id, entry.toolName])).toEqual([
-      ["notes", "notes"],
-      ["calendar", "cal"],
-    ]);
-
-    // An update replaces the source as an edit: it keeps the switch and values set meanwhile, and
-    // a server removed meanwhile stays removed.
-    const source = { kind: "server.json" as const, document: { name: "acme/Notes", version: "2" } };
-    const updated = applyServerSettingsPatch(removed, {
-      registeredMcpServers: { notes: { source, config: { HOME: null } }, mail: { source } },
-    });
-    expect(
-      updated.registeredMcpServers.map((entry) => [entry.id, entry.enabled, entry.source]),
-    ).toEqual([
-      ["notes", false, source],
-      ["calendar", true, calendar.source],
-    ]);
-  });
-
-  it("ignores an add or edit that would give two servers the same tool prefix", () => {
-    const server = (id: string, toolName: string) => ({
-      id,
-      name: id,
-      toolName,
-      enabled: true,
-      source: { kind: "server.json" as const, document: { name: `acme/${id}`, packages: [] } },
-      config: {},
-    });
-    const current = {
-      ...DEFAULT_SERVER_SETTINGS,
-      registeredMcpServers: [server("notes", "notes")],
-    };
-    const next = applyServerSettingsPatch(current, {
-      registeredMcpServers: { other: server("other", "notes"), notes: { enabled: false } },
-    });
-    expect(next.registeredMcpServers.map((entry) => [entry.id, entry.enabled])).toEqual([
-      ["notes", false],
-    ]);
-    const renamed = applyServerSettingsPatch(
-      { ...current, registeredMcpServers: [server("notes", "notes"), server("mail", "mail")] },
-      { registeredMcpServers: { mail: { toolName: "notes" } } },
-    );
     expect(renamed.registeredMcpServers.map((entry) => entry.toolName)).toEqual(["notes", "mail"]);
   });
 

@@ -2048,12 +2048,9 @@ export const ServerSettingsPatch = Schema.Struct({
   emailNotmuchConfigFile: Schema.optionalKey(TrimmedString),
   emailInboxAccounts: Schema.optionalKey(Schema.Array(EmailInboxAccountConfig)),
   emailRefreshCommand: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
-  /** Per id, keeping list order: a whole entry adds or replaces, an edit merges, null removes. */
+  /** Per id, merged into an existing entry; one that no longer exists is left alone. */
   registeredMcpServers: Schema.optionalKey(
-    Schema.Record(
-      RegisteredMcpServerEntry.fields.id,
-      Schema.NullOr(Schema.Union([RegisteredMcpServerEntry, RegisteredMcpServerEdit])),
-    ),
+    Schema.Record(RegisteredMcpServerEntry.fields.id, RegisteredMcpServerEdit),
   ),
   ghqCloneLayout: Schema.optionalKey(Schema.Boolean),
   textGenerationModelSelection: Schema.optionalKey(ModelSelectionPatch),

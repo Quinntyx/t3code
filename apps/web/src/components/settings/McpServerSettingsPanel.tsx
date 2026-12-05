@@ -229,13 +229,6 @@ function ServerDetail({
                           });
                           return;
                         }
-                        if (result.value.authorizationUrl === null) {
-                          toastManager.add({
-                            type: "info",
-                            title: gt("Already signed in"),
-                          });
-                          return;
-                        }
                         setAuthorizationUrl(result.value.authorizationUrl);
                       })();
                     }}

@@ -1,6 +1,7 @@
 import {
   AuthSettingsWriteScope,
   type EnvironmentId,
+  type McpCatalogInstallInput,
   type McpServerRuntimeState,
   type RegisteredMcpServerEntry,
 } from "@t3tools/contracts";
@@ -14,6 +15,7 @@ import { useState, type ComponentProps, type ReactNode } from "react";
 
 import { readEnvironmentScope } from "../../state/session";
 import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -78,7 +80,14 @@ export function CapabilitiesSettingsPanel() {
   const labelOf = (environmentId: EnvironmentId) =>
     targets.find((target) => target.environmentId === environmentId)?.label ?? environmentId;
 
-  const remove = (id: string) => updateSettings({ registeredMcpServers: { [id]: null } });
+  const install = useAtomCommand(serverEnvironment.installMcpServer, { reportFailure: true });
+  const removeServer = useAtomCommand(serverEnvironment.removeMcpServer, { reportFailure: true });
+  const remove = (id: string, environmentIds: ReadonlyArray<EnvironmentId>) => {
+    for (const environmentId of environmentIds) void removeServer({ environmentId, input: { id } });
+  };
+  const writable = targets.filter((target) =>
+    readEnvironmentScope(target.environmentId, AuthSettingsWriteScope),
+  );
   const status = (environmentId: EnvironmentId, entry: RegisteredMcpServerEntry) => (
     <ServerStatus enabled={entry.enabled} state={stateOf(environmentId, entry.id)} />
   );
@@ -115,7 +124,12 @@ export function CapabilitiesSettingsPanel() {
                     aria-label={gt("Run {name}", { name: entry.name })}
                   />
                 }
-                resetAction={<RemoveButton name={entry.name} onClick={() => remove(entry.id)} />}
+                resetAction={
+                  <RemoveButton
+                    name={entry.name}
+                    onClick={() => remove(entry.id, [environment.environmentId])}
+                  />
+                }
               />
             ))
           : grouped.map((row) => {
@@ -152,7 +166,17 @@ export function CapabilitiesSettingsPanel() {
                       aria-label={gt("Run {name}", { name: row.name })}
                     />
                   }
-                  resetAction={<RemoveButton name={row.name} onClick={() => remove(row.id)} />}
+                  resetAction={
+                    <RemoveButton
+                      name={row.name}
+                      onClick={() =>
+                        remove(
+                          row.id,
+                          row.environments.map(({ environmentId }) => environmentId),
+                        )
+                      }
+                    />
+                  }
                 />
               );
             })}
@@ -173,10 +197,10 @@ export function CapabilitiesSettingsPanel() {
       <AddServerForm
         // Checked against every environment it is added to, so no prefix or id repeats on any of them.
         existing={targets.flatMap((target) => target.settings.registeredMcpServers)}
-        writable={targets
-          .filter((target) => readEnvironmentScope(target.environmentId, AuthSettingsWriteScope))
-          .map((target) => target.label)}
-        onAdd={(entry) => updateSettings({ registeredMcpServers: { [entry.id]: entry } })}
+        writable={writable.map((target) => target.label)}
+        onAdd={(input) => {
+          for (const { environmentId } of writable) void install({ environmentId, input });
+        }}
       />
     </SettingsPageContainer>
   );
@@ -289,7 +313,7 @@ function AddServerForm({
 }: {
   readonly existing: ReadonlyArray<RegisteredMcpServerEntry>;
   readonly writable: ReadonlyArray<string>;
-  readonly onAdd: (entry: RegisteredMcpServerEntry) => void;
+  readonly onAdd: (input: McpCatalogInstallInput) => void;
 }) {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
@@ -322,24 +346,7 @@ function AddServerForm({
   const add = () => {
     if (draft === null) return;
     const mcpb = draft.parsed.sourceKind === "mcpb";
-    const candidate: RegisteredMcpServerEntry = {
-      id: newServerId(draft.parsed.name),
-      name: draft.parsed.name,
-      toolName: toolName.trim(),
-      enabled: true,
-      source: mcpb
-        ? { kind: "mcpb", manifest: draft.json, bundleDir: bundleDir.trim() }
-        : {
-            kind: "server.json",
-            document: draft.json,
-            ...(draft.parsed.variant === undefined
-              ? {}
-              : {
-                  variant: { kind: draft.parsed.variant.kind, index: draft.parsed.variant.index },
-                }),
-          },
-      config: {},
-    };
+    const candidate = { id: newServerId(draft.parsed.name), toolName: toolName.trim() };
     const problem = validateEntry(candidate, existing);
     if (problem !== null) {
       setError(problem);
@@ -355,7 +362,15 @@ function AddServerForm({
       );
       return;
     }
-    onAdd(candidate);
+    onAdd({
+      ...candidate,
+      source: {
+        kind: "document",
+        document: draft.json,
+        ...(mcpb ? { bundleDir: bundleDir.trim() } : {}),
+      },
+      config: {},
+    });
     setText("");
     setBundleDir("");
     setDraft(null);

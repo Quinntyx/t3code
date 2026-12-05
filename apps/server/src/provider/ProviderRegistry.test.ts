@@ -449,7 +449,7 @@ function makeMutableServerSettingsService(
           return next;
         }),
       withSettingsSnapshot: (use) => Ref.get(settingsRef).pipe(Effect.flatMap(use)),
-      fileReadable: Effect.succeed(true),
+      updateRegisteredMcpServers: () => Effect.die("Unexpected MCP server change"),
       get streamChanges() {
         return Stream.fromPubSub(changes);
       },

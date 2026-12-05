@@ -9,7 +9,6 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeZlib from "node:zlib";
 
 import * as ServerConfig from "../config.ts";
-import * as ServerSettings from "../serverSettings.ts";
 import * as McpBundleInstaller from "./McpBundleInstaller.ts";
 
 interface ZipEntryInput {
@@ -80,31 +79,16 @@ const manifest = JSON.stringify({
   },
 });
 
-const layerInstaller = (registeredBundleDirs: (root: string) => ReadonlyArray<string> = () => []) =>
-  Layer.unwrap(
-    Effect.gen(function* () {
-      const config = yield* ServerConfig.ServerConfig;
-      const path = yield* Path.Path;
-      const root = path.join(config.stateDir, "mcp-bundles");
-      return McpBundleInstaller.layer.pipe(
-        Layer.provide(
-          ServerSettings.ServerSettingsService.layerTest({
-            registeredMcpServers: registeredBundleDirs(root).map((bundleDir, index) => ({
-              id: `kept-${index}`,
-              name: "Kept",
-              toolName: `kept${index}`,
-              enabled: false,
-              source: { kind: "mcpb" as const, manifest: {}, bundleDir },
-              config: {},
-            })),
-          }),
-        ),
-      );
-    }),
-  ).pipe(
+const layerInstaller = () =>
+  McpBundleInstaller.layer.pipe(
     Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcpb-test-" })),
     Layer.provideMerge(NodeServices.layer),
   );
+
+const bundleRoot = Effect.gen(function* () {
+  const path = yield* Path.Path;
+  return path.join((yield* ServerConfig.ServerConfig).stateDir, "mcp-bundles");
+});
 
 describe("McpBundleInstaller", () => {
   it.live("unpacks a bundle wrapped in one folder into the server's own directory", () =>
@@ -117,17 +101,18 @@ describe("McpBundleInstaller", () => {
         { name: "acme/server.js", content: "start()", mode: 0o104755 },
       ]);
       const sha256 = NodeCrypto.createHash("sha256").update(bytes).digest("hex");
-      const installed = yield* bundles.install({ id: "acme-1a2b3c", bytes, sha256 });
+      const installed = yield* bundles.install({ bytes, sha256 });
 
-      expect(path.dirname(installed.bundleDir)).toBe(bundles.root);
-      expect(path.basename(installed.bundleDir)).toMatch(/^acme-1a2b3c-[0-9a-f]{8}$/u);
+      // Named by its digest, so installing the same bundle again finds it in place.
+      expect(installed.bundleDir).toBe(path.join(yield* bundleRoot, sha256));
       expect(installed.manifest).toMatchObject({ name: "acme-tools" });
       // setuid never survives; the execute bit does.
       expect((yield* fs.stat(path.join(installed.bundleDir, "server.js"))).mode & 0o7777).toBe(
         0o755,
       );
       // Nothing but the installed directory is left in the root.
-      expect(yield* fs.readDirectory(bundles.root)).toEqual([path.basename(installed.bundleDir)]);
+      expect(yield* fs.readDirectory(yield* bundleRoot)).toEqual([sha256]);
+      expect(yield* bundles.install({ bytes })).toEqual({ ...installed, created: false });
     }).pipe(Effect.provide(layerInstaller())),
   );
 
@@ -156,9 +141,9 @@ describe("McpBundleInstaller", () => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const bundles = yield* McpBundleInstaller.McpBundleInstaller;
-      const error = yield* Effect.flip(bundles.install({ id: "bad", bytes: zipBuffer(entries) }));
+      const error = yield* Effect.flip(bundles.install({ bytes: zipBuffer(entries) }));
       expect(error.message).toContain(message);
-      expect(yield* fs.readDirectory(bundles.root)).toEqual([]);
+      expect(yield* fs.readDirectory(yield* bundleRoot)).toEqual([]);
     }).pipe(Effect.provide(layerInstaller())),
   );
 
@@ -166,20 +151,18 @@ describe("McpBundleInstaller", () => {
     Effect.gen(function* () {
       const bundles = yield* McpBundleInstaller.McpBundleInstaller;
       const bytes = zipBuffer([{ name: "manifest.json", content: manifest }]);
-      const error = yield* Effect.flip(
-        bundles.install({ id: "acme", bytes, sha256: "00".repeat(32) }),
-      );
+      const error = yield* Effect.flip(bundles.install({ bytes, sha256: "00".repeat(32) }));
       expect(error.message).toContain("SHA-256");
     }).pipe(Effect.provide(layerInstaller())),
   );
 
-  it.live("removes at startup what no registration names, and discards only its own folders", () =>
+  it.live("clears interrupted staging at startup and releases only its own folders", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const config = yield* ServerConfig.ServerConfig;
       const root = path.join(config.stateDir, "mcp-bundles");
-      for (const name of ["kept", "orphan", ".staging-abc"]) {
+      for (const name of ["installed", ".staging-abc"]) {
         yield* fs.makeDirectory(path.join(root, name), { recursive: true });
       }
       const outside = path.join(config.stateDir, "pasted-bundle");
@@ -187,35 +170,14 @@ describe("McpBundleInstaller", () => {
 
       yield* Effect.gen(function* () {
         const bundles = yield* McpBundleInstaller.McpBundleInstaller;
-        expect(yield* fs.readDirectory(root)).toEqual(["kept"]);
-        yield* bundles.discard(outside);
+        expect(yield* fs.readDirectory(root)).toEqual(["installed"]);
+        yield* bundles.release(outside);
+        yield* bundles.release(root);
         expect(yield* fs.exists(outside)).toBe(true);
-        // Spellings that resolve to the root or above it name nothing the installer made.
-        yield* bundles.discard(`${root}/..`);
-        yield* bundles.discard(`${root}/kept/..`);
-        expect(yield* fs.readDirectory(root)).toEqual(["kept"]);
-        yield* bundles.discard(path.join(root, "kept"));
+        expect(yield* fs.readDirectory(root)).toEqual(["installed"]);
+        yield* bundles.release(path.join(root, "installed"));
         expect(yield* fs.readDirectory(root)).toEqual([]);
-      }).pipe(
-        Effect.provide(
-          McpBundleInstaller.layer.pipe(
-            Layer.provide(
-              ServerSettings.ServerSettingsService.layerTest({
-                registeredMcpServers: [
-                  {
-                    id: "kept",
-                    name: "Kept",
-                    toolName: "kept",
-                    enabled: false,
-                    source: { kind: "mcpb", manifest: {}, bundleDir: path.join(root, "kept") },
-                    config: {},
-                  },
-                ],
-              }),
-            ),
-          ),
-        ),
-      );
+      }).pipe(Effect.provide(McpBundleInstaller.layer));
     }).pipe(
       Effect.provide(
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcpb-sweep-" }).pipe(
@@ -225,31 +187,3 @@ describe("McpBundleInstaller", () => {
     ),
   );
 });
-
-it.live("removes nothing at startup while the settings file cannot be read", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const config = yield* ServerConfig.ServerConfig;
-    const root = path.join(config.stateDir, "mcp-bundles");
-    yield* fs.makeDirectory(path.join(root, "installed"), { recursive: true });
-    // An unreadable file answers defaults, which name no servers.
-    const unreadableSettings = Layer.effect(
-      ServerSettings.ServerSettingsService,
-      Effect.map(ServerSettings.ServerSettingsService, (settings) => ({
-        ...settings,
-        fileReadable: Effect.succeed(false),
-      })),
-    ).pipe(Layer.provide(ServerSettings.ServerSettingsService.layerTest()));
-    yield* McpBundleInstaller.McpBundleInstaller.pipe(
-      Effect.provide(McpBundleInstaller.layer.pipe(Layer.provide(unreadableSettings))),
-    );
-    expect(yield* fs.readDirectory(root)).toEqual(["installed"]);
-  }).pipe(
-    Effect.provide(
-      ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcpb-unreadable-" }).pipe(
-        Layer.provideMerge(NodeServices.layer),
-      ),
-    ),
-  ),
-);

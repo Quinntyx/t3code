@@ -128,22 +128,8 @@ export function mapSettingsSecrets(
   };
 }
 
-export const REGISTERED_MCP_SECRET_PREFIX = "registered-mcp-";
-
 /** Where a registered server's sign-in is kept, beside its document and values. */
 export const registeredMcpOAuthSecretName = (id: string) => `registered-mcp-oauth-${encode(id)}`;
-
-/** Whether `secretName` holds the document, a value or the sign-in of one of the servers `ids`. */
-export const isRegisteredMcpSecretOf = (secretName: string, ids: ReadonlyArray<string>) =>
-  ids.some((id) => {
-    const owner = encode(id);
-    return (
-      secretName === `registered-mcp-source-${owner}` ||
-      secretName === registeredMcpOAuthSecretName(id) ||
-      secretName.startsWith(`registered-mcp-${owner}-`) ||
-      secretName.startsWith(`registered-mcp-list-${owner}-`)
-    );
-  });
 
 const parseJson = (text: string): unknown => {
   try {

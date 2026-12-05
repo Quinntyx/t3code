@@ -757,13 +757,13 @@ const layerServerRestart = Layer.effect(
 // read the same instance and their children share the server's own process lifetime.
 const layerExternalMcpServers = ExternalMcpServers.layer.pipe(
   Layer.provide(McpRemoteAuth.layer.pipe(Layer.provide(ServerSecretStore.layer))),
-  Layer.provideMerge(McpBundleInstaller.layer),
   Layer.provideMerge(layerServerSettings),
 );
 const layerExternalMcpServersStartUp = ExternalMcpServers.layerReconciler.pipe(
   Layer.provide(layerExternalMcpServers),
 );
 const layerMcpCatalogService = McpCatalogService.layer.pipe(
+  Layer.provide(McpBundleInstaller.layer),
   Layer.provide(layerSourceControlProviderRegistry),
   Layer.provideMerge(layerExternalMcpServers),
 );

@@ -28,7 +28,7 @@ export const defaultToolName = (name: string) => {
 
 /** Everything wrong with a candidate entry, so the form can refuse to save it. */
 export const validateEntry = (
-  candidate: RegisteredMcpServerEntry,
+  candidate: Pick<RegisteredMcpServerEntry, "id" | "toolName">,
   others: ReadonlyArray<RegisteredMcpServerEntry>,
 ): string | null => {
   if (!isValidMcpToolName(candidate.toolName)) {

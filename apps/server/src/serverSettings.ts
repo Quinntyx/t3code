@@ -15,6 +15,7 @@ import {
   ResponseStreamingMode,
   ServerSettings,
   ServerSettingsError,
+  type RegisteredMcpServerEntry,
   type ServerSettingsPatch,
   type ManagedPolicySummary,
   globalIdleCompaction,
@@ -69,10 +70,8 @@ import {
 } from "./sourceControl/sourceControlHostSecrets.ts";
 
 import {
-  isRegisteredMcpSecretOf,
   mapSettingsSecrets,
   mapSettingsSecretValues,
-  REGISTERED_MCP_SECRET_PREFIX,
   withoutRemovedSecretProviderReferences,
   withoutRedirectedSimlockTokens,
   SECRET_REDACTED,
@@ -197,31 +196,6 @@ export function redactServerSettingsForClient(
   };
 }
 
-/**
- * A client shown a number or switch as only "set" may send that marker back with a whole entry;
- * it keeps the saved value rather than becoming text.
- */
-function withEchoedMcpValues(current: ServerSettings, next: ServerSettings): ServerSettings {
-  const saved = new Map(current.registeredMcpServers.map((entry) => [entry.id, entry.config]));
-  return {
-    ...next,
-    registeredMcpServers: next.registeredMcpServers.map((entry) => {
-      const before = saved.get(entry.id);
-      if (before === undefined) return entry;
-      const config = Object.fromEntries(
-        Object.entries(entry.config).map(([key, value]) => {
-          const kept = before[key];
-          return value === SECRET_REDACTED &&
-            (typeof kept === "number" || typeof kept === "boolean")
-            ? [key, kept]
-            : [key, value];
-        }),
-      );
-      return { ...entry, config };
-    }),
-  };
-}
-
 /** A client shown a reference as a saved secret sends that marker back; it keeps the reference. */
 function withEchoedSecretReferences(current: ServerSettings, next: ServerSettings): ServerSettings {
   const references = new Map<string, SecretReference>();
@@ -327,12 +301,6 @@ export class ServerSettingsService extends Context.Service<
 
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
 
-    /**
-     * False while settings.json exists but cannot be parsed, when `getSettings` answers defaults.
-     * Anything that deletes data because a setting is gone must not act on those defaults.
-     */
-    readonly fileReadable: Effect.Effect<boolean>;
-
     readonly updateSettings: (
       patch: ServerSettingsPatch,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
@@ -341,6 +309,17 @@ export class ServerSettingsService extends Context.Service<
       mutation: ProviderInstanceMutation,
       patch?: ServerSettingsPatch,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+
+    /**
+     * Replaces the registered MCP servers with what `change` makes of them while no other write
+     * can run, so a check `change` makes still holds when it saves. Entries carry their stored form:
+     * a value kept in the secret store reads as the redaction marker and keeps its secret.
+     */
+    readonly updateRegisteredMcpServers: <E>(
+      change: (
+        current: ReadonlyArray<RegisteredMcpServerEntry>,
+      ) => Effect.Effect<ReadonlyArray<RegisteredMcpServerEntry>, E>,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError | E>;
 
     readonly withSettingsSnapshot: <A, E, R>(
       use: (settings: ServerSettings) => Effect.Effect<A, E, R>,
@@ -378,9 +357,9 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   const writeSemaphore = yield* Semaphore.make(1);
   const getSettings = Ref.get(currentSettingsRef).pipe(Effect.map(resolveTextGenerationProvider));
 
-  const updateTestSettings = (
-    update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
-  ): Effect.Effect<ServerSettings, ServerSettingsError> =>
+  const updateTestSettings = <E = never>(
+    update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError | E>,
+  ): Effect.Effect<ServerSettings, ServerSettingsError | E> =>
     writeSemaphore.withPermits(1)(
       Ref.get(currentSettingsRef).pipe(
         Effect.flatMap(update),
@@ -407,9 +386,14 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
           return applyProviderInstanceMutation(patched, mutation);
         }),
       ),
+    updateRegisteredMcpServers: (change) =>
+      updateTestSettings((currentSettings) =>
+        change(currentSettings.registeredMcpServers).pipe(
+          Effect.map((registeredMcpServers) => ({ ...currentSettings, registeredMcpServers })),
+        ),
+      ),
     withSettingsSnapshot: (use) =>
       writeSemaphore.withPermits(1)(getSettings.pipe(Effect.flatMap(use))),
-    fileReadable: Effect.succeed(true),
     streamChanges: Stream.empty,
     subscribeChanges: Effect.succeed(Stream.empty),
   } satisfies ServerSettingsService["Service"];
@@ -1040,26 +1024,6 @@ const make = Effect.gen(function* () {
     Effect.andThen(Cache.get(settingsCache, cacheKey)),
   );
 
-  // At startup, before anything can register a server: one removed while T3 was not running left
-  // its document, values and sign-in in the store, and nothing else would delete them. Settings
-  // that could not be read say nothing about what is registered, so nothing goes then.
-  const startup = yield* Cache.get(settingsCache, cacheKey).pipe(Effect.option);
-  if (
-    Option.isSome(startup) &&
-    Option.isNone(startup.value.parseFailure) &&
-    secretStore.names !== undefined
-  ) {
-    const ids = startup.value.settings.registeredMcpServers.map((entry) => entry.id);
-    const stored = yield* secretStore
-      .names(REGISTERED_MCP_SECRET_PREFIX)
-      .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
-    for (const name of stored) {
-      if (!isRegisteredMcpSecretOf(name, ids)) yield* secretStore.remove(name).pipe(Effect.ignore);
-    }
-  }
-  // The first reader loads afresh, as it would have without this look.
-  yield* Cache.invalidate(settingsCache, cacheKey);
-
   const materializeSettingsSecrets = Effect.fn("serverSettings.materializeSettingsSecrets")(
     function* (settings: ServerSettings): Effect.fn.Return<ServerSettings, ServerSettingsError> {
       const storedSecrets = new Map<string, string>();
@@ -1165,45 +1129,42 @@ const make = Effect.gen(function* () {
       const keptSecretNames = new Set<string>();
       const writtenSecretNames = new Set<string>();
       const inlineWrites = new Map<string, SecretChange>();
-      const settings = mapSettingsSecrets(
-        withEchoedSecretReferences(current, withEchoedMcpValues(current, next)),
-        (secret) => {
-          const metadata = {
-            secretName: secret.secretName,
-            ...(secret.providerInstanceId !== undefined
-              ? { providerInstanceId: secret.providerInstanceId }
-              : {}),
-            ...(secret.environmentVariable !== undefined
-              ? { environmentVariable: secret.environmentVariable }
-              : {}),
-          };
-          if (!secret.sensitive) {
-            changes.push({ ...metadata, kind: "remove", operation: "remove-secret" });
-            return { value: secret.value, redacted: false };
-          }
-          if (secret.redacted) {
-            keptSecretNames.add(secret.secretName);
-            nextSecretNames.add(secret.secretName);
-            const inlineValue = inlineValues.get(secret.secretName);
-            if (inlineValue !== undefined) {
-              inlineWrites.set(secret.secretName, {
-                ...metadata,
-                kind: "write",
-                value: textEncoder.encode(inlineValue),
-              });
-            }
-            return { value: "", redacted: true };
-          }
-          if (secret.value.length === 0) {
-            changes.push({ ...metadata, kind: "remove", operation: "remove-secret" });
-            return { value: "", redacted: false };
-          }
+      const settings = mapSettingsSecrets(withEchoedSecretReferences(current, next), (secret) => {
+        const metadata = {
+          secretName: secret.secretName,
+          ...(secret.providerInstanceId !== undefined
+            ? { providerInstanceId: secret.providerInstanceId }
+            : {}),
+          ...(secret.environmentVariable !== undefined
+            ? { environmentVariable: secret.environmentVariable }
+            : {}),
+        };
+        if (!secret.sensitive) {
+          changes.push({ ...metadata, kind: "remove", operation: "remove-secret" });
+          return { value: secret.value, redacted: false };
+        }
+        if (secret.redacted) {
+          keptSecretNames.add(secret.secretName);
           nextSecretNames.add(secret.secretName);
-          writtenSecretNames.add(secret.secretName);
-          changes.push({ ...metadata, kind: "write", value: textEncoder.encode(secret.value) });
+          const inlineValue = inlineValues.get(secret.secretName);
+          if (inlineValue !== undefined) {
+            inlineWrites.set(secret.secretName, {
+              ...metadata,
+              kind: "write",
+              value: textEncoder.encode(inlineValue),
+            });
+          }
           return { value: "", redacted: true };
-        },
-      );
+        }
+        if (secret.value.length === 0) {
+          changes.push({ ...metadata, kind: "remove", operation: "remove-secret" });
+          return { value: "", redacted: false };
+        }
+        nextSecretNames.add(secret.secretName);
+        writtenSecretNames.add(secret.secretName);
+        changes.push({ ...metadata, kind: "write", value: textEncoder.encode(secret.value) });
+        return { value: "", redacted: true };
+      });
       // A legacy inline value only moves to the store when no row in this save replaces it.
       for (const [secretName, change] of inlineWrites) {
         if (!writtenSecretNames.has(secretName)) changes.push(change);
@@ -1308,10 +1269,10 @@ const make = Effect.gen(function* () {
     );
   };
 
-  const updateAndPersistSettings = (
+  const updateAndPersistSettings = <E = never>(
     patch: ServerSettingsPatch,
-    update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
-  ): Effect.Effect<ServerSettings, ServerSettingsError> =>
+    update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError | E>,
+  ): Effect.Effect<ServerSettings, ServerSettingsError | E> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
         const { settings: current, parseFailure } = yield* reloadSettings;
@@ -1392,10 +1353,7 @@ const make = Effect.gen(function* () {
 
   const revalidateAndEmit = writeSemaphore.withPermits(1)(
     Effect.gen(function* () {
-      const { settings, parseFailure } = yield* reloadSettings;
-      // A file that does not parse yields defaults, which are not what the user configured, so
-      // listeners keep the settings they had until the file reads again.
-      if (Option.isSome(parseFailure)) return;
+      const { settings } = yield* reloadSettings;
       yield* emitChange(settings);
     }),
   );
@@ -1536,10 +1494,6 @@ const make = Effect.gen(function* () {
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
-    fileReadable: Cache.get(settingsCache, cacheKey).pipe(
-      Effect.map((loaded) => Option.isNone(loaded.parseFailure)),
-      Effect.orElseSucceed(() => false),
-    ),
     updateSettings: (patch) =>
       updateAndPersistSettings(patch, (current) =>
         ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(
@@ -1554,6 +1508,12 @@ const make = Effect.gen(function* () {
           const patched = applyServerSettingsPatch(current, patch);
           return applyProviderInstanceMutation(patched, mutation);
         }),
+      ),
+    updateRegisteredMcpServers: (change) =>
+      updateAndPersistSettings({}, (current) =>
+        change(current.registeredMcpServers).pipe(
+          Effect.map((registeredMcpServers) => ({ ...current, registeredMcpServers })),
+        ),
       ),
     withSettingsSnapshot,
     get streamChanges() {

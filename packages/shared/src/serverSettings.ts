@@ -256,30 +256,15 @@ function mergeSettingsEntries<Value>(
   return Object.fromEntries(next);
 }
 
-/** `entry` as stored: the view clients are sent is derived again, never kept. */
-const storedMcpServerEntry = ({
-  view: _view,
-  ...entry
-}: RegisteredMcpServerEntry): RegisteredMcpServerEntry => entry;
-
 function mergeRegisteredMcpServers(
   current: ReadonlyArray<RegisteredMcpServerEntry>,
-  patch: Readonly<Record<string, RegisteredMcpServerEntry | RegisteredMcpServerEdit | null>>,
+  patch: Readonly<Record<string, RegisteredMcpServerEdit>>,
 ): Array<RegisteredMcpServerEntry> {
-  const next: Array<RegisteredMcpServerEntry> = [];
-  for (const entry of current) {
-    if (!Object.hasOwn(patch, entry.id)) {
-      next.push(entry);
-      continue;
-    }
-    const change = patch[entry.id]!;
-    if (change === null) continue;
-    if ("id" in change) {
-      next.push(storedMcpServerEntry(change));
-      continue;
-    }
+  const edited = current.map((entry) => {
+    const change = patch[entry.id];
+    if (change === undefined) return entry;
     const { config, ...fields } = change;
-    next.push({
+    return {
       ...entry,
       ...fields,
       config:
@@ -290,27 +275,16 @@ function mergeRegisteredMcpServers(
                 value === null ? [] : [[key, value]],
               ),
             ),
-    });
-  }
-  const existing = new Set(current.map((entry) => entry.id));
-  for (const [id, change] of Object.entries(patch)) {
-    if (change !== null && "id" in change && !existing.has(id)) {
-      next.push(storedMcpServerEntry(change));
-    }
-  }
-  // Two servers sharing a tool prefix would hide one's tools behind the other's, so an add or edit
-  // that would make a duplicate is ignored. Entries this patch does not touch are left as they are.
-  const claimed = new Set(
-    next.flatMap((entry) => (Object.hasOwn(patch, entry.id) ? [] : [entry.toolName])),
-  );
-  return next.flatMap((entry) => {
-    if (!Object.hasOwn(patch, entry.id)) return [entry];
-    const kept = claimed.has(entry.toolName)
-      ? current.find((before) => before.id === entry.id)
+    };
+  });
+  // Two servers sharing a tool prefix would hide one's tools behind the other's, so an edit that
+  // would make a duplicate keeps the entry's prefix as it was.
+  return edited.map((entry, index) => {
+    const before = current[index]!;
+    return entry.toolName !== before.toolName &&
+      edited.some((other) => other.id !== entry.id && other.toolName === entry.toolName)
+      ? { ...entry, toolName: before.toolName }
       : entry;
-    if (kept === undefined) return [];
-    claimed.add(kept.toolName);
-    return [kept];
   });
 }
 

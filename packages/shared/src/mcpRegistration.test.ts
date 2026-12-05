@@ -306,6 +306,12 @@ describe("parseMcpRegistration", () => {
       message: "npx itself does not accept",
     },
     {
+      // The hint becomes the command T3 runs, so it cannot name an arbitrary program.
+      label: "a runtime hint other than the registry's runner",
+      document: serverJson([stdioPackage({ runtimeHint: "sh" })]),
+      message: "runs with sh, not npx",
+    },
+    {
       label: "a package from another npm registry",
       document: serverJson([stdioPackage({ registryBaseUrl: "https://npm.example.com" })]),
       message: "comes from a registry other than npm's default",
@@ -425,12 +431,6 @@ describe("resolveMcpConnection", () => {
         ],
         env: { NOTES_TOKEN: "t" },
       },
-    },
-    {
-      label: "a runtime hint in place of the default runner",
-      document: serverJson([stdioPackage({ runtimeHint: "bunx" })]),
-      config: {},
-      expected: { command: "bunx", args: ["@acme/notes-mcp@1.4.2"], env: {} },
     },
     {
       label: "a runner option given as a positional literal",

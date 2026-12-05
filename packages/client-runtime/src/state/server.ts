@@ -1929,6 +1929,14 @@ export function createServerEnvironmentAtoms<R, E>(
         key: ({ environmentId, input }) => `${environmentId}:${input.id}`,
       },
     }),
+    removeMcpServer: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:mcp-catalog:remove",
+      tag: WS_METHODS.serverRemoveMcpServer,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => `${environmentId}:${input.id}`,
+      },
+    }),
     restartMcpServer: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:mcp-servers:restart",
       tag: WS_METHODS.serverRestartMcpServer,

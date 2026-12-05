@@ -1,13 +1,16 @@
 import { McpServerSignInError } from "@t3tools/contracts";
 import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
 import {
-  auth,
-  extractWWWAuthenticateParams,
-  type OAuthClientProvider,
+  discoverOAuthServerInfo,
+  exchangeAuthorization,
+  refreshAuthorization,
+  registerClient,
+  startAuthorization,
   UnauthorizedError,
 } from "@modelcontextprotocol/sdk/client/auth.js";
-import { OAuthError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { OAuthError, ServerError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type {
+  AuthorizationServerMetadata,
   OAuthClientInformationMixed,
   OAuthClientMetadata,
   OAuthTokens,
@@ -16,10 +19,8 @@ import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import { HttpClient, HttpClientRequest } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
@@ -27,7 +28,6 @@ import {
   credentialedFetch,
   isSecureAddress,
   RefusedRequest,
-  withCredential,
 } from "@t3tools/source-control-core/server/credentialedFetch";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import type { RemoteSignIn } from "./RemoteMcpConnection.ts";
@@ -48,18 +48,41 @@ const CLIENT_METADATA: OAuthClientMetadata = {
   token_endpoint_auth_method: "none",
 };
 
-/** One registered server's sign-in, valid only for the endpoint it was made for. */
-interface StoredSignIn {
-  readonly resource: string;
-  readonly clientInformation?: OAuthClientInformationMixed | undefined;
-  readonly tokens?: OAuthTokens | undefined;
-  /** Scope a request was refused for, asked for at the next sign-in. */
-  readonly scope?: string | undefined;
-  /** Where the tokens were issued; their refresh token goes nowhere else. */
-  readonly tokenOrigin?: string | undefined;
-  /** The metadata address a refused request's challenge named, for a sign-in to start from. */
+/**
+ * Where a sign-in was made and how to renew it, all fixed when the user signed in: renewal goes to
+ * the token endpoint found then, so a refresh token never follows discovery somewhere else.
+ */
+interface Grant {
+  readonly authorizationServer: string;
+  readonly metadata?: AuthorizationServerMetadata | undefined;
+  readonly client: OAuthClientInformationMixed;
+  /** The resource indicator sent at sign-in, sent again on renewal. */
+  readonly resourceIndicator?: string | undefined;
+  /** Where the server's challenge said its resource metadata is, for the next sign-in. */
   readonly resourceMetadataUrl?: string | undefined;
 }
+
+/** One registered server's sign-in, valid only for the endpoint it was made for. */
+interface StoredSignIn extends Grant {
+  readonly resource: string;
+  readonly tokens: OAuthTokens;
+}
+
+interface PendingSignIn extends Grant {
+  readonly resource: string;
+  readonly state: string;
+  readonly codeVerifier: string;
+  readonly expiresAt: number;
+}
+
+/** What a refused request's challenge said, for the next sign-in to start from. */
+interface Challenge {
+  readonly resourceMetadataUrl?: URL | undefined;
+  readonly scope?: string | undefined;
+}
+
+const decodeStored = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+const encodeStored = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 /** Each scope in either space-separated list, once. */
 const scopeUnion = (left: string | undefined, right: string | undefined) => {
@@ -67,38 +90,21 @@ const scopeUnion = (left: string | undefined, right: string | undefined) => {
   return scopes.size === 0 ? undefined : [...scopes].join(" ");
 };
 
-interface PendingSignIn {
-  readonly resource: string;
-  /** What the server's own challenge named, used again when the code is exchanged. */
-  readonly challenge: { readonly resourceMetadataUrl?: URL; readonly scope?: string };
-  readonly state: string;
-  readonly expiresAt: number;
-  /** The sign-in generation it started under; a sign-out since then voids it. */
-  readonly generation: number;
-  verifier?: string | undefined;
-}
-
-const secretName = registeredMcpOAuthSecretName;
-const decodeStored = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
-const encodeStored = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
-
 /**
- * OAuth for registered remote MCP servers, held by the environment that connects to them.
- * Tokens live in the secret store; a background connection only uses and refreshes them, so
- * only `start` and `complete`, which the user drives, register a client or ask for approval.
+ * OAuth for registered remote MCP servers, held by the environment that connects to them. Only
+ * `start` and `complete`, which the user drives, discover, register a client or ask for approval;
+ * a connection only sends its token and renews it at the endpoint stored at sign-in. One lock per
+ * server orders sign-in, renewal and sign-out, so none of them writes over another.
  */
 export class McpRemoteAuth extends Context.Service<
   McpRemoteAuth,
   {
-    /** The sign-in an unattended connection sends, renews and records refused scopes for. */
+    /** The sign-in a connection to `resource` sends and renews. */
     readonly connection: (id: string, resource: string) => Effect.Effect<RemoteSignIn>;
     /** Whether `forget` has a sign-in to delete, whatever endpoint it was made for. */
     readonly signedIn: (id: string) => Effect.Effect<boolean>;
-    /** The approval page, or null when the stored sign-in still works. */
-    readonly start: (
-      id: string,
-      resource: string,
-    ) => Effect.Effect<string | null, McpServerSignInError>;
+    /** The page to approve a new sign-in on. */
+    readonly start: (id: string, resource: string) => Effect.Effect<string, McpServerSignInError>;
     readonly complete: (
       id: string,
       resource: string,
@@ -111,96 +117,47 @@ export class McpRemoteAuth extends Context.Service<
 
 const signInError = (message: string) => new McpServerSignInError({ message });
 
+/** A renewal that failed: refused, so only signing in again helps, or the server was unreachable. */
+class RenewalFailed extends Schema.TaggedError<RenewalFailed>()("RenewalFailed", {
+  refused: Schema.Boolean,
+}) {}
+
 /** Only the OAuth error code is shown: the server's own text may echo what it was sent. */
 const authFailure = (cause: unknown) =>
   signInError(
     cause instanceof OAuthError && /^[a-z_]{1,64}$/u.test(cause.errorCode)
       ? `The server refused the sign-in (${cause.errorCode}).`
-      : "The sign-in could not be completed. Check the server's address and try again.",
+      : cause instanceof RefusedRequest
+        ? cause.message
+        : "The sign-in could not be completed. Check the server's address and try again.",
   );
-
-const INITIALIZE = JSON.stringify({
-  jsonrpc: "2.0",
-  id: 0,
-  method: "initialize",
-  params: {
-    protocolVersion: "2025-06-18",
-    capabilities: {},
-    clientInfo: { name: "t3-code", version: "1" },
-  },
-});
-
-/**
- * The metadata address and scope a server names in its `WWW-Authenticate` challenge, which a
- * client must use over the well-known address when present.
- */
-const readChallenge = (http: HttpClient.HttpClient, resource: string) =>
-  http
-    .execute(
-      HttpClientRequest.post(resource).pipe(
-        HttpClientRequest.setHeader("accept", "application/json, text/event-stream"),
-        HttpClientRequest.bodyText(INITIALIZE, "application/json"),
-      ),
-    )
-    .pipe(
-      // The endpoint can carry a secret path or query value, so the probe leaves no URL in traces.
-      withCredential(undefined),
-      Effect.map((response): PendingSignIn["challenge"] => {
-        const header = response.headers["www-authenticate"];
-        if (response.status !== 401 || header === undefined) return {};
-        // The SDK reads the challenge from a fetch Response; only the header matters to it.
-        const { resourceMetadataUrl, scope } = extractWWWAuthenticateParams(
-          new Response(null, { status: 401, headers: { "www-authenticate": header } }),
-        );
-        return {
-          ...(resourceMetadataUrl === undefined ? {} : { resourceMetadataUrl }),
-          ...(scope === undefined ? {} : { scope }),
-        };
-      }),
-      Effect.orElseSucceed((): PendingSignIn["challenge"] => ({})),
-    );
 
 // Codes, verifiers and refresh tokens travel in request bodies, so a redirect of one is refused.
 const oauthFetch = credentialedFetch({ origin: "null", headers: {} });
 
-/**
- * `oauthFetch` that sends a body only to `tokenOrigin`: renewing stored tokens posts their refresh
- * token, which must reach the server that issued it, whatever discovery says now.
- */
-const pinnedFetch =
-  (tokenOrigin: string | undefined): typeof oauthFetch =>
-  async (input, init) => {
-    const method = (init?.method ?? "GET").toUpperCase();
-    if (method !== "GET" && method !== "HEAD" && new URL(String(input)).origin !== tokenOrigin) {
-      throw new RefusedRequest("The server moved where its sign-in is renewed. Sign in again.");
-    }
-    return oauthFetch(input, init);
-  };
-
-/** `oauthFetch` that notes where a sign-in's tokens were issued: its one request with a body. */
-const recordingFetch =
-  (record: (origin: string) => void): typeof oauthFetch =>
-  async (input, init) => {
-    if ((init?.method ?? "GET").toUpperCase() === "POST") record(new URL(String(input)).origin);
-    return oauthFetch(input, init);
-  };
-
 const make = Effect.gen(function* () {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
-  const http = yield* HttpClient.HttpClient;
   const random = yield* SecureRandom.SecureRandom;
   const run = Effect.runPromiseWith(yield* Effect.context<never>());
   const pending = new Map<string, PendingSignIn>();
-  // Bumped by `forget`, so a refresh that finishes afterwards cannot write its tokens back. Each
-  // write checks it and stores under one lock, so a check cannot pass just before a sign-out.
-  const generations = yield* Ref.make<ReadonlyMap<string, number>>(new Map());
-  const writes = yield* Semaphore.make(1);
+  const challenges = new Map<string, Challenge>();
   // Whether each id holds tokens, kept as this service writes them: every state snapshot asks.
   const holding = new Map<string, boolean>();
+  const locks = new Map<string, Semaphore.Semaphore>();
+  const locked =
+    (id: string) =>
+    <A, E, R>(effect: Effect.Effect<A, E, R>) => {
+      let lock = locks.get(id);
+      if (lock === undefined) {
+        lock = Semaphore.makeUnsafe(1);
+        locks.set(id, lock);
+      }
+      return lock.withPermits(1)(effect);
+    };
 
   /** The sign-in stored for `id`, whatever endpoint it was made for. */
-  const readAny = (id: string) =>
-    secrets.get(secretName(id)).pipe(
+  const read = (id: string) =>
+    secrets.get(registeredMcpOAuthSecretName(id)).pipe(
       Effect.map((bytes) =>
         Option.isNone(bytes)
           ? undefined
@@ -211,229 +168,151 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => undefined),
     );
 
-  const read = (id: string, resource: string) =>
-    readAny(id).pipe(Effect.map((stored) => (stored?.resource === resource ? stored : undefined)));
-
-  const generationOf = (id: string) =>
-    Ref.get(generations).pipe(Effect.map((all) => all.get(id) ?? 0));
-
-  /**
-   * Writes `id`'s sign-in for `resource`, unless a sign-out came since `generation`. Only a
-   * sign-in the user started may replace one made for another endpoint: an unattended write for an
-   * endpoint the server has left would otherwise undo a sign-in made at its new one.
-   */
-  const update = Effect.fn("McpRemoteAuth.update")(function* (
-    id: string,
-    resource: string,
-    generation: number,
-    change: (stored: StoredSignIn) => StoredSignIn,
-    attended = true,
-  ) {
-    yield* writes.withPermits(1)(
-      Effect.gen(function* () {
-        if ((yield* generationOf(id)) !== generation) return;
-        const existing = yield* readAny(id);
-        if (!attended && existing !== undefined && existing.resource !== resource) return;
-        const changed = change((yield* read(id, resource)) ?? { resource });
-        yield* secrets.set(secretName(id), new TextEncoder().encode(yield* encodeStored(changed)));
-        holding.set(id, changed.tokens !== undefined);
-      }),
+  const write = Effect.fn("McpRemoteAuth.write")(function* (id: string, stored: StoredSignIn) {
+    yield* secrets.set(
+      registeredMcpOAuthSecretName(id),
+      new TextEncoder().encode(yield* encodeStored(stored)),
     );
+    holding.set(id, true);
   }, Effect.orDie);
 
-  /**
-   * The SDK's view of a sign-in. Without `flow` it is unattended: it has no way to save a client,
-   * so the SDK refuses to register one, and it sends no one to a sign-in page; a sign-in it can
-   * only renew by its refresh token.
-   */
-  const provider = (
-    id: string,
-    resource: string,
-    generation: number,
-    flow: PendingSignIn | undefined,
-    onRedirect: (url: URL) => void,
-  ): OAuthClientProvider => ({
-    get redirectUrl() {
-      return MCP_OAUTH_REDIRECT_URL;
-    },
-    get clientMetadata() {
-      return CLIENT_METADATA;
-    },
-    ...(flow === undefined
-      ? {}
-      : {
-          state: () => flow.state,
-          saveClientInformation: (clientInformation: OAuthClientInformationMixed) =>
-            run(update(id, resource, generation, (s) => ({ ...s, clientInformation }))),
-        }),
-    clientInformation: () => run(read(id, resource).pipe(Effect.map((s) => s?.clientInformation))),
-    tokens: () => run(read(id, resource).pipe(Effect.map((s) => s?.tokens))),
-    saveTokens: (tokens) =>
-      run(update(id, resource, generation, (s) => ({ ...s, tokens }), flow !== undefined)),
-    redirectToAuthorization: onRedirect,
-    saveCodeVerifier: (verifier) => {
-      if (flow !== undefined) flow.verifier = verifier;
-    },
-    codeVerifier: () => {
-      if (flow?.verifier === undefined) throw new Error("No sign-in is in progress.");
-      return flow.verifier;
-    },
-    invalidateCredentials: (scope) =>
-      run(
-        update(
-          id,
-          resource,
-          generation,
-          (s) => ({
-            resource: s.resource,
-            ...(scope === "all" || scope === "client"
-              ? {}
-              : { clientInformation: s.clientInformation }),
-            ...(scope === "all" || scope === "tokens" ? {} : { tokens: s.tokens }),
-          }),
-          flow !== undefined,
-        ),
-      ),
-  });
+  /** Renews `id`'s token at the endpoint stored at sign-in, unless another request just did. */
+  const renew = (id: string, resource: string, refused: string | undefined) =>
+    locked(id)(
+      Effect.gen(function* () {
+        const stored = yield* read(id);
+        if (stored === undefined || stored.resource !== resource) {
+          return yield* new RenewalFailed({ refused: true });
+        }
+        // Another connection renewed it meanwhile; a refresh token is often good only once.
+        if (stored.tokens.access_token !== refused) return stored.tokens.access_token;
+        const refreshToken = stored.tokens.refresh_token;
+        if (refreshToken === undefined) return yield* new RenewalFailed({ refused: true });
+        const tokens = yield* Effect.tryPromise({
+          try: () =>
+            refreshAuthorization(stored.authorizationServer, {
+              ...(stored.metadata === undefined ? {} : { metadata: stored.metadata }),
+              clientInformation: stored.client,
+              refreshToken,
+              ...(stored.resourceIndicator === undefined
+                ? {}
+                : { resource: stored.resourceIndicator }),
+              fetchFn: oauthFetch,
+            }),
+          catch: (cause) =>
+            new RenewalFailed({
+              refused:
+                (cause instanceof OAuthError && !(cause instanceof ServerError)) ||
+                cause instanceof RefusedRequest,
+            }),
+        });
+        yield* write(id, { ...stored, tokens });
+        return tokens.access_token;
+      }),
+    );
 
   const connection = Effect.fn("McpRemoteAuth.connection")(function* (
     id: string,
     resource: string,
   ) {
-    // Every operation takes its generation before anything it awaits, so a sign-out during the
-    // wait invalidates it rather than lending it the new generation.
-    const generation = yield* generationOf(id);
-    // Every remote connection has one, signed in or not, so a scope it is refused before its first
-    // sign-in is still kept for that sign-in to ask for.
-    const stored = yield* read(id, resource);
-    const unattended = provider(id, resource, generation, undefined, () => {});
+    const stored = yield* read(id);
     // Read once and kept: every request sends it, and only `refresh` replaces it.
-    let token = stored?.tokens?.access_token;
+    let token = stored?.resource === resource ? stored.tokens.access_token : undefined;
     return {
-      accessToken: async () => token,
-      refresh: async (refused) => {
-        if (refused.resourceMetadataUrl !== undefined) {
-          const named = refused.resourceMetadataUrl.href;
-          await run(
-            update(id, resource, generation, (s) => ({ ...s, resourceMetadataUrl: named }), false),
-          );
-        }
-        // The refused request's challenge names the metadata to use; a server that let it through
-        // to a protected call may not challenge a fresh probe the same way.
-        const challenge =
-          refused.resourceMetadataUrl === undefined
-            ? await run(readChallenge(http, resource))
-            : {
-                resourceMetadataUrl: refused.resourceMetadataUrl,
-                ...(refused.scope === undefined ? {} : { scope: refused.scope }),
-              };
-        const pinned = pinnedFetch((await run(read(id, resource)))?.tokenOrigin);
-        // The SDK turns a failed renewal into a plain "not authorized", whatever failed, so the
-        // requests it made say whether the server was unreachable rather than refusing.
-        let unreachable = false;
-        const watched: typeof pinned = async (input, init) => {
-          try {
-            const response = await pinned(input, init);
-            if (response.status >= 500) unreachable = true;
-            return response;
-          } catch (cause) {
-            if (!(cause instanceof RefusedRequest)) unreachable = true;
-            throw cause;
-          }
-        };
-        const result = await auth(unattended, {
-          serverUrl: resource,
-          ...challenge,
-          fetchFn: watched,
-        }).catch(() => "REFUSED" as const);
-        if (result === "AUTHORIZED") {
-          token = (await run(read(id, resource)))?.tokens?.access_token ?? token;
+      accessToken: () => token,
+      refresh: async () => {
+        const renewed = await run(
+          renew(id, resource, token).pipe(
+            Effect.match({ onFailure: (failed) => failed, onSuccess: (next) => ({ next }) }),
+          ),
+        );
+        if ("next" in renewed) {
+          token = renewed.next;
           return;
         }
         // An outage may pass, so the connection stays; anything refused means signing in again.
-        throw unreachable
-          ? new TypeError("The sign-in server could not be reached.")
-          : new UnauthorizedError("Sign in again.");
+        throw renewed.refused
+          ? new UnauthorizedError("Sign in again.")
+          : new TypeError("The sign-in server could not be reached.");
       },
-      requireScope: (scope) =>
-        run(
-          update(
-            id,
-            resource,
-            generation,
-            (s) => ({ ...s, scope: scopeUnion(s.scope, scope) }),
-            false,
-          ),
-        ),
+      refused: (challenge) => {
+        const seen = challenges.get(id);
+        challenges.set(id, {
+          resourceMetadataUrl: challenge.resourceMetadataUrl ?? seen?.resourceMetadataUrl,
+          scope: scopeUnion(seen?.scope, challenge.scope),
+        });
+      },
     } satisfies RemoteSignIn;
   });
 
   const start = Effect.fn("McpRemoteAuth.start")(function* (id: string, resource: string) {
-    const generation = yield* generationOf(id);
-    const now = yield* Clock.currentTimeMillis;
-    const probed = yield* readChallenge(http, resource);
-    // A server may let a fresh probe through and challenge only a protected call; the address that
-    // call's challenge named is kept for this.
-    const remembered = (yield* read(id, resource))?.resourceMetadataUrl;
-    const asked =
-      probed.resourceMetadataUrl === undefined && remembered !== undefined
-        ? { ...probed, resourceMetadataUrl: new URL(remembered) }
-        : probed;
-    // A scope a request was refused for is asked for too, so signing in again grants it. Tokens
-    // without it are dropped first, or the SDK would renew them as they are and call it done.
-    const stored = yield* read(id, resource);
-    const scope = scopeUnion(asked.scope, stored?.scope);
-    const challenge = { ...asked, ...(scope === undefined ? {} : { scope }) };
-    // Tokens without a known issuer would be renewed wherever discovery points, so they go too.
-    const granted = new Set((stored?.tokens?.scope ?? "").split(/\s+/u));
-    const kept =
-      stored?.tokens !== undefined &&
-      stored.tokenOrigin !== undefined &&
-      (scope ?? "").split(/\s+/u).every((wanted) => wanted === "" || granted.has(wanted));
-    if (stored?.tokens !== undefined && !kept) {
-      yield* update(id, resource, generation, ({ tokens: _tokens, ...rest }) => rest);
-    }
-    const flow: PendingSignIn = {
-      resource,
-      challenge,
-      generation,
-      state: (yield* random.uuidV4()).replaceAll("-", ""),
-      expiresAt: now + PENDING_TTL_MS,
+    const previous = yield* read(id);
+    const seen = challenges.get(id);
+    const remembered = seen?.resourceMetadataUrl ?? previous?.resourceMetadataUrl;
+    const challenge = {
+      ...(remembered === undefined ? {} : { resourceMetadataUrl: new URL(remembered) }),
+      scope: seen?.scope,
     };
-    let authorizationUrl: string | undefined;
-    const attempt = (fetchFn: typeof oauthFetch) =>
-      auth(
-        provider(id, resource, generation, flow, (url) => {
-          authorizationUrl = url.toString();
-        }),
-        { serverUrl: resource, ...challenge, fetchFn },
-      );
-    const result = yield* Effect.tryPromise({
-      try: async () => {
-        if (!kept) return attempt(oauthFetch);
-        try {
-          return await attempt(pinnedFetch(stored.tokenOrigin));
-        } catch (cause) {
-          if (!(cause instanceof RefusedRequest)) throw cause;
-          // The tokens' issuer moved; the user is here to sign in, so they start afresh there.
-          await run(update(id, resource, generation, ({ tokens: _tokens, ...rest }) => rest));
-          return attempt(oauthFetch);
+    const state = (yield* random.uuidV4()).replaceAll("-", "");
+    const now = yield* Clock.currentTimeMillis;
+    const flow = yield* Effect.tryPromise({
+      try: async (): Promise<PendingSignIn & { readonly authorizationUrl: URL }> => {
+        const info = await discoverOAuthServerInfo(resource, {
+          ...(challenge.resourceMetadataUrl === undefined
+            ? {}
+            : { resourceMetadataUrl: challenge.resourceMetadataUrl }),
+          fetchFn: oauthFetch,
+        });
+        const named = info.resourceMetadata?.resource;
+        // A resource's metadata may only describe the server it was fetched for.
+        if (named !== undefined && new URL(named).origin !== new URL(resource).origin) {
+          throw new RefusedRequest("The server's sign-in metadata names another server.");
         }
+        const scope =
+          challenge.scope ?? info.resourceMetadata?.scopes_supported?.join(" ") ?? undefined;
+        const metadata = info.authorizationServerMetadata;
+        const client =
+          previous?.authorizationServer === info.authorizationServerUrl
+            ? previous.client
+            : await registerClient(info.authorizationServerUrl, {
+                ...(metadata === undefined ? {} : { metadata }),
+                clientMetadata: CLIENT_METADATA,
+                ...(scope === undefined ? {} : { scope }),
+                fetchFn: oauthFetch,
+              });
+        const { authorizationUrl, codeVerifier } = await startAuthorization(
+          info.authorizationServerUrl,
+          {
+            ...(metadata === undefined ? {} : { metadata }),
+            clientInformation: client,
+            redirectUrl: MCP_OAUTH_REDIRECT_URL,
+            ...(scope === undefined ? {} : { scope }),
+            state,
+            ...(named === undefined ? {} : { resource: named }),
+          },
+        );
+        return {
+          resource,
+          authorizationServer: info.authorizationServerUrl,
+          metadata,
+          client,
+          resourceIndicator: named,
+          resourceMetadataUrl: challenge.resourceMetadataUrl?.href,
+          state,
+          codeVerifier,
+          expiresAt: now + PENDING_TTL_MS,
+          authorizationUrl,
+        };
       },
       catch: authFailure,
     });
-    if (result === "AUTHORIZED") return null;
-    if (authorizationUrl === undefined)
-      return yield* signInError("The server sent no sign-in page.");
     // The user types their password there, so it gets the same rule as a request T3 makes.
-    if (!isSecureAddress(new URL(authorizationUrl))) {
+    if (!isSecureAddress(flow.authorizationUrl)) {
       return yield* signInError("The server's sign-in page is not on HTTPS.");
     }
-    if ((yield* generationOf(id)) !== generation) {
-      return yield* signInError("The server was signed out meanwhile. Start the sign-in again.");
-    }
-    pending.set(id, flow);
-    return authorizationUrl;
+    const { authorizationUrl, ...kept } = flow;
+    yield* locked(id)(Effect.sync(() => pending.set(id, kept)));
+    return authorizationUrl.toString();
   });
 
   const complete = Effect.fn("McpRemoteAuth.complete")(function* (
@@ -441,66 +320,56 @@ const make = Effect.gen(function* () {
     resource: string,
     callbackUrl: string,
   ) {
-    const flow = pending.get(id);
     const now = yield* Clock.currentTimeMillis;
-    if (
-      flow === undefined ||
-      flow.resource !== resource ||
-      flow.expiresAt < now ||
-      flow.generation !== (yield* generationOf(id))
-    ) {
-      return yield* signInError("This sign-in expired. Start it again.");
-    }
-    const callback = yield* Effect.try({
-      try: () => oauthCallbackUrl(callbackUrl, MCP_OAUTH_REDIRECT_URL, flow.state),
-      catch: () => signInError("That address does not belong to this sign-in."),
-    });
-    pending.delete(id);
-    const denied = callback.searchParams.get("error");
-    if (denied !== null) {
-      return yield* signInError(
-        /^[a-z_]{1,64}$/u.test(denied)
-          ? `The sign-in was not approved (${denied}).`
-          : "The sign-in was not approved.",
-      );
-    }
-    const generation = flow.generation;
-    let tokenOrigin: string | undefined;
-    const result = yield* Effect.tryPromise({
-      try: () =>
-        auth(
-          provider(id, resource, generation, flow, () => {}),
-          {
-            serverUrl: resource,
-            ...flow.challenge,
-            authorizationCode: callback.searchParams.get("code") ?? "",
-            fetchFn: recordingFetch((origin) => {
-              tokenOrigin = origin;
+    yield* locked(id)(
+      Effect.gen(function* () {
+        const flow = pending.get(id);
+        if (flow === undefined || flow.resource !== resource || flow.expiresAt < now) {
+          return yield* signInError("This sign-in expired. Start it again.");
+        }
+        const callback = yield* Effect.try({
+          try: () => oauthCallbackUrl(callbackUrl, MCP_OAUTH_REDIRECT_URL, flow.state),
+          catch: () => signInError("That address does not belong to this sign-in."),
+        });
+        pending.delete(id);
+        const denied = callback.searchParams.get("error");
+        if (denied !== null) {
+          return yield* signInError(
+            /^[a-z_]{1,64}$/u.test(denied)
+              ? `The sign-in was not approved (${denied}).`
+              : "The sign-in was not approved.",
+          );
+        }
+        const tokens = yield* Effect.tryPromise({
+          try: () =>
+            exchangeAuthorization(flow.authorizationServer, {
+              ...(flow.metadata === undefined ? {} : { metadata: flow.metadata }),
+              clientInformation: flow.client,
+              authorizationCode: callback.searchParams.get("code") ?? "",
+              codeVerifier: flow.codeVerifier,
+              redirectUri: MCP_OAUTH_REDIRECT_URL,
+              ...(flow.resourceIndicator === undefined ? {} : { resource: flow.resourceIndicator }),
+              fetchFn: oauthFetch,
             }),
-          },
-        ),
-      catch: authFailure,
-    });
-    if (result !== "AUTHORIZED" || tokenOrigin === undefined)
-      return yield* signInError("The server did not accept the sign-in.");
-    yield* update(id, resource, generation, (s) => ({ ...s, tokenOrigin }));
-    // A sign-out or removal during the exchange voided it, and its tokens were not kept.
-    if ((yield* generationOf(id)) !== generation) {
-      return yield* signInError("The server was signed out meanwhile. Start the sign-in again.");
-    }
+          catch: authFailure,
+        });
+        const { state: _state, codeVerifier: _verifier, expiresAt: _expires, ...grant } = flow;
+        yield* write(id, { ...grant, tokens });
+        challenges.delete(id);
+      }),
+    );
   });
 
   const forget = Effect.fn("McpRemoteAuth.forget")(function* (id: string) {
-    pending.delete(id);
-    yield* writes.withPermits(1)(
-      Ref.update(generations, (all) => new Map(all).set(id, (all.get(id) ?? 0) + 1)).pipe(
-        Effect.andThen(
-          secrets.remove(secretName(id)).pipe(
-            Effect.mapError(() => signInError("The stored sign-in could not be deleted.")),
-            Effect.tap(() => Effect.sync(() => holding.set(id, false))),
-          ),
-        ),
-      ),
+    yield* locked(id)(
+      Effect.gen(function* () {
+        pending.delete(id);
+        challenges.delete(id);
+        yield* secrets
+          .remove(registeredMcpOAuthSecretName(id))
+          .pipe(Effect.mapError(() => signInError("The stored sign-in could not be deleted.")));
+        holding.set(id, false);
+      }),
     );
   });
 
@@ -509,7 +378,7 @@ const make = Effect.gen(function* () {
     signedIn: Effect.fn("McpRemoteAuth.signedIn")(function* (id) {
       const known = holding.get(id);
       if (known !== undefined) return known;
-      const held = (yield* readAny(id))?.tokens !== undefined;
+      const held = (yield* read(id)) !== undefined;
       // A write or sign-out that landed while this read ran knows better than the read.
       if (!holding.has(id)) holding.set(id, held);
       return held;
@@ -523,5 +392,5 @@ const make = Effect.gen(function* () {
 export const layer: Layer.Layer<
   McpRemoteAuth,
   never,
-  ServerSecretStore.ServerSecretStore | SecureRandom.SecureRandom | HttpClient.HttpClient
+  ServerSecretStore.ServerSecretStore | SecureRandom.SecureRandom
 > = Layer.effect(McpRemoteAuth, make);

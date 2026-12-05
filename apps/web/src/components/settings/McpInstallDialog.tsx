@@ -152,8 +152,13 @@ export function McpInstallDialog({
           input: {
             id,
             toolName,
-            ref: item.ref,
-            ...(variant === null ? {} : { variant: { kind: variant.kind, index: variant.index } }),
+            source: {
+              kind: "listing",
+              ref: item.ref,
+              ...(variant === null
+                ? {}
+                : { variant: { kind: variant.kind, index: variant.index } }),
+            },
             config,
           },
         });

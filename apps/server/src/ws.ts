@@ -2417,6 +2417,11 @@ export const layerWsRpc = (
           Effect.annotateCurrentSpan({ "mcp.server_id": input.id }).pipe(
             Effect.andThen(mcpCatalog.update(input)),
           ),
+        [WS_METHODS.serverRemoveMcpServer]: (input) =>
+          Effect.annotateCurrentSpan({ "mcp.server_id": input.id }).pipe(
+            Effect.andThen(mcpCatalog.remove(input.id)),
+            Effect.as({}),
+          ),
         [WS_METHODS.serverRestartMcpServer]: (input) =>
           externalMcpServers.restart(input.id).pipe(Effect.as({})),
         [WS_METHODS.serverSubscribeMcpServerStates]: () =>

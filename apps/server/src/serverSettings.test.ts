@@ -39,7 +39,7 @@ import * as ServerConfig from "./config.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as ServerSettingsModule from "./serverSettings.ts";
-import { registeredMcpOAuthSecretName, SECRET_REDACTED } from "./settingsSecrets.ts";
+import { SECRET_REDACTED } from "./settingsSecrets.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { resolveProviderInstanceTerminalEnvironment } from "./terminal/Manager.ts";
 
@@ -1494,8 +1494,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
               maxConcurrentSessions: 2,
             },
           ],
-          registeredMcpServers: {
-            notes: {
+        });
+        const withServers = yield* service.updateRegisteredMcpServers(() =>
+          Effect.succeed([
+            {
               id: "notes",
               name: "Notes",
               toolName: "notes",
@@ -1518,7 +1520,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             },
             // Nothing here is declared secret, and its only package is one T3 cannot run; its
             // document and every text value still stay out of settings.
-            unrunnable: {
+            {
               id: "unrunnable",
               name: "Unrunnable",
               toolName: "unrunnable",
@@ -1543,8 +1545,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
               },
               config: { NOTE: "undeclared-secret", DIRS: ["list-secret"], LIMIT: 3 },
             },
-          },
-        });
+          ]),
+        );
         const values = [
           "config-secret",
           "env-secret",
@@ -1558,12 +1560,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           "undeclared-secret",
           "list-secret",
         ];
-        const client = ServerSettingsModule.redactServerSettingsForClient(saved, {
+        const client = ServerSettingsModule.redactServerSettingsForClient(withServers, {
           secretReferences: true,
         });
         const disk = yield* fs.readFileString(config.settingsPath);
+        assert.include(JSON.stringify(saved), "config-secret");
         for (const value of values) {
-          assert.include(JSON.stringify(saved), value);
+          assert.include(JSON.stringify(withServers), value);
           assert.notInclude(JSON.stringify(client), value);
           assert.notInclude(disk, value);
         }
@@ -1587,16 +1590,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           sourceControlHosts: client.sourceControlHosts,
           usageLimitSources: client.usageLimitSources,
           easDeviceHosts: client.easDeviceHosts,
-          registeredMcpServers: Object.fromEntries(
-            client.registeredMcpServers.map((server) => [server.id, server]),
-          ),
+          registeredMcpServers: { unrunnable: { enabled: true } },
         });
         for (const value of values) assert.include(JSON.stringify(echoed), value);
-        assert.propertyVal(
-          echoed.registeredMcpServers.find((server) => server.id === "unrunnable")?.config,
-          "LIMIT",
-          3,
-        );
         const renamed = yield* service.updateProviderInstance({
           operation: "upsert",
           instanceId,
@@ -1680,64 +1676,14 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             gitcafe: { token: "" },
           },
           usageLimitSources: { [UsageLimitSourceId.make("hub")]: null },
-          registeredMcpServers: { notes: null },
         });
+        yield* service.updateRegisteredMcpServers((current) =>
+          Effect.succeed(current.filter((server) => server.id !== "notes")),
+        );
         for (const name of secretNames) {
           assert.isTrue(Option.isNone(yield* store.get(name)));
         }
       }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
-  );
-
-  it.effect("deletes what a server removed while T3 was not running left in the store", () =>
-    Effect.gen(function* () {
-      const config = yield* ServerConfig.ServerConfig;
-      const fs = yield* FileSystem.FileSystem;
-      const store = yield* ServerSecretStore.ServerSecretStore;
-      const kept = Buffer.from("kept").toString("base64url");
-      const gone = Buffer.from("gone").toString("base64url");
-      yield* fs.writeFileString(
-        config.settingsPath,
-        JSON.stringify({
-          registeredMcpServers: [
-            {
-              id: "kept",
-              name: "Kept",
-              toolName: "kept",
-              enabled: false,
-              source: { kind: "server.json", document: SECRET_REDACTED },
-              config: {},
-            },
-          ],
-        }),
-      );
-      const keptNames = [`registered-mcp-source-${kept}`, registeredMcpOAuthSecretName("kept")];
-      const goneNames = [
-        `registered-mcp-source-${gone}`,
-        `registered-mcp-${gone}-S0VZ`,
-        `registered-mcp-list-${gone}-S0VZ`,
-        registeredMcpOAuthSecretName("gone"),
-      ];
-      for (const name of [...keptNames, ...goneNames, "provider-config-other"]) {
-        yield* store.set(name, new TextEncoder().encode("value"));
-      }
-      yield* ServerSettingsModule.ServerSettingsService.pipe(
-        Effect.provide(ServerSettingsModule.layer.pipe(Layer.provide(ManagedPolicy.layerTest()))),
-      );
-      for (const name of [...keptNames, "provider-config-other"]) {
-        assert.isTrue(Option.isSome(yield* store.get(name)), name);
-      }
-      for (const name of goneNames) assert.isTrue(Option.isNone(yield* store.get(name)), name);
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(ServerSecretStore.layer, Layer.fresh(SqlitePersistence.layerMemory)).pipe(
-          Layer.provideMerge(
-            Layer.fresh(
-              ServerConfig.layerTest(process.cwd(), { prefix: "t3code-server-settings-test-" }),
-            ),
-          ),
-        ),
-      ),
-    ),
   );
 
   it.effect("moves saved provider credentials to the secret store when settings load", () =>

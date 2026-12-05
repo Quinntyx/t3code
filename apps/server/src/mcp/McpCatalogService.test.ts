@@ -12,6 +12,7 @@ import * as Layer from "effect/Layer";
 
 import * as ServerSettings from "../serverSettings.ts";
 import * as SourceControlDrivers from "../sourceControl/builtInDrivers.ts";
+import * as ExternalMcpServers from "./ExternalMcpServers.ts";
 import * as McpBundleInstaller from "./McpBundleInstaller.ts";
 import * as McpCatalogService from "./McpCatalogService.ts";
 
@@ -112,6 +113,11 @@ const failingDiscovery: SourceControlMcpDiscovery = {
   download: () => Effect.die("unused"),
 };
 
+/** What removal asked the runtime and the installer to let go of. */
+const released = { servers: [] as Array<string>, bundles: [] as Array<string> };
+/** The next bundle the fake installer unpacks declares it runs on linux alone. */
+let linuxOnlyBundle = false;
+
 const layerCatalog = (
   existing: ReadonlyArray<RegisteredMcpServerEntry> = [],
   discovery: SourceControlMcpDiscovery = failingDiscovery,
@@ -133,22 +139,23 @@ const layerCatalog = (
         Layer.succeed(
           McpBundleInstaller.McpBundleInstaller,
           McpBundleInstaller.McpBundleInstaller.of({
-            root: "/bundles",
-            install: ({ id }) =>
+            install: () =>
               Effect.succeed({
-                bundleDir: `/bundles/${id}`,
+                bundleDir: "/bundles/digest",
+                created: true,
                 manifest: {
                   name: "native",
                   server: { mcp_config: { command: "./native" } },
-                  // One install in the tests ships a bundle that declares a single platform.
-                  ...(id.startsWith("linux-only")
-                    ? { compatibility: { platforms: ["linux"] } }
-                    : {}),
+                  ...(linuxOnlyBundle ? { compatibility: { platforms: ["linux"] } } : {}),
                 },
               }),
-            discard: () => Effect.void,
+            release: (bundleDir) => Effect.sync(() => void released.bundles.push(bundleDir)),
           }),
         ),
+        Layer.mock(ExternalMcpServers.ExternalMcpServers)({
+          release: (id) => Effect.sync(() => void released.servers.push(id)),
+          restart: () => Effect.void,
+        }),
       ),
     ),
   );
@@ -185,8 +192,7 @@ describe("McpCatalogService", () => {
       const result = yield* catalog.install({
         id: "notes-a1b2c3",
         toolName: "notes",
-        ref,
-        variant: { kind: "package", index: 1 },
+        source: { kind: "listing", ref, variant: { kind: "package", index: 1 } },
         // A number field given text, and a key the server never declared, are both dropped.
         config: { NOTES_LIMIT: "ten", UNDECLARED: "x" },
       });
@@ -207,8 +213,7 @@ describe("McpCatalogService", () => {
       const retried = yield* catalog.install({
         id: "notes-a1b2c3",
         toolName: "notes",
-        ref,
-        variant: { kind: "package", index: 1 },
+        source: { kind: "listing", ref, variant: { kind: "package", index: 1 } },
         config: {},
       });
       expect(retried).toEqual(result);
@@ -216,7 +221,7 @@ describe("McpCatalogService", () => {
         catalog.install({
           id: "notes-a1b2c3",
           toolName: "notes",
-          ref: { ...ref, version: "2.0.0" },
+          source: { kind: "listing", ref: { ...ref, version: "2.0.0" } },
           config: {},
         }),
       );
@@ -235,8 +240,7 @@ describe("McpCatalogService", () => {
       yield* catalog.install({
         id: "notes-a1b2c3",
         toolName: "team_notes",
-        ref,
-        variant: { kind: "package", index: 1 },
+        source: { kind: "listing", ref, variant: { kind: "package", index: 1 } },
         config: { NOTES_TOKEN: "mine", NOTES_REGION: "eu", NOTES_LIMIT: 5 },
       });
       const installed = yield* saved("notes-a1b2c3");
@@ -258,8 +262,7 @@ describe("McpCatalogService", () => {
       yield* catalog.install({
         id: "notes-remote",
         toolName: "notes_remote",
-        ref,
-        variant: { kind: "remote", index: 0 },
+        source: { kind: "listing", ref, variant: { kind: "remote", index: 0 } },
         config: { "X-Api-Key": "key" },
       });
       expect(yield* catalog.update({ id: "notes-remote", ref: next })).toEqual({
@@ -276,6 +279,74 @@ describe("McpCatalogService", () => {
     }).pipe(Effect.provide(layerCatalog())),
   );
 
+  it.effect(
+    "installs a pasted server.json at the variant T3 runs, with no listing to update from",
+    () =>
+      Effect.gen(function* () {
+        const catalog = yield* McpCatalogService.McpCatalogService;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const result = yield* catalog.install({
+          id: "pasted-x1y2z3",
+          toolName: "pasted",
+          source: { kind: "document", document: notes },
+          config: { NOTES_REGION: "eu" },
+        });
+        expect(result).toEqual({ id: "pasted-x1y2z3", enabled: true, missing: [] });
+        const saved = (yield* settings.getSettings).registeredMcpServers[0];
+        expect(saved?.source).toEqual({
+          kind: "server.json",
+          document: notes,
+          variant: { kind: "package", index: 1 },
+        });
+        expect(saved?.metadata).toBeUndefined();
+        // A pasted manifest names where its files are, which only the destination knows.
+        const manifest = {
+          manifest_version: "0.3",
+          name: "x",
+          server: { mcp_config: { command: "x" } },
+        };
+        const unplaced = yield* Effect.flip(
+          catalog.install({
+            id: "manifest-a",
+            toolName: "manifest",
+            source: { kind: "document", document: manifest },
+            config: {},
+          }),
+        );
+        expect(unplaced.reason).toBe("invalid-input");
+      }).pipe(Effect.provide(layerCatalog())),
+  );
+
+  it.effect("removes a server, stopping it before deleting the bundle it installed", () =>
+    Effect.gen(function* () {
+      const catalog = yield* McpCatalogService.McpCatalogService;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      released.servers.length = 0;
+      released.bundles.length = 0;
+      const listing = {
+        kind: "listing",
+        ref: { kind: "registry", registry: "official", name: bundled.name, version: "1.0.0" },
+        variant: { kind: "bundle", index: 0 },
+      } as const;
+      yield* catalog.install({ id: "native-a", toolName: "native_a", source: listing, config: {} });
+      yield* catalog.install({ id: "native-b", toolName: "native_b", source: listing, config: {} });
+
+      // Another install still runs from the same bundle, so it stays.
+      yield* catalog.remove("native-a");
+      expect(released.servers).toEqual(["native-a"]);
+      expect(released.bundles).toEqual([]);
+      yield* catalog.remove("native-b");
+      expect(released.bundles).toEqual(["/bundles/digest"]);
+      expect((yield* settings.getSettings).registeredMcpServers).toEqual([]);
+      // Removing it again, as a retry after a lost answer would, is fine.
+      yield* catalog.remove("native-b");
+    }).pipe(
+      Effect.provide(layerCatalog()),
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provideService(HostProcess.Architecture, "x64"),
+    ),
+  );
+
   it.effect.each([
     { platform: "linux", arch: "x64", downloads: "native-linux-x64.mcpb" },
     { platform: "darwin", arch: "arm64", downloads: "native-darwin-arm64.mcpb" },
@@ -290,8 +361,11 @@ describe("McpCatalogService", () => {
         const install = catalog.install({
           id: `native-${platform}`,
           toolName: `native_${platform}`,
-          ref: { kind: "registry", registry: "official", name: bundled.name, version: "1.0.0" },
-          variant: { kind: "bundle", index: 0 },
+          source: {
+            kind: "listing",
+            ref: { kind: "registry", registry: "official", name: bundled.name, version: "1.0.0" },
+            variant: { kind: "bundle", index: 0 },
+          },
           config: {},
         });
         if (downloads === undefined) {
@@ -304,15 +378,20 @@ describe("McpCatalogService", () => {
         expect(requested.at(-1)).toBe(`https://downloads.acme.dev/${downloads}`);
         if (platform !== "darwin") return;
         // A bundle that declares other platforms is refused, whatever its file is named.
+        linuxOnlyBundle = true;
         const declared = yield* Effect.flip(
           catalog.install({
             id: "linux-only-native",
             toolName: "linux_only",
-            ref: { kind: "registry", registry: "official", name: bundled.name, version: "1.0.0" },
-            variant: { kind: "bundle", index: 0 },
+            source: {
+              kind: "listing",
+              ref: { kind: "registry", registry: "official", name: bundled.name, version: "1.0.0" },
+              variant: { kind: "bundle", index: 0 },
+            },
             config: {},
           }),
         );
+        linuxOnlyBundle = false;
         expect(declared.message).toContain("does not run on darwin");
       }).pipe(
         // The service reads the machine when it is built, so these wrap the layer too.
@@ -328,7 +407,9 @@ describe("McpCatalogService", () => {
   ])("refuses $label", ({ id, toolName }) =>
     Effect.gen(function* () {
       const catalog = yield* McpCatalogService.McpCatalogService;
-      const error = yield* Effect.flip(catalog.install({ id, toolName, ref, config: {} }));
+      const error = yield* Effect.flip(
+        catalog.install({ id, toolName, source: { kind: "listing", ref }, config: {} }),
+      );
       expect(error.reason).toBe("conflict");
     }).pipe(
       Effect.provide(

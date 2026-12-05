@@ -3,11 +3,10 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
 import { expect, it } from "@effect/vitest";
+import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import { FetchHttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -18,16 +17,6 @@ import * as McpRemoteAuth from "./McpRemoteAuth.ts";
 import { connectRemote } from "./RemoteMcpConnection.ts";
 
 const CALLBACK = "http://127.0.0.1:33418/callback";
-
-/**
- * An authorization server with dynamic registration, and an MCP endpoint it protects. Its resource
- * metadata is only at the address its `WWW-Authenticate` challenge names, not a well-known one.
- */
-/** Holds the first unauthenticated answer of the endpoint, its challenge, until `release`. */
-interface ChallengeHold {
-  readonly reached: () => void;
-  readonly release: Promise<void>;
-}
 
 /** Client registrations the fixture accepted, across every test. */
 let registrations = 0;
@@ -41,7 +30,11 @@ const tokens = {
   refreshes: 0,
 };
 
-const fixture = (hold?: ChallengeHold) =>
+/**
+ * An authorization server with dynamic registration, and an MCP endpoint it protects. Its resource
+ * metadata is only at the address its `WWW-Authenticate` challenge names, not a well-known one.
+ */
+const fixture = () =>
   Effect.acquireRelease(
     Effect.promise(
       () =>
@@ -96,13 +89,10 @@ const fixture = (hold?: ChallengeHold) =>
             }
             if (url.pathname === "/mcp") {
               if (req.headers.authorization !== `Bearer ${tokens.accepted}`) {
-                hold?.reached();
-                void (hold?.release ?? Promise.resolve()).then(() => {
-                  res.writeHead(401, {
-                    "www-authenticate": `Bearer resource_metadata="${origin}/metadata-named-only-by-the-challenge"`,
-                  });
-                  res.end();
+                res.writeHead(401, {
+                  "www-authenticate": `Bearer resource_metadata="${origin}/metadata-named-only-by-the-challenge"`,
                 });
+                res.end();
                 return;
               }
               const mcp = new McpServer({ name: "fixture", version: "1" });
@@ -152,18 +142,28 @@ const listTools = (url: string, auth: McpRemoteAuth.McpRemoteAuth["Service"]) =>
     return (yield* connection.listTools).map((tool) => tool.name);
   }).pipe(Effect.scoped);
 
+/** Signs `notes` in to `url`, from the challenge a refused connection recorded. */
+const signIn = (url: string, auth: McpRemoteAuth.McpRemoteAuth["Service"]) =>
+  Effect.gen(function* () {
+    yield* Effect.flip(listTools(url, auth));
+    const state = new URL(yield* auth.start("notes", url)).searchParams.get("state");
+    yield* auth.complete("notes", url, `${CALLBACK}?code=approved&state=${state}`);
+  });
+
 it.live("signs a remote server in with a pasted callback and connects with its token", () =>
   Effect.gen(function* () {
     const { origin } = yield* startFixture;
     const url = `${origin}/mcp`;
     const auth = yield* McpRemoteAuth.McpRemoteAuth;
 
+    // The resource metadata is only where the refused request's challenge pointed.
     const refused = yield* Effect.flip(listTools(url, auth));
     expect(refused.needsSignIn).toBe(true);
 
-    const approval = new URL((yield* auth.start("notes", url)) ?? "");
+    const approval = new URL(yield* auth.start("notes", url));
     expect(approval.origin + approval.pathname).toBe(`${origin}/as/authorize`);
     expect(approval.searchParams.get("redirect_uri")).toBe(CALLBACK);
+    expect(approval.searchParams.get("resource")).toBe(url);
     const state = approval.searchParams.get("state") ?? "";
 
     // An address from another sign-in is refused and leaves this one waiting.
@@ -178,7 +178,7 @@ it.live("signs a remote server in with a pasted callback and connects with its t
 
     // The sign-in belongs to the endpoint it was made for.
     const elsewhere = yield* auth.connection("notes", `${origin}/other`);
-    expect(yield* Effect.promise(() => elsewhere.accessToken())).toBeUndefined();
+    expect(elsewhere.accessToken()).toBeUndefined();
 
     yield* auth.forget("notes");
     expect(yield* auth.signedIn("notes")).toBe(false);
@@ -187,46 +187,63 @@ it.live("signs a remote server in with a pasted callback and connects with its t
 );
 
 it.live(
-  "renews an expired sign-in by its refresh token alone, and asks again for a refused scope",
+  "renews at the token endpoint found at sign-in, registering nothing, whatever discovery says later",
   () =>
     Effect.gen(function* () {
       const { origin } = yield* startFixture;
       const url = `${origin}/mcp`;
       const auth = yield* McpRemoteAuth.McpRemoteAuth;
-      const state = new URL((yield* auth.start("notes", url)) ?? "").searchParams.get("state");
-      yield* auth.complete("notes", url, `${CALLBACK}?code=approved&state=${state}`);
+      yield* signIn(url, auth);
       const registered = registrations;
+      const refreshes = tokens.refreshes;
 
+      // Discovery now names another token endpoint; the refresh token still goes where it was issued.
+      tokens.endpoint = origin.replace("127.0.0.1", "localhost");
       tokens.accepted = tokens.next;
       expect(yield* listTools(url, auth)).toEqual(["echo"]);
+      expect(tokens.refreshes).toBe(refreshes + 1);
       expect(registrations).toBe(registered);
-
-      // A refused scope makes the next sign-in ask for it instead of renewing what is stored.
-      const signIn = yield* auth.connection("notes", url);
-      yield* Effect.promise(() => signIn!.requireScope("notes:write"));
-      const approval = new URL((yield* auth.start("notes", url)) ?? "");
-      expect(approval.searchParams.get("scope")).toContain("notes:write");
     }).pipe(
       Effect.scoped,
-      Effect.ensuring(Effect.sync(() => void (tokens.accepted = "good-token"))),
+      Effect.ensuring(
+        Effect.sync(() => {
+          tokens.accepted = "good-token";
+          tokens.endpoint = undefined;
+        }),
+      ),
       Effect.provide(layer),
     ),
 );
 
-it.live("never lets an unattended write replace a sign-in made for another endpoint", () =>
+it.live("asks again at the next sign-in for a scope a request was refused for", () =>
+  Effect.gen(function* () {
+    const { origin } = yield* startFixture;
+    const url = `${origin}/mcp`;
+    const auth = yield* McpRemoteAuth.McpRemoteAuth;
+    yield* signIn(url, auth);
+    const connection = yield* auth.connection("notes", url);
+    connection.refused({ scope: "notes:write" });
+    const approval = new URL(yield* auth.start("notes", url));
+    expect(approval.searchParams.get("scope")).toContain("notes:write");
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.live("never renews over a sign-in made for another endpoint meanwhile", () =>
   Effect.gen(function* () {
     const { origin } = yield* startFixture;
     const url = `${origin}/mcp`;
     const auth = yield* McpRemoteAuth.McpRemoteAuth;
     const secrets = yield* ServerSecretStore.ServerSecretStore;
-    const state = new URL((yield* auth.start("notes", url)) ?? "").searchParams.get("state");
-    yield* auth.complete("notes", url, `${CALLBACK}?code=approved&state=${state}`);
-    const signIn = yield* auth.connection("notes", url);
+    yield* signIn(url, auth);
+    const connection = yield* auth.connection("notes", url);
 
     // The endpoint moved and was signed in to there while this connection was still running.
     const moved = JSON.stringify({ resource: `${origin}/moved`, tokens: { access_token: "b" } });
     yield* secrets.set(registeredMcpOAuthSecretName("notes"), new TextEncoder().encode(moved));
-    yield* Effect.promise(() => signIn!.requireScope("notes:write"));
+    const failed = yield* Effect.flip(
+      Effect.tryPromise({ try: () => connection.refresh(), catch: (cause) => ({ cause }) }),
+    );
+    expect(failed.cause).toBeInstanceOf(UnauthorizedError);
     const kept = yield* secrets.get(registeredMcpOAuthSecretName("notes"));
     expect(Option.map(kept, (bytes) => new TextDecoder().decode(bytes))).toEqual(
       Option.some(moved),
@@ -234,37 +251,13 @@ it.live("never lets an unattended write replace a sign-in made for another endpo
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 
-it.live("sends a refresh token only to the origin that issued it", () =>
-  Effect.gen(function* () {
-    const { origin } = yield* startFixture;
-    const url = `${origin}/mcp`;
-    const auth = yield* McpRemoteAuth.McpRemoteAuth;
-    const state = new URL((yield* auth.start("notes", url)) ?? "").searchParams.get("state");
-    yield* auth.complete("notes", url, `${CALLBACK}?code=approved&state=${state}`);
-
-    tokens.endpoint = origin.replace("127.0.0.1", "localhost");
-    tokens.accepted = tokens.next;
-    const refreshes = tokens.refreshes;
-    expect((yield* Effect.flip(listTools(url, auth))).needsSignIn).toBe(true);
-    expect(tokens.refreshes).toBe(refreshes);
-  }).pipe(
-    Effect.scoped,
-    Effect.ensuring(
-      Effect.sync(() => {
-        tokens.accepted = "good-token";
-        tokens.endpoint = undefined;
-      }),
-    ),
-    Effect.provide(layer),
-  ),
-);
-
 it.live("voids a sign-in in progress when the server is signed out", () =>
   Effect.gen(function* () {
     const { origin } = yield* startFixture;
     const url = `${origin}/mcp`;
     const auth = yield* McpRemoteAuth.McpRemoteAuth;
-    const state = new URL((yield* auth.start("notes", url)) ?? "").searchParams.get("state");
+    yield* Effect.flip(listTools(url, auth));
+    const state = new URL(yield* auth.start("notes", url)).searchParams.get("state");
     yield* auth.forget("notes");
     const error = yield* Effect.flip(
       auth.complete("notes", url, `${CALLBACK}?code=approved&state=${state}`),
@@ -274,18 +267,20 @@ it.live("voids a sign-in in progress when the server is signed out", () =>
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 
-it.live("asks a connection whose stored client is gone to sign in, registering none", () =>
+it.live("asks a connection it cannot renew to sign in, registering no client", () =>
   Effect.gen(function* () {
     const { origin } = yield* startFixture;
     const url = `${origin}/mcp`;
     const auth = yield* McpRemoteAuth.McpRemoteAuth;
     const secrets = yield* ServerSecretStore.ServerSecretStore;
-    // Tokens the server no longer accepts, and no client to refresh them with.
+    // Tokens the server no longer accepts, and no refresh token to renew them with.
     yield* secrets.set(
       registeredMcpOAuthSecretName("notes"),
       new TextEncoder().encode(
         JSON.stringify({
           resource: url,
+          authorizationServer: `${origin}/as`,
+          client: { client_id: "t3-client" },
           tokens: { access_token: "revoked", token_type: "Bearer" },
         }),
       ),
@@ -293,24 +288,5 @@ it.live("asks a connection whose stored client is gone to sign in, registering n
     const before = registrations;
     expect((yield* Effect.flip(listTools(url, auth))).needsSignIn).toBe(true);
     expect(registrations).toBe(before);
-  }).pipe(Effect.scoped, Effect.provide(layer)),
-);
-
-it.live("voids a sign-in whose start was still reading the challenge at sign-out", () =>
-  Effect.gen(function* () {
-    const reached = yield* Deferred.make<void>();
-    let release = () => {};
-    const { origin } = yield* fixture({
-      reached: () => Deferred.doneUnsafe(reached, Effect.void),
-      release: new Promise<void>((done) => (release = done)),
-    });
-    const url = `${origin}/mcp`;
-    const auth = yield* McpRemoteAuth.McpRemoteAuth;
-    const starting = yield* auth.start("notes", url).pipe(Effect.flip, Effect.forkScoped);
-    yield* Deferred.await(reached);
-    yield* auth.forget("notes");
-    release();
-    expect((yield* Fiber.join(starting)).message).toContain("signed out meanwhile");
-    expect(yield* auth.signedIn("notes")).toBe(false);
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );

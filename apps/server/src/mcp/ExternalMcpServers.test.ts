@@ -20,7 +20,6 @@ import * as Stream from "effect/Stream";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 
 import * as ExternalMcpServers from "./ExternalMcpServers.ts";
-import * as McpBundleInstaller from "./McpBundleInstaller.ts";
 import * as McpRemoteAuth from "./McpRemoteAuth.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
@@ -38,35 +37,37 @@ const isRunning = (pid: number) => {
 
 type Entry = ServerSettingsType["registeredMcpServers"][number];
 
-/** A stdio package whose command is the fixture script itself, so no registry is fetched. */
+const FIXTURE_SETTINGS = [
+  "FIXTURE_START_FAILURE",
+  "FIXTURE_PID_FILE",
+  "FIXTURE_REQUESTS_BEFORE_LIST",
+  "FIXTURE_PAGINATE",
+  "FIXTURE_TOOL_NAMES",
+  "FIXTURE_LABEL",
+  "FIXTURE_SILENT",
+];
+
+/** A bundle that runs the fixture script with this Node, so nothing is fetched. */
 const entry = (overrides: Partial<Entry> = {}): Entry => ({
   id: "fixture",
   name: "Fixture",
   toolName: "fixture",
   enabled: true,
   source: {
-    kind: "server.json",
-    document: {
-      schemaVersion: "2025-09-29",
-      name: "acme/fixture",
-      packages: [
-        {
-          registryType: "npm",
-          identifier: fixture,
-          runtimeHint: process.execPath,
-          transport: { type: "stdio" },
-          // Absent, the fixture starts; set, it fails while starting, as a broken server does.
-          environmentVariables: [
-            { name: "FIXTURE_START_FAILURE" },
-            { name: "FIXTURE_PID_FILE" },
-            { name: "FIXTURE_REQUESTS_BEFORE_LIST" },
-            { name: "FIXTURE_PAGINATE" },
-            { name: "FIXTURE_TOOL_NAMES" },
-            { name: "FIXTURE_LABEL" },
-            { name: "FIXTURE_SILENT" },
-          ],
+    kind: "mcpb",
+    bundleDir: NodePath.dirname(fixture),
+    manifest: {
+      manifest_version: "0.3",
+      name: "fixture",
+      server: {
+        mcp_config: {
+          command: process.execPath,
+          args: [fixture],
+          // Absent, the fixture starts; set, FIXTURE_START_FAILURE fails it while starting.
+          env: Object.fromEntries(FIXTURE_SETTINGS.map((key) => [key, `\${user_config.${key}}`])),
         },
-      ],
+      },
+      user_config: Object.fromEntries(FIXTURE_SETTINGS.map((key) => [key, { type: "string" }])),
     },
   },
   config: {},
@@ -98,7 +99,16 @@ const layerTestSettings = (initial: ReadonlyArray<Entry>) =>
             Effect.flatMap((current) => publish(applyServerSettingsPatch(current, patch))),
           ),
         updateProviderInstance: () => Effect.die("unused"),
-        fileReadable: Effect.sync(() => released.settingsReadable),
+        updateRegisteredMcpServers: (change) =>
+          Ref.get(settings).pipe(
+            Effect.flatMap((current) =>
+              change(current.registeredMcpServers).pipe(
+                Effect.flatMap((registeredMcpServers) =>
+                  publish({ ...current, registeredMcpServers }),
+                ),
+              ),
+            ),
+          ),
         withSettingsSnapshot: (use) => Ref.get(settings).pipe(Effect.flatMap(use)),
         streamChanges: Stream.fromPubSub(changes),
         subscribeChanges: Effect.map(PubSub.subscribe(changes), (subscription) =>
@@ -108,37 +118,30 @@ const layerTestSettings = (initial: ReadonlyArray<Entry>) =>
     }),
   );
 
-/** Sign-ins and bundles each have their own tests; these record what the reconciler asks of them. */
-const released = {
-  discarded: [] as Array<string>,
-  forgotten: [] as Array<string>,
-  settingsReadable: true,
-};
-const layerLifecycleStubs = Layer.mergeAll(
-  Layer.succeed(
-    McpRemoteAuth.McpRemoteAuth,
-    McpRemoteAuth.McpRemoteAuth.of({
-      connection: () =>
-        Effect.succeed({
-          accessToken: async () => undefined,
-          refresh: async () => {},
-          requireScope: async () => {},
-        }),
-      signedIn: () => Effect.succeed(false),
-      start: () => Effect.succeed(null),
-      complete: () => Effect.void,
-      forget: (id) => Effect.sync(() => void released.forgotten.push(id)),
-    }),
-  ),
-  Layer.succeed(
-    McpBundleInstaller.McpBundleInstaller,
-    McpBundleInstaller.McpBundleInstaller.of({
-      root: "/bundles",
-      install: () => Effect.die("unused"),
-      discard: (dir) => Effect.sync(() => void released.discarded.push(dir)),
-    }),
-  ),
+/** Sign-ins have their own tests; this records what the service asks of them. */
+const forgotten: Array<string> = [];
+const layerRemoteAuthStub = Layer.succeed(
+  McpRemoteAuth.McpRemoteAuth,
+  McpRemoteAuth.McpRemoteAuth.of({
+    connection: () =>
+      Effect.succeed({ accessToken: () => undefined, refresh: async () => {}, refused: () => {} }),
+    signedIn: () => Effect.succeed(false),
+    start: () => Effect.succeed("https://auth.example/authorize"),
+    complete: () => Effect.void,
+    forget: (id) => Effect.sync(() => void forgotten.push(id)),
+  }),
 );
+
+/** Saves `entries` over the registered ones with the same ids, adding the rest. */
+const put = (...entries: ReadonlyArray<Entry>) =>
+  Effect.flatMap(ServerSettings.ServerSettingsService, (settings) =>
+    settings.updateRegisteredMcpServers((current) =>
+      Effect.succeed([
+        ...current.map((stored) => entries.find((next) => next.id === stored.id) ?? stored),
+        ...entries.filter((next) => !current.some((stored) => stored.id === next.id)),
+      ]),
+    ),
+  );
 
 // The builder's inferred output includes request-scoped MCP markers this suite never uses, so
 // the layer is declared as what the tests actually consume.
@@ -149,7 +152,7 @@ const layerTest = (
   const settings = layerTestSettings(initial);
   return Layer.merge(
     ExternalMcpServers.layer.pipe(
-      Layer.provide(Layer.mergeAll(settings, NodeServices.layer, layerLifecycleStubs)),
+      Layer.provide(Layer.mergeAll(settings, NodeServices.layer, layerRemoteAuthStub)),
     ),
     settings,
   ).pipe(
@@ -299,11 +302,8 @@ it.live("cuts an exposed name to what providers accept", () =>
 it.live("disabling a server stops its child and withdraws its tools", () =>
   runTest([entry()], (servers) =>
     Effect.gen(function* () {
-      const settings = yield* ServerSettings.ServerSettingsService;
       const stopped = yield* watch(servers);
-      yield* settings.updateSettings({
-        registeredMcpServers: { fixture: entry({ enabled: false }) },
-      });
+      yield* put(entry({ enabled: false }));
       yield* Fiber.join(stopped);
 
       expect(yield* servers.states).toEqual([
@@ -346,16 +346,9 @@ it.live("stops a server while another is still starting", () =>
     Effect.gen(function* () {
       const settings = yield* ServerSettings.ServerSettingsService;
       // This one never answers initialize, so its start stays pending for the whole test.
-      yield* settings.updateSettings({
-        registeredMcpServers: {
-          slow: entry({
-            id: "slow",
-            name: "Slow",
-            toolName: "slow",
-            config: { FIXTURE_SILENT: "1" },
-          }),
-        },
-      });
+      yield* put(
+        entry({ id: "slow", name: "Slow", toolName: "slow", config: { FIXTURE_SILENT: "1" } }),
+      );
       const stopped = yield* watch(servers);
       yield* settings.updateSettings({ registeredMcpServers: { fixture: { enabled: false } } });
       yield* Fiber.join(stopped);
@@ -373,22 +366,17 @@ it.live("stops a server while another is still starting", () =>
 it.live("stops a child whose startup fails and launches it again once its config changes", () =>
   runTest([entry({ config: { FIXTURE_START_FAILURE: "missing token" } })], (servers) =>
     Effect.gen(function* () {
-      const settings = yield* ServerSettings.ServerSettingsService;
       expect(yield* servers.states).toEqual([expect.objectContaining({ running: false })]);
 
       // Unchanged config is not a reason to try again.
       const unchanged = yield* watch(servers);
-      yield* settings.updateSettings({
-        registeredMcpServers: {
-          fixture: entry({ config: { FIXTURE_START_FAILURE: "missing token" } }),
-        },
-      });
+      yield* put(entry({ config: { FIXTURE_START_FAILURE: "missing token" } }));
       yield* Fiber.join(unchanged);
       expect(yield* servers.states).toEqual([expect.objectContaining({ running: false })]);
 
       // Supplying the value the server asked for is what a failed start waits for.
       const started = yield* watch(servers);
-      yield* settings.updateSettings({ registeredMcpServers: { fixture: entry() } });
+      yield* put(entry());
       yield* Fiber.join(started);
       expect(yield* servers.states).toEqual([expect.objectContaining({ running: true })]);
     }),
@@ -493,59 +481,19 @@ it.live("stops its child when the service scope closes", () =>
   }),
 );
 
-it.live("releases a removed server's bundle and sign-in, and keeps them across an edit", () =>
-  Effect.gen(function* () {
-    released.discarded.length = 0;
-    released.forgotten.length = 0;
-    released.settingsReadable = true;
-    const remote = entry({
-      id: "remote",
-      toolName: "remote",
-      enabled: false,
-      source: {
-        kind: "server.json",
-        document: {
-          name: "acme/remote",
-          remotes: [{ type: "streamable-http", url: "https://mcp.acme.dev/mcp" }],
-        },
-      },
-    });
-    const bundled = entry({
-      id: "bundled",
-      toolName: "bundled",
-      enabled: false,
-      source: { kind: "mcpb", manifest: {}, bundleDir: "/bundles/bundled" },
-    });
-    yield* runTest([remote, bundled], (servers) =>
-      Effect.gen(function* () {
-        const settings = yield* ServerSettings.ServerSettingsService;
-        // Defaults from a settings file that does not parse are not a removal.
-        released.settingsReadable = false;
-        const unreadable = yield* watch(servers);
-        yield* settings.updateSettings({ registeredMcpServers: { remote: null, bundled: null } });
-        yield* Fiber.join(unreadable);
-        expect(released).toMatchObject({ discarded: [], forgotten: [] });
-        released.settingsReadable = true;
-        const repaired = yield* watch(servers);
-        yield* settings.updateSettings({ registeredMcpServers: { remote, bundled } });
-        yield* Fiber.join(repaired);
-        expect(released).toMatchObject({ discarded: [], forgotten: [] });
-
-        const edited = yield* watch(servers);
-        yield* settings.updateSettings({
-          registeredMcpServers: { remote: { toolName: "renamed" }, bundled: { toolName: "b2" } },
-        });
-        yield* Fiber.join(edited);
-        expect(released).toMatchObject({ discarded: [], forgotten: [] });
-
-        const removed = yield* watch(servers);
-        yield* settings.updateSettings({ registeredMcpServers: { remote: null, bundled: null } });
-        yield* Fiber.join(removed);
-        expect(released).toMatchObject({
-          discarded: ["/bundles/bundled"],
-          forgotten: ["remote", "bundled"],
-        });
-      }),
-    );
-  }),
+it.live("releases a removed server: stops it and forgets its sign-in", () =>
+  runTest([entry()], (servers) =>
+    Effect.gen(function* () {
+      forgotten.length = 0;
+      expect(yield* servers.states).toEqual([expect.objectContaining({ running: true })]);
+      const stopped = yield* watch(servers);
+      yield* Effect.flatMap(ServerSettings.ServerSettingsService, (settings) =>
+        settings.updateRegisteredMcpServers(() => Effect.succeed([])),
+      );
+      yield* servers.release("fixture");
+      yield* Fiber.join(stopped);
+      expect(yield* servers.tools).toEqual([]);
+      expect(forgotten).toEqual(["fixture"]);
+    }),
+  ),
 );

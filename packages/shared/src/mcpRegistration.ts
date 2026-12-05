@@ -345,11 +345,16 @@ const readServerJsonPackage = (
   }
   const registryType = asString(entry.registryType) ?? "(missing)";
   const runtimeHint = asString(entry.runtimeHint);
-  const command =
-    RUNNERS[registryType] === undefined ? undefined : (runtimeHint ?? RUNNERS[registryType]);
+  const command = RUNNERS[registryType];
   if (command === undefined) {
     return failure(
       `Packages from ${quoted(registryType, "that registry")} are not supported. Supported: npm, pypi, oci.`,
+    );
+  }
+  // The hint names the program T3 runs, so only the registry's own runner is accepted.
+  if (runtimeHint !== undefined && runtimeHint !== command) {
+    return failure(
+      `This package runs with ${quoted(runtimeHint, "another program")}, not ${command}.`,
     );
   }
   const identifier = asString(entry.identifier)?.trim();

@@ -32,7 +32,6 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { McpSchema } from "effect/ai";
 
 import * as ServerSettings from "../serverSettings.ts";
-import * as McpBundleInstaller from "./McpBundleInstaller.ts";
 import * as McpRemoteAuth from "./McpRemoteAuth.ts";
 import { connectRemote, RemoteMcpError } from "./RemoteMcpConnection.ts";
 import { nativeToolNames } from "./nativeToolNames.ts";
@@ -123,8 +122,8 @@ interface ServerRuntimeState {
 /**
  * The MCP servers a user registered in Settings → Capabilities, local or remote. T3 owns their
  * processes and connections: each runs while its entry is enabled, restarts when its settings
- * change, stops when it is disabled, and records why it failed. Removing an entry also removes
- * its installed bundle and its sign-in. Their tools are proxied into T3's MCP server.
+ * change, stops when it is disabled, and records why it failed. Their tools are proxied into
+ * T3's MCP server.
  */
 export class ExternalMcpServers extends Context.Service<
   ExternalMcpServers,
@@ -134,8 +133,10 @@ export class ExternalMcpServers extends Context.Service<
     readonly states: Effect.Effect<ReadonlyArray<ExternalMcpServerState>>;
     /** Clears a recorded failure and starts the entry again, if it exists and is enabled. */
     readonly restart: (id: string) => Effect.Effect<void>;
-    /** The approval page for a remote server, or null when its stored sign-in still works. */
-    readonly signInStart: (id: string) => Effect.Effect<string | null, McpServerSignInError>;
+    /** Stops a server whose entry was removed and deletes its sign-in. */
+    readonly release: (id: string) => Effect.Effect<void>;
+    /** The page to approve a remote server's sign-in on. */
+    readonly signInStart: (id: string) => Effect.Effect<string, McpServerSignInError>;
     readonly signInComplete: (
       id: string,
       callbackUrl: string,
@@ -481,7 +482,6 @@ const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const remoteAuth = yield* McpRemoteAuth.McpRemoteAuth;
-  const bundles = yield* McpBundleInstaller.McpBundleInstaller;
   // A Reference: reading it falls back to its default, so nothing has to provide it.
   const host = {
     home: (yield* HostProcess.HomeDirectory) || HostProcess.HomeDirectory.defaultValue(),
@@ -679,44 +679,11 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const previousEntries = yield* Ref.make<
-    ReadonlyMap<string, RegisteredMcpServerEntry> | undefined
-  >(undefined);
-
-  /**
-   * After the servers using them stopped: deletes each installed bundle no entry references any
-   * more, and forgets the sign-in of each entry that was removed.
-   */
-  const release = Effect.fn("ExternalMcpServers.release")(function* (
-    previous: ReadonlyMap<string, RegisteredMcpServerEntry>,
-    next: ReadonlyArray<RegisteredMcpServerEntry>,
-  ) {
-    const kept = new Set(next.flatMap((entry) => McpBundleInstaller.bundleDirOf(entry) ?? []));
-    const nextById = new Map(next.map((entry) => [entry.id, entry]));
-    for (const [id, entry] of previous) {
-      const dir = McpBundleInstaller.bundleDirOf(entry);
-      // `discard` only removes directories the installer made, never a pasted bundle's.
-      if (dir !== undefined && !kept.has(dir)) yield* bundles.discard(dir);
-      // Tokens are bound to the endpoint they were issued for, so only removal needs to drop them.
-      if (!nextById.has(id)) {
-        // A sign-in left behind belongs to an id no new server reuses, so a failure is only logged.
-        yield* remoteAuth.forget(id).pipe(
-          Effect.catch((error) =>
-            Effect.logWarning("could not delete a removed server's sign-in", {
-              server: entry.name,
-              detail: error.message,
-            }),
-          ),
-        );
-      }
-    }
-  });
-
-  /** Each settings value in turn, so an off-and-on pair is seen as such and retries a failure. */
   // A settings change and an explicit restart both stop and start servers; taking turns keeps one
   // from recording state over a process the other just launched.
   const lifecycle = yield* Semaphore.make(1);
 
+  /** Each settings value in turn, so an off-and-on pair is seen as such and retries a failure. */
   const reconcile = Effect.fn("ExternalMcpServers.reconcile")(function* (next: {
     readonly registeredMcpServers: ReadonlyArray<RegisteredMcpServerEntry>;
   }) {
@@ -749,12 +716,6 @@ const make = Effect.gen(function* () {
       );
     });
     yield* Effect.forEach(toStart, forkStart, { discard: true });
-    // Defaults from an unreadable settings file are not removals; the last readable set stays the
-    // baseline, so repairing the file releases nothing either.
-    if (yield* settings.fileReadable) {
-      const previous = yield* Ref.getAndSet(previousEntries, desiredById);
-      if (previous !== undefined) yield* release(previous, next.registeredMcpServers);
-    }
     // Each start announces itself when it settles.
     if (stopped || toStart.length === 0) yield* announce;
   }, lifecycle.withPermits(1));
@@ -798,11 +759,19 @@ const make = Effect.gen(function* () {
     ).pipe(Effect.orDie),
     states: snapshot,
     restart,
+    release: Effect.fn("ExternalMcpServers.release")(function* (id) {
+      yield* restart(id);
+      yield* remoteAuth.forget(id).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("could not delete a removed server's sign-in", {
+            server: id,
+            detail: error.message,
+          }),
+        ),
+      );
+    }),
     signInStart: Effect.fn("ExternalMcpServers.signInStart")(function* (id) {
-      const authorizationUrl = yield* remoteAuth.start(id, yield* remoteEndpoint(id));
-      // The stored sign-in still worked, refreshed if it had to be, so the server can connect now.
-      if (authorizationUrl === null) yield* restart(id);
-      return authorizationUrl;
+      return yield* remoteAuth.start(id, yield* remoteEndpoint(id));
     }),
     signInComplete: Effect.fn("ExternalMcpServers.signInComplete")(function* (id, callbackUrl) {
       yield* remoteAuth.complete(id, yield* remoteEndpoint(id), callbackUrl);
@@ -841,7 +810,6 @@ export const layer: Layer.Layer<
   | ServerSettings.ServerSettingsService
   | ChildProcessSpawner.ChildProcessSpawner
   | McpRemoteAuth.McpRemoteAuth
-  | McpBundleInstaller.McpBundleInstaller
 > = Layer.effect(ExternalMcpServers, make);
 
 /** Starts the reconciler for the scope's lifetime, over an already built service. */

@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Effect has no incremental digest for a bundle's SHA-256.
-import { McpCatalogError, type RegisteredMcpServerEntry } from "@t3tools/contracts";
+import { McpCatalogError } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -9,10 +9,8 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as NodeCrypto from "node:crypto";
-import * as NodePath from "node:path";
 
 import * as ServerConfig from "../config.ts";
-import * as ServerSettings from "../serverSettings.ts";
 import { openZipArchive } from "../zipArchive.ts";
 
 export const MAX_MCPB_BYTES = 100 * 1024 * 1024;
@@ -174,71 +172,58 @@ const findManifest = Effect.fn("McpBundleInstaller.findManifest")(function* (
 });
 
 /**
- * The bundle directory `entry` runs from, resolved: a pasted one is typed by hand, so two
- * spellings of one directory must compare equal before anything is kept or deleted by it.
- */
-export const bundleDirOf = (entry: RegisteredMcpServerEntry) =>
-  entry.source.kind === "mcpb" ? NodePath.resolve(entry.source.bundleDir) : undefined;
-
-/**
- * Unpacks MCPB bundles into `<stateDir>/mcp-bundles/<server id>-<random>`. Each install gets a
- * directory of its own, which the registration then names, so an update unpacks beside the bundle
- * still running; `ExternalMcpServers` deletes it once no
- * registration does, and startup removes any an interrupted install left behind.
+ * Unpacks MCPB bundles into `<stateDir>/mcp-bundles/<sha256 of the archive>`, so the same bundle
+ * always lands in the same directory and an update unpacks beside the one still running. Which
+ * directories are still in use is for `McpCatalogService`, the only caller, to say.
  */
 export class McpBundleInstaller extends Context.Service<
   McpBundleInstaller,
   {
-    readonly root: string;
-    /** Verifies and unpacks a bundle or repository zip for `id` into a new directory. */
+    /** Verifies and unpacks a bundle or repository zip, or finds it already unpacked. */
     readonly install: (input: {
-      readonly id: string;
       readonly bytes: Uint8Array;
       readonly sha256?: string | undefined;
     }) => Effect.Effect<
-      { readonly bundleDir: string; readonly manifest: unknown },
+      {
+        readonly bundleDir: string;
+        readonly manifest: unknown;
+        /** False when the directory was already there, so another registration may use it. */
+        readonly created: boolean;
+      },
       McpCatalogError
     >;
-    /** Removes a directory `install` made, for an install that did not go on to register it. */
-    readonly discard: (bundleDir: string) => Effect.Effect<void>;
+    /** Deletes a directory `install` made; any other path is left alone. */
+    readonly release: (bundleDir: string) => Effect.Effect<void>;
   }
 >()("t3/mcp/McpBundleInstaller") {}
 
 const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const settings = yield* ServerSettings.ServerSettingsService;
   const root = path.resolve((yield* ServerConfig.ServerConfig).stateDir, "mcp-bundles");
   yield* fs.makeDirectory(root, { recursive: true }).pipe(Effect.orDie);
-
-  // Runs before any install can: the only time a directory without a registration is garbage.
-  // Settings that could not be read say nothing about what is registered, so nothing is removed.
-  const current = yield* settings.getSettings.pipe(Effect.option);
-  if (Option.isSome(current) && (yield* settings.fileReadable)) {
-    const referenced = new Set(
-      current.value.registeredMcpServers.flatMap((entry) => bundleDirOf(entry) ?? []),
-    );
-    for (const name of yield* fs.readDirectory(root).pipe(Effect.orElseSucceed(() => []))) {
-      const dir = path.join(root, name);
-      if (!referenced.has(dir)) yield* fs.remove(dir, { recursive: true }).pipe(Effect.ignore);
+  // An install interrupted mid-unpack leaves its staging directory, which nothing else names.
+  for (const name of yield* fs.readDirectory(root).pipe(Effect.orElseSucceed(() => []))) {
+    if (name.startsWith(STAGING_PREFIX)) {
+      yield* fs.remove(path.join(root, name), { recursive: true }).pipe(Effect.ignore);
     }
   }
 
   const install = Effect.fn("McpBundleInstaller.install")(function* (input: {
-    readonly id: string;
     readonly bytes: Uint8Array;
     readonly sha256?: string | undefined;
   }) {
-    if (
-      input.sha256 !== undefined &&
-      NodeCrypto.createHash("sha256").update(input.bytes).digest("hex") !==
-        input.sha256.trim().toLowerCase()
-    ) {
+    const digest = NodeCrypto.createHash("sha256").update(input.bytes).digest("hex");
+    if (input.sha256 !== undefined && digest !== input.sha256.trim().toLowerCase()) {
       return yield* failure("unsupported", "The bundle does not match its published SHA-256.");
     }
-    const bundleDir = path.join(root, `${input.id}-${NodeCrypto.randomBytes(4).toString("hex")}`);
-    if (path.dirname(bundleDir) !== root || (yield* fs.exists(bundleDir).pipe(Effect.orDie))) {
-      return yield* failure("install-failed", "A bundle for this server id already exists.");
+    const bundleDir = path.join(root, digest);
+    if (yield* fs.exists(bundleDir).pipe(Effect.orElseSucceed(() => false))) {
+      return {
+        bundleDir,
+        manifest: yield* readManifestJson(path.join(bundleDir, "manifest.json"), fs),
+        created: false,
+      };
     }
     const staging = yield* fs
       .makeTempDirectory({ directory: root, prefix: STAGING_PREFIX })
@@ -273,7 +258,7 @@ const make = Effect.gen(function* () {
         .pipe(
           Effect.mapError(() => failure("install-failed", "Could not move the bundle into place.")),
         );
-      return { bundleDir, manifest };
+      return { bundleDir, manifest, created: true };
     }).pipe(
       Effect.mapError((error) =>
         isMcpCatalogError(error)
@@ -285,13 +270,10 @@ const make = Effect.gen(function* () {
   });
 
   return McpBundleInstaller.of({
-    root,
     install,
-    discard: Effect.fn("McpBundleInstaller.discard")(function* (bundleDir) {
-      // Only a directory of the installer's own: one level below its root, once resolved.
-      const dir = path.resolve(bundleDir);
-      if (path.dirname(dir) !== root || dir === root) return;
-      yield* fs.remove(dir, { recursive: true }).pipe(Effect.ignore);
+    release: Effect.fn("McpBundleInstaller.release")(function* (bundleDir) {
+      if (path.dirname(bundleDir) !== root || path.basename(bundleDir).startsWith(".")) return;
+      yield* fs.remove(bundleDir, { recursive: true }).pipe(Effect.ignore);
     }),
   });
 });
@@ -301,8 +283,5 @@ const isMcpCatalogError = Schema.is(McpCatalogError);
 export const layer: Layer.Layer<
   McpBundleInstaller,
   never,
-  | FileSystem.FileSystem
-  | Path.Path
-  | ServerConfig.ServerConfig
-  | ServerSettings.ServerSettingsService
+  FileSystem.FileSystem | Path.Path | ServerConfig.ServerConfig
 > = Layer.effect(McpBundleInstaller, make);
