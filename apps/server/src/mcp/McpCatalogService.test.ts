@@ -258,24 +258,24 @@ describe("McpCatalogService", () => {
       expect(updated?.config).toEqual({ NOTES_TOKEN: "mine", NOTES_REGION: "eu" });
       expect(yield* catalog.update({ id: "notes-a1b2c3", ref: next })).toEqual(result);
 
-      // A key entered for one endpoint is not sent to the address the new version moved it to.
+      // The new version moved its endpoint; an update never switches the address a key goes to.
       yield* catalog.install({
         id: "notes-remote",
         toolName: "notes_remote",
         source: { kind: "listing", ref, variant: { kind: "remote", index: 0 } },
         config: { "X-Api-Key": "key" },
       });
-      expect(yield* catalog.update({ id: "notes-remote", ref: next })).toEqual({
-        id: "notes-remote",
-        enabled: false,
-        missing: ["X-Api-Key"],
-      });
-      expect((yield* saved("notes-remote"))?.config).toEqual({});
+      const moved = yield* Effect.flip(catalog.update({ id: "notes-remote", ref: next }));
+      expect(moved.message).toContain("no longer offers");
+      expect((yield* saved("notes-remote"))?.metadata?.version).toBe("1.2.0");
 
       const other = yield* Effect.flip(
         catalog.update({ id: "notes-a1b2c3", ref: { ...next, name: "io.acme/other" } }),
       );
       expect(other.reason).toBe("invalid-input");
+      // A registry that withdrew 2.0.0 and lists 1.2.0 again does not move the server back.
+      const older = yield* Effect.flip(catalog.update({ id: "notes-a1b2c3", ref }));
+      expect(older.message).toContain("not newer");
     }).pipe(Effect.provide(layerCatalog())),
   );
 

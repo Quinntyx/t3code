@@ -8626,6 +8626,17 @@
   "6ff915e725a23837": "Directorio del paquete",
   "6dc12ddb44580193": "Directorio que contiene el manifiesto MCPB y sus archivos",
   "c959dcd4ae8e78a7": "Prefijo del nombre de herramienta",
+  "a3538ba5ca802bd7": [
+    "¿Quitar ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "?"
+  ],
+  "4157be55d225c2e0": "Se eliminan su configuración, su inicio de sesión y cualquier paquete que T3 Code haya instalado para él.",
+  "a32fc6c5a36b6a95": "Eliminar servidor",
   "81075cd752b85fb6": "Registrar",
   "a2fc467e1a6e2e29": "No se pudieron preparar los cambios. Consulta Avanzado para obtener ayuda.",
   "9c09c0fc3f65c734": "Atajo guardado",
@@ -10960,15 +10971,6 @@
   ],
   "13d4f258e93f1dc1": "Conecta un entorno para gestionar los proveedores de secretos de los que leen sus variables de proveedor.",
   "88466f5a03be2419": "Ajuste de todo el entorno. Selecciona un entorno para cambiarlo.",
-  "a3538ba5ca802bd7": [
-    "¿Quitar ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    "?"
-  ],
   "0d5b3b39f92c04e4": "Quitar proveedor",
   "c52bdbe39649742c": [
     "Nada lee de ",

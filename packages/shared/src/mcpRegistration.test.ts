@@ -6,7 +6,6 @@ import {
   parseMcpRegistration,
   listMcpVariants,
   mcpUpdateVersion,
-  mcpVariantKey,
   mcpListingVariants,
   mcpRegistrationView,
   remoteMcpDocument,
@@ -567,11 +566,17 @@ describe("variants", () => {
         kind: "package",
         index: 0,
         label: "npm @acme/notes-mcp",
+        key: "package npm @acme/notes-mcp",
         unsupported: "This package uses sse, not stdio.",
       },
-      { kind: "bundle", index: 1, label: "mcpb notes.mcpb" },
+      { kind: "bundle", index: 1, label: "mcpb notes.mcpb", key: "bundle" },
       // A remote is named by its origin: its path or query can carry a key.
-      { kind: "remote", index: 0, label: "https://mcp.acme.dev" },
+      {
+        kind: "remote",
+        index: 0,
+        label: "https://mcp.acme.dev",
+        key: expect.stringMatching(/^remote [0-9a-f]{16}$/u),
+      },
     ]);
   });
 
@@ -723,8 +728,8 @@ describe("mcpUpdateVersion", () => {
     name: "io.acme/notes",
     version: "1.0.0",
   };
-  const npm = { kind: "package" as const, label: "npm @acme/notes" };
-  const metadata = { origin, version: "1.0.0", variant: mcpVariantKey(npm) };
+  const npm = { key: "package npm @acme/notes" };
+  const metadata = { origin, version: "1.0.0", variant: npm.key };
   const release = (kind: "release-asset" | "server-json"): McpCatalogRef => ({
     kind: "repository",
     provider: SourceControlProviderKind.make("github"),
@@ -745,10 +750,13 @@ describe("mcpUpdateVersion", () => {
       version: "1.0.0",
       update: undefined,
     },
+    // A registry that withdraws a release lists an older one as latest; that is not an update.
+    { label: "an older version", metadata, variants: [npm], version: "0.9.0", update: undefined },
+    { label: "a two-digit minor", metadata, variants: [npm], version: "1.10.0", update: "1.10.0" },
     {
       label: "a version without the package it runs",
       metadata,
-      variants: [{ kind: "package" as const, label: "pypi acme-notes" }],
+      variants: [{ key: "package pypi acme-notes" }],
       version: "1.1.0",
       update: undefined,
     },
@@ -768,12 +776,13 @@ describe("mcpUpdateVersion", () => {
       update: "v1.1.0",
     },
     {
+      // The maintainer added a server.json that still lists the bundle, so the install follows it.
       label: "a server.json listing of a release install",
       metadata: { origin: release("release-asset"), version: "v1.0.0", variant: "bundle" },
       ref: release("server-json"),
-      variants: [{ kind: "bundle" as const, label: "mcpb notes.mcpb" }],
-      version: "1.0.0",
-      update: undefined,
+      variants: [{ key: "bundle" }],
+      version: "1.1.0",
+      update: "1.1.0",
     },
     {
       label: "a pasted server",
@@ -785,5 +794,29 @@ describe("mcpUpdateVersion", () => {
   ])("offers $label as $update", ({ metadata, ref, variants, version, update }) => {
     const item = { ref: ref ?? { ...origin, version }, version, variants };
     expect(mcpUpdateVersion(metadata, item)).toBe(update);
+  });
+
+  it("keys a variant by what it runs, not by how it is labelled or versioned", () => {
+    const keys = (document: unknown) => listMcpVariants(document).map((variant) => variant.key);
+    const image = (identifier: string) => ({
+      name: "io.acme/notes",
+      packages: [{ registryType: "oci", identifier, transport: { type: "stdio" } }],
+    });
+    expect(keys(image("ghcr.io/acme/notes:1.2.0"))).toEqual(
+      keys(image("ghcr.io/acme/notes:1.3.0")),
+    );
+    expect(keys(image("localhost:5000/acme/notes@sha256:ab12"))).toEqual(
+      keys(image("localhost:5000/acme/notes")),
+    );
+    // Two endpoints on one host share a label, never a key, and the key shows neither path.
+    const team = keys({
+      name: "io.acme/notes",
+      remotes: [
+        { type: "streamable-http", url: "https://mcp.acme.dev/team/mcp" },
+        { type: "streamable-http", url: "https://mcp.acme.dev/personal/mcp" },
+      ],
+    });
+    expect(new Set(team).size).toBe(2);
+    expect(team.join(" ")).not.toContain("team");
   });
 });

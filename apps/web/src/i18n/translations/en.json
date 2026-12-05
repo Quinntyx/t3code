@@ -8634,6 +8634,17 @@
   "6ff915e725a23837": "Bundle directory",
   "6dc12ddb44580193": "Directory holding the MCPB manifest and its files",
   "c959dcd4ae8e78a7": "Tool name prefix",
+  "a3538ba5ca802bd7": [
+    "Remove ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "?"
+  ],
+  "4157be55d225c2e0": "Its settings, its sign-in and any bundle T3 Code installed for it are deleted.",
+  "a32fc6c5a36b6a95": "Remove server",
   "81075cd752b85fb6": "Register",
   "a2fc467e1a6e2e29": "Couldn't prepare the changes. Check Advanced for help.",
   "9c09c0fc3f65c734": "Shortcut saved",
@@ -10972,15 +10983,6 @@
   ],
   "13d4f258e93f1dc1": "Connect an environment to manage the secret providers its provider variables read from.",
   "88466f5a03be2419": "Environment-wide setting. Select an environment to change it.",
-  "a3538ba5ca802bd7": [
-    "Remove ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    "?"
-  ],
   "0d5b3b39f92c04e4": "Remove provider",
   "c52bdbe39649742c": [
     "Nothing reads from ",

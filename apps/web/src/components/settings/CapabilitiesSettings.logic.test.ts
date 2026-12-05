@@ -134,6 +134,7 @@ describe("mergeCatalogItems", () => {
       kind: "remote" as const,
       index: 0,
       label: "https://mcp.acme.dev",
+      key: "remote 0123456789abcdef",
       fields: [],
       ...(unsupported === undefined ? {} : { unsupported }),
     });

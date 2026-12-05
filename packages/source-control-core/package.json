@@ -31,6 +31,10 @@
       "types": "./src/server/mcpDownload.ts",
       "import": "./src/server/mcpDownload.ts"
     },
+    "./server/mcpDiscovery": {
+      "types": "./src/server/mcpDiscovery.ts",
+      "import": "./src/server/mcpDiscovery.ts"
+    },
     "./server/mergeMessage": {
       "types": "./src/server/mergeMessage.ts",
       "import": "./src/server/mergeMessage.ts"

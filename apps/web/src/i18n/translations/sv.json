@@ -8632,6 +8632,17 @@
   "6ff915e725a23837": "Paketkatalog",
   "6dc12ddb44580193": "Katalog som innehåller MCPB-manifestet och dess filer",
   "c959dcd4ae8e78a7": "Prefix för verktygsnamn",
+  "a3538ba5ca802bd7": [
+    "Ta bort ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "?"
+  ],
+  "4157be55d225c2e0": "Dess inställningar, dess inloggning och alla paket som T3 Code installerade för den tas bort.",
+  "a32fc6c5a36b6a95": "Ta bort server",
   "81075cd752b85fb6": "Registrera",
   "a2fc467e1a6e2e29": "Kunde inte förbereda ändringarna. Se Avancerat för hjälp.",
   "9c09c0fc3f65c734": "Kortkommandot sparades",
@@ -10970,15 +10981,6 @@
   ],
   "13d4f258e93f1dc1": "Anslut en miljö för att hantera de hemlighetsleverantörer som dess leverantörsvariabler läser från.",
   "88466f5a03be2419": "Inställning för hela miljön. Välj en miljö för att ändra den.",
-  "a3538ba5ca802bd7": [
-    "Ta bort ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    "?"
-  ],
   "0d5b3b39f92c04e4": "Ta bort leverantör",
   "c52bdbe39649742c": [
     "Inget läser från ",

@@ -7,6 +7,13 @@ import {
   type SourceControlMcpRepository,
 } from "@t3tools/source-control-core/server/driver";
 import { withCredential } from "@t3tools/source-control-core/server/credentialedFetch";
+import {
+  isMcpbManifest,
+  MAX_ROOT_FILE_BYTES,
+  matchesMcpQuery,
+  mcpbAssetNames,
+  parseRootJson,
+} from "@t3tools/source-control-core/server/mcpDiscovery";
 import { downloadMcpArtifact } from "@t3tools/source-control-core/server/mcpDownload";
 import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
@@ -21,10 +28,8 @@ import * as Stream from "effect/Stream";
 import { parseGitLabAuthStatusHosts } from "./gitLabAuthStatus.ts";
 import * as GitLabCli from "./GitLabCli.ts";
 
-const MAX_ROOT_FILE_BYTES = 256 * 1024;
 const MAX_API_BYTES = 8 * 1024 * 1024;
 const MAX_PAGE_SIZE = 50;
-const MAX_RELEASE_ASSETS = 25;
 
 /** Where a call resumes the account's listing: one page, and the index it reached in it. */
 interface Position {
@@ -61,19 +66,6 @@ const notFound = (message: string) => new McpCatalogError({ reason: "not-found",
 
 const unavailable = (message: string) => new McpCatalogError({ reason: "unavailable", message });
 
-/** A root `server.json` or `manifest.json` file, ignored above the size cap or when not an object. */
-const rootJson = (text: string | undefined): unknown | undefined => {
-  if (text === undefined || text.length > MAX_ROOT_FILE_BYTES) return undefined;
-  const parsed = json(text);
-  return asRecord(parsed) === undefined ? undefined : parsed;
-};
-
-/** Chrome extension and PWA manifests are not MCP bundles, so only one naming an MCP server counts. */
-const isMcpbManifest = (value: unknown): boolean => {
-  const server = asRecord(asRecord(value)?.server);
-  return server !== undefined && asRecord(server.mcp_config) !== undefined;
-};
-
 /** The newest release, keeping only its `.mcpb` links, whose `url` a download must use. */
 const readRelease = (
   releases: unknown,
@@ -81,21 +73,11 @@ const readRelease = (
   const release = asRecord(asArray(releases)[0]);
   const tag = asString(release?.tag_name);
   if (tag === undefined) return undefined;
-  const assetNames = asArray(asRecord(release?.assets)?.links).flatMap((link) => {
-    const name = asString(asRecord(link)?.name);
-    return name !== undefined && name.toLowerCase().endsWith(".mcpb") ? [name] : [];
-  });
-  return assetNames.length === 0
-    ? undefined
-    : { tag, assetNames: assetNames.slice(0, MAX_RELEASE_ASSETS) };
+  const assetNames = mcpbAssetNames(
+    asArray(asRecord(release?.assets)?.links).map((link) => asString(asRecord(link)?.name)),
+  );
+  return assetNames.length === 0 ? undefined : { tag, assetNames };
 };
-
-/** Checked on the listing entry, before the project's files or releases are inspected. */
-const matchesQuery = (project: Record<string, unknown>, query: string): boolean =>
-  query === "" ||
-  `${asString(project.path_with_namespace) ?? ""} ${asString(project.description) ?? ""}`
-    .toLowerCase()
-    .includes(query);
 
 const readGlabToken = (text: string): string | undefined => {
   const token = /(?:Token\s+found|Token):\s*(\S+)/iu.exec(text)?.[1];
@@ -222,8 +204,8 @@ export const make = Effect.gen(function* () {
       ],
       { concurrency: 3 },
     );
-    const serverJson = rootJson(serverText);
-    const manifest = rootJson(manifestText);
+    const serverJson = parseRootJson(serverText);
+    const manifest = parseRootJson(manifestText);
     const usableManifest = isMcpbManifest(manifest) ? manifest : undefined;
     const release = readRelease(json(releasesText));
     if (serverJson === undefined && usableManifest === undefined && release === undefined) {
@@ -295,7 +277,9 @@ export const make = Effect.gen(function* () {
         }
         examined += 1;
         const project = projects[index]!;
-        if (!matchesQuery(project, input.query)) continue;
+        // Checked on the listing entry, before the project's files or releases are read.
+        const name = asString(project.path_with_namespace);
+        if (!matchesMcpQuery(name, asString(project.description), input.query)) continue;
         inspected += 1;
         const repository = yield* inspect(input.host, input.token, project).pipe(
           Effect.orElseSucceed(() => undefined),

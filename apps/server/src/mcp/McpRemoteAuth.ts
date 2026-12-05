@@ -75,8 +75,9 @@ interface PendingSignIn extends Grant {
   readonly expiresAt: number;
 }
 
-/** What a refused request's challenge said, for the next sign-in to start from. */
+/** What a refused request's challenge said, for the next sign-in to that endpoint. */
 interface Challenge {
+  readonly resource: string;
   readonly resourceMetadataUrl?: URL | undefined;
   readonly scope?: string | undefined;
 }
@@ -139,7 +140,8 @@ const make = Effect.gen(function* () {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const random = yield* SecureRandom.SecureRandom;
   const run = Effect.runPromiseWith(yield* Effect.context<never>());
-  const pending = new Map<string, PendingSignIn>();
+  // Several may wait at once, one per browser that started a sign-in; the callback's state says which.
+  const pending = new Map<string, ReadonlyArray<PendingSignIn>>();
   const challenges = new Map<string, Challenge>();
   // Whether each id holds tokens, kept as this service writes them: every state snapshot asks.
   const holding = new Map<string, boolean>();
@@ -236,8 +238,10 @@ const make = Effect.gen(function* () {
           : new TypeError("The sign-in server could not be reached.");
       },
       refused: (challenge) => {
-        const seen = challenges.get(id);
+        const known = challenges.get(id);
+        const seen = known?.resource === resource ? known : undefined;
         challenges.set(id, {
+          resource,
           resourceMetadataUrl: challenge.resourceMetadataUrl ?? seen?.resourceMetadataUrl,
           scope: scopeUnion(seen?.scope, challenge.scope),
         });
@@ -247,8 +251,12 @@ const make = Effect.gen(function* () {
 
   const start = Effect.fn("McpRemoteAuth.start")(function* (id: string, resource: string) {
     const previous = yield* read(id);
-    const seen = challenges.get(id);
-    const remembered = seen?.resourceMetadataUrl ?? previous?.resourceMetadataUrl;
+    // Hints from another endpoint, as before an update moved it, describe that endpoint only.
+    const known = challenges.get(id);
+    const seen = known?.resource === resource ? known : undefined;
+    const remembered =
+      seen?.resourceMetadataUrl ??
+      (previous?.resource === resource ? previous.resourceMetadataUrl : undefined);
     const challenge = {
       ...(remembered === undefined ? {} : { resourceMetadataUrl: new URL(remembered) }),
       scope: seen?.scope,
@@ -311,7 +319,11 @@ const make = Effect.gen(function* () {
       return yield* signInError("The server's sign-in page is not on HTTPS.");
     }
     const { authorizationUrl, ...kept } = flow;
-    yield* locked(id)(Effect.sync(() => pending.set(id, kept)));
+    yield* locked(id)(
+      Effect.sync(() =>
+        pending.set(id, [...(pending.get(id) ?? []).filter((open) => open.expiresAt >= now), kept]),
+      ),
+    );
     return authorizationUrl.toString();
   });
 
@@ -323,14 +335,23 @@ const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     yield* locked(id)(
       Effect.gen(function* () {
-        const flow = pending.get(id);
-        if (flow === undefined || flow.resource !== resource || flow.expiresAt < now) {
-          return yield* signInError("This sign-in expired. Start it again.");
+        const open = (pending.get(id) ?? []).filter(
+          (flow) => flow.resource === resource && flow.expiresAt >= now,
+        );
+        if (open.length === 0) return yield* signInError("This sign-in expired. Start it again.");
+        const answered = open.flatMap((flow) => {
+          try {
+            return [
+              { flow, callback: oauthCallbackUrl(callbackUrl, MCP_OAUTH_REDIRECT_URL, flow.state) },
+            ];
+          } catch {
+            return [];
+          }
+        })[0];
+        if (answered === undefined) {
+          return yield* signInError("That address does not belong to this sign-in.");
         }
-        const callback = yield* Effect.try({
-          try: () => oauthCallbackUrl(callbackUrl, MCP_OAUTH_REDIRECT_URL, flow.state),
-          catch: () => signInError("That address does not belong to this sign-in."),
-        });
+        const { flow, callback } = answered;
         pending.delete(id);
         const denied = callback.searchParams.get("error");
         if (denied !== null) {

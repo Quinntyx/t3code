@@ -6,6 +6,14 @@ import {
   type SourceControlMcpDiscovery,
   type SourceControlMcpRepository,
 } from "@t3tools/source-control-core/server/driver";
+import {
+  isMcpbManifest,
+  MAX_RELEASE_ASSETS,
+  MAX_ROOT_FILE_BYTES,
+  matchesMcpQuery,
+  mcpbAssetNames,
+  parseRootJson,
+} from "@t3tools/source-control-core/server/mcpDiscovery";
 import { downloadMcpArtifact } from "@t3tools/source-control-core/server/mcpDownload";
 import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as Config from "effect/Config";
@@ -21,8 +29,6 @@ const DEFAULT_API_BASE_URL = "https://api.bitbucket.org/2.0";
 const WEB_BASE_URL = "https://bitbucket.org";
 const PAGE_SIZE = 50;
 const MAX_WORKSPACE_PAGES = 5;
-const MAX_ROOT_FILE_BYTES = 256 * 1024;
-const MAX_RELEASE_ASSETS = 25;
 /** Bitbucket Cloud has no releases; `.mcpb` bundles hang off the repository's Downloads. */
 const DOWNLOADS_TAG = "downloads";
 
@@ -50,9 +56,6 @@ const asJson = (text: string | undefined): unknown | undefined => {
   const parsed = parseJson(text);
   return Option.isSome(parsed) ? parsed.value : undefined;
 };
-
-const asMcpbManifest = (value: unknown): unknown | undefined =>
-  asRecord(asRecord(value)?.server)?.mcp_config === undefined ? undefined : value;
 
 const statusOf = (error: unknown): number | undefined => {
   const status = asRecord(error)?.status;
@@ -94,12 +97,6 @@ const decodeCursor = (raw: string | undefined): Position => {
 };
 
 const encodeCursor = (state: Position) => Buffer.from(JSON.stringify(state)).toString("base64url");
-
-const matchesQuery = (repository: Record<string, unknown>, query: string): boolean => {
-  if (query === "") return true;
-  const description = asString(repository.description) ?? "";
-  return `${asString(repository.full_name) ?? ""} ${description}`.toLowerCase().includes(query);
-};
 
 const decodeSegment = (segment: string): string | undefined => {
   try {
@@ -179,11 +176,10 @@ export const make = Effect.gen(function* () {
       ],
       { concurrency: 3 },
     );
-    const serverJson = asJson(serverText);
-    const manifest = asMcpbManifest(asJson(manifestText));
-    const assetNames = downloadNames(downloadsText).filter((name) =>
-      name.toLowerCase().endsWith(".mcpb"),
-    );
+    const serverJson = parseRootJson(serverText);
+    const parsedManifest = parseRootJson(manifestText);
+    const manifest = isMcpbManifest(parsedManifest) ? parsedManifest : undefined;
+    const assetNames = mcpbAssetNames(downloadNames(downloadsText));
     if (serverJson === undefined && manifest === undefined && assetNames.length === 0) return null;
     const links = asRecord(repository.links);
     const description = asString(repository.description);
@@ -196,9 +192,7 @@ export const make = Effect.gen(function* () {
       commit,
       ...(serverJson === undefined ? {} : { serverJson }),
       ...(manifest === undefined ? {} : { manifest }),
-      ...(assetNames.length === 0
-        ? {}
-        : { release: { tag: DOWNLOADS_TAG, assetNames: assetNames.slice(0, MAX_RELEASE_ASSETS) } }),
+      ...(assetNames.length === 0 ? {} : { release: { tag: DOWNLOADS_TAG, assetNames } }),
     } satisfies SourceControlMcpRepository;
   });
 
@@ -276,7 +270,12 @@ export const make = Effect.gen(function* () {
         }
         examined += 1;
         const repository = asRecord(values[index]);
-        if (repository === undefined || !matchesQuery(repository, query)) continue;
+        if (
+          repository === undefined ||
+          !matchesMcpQuery(asString(repository.full_name), asString(repository.description), query)
+        ) {
+          continue;
+        }
         inspected += 1;
         const inspectedRepository = yield* inspectRepository(host, repository).pipe(
           Effect.orElseSucceed(() => null),

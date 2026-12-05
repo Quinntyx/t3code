@@ -19,9 +19,8 @@ import {
   mcpConfigValueFits,
   missingMcpFields,
   listMcpVariants,
-  isMcpUpdatePath,
-  mcpValueDestination,
-  mcpVariantKey,
+  isNewerMcpVersion,
+  sameMcpListing,
   type McpConfigField,
   mcpListingVariants,
   parseMcpRegistration,
@@ -171,7 +170,7 @@ const versionOf = (ref: McpCatalogRef, document: unknown) =>
  */
 const keyedVariant = (key: string | undefined, document: unknown) => {
   const found = listMcpVariants(document).find(
-    (variant) => variant.unsupported === undefined && mcpVariantKey(variant) === key,
+    (variant) => variant.unsupported === undefined && variant.key === key,
   );
   return found === undefined
     ? failure("unsupported", "This version no longer offers the package or remote the server runs.")
@@ -263,21 +262,21 @@ const isStoredSecret = (value: unknown) =>
   value === SECRET_REDACTED || (Array.isArray(value) && value[0] === SECRET_REDACTED);
 
 /**
- * The stored values an update keeps: those the new version still has a field for. A value entered
- * for one remote address is not sent to another, so only numbers and switches follow a remote
- * that moved, and the rest are asked for again.
+ * The stored values an update keeps: those whose value, as `plain` holds it, the new version's
+ * field still accepts. A value kept in the secret store stays as its marker, so the secret is
+ * kept by name. The variant is the same package or endpoint, so every value goes where it went.
  */
 const carriedConfig = (
-  config: Readonly<Record<string, unknown>>,
+  stored: Readonly<Record<string, unknown>>,
+  plain: Readonly<Record<string, unknown>>,
   fields: ReadonlyArray<McpConfigField>,
-  moved: boolean,
 ): Record<string, McpConfigValue> =>
   Object.fromEntries(
     fields.flatMap((field) => {
-      const value = config[field.key];
+      const value = stored[field.key];
       if (value === undefined) return [];
-      if (moved && typeof value !== "number" && typeof value !== "boolean") return [];
-      return isStoredSecret(value) || mcpConfigValueFits(value, field)
+      const checked = isStoredSecret(value) ? plain[field.key] : value;
+      return checked !== undefined && mcpConfigValueFits(checked, field)
         ? [[field.key, value as McpConfigValue] as const]
         : [];
     }),
@@ -600,7 +599,11 @@ const make = Effect.gen(function* () {
         );
         yield* releaseUnnamed(unpacked?.bundleDir, outcome.saved);
         return outcome;
-      }),
+      }).pipe(
+        // Unpacking, saving and cleanup finish together: a cancelled request cannot delete a
+        // bundle that saved settings already name, nor leave one they do not.
+        Effect.uninterruptible,
+      ),
     );
 
   /** Checks a source runs here and reads what a registration records of it. */
@@ -635,12 +638,7 @@ const make = Effect.gen(function* () {
                 ? source.document
                 : (resolved.listedIn ?? source.manifest),
             ),
-      variant:
-        source.kind === "mcpb"
-          ? mcpVariantKey({ kind: "bundle", label: "" })
-          : variant === undefined
-            ? undefined
-            : mcpVariantKey(variant),
+      variant: source.kind === "mcpb" ? "bundle" : variant?.key,
     } satisfies Prepared;
   });
 
@@ -747,19 +745,30 @@ const make = Effect.gen(function* () {
     const current = (yield* registered).find((entry) => entry.id === input.id);
     if (current === undefined) return yield* notInstalled;
     const origin = current.metadata?.origin;
-    if (origin === undefined || !isMcpUpdatePath(origin, input.ref)) {
+    if (origin === undefined || !sameMcpListing(origin, input.ref)) {
       return yield* failure("invalid-input", "That listing is not an update of this server.");
     }
     // Already there, as when a retry follows a response that was lost.
     if (sameRef(origin, input.ref)) return resultOf(current);
+
     const runs = current.metadata?.variant;
     const resolved = yield* resolve(input.ref, (document) => keyedVariant(runs, document));
     const { result } = yield* withPrepared(input.ref, resolved, (prepared) =>
       Effect.gen(function* () {
+        const installed = current.metadata?.version;
+        if (
+          installed !== undefined &&
+          prepared.version !== undefined &&
+          !isNewerMcpVersion(prepared.version, installed)
+        ) {
+          return yield* failure(
+            "invalid-input",
+            "That listing is not newer than the installed version.",
+          );
+        }
         // Only this service replaces a source, and only under the lock this runs in.
         const latest = (yield* registered).find((entry) => entry.id === input.id);
         if (latest === undefined) return yield* notInstalled;
-        const moved = mcpValueDestination(latest.source) !== mcpValueDestination(prepared.source);
         let replaced: RegisteredMcpServerEntry | undefined;
         const saved = yield* save((entries) => {
           const stored = entries.find((entry) => entry.id === input.id);
@@ -772,7 +781,7 @@ const make = Effect.gen(function* () {
           }
           replaced = stored;
           // The switch and values come from the stored entry, so one changed meanwhile is kept.
-          const config = carriedConfig(stored.config, prepared.fields, moved);
+          const config = carriedConfig(stored.config, latest.config, prepared.fields);
           const missing = missingMcpFields(prepared.fields, config);
           return Effect.succeed(
             entries.map((entry) =>
@@ -807,6 +816,9 @@ const make = Effect.gen(function* () {
   const remove = Effect.fn("McpCatalogService.remove")(function* (id: string) {
     yield* writing.withPermits(1)(
       Effect.gen(function* () {
+        // Already gone, as on a retry: only what a first attempt may have left is released.
+        if (!(yield* registered).some((entry) => entry.id === id))
+          return yield* servers.release(id);
         let removed: RegisteredMcpServerEntry | undefined;
         const saved = yield* save((entries) => {
           removed = entries.find((entry) => entry.id === id);

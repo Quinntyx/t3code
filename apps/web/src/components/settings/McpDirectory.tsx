@@ -171,7 +171,11 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
         }
       }
       for (const item of value.items) {
-        const ref = JSON.stringify(item.ref);
+        // One repository is one row, though environments may have read it at different commits.
+        const ref =
+          item.ref.kind === "repository"
+            ? JSON.stringify([item.ref.provider, item.ref.host, item.ref.repository])
+            : JSON.stringify(item.ref);
         const existing = items.get(ref);
         if (existing === undefined) {
           items.set(ref, { item, environmentIds: [environmentId] });
@@ -475,6 +479,7 @@ export function McpDirectory() {
       {installing === null ? null : (
         <McpInstallDialog
           item={installing.item}
+          listings={listingsOf(installing.item)}
           linkedEnvironmentIds={installing.environmentIds}
           onClose={() => setInstalling(null)}
         />

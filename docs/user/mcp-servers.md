@@ -13,7 +13,7 @@ Choose **Install**. If the server declares settings, such as an API key, fill th
 
 Under **All environments**, one install goes to every environment you tick. Each environment fetches the server with its own access, so a private repository only installs where that environment's account can read it, and each environment reports its own result.
 
-When the directory lists a newer version of a server you installed from it, the listing shows **Update to** that version, and so does the page of a server from a registry. An update runs the same package or remote endpoint as before and keeps the server's tool name, its on/off switch, its sign-in and every setting the new version still takes. If the endpoint's address changed, you enter its keys again. If the new version needs a setting the old one didn't, the server stays off until you set it. A repository's version is its latest release tag, or the `version` in its `server.json` or `manifest.json`.
+When the directory lists a newer version of a server you installed from it, the listing shows **Update to** that version, and so does the page of a server from a registry. An update runs the same package or remote endpoint as before and keeps the server's tool name, its on/off switch, its sign-in and every setting the new version still takes. A version that no longer offers that package or endpoint, such as one whose endpoint moved, is not offered as an update; install it again instead. If the new version needs a setting the old one didn't, the server stays off until you set it. A repository's version is its latest release tag, or the `version` in its `server.json` or `manifest.json`.
 
 ## Add a server yourself
 
@@ -31,7 +31,7 @@ Each server has its own page under **Capabilities**, where you can:
 - change its **Tool name**, the prefix agents see. A server's `search` tool becomes `notes_search` under the tool name `notes`.
 - change its settings
 
-A server that fails to start or disconnects stays off until you change its settings, restart it, or turn it off and on again. Its page shows why. A server has two minutes to start, which covers the first download of its package or image. Removing a server also deletes the bundle T3 Code installed for it and its sign-in.
+A server that fails to start or disconnects stays off until you change its settings, restart it, or turn it off and on again. Its page shows why. A server has two minutes to start, which covers the first download of its package or image. Removing a server, after you confirm, also deletes the bundle T3 Code installed for it and its sign-in.
 
 ## What agents see
 

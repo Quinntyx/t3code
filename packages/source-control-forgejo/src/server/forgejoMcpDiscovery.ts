@@ -6,6 +6,13 @@ import {
   type SourceControlMcpDiscovery,
   type SourceControlMcpRepository,
 } from "@t3tools/source-control-core/server/driver";
+import {
+  isMcpbManifest,
+  MAX_ROOT_FILE_BYTES,
+  matchesMcpQuery,
+  mcpbAssetNames,
+  parseRootJson,
+} from "@t3tools/source-control-core/server/mcpDiscovery";
 import { downloadMcpArtifact } from "@t3tools/source-control-core/server/mcpDownload";
 import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -17,8 +24,6 @@ import * as Schema from "effect/Schema";
 import * as ForgejoCli from "./ForgejoCli.ts";
 
 const PAGE_SIZE = 50;
-const MAX_ROOT_FILE_BYTES = 256 * 1024;
-const MAX_RELEASE_ASSETS = 25;
 
 /** Where a call resumes the account's listing: one page, and the index it reached in it. */
 interface Position {
@@ -46,9 +51,6 @@ const asJson = (text: string | undefined): unknown | undefined => {
   const parsed = parseJson(text);
   return Option.isSome(parsed) ? parsed.value : undefined;
 };
-
-const asMcpbManifest = (value: unknown): unknown | undefined =>
-  asRecord(asRecord(value)?.server)?.mcp_config === undefined ? undefined : value;
 
 const errorReason = (error: unknown): string | undefined => {
   const reason = asRecord(error)?.reason;
@@ -101,21 +103,12 @@ const latestRelease = (text: string | undefined): SourceControlMcpRepository["re
     const release = asRecord(entry);
     if (release === undefined || release.draft === true) continue;
     const tag = asString(release.tag_name);
-    const assetNames = asArray(release.assets).flatMap((asset) => {
-      const name = asString(asRecord(asset)?.name);
-      return name !== undefined && name.toLowerCase().endsWith(".mcpb") ? [name] : [];
-    });
-    if (tag !== undefined && assetNames.length > 0) {
-      return { tag, assetNames: assetNames.slice(0, MAX_RELEASE_ASSETS) };
-    }
+    const assetNames = mcpbAssetNames(
+      asArray(release.assets).map((asset) => asString(asRecord(asset)?.name)),
+    );
+    if (tag !== undefined && assetNames.length > 0) return { tag, assetNames };
   }
   return undefined;
-};
-
-const matchesQuery = (repository: Record<string, unknown>, query: string): boolean => {
-  if (query === "") return true;
-  const description = asString(repository.description) ?? "";
-  return `${asString(repository.full_name) ?? ""} ${description}`.toLowerCase().includes(query);
 };
 
 /** @public */
@@ -194,8 +187,9 @@ export const make = Effect.gen(function* () {
       ],
       { concurrency: 3 },
     );
-    const serverJson = asJson(serverText);
-    const manifest = asMcpbManifest(asJson(manifestText));
+    const serverJson = parseRootJson(serverText);
+    const parsedManifest = parseRootJson(manifestText);
+    const manifest = isMcpbManifest(parsedManifest) ? parsedManifest : undefined;
     const release = latestRelease(releasesText);
     if (serverJson === undefined && manifest === undefined && release === undefined) return null;
     const description = asString(repository.description);
@@ -268,7 +262,16 @@ export const make = Effect.gen(function* () {
         }
         examined += 1;
         const repository = asRecord(entries[index]);
-        if (repository === undefined || !matchesQuery(repository, input.query)) continue;
+        if (
+          repository === undefined ||
+          !matchesMcpQuery(
+            asString(repository.full_name),
+            asString(repository.description),
+            input.query,
+          )
+        ) {
+          continue;
+        }
         inspected += 1;
         const inspectedRepository = yield* inspectRepository(input.login, repository).pipe(
           Effect.orElseSucceed(() => null),

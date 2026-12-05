@@ -39,6 +39,8 @@ export interface McpVariant {
   /** Position in `packages` (package and bundle) or `remotes` (remote). */
   readonly index: number;
   readonly label: string;
+  /** What it runs, the same across versions; an update runs the variant with the same key. */
+  readonly key: string;
   /** Why T3 cannot use this variant; absent when it can. */
   readonly unsupported?: string | undefined;
 }
@@ -486,28 +488,57 @@ const packageLabel = (raw: unknown) => {
   return `${quoted(asString(entry?.registryType), "package")} ${name}`.trim();
 };
 
+/** FNV-1a over `text`, as 16 hex digits: a remote's key must not show its path or query. */
+const fingerprint = (text: string) => {
+  let high = 0x811c9dc5;
+  let low = 0x01000193;
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    high = Math.imul(high ^ code, 0x01000193) >>> 0;
+    low = Math.imul(low ^ code, 0x811c9dc5) >>> 0;
+  }
+  return `${high.toString(16).padStart(8, "0")}${low.toString(16).padStart(8, "0")}`;
+};
+
+/**
+ * What a package runs whatever its version: its registry and identifier, an image without its
+ * tag or digest. All bundles share one key, since each machine picks its own file.
+ */
+const packageKey = (raw: unknown) => {
+  const entry = asRecord(raw);
+  const registryType = asString(entry?.registryType) ?? "";
+  if (registryType === "mcpb") return "bundle";
+  const identifier = asString(entry?.identifier)?.trim() ?? "";
+  const unversioned =
+    registryType === "oci"
+      ? identifier.replace(/@sha256:[0-9a-f]+$/iu, "").replace(/:[^/:]+$/u, "")
+      : identifier;
+  return `package ${registryType} ${unversioned}`;
+};
+
 /** Every way `document` can be run, in order: packages, then remotes. */
 export function listMcpVariants(document: unknown): ReadonlyArray<McpVariant> {
   const record = asRecord(document) ?? {};
   const packages = asArray(record.packages).map((raw, index): McpVariant => {
     const entry = asRecord(raw);
-    const label = packageLabel(raw);
+    const base = { index, label: packageLabel(raw), key: packageKey(raw) };
     if (asString(entry?.registryType) === "mcpb") {
       const transport = asString(asRecord(entry?.transport)?.type);
       return transport === "stdio"
-        ? { kind: "bundle", index, label }
-        : { kind: "bundle", index, label, unsupported: "This bundle does not use stdio." };
+        ? { kind: "bundle", ...base }
+        : { kind: "bundle", ...base, unsupported: "This bundle does not use stdio." };
     }
     const parsed = readServerJsonPackage(raw);
     return parsed.ok
-      ? { kind: "package", index, label }
-      : { kind: "package", index, label, unsupported: parsed.message };
+      ? { kind: "package", ...base }
+      : { kind: "package", ...base, unsupported: parsed.message };
   });
   const remotes = asArray(record.remotes).map((raw, index): McpVariant => {
     const parsed = readServerJsonRemote(raw);
+    const key = `remote ${fingerprint(asString(asRecord(raw)?.url)?.trim() ?? "")}`;
     return parsed.ok
-      ? { kind: "remote", index, label: parsed.value.origin }
-      : { kind: "remote", index, label: "remote", unsupported: parsed.message };
+      ? { kind: "remote", index, label: parsed.value.origin, key }
+      : { kind: "remote", index, label: "remote", key, unsupported: parsed.message };
   });
   return [...packages, ...remotes];
 }
@@ -715,6 +746,7 @@ export function mcpListingVariants(json: unknown): ReadonlyArray<McpVariantView>
         kind: "bundle",
         index: 0,
         label: "mcpb",
+        key: "bundle",
         ...(parsed.ok ? {} : { unsupported: parsed.message }),
         fields: parsed.ok ? parsed.registration.fields.map(mcpFieldView) : [],
       },
@@ -724,6 +756,7 @@ export function mcpListingVariants(json: unknown): ReadonlyArray<McpVariantView>
     kind: variant.kind,
     index: variant.index,
     label: variant.label,
+    key: variant.key,
     ...(variant.unsupported === undefined ? {} : { unsupported: variant.unsupported }),
     fields: variantFields(document, variant).map(mcpFieldView),
   }));
@@ -763,39 +796,41 @@ export const sameMcpListing = (origin: McpCatalogRef | undefined, ref: McpCatalo
   return false;
 };
 
-/** Whether `ref` can update an install from `origin`: the same listing, installed the same way. */
-export const isMcpUpdatePath = (origin: McpCatalogRef | undefined, ref: McpCatalogRef): boolean =>
-  sameMcpListing(origin, ref) &&
-  (origin?.kind !== "repository" ||
-    ref.kind !== "repository" ||
-    origin.artifact.kind === ref.artifact.kind);
+const versionParts = (version: string) =>
+  /^v?(\d+(?:\.\d+)*)(?:$|[-+])/u.exec(version.trim())?.[1]?.split(".").map(Number);
 
 /**
- * A variant's identity across versions: its registry and package, or a remote's origin. All
- * bundles are one, since each machine picks its own file.
+ * Whether `candidate` is a later version than `installed`. Dotted numbers, with an optional `v`,
+ * compare as numbers; anything else counts as later only when it differs.
  */
-export const mcpVariantKey = (variant: Pick<McpVariant, "kind" | "label">): string =>
-  variant.kind === "bundle" ? "bundle" : `${variant.kind} ${variant.label}`;
+export const isNewerMcpVersion = (candidate: string, installed: string): boolean => {
+  const next = versionParts(candidate);
+  const current = versionParts(installed);
+  if (next === undefined || current === undefined) return candidate !== installed;
+  for (let index = 0; index < Math.max(next.length, current.length); index += 1) {
+    const difference = (next[index] ?? 0) - (current[index] ?? 0);
+    if (difference !== 0) return difference > 0;
+  }
+  return false;
+};
 
 /**
  * The version `item` would update an install with `metadata` to: set only when it lists the same
- * server, installed the same way, at another version that still offers the variant it runs.
+ * server at a later version that still offers the variant it runs.
  */
 export const mcpUpdateVersion = (
   metadata: RegisteredMcpServerMetadata | undefined,
   item: {
     readonly ref: McpCatalogRef;
     readonly version?: string | undefined;
-    readonly variants?:
-      | ReadonlyArray<Pick<McpVariantView, "kind" | "label" | "unsupported">>
-      | undefined;
+    readonly variants?: ReadonlyArray<Pick<McpVariantView, "key" | "unsupported">> | undefined;
   },
 ): string | undefined => {
   if (
     metadata?.version === undefined ||
     item.version === undefined ||
-    item.version === metadata.version ||
-    !isMcpUpdatePath(metadata.origin, item.ref)
+    !isNewerMcpVersion(item.version, metadata.version) ||
+    !sameMcpListing(metadata.origin, item.ref)
   ) {
     return undefined;
   }
@@ -804,22 +839,9 @@ export const mcpUpdateVersion = (
     item.variants === undefined
       ? metadata.variant === "bundle"
       : item.variants.some(
-          (variant) =>
-            variant.unsupported === undefined && mcpVariantKey(variant) === metadata.variant,
+          (variant) => variant.unsupported === undefined && variant.key === metadata.variant,
         );
   return offered ? item.version : undefined;
-};
-
-/**
- * Where a source sends its settings: a remote's address as published, or undefined for a local
- * process. A value entered for one address goes to another only when the user enters it again.
- */
-export const mcpValueDestination = (source: ConnectionEntry["source"]): string | undefined => {
-  if (source.kind !== "server.json") return undefined;
-  const parsed = parseSource(source);
-  const variant = parsed.ok ? parsed.registration.variant : undefined;
-  if (variant?.kind !== "remote") return undefined;
-  return asString(asRecord(variantRaw(asRecord(source.document) ?? {}, variant))?.url) ?? "";
 };
 
 /** The document T3 stores for a server added by its endpoint address alone. */

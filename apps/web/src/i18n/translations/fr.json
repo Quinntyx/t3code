@@ -8627,6 +8627,17 @@
   "6ff915e725a23837": "Répertoire du bundle",
   "6dc12ddb44580193": "Répertoire contenant le manifeste MCPB et ses fichiers",
   "c959dcd4ae8e78a7": "Préfixe du nom d'outil",
+  "a3538ba5ca802bd7": [
+    "Supprimer ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " ?"
+  ],
+  "4157be55d225c2e0": "Ses réglages, sa connexion et tout bundle installé par T3 Code pour lui sont supprimés.",
+  "a32fc6c5a36b6a95": "Supprimer le serveur",
   "81075cd752b85fb6": "Enregistrer",
   "a2fc467e1a6e2e29": "Impossible de préparer les modifications. Consultez Avancé pour obtenir de l’aide.",
   "9c09c0fc3f65c734": "Raccourci enregistré",
@@ -10962,15 +10973,6 @@
   ],
   "13d4f258e93f1dc1": "Connectez un environnement pour gérer les fournisseurs de secrets lus par ses variables de fournisseur.",
   "88466f5a03be2419": "Paramètre propre à l’environnement. Sélectionnez un environnement pour le modifier.",
-  "a3538ba5ca802bd7": [
-    "Supprimer ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    " ?"
-  ],
   "0d5b3b39f92c04e4": "Supprimer le fournisseur",
   "c52bdbe39649742c": [
     "Rien ne lit depuis ",

@@ -8628,6 +8628,16 @@
   "6ff915e725a23837": "Bundle-Verzeichnis",
   "6dc12ddb44580193": "Verzeichnis mit dem MCPB-Manifest und seinen Dateien",
   "c959dcd4ae8e78a7": "Tool-Namenspräfix",
+  "a3538ba5ca802bd7": [
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " entfernen?"
+  ],
+  "4157be55d225c2e0": "Seine Einstellungen, seine Anmeldung und jedes Bundle, das T3 Code dafür installiert hat, werden gelöscht.",
+  "a32fc6c5a36b6a95": "Server entfernen",
   "81075cd752b85fb6": "Registrieren",
   "a2fc467e1a6e2e29": "Die Änderungen konnten nicht vorbereitet werden. Hilfe findest du unter „Erweitert“.",
   "9c09c0fc3f65c734": "Tastenkürzel gespeichert",
@@ -10965,14 +10975,6 @@
   ],
   "13d4f258e93f1dc1": "Verbinde eine Umgebung, um die Geheimnisanbieter zu verwalten, aus denen ihre Anbietervariablen lesen.",
   "88466f5a03be2419": "Umgebungsweite Einstellung. Wähle eine Umgebung, um sie zu ändern.",
-  "a3538ba5ca802bd7": [
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    " entfernen?"
-  ],
   "0d5b3b39f92c04e4": "Anbieter entfernen",
   "c52bdbe39649742c": [
     "Nichts liest aus ",

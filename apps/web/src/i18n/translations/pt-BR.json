@@ -8626,6 +8626,17 @@
   "6ff915e725a23837": "Diretório do pacote",
   "6dc12ddb44580193": "Diretório que contém o manifesto MCPB e seus arquivos",
   "c959dcd4ae8e78a7": "Prefixo do nome da ferramenta",
+  "a3538ba5ca802bd7": [
+    "Remover ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "?"
+  ],
+  "4157be55d225c2e0": "As configurações, o login e qualquer pacote que o T3 Code instalou para ele são excluídos.",
+  "a32fc6c5a36b6a95": "Remover servidor",
   "81075cd752b85fb6": "Registrar",
   "a2fc467e1a6e2e29": "Não foi possível preparar as alterações. Veja Avançado para obter ajuda.",
   "9c09c0fc3f65c734": "Atalho salvo",
@@ -10962,15 +10973,6 @@
   ],
   "13d4f258e93f1dc1": "Conecte um ambiente para gerenciar os provedores de segredos de onde as variáveis de provedor dele leem.",
   "88466f5a03be2419": "Configuração do ambiente inteiro. Selecione um ambiente para alterá-la.",
-  "a3538ba5ca802bd7": [
-    "Remover ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    "?"
-  ],
   "0d5b3b39f92c04e4": "Remover provedor",
   "c52bdbe39649742c": [
     "Nada lê de ",

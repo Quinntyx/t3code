@@ -161,6 +161,8 @@ it.live("signs a remote server in with a pasted callback and connects with its t
     expect(refused.needsSignIn).toBe(true);
 
     const approval = new URL(yield* auth.start("notes", url));
+    // A sign-in started from another browser meanwhile leaves this one open.
+    yield* auth.start("notes", url);
     expect(approval.origin + approval.pathname).toBe(`${origin}/as/authorize`);
     expect(approval.searchParams.get("redirect_uri")).toBe(CALLBACK);
     expect(approval.searchParams.get("resource")).toBe(url);

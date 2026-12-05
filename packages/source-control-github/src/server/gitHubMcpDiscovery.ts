@@ -8,6 +8,14 @@ import {
   type SourceControlMcpRepository,
 } from "@t3tools/source-control-core/server/driver";
 import { withCredential } from "@t3tools/source-control-core/server/credentialedFetch";
+import {
+  isMcpbManifest,
+  MAX_RELEASE_ASSETS,
+  MAX_ROOT_FILE_BYTES,
+  matchesMcpQuery,
+  mcpbAssetNames,
+  parseRootJson,
+} from "@t3tools/source-control-core/server/mcpDiscovery";
 import { downloadMcpArtifact } from "@t3tools/source-control-core/server/mcpDownload";
 import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
@@ -25,9 +33,7 @@ import { parseGitHubAuthStatus } from "./gitHubAuthStatus.ts";
 import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
 import * as GitHubRest from "./GitHubRest.ts";
 
-const MAX_ROOT_FILE_BYTES = 256 * 1024;
 const MAX_PAGE_SIZE = 50;
-const MAX_RELEASE_ASSETS = 25;
 const MAX_GRAPHQL_BYTES = 8 * 1024 * 1024;
 
 /** Where a call resumes the account's listing: one page, and the index it reached in it. */
@@ -94,29 +100,20 @@ const notFound = (message: string) => new McpCatalogError({ reason: "not-found",
 
 const unavailable = (message: string) => new McpCatalogError({ reason: "unavailable", message });
 
-/** A root `server.json` or `manifest.json` blob, refused above the size cap or when not an object. */
-function rootJson(value: unknown): unknown | undefined {
+/** A root file blob from GraphQL, which also declares its size. */
+function rootJson(value: unknown) {
   const blob = asRecord(value);
-  const text = asString(blob?.text);
   const declared = asNumber(blob?.byteSize);
-  if (text === undefined || text.length > MAX_ROOT_FILE_BYTES) return undefined;
-  if (declared !== undefined && declared > MAX_ROOT_FILE_BYTES) return undefined;
-  const parsed = parseJson(text);
-  return Option.isSome(parsed) && asRecord(parsed.value) !== undefined ? parsed.value : undefined;
-}
-
-/** Chrome extension and PWA manifests are not MCP bundles, so only one naming an MCP server counts. */
-function isMcpbManifest(value: unknown): boolean {
-  const server = asRecord(asRecord(value)?.server);
-  return server !== undefined && asRecord(server.mcp_config) !== undefined;
+  return declared !== undefined && declared > MAX_ROOT_FILE_BYTES
+    ? undefined
+    : parseRootJson(asString(blob?.text));
 }
 
 function readReleaseAssets(release: Record<string, unknown> | undefined) {
   const tag = asString(release?.tagName);
-  const assetNames = asArray(asRecord(release?.releaseAssets)?.nodes).flatMap((node) => {
-    const name = asString(asRecord(node)?.name);
-    return name !== undefined && name.toLowerCase().endsWith(".mcpb") ? [name] : [];
-  });
+  const assetNames = mcpbAssetNames(
+    asArray(asRecord(release?.releaseAssets)?.nodes).map((node) => asString(asRecord(node)?.name)),
+  );
   return tag === undefined || assetNames.length === 0 ? undefined : { tag, assetNames };
 }
 
@@ -161,13 +158,6 @@ function readPage(document: unknown) {
     errors,
   };
 }
-
-/** Checked on the listing entry, before the repository's files or releases are inspected. */
-const matchesQuery = (node: Record<string, unknown> | undefined, query: string): boolean =>
-  query === "" ||
-  `${asString(node?.nameWithOwner) ?? ""} ${asString(node?.description) ?? ""}`
-    .toLowerCase()
-    .includes(query);
 
 /** The API path of an `owner/name` repository, or `undefined` when the value is not one. */
 const repositoryPath = (repository: string): string | undefined => {
@@ -367,7 +357,10 @@ export const make = Effect.gen(function* () {
           }
           examined += 1;
           const node = asRecord(page.nodes[index]);
-          if (!matchesQuery(node, query)) continue;
+          // Checked on the listing entry, before the repository's files or releases are read.
+          if (!matchesMcpQuery(asString(node?.nameWithOwner), asString(node?.description), query)) {
+            continue;
+          }
           inspected += 1;
           const repository = toRepository(host, node);
           if (repository !== undefined) repositories.push(repository);

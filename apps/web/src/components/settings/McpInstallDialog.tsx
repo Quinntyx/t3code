@@ -57,10 +57,13 @@ const variantLabel = (variant: McpVariant, gt: ReturnType<typeof useGT>) =>
  */
 export function McpInstallDialog({
   item,
+  listings,
   linkedEnvironmentIds,
   onClose,
 }: {
   readonly item: McpCatalogItem;
+  /** Every listing the directory row stands for, so an install from any of them counts. */
+  readonly listings: ReadonlyArray<McpCatalogItem>;
   /** Empty for a public listing, which every writable environment can install. */
   readonly linkedEnvironmentIds: ReadonlyArray<EnvironmentId>;
   readonly onClose: () => void;
@@ -75,7 +78,9 @@ export function McpInstallDialog({
     (
       writable.find((target) => target.environmentId === environmentId)?.settings
         .registeredMcpServers ?? []
-    ).some((entry) => sameMcpListing(entry.metadata?.origin, item.ref));
+    ).some((entry) =>
+      listings.some((listing) => sameMcpListing(entry.metadata?.origin, listing.ref)),
+    );
   const defaults = writable.filter(
     (target) =>
       !hasListing(target.environmentId) &&
@@ -101,6 +106,8 @@ export function McpInstallDialog({
   const [rows, setRows] = useState<ReadonlyArray<DestinationRow> | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // After the first attempt, a retry must send what the others installed.
+  const locked = rows !== null;
   const fields = variant?.fields ?? [];
   const missing = fields.filter((field) => {
     const value = values[field.key];
@@ -235,6 +242,7 @@ export function McpInstallDialog({
               <div className="grid gap-2">
                 <span className="text-sm font-medium">{gt("How it runs")}</span>
                 <RadioGroup
+                  disabled={locked}
                   value={variant === null ? "" : variantKey(variant)}
                   onValueChange={(next) => {
                     const picked = variants.find((candidate) => variantKey(candidate) === next);
@@ -259,6 +267,7 @@ export function McpInstallDialog({
                 spellCheck={false}
                 aria-label={gt("Tool name prefix")}
                 aria-invalid={toolNameProblem !== null}
+                disabled={locked}
                 value={toolName}
                 onChange={(event) => setToolName(event.currentTarget.value.trim())}
               />
@@ -273,7 +282,7 @@ export function McpInstallDialog({
                 <T>This bundle's settings appear after it is installed.</T>
               </p>
             ) : fields.length === 0 ? null : (
-              <div className="grid gap-3">
+              <fieldset disabled={locked} className="grid gap-3">
                 <McpConfigFields
                   fields={fields}
                   values={values}
@@ -292,7 +301,7 @@ export function McpInstallDialog({
                     <T>It will stay off until these are set.</T>
                   </p>
                 )}
-              </div>
+              </fieldset>
             )}
 
             {writable.length > 1 ? (

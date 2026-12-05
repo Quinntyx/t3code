@@ -9,13 +9,22 @@ import { parseMcpRegistration, type ParsedMcpRegistration } from "@t3tools/share
 import { useAtomValue } from "@effect/atom-react";
 import { Link } from "@tanstack/react-router";
 import { AsyncResult, Atom } from "effect/reactivity";
-import { T, useGT } from "gt-react";
+import { T, useGT, Var } from "gt-react";
 import { PlusIcon, Trash2Icon } from "lucide-react";
 import { useState, type ComponentProps, type ReactNode } from "react";
 
 import { readEnvironmentScope } from "../../state/session";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from "../ui/alert-dialog";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -286,17 +295,49 @@ function StatusBadge({
   );
 }
 
+/** Asks first: removing a server also deletes its sign-in and the bundle it installed. */
 function RemoveButton({ name, onClick }: { readonly name: string; readonly onClick: () => void }) {
   const gt = useGT();
+  const [open, setOpen] = useState(false);
   return (
-    <Button
-      size="icon-xs"
-      variant="ghost-destructive"
-      aria-label={gt("Remove {name}", { name })}
-      onClick={onClick}
-    >
-      <Trash2Icon className="size-3.5" />
-    </Button>
+    <>
+      <Button
+        size="icon-xs"
+        variant="ghost-destructive"
+        aria-label={gt("Remove {name}", { name })}
+        onClick={() => setOpen(true)}
+      >
+        <Trash2Icon className="size-3.5" />
+      </Button>
+      <AlertDialog open={open} onOpenChange={setOpen}>
+        <AlertDialogPopup>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              <T>
+                Remove <Var>{name}</Var>?
+              </T>
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              <T>Its settings, its sign-in and any bundle T3 Code installed for it are deleted.</T>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogClose render={<Button variant="outline" />}>
+              <T>Cancel</T>
+            </AlertDialogClose>
+            <Button
+              variant="destructive"
+              onClick={() => {
+                setOpen(false);
+                onClick();
+              }}
+            >
+              <T>Remove server</T>
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
+    </>
   );
 }
 

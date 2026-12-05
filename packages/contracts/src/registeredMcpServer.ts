@@ -47,7 +47,7 @@ export const RegisteredMcpServerMetadata = Schema.Struct({
   origin: Schema.optionalKey(McpCatalogRef),
   /** The version installed, as its listing names it, so a newer listing can offer an update. */
   version: Schema.optionalKey(TrimmedNonEmptyString),
-  /** The package or remote it runs, as `mcpVariantKey` names it; an update runs the same one. */
+  /** The variant's `key`: the package or remote it runs, which an update keeps running. */
   variant: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type RegisteredMcpServerMetadata = typeof RegisteredMcpServerMetadata.Type;
@@ -104,6 +104,8 @@ export const McpVariantView = Schema.Struct({
   ...McpVariantRef.fields,
   /** A package name, or a remote's origin; never a remote's path or query, which can carry a key. */
   label: Schema.String,
+  /** What it runs whatever its version; an update looks for the same key in the next one. */
+  key: Schema.String,
   /** Why T3 cannot run it; absent when it can. */
   unsupported: Schema.optionalKey(Schema.String),
   fields: Schema.Array(McpConfigFieldView),
