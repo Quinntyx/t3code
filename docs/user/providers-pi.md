@@ -40,9 +40,8 @@ provider whose `baseUrl` is on the same host and port as the hub's URL also gets
 exposes. Keep the provider and its key in Pi's `models.json` with at least one model on that host,
 which the added models copy for reasoning, input types, and limits. A model you list yourself keeps
 its own settings. When the hub lists a model with `service_tiers`, that model gets the speed picker
-described below, whether you listed it or the hub added it. Providers that a Pi extension defines
-are left unchanged. The list follows the hub within about a minute; an unreachable hub adds
-nothing.
+described below, whether you listed it or the hub added it. The list follows the hub within about
+a minute; an unreachable hub adds nothing.
 
 ## What Carries Over
 
@@ -54,10 +53,9 @@ gets a speed picker with Standard plus those tiers. Pi ignores `serviceTiers` in
 A chosen tier is sent as the request's `service_tier`; Standard sends none and leaves the
 endpoint's default. When one Pi provider lists both `my-model` and `my-model:fast`, the picker
 shows `my-model` once with the Standard / Fast speed control: Standard runs `my-model` and Fast runs
-`my-model:fast`. If `my-model` already has a `fast` or `priority` tier, the picker hides
-`my-model:fast` and Fast sends that tier; a thread already set to `my-model:fast` keeps running it.
-Both stay listed when hiding one would lose a route, such as when only `my-model:fast` can generate
-titles. A `:fast` model without a base in the same provider stays a normal model. Threads
+`my-model:fast`. If `my-model` already has its own speed picker, both stay listed; turn off
+`my-model:fast` in Settings → Providers → Models if you only want the picker. A `:fast` model
+without a base in the same provider stays a normal model. Threads
 use Pi's native session files for resume, rollback, and forks within the same Pi instance. Forks
 preserve the native conversation through the selected turn in the destination workspace.
 Switching providers uses portable conversation context. Extension

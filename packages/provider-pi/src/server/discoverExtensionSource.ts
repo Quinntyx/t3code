@@ -166,7 +166,11 @@ function addHubModels(pi: ExtensionAPI, registry: Registry) {
       }
     }
     if (!tiered && added.length === 0) continue;
-    pi.registerProvider(provider, { models: [...kept, ...added] });
+    // Registration replaces the provider's whole list, and getAll() holds only chat models.
+    const others = (registry.getProvider(provider)?.getAllModels?.() ?? []).filter(
+      (model) => (model.type ?? "chat") !== "chat",
+    );
+    pi.registerProvider(provider, { models: [...kept, ...added, ...others] });
   }
 }
 

@@ -51,75 +51,56 @@ export function createModelCapabilities(input: {
 
 const FAST_MODEL_VARIANT_SUFFIX = ":fast";
 
-// The tier ids a `:fast` route stands for; CLIProxyAPI routes both to the same fast endpoint.
-const FAST_SERVICE_TIER_IDS: ReadonlySet<string> = new Set(["fast", "priority"]);
+const hasSpeedDescriptor = (capabilities: ModelCapabilities | null) =>
+  capabilities?.optionDescriptors?.some(
+    (descriptor) => descriptor.id === "fastMode" || descriptor.id === "serviceTier",
+  ) ?? false;
 
 const fastVariantBase = (slug: string) =>
   slug.endsWith(FAST_MODEL_VARIANT_SUFFIX) && slug.length > FAST_MODEL_VARIANT_SUFFIX.length
     ? slug.slice(0, -FAST_MODEL_VARIANT_SUFFIX.length)
     : null;
 
-interface FastPairable {
-  readonly slug: string;
-  readonly subProvider?: string | undefined;
-  readonly aliases?: ReadonlyArray<string> | undefined;
-  readonly capabilities: ModelCapabilities | null;
-  readonly supportsTextGeneration?: boolean | undefined;
-}
-
 /**
- * "toggle" gives a base without a speed option a Fast Mode toggle that runs the sibling. "tier"
- * hides the sibling behind the base's own fast service tier. Null keeps both rows, including when
- * folding would lose a route: a base without a fast tier, or one that cannot generate text where
- * the sibling can.
+ * Folds `x:fast` into `x` when one catalog lists both, so the existing speed control picks the
+ * slug. Unpaired `:fast` models and models with a native speed option stay as they are.
  */
-function fastPairing(base: FastPairable, sibling: FastPairable): "toggle" | "tier" | null {
-  if (
-    fastVariantBase(base.slug) !== null ||
-    (base.subProvider !== undefined &&
-      sibling.subProvider !== undefined &&
-      base.subProvider !== sibling.subProvider) ||
-    (base.supportsTextGeneration === false && sibling.supportsTextGeneration !== false)
-  ) {
-    return null;
-  }
-  const speed = base.capabilities?.optionDescriptors?.filter(
-    (descriptor) => descriptor.id === "fastMode" || descriptor.id === "serviceTier",
-  );
-  if (speed === undefined || speed.length === 0) return "toggle";
-  return speed.some(
-    (descriptor) =>
-      descriptor.id === "serviceTier" &&
-      descriptor.type === "select" &&
-      descriptor.options.some((option) => FAST_SERVICE_TIER_IDS.has(option.id)),
-  )
-    ? "tier"
-    : null;
-}
-
-/** Folds `x:fast` into `x` when one catalog lists both; see `fastPairing`. */
-export function pairFastModelVariants<Model extends FastPairable>(
-  models: ReadonlyArray<Model>,
-): ReadonlyArray<Model> {
+export function pairFastModelVariants<
+  Model extends {
+    readonly slug: string;
+    readonly subProvider?: string | undefined;
+    readonly aliases?: ReadonlyArray<string> | undefined;
+    readonly capabilities: ModelCapabilities | null;
+  },
+>(models: ReadonlyArray<Model>): ReadonlyArray<Model> {
   const bySlug = new Map(models.map((model) => [model.slug, model]));
-  const pairings = new Map<string, "toggle" | "tier">();
+  const pairedBases = new Set<string>();
   for (const model of models) {
     const base = fastVariantBase(model.slug);
     const baseModel = base === null ? undefined : bySlug.get(base);
-    const pairing = baseModel === undefined ? null : fastPairing(baseModel, model);
-    if (baseModel !== undefined && pairing !== null) pairings.set(baseModel.slug, pairing);
+    if (
+      baseModel === undefined ||
+      fastVariantBase(baseModel.slug) !== null ||
+      hasSpeedDescriptor(baseModel.capabilities) ||
+      (baseModel.subProvider !== undefined &&
+        model.subProvider !== undefined &&
+        baseModel.subProvider !== model.subProvider)
+    ) {
+      continue;
+    }
+    pairedBases.add(baseModel.slug);
   }
-  if (pairings.size === 0) return models;
+  if (pairedBases.size === 0) return models;
   return models.flatMap((model) => {
     const base = fastVariantBase(model.slug);
-    if (base !== null && pairings.has(base)) return [];
-    // A tier fold adds no alias, so a selection saved on the sibling keeps running it.
-    if (pairings.get(model.slug) !== "toggle") return [model];
+    if (base !== null && pairedBases.has(base)) return [];
+    if (!pairedBases.has(model.slug)) return [model];
+    const sibling = `${model.slug}${FAST_MODEL_VARIANT_SUFFIX}`;
     return [
       {
         ...model,
         // A selection saved while the sibling was its own row still resolves to this model.
-        aliases: [...(model.aliases ?? []), `${model.slug}${FAST_MODEL_VARIANT_SUFFIX}`],
+        aliases: [...(model.aliases ?? []), sibling],
         capabilities: createModelCapabilities({
           optionDescriptors: [
             ...(model.capabilities?.optionDescriptors ?? []),
