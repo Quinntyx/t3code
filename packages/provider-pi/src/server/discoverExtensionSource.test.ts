@@ -18,7 +18,10 @@ interface RegistryModel {
 async function startSession(
   env: NodeJS.ProcessEnv,
   models: ReadonlyArray<RegistryModel>,
-  nativeProviders: ReadonlyArray<string> = [],
+  options: {
+    readonly nativeProviders?: ReadonlyArray<string>;
+    readonly otherModels?: ReadonlyArray<RegistryModel>;
+  } = {},
 ) {
   const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
   const registered: Array<{ name: string; config: { models: ReadonlyArray<RegistryModel> } }> = [];
@@ -44,7 +47,11 @@ async function startSession(
       modelRegistry: {
         getAll: () => models,
         getRegisteredNativeProvider: (name: string) =>
-          nativeProviders.includes(name) ? { id: name } : undefined,
+          options.nativeProviders?.includes(name) ? { id: name } : undefined,
+        getProvider: (name: string) => ({
+          getAllModels: () =>
+            [...models, ...(options.otherModels ?? [])].filter((model) => model.provider === name),
+        }),
       },
     },
   );
@@ -146,8 +153,9 @@ describe("Pi hub model catalogs", () => {
     const tiersOnly = hubEnv([
       { url: "http://hub.test:8317", models: [{ id: "gpt-6.1-sol", serviceTiers: priority }] },
     ]);
-    assert.deepEqual(await startSession(tiersOnly, [sol]), [
-      { name: "cliproxyapi", config: { models: [{ ...sol, serviceTiers: priority }] } },
+    const image = { ...sol, id: "gpt-image-3", type: "image" };
+    assert.deepEqual(await startSession(tiersOnly, [sol], { otherModels: [image] }), [
+      { name: "cliproxyapi", config: { models: [{ ...sol, serviceTiers: priority }, image] } },
     ]);
   });
 
@@ -183,6 +191,6 @@ describe("Pi hub model catalogs", () => {
     const env = hubEnv([
       { url: "http://hub.test:8317", models: [{ id: "gpt-6.1-sol", serviceTiers: priority }] },
     ]);
-    assert.deepEqual(await startSession(env, [sol], ["cliproxyapi"]), []);
+    assert.deepEqual(await startSession(env, [sol], { nativeProviders: ["cliproxyapi"] }), []);
   });
 });
