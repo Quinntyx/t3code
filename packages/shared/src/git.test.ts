@@ -13,6 +13,7 @@ import {
   parseOriginUrlFromGitConfig,
   resolveAutoFeatureBranchName,
   sanitizeFeatureBranchName,
+  parseGitRemoteRepository,
   WORKTREE_BRANCH_PREFIX,
 } from "./git.ts";
 
@@ -84,6 +85,18 @@ describe("normalizeGitRemoteUrl", () => {
     );
     expect(normalizeGitRemoteUrl("C:/repos/project")).toBe("c:/repos/project");
     expect(normalizeGitRemoteUrl("git@x:team/project.git")).toBe("x/team/project");
+  });
+
+  it("keys a remote helper's address without its login", () => {
+    expect(
+      normalizeGitRemoteUrl("helper::https://deploy:s3cr3ttok@git.example.com/team/repo.git"),
+    ).toBe("helper::git.example.com/team/repo");
+    expect(normalizeGitRemoteUrl("Helper::ftp://deploy:s3cr3ttok@git.example.com/repo.git")).toBe(
+      "helper::ftp://git.example.com/repo",
+    );
+    expect(
+      parseGitRemoteRepository("helper::https://deploy:s3cr3ttok@git.example.com/team/repo"),
+    ).toBe(null);
   });
 });
 
