@@ -9,15 +9,19 @@ export const PI_T3_DISCOVER_EXTENSION_FILENAME = "pi-t3-discover-extension.ts";
 
 /** JSON `HubModelCatalog[]`: each usage hub's catalog, read by T3 with the hub's management key. */
 const PI_T3_HUB_MODELS_ENV = "T3_HUB_MODELS";
+const MAX_HUB_MODELS_BYTES = 120 * 1024;
 
 export function withHubModelsEnvironment(
   environment: NodeJS.ProcessEnv,
   catalogs: ReadonlyArray<HubModelCatalog>,
 ): NodeJS.ProcessEnv {
   const { [PI_T3_HUB_MODELS_ENV]: _stale, ...rest } = environment;
-  return catalogs.length === 0
+  const payload = JSON.stringify(catalogs);
+  // Linux refuses to spawn with any environment string over 128 KiB, so a catalog that large
+  // adds nothing rather than stopping Pi from starting.
+  return catalogs.length === 0 || Buffer.byteLength(payload) > MAX_HUB_MODELS_BYTES
     ? rest
-    : { ...rest, [PI_T3_HUB_MODELS_ENV]: JSON.stringify(catalogs) };
+    : { ...rest, [PI_T3_HUB_MODELS_ENV]: payload };
 }
 
 export const PI_T3_DISCOVER_EXTENSION_SOURCE = `\
@@ -124,54 +128,68 @@ function hubCatalogs(): Map<string, Catalog> {
 type Registry = ExtensionContext["modelRegistry"];
 type RegistryModel = ReturnType<Registry["getAll"]>[number] & { readonly serviceTiers?: unknown };
 
-// A provider with models on a hub's host gains the hub's other models, each cloned from one of
-// its models on that host. Hub speed tiers reach models on that host without their own and never
-// come from the template. Re-registering a provider another extension registered natively would
-// replace its implementation, so those are left alone.
+// A models.json provider with models on a hub's host gains the hub's other models, each cloned
+// from one of its models on that host. Hub speed tiers reach models on that host without their
+// own and never come from the template. Registration replaces the provider's model list, so a
+// provider an extension registered is left alone: Pi's resolved models no longer carry that
+// registration's request settings. Virtual models have no baseUrl; Pi keeps them separately.
 function addHubModels(pi: ExtensionAPI, registry: Registry) {
   const catalogs = hubCatalogs();
   if (catalogs.size === 0) return;
+  const registered = new Set(registry.getRegisteredProviderIds?.() ?? []);
   const byProvider = new Map<string, RegistryModel[]>();
   for (const model of registry.getAll() as RegistryModel[]) {
+    if (registered.has(model.provider) || !model.baseUrl) continue;
     byProvider.set(model.provider, [...(byProvider.get(model.provider) ?? []), model]);
   }
   for (const [provider, existing] of byProvider) {
-    if (registry.getRegisteredNativeProvider?.(provider)) continue;
-    const catalogOf = (model: RegistryModel) => catalogs.get(originOf(model.baseUrl) ?? "");
-    let tiered = false;
-    const kept = existing.map((model) => {
-      const tiers = catalogOf(model)?.get(model.id)?.serviceTiers;
-      if (!tiers || model.serviceTiers !== undefined) return model;
-      tiered = true;
-      return { ...model, serviceTiers: tiers };
-    });
-    const known = new Set(existing.map((model) => model.id));
-    const cloned = new Set<Catalog>();
-    const added: RegistryModel[] = [];
-    for (const source of existing) {
-      const catalog = catalogOf(source);
-      if (!catalog || cloned.has(catalog)) continue;
-      cloned.add(catalog);
-      const { serviceTiers: _sourceTiers, ...template } = source;
-      for (const model of catalog.values()) {
-        if (known.has(model.id)) continue;
-        known.add(model.id);
-        added.push({
-          ...template,
-          id: model.id,
-          name: model.id,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          ...(model.serviceTiers ? { serviceTiers: model.serviceTiers } : {}),
-        });
-      }
+    try {
+      // getAll() lists only chat models, and registration must not drop the others.
+      const others = (registry.getProvider?.(provider)?.getAllModels?.() ?? []).filter(
+        (model) => (model.type ?? "chat") !== "chat",
+      );
+      const models = hubModelsFor(existing, others, catalogs);
+      if (models) pi.registerProvider(provider, { models: [...models, ...others] });
+    } catch {
+      // A provider Pi refuses keeps its own models; the others still get the hub's.
     }
-    if (!tiered && added.length === 0) continue;
-    // Registration replaces the provider's whole list, and getAll() holds only chat models.
-    const others = (registry.getProvider(provider)?.getAllModels?.() ?? []).filter(
-      (model) => (model.type ?? "chat") !== "chat",
-    );
-    pi.registerProvider(provider, { models: [...kept, ...added, ...others] });
   }
+}
+
+function hubModelsFor(
+  existing: RegistryModel[],
+  others: ReadonlyArray<{ readonly id: string }>,
+  catalogs: Map<string, Catalog>,
+) {
+  const catalogOf = (model: RegistryModel) => catalogs.get(originOf(model.baseUrl) ?? "");
+  let tiered = false;
+  const kept = existing.map((model) => {
+    const tiers = catalogOf(model)?.get(model.id)?.serviceTiers;
+    if (!tiers || model.serviceTiers !== undefined) return model;
+    tiered = true;
+    return { ...model, serviceTiers: tiers };
+  });
+  const known = new Set([...existing, ...others].map((model) => model.id));
+  const cloned = new Set<Catalog>();
+  const added: RegistryModel[] = [];
+  for (const source of existing) {
+    const catalog = catalogOf(source);
+    if (!catalog || cloned.has(catalog)) continue;
+    cloned.add(catalog);
+    const { serviceTiers: _sourceTiers, ...template } = source;
+    for (const model of catalog.values()) {
+      if (known.has(model.id)) continue;
+      known.add(model.id);
+      added.push({
+        ...template,
+        id: model.id,
+        name: model.id,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        ...(model.serviceTiers ? { serviceTiers: model.serviceTiers } : {}),
+      });
+    }
+  }
+  return tiered || added.length > 0 ? [...kept, ...added] : undefined;
 }
 
 // The factory awaits this list so get_available_models and --list-models see the hub without a

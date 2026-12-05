@@ -115,6 +115,7 @@ export function pairFastModelVariants<
 /**
  * The exact slug for a provider without a native fast mode: a paired model's `:fast` sibling when
  * Fast is on. `isAvailable` lets a stale Fast choice fall back to the base after the sibling left.
+ * A service tier means the base offers its own speeds, so a Fast flag saved before then is stale.
  */
 export function fastVariantDispatchModel(
   selection: ModelSelection,
@@ -122,6 +123,7 @@ export function fastVariantDispatchModel(
 ): string {
   if (
     getModelSelectionBooleanOptionValue(selection, "fastMode") !== true ||
+    getModelSelectionStringOptionValue(selection, "serviceTier") !== undefined ||
     fastVariantBase(selection.model) !== null
   ) {
     return selection.model;

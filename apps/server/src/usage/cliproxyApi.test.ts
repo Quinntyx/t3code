@@ -1028,7 +1028,7 @@ describe("CLIProxyAPI v8 provider discovery", () => {
                   null,
                 ],
               },
-              { id: "deepseek-v4.1-flash-1017", service_tiers: [{ id: "fast" }] },
+              { id: "deepseek-v4.1-flash-1017", service_tiers: [{ id: " fast " }] },
               { id: "deepseek-v4.1-flash-1017" },
               { id: "mimo-v2.6-pro", service_tiers: [] },
               { id: "explode-mid", service_tiers: null },

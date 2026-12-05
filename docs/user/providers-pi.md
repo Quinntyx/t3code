@@ -35,13 +35,15 @@ update it through that manager instead. For example, a Nix profile installation 
 
 ## Models from a CLIProxyAPI hub
 
-When a [connected hub](usage.md#connect-a-cliproxyapi-hub) supports provider discovery, every Pi
-provider whose `baseUrl` is on the same host and port as the hub's URL also gets every model the hub
-exposes. Keep the provider and its key in Pi's `models.json` with at least one model on that host,
-which the added models copy for reasoning, input types, and limits. A model you list yourself keeps
-its own settings. When the hub lists a model with `service_tiers`, that model gets the speed picker
-described below, whether you listed it or the hub added it. The list follows the hub within about
-a minute; an unreachable hub adds nothing.
+When a [connected hub](usage.md#connect-a-cliproxyapi-hub) supports provider discovery, every
+provider in Pi's `models.json` whose `baseUrl` is on the same host and port as the hub's URL also
+gets every model the hub exposes. Keep the provider and its key there with at least one model on
+that host, which the added models copy for reasoning, input types, and limits. A model you list
+yourself keeps its own settings. When the hub lists a model with `service_tiers`, that model gets
+the speed picker described below, whether you listed it or the hub added it. Providers that a Pi
+extension registers are left as they are. T3 Code rereads the hub about once a minute, and Pi picks
+up the list when a session starts. A hub that has never answered adds nothing; one that stops
+answering keeps its last list.
 
 ## What Carries Over
 
