@@ -451,6 +451,18 @@ describe("resolveMcpConnection", () => {
       expected: { command: "npx", args: ["-y", "@acme/notes-mcp@1.4.2"], env: {} },
     },
     {
+      label: "an unset switch whose name looks like a credential, as declared",
+      document: serverJson([
+        stdioPackage({ environmentVariables: [{ name: "USE_TOKEN", format: "boolean" }] }),
+      ]),
+      config: {},
+      expected: {
+        command: "npx",
+        args: ["-y", "@acme/notes-mcp@1.4.2"],
+        env: { USE_TOKEN: "false" },
+      },
+    },
+    {
       label: "an emptied optional value with its default",
       document: serverJson([
         stdioPackage({ environmentVariables: [{ name: "LOG_LEVEL", default: "info" }] }),

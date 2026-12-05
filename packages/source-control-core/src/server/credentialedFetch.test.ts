@@ -21,6 +21,12 @@ const forge: CredentialBinding = {
   origin: "https://forge.example",
   headers: { "private-token": "secret" },
 };
+/** One repository's paths on the forge, as a bundle download binds its token. */
+const repository: CredentialBinding = {
+  origin: "https://forge.example",
+  pathPrefixes: ["/api/v4/projects/acme%2Fnotes/", "/acme/notes/"],
+  headers: { "private-token": "secret" },
+};
 const endpoint: CredentialBinding = {
   origin: "https://mcp.example",
   pathname: "/mcp",
@@ -49,6 +55,37 @@ describe("credentialedFetch", () => {
       url: "https://mcp.example/.well-known/oauth-protected-resource",
       routes: {
         "https://mcp.example/.well-known/oauth-protected-resource": () => new Response("{}"),
+      },
+      carried: [{}],
+    },
+    {
+      label: "sends a repository's credential to its own paths",
+      binding: repository,
+      url: "https://forge.example/acme/notes/-/releases/v1/downloads/n.mcpb",
+      routes: {
+        "https://forge.example/acme/notes/-/releases/v1/downloads/n.mcpb": () => new Response("ok"),
+      },
+      carried: [{ "private-token": "secret" }],
+    },
+    {
+      label: "keeps a repository's credential from another repository it redirects to",
+      binding: repository,
+      url: "https://forge.example/acme/notes/n.mcpb",
+      routes: {
+        "https://forge.example/acme/notes/n.mcpb": () =>
+          redirect("https://forge.example/api/v4/projects/victim%2Fprivate/repository/archive.zip"),
+        "https://forge.example/api/v4/projects/victim%2Fprivate/repository/archive.zip": () =>
+          new Response("ok"),
+      },
+      carried: [{ "private-token": "secret" }, {}],
+    },
+    {
+      label: "keeps a repository's credential from a path that escapes it encoded",
+      binding: repository,
+      url: "https://forge.example/acme/notes/..%2F..%2Fvictim/private/archive.zip",
+      routes: {
+        "https://forge.example/acme/notes/..%2F..%2Fvictim/private/archive.zip": () =>
+          new Response("ok"),
       },
       carried: [{}],
     },

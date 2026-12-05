@@ -9,7 +9,6 @@ import {
 import { withCredential } from "@t3tools/source-control-core/server/credentialedFetch";
 import {
   isMcpbManifest,
-  isRepositoryAddress,
   MAX_ROOT_FILE_BYTES,
   matchesMcpQuery,
   mcpbAssetNames,
@@ -393,7 +392,6 @@ export const make = Effect.gen(function* () {
       const artifact = input.artifact;
       const forgeOrigin = new URL(`https://${host}`).origin;
       let url: URL;
-      let credentialed = true;
       if (artifact.kind === "archive") {
         url = new URL(
           `https://${host}/api/v4/${project}/repository/archive.zip?sha=${encodeURIComponent(artifact.commit)}`,
@@ -407,8 +405,6 @@ export const make = Effect.gen(function* () {
           });
         }
         url = named;
-        // Another project's address could be one the token reads, so only this one's gets it.
-        credentialed = isRepositoryAddress(named, forgeOrigin, input.repository);
       } else {
         const text = yield* api(
           host,
@@ -423,8 +419,9 @@ export const make = Effect.gen(function* () {
         // A link's own address can be a browser route, such as a project upload, that answers a
         // token with a sign-in page; its release path downloads through the API with the token.
         const direct = URL.parse(asString(asRecord(link)?.direct_asset_url) ?? "");
+        const releasePath = `/${input.repository}/-/releases/`.toLowerCase();
         const assetPath =
-          direct !== null && isRepositoryAddress(direct, forgeOrigin, input.repository)
+          direct?.origin === forgeOrigin && direct.pathname.toLowerCase().startsWith(releasePath)
             ? direct.pathname.split("/downloads/").slice(1).join("/downloads/")
             : undefined;
         const href = asString(asRecord(link)?.url);
@@ -443,7 +440,13 @@ export const make = Effect.gen(function* () {
       return yield* downloadMcpArtifact({
         httpClient,
         url,
-        ...(credentialed ? { credential: { origin: forgeOrigin, headers: bearer(token) } } : {}),
+        // Only this project's own paths get the token, on every hop: a link or a server.json can
+        // name another project the token also reads.
+        credential: {
+          origin: forgeOrigin,
+          pathPrefixes: [`/api/v4/${project}/`, `/${input.repository}/`],
+          headers: bearer(token),
+        },
         maxBytes: input.maxBytes,
         label: "GitLab",
       });

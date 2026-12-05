@@ -405,8 +405,14 @@ export const make = Effect.gen(function* () {
       ...(credentials === undefined
         ? {}
         : {
+            // Only this repository's own paths get the credentials, on every hop: a server.json
+            // can name another repository they also read.
             credential: {
               origin: new URL(fromWeb ? WEB_BASE_URL : apiBase).origin,
+              pathPrefixes: [
+                new URL(`${apiBase}/repositories/${input.repository}/`).pathname,
+                `/${input.repository}/`,
+              ],
               headers: credentials,
             },
           }),

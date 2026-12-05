@@ -474,8 +474,11 @@ export const make = Effect.gen(function* () {
         downloadMcpArtifact({
           httpClient,
           url,
+          // Only this repository's API paths get the token, on every hop: a server.json can name
+          // another repository the token also reads.
           credential: {
             origin: new URL(api).origin,
+            pathPrefixes: [new URL(`${base}/`).pathname],
             headers: {
               authorization: `Bearer ${Redacted.value(credential.token)}`,
               accept: "application/octet-stream",
@@ -507,13 +510,7 @@ export const make = Effect.gen(function* () {
           message: `GitHub cannot download ${artifact.url}.`,
         });
       }
-      // Any other address could name another repository the token reads, so it goes without one.
-      return yield* downloadMcpArtifact({
-        httpClient,
-        url,
-        maxBytes: input.maxBytes,
-        label: url.host,
-      });
+      return yield* fetchBytes(url);
     },
   );
 

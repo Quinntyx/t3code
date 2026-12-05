@@ -8,7 +8,6 @@ import {
 } from "@t3tools/source-control-core/server/driver";
 import {
   isMcpbManifest,
-  isRepositoryAddress,
   MAX_ROOT_FILE_BYTES,
   matchesMcpQuery,
   mcpbAssetNames,
@@ -425,7 +424,6 @@ export const make = Effect.gen(function* () {
       const base = `repos/${input.repository.split("/").map(encodeURIComponent).join("/")}`;
       const artifact = input.artifact;
       let url: URL;
-      let credentialed = true;
       if (artifact.kind === "archive") {
         url = new URL(
           `${login.url}/api/v1/${base}/archive/${encodeURIComponent(artifact.commit)}.zip`,
@@ -439,8 +437,6 @@ export const make = Effect.gen(function* () {
           });
         }
         url = named;
-        // Another repository's address could be one the token reads, so only this one's gets it.
-        credentialed = isRepositoryAddress(named, new URL(login.url).origin, input.repository);
       } else {
         url = yield* assetUrl(login, input.repository, artifact.tag, artifact.assetName);
       }
@@ -456,11 +452,20 @@ export const make = Effect.gen(function* () {
       return yield* downloadMcpArtifact({
         httpClient,
         url,
-        ...(token === undefined || !credentialed
+        ...(token === undefined
           ? {}
           : {
+              // Only this repository's own paths get the token, on every hop. A release asset
+              // downloads from an attachment address, which names no repository.
               credential: {
                 origin: new URL(login.url).origin,
+                pathPrefixes: [
+                  new URL(`${login.url}/api/v1/${base}/`).pathname,
+                  new URL(`${login.url}/${input.repository}/`).pathname,
+                  ...(artifact.kind === "release-asset"
+                    ? [new URL(`${login.url}/attachments/`).pathname]
+                    : []),
+                ],
                 headers: { authorization: `token ${token}` },
               },
             }),

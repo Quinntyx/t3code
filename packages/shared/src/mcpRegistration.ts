@@ -141,7 +141,6 @@ const readInputField = (
   input: Readonly<Record<string, unknown>> | undefined,
   label: string,
 ): McpConfigField => {
-  const secret = asBoolean(input?.isSecret) === true || looksLikeCredential(key);
   const format = asString(input?.format);
   const choices = asStrings(input?.choices);
   const description = asString(input?.description);
@@ -155,6 +154,10 @@ const readInputField = (
           : format === "filepath"
             ? "path"
             : "string";
+  // A credential's name masks free text only: a declared switch named USE_TOKEN stays a switch,
+  // so it launches as it always did.
+  const secret =
+    asBoolean(input?.isSecret) === true || (type === "string" && looksLikeCredential(key));
   // server.json writes every default as text; the form edits numbers and booleans as such.
   const text = asString(input?.default);
   const defaultValue =
@@ -639,7 +642,8 @@ const readMcpbFields = (raw: unknown): ReadonlyArray<McpConfigField> =>
       ...(defaultValue === undefined ? {} : { default: defaultValue }),
     };
     // A secret is stored as one string, so a sensitive field is always a single string field.
-    if (asBoolean(config.sensitive) === true || looksLikeCredential(key)) {
+    const text = declared === undefined || declared === "string";
+    if (asBoolean(config.sensitive) === true || (text && looksLikeCredential(key))) {
       return [{ ...common, type: "string", secret: true }];
     }
     const min = asNumber(config.min);

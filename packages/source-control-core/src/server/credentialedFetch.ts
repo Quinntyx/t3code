@@ -2,15 +2,21 @@ import * as Effect from "effect/Effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 
 /**
- * Where a credential may go: one origin, or one exact path on it. Every credentialed request T3
- * makes for MCP servers goes through {@link credentialedFetch}, so call sites never set these
- * headers themselves and no request path can carry them elsewhere.
+ * Where a credential may go: one origin, one exact path on it, or the paths under some prefixes,
+ * as one repository's on a forge. Every credentialed request T3 makes for MCP servers goes
+ * through {@link credentialedFetch}, so call sites never set these headers themselves and no
+ * request path, redirects included, can carry them elsewhere.
  */
 export interface CredentialBinding {
   /** Scheme, host and port, such as `https://api.github.com`. */
   readonly origin: string;
   /** Only this exact path, as for an MCP endpoint; the whole origin when absent. */
   readonly pathname?: string | undefined;
+  /**
+   * Only paths starting with one of these, compared as sent and without case, and whose rest has
+   * no encoded separator or dot segment that a server could route elsewhere.
+   */
+  readonly pathPrefixes?: ReadonlyArray<string> | undefined;
   /** Read for each request, so a credential that is renewed meanwhile goes out current. */
   readonly headers:
     | Readonly<Record<string, string>>
@@ -37,9 +43,19 @@ const allowedScheme = (binding: CredentialBinding, url: URL) =>
   url.protocol === "https:" ||
   (url.protocol === "http:" && (isLoopback(url) || url.origin === binding.origin));
 
+const underPrefix = (pathname: string, prefixes: ReadonlyArray<string>) => {
+  const path = pathname.toLowerCase();
+  return prefixes.some((prefix) => {
+    if (!path.startsWith(prefix.toLowerCase())) return false;
+    const rest = path.slice(prefix.length);
+    return !/%2f|%5c|%2e|\\/u.test(rest) && !rest.split("/").some((part) => part === "..");
+  });
+};
+
 const within = (binding: CredentialBinding, url: URL) =>
   url.origin === binding.origin &&
-  (binding.pathname === undefined || url.pathname === binding.pathname);
+  (binding.pathname === undefined || url.pathname === binding.pathname) &&
+  (binding.pathPrefixes === undefined || underPrefix(url.pathname, binding.pathPrefixes));
 
 /**
  * `fetch` that adds `binding.headers` only to requests inside the binding and follows redirects
