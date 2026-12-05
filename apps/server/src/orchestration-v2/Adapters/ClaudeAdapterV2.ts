@@ -6787,16 +6787,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           usage: unknown,
         ) => {
           if (context.sealedMessageIds.has(messageId)) return false;
-          // The hub's row for this response joins this turn by its id.
-          if (context.usageHub !== null && model !== "<synthetic>" && !messages.has(messageId)) {
+          const changed = recordClaudeMessageUsage(messages, messageId, model, usage);
+          const recorded = messages.get(messageId);
+          // The hub's row for this response replaces these figures once it arrives.
+          if (changed && context.usageHub !== null && recorded !== undefined) {
             adapterOptions.usageTagging?.observe({
               responseId: messageId,
               threadId: context.input.threadId,
               providerTurnId: context.providerTurnId,
               sourceId: context.usageHub,
+              driver: CLAUDE_PROVIDER,
+              providerInstanceId: adapterOptions.instanceId,
+              delegate: messages === context.subagentMessages,
+              usage: recorded,
             });
           }
-          const changed = recordClaudeMessageUsage(messages, messageId, model, usage);
           if (changed) {
             context.turnUsageDirty = true;
             context.usageArrival ??= messageArrival.get(message);

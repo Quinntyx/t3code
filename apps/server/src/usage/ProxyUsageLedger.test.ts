@@ -12,6 +12,7 @@ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretReso
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
@@ -21,12 +22,14 @@ import * as ProxyUsageRequests from "../persistence/ProxyUsageRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProxyUsageLedger from "./ProxyUsageLedger.ts";
 import {
+  decodeProxyUsageRequest,
   decodeProxyUsageRequestsPage,
   proxyUsageRecord,
   proxyUsageTag,
   servedByHub,
   withProxyUsageTagHeader,
   type ProxyUsageRequest,
+  type ProxyUsageRow,
 } from "./proxyUsage.ts";
 // The example body from wire contract v1, shared byte for byte with CLIProxyAPI's tests.
 import contractPage from "./testFixtures/proxyUsageRequestsPage.json" with { type: "json" };
@@ -66,27 +69,31 @@ describe("proxy usage wire contract", () => {
     Effect.gen(function* () {
       const page = yield* decodeProxyUsageRequestsPage(contractPage);
       expect(page.next_cursor).toBe(48213);
-      const record = proxyUsageRecord(page.ledger_id, page.requests[0]!, "t3:1:env-uuid:");
+      const row = Option.getOrThrow(decodeProxyUsageRequest(page.requests[0]));
+      const record = proxyUsageRecord(page.ledger_id, row, "t3:1:env-uuid:");
       expect(record).toMatchObject({
         ledgerId: "0b6f6f0e-3c56-4d0c-9a53-3f2f8a1f5a11",
         seq: 48213,
         threadId: "thread-uuid",
         driver: "claudeAgent",
         providerInstanceId: "claudeAgent",
+        responseId: "msg_01ABC",
+        model: "claude-opus-5-5",
         startedAtMs: Date.parse("2026-12-05T11:20:01.118Z"),
         finishedAtMs: Date.parse("2026-12-05T11:20:09.541Z"),
       });
     }),
   );
 
-  it("drops rows it cannot attribute or that carry nothing", () => {
+  it("drops rows it cannot attribute and keeps empty ones, which still match a response", () => {
     expect(
       proxyUsageRecord("l", request(1, 5, null, "t3:1:env-1:Bad Driver:x:t"), "t3:1:env-1:"),
     ).toBeNull();
     expect(
       proxyUsageRecord("l", request(1, 5, null, "t3:1:other:claudeAgent:c:t"), "t3:1:env-1:"),
     ).toBeNull();
-    expect(proxyUsageRecord("l", request(1, 0), "t3:1:env-1:")).toBeNull();
+    expect(proxyUsageRecord("l", { ...request(1, 5), started_at: null }, "t3:1:env-1:")).toBeNull();
+    expect(proxyUsageRecord("l", request(1, 0), "t3:1:env-1:")).not.toBeNull();
   });
 
   it("keeps a thread id with colons whole and replaces only the tag line among custom headers", () => {
@@ -204,49 +211,79 @@ describe("ProxyUsageLedger", () => {
     }).pipe(Effect.provide(layer));
   });
 
-  it.effect("joins rows to the turns that saw their responses and counts what is missing", () => {
-    const answered = (seq: number, responseId: string | null, input: number) => ({
-      ...request(seq, input),
-      response_id: responseId,
-    });
-    let page: unknown = {
-      // A helper call no turn saw, and one of the turn's two responses.
-      requests: [answered(1, "msg_1", 10), answered(2, null, 5)],
-      next_cursor: 2,
-      has_more: false,
-    };
-    const { layer } = harness(() =>
-      Response.json({ ...contractPage, oldest_seq: 1, ...(page as object) }),
-    );
-    const turn = ProviderTurnId.make("turn-1");
-    return Effect.gen(function* () {
-      const ledger = yield* ProxyUsageLedger.ProxyUsageLedger;
-      for (const responseId of ["msg_1", "msg_2", "msg_1"]) {
-        ledger.observe({ responseId, threadId: thread, providerTurnId: turn, sourceId: "hub-0" });
-      }
-      yield* ledger.sync;
-      const first = yield* ledger.read([thread]);
-      expect(first.coverage).toEqual([
-        { providerTurnId: turn, sourceId: "hub-0", observed: 2, matched: 1 },
-      ]);
-      expect(
-        first.rows
-          .map((row) => [row.providerTurnId, row.totals.uncachedInputTokens])
-          .toSorted(([, a], [, b]) => Number(a) - Number(b)),
-      ).toEqual([
-        [null, 5],
-        [turn, 10],
-      ]);
-
-      // A page that does not move past the cursor is refused without storing anything.
-      page = { requests: [answered(2, "msg_2", 20)], next_cursor: 2, has_more: false };
-      yield* ledger.sync;
-      expect((yield* ledger.read([thread])).coverage[0]?.matched).toBe(1);
-      page = { requests: [answered(3, "msg_2", 20)], next_cursor: 3, has_more: false };
-      yield* ledger.sync;
-      expect((yield* ledger.read([thread])).coverage[0]?.matched).toBe(2);
-    }).pipe(Effect.provide(layer));
-  });
+  it.effect(
+    "counts each seen response through its hub row once it arrives, Claude's figures until then",
+    () => {
+      const answered = (seq: number, responseId: string | null, input: number) => ({
+        ...request(seq, input),
+        response_id: responseId,
+      });
+      let page: unknown = {
+        // One of the turn's two responses, and a helper call no turn saw.
+        requests: [answered(1, "msg_1", 10), answered(2, null, 5)],
+        next_cursor: 2,
+        has_more: false,
+      };
+      const { layer } = harness(() =>
+        Response.json({ ...contractPage, oldest_seq: 1, ...(page as object) }),
+      );
+      const turn = ProviderTurnId.make("turn-1");
+      const seen = (responseId: string, inputTokens: number) => ({
+        responseId,
+        threadId: thread,
+        providerTurnId: turn,
+        sourceId: "hub-0",
+        driver: ProviderDriverKind.make("claudeAgent"),
+        providerInstanceId: claude,
+        delegate: false,
+        usage: {
+          model: "claude-opus-5-5",
+          inputTokens,
+          cachedInputTokens: 0,
+          cacheCreationTokens: 0,
+          outputTokens: 0,
+        },
+      });
+      const summary = (rows: ReadonlyArray<ProxyUsageRow>) =>
+        rows
+          .map((row) => [
+            row.source,
+            row.providerTurnId,
+            row.unidentified,
+            row.totals.uncachedInputTokens,
+          ])
+          .toSorted((a, b) => Number(a[3]) - Number(b[3]));
+      return Effect.gen(function* () {
+        const ledger = yield* ProxyUsageLedger.ProxyUsageLedger;
+        // Streamed usage only grows; the largest report stands.
+        ledger.observe(seen("msg_1", 7));
+        ledger.observe(seen("msg_2", 1));
+        ledger.observe(seen("msg_2", 8));
+        yield* ledger.sync;
+        expect(summary((yield* ledger.read([thread])).rows)).toEqual([
+          ["hub", null, true, 5],
+          ["claude", turn, false, 8],
+          ["hub", turn, false, 10],
+        ]);
+        // A row outside the contract is skipped without holding back the rows after it.
+        page = {
+          requests: [{ seq: 3, tag, tokens: "unreadable" }, answered(4, "msg_2", 20)],
+          next_cursor: 4,
+          has_more: false,
+        };
+        yield* ledger.sync;
+        expect(summary((yield* ledger.read([thread])).rows)).toEqual([
+          ["hub", null, true, 5],
+          ["hub", turn, false, 10],
+          ["hub", turn, false, 20],
+        ]);
+        // A page that does not move past the cursor is refused without storing anything.
+        page = { requests: [answered(4, "msg_3", 40)], next_cursor: 4, has_more: false };
+        yield* ledger.sync;
+        expect((yield* ledger.read([thread])).rows).toHaveLength(3);
+      }).pipe(Effect.provide(layer));
+    },
+  );
 
   it.effect(
     "tags only a hub endpoint whose ledger answers, and tells an outage from a ledger left off",

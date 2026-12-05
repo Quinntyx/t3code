@@ -17,7 +17,6 @@ import type {
   ProxyUsageObservation,
   ProxyUsageRecord,
   ProxyUsageRow,
-  ProxyUsageTurnCoverage,
 } from "../usage/proxyUsage.ts";
 import {
   PersistenceDecodeError,
@@ -49,27 +48,23 @@ export interface ProxyUsagePage {
 }
 
 const StoredRow = Schema.Struct({
+  source: Schema.Literals(["hub", "claude"]),
   threadId: ThreadId,
   driver: ProviderDriverKind,
   providerInstanceId: ProviderInstanceId,
   providerTurnId: Schema.NullOr(ProviderTurnId),
   model: Schema.String,
   delegate: Schema.Int,
-  startedAtMs: Schema.Int,
-  finishedAtMs: Schema.Int,
+  startedAtMs: Schema.NullOr(Schema.Int),
+  finishedAtMs: Schema.NullOr(Schema.Int),
   uncachedInputTokens: Schema.Int,
   cachedInputTokens: Schema.Int,
   cacheCreationTokens: Schema.Int,
   outputTokens: Schema.Int,
   reasoningTokens: Schema.Int,
   incomplete: Schema.Int,
-});
-
-const StoredCoverage = Schema.Struct({
-  providerTurnId: ProviderTurnId,
-  sourceId: Schema.String,
-  observed: Schema.Int,
-  matched: Schema.Int,
+  unidentified: Schema.Int,
+  sourceId: Schema.NullOr(Schema.String),
 });
 
 export class ProxyUsageRequestsRepository extends Context.Service<
@@ -85,13 +80,16 @@ export class ProxyUsageRequestsRepository extends Context.Service<
     readonly observe: (
       observations: ReadonlyArray<ProxyUsageObservation>,
     ) => Effect.Effect<void, ProxyUsageRequestsRepositoryError>;
-    /** Each stored request of the threads, with the turn whose response it is, when known. */
-    readonly rowsForThreads: (
+    /**
+     * In one snapshot: every hub row of the threads, linked to the turn that saw its response, and
+     * Claude's own figures for each seen response that has no hub row yet, with its hub.
+     */
+    readonly usageForThreads: (
       threadIds: ReadonlyArray<ThreadId>,
-    ) => Effect.Effect<ReadonlyArray<ProxyUsageRow>, ProxyUsageRequestsRepositoryError>;
-    readonly coverageForThreads: (
-      threadIds: ReadonlyArray<ThreadId>,
-    ) => Effect.Effect<ReadonlyArray<ProxyUsageTurnCoverage>, ProxyUsageRequestsRepositoryError>;
+    ) => Effect.Effect<
+      ReadonlyArray<ProxyUsageRow & { readonly sourceId: string | null }>,
+      ProxyUsageRequestsRepositoryError
+    >;
   }
 >()("t3/persistence/ProxyUsageRequests/ProxyUsageRequestsRepository") {}
 
@@ -116,11 +114,12 @@ const make = Effect.gen(function* () {
   });
 
   // Unclassified tokens are left out of every price-bearing total and flag the row instead.
-  const readRows = SqlSchema.findAll({
+  const readUsage = SqlSchema.findAll({
     Request: Schema.Array(ThreadId),
     Result: StoredRow,
     execute: (threadIds) => sql`
       SELECT
+        'hub' AS "source",
         requests.thread_id AS "threadId",
         requests.driver AS "driver",
         requests.provider_instance_id AS "providerInstanceId",
@@ -134,31 +133,45 @@ const make = Effect.gen(function* () {
         requests.cache_write_tokens AS "cacheCreationTokens",
         requests.output_tokens AS "outputTokens",
         MIN(requests.reasoning_tokens, requests.output_tokens) AS "reasoningTokens",
-        requests.unclassified_tokens > 0 OR requests.quality <> 'complete' AS "incomplete"
+        requests.unclassified_tokens > 0 OR requests.quality <> 'complete' AS "incomplete",
+        requests.response_id IS NULL AS "unidentified",
+        NULL AS "sourceId"
       FROM proxy_usage_requests AS requests
       LEFT JOIN proxy_usage_responses AS responses
-        ON responses.response_id = requests.response_id
+        ON responses.thread_id = requests.thread_id
+        AND responses.response_id = requests.response_id
       WHERE ${sql.in("requests.thread_id", threadIds)}
-    `,
-  });
-
-  const readCoverage = SqlSchema.findAll({
-    Request: Schema.Array(ThreadId),
-    Result: StoredCoverage,
-    execute: (threadIds) => sql`
+      UNION ALL
       SELECT
-        responses.provider_turn_id AS "providerTurnId",
-        MIN(responses.source_id) AS "sourceId",
-        COUNT(*) AS "observed",
-        COUNT(
-          CASE WHEN EXISTS (
-            SELECT 1 FROM proxy_usage_requests AS requests
-            WHERE requests.response_id = responses.response_id
-          ) THEN 1 END
-        ) AS "matched"
+        'claude',
+        responses.thread_id,
+        responses.driver,
+        responses.provider_instance_id,
+        responses.provider_turn_id,
+        responses.model,
+        responses.delegate,
+        NULL,
+        NULL,
+        MAX(
+          responses.input_tokens
+            - responses.cached_input_tokens
+            - responses.cache_creation_tokens,
+          0
+        ),
+        responses.cached_input_tokens,
+        responses.cache_creation_tokens,
+        responses.output_tokens,
+        MIN(responses.reasoning_tokens, responses.output_tokens),
+        0,
+        0,
+        responses.source_id
       FROM proxy_usage_responses AS responses
       WHERE ${sql.in("responses.thread_id", threadIds)}
-      GROUP BY responses.provider_turn_id
+        AND NOT EXISTS (
+          SELECT 1 FROM proxy_usage_requests AS requests
+          WHERE requests.thread_id = responses.thread_id
+            AND requests.response_id = responses.response_id
+        )
     `,
   });
 
@@ -187,9 +200,9 @@ const make = Effect.gen(function* () {
                   reasoning_tokens, unclassified_tokens
                 )
                 VALUES (
-                  ${record.ledgerId}, ${record.seq}, ${request.request_id}, ${record.threadId},
-                  ${record.driver}, ${record.providerInstanceId}, ${request.model},
-                  ${request.response_model}, ${request.response_id}, ${request.service_tier},
+                  ${record.ledgerId}, ${record.seq}, ${request.request_id ?? ""}, ${record.threadId},
+                  ${record.driver}, ${record.providerInstanceId}, ${request.model ?? record.model},
+                  ${request.response_model}, ${record.responseId}, ${request.service_tier},
                   ${request.response_service_tier}, ${request.agent_id},
                   ${request.parent_agent_id}, ${request.failed ? 1 : 0}, ${record.startedAtMs},
                   ${record.finishedAtMs}, ${request.tokens.quality},
@@ -216,19 +229,31 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(toSqlOrDecodeError("saveProxyUsagePage")));
     }),
 
+    // Streamed usage only grows, so each counter keeps its largest report.
     observe: Effect.fn("ProxyUsageRequestsRepository.observe")(function (observations) {
       return sql
         .withTransaction(
           Effect.forEach(
             observations,
-            (observation) => sql`
-              INSERT OR IGNORE INTO proxy_usage_responses (
-                response_id, thread_id, provider_turn_id, source_id
+            ({ usage, ...observation }) => sql`
+              INSERT INTO proxy_usage_responses (
+                thread_id, response_id, provider_turn_id, source_id, driver,
+                provider_instance_id, delegate, model, input_tokens, cached_input_tokens,
+                cache_creation_tokens, output_tokens, reasoning_tokens
               )
               VALUES (
-                ${observation.responseId}, ${observation.threadId},
-                ${observation.providerTurnId}, ${observation.sourceId}
+                ${observation.threadId}, ${observation.responseId}, ${observation.providerTurnId},
+                ${observation.sourceId}, ${observation.driver}, ${observation.providerInstanceId},
+                ${observation.delegate ? 1 : 0}, ${usage.model}, ${usage.inputTokens},
+                ${usage.cachedInputTokens}, ${usage.cacheCreationTokens}, ${usage.outputTokens},
+                ${usage.reasoningTokens ?? 0}
               )
+              ON CONFLICT (thread_id, response_id) DO UPDATE SET
+                input_tokens = MAX(input_tokens, excluded.input_tokens),
+                cached_input_tokens = MAX(cached_input_tokens, excluded.cached_input_tokens),
+                cache_creation_tokens = MAX(cache_creation_tokens, excluded.cache_creation_tokens),
+                output_tokens = MAX(output_tokens, excluded.output_tokens),
+                reasoning_tokens = MAX(reasoning_tokens, excluded.reasoning_tokens)
             `,
             { discard: true },
           ),
@@ -236,45 +261,39 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(toSqlOrDecodeError("saveProxyUsageObservations")));
     }),
 
-    rowsForThreads: Effect.fn("ProxyUsageRequestsRepository.rowsForThreads")(function (threadIds) {
-      if (threadIds.length === 0) return Effect.succeed([]);
-      return readRows(threadIds).pipe(
-        NodeSqliteClient.readOnly,
-        Effect.map((rows) =>
-          rows.map(
-            ({
-              delegate,
-              incomplete,
-              uncachedInputTokens,
-              cachedInputTokens,
-              cacheCreationTokens,
-              outputTokens,
-              reasoningTokens,
-              ...row
-            }): ProxyUsageRow => ({
-              ...row,
-              delegate: delegate === 1,
-              incomplete: incomplete === 1,
-              totals: {
+    usageForThreads: Effect.fn("ProxyUsageRequestsRepository.usageForThreads")(
+      function (threadIds) {
+        if (threadIds.length === 0) return Effect.succeed([]);
+        return readUsage(threadIds).pipe(
+          NodeSqliteClient.readOnly,
+          Effect.map((rows) =>
+            rows.map(
+              ({
+                delegate,
+                incomplete,
+                unidentified,
                 uncachedInputTokens,
                 cachedInputTokens,
                 cacheCreationTokens,
                 outputTokens,
                 reasoningTokens,
-              },
-            }),
+                ...row
+              }) => ({
+                ...row,
+                delegate: delegate === 1,
+                incomplete: incomplete === 1,
+                unidentified: unidentified === 1,
+                totals: {
+                  uncachedInputTokens,
+                  cachedInputTokens,
+                  cacheCreationTokens,
+                  outputTokens,
+                  reasoningTokens,
+                },
+              }),
+            ),
           ),
-        ),
-        Effect.mapError(toSqlOrDecodeError("readProxyUsageRows")),
-      );
-    }),
-
-    coverageForThreads: Effect.fn("ProxyUsageRequestsRepository.coverageForThreads")(
-      function (threadIds) {
-        if (threadIds.length === 0) return Effect.succeed([]);
-        return readCoverage(threadIds).pipe(
-          NodeSqliteClient.readOnly,
-          Effect.mapError(toSqlOrDecodeError("readProxyUsageCoverage")),
+          Effect.mapError(toSqlOrDecodeError("readProxyUsage")),
         );
       },
     ),

@@ -11,6 +11,7 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
@@ -26,11 +27,10 @@ import {
   proxyUsageRecord,
   proxyUsageTag,
   proxyUsageTagPrefix,
-  proxyUsageTokenCount,
+  decodeProxyUsageRequest,
   servedByHub,
   type ProxyUsageObservation,
   type ProxyUsageRow,
-  type ProxyUsageTurnCoverage,
 } from "./proxyUsage.ts";
 import { readSourceManagementKey } from "./UsageLimitSources.ts";
 
@@ -98,8 +98,8 @@ export class ProxyUsageLedger extends Context.Service<
     readonly importAfter: (afterMs: number) => Effect.Effect<void>;
     readonly read: (threadIds: ReadonlyArray<ThreadId>) => Effect.Effect<
       {
-        readonly rows: ReadonlyArray<ProxyUsageRow>;
-        readonly coverage: ReadonlyArray<ProxyUsageTurnCoverage>;
+        /** Hub rows, and Claude's own figures with their hub for responses without one yet. */
+        readonly rows: ReadonlyArray<ProxyUsageRow & { readonly sourceId: string | null }>;
         /** By source id. A hub missing here was removed, disabled or has its ledger off. */
         readonly hubs: ReadonlyMap<string, ProxyUsageHubImport>;
       },
@@ -161,7 +161,15 @@ export const make = Effect.gen(function* () {
         after = 0;
         continue;
       }
-      if (!proxyUsagePageAdvances(response, after)) {
+      const decoded = response.requests.map((request) => decodeProxyUsageRequest(request));
+      const valid = decoded.flatMap((request) => (Option.isSome(request) ? [request.value] : []));
+      if (
+        !proxyUsagePageAdvances(
+          response,
+          valid.map((request) => request.seq),
+          after,
+        )
+      ) {
         yield* Effect.logWarning("proxy usage page does not advance; stopping the import", {
           hub: hub.config.url,
           after,
@@ -178,15 +186,15 @@ export const make = Effect.gen(function* () {
           oldestSeq: response.oldest_seq,
         });
       }
-      const ours = response.requests.filter((request) => request.tag.startsWith(tagPrefix));
+      const ours = valid.filter((request) => request.tag.startsWith(tagPrefix));
       const records = ours.flatMap((request) => {
         const row = proxyUsageRecord(id, request, tagPrefix);
         return row === null ? [] : [row];
       });
-      const malformed =
-        ours.filter((request) => proxyUsageTokenCount(request) > 0).length - records.length;
+      // Their responses stay unmatched, so Claude's own figures keep standing in for them.
+      const malformed = decoded.length - valid.length + ours.length - records.length;
       if (malformed > 0) {
-        yield* Effect.logWarning("proxy usage rows with an unreadable tag or time were skipped", {
+        yield* Effect.logWarning("proxy usage rows outside the contract were skipped", {
           hub: hub.config.url,
           count: malformed,
         });
@@ -203,18 +211,32 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  // Responses arrive while a turn streams and are written in one batch by the next read or import.
+  // Responses are written as they stream in. A failed batch goes back on the queue, and what is
+  // left is written when the server stops, so a seen response is never mistaken for an unseen one.
   const observations = yield* Queue.unbounded<ProxyUsageObservation>();
-  const flushObservations = Queue.clear(observations).pipe(
-    Effect.flatMap((batch) => (batch.length === 0 ? Effect.void : repository.observe(batch))),
+  const writeObservations = (batch: ReadonlyArray<ProxyUsageObservation>) =>
+    batch.length === 0
+      ? Effect.void
+      : repository
+          .observe(batch)
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("proxy usage responses not recorded yet", { cause }).pipe(
+                Effect.andThen(Queue.offerAll(observations, batch)),
+                Effect.andThen(Effect.sleep("1 second")),
+              ),
+            ),
+          );
+  yield* Queue.takeAll(observations).pipe(
+    Effect.flatMap(writeObservations),
+    Effect.forever,
+    Effect.forkScoped,
   );
+  const flushObservations = Queue.clear(observations).pipe(Effect.flatMap(writeObservations));
+  yield* Effect.addFinalizer(() => flushObservations.pipe(Effect.ignore));
 
   const runImport = Effect.gen(function* () {
-    yield* flushObservations.pipe(
-      Effect.catchCause((cause) =>
-        Effect.logWarning("proxy usage responses not recorded", { cause }),
-      ),
-    );
+    yield* flushObservations;
     const tagPrefix = proxyUsageTagPrefix(yield* environment.getEnvironmentId);
     yield* Effect.forEach(
       yield* enabledHubs,
@@ -274,7 +296,6 @@ export const make = Effect.gen(function* () {
   });
 
   const read = Effect.fn("ProxyUsageLedger.read")(function* (threadIds: ReadonlyArray<ThreadId>) {
-    yield* flushObservations;
     const nowMs = yield* Clock.currentTimeMillis;
     const current = yield* Ref.get(health);
     const hubs = new Map<string, ProxyUsageHubImport>();
@@ -291,8 +312,7 @@ export const make = Effect.gen(function* () {
       });
     }
     return {
-      rows: yield* repository.rowsForThreads(threadIds),
-      coverage: yield* repository.coverageForThreads(threadIds),
+      rows: yield* repository.usageForThreads(threadIds),
       hubs,
     };
   });

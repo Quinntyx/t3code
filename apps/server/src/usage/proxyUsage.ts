@@ -4,6 +4,7 @@ import {
   ThreadId,
   type EnvironmentId,
   type ProviderTurnId,
+  type TurnModelTokenUsage,
   type UsageTokenTotals,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -31,14 +32,15 @@ export function proxyUsageTag(input: {
 const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const OptionalText = Schema.NullOr(Schema.String);
 
+// Strings the hub does not know are null, so only what attribution needs is required.
 export const ProxyUsageRequest = Schema.Struct({
   seq: Count,
-  request_id: Schema.String,
+  request_id: OptionalText,
   tag: Schema.String,
-  started_at: Schema.String,
-  finished_at: Schema.String,
-  provider: Schema.String,
-  model: Schema.String,
+  started_at: OptionalText,
+  finished_at: OptionalText,
+  provider: OptionalText,
+  model: OptionalText,
   response_model: OptionalText,
   response_id: OptionalText,
   service_tier: OptionalText,
@@ -59,17 +61,18 @@ export const ProxyUsageRequest = Schema.Struct({
 });
 export type ProxyUsageRequest = typeof ProxyUsageRequest.Type;
 
+// Rows decode one at a time, so one row outside the contract cannot block the rest of the feed.
 export const ProxyUsageRequestsPage = Schema.Struct({
-  ledger_id: Schema.String,
-  server_time: Schema.String,
+  ledger_id: Schema.String.check(Schema.isMinLength(1)),
   oldest_seq: Count,
   next_cursor: Count,
   has_more: Schema.Boolean,
-  requests: Schema.Array(ProxyUsageRequest),
+  requests: Schema.Array(Schema.Unknown),
 });
 export type ProxyUsageRequestsPage = typeof ProxyUsageRequestsPage.Type;
 
 export const decodeProxyUsageRequestsPage = Schema.decodeUnknownEffect(ProxyUsageRequestsPage);
+export const decodeProxyUsageRequest = Schema.decodeUnknownOption(ProxyUsageRequest);
 
 export const isLedgerDisabled = (body: unknown) =>
   typeof body === "object" &&
@@ -77,11 +80,15 @@ export const isLedgerDisabled = (body: unknown) =>
   (body as { readonly error?: unknown }).error === "request_ledger_disabled";
 
 /** A page must move on from `after`: rising sequence numbers and a cursor at or past them. */
-export function proxyUsagePageAdvances(page: ProxyUsageRequestsPage, after: number): boolean {
+export function proxyUsagePageAdvances(
+  page: Pick<ProxyUsageRequestsPage, "next_cursor" | "has_more">,
+  seqs: ReadonlyArray<number>,
+  after: number,
+): boolean {
   let previous = after;
-  for (const request of page.requests) {
-    if (request.seq <= previous) return false;
-    previous = request.seq;
+  for (const seq of seqs) {
+    if (seq <= previous) return false;
+    previous = seq;
   }
   return page.next_cursor >= previous && (!page.has_more || page.next_cursor > after);
 }
@@ -93,6 +100,9 @@ export interface ProxyUsageRecord {
   readonly threadId: ThreadId;
   readonly driver: ProviderDriverKind;
   readonly providerInstanceId: ProviderInstanceId;
+  /** Null when the hub could not see it; the contract never sends an empty one. */
+  readonly responseId: string | null;
+  readonly model: string;
   readonly request: ProxyUsageRequest;
   /** The hub's clock; T3 does not correct for skew. */
   readonly startedAtMs: number;
@@ -102,15 +112,9 @@ export interface ProxyUsageRecord {
 const decodeThreadId = Schema.decodeUnknownOption(ThreadId);
 const decodeDriver = Schema.decodeUnknownOption(ProviderDriverKind);
 const decodeInstanceId = Schema.decodeUnknownOption(ProviderInstanceId);
+const nonEmpty = (value: string | null) => (value === null || value.length === 0 ? null : value);
 
-export const proxyUsageTokenCount = ({ tokens }: ProxyUsageRequest) =>
-  tokens.input_uncached +
-  tokens.cache_read +
-  tokens.cache_write +
-  tokens.output +
-  tokens.unclassified;
-
-/** Null for a row this environment cannot attribute or place in time, or that carries no tokens. */
+/** Null for a row this environment cannot attribute or place in time. */
 export function proxyUsageRecord(
   ledgerId: string,
   request: ProxyUsageRequest,
@@ -123,28 +127,27 @@ export function proxyUsageRecord(
     driver: decodeDriver(driver),
     providerInstanceId: decodeInstanceId(providerInstanceId),
   });
-  const startedAtMs = Date.parse(request.started_at);
-  const finishedAtMs = Date.parse(request.finished_at);
-  if (
-    Option.isNone(parts) ||
-    Number.isNaN(startedAtMs) ||
-    Number.isNaN(finishedAtMs) ||
-    proxyUsageTokenCount(request) === 0
-  ) {
-    return null;
-  }
+  const startedAtMs = Date.parse(request.started_at ?? "");
+  const finishedAtMs = Date.parse(request.finished_at ?? "");
+  if (Option.isNone(parts) || Number.isNaN(startedAtMs) || Number.isNaN(finishedAtMs)) return null;
   return {
     ledgerId,
     seq: request.seq,
     ...parts.value,
+    responseId: nonEmpty(request.response_id),
+    model: nonEmpty(request.response_model) ?? nonEmpty(request.model) ?? "unknown",
     request,
     startedAtMs,
     finishedAtMs: Math.max(startedAtMs, finishedAtMs),
   };
 }
 
-/** One stored request, as the usage panel reads it. */
+/**
+ * One measurement the usage panel counts: a hub row, or Claude's own figures for a response the
+ * Claude adapter saw that has no hub row yet. Each response counts through exactly one of them.
+ */
 export interface ProxyUsageRow {
+  readonly source: "hub" | "claude";
   readonly threadId: ThreadId;
   readonly driver: ProviderDriverKind;
   readonly providerInstanceId: ProviderInstanceId;
@@ -153,28 +156,28 @@ export interface ProxyUsageRow {
   readonly model: string;
   /** Claude Code's native subagents; the main loop and its helper calls are not delegates. */
   readonly delegate: boolean;
-  readonly startedAtMs: number;
-  readonly finishedAtMs: number;
+  /** The hub's times; null for Claude's own figures, which are placed over their turn. */
+  readonly startedAtMs: number | null;
+  readonly finishedAtMs: number | null;
   readonly totals: UsageTokenTotals;
   /** The hub could not classify some tokens, so these totals are a floor. */
   readonly incomplete: boolean;
+  /** A hub row without a response id, which could be a response Claude's figures already cover. */
+  readonly unidentified: boolean;
 }
 
-/** A response the Claude adapter saw in a turn of a tagged process. */
+/** A response the Claude adapter saw in a turn of a tagged process, with Claude's own usage for it. */
 export interface ProxyUsageObservation {
   readonly responseId: string;
   readonly threadId: ThreadId;
   readonly providerTurnId: ProviderTurnId;
   /** The usage limit source whose hub the process was tagged for. */
   readonly sourceId: string;
-}
-
-/** How many of a turn's responses have a hub row yet. */
-export interface ProxyUsageTurnCoverage {
-  readonly providerTurnId: ProviderTurnId;
-  readonly sourceId: string;
-  readonly observed: number;
-  readonly matched: number;
+  readonly driver: ProviderDriverKind;
+  readonly providerInstanceId: ProviderInstanceId;
+  readonly delegate: boolean;
+  /** Input includes cache reads and writes, as in `TurnModelTokenUsage`. */
+  readonly usage: TurnModelTokenUsage;
 }
 
 const CUSTOM_HEADER_LINE = /^\s*([^:\s]+)\s*:/;

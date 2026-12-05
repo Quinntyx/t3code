@@ -80,12 +80,13 @@ agent or not appear at all.
 When Claude Code's `ANTHROPIC_BASE_URL` is the address of a
 [CLIProxyAPI hub](#connect-a-cliproxyapi-hub) you connected, and the hub has its request ledger on
 (`observability.usage.request-ledger.enabled: true` in its config), T3 labels Claude's requests
-with their thread when it starts Claude. Once the hub's record of every response a turn received
-has arrived, that turn counts what the hub metered instead of what Claude reported. Calls Claude
-never reports, such as compaction and helper calls, count as well, each at the time it ran. Until a
-turn's records arrive, or if some never do, it shows Claude's own figures and its total ends in
-**+**. A Claude session that was already running when the ledger was turned on keeps Claude's
-own figures until T3 starts it again.
+with their thread when it starts Claude. Each response then counts what the hub metered for it
+instead of what Claude reported, as soon as the hub's record arrives; until then Claude's own
+figures for that response stand in and the total ends in **+**. Calls Claude never reports, such
+as compaction and helper calls, count as well, each at the time it ran. T3 does not label requests
+when an organization policy could change Claude's endpoint, which includes every Windows machine.
+A Claude session that was already running when the ledger was turned on keeps Claude's own
+figures until T3 starts it again.
 
 Choose whether the card shows it under **Consumption** in Settings → Appearance → Thread details,
 or by right-clicking the card. The sidebar hover on a thread shows how long it worked and its

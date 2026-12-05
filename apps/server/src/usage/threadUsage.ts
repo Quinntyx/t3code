@@ -8,7 +8,6 @@ import type {
   OrchestrationV2ThreadShell,
   ProviderDriverKind,
   ProviderInstanceId,
-  ProviderTurnId,
   ThreadId,
   ThreadUsage,
   ThreadUsageGroup,
@@ -28,7 +27,7 @@ import {
 import * as DateTime from "effect/DateTime";
 
 import type { ProxyUsageHubImport } from "./ProxyUsageLedger.ts";
-import type { ProxyUsageRow, ProxyUsageTurnCoverage } from "./proxyUsage.ts";
+import type { ProxyUsageRow } from "./proxyUsage.ts";
 import { priceUsage, type RateTable } from "./usagePricing.ts";
 
 const MINUTE_MS = 60_000;
@@ -154,13 +153,13 @@ export function delegateThreadIds(
 }
 
 export interface ThreadProxyUsage {
-  readonly rows: ReadonlyArray<ProxyUsageRow>;
-  readonly coverage: ReadonlyArray<ProxyUsageTurnCoverage>;
+  /** Hub rows, and Claude's own figures with their hub for responses that have no row yet. */
+  readonly rows: ReadonlyArray<ProxyUsageRow & { readonly sourceId: string | null }>;
   /** By usage limit source id; a hub missing here was removed or turned off. */
   readonly hubs: ReadonlyMap<string, ProxyUsageHubImport>;
 }
 
-const NO_PROXY_USAGE: ThreadProxyUsage = { rows: [], coverage: [], hubs: new Map() };
+const NO_PROXY_USAGE: ThreadProxyUsage = { rows: [], hubs: new Map() };
 
 /**
  * A turn ends only after Claude has the hub's last response, and the hub writes that request's row
@@ -170,9 +169,9 @@ export const HUB_ROW_WRITE_GRACE_MS = 1_000;
 
 /**
  * Turns the provider reported usage for. A fork's inherited turns belong to its source's runs.
- * A turn whose every response has a hub row counts from those rows instead of its own report;
- * until then its own report stands in. Rows of calls no turn saw, such as helper calls and
- * compaction, always count.
+ * A turn of a tagged Claude process counts response by response instead of through its report:
+ * the hub's row when it has arrived, Claude's own figures for that response until then. Hub rows
+ * of calls no turn saw, such as helper calls and compaction, always count.
  */
 export function threadUsageTurns(
   group: ThreadUsageGroup,
@@ -204,34 +203,35 @@ export function threadUsageTurns(
       turn.startedAt === null ? completedAtMs : DateTime.toEpochMillis(turn.startedAt);
     return [{ turn, attempt, run, driver, startedAtMs, completedAtMs }];
   });
-  const coverage = new Map(proxy.coverage.map((entry) => [entry.providerTurnId, entry]));
-  const fromHub = new Map<ProviderTurnId, (typeof spans)[number]>();
+  const spanById = new Map(spans.map((span) => [span.turn.id, span]));
+  const rows = proxy.rows.filter((row) => row.threadId === records.thread.id);
+  const tagged = new Set(
+    rows.flatMap((row) =>
+      row.providerTurnId !== null && spanById.has(row.providerTurnId) ? [row.providerTurnId] : [],
+    ),
+  );
+  const awaitingRows = rows.some((row) => row.source === "claude");
   let pendingSinceMs: number | null = null;
-  for (const span of spans) {
-    const covered = coverage.get(span.turn.id);
-    if (covered === undefined) continue;
-    if (span.turn.completedAt !== null && covered.matched >= covered.observed) {
-      fromHub.set(span.turn.id, span);
+  for (const row of rows) {
+    const span = row.providerTurnId === null ? undefined : spanById.get(row.providerTurnId);
+    const rowGroup = row.delegate ? "delegates" : group;
+    if (row.source === "claude") {
+      // Another thread's run owns this turn, so that thread counts it.
+      if (span === undefined) continue;
+      incompleteGroups.add(rowGroup);
+      const hub = row.sourceId === null ? undefined : proxy.hubs.get(row.sourceId);
+      if (
+        span.turn.completedAt !== null &&
+        hub !== undefined &&
+        (hub.drainedAtMs === null || hub.drainedAtMs < span.completedAtMs + HUB_ROW_WRITE_GRACE_MS)
+      ) {
+        pendingSinceMs = Math.max(pendingSinceMs ?? 0, span.completedAtMs);
+      }
+    } else if (row.unidentified && awaitingRows) {
+      // It could be a response Claude's figures already stand in for, so it waits for those.
+      incompleteGroups.add(rowGroup);
       continue;
     }
-    incompleteGroups.add(group);
-    const hub = proxy.hubs.get(covered.sourceId);
-    if (
-      span.turn.completedAt !== null &&
-      hub?.answering === true &&
-      (hub.drainedAtMs === null || hub.drainedAtMs < span.completedAtMs + HUB_ROW_WRITE_GRACE_MS)
-    ) {
-      pendingSinceMs = Math.max(pendingSinceMs ?? 0, span.completedAtMs);
-    }
-  }
-  const spanIds = new Set(spans.map((span) => span.turn.id));
-  for (const row of proxy.rows) {
-    if (row.threadId !== records.thread.id) continue;
-    const linked = row.providerTurnId !== null && spanIds.has(row.providerTurnId);
-    const span = linked ? fromHub.get(row.providerTurnId!) : undefined;
-    // That turn's own report stands in until all of its rows arrive.
-    if (linked && span === undefined) continue;
-    const rowGroup = row.delegate ? "delegates" : group;
     if (row.incomplete) incompleteGroups.add(rowGroup);
     turns.push({
       group: rowGroup,
@@ -240,8 +240,8 @@ export function threadUsageTurns(
       driver: row.driver,
       model: row.model,
       speed: span === undefined || row.delegate ? "standard" : usageSpeed(span.run.modelSelection),
-      startedAtMs: row.startedAtMs,
-      completedAtMs: row.finishedAtMs,
+      startedAtMs: row.startedAtMs ?? span!.startedAtMs,
+      completedAtMs: row.finishedAtMs ?? span!.completedAtMs,
       totals: row.totals,
     });
   }
@@ -249,15 +249,12 @@ export function threadUsageTurns(
     const { turn, attempt, run, driver, startedAtMs, completedAtMs } = span;
     const usage = turn.turnTokenUsage;
     if (usage === undefined || usage.usageStatus === "unavailable" || usage.localCommand) continue;
-    if (fromHub.has(turn.id)) continue;
-    // A tagged turn still short of rows keeps only its main agent's report: the hub rows of calls
-    // no turn saw already carry its subagents and compaction.
-    const tagged = coverage.has(turn.id);
+    if (tagged.has(turn.id)) continue;
     const mainModel =
       usage.models?.length === 1 ? usage.models[0]! : (turn.model ?? run.modelSelection.model);
     const speed = usageSpeed(run.modelSelection);
     // Unmeasured usage beyond the main agent belongs with the delegates, as measured usage does.
-    if (usage.otherUsageStatus !== undefined && !tagged) incompleteGroups.add("delegates");
+    if (usage.otherUsageStatus !== undefined) incompleteGroups.add("delegates");
     // Running turns stay partial until they settle; a settled partial turn's main counts are a floor.
     if (
       usage.usageStatus === "partial" &&
@@ -272,7 +269,7 @@ export function threadUsageTurns(
         group,
         speed,
       })),
-      ...(tagged ? [] : (usage.subagentUsage ?? [])).map((subagent) => ({
+      ...(usage.subagentUsage ?? []).map((subagent) => ({
         ...subagent,
         group: "delegates" as const,
         speed: "standard" as const,

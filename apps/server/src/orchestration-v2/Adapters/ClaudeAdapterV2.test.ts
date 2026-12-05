@@ -11012,7 +11012,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
-  it.effect("reports each response of a tagged process once, against its turn", () =>
+  it.effect("reports each response of a tagged process with Claude's usage, against its turn", () =>
     Effect.gen(function* () {
       const observed: Array<ProxyUsageObservation> = [];
       const harness = yield* makeWakeHarnessWithOptions({
@@ -11049,14 +11049,24 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const turnIds = harness.events.flatMap((event) =>
         event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
       );
-      assert.deepEqual(observed, [
-        {
-          responseId: "msg_hub",
-          threadId: harness.threadId,
-          providerTurnId: turnIds[0]!,
-          sourceId: "hub",
-        },
-      ]);
+      assert.deepEqual(
+        observed.map(({ usage: reported, ...observation }) => ({
+          ...observation,
+          inputTokens: reported.inputTokens,
+        })),
+        [
+          {
+            responseId: "msg_hub",
+            threadId: harness.threadId,
+            providerTurnId: turnIds[0]!,
+            sourceId: "hub",
+            driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+            providerInstanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+            delegate: false,
+            inputTokens: 10,
+          },
+        ],
+      );
     }).pipe(
       Effect.provide(
         Layer.mergeAll(

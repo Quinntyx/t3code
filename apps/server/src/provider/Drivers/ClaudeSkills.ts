@@ -692,7 +692,11 @@ const ManagedEndpointEnv = Schema.Struct({
 });
 const decodeManagedEndpointEnv = Schema.decodeUnknownEffect(fromLenientJson(ManagedEndpointEnv));
 
-/** Managed settings outrank every other source, including the flag settings T3 Code passes. */
+/**
+ * Whether managed settings, which outrank the flag settings T3 Code passes, may set Claude's
+ * endpoint or headers. Windows registry and macOS profile policy cannot be read here, so a
+ * Windows host or a Mac with a Claude Code profile always answers yes.
+ */
 export const claudeManagedSettingsSetEndpoint = Effect.fn("claudeManagedSettingsSetEndpoint")(
   function* (
     environment: NodeJS.ProcessEnv,
@@ -700,13 +704,43 @@ export const claudeManagedSettingsSetEndpoint = Effect.fn("claudeManagedSettings
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const platform = yield* HostProcess.Platform;
-    for (const settingsPath of claudeManagedSettingsPaths(path, platform, environment)) {
+    if (platform === "win32") return true;
+    if (
+      platform === "darwin" &&
+      (yield* fileSystem
+        .exists("/Library/Managed Preferences/com.anthropic.claudecode.plist")
+        .pipe(Effect.orElseSucceed(() => true)))
+    ) {
+      return true;
+    }
+    const managedDirectory = claudeManagedDirectory(path, platform, environment);
+    const dropInDirectory =
+      managedDirectory === undefined
+        ? undefined
+        : path.join(managedDirectory, "managed-settings.d");
+    const dropIns =
+      dropInDirectory === undefined
+        ? []
+        : (yield* fileSystem.readDirectory(dropInDirectory).pipe(Effect.orElseSucceed(() => [])))
+            .filter((name) => name.endsWith(".json") && !name.startsWith("."))
+            .map((name) => path.join(dropInDirectory, name));
+    for (const settingsPath of [
+      ...claudeManagedSettingsPaths(path, platform, environment),
+      ...dropIns,
+    ]) {
+      if (!(yield* fileSystem.exists(settingsPath).pipe(Effect.orElseSucceed(() => true))))
+        continue;
+      // A policy file that exists but cannot be read may still set either value.
       const env = yield* fileSystem.readFileString(settingsPath).pipe(
         Effect.flatMap(decodeManagedEndpointEnv),
-        Effect.map((settings) => settings.env),
-        Effect.orElseSucceed(() => undefined),
+        Effect.map((settings) => settings.env ?? {}),
+        Effect.orElseSucceed(() => null),
       );
-      if (env?.ANTHROPIC_BASE_URL !== undefined || env?.ANTHROPIC_CUSTOM_HEADERS !== undefined) {
+      if (
+        env === null ||
+        env.ANTHROPIC_BASE_URL !== undefined ||
+        env.ANTHROPIC_CUSTOM_HEADERS !== undefined
+      ) {
         return true;
       }
     }
