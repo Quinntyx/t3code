@@ -88,7 +88,7 @@ import {
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
 import { PI_FILE_CHANGE_TOOLS, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
-import { withHubModelsEnvironment } from "./discoverExtensionSource.ts";
+import { piServiceTiers, withHubModelsEnvironment } from "./discoverExtensionSource.ts";
 import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
 import { piFailureClassification } from "./usageLimits.ts";
 
@@ -949,6 +949,26 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       let discoveredModels: ReadonlyArray<unknown> | null = null;
       // Pi's own inventory plus T3 custom models; null trusts a Fast choice before discovery.
       let availableModels: Set<string> | null = null;
+      // The tiers the picker offers for a slug: the model's own, else its hub's.
+      const serviceTierIds = (slug: string) => {
+        const model = discoveredModels?.find(
+          (entry) => `${recordString(entry, "provider")}/${recordString(entry, "id")}` === slug,
+        );
+        const tiers = piServiceTiers(model, hubModels);
+        return Array.isArray(tiers)
+          ? tiers.flatMap((tier) => {
+              const id = recordString(tier, "id");
+              return id && id !== PI_STANDARD_SERVICE_TIER ? [id] : [];
+            })
+          : [];
+      };
+      // As in the picker, a base with its own speed tiers is not paired with its `:fast` sibling.
+      const dispatchModel = (selection: ModelSelection) =>
+        fastVariantDispatchModel(
+          selection,
+          (slug) =>
+            (availableModels?.has(slug) ?? true) && serviceTierIds(selection.model).length === 0,
+        );
       let nextPromptId = 0;
       const pendingPromptResponses: Array<PiPromptSend & { readonly id: string }> = [];
       const pendingCompactResponses: Array<{
@@ -3558,10 +3578,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const applySelection = Effect.fnUntraced(function* (modelSelection: ModelSelection) {
         const thinking = getModelSelectionStringOptionValue(modelSelection, "thinking");
         // Fast on a paired catalog model runs its exact `:fast` sibling slug.
-        const model = fastVariantDispatchModel(
-          modelSelection,
-          (slug) => availableModels?.has(slug) ?? true,
-        );
+        const model = dispatchModel(modelSelection);
         // pi.setModel and /preset can change the model without an RPC event.
         // Confirm cached selections against Pi before skipping them.
         const modelCached =
@@ -3601,10 +3618,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           if (findReportedPiModel(model, discoveredModels) === undefined) {
             yield* discoverModels();
           }
-          const resolvedModel = fastVariantDispatchModel(
-            modelSelection,
-            (slug) => availableModels?.has(slug) ?? true,
-          );
+          const resolvedModel = dispatchModel(modelSelection);
           const parsed = resolvePiModelSlug(resolvedModel, discoveredModels);
           if (parsed === null) {
             return yield* new PiModelSelectionError({
@@ -3651,10 +3665,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           appliedThinking = thinking;
         }
         const requestedTier = getModelSelectionStringOptionValue(modelSelection, "serviceTier");
+        // Only a tier the running model offers is sent; Standard sends none.
         const serviceTier =
-          requestedTier === undefined || requestedTier === PI_STANDARD_SERVICE_TIER
-            ? null
-            : requestedTier;
+          requestedTier !== undefined &&
+          serviceTierIds(dispatchModel(modelSelection)).includes(requestedTier)
+            ? requestedTier
+            : null;
         if (serviceTier !== null || serviceTierMayBeSet) {
           serviceTierMayBeSet = true;
           const result = yield* request({
@@ -3717,7 +3733,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               ? baselineModel === null
                 ? undefined
                 : `${baselineModel.provider}/${baselineModel.modelId}`
-              : fastVariantDispatchModel(selection, (s) => availableModels?.has(s) ?? true);
+              : dispatchModel(selection);
           return slug === undefined ? undefined : modelContextWindows.get(slug);
         },
         ensureThread: (threadInput) =>

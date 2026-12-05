@@ -302,13 +302,17 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     };
   });
 
-  // Pi has no service tier setting, so T3 sets one through this command before each turn.
-  // Only a tier the active model advertises is sent; Standard sends none.
-  let serviceTier: string | undefined;
+  // Pi has no service tier setting, so T3 sets one through this command before each turn, after
+  // choosing the model. T3 checks the tier against the model, including tiers its hub lists that
+  // Pi never sees; requests for any other model, such as another extension's, carry none.
+  let serviceTier: { readonly id: string; readonly model: string | undefined } | undefined;
+  const modelKey = (model: { provider?: string; id?: string } | undefined) =>
+    model ? model.provider + "/" + model.id : undefined;
   pi.registerCommand(SERVICE_TIER_COMMAND, {
     description: "Set the service tier T3 Code sends with provider requests",
-    handler: async (args) => {
-      serviceTier = args.trim() || undefined;
+    handler: async (args, ctx) => {
+      const id = args.trim();
+      serviceTier = id ? { id, model: modelKey(ctx.model) } : undefined;
     },
   });
 
@@ -331,13 +335,8 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
         }
       }
     }
-    const tiers = (ctx.model as { serviceTiers?: unknown } | undefined)?.serviceTiers;
-    if (
-      serviceTier !== undefined &&
-      Array.isArray(tiers) &&
-      tiers.some((tier) => tier?.id === serviceTier)
-    ) {
-      replacement.service_tier = serviceTier;
+    if (serviceTier !== undefined && serviceTier.model === modelKey(ctx.model)) {
+      replacement.service_tier = serviceTier.id;
       changed = true;
     }
     if (changed) return replacement;

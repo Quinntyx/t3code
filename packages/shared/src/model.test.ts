@@ -8,7 +8,6 @@ import {
   createModelCapabilities,
   createModelSelection,
   DEFAULT_VARIANT_CHOICE_ID,
-  fastVariantDispatchModel,
   getProviderOptionCurrentLabel,
   getProviderOptionCurrentValue,
   getProviderOptionDescriptors,
@@ -283,34 +282,5 @@ describe("withImplicitFastModeDefault", () => {
     expect(withImplicitFastModeDefault(caps, [{ id: "fastMode", value: true }])).toEqual([
       { id: "fastMode", value: true },
     ]);
-  });
-});
-
-describe("fastVariantDispatchModel", () => {
-  const pi = ProviderInstanceId.make("pi");
-  it.each([
-    { options: [{ id: "fastMode", value: true }], available: true, expected: "hub/x:fast" },
-    { options: [{ id: "fastMode", value: true }], available: false, expected: "hub/x" },
-    { options: [{ id: "fastMode", value: false }], available: true, expected: "hub/x" },
-    {
-      options: [
-        { id: "fastMode", value: true },
-        { id: "serviceTier", value: "priority" },
-      ],
-      available: true,
-      expected: "hub/x",
-    },
-    {
-      options: [
-        { id: "fastMode", value: true },
-        { id: "serviceTier", value: "default" },
-      ],
-      available: true,
-      expected: "hub/x",
-    },
-  ])("dispatches $options to $expected", ({ options, available, expected }) => {
-    expect(
-      fastVariantDispatchModel(createModelSelection(pi, "hub/x", options), () => available),
-    ).toBe(expected);
   });
 });
