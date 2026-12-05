@@ -388,7 +388,8 @@ export function normalizeAntigravitySessionUpdate(
     const decoded = Option.getOrUndefined(
       decodeToolCallContent(sanitizeToolValue(entry, contentBudget, 0)),
     );
-    return decoded === undefined ? [] : [decoded];
+    // ACP v1 subagent `session` content has no compat shape; drop it as before v1.35.
+    return decoded === undefined || decoded.type === "session" ? [] : [decoded];
   });
   const meta = sanitizeAntigravityToolPayload(update._meta);
   return {
