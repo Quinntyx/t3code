@@ -682,6 +682,38 @@ export const readClaudeSettingsEnv = Effect.fn("readClaudeSettingsEnv")(function
   return settingsEnv;
 });
 
+const ManagedEndpointEnv = Schema.Struct({
+  env: Schema.optional(
+    Schema.Struct({
+      ANTHROPIC_BASE_URL: Schema.optional(Schema.Unknown),
+      ANTHROPIC_CUSTOM_HEADERS: Schema.optional(Schema.Unknown),
+    }),
+  ),
+});
+const decodeManagedEndpointEnv = Schema.decodeUnknownEffect(fromLenientJson(ManagedEndpointEnv));
+
+/** Managed settings outrank every other source, including the flag settings T3 Code passes. */
+export const claudeManagedSettingsSetEndpoint = Effect.fn("claudeManagedSettingsSetEndpoint")(
+  function* (
+    environment: NodeJS.ProcessEnv,
+  ): Effect.fn.Return<boolean, never, FileSystem.FileSystem | Path.Path> {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const platform = yield* HostProcess.Platform;
+    for (const settingsPath of claudeManagedSettingsPaths(path, platform, environment)) {
+      const env = yield* fileSystem.readFileString(settingsPath).pipe(
+        Effect.flatMap(decodeManagedEndpointEnv),
+        Effect.map((settings) => settings.env),
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (env?.ANTHROPIC_BASE_URL !== undefined || env?.ANTHROPIC_CUSTOM_HEADERS !== undefined) {
+        return true;
+      }
+    }
+    return false;
+  },
+);
+
 /** The host of an `ANTHROPIC_BASE_URL` that is not Anthropic's own API. */
 export function customClaudeApiEndpointHost(baseUrl: string | undefined): string | undefined {
   const endpoint = URL.parse(baseUrl?.trim() ?? "");

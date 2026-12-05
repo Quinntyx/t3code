@@ -70,6 +70,21 @@ export type ProxyUsageRequestsPage = typeof ProxyUsageRequestsPage.Type;
 
 export const decodeProxyUsageRequestsPage = Schema.decodeUnknownEffect(ProxyUsageRequestsPage);
 
+export const isLedgerDisabled = (body: unknown) =>
+  typeof body === "object" &&
+  body !== null &&
+  (body as { readonly error?: unknown }).error === "request_ledger_disabled";
+
+/** A page must move on from `after`: rising sequence numbers and a cursor at or past them. */
+export function proxyUsagePageAdvances(page: ProxyUsageRequestsPage, after: number): boolean {
+  let previous = after;
+  for (const request of page.requests) {
+    if (request.seq <= previous) return false;
+    previous = request.seq;
+  }
+  return page.next_cursor >= previous && (!page.has_more || page.next_cursor > after);
+}
+
 /** One ledger row as stored, keyed by the hub's own identity for it. */
 export interface ProxyUsageRecord {
   readonly ledgerId: string;
@@ -87,6 +102,13 @@ const decodeThreadId = Schema.decodeUnknownOption(ThreadId);
 const decodeDriver = Schema.decodeUnknownOption(ProviderDriverKind);
 const decodeInstanceId = Schema.decodeUnknownOption(ProviderInstanceId);
 
+export const proxyUsageTokenCount = ({ tokens }: ProxyUsageRequest) =>
+  tokens.input_uncached +
+  tokens.cache_read +
+  tokens.cache_write +
+  tokens.output +
+  tokens.unclassified;
+
 /** Null for a row this environment cannot attribute or place in time, or that carries no tokens. */
 export function proxyUsageRecord(
   ledgerId: string,
@@ -102,18 +124,11 @@ export function proxyUsageRecord(
   });
   const startedAtMs = Date.parse(request.started_at);
   const finishedAtMs = Date.parse(request.finished_at);
-  const { tokens } = request;
-  const counted =
-    tokens.input_uncached +
-    tokens.cache_read +
-    tokens.cache_write +
-    tokens.output +
-    tokens.unclassified;
   if (
     Option.isNone(parts) ||
     Number.isNaN(startedAtMs) ||
     Number.isNaN(finishedAtMs) ||
-    counted === 0
+    proxyUsageTokenCount(request) === 0
   ) {
     return null;
   }

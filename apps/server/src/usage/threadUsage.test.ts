@@ -19,6 +19,7 @@ import {
   threadUsageTurns,
   type ThreadUsageRecords,
 } from "./threadUsage.ts";
+import type { ProxyUsageHubImport } from "./ProxyUsageLedger.ts";
 import type { ProxyUsageRow } from "./proxyUsage.ts";
 import { createOverrideRateTable } from "./usagePricing.ts";
 
@@ -145,8 +146,11 @@ describe("thread usage", () => {
     ]);
   });
 
-  it("counts a hub-metered turn only from the hub's rows and flags what has not arrived", () => {
-    const hub = (turnUsage: TurnTokenUsage): TurnTokenUsage => ({ ...turnUsage, meteredBy: "hub" });
+  it("counts a hub-metered turn only from its hub's rows and flags what has not arrived", () => {
+    const hub = (turnUsage: TurnTokenUsage): TurnTokenUsage => ({
+      ...turnUsage,
+      meteredByHub: "hub",
+    });
     const row = (
       minutes: number,
       input: number,
@@ -187,17 +191,23 @@ describe("thread usage", () => {
       ),
     };
     const rows = [
-      row(3.5, 10),
+      // The upstream answered with a dated id for the fast run's model.
+      row(3.5, 10, { model: "claude-opus-5-5-20261101" }),
       row(3.5, 20, { delegate: true }),
       row(3.6, 30, { model: "claude-haiku-5-5" }),
       // Outside every turn, such as a background subagent finishing later.
       row(9, 40),
       row(1, 50, { thread: "other" }),
     ];
-    const settled = threadUsageTurns("main", threadRecords, T0 + 10 * MINUTE, {
-      rows,
-      importedThroughMs: T0 + 10 * MINUTE,
-    });
+    const read = (hubImport?: Partial<ProxyUsageHubImport>) =>
+      threadUsageTurns("main", threadRecords, T0 + 10 * MINUTE, {
+        rows,
+        hubs:
+          hubImport === undefined
+            ? new Map()
+            : new Map([["hub", { answering: true, drainedAtMs: null, gaps: [], ...hubImport }]]),
+      });
+    const settled = read({ drainedAtMs: T0 + 10 * MINUTE });
     expect(
       settled.turns.map((turn) => [turn.group, turn.speed, turn.totals.uncachedInputTokens]),
     ).toEqual([
@@ -207,19 +217,37 @@ describe("thread usage", () => {
       ["main", "standard", 40],
       ["main", "standard", 1_000],
     ]);
-    expect(settled.incompleteGroups).toEqual([]);
-    expect(
-      threadUsageTurns("main", threadRecords, T0 + 10 * MINUTE, {
-        rows,
-        importedThroughMs: T0 + 5.5 * MINUTE,
-      }).incompleteGroups,
-    ).toEqual(["main"]);
+    expect([settled.incompleteGroups, settled.pendingSinceMs]).toEqual([[], null]);
+    // The last import began before the second turn's rows could have been written.
+    const behind = read({ drainedAtMs: T0 + 5.5 * MINUTE });
+    expect([behind.incompleteGroups, behind.pendingSinceMs]).toEqual([["main"], T0 + 6 * MINUTE]);
+    // An unreachable hub leaves a floor but nothing to wait for.
+    expect(read({ answering: false }).pendingSinceMs).toBeNull();
+    // Rows the hub dropped stay missing, so that turn stays a floor without a pending import.
+    const lost = read({
+      drainedAtMs: T0 + 10 * MINUTE,
+      gaps: [{ fromMs: T0 + 3.2 * MINUTE, toMs: T0 + 3.4 * MINUTE }],
+    });
+    expect([lost.incompleteGroups, lost.pendingSinceMs]).toEqual([["main"], null]);
+    // A removed hub's imported rows are final.
+    expect(read().incompleteGroups).toEqual([]);
     expect(
       threadUsageTurns("main", threadRecords, T0 + 10 * MINUTE, {
         rows: [row(3.5, 10, { delegate: true, incomplete: true })],
-        importedThroughMs: T0 + 10 * MINUTE,
+        hubs: new Map(),
       }).incompleteGroups,
     ).toEqual(["delegates"]);
+    // Nothing imported yet still reads as a floor, not as no usage.
+    expect(
+      buildThreadUsage({
+        turns: [],
+        incompleteGroups: ["main"],
+        compactedAtMs: [],
+        pricing,
+        nowMs: T0,
+        active: false,
+      }).incompleteGroups,
+    ).toEqual(["main"]);
   });
 
   it("uses a reported model rather than pricing an automatic selection literally", () => {

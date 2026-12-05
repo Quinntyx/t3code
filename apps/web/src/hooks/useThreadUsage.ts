@@ -45,11 +45,13 @@ export function useThreadUsage(threadRef: ScopedThreadRef) {
       revision,
     ),
   );
-  // Running turns report usage as they go; re-read it while the family works.
+  // Running turns report usage as they go; re-read it while the family works, and soon after a
+  // settled turn whose hub records the server is still importing.
+  const pendingImport = query.data?.pendingImport === true;
   useLiveRefresh(query.refresh, {
-    enabled: active,
+    enabled: active || pendingImport,
     key: `thread-usage:${key}`,
-    intervalMs: 30_000,
+    intervalMs: pendingImport ? 5_000 : 30_000,
   });
   return { ...query, shell };
 }

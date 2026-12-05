@@ -26,6 +26,7 @@ import {
 } from "@t3tools/shared/model";
 import * as DateTime from "effect/DateTime";
 
+import type { ProxyUsageHubImport } from "./ProxyUsageLedger.ts";
 import type { ProxyUsageRow } from "./proxyUsage.ts";
 import { priceUsage, type RateTable } from "./usagePricing.ts";
 
@@ -147,23 +148,21 @@ export function delegateThreadIds(
 
 export interface ThreadProxyUsage {
   readonly rows: ReadonlyArray<ProxyUsageRow>;
-  /** Hub-metered requests that ended before this time are all in `rows`; null before any import. */
-  readonly importedThroughMs: number | null;
+  /** By usage limit source id; a hub missing here was removed or turned off, so its rows are final. */
+  readonly hubs: ReadonlyMap<string, ProxyUsageHubImport>;
 }
 
-const NO_PROXY_USAGE: ThreadProxyUsage = { rows: [], importedThroughMs: null };
+const NO_PROXY_USAGE: ThreadProxyUsage = { rows: [], hubs: new Map() };
 
-/** When the latest settled hub-metered turn ended, so a read knows how far the import must reach. */
-export function latestHubMeteredTurnEndMs(
-  records: ReadonlyArray<Pick<ThreadUsageRecords, "providerTurns">>,
-): number | null {
-  let latest: number | null = null;
-  for (const turn of records.flatMap((entry) => entry.providerTurns)) {
-    if (turn.turnTokenUsage?.meteredBy !== "hub" || turn.completedAt === null) continue;
-    latest = Math.max(latest ?? 0, DateTime.toEpochMillis(turn.completedAt));
-  }
-  return latest;
-}
+/**
+ * A turn ends only after Claude has the hub's last response, and the hub writes that request's row
+ * as it answers, so an import beginning this long after the turn ended holds all of its rows.
+ */
+export const HUB_ROW_WRITE_GRACE_MS = 1_000;
+
+// Upstreams often answer with a dated id for the model the run asked for.
+const sameModel = (left: string, right: string) =>
+  left === right || left.startsWith(`${right}-`) || right.startsWith(`${left}-`);
 
 function tierSpeed(tier: string | null): UsageSpeed {
   if (tier === "priority" || tier === "fast") return "fast";
@@ -172,7 +171,7 @@ function tierSpeed(tier: string | null): UsageSpeed {
 
 /**
  * Turns the provider reported usage for. A fork's inherited turns belong to its source's runs.
- * A turn whose requests went through a hub (`meteredBy: "hub"`) counts only through the hub's
+ * A turn whose requests went through a hub (`meteredByHub`) counts only through the hub's
  * rows; the thread's rows all count, whenever they ran.
  */
 export function threadUsageTurns(
@@ -184,6 +183,8 @@ export function threadUsageTurns(
   readonly turns: ReadonlyArray<ThreadUsageTurn>;
   /** Groups with usage a provider could not measure, kept apart from rows so it never counts. */
   readonly incompleteGroups: ReadonlyArray<ThreadUsageGroup>;
+  /** When the latest settled hub-metered turn whose rows are still on the hub ended. */
+  readonly pendingSinceMs: number | null;
 } {
   const runs = new Map(records.runs.map((run) => [run.id, run]));
   const attempts = new Map(records.attempts.map((attempt) => [attempt.id, attempt]));
@@ -203,15 +204,21 @@ export function threadUsageTurns(
       turn.startedAt === null ? completedAtMs : DateTime.toEpochMillis(turn.startedAt);
     return [{ turn, attempt, run, driver, startedAtMs, completedAtMs }];
   });
-  const hubSpans = spans.filter((span) => span.turn.turnTokenUsage?.meteredBy === "hub");
+  const hubSpans = spans.filter((span) => span.turn.turnTokenUsage?.meteredByHub !== undefined);
+  let pendingSinceMs: number | null = null;
   for (const span of hubSpans) {
-    // Its requests may still be on the hub, so what has arrived is a floor.
-    if (
-      span.turn.completedAt === null ||
-      proxy.importedThroughMs === null ||
-      span.completedAtMs > proxy.importedThroughMs
-    ) {
-      incompleteGroups.add(group);
+    const hub = proxy.hubs.get(span.turn.turnTokenUsage!.meteredByHub!);
+    if (hub === undefined) continue;
+    const lost = hub.gaps.some(
+      (gap) => span.startedAtMs <= gap.toMs && span.completedAtMs >= gap.fromMs,
+    );
+    const imported =
+      span.turn.completedAt !== null &&
+      hub.drainedAtMs !== null &&
+      hub.drainedAtMs >= span.completedAtMs + HUB_ROW_WRITE_GRACE_MS;
+    if (lost || !imported) incompleteGroups.add(group);
+    if (!lost && !imported && span.turn.completedAt !== null && hub.answering) {
+      pendingSinceMs = Math.max(pendingSinceMs ?? 0, span.completedAtMs);
     }
   }
   // Claude's fast mode is a request option the hub does not record, so a main-agent request on
@@ -226,7 +233,7 @@ export function threadUsageTurns(
       : fastSpans.find(
           (span) =>
             span.attempt.providerInstanceId === row.providerInstanceId &&
-            (span.turn.model ?? span.run.modelSelection.model) === row.model &&
+            sameModel(span.turn.model ?? span.run.modelSelection.model, row.model) &&
             row.startedAtMs >= span.startedAtMs &&
             row.startedAtMs <= span.completedAtMs,
         )?.run;
@@ -247,7 +254,7 @@ export function threadUsageTurns(
     const { turn, attempt, run, driver, startedAtMs, completedAtMs } = span;
     const usage = turn.turnTokenUsage;
     if (usage === undefined || usage.usageStatus === "unavailable" || usage.localCommand) continue;
-    if (usage.meteredBy === "hub") continue;
+    if (usage.meteredByHub !== undefined) continue;
     const mainModel =
       usage.models?.length === 1 ? usage.models[0]! : (turn.model ?? run.modelSelection.model);
     const speed = usageSpeed(run.modelSelection);
@@ -289,7 +296,7 @@ export function threadUsageTurns(
       });
     }
   }
-  return { turns, incompleteGroups: [...incompleteGroups] };
+  return { turns, incompleteGroups: [...incompleteGroups], pendingSinceMs };
 }
 
 const addTotals = (left: UsageTokenTotals, right: UsageTokenTotals): UsageTokenTotals => ({
@@ -362,7 +369,14 @@ export function buildThreadUsage(input: {
   const compactedAt = input.compactedAtMs.toSorted((a, b) => a - b);
   const starts = [...turns.map((turn) => turn.startedAtMs), ...compactedAt];
   if (turns.length === 0 || starts.length === 0) {
-    return { startedAt: null, bucketMs: MINUTE_MS, models: [], series: [], compactedAt: [] };
+    return {
+      startedAt: null,
+      bucketMs: MINUTE_MS,
+      models: [],
+      series: [],
+      compactedAt: [],
+      ...(incompleteGroups.size === 0 ? {} : { incompleteGroups: [...incompleteGroups] }),
+    };
   }
   const firstMs = starts.reduce((min, ms) => Math.min(min, ms), Number.POSITIVE_INFINITY);
   const lastMs = [...turns.map((turn) => turn.completedAtMs), ...compactedAt].reduce(

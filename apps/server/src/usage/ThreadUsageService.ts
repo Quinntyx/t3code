@@ -10,7 +10,7 @@ import * as ProxyUsageLedger from "./ProxyUsageLedger.ts";
 import {
   buildThreadUsage,
   delegateThreadIds,
-  latestHubMeteredTurnEndMs,
+  HUB_ROW_WRITE_GRACE_MS,
   threadRunDurationMs,
   threadRunDurationReadAtMs,
   threadUsageTurns,
@@ -57,8 +57,6 @@ const make = Effect.gen(function* () {
         ],
         { concurrency: "unbounded" },
       );
-      const hubMeteredUntilMs = latestHubMeteredTurnEndMs([main, ...children]);
-      if (hubMeteredUntilMs !== null) yield* proxyUsage.catchUp(hubMeteredUntilMs);
       const proxy = yield* proxyUsage.read([threadId, ...delegates]);
       const nowMs = yield* Clock.currentTimeMillis;
       const counted = new Set([threadId, ...delegates]);
@@ -77,8 +75,17 @@ const make = Effect.gen(function* () {
         nowMs,
         active: family.some((thread) => counted.has(thread.id) && thread.activeRunId !== null),
       });
+      const pendingSinceMs = usages.reduce<number | null>(
+        (latest, usage) =>
+          usage.pendingSinceMs === null ? latest : Math.max(latest ?? 0, usage.pendingSinceMs),
+        null,
+      );
+      if (pendingSinceMs !== null) {
+        yield* proxyUsage.importAfter(pendingSinceMs + HUB_ROW_WRITE_GRACE_MS);
+      }
       return {
         ...result,
+        ...(pendingSinceMs === null ? {} : { pendingImport: true }),
         durationMs: threadRunDurationMs(main, mainBeforeReadMs),
         readAt: DateTime.formatIso(
           DateTime.makeUnsafe(threadRunDurationReadAtMs(main, mainBeforeReadMs)),

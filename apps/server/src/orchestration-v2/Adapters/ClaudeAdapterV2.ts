@@ -189,6 +189,7 @@ import {
   claudeLaunchArgDirectories,
   claudeLaunchArgParseOptions,
   claudeLaunchArgPluginDirectories,
+  claudeManagedSettingsSetEndpoint,
   customClaudeApiEndpointHost,
   discoverClaudeSkills,
   readClaudeSettingsEnv,
@@ -2336,12 +2337,12 @@ function claudeLiveSelectionFlagSettings(
 }
 
 function withUsageMetering<Usage extends TurnTokenUsage | undefined>(
-  context: { readonly usageTagged: boolean },
+  context: { readonly usageHub: string | null },
   usage: Usage,
 ): Usage {
-  return usage === undefined || !context.usageTagged
+  return usage === undefined || context.usageHub === null
     ? usage
-    : ({ ...usage, meteredBy: "hub" } as Usage);
+    : ({ ...usage, meteredByHub: context.usageHub } as Usage);
 }
 
 // A delegated child is its own SDK session, so Claude Code gives it the main-conversation cache
@@ -5414,8 +5415,8 @@ interface ActiveClaudeTurnContext {
   usageArrival: number | undefined;
   // The attached process's ledger names, which live in that process's context.
   readonly ledgerModelNames: ReadonlyMap<string, string>;
-  // The attached process sends this thread's usage tag to a CLIProxyAPI hub.
-  readonly usageTagged: boolean;
+  // The usage limit source whose hub receives the attached process's usage tag.
+  readonly usageHub: string | null;
   readonly rootModels: Set<string>;
   // The open segment's root and subagent messages' usage by id.
   readonly mainMessages: Map<string, TurnModelTokenUsage>;
@@ -5519,7 +5520,7 @@ interface ClaudeLiveQueryContext {
   unsealedResults: Array<SDKMessage>;
   // The model this process's ledger names each raw model id.
   readonly ledgerModelNames: Map<string, string>;
-  readonly usageTagged: boolean;
+  readonly usageHub: string | null;
   // Messages a window of this process already settled; background subagents can replay them.
   readonly sealedMessageIds: Set<string>;
   // Per process, not per session: a relative temp dir follows the cwd this CLI
@@ -6113,17 +6114,33 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     threadId: ThreadId,
   ) {
     if (adapterOptions.usageTagging === undefined) return undefined;
-    const tag = yield* adapterOptions.usageTagging.tagFor({
+    // Bedrock and Vertex bypass the base URL, and managed settings would replace the endpoint or
+    // the headers T3 sets, so the tag could not be trusted to reach the hub.
+    for (const name of ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]) {
+      if (isClaudeEnvTruthy(yield* resolveClaudeEnv(cwd, launchArgSettings, name)))
+        return undefined;
+    }
+    const managedEndpoint = yield* claudeManagedSettingsSetEndpoint(
+      adapterOptions.environment,
+    ).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+    if (managedEndpoint) return undefined;
+    const tagged = yield* adapterOptions.usageTagging.tagFor({
       baseUrl: yield* resolveClaudeEnv(cwd, launchArgSettings, "ANTHROPIC_BASE_URL"),
       driver: CLAUDE_PROVIDER,
       providerInstanceId: adapterOptions.instanceId,
       threadId,
     });
-    if (tag === null) return undefined;
-    return withProxyUsageTagHeader(
-      yield* resolveClaudeEnv(cwd, launchArgSettings, "ANTHROPIC_CUSTOM_HEADERS"),
-      tag,
-    );
+    if (tagged === null) return undefined;
+    return {
+      headers: withProxyUsageTagHeader(
+        yield* resolveClaudeEnv(cwd, launchArgSettings, "ANTHROPIC_CUSTOM_HEADERS"),
+        tagged.tag,
+      ),
+      sourceId: tagged.sourceId,
+    };
   });
 
   const resolveAutoCompactWindow = Effect.fn("ClaudeAdapterV2.resolveAutoCompactWindow")(function* (
@@ -13759,7 +13776,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           // Read before closing the live process so a bad path leaves it running.
-          const [appendSystemPromptFileText, toolSearchOverride, customHeaders] = yield* Effect.all(
+          const [appendSystemPromptFileText, toolSearchOverride, usageTag] = yield* Effect.all(
             [
               readClaudeAppendSystemPromptFile({
                 settings: adapterOptions.settings,
@@ -13844,7 +13861,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             supportedDialogKinds: ["resume_return"],
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
-            ...(customHeaders === undefined ? {} : { customHeaders }),
+            ...(usageTag === undefined ? {} : { customHeaders: usageTag.headers }),
           });
           const resolvedTurnCwd = yield* fileSystem
             .realPath(turnInput.runtimePolicy.cwd ?? ".")
@@ -13929,7 +13946,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             resultsArrived: 0,
             unsealedResults: [],
             ledgerModelNames: new Map(),
-            usageTagged: customHeaders !== undefined,
+            // Only what reached the flag settings proves the process sends the tag.
+            usageHub:
+              usageTag !== undefined &&
+              typeof queryOptions.settings === "object" &&
+              queryOptions.settings.env?.ANTHROPIC_CUSTOM_HEADERS === usageTag.headers
+                ? usageTag.sourceId
+                : null,
             sealedMessageIds: new Set(),
             taskOutputRoot: claudeTaskOutputRoot(
               adapterOptions.environment,
@@ -14260,7 +14283,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               turnUsageDirty: false,
               usageArrival: undefined,
               ledgerModelNames: querySession.ledgerModelNames,
-              usageTagged: querySession.usageTagged,
+              usageHub: querySession.usageHub,
               rootModels: new Set(),
               mainMessages: new Map(),
               subagentMessages: new Map(),

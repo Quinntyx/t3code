@@ -5651,7 +5651,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   tagFor: (input) =>
                     Effect.succeed(
                       input.baseUrl === "http://hub.test:8317"
-                        ? `t3:1:env:${input.threadId}`
+                        ? { tag: `t3:1:env:${input.threadId}`, sourceId: "hub" }
                         : null,
                     ),
                 },
@@ -11008,6 +11008,56 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
         ),
       ),
+  );
+
+  it.effect("marks every usage report of a tagged process with the hub that meters it", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarnessWithOptions({
+        environment: { ANTHROPIC_BASE_URL: "http://hub.test:8317" },
+        usageTagging: {
+          tagFor: (input) => Effect.succeed({ tag: `t3:1:env:${input.threadId}`, sourceId: "hub" }),
+        },
+      });
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-hub-metered"),
+          text: "Continue.",
+          attachments: [],
+        }),
+      );
+      const usage = { input_tokens: 10, output_tokens: 1 };
+      for (const frame of [
+        usageStreamFrame({
+          type: "message_start",
+          message: { id: "msg_hub", model: "claude-sonnet-4-6", usage },
+        }),
+        usageSnapshotFrame("msg_hub", "00000000-0000-4000-8000-000000000690", usage),
+        makeResultFrame({ uuid: "00000000-0000-4000-8000-000000000691", result: "Done." }),
+      ]) {
+        yield* Queue.offer(harness.sdkMessages, frame);
+      }
+      assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
+      const reports = harness.events.flatMap((event) =>
+        event.type === "provider_turn.updated" && event.providerTurn.turnTokenUsage !== undefined
+          ? [[event.providerTurn.status, event.providerTurn.turnTokenUsage.meteredByHub]]
+          : [],
+      );
+      assert.isTrue(reports.some(([status]) => status === "running"));
+      assert.isTrue(reports.some(([status]) => status === "completed"));
+      assert.deepEqual(new Set(reports.map(([, hub]) => hub)), new Set(["hub"]));
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
   );
 
   it.effect("merges cumulative stream usage into the message_start counts", () =>

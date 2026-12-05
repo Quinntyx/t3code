@@ -11,7 +11,6 @@ export default Effect.gen(function* () {
       ledger_id TEXT NOT NULL,
       seq INTEGER NOT NULL,
       request_id TEXT NOT NULL,
-      tag TEXT NOT NULL,
       thread_id TEXT NOT NULL,
       driver TEXT NOT NULL,
       provider_instance_id TEXT NOT NULL,
@@ -39,11 +38,23 @@ export default Effect.gen(function* () {
     CREATE INDEX IF NOT EXISTS proxy_usage_requests_thread_idx
     ON proxy_usage_requests(thread_id, started_at_ms)
   `;
+  // drained_at_ms: T3 time at which the last import that reached the end of the hub's ledger began.
   yield* sql`
     CREATE TABLE IF NOT EXISTS proxy_usage_cursors (
-      source_key TEXT PRIMARY KEY,
+      source_id TEXT NOT NULL,
+      url TEXT NOT NULL,
       ledger_id TEXT NOT NULL,
-      cursor INTEGER NOT NULL
+      cursor INTEGER NOT NULL,
+      drained_at_ms INTEGER,
+      PRIMARY KEY (source_id, url)
+    )
+  `;
+  // T3 time spans in which a hub dropped rows before T3 imported them.
+  yield* sql`
+    CREATE TABLE IF NOT EXISTS proxy_usage_gaps (
+      source_id TEXT NOT NULL,
+      from_ms INTEGER NOT NULL,
+      to_ms INTEGER NOT NULL
     )
   `;
 });

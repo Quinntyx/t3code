@@ -173,7 +173,7 @@ describe("ProxyUsageLedger", () => {
           next_cursor: Number(after),
           has_more: false,
         };
-        return Response.json({ ...contractPage, ledger_id: ledgerId, ...page });
+        return Response.json({ ...contractPage, oldest_seq: 1, ledger_id: ledgerId, ...page });
       },
       ["http://hub.test:8317", "http://hub.test:8317/management.html"],
     );
@@ -182,7 +182,7 @@ describe("ProxyUsageLedger", () => {
       yield* ledger.sync;
       const first = yield* ledger.read([thread]);
       expect(totalsByGroup(first.rows)).toEqual({ main: 10, delegates: 30 });
-      expect(first.importedThroughMs).not.toBeNull();
+      expect(first.hubs.get("hub-0")).toMatchObject({ answering: true, drainedAtMs: 0, gaps: [] });
       expect(queries.every((query) => query.get("tag_prefix") === "t3:1:env-1:")).toBe(true);
 
       // A later import resumes from the cursor instead of reading everything again.
@@ -200,26 +200,60 @@ describe("ProxyUsageLedger", () => {
     }).pipe(Effect.provide(layer));
   });
 
-  it.effect("tags only an endpoint on a hub whose ledger answers, and rechecks a refusal", () => {
-    let status = 503;
+  it.effect("records rows the hub dropped and refuses a page that does not advance", () => {
+    let page: unknown = { requests: [request(1, 10)], next_cursor: 1, has_more: false };
     const { layer } = harness(() =>
-      status === 200
-        ? Response.json({ ...contractPage, requests: [] })
-        : Response.json({ error: "request_ledger_disabled" }, { status }),
+      Response.json({ ...contractPage, oldest_seq: 1, ...(page as object) }),
     );
-    const input = {
-      driver: ProviderDriverKind.make("claudeAgent"),
-      providerInstanceId: claude,
-      threadId: thread,
-    };
     return Effect.gen(function* () {
       const ledger = yield* ProxyUsageLedger.ProxyUsageLedger;
-      expect(yield* ledger.tagFor({ ...input, baseUrl: "http://hub.test:8317" })).toBeNull();
-      status = 200;
-      expect(yield* ledger.tagFor({ ...input, baseUrl: "http://other.test:8317" })).toBeNull();
-      expect(yield* ledger.tagFor({ ...input, baseUrl: "http://hub.test:8317" })).toBeNull();
-      yield* TestClock.adjust("61 seconds");
-      expect(yield* ledger.tagFor({ ...input, baseUrl: "http://hub.test:8317/" })).toBe(tag);
+      yield* ledger.sync;
+      yield* TestClock.adjust("10 minutes");
+      // The hub pruned everything after seq 1 before T3 read it again.
+      page = { requests: [request(9, 90)], oldest_seq: 9, next_cursor: 9, has_more: false };
+      yield* ledger.sync;
+      expect((yield* ledger.read([thread])).hubs.get("hub-0")?.gaps).toEqual([
+        { fromMs: 0, toMs: 600_000 },
+      ]);
+      page = { requests: [request(5, 50)], oldest_seq: 1, next_cursor: 5, has_more: false };
+      yield* ledger.sync;
+      const after = yield* ledger.read([thread]);
+      expect(totalsByGroup(after.rows)).toEqual({ main: 100, delegates: 0 });
+      expect(after.hubs.get("hub-0")?.answering).toBe(false);
     }).pipe(Effect.provide(layer));
   });
+
+  it.effect(
+    "tags only a hub endpoint whose ledger answers, and tells an outage from a ledger left off",
+    () => {
+      let response = (): Response =>
+        Response.json({ error: "request_ledger_disabled" }, { status: 503 });
+      const { layer } = harness(() => response());
+      const input = {
+        driver: ProviderDriverKind.make("claudeAgent"),
+        providerInstanceId: claude,
+        threadId: thread,
+      };
+      return Effect.gen(function* () {
+        const ledger = yield* ProxyUsageLedger.ProxyUsageLedger;
+        expect(yield* ledger.tagFor({ ...input, baseUrl: "http://hub.test:8317" })).toBeNull();
+        // A hub with its ledger off holds no tagged requests, so it cannot hold a turn's total back.
+        expect((yield* ledger.read([thread])).hubs.has("hub-0")).toBe(false);
+
+        response = () => new Response("gateway restarting", { status: 503 });
+        yield* ledger.sync;
+        expect((yield* ledger.read([thread])).hubs.get("hub-0")?.answering).toBe(false);
+
+        response = () => Response.json({ ...contractPage, requests: [] });
+        expect(yield* ledger.tagFor({ ...input, baseUrl: "http://other.test:8317" })).toBeNull();
+        // A refusal is remembered briefly, then checked again.
+        expect(yield* ledger.tagFor({ ...input, baseUrl: "http://hub.test:8317" })).toBeNull();
+        yield* TestClock.adjust("61 seconds");
+        expect(yield* ledger.tagFor({ ...input, baseUrl: "http://hub.test:8317/" })).toEqual({
+          tag,
+          sourceId: "hub-0",
+        });
+      }).pipe(Effect.provide(layer));
+    },
+  );
 });
