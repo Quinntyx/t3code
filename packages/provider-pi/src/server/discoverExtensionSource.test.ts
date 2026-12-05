@@ -62,7 +62,11 @@ describe("Pi hub model catalogs", () => {
       T3_HUB_MODELS: JSON.stringify([
         {
           url: "http://hub.test:8317/management.html",
-          models: ["gpt-6.1-sol", "my-custom-model", "my-custom-model:fast"],
+          models: [
+            { id: "gpt-6.1-sol" },
+            { id: "my-custom-model" },
+            { id: "my-custom-model:fast" },
+          ],
         },
       ]),
     };
@@ -89,8 +93,56 @@ describe("Pi hub model catalogs", () => {
 
   it("leaves providers alone without a catalog or with nothing new in it", async () => {
     assert.deepEqual(await startSession({}, [sol, direct]), []);
-    const known = JSON.stringify([{ url: "http://hub.test:8317", models: ["gpt-6.1-sol"] }]);
+    const known = JSON.stringify([
+      { url: "http://hub.test:8317", models: [{ id: "gpt-6.1-sol" }] },
+    ]);
     assert.deepEqual(await startSession({ T3_HUB_MODELS: known }, [sol, direct]), []);
     assert.deepEqual(await startSession({ T3_HUB_MODELS: "not json" }, [sol, direct]), []);
+  });
+
+  it("gives hub speed tiers to models without their own and never copies the template's", async () => {
+    const fast = [{ id: "fast", name: "Fast" }];
+    const priority = [{ id: "priority", name: "Fast" }];
+    const sun = { ...sol, id: "gpt-6.1-sun", serviceTiers: priority };
+    const optedOut = { ...sol, id: "gpt-6.1-mini", serviceTiers: [] };
+    const env = {
+      T3_HUB_MODELS: JSON.stringify([
+        {
+          url: "http://hub.test:8317",
+          models: [
+            { id: "gpt-6.1-sun", serviceTiers: [{ id: "ultrafast", name: "Ultrafast" }] },
+            { id: "gpt-6.1-sol", serviceTiers: priority },
+            { id: "gpt-6.1-mini", serviceTiers: priority },
+            { id: "deepseek-v4.1-flash-1017", serviceTiers: fast },
+            { id: "z-ai/glm-5.3-flash" },
+          ],
+        },
+      ]),
+    };
+
+    const [registered] = await startSession(env, [sun, sol, optedOut]);
+
+    const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    const { serviceTiers: _sunTiers, ...template } = sun;
+    assert.deepEqual(registered?.config.models, [
+      sun,
+      { ...sol, serviceTiers: priority },
+      optedOut,
+      {
+        ...template,
+        id: "deepseek-v4.1-flash-1017",
+        name: "deepseek-v4.1-flash-1017",
+        cost: zero,
+        serviceTiers: fast,
+      },
+      { ...template, id: "z-ai/glm-5.3-flash", name: "z-ai/glm-5.3-flash", cost: zero },
+    ]);
+
+    const tiersOnly = JSON.stringify([
+      { url: "http://hub.test:8317", models: [{ id: "gpt-6.1-sol", serviceTiers: priority }] },
+    ]);
+    assert.deepEqual(await startSession({ T3_HUB_MODELS: tiersOnly }, [sol]), [
+      { name: "cliproxyapi", config: { models: [{ ...sol, serviceTiers: priority }] } },
+    ]);
   });
 });

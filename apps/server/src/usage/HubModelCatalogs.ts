@@ -1,5 +1,5 @@
 import type { ServerSettings, UsageLimitSourceConfig } from "@t3tools/contracts";
-import type { HubModelCatalog } from "@t3tools/provider-core/server/ProviderHost";
+import type { HubCatalogModel, HubModelCatalog } from "@t3tools/provider-core/server/ProviderHost";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -20,7 +20,7 @@ const READ_TIMEOUT = Duration.seconds(4);
 
 interface CachedCatalog {
   readonly url: string;
-  readonly models: ReadonlyArray<string>;
+  readonly models: ReadonlyArray<HubCatalogModel>;
   readonly credentialFingerprint: string;
   readonly expiresAtMs: number;
 }
@@ -35,19 +35,19 @@ const catalogsFor = (
   entries: ReadonlyMap<string, CachedCatalog>,
   keys: ReadonlyArray<string>,
 ): ReadonlyArray<HubModelCatalog> => {
-  const byUrl = new Map<string, Set<string>>();
+  const byUrl = new Map<string, Map<string, HubCatalogModel>>();
   for (const key of keys) {
     const entry = entries.get(key);
     if (entry === undefined || entry.models.length === 0) continue;
-    const models = byUrl.get(entry.url) ?? new Set<string>();
-    for (const model of entry.models) models.add(model);
+    const models = byUrl.get(entry.url) ?? new Map<string, HubCatalogModel>();
+    for (const model of entry.models) if (!models.has(model.id)) models.set(model.id, model);
     byUrl.set(entry.url, models);
   }
-  return [...byUrl.entries()].map(([url, models]) => ({ url, models: [...models] }));
+  return [...byUrl.entries()].map(([url, models]) => ({ url, models: [...models.values()] }));
 };
 
 type CatalogReadResult =
-  | { readonly _tag: "Loaded"; readonly models: ReadonlyArray<string> }
+  | { readonly _tag: "Loaded"; readonly models: ReadonlyArray<HubCatalogModel> }
   | { readonly _tag: "Cleared" }
   | { readonly _tag: "Failed" };
 

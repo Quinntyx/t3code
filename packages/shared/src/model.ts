@@ -63,7 +63,8 @@ const fastVariantBase = (slug: string) =>
 
 /**
  * Folds `x:fast` into `x` when one catalog lists both, so the existing speed control picks the
- * slug. Unpaired `:fast` models and models with a native speed option stay as they are.
+ * slug. A base with its own speed option keeps that option and hides the sibling. Unpaired
+ * `:fast` models stay as they are.
  */
 export function pairFastModelVariants<
   Model extends {
@@ -74,39 +75,42 @@ export function pairFastModelVariants<
   },
 >(models: ReadonlyArray<Model>): ReadonlyArray<Model> {
   const bySlug = new Map(models.map((model) => [model.slug, model]));
-  const pairedBases = new Set<string>();
+  // Base slug to whether pairing adds the Fast Mode toggle.
+  const pairedBases = new Map<string, boolean>();
   for (const model of models) {
     const base = fastVariantBase(model.slug);
     const baseModel = base === null ? undefined : bySlug.get(base);
     if (
       baseModel === undefined ||
       fastVariantBase(baseModel.slug) !== null ||
-      hasSpeedDescriptor(baseModel.capabilities) ||
       (baseModel.subProvider !== undefined &&
         model.subProvider !== undefined &&
         baseModel.subProvider !== model.subProvider)
     ) {
       continue;
     }
-    pairedBases.add(baseModel.slug);
+    pairedBases.set(baseModel.slug, !hasSpeedDescriptor(baseModel.capabilities));
   }
   if (pairedBases.size === 0) return models;
   return models.flatMap((model) => {
     const base = fastVariantBase(model.slug);
     if (base !== null && pairedBases.has(base)) return [];
-    if (!pairedBases.has(model.slug)) return [model];
+    const addsFastMode = pairedBases.get(model.slug);
+    if (addsFastMode === undefined) return [model];
     const sibling = `${model.slug}${FAST_MODEL_VARIANT_SUFFIX}`;
     return [
       {
         ...model,
         // A selection saved while the sibling was its own row still resolves to this model.
         aliases: [...(model.aliases ?? []), sibling],
-        capabilities: createModelCapabilities({
-          optionDescriptors: [
-            ...(model.capabilities?.optionDescriptors ?? []),
-            { id: "fastMode", label: "Fast Mode", type: "boolean" },
-          ],
-        }),
+        capabilities: addsFastMode
+          ? createModelCapabilities({
+              optionDescriptors: [
+                ...(model.capabilities?.optionDescriptors ?? []),
+                { id: "fastMode", label: "Fast Mode", type: "boolean" },
+              ],
+            })
+          : model.capabilities,
       },
     ];
   });

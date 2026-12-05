@@ -30,10 +30,22 @@ export interface ProviderCredentials {
   readonly remove: Effect.Effect<void, ProviderCredentialError>;
 }
 
-/** The model ids one usage hub exposes, keyed by the hub URL from settings. */
+/** A speed tier in Pi's `serviceTiers` shape; its id is sent as the request's `service_tier`. */
+export interface HubServiceTier {
+  readonly id: string;
+  readonly name: string;
+  readonly description?: string;
+}
+
+export interface HubCatalogModel {
+  readonly id: string;
+  readonly serviceTiers?: ReadonlyArray<HubServiceTier>;
+}
+
+/** The models one usage hub exposes, keyed by the hub URL from settings. */
 export interface HubModelCatalog {
   readonly url: string;
-  readonly models: ReadonlyArray<string>;
+  readonly models: ReadonlyArray<HubCatalogModel>;
 }
 
 export class ProviderHost extends Context.Service<
