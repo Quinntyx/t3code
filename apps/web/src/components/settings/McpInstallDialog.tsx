@@ -2,6 +2,7 @@ import {
   AuthSettingsWriteScope,
   type EnvironmentId,
   type McpCatalogItem,
+  type McpCatalogRef,
   type McpVariantView as McpVariant,
   type RegisteredMcpServerConfigValue,
 } from "@t3tools/contracts";
@@ -96,6 +97,9 @@ export function McpInstallDialog({
   const [values, setValues] = useState<Readonly<Record<string, McpConfigValue>>>({});
   const [id] = useState(() => newServerId(item.name));
   const [rows, setRows] = useState<ReadonlyArray<DestinationRow> | null>(null);
+  // Each environment's listing as the first attempt sent it, so a retry installs the same one
+  // even after the directory has reread the repository at a newer commit.
+  const [sentRefs, setSentRefs] = useState<ReadonlyMap<EnvironmentId, McpCatalogRef>>(new Map());
   const [busy, setBusy] = useState(false);
 
   // After the first attempt, a retry must run what the others installed. The tool prefix may
@@ -147,6 +151,11 @@ export function McpInstallDialog({
       // A pasted key often carries a stray space or newline; one typed with spaces keeps them inside.
       config[key] = secret.has(key) && typeof value === "string" ? value.trim() : value;
     }
+    const refs = new Map(sentRefs);
+    for (const environmentId of destinationIds) {
+      if (!refs.has(environmentId)) refs.set(environmentId, listingFor(environmentId).ref);
+    }
+    setSentRefs(refs);
     const results = await Promise.all(
       destinationIds.map(async (environmentId): Promise<DestinationRow> => {
         const label = byId.get(environmentId) ?? environmentId;
@@ -157,7 +166,7 @@ export function McpInstallDialog({
             toolName,
             source: {
               kind: "listing",
-              ref: listingFor(environmentId).ref,
+              ref: refs.get(environmentId) ?? listingFor(environmentId).ref,
               ...(variant === null ? {} : { variant: variant.key }),
             },
             config,
@@ -379,7 +388,13 @@ export function McpInstallDialog({
           ) : (
             <Button
               disabled={busy}
-              onClick={() => void run(failed.map((row) => row.environmentId))}
+              onClick={() =>
+                void run(
+                  failed.flatMap((row) =>
+                    chosen.includes(row.environmentId) ? [row.environmentId] : [],
+                  ),
+                )
+              }
             >
               <T>Retry failed</T>
             </Button>

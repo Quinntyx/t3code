@@ -360,7 +360,11 @@ const make = Effect.gen(function* () {
           return yield* signInError("That address does not belong to this sign-in.");
         }
         const { flow, callback } = answered;
-        pending.delete(id);
+        // Only this attempt is used up; one started from another browser can still finish.
+        pending.set(
+          id,
+          (pending.get(id) ?? []).filter((open) => open.state !== flow.state),
+        );
         const denied = callback.searchParams.get("error");
         if (denied !== null) {
           return yield* signInError(

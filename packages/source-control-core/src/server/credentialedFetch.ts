@@ -28,6 +28,33 @@ const isRedirect = (status: number) =>
 const isLoopback = (url: URL) =>
   url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
 
+const PRIVATE_IPV4 = [
+  /^127\./u,
+  /^10\./u,
+  /^192\.168\./u,
+  /^169\.254\./u,
+  /^172\.(1[6-9]|2\d|3[01])\./u,
+  /^0\./u,
+];
+
+/**
+ * HTTPS to a host that is not this machine or a private network, by name or address literal: where
+ * an address a listing names may be fetched. A name that resolves to a private address is not
+ * caught, which is as far as a check without DNS goes.
+ */
+export const isPublicAddress = (url: URL) => {
+  if (url.protocol !== "https:" || url.username !== "" || url.password !== "") return false;
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return false;
+  if (PRIVATE_IPV4.some((range) => range.test(host))) return false;
+  return !(
+    host === "::1" ||
+    host === "::" ||
+    /^(fc|fd|fe8|fe9|fea|feb)/u.test(host) ||
+    host.startsWith("::ffff:")
+  );
+};
+
 /** HTTPS, or plain HTTP to this machine: where a credential or a sign-in may go unbound. */
 export const isSecureAddress = (url: URL) =>
   url.protocol === "https:" || (url.protocol === "http:" && isLoopback(url));

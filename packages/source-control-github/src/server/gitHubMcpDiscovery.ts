@@ -32,8 +32,10 @@ import { parseGitHubAuthStatus } from "./gitHubAuthStatus.ts";
 import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
 import * as GitHubRest from "./GitHubRest.ts";
 
-const MAX_PAGE_SIZE = 50;
 const MAX_GRAPHQL_BYTES = 8 * 1024 * 1024;
+// Each repository brings two root files inline, so a page of root files at their cap still fits
+// in one answer and no oversized page hides the rest.
+const MAX_PAGE_SIZE = Math.floor(MAX_GRAPHQL_BYTES / (2 * MAX_ROOT_FILE_BYTES)) - 1;
 
 /** Where a call resumes the account's listing: one page, and the index it reached in it. */
 interface Position {

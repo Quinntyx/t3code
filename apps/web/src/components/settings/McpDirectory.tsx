@@ -20,7 +20,7 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { DiscoveryList } from "../ui/discovery-list";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
-import { mergeCatalogItems } from "./CapabilitiesSettings.logic";
+import { installable, mergeCatalogItems } from "./CapabilitiesSettings.logic";
 import { McpInstallDialog } from "./McpInstallDialog";
 import { catalogPageAtom, useMcpServerUpdate } from "./mcpServerUpdate";
 import { useSettingsScope } from "./SettingsScopeContext";
@@ -139,7 +139,7 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
   // A row per repository; each environment keeps the copy it read, at the commit it read it.
   const items = new Map<
     string,
-    { readonly item: McpCatalogItem; readonly listings: Map<EnvironmentId, McpCatalogItem> }
+    { item: McpCatalogItem; readonly listings: Map<EnvironmentId, McpCatalogItem> }
   >();
   const unavailable: McpCatalogUnavailable[] = [];
   const nextCursors: Record<string, string> = {};
@@ -172,15 +172,16 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
         }
       }
       for (const item of value.items) {
-        const ref =
-          item.ref.kind === "repository"
-            ? JSON.stringify([item.ref.provider, item.ref.host, item.ref.repository])
-            : JSON.stringify(item.ref);
-        const existing = items.get(ref);
+        const key = listingKey(item);
+        const existing = items.get(key);
         if (existing === undefined) {
-          items.set(ref, { item, listings: new Map([[environmentId, item]]) });
-        } else if (!existing.listings.has(environmentId)) {
-          existing.listings.set(environmentId, item);
+          items.set(key, { item, listings: new Map([[environmentId, item]]) });
+          continue;
+        }
+        if (!existing.listings.has(environmentId)) existing.listings.set(environmentId, item);
+        // The row shows a copy T3 can install whenever any environment found one.
+        if (!installable(existing.item) && installable(item)) {
+          items.set(key, { item, listings: existing.listings });
         }
       }
     }
@@ -209,6 +210,12 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
     },
   };
 }
+
+/** A row's identity: one repository whatever commit each environment read it at. */
+const listingKey = (item: McpCatalogItem) =>
+  item.ref.kind === "repository"
+    ? JSON.stringify([item.ref.provider, item.ref.host, item.ref.repository])
+    : JSON.stringify(item.ref);
 
 // Product names stay as they are in every language.
 const FORGE_NAMES: Readonly<Record<string, string>> = {
@@ -258,7 +265,7 @@ export function McpDirectory() {
       return [...github.items, ...official.items].filter((other) => other.name === item.name);
     }
     const own = linked.items
-      .find((candidate) => candidate.item === item)
+      .find((candidate) => listingKey(candidate.item) === listingKey(item))
       ?.listings.get(environmentId);
     return [own ?? item];
   };
@@ -326,7 +333,10 @@ export function McpDirectory() {
             disabled={updater.busy}
             onClick={() => void updater.run(updates)}
           >
-            {gt("Update to {version}", { version: updates[0].version })}
+            {/* Environments can each have found another version; one label must not claim one. */}
+            {updates.every((update) => update.version === updates[0]!.version)
+              ? gt("Update to {version}", { version: updates[0].version })
+              : gt("Update")}
           </Button>
         )}
         {everywhere ? null : (

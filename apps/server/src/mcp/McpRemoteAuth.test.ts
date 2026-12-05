@@ -168,8 +168,12 @@ it.live("signs a remote server in with a pasted callback and connects with its t
     expect(refused.needsSignIn).toBe(true);
 
     const approval = new URL(yield* auth.start("notes", url));
-    // A sign-in started from another browser meanwhile leaves this one open.
-    yield* auth.start("notes", url);
+    // A sign-in started from another browser and declined there leaves this one open.
+    const other = new URL(yield* auth.start("notes", url)).searchParams.get("state");
+    const declined = yield* Effect.flip(
+      auth.complete("notes", url, `${CALLBACK}?error=access_denied&state=${other}`),
+    );
+    expect(declined.message).toContain("not approved");
     expect(approval.origin + approval.pathname).toBe(`${origin}/as/authorize`);
     expect(approval.searchParams.get("redirect_uri")).toBe(CALLBACK);
     expect(approval.searchParams.get("resource")).toBe(url);

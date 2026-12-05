@@ -32,6 +32,7 @@ import type {
   SourceControlMcpArtifact,
   SourceControlMcpRepository,
 } from "@t3tools/source-control-core/server/driver";
+import { isPublicAddress } from "@t3tools/source-control-core/server/credentialedFetch";
 import { downloadMcpArtifact } from "@t3tools/source-control-core/server/mcpDownload";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
@@ -376,13 +377,16 @@ const make = Effect.gen(function* () {
     },
     {
       capacity: 128,
-      // A page that could not read some host, as before signing in to it, or that found nothing,
-      // as before linking a forge or pushing the repository, is asked again at once.
+      // A page that could not read some host, as before signing in to it, is asked again at once.
+      // One that found nothing, as before pushing the repository, is kept only briefly, so typing
+      // a search does not scan every forge per keystroke.
       timeToLive: Exit.match({
         onSuccess: (page) =>
-          page.unavailable.length > 0 || page.repositories.length === 0
+          page.unavailable.length > 0
             ? Duration.zero
-            : Duration.minutes(2),
+            : page.repositories.length === 0
+              ? Duration.seconds(20)
+              : Duration.minutes(2),
         onFailure: () => Duration.zero,
       }),
     },
@@ -495,20 +499,30 @@ const make = Effect.gen(function* () {
       return unpack(yield* download(url), asString(pkg?.fileSha256), document);
     });
 
+    /** A listing names any address, so it gets no request to this machine or its network. */
+    const publicOnly = Effect.fn("McpCatalogService.publicOnly")(function* (
+      url: URL,
+      download: (url: URL) => Effect.Effect<Uint8Array, McpCatalogError>,
+    ) {
+      if (!isPublicAddress(url)) {
+        return yield* failure("unsupported", "The bundle's address is not a public HTTPS address.");
+      }
+      return yield* download(url);
+    });
+
     if (ref.kind === "registry") {
       const url = new URL(
         `${REGISTRIES[ref.registry]}/${encodeURIComponent(ref.name)}/versions/${encodeURIComponent(ref.version)}`,
       );
       return yield* fromServerJson(serverOf(yield* fetchJson(url, "The registry")), (bundle) =>
-        // A listing names any address; it gets no request to this machine or its network.
-        bundle.protocol === "https:"
-          ? downloadMcpArtifact({
-              httpClient: http,
-              url: bundle,
-              maxBytes: McpBundleInstaller.MAX_MCPB_BYTES,
-              label: bundle.host,
-            })
-          : Effect.fail(failure("unsupported", "The bundle's address is not HTTPS.")),
+        publicOnly(bundle, (address) =>
+          downloadMcpArtifact({
+            httpClient: http,
+            url: address,
+            maxBytes: McpBundleInstaller.MAX_MCPB_BYTES,
+            label: address.host,
+          }),
+        ),
       );
     }
     const discovery = discoveryFor(ref.provider);
@@ -518,12 +532,18 @@ const make = Effect.gen(function* () {
     if (ref.artifact.kind === "server-json") {
       return yield* fromServerJson(
         yield* discovery.readRootFile({ ...target, commit: ref.commit, path: "server.json" }),
-        (bundle) =>
-          discovery.download({
-            ...target,
-            artifact: { kind: "url", url: bundle.href },
-            maxBytes: McpBundleInstaller.MAX_MCPB_BYTES,
-          }),
+        (bundle) => {
+          const download = (address: URL) =>
+            discovery.download({
+              ...target,
+              artifact: { kind: "url", url: address.href },
+              maxBytes: McpBundleInstaller.MAX_MCPB_BYTES,
+            });
+          // The repository's own forge may be served on the user's network; anywhere else may not.
+          return bundle.hostname === ref.host || bundle.host === ref.host
+            ? download(bundle)
+            : publicOnly(bundle, download);
+        },
       );
     }
     let artifact: SourceControlMcpArtifact = { kind: "archive", commit: ref.commit };

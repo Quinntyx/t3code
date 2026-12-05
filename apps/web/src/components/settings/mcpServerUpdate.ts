@@ -34,9 +34,9 @@ const NO_LISTING_ATOM = Atom.make<Atom.Type<ReturnType<typeof catalogPageAtom>>>
 ).pipe(Atom.withLabel("web:mcp-listing-update:none"));
 
 /**
- * The newer listing of the registry server `entry` was installed from, found by searching that
- * registry for its name; null while searching or when it is current. A repository install updates
- * from the directory, since finding one repository can take several forge searches.
+ * The newer listing of the server `entry` was installed from, found by searching where it came
+ * from for its name: its registry, or the environment's own repositories for its repository's
+ * path. Null while searching, or when it is current.
  */
 export function useMcpListingUpdate(
   environmentId: EnvironmentId,
@@ -44,9 +44,15 @@ export function useMcpListingUpdate(
 ): { readonly item: McpCatalogItem; readonly version: string } | null {
   const origin = entry.metadata?.origin;
   const result = useAtomValue(
-    origin?.kind !== "registry"
+    origin === undefined
       ? NO_LISTING_ATOM
-      : catalogPageAtom(JSON.stringify([environmentId, origin.registry, origin.name, null])),
+      : catalogPageAtom(
+          JSON.stringify(
+            origin.kind === "registry"
+              ? [environmentId, origin.registry, origin.name, null]
+              : [environmentId, "linked", origin.repository, null],
+          ),
+        ),
   );
   for (const item of AsyncResult.getOrElse(result, () => null)?.items ?? []) {
     const version = mcpUpdateVersion(entry.metadata, item);

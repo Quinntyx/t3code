@@ -134,10 +134,10 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
     }
     // Seen on any request, the background stream included, so it ends the connection at once.
     if (response.status === 403) {
-      const { error, scope } = extractWWWAuthenticateParams(response);
+      const { error, scope, resourceMetadataUrl } = extractWWWAuthenticateParams(response);
       if (error === "insufficient_scope") {
         scopeRequired = true;
-        signIn.refused({ scope });
+        signIn.refused({ scope, resourceMetadataUrl });
         end(scopeError);
       }
     }
