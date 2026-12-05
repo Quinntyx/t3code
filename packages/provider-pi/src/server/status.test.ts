@@ -354,7 +354,7 @@ describe("PiProvider", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("offers a hub's :fast sibling as Fast on its base model only within that hub", () =>
+  it.effect("folds a hub's :fast sibling into its base model only within that hub", () =>
     Effect.gen(function* () {
       const spawner = yield* piDiscoverySpawner({
         models: [
@@ -381,7 +381,6 @@ describe("PiProvider", () => {
           "cliproxy-b/glm-5.3-flash",
           "inco/glm-5.3-flash:fast",
           "columbia-codex/gpt-6.1-sol",
-          "columbia-codex/gpt-6.1-sol:fast",
         ],
       );
       const paired = snapshot.models.find((model) => model.slug === "cliproxy/my-custom-model");
@@ -390,6 +389,12 @@ describe("PiProvider", () => {
         ["thinking", "fastMode"],
       );
       assert.deepEqual(paired?.aliases, ["cliproxy/my-custom-model:fast"]);
+      const tiered = snapshot.models.find((model) => model.slug === "columbia-codex/gpt-6.1-sol");
+      assert.deepEqual(
+        tiered?.capabilities?.optionDescriptors?.map((descriptor) => descriptor.id),
+        ["serviceTier"],
+      );
+      assert.deepEqual(tiered?.aliases, ["columbia-codex/gpt-6.1-sol:fast"]);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 

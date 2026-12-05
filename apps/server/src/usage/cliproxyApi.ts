@@ -9,6 +9,7 @@ import {
   type UsageLimitSourceConfig,
   type UsageLimitSourceUnmeteredProvider,
 } from "@t3tools/contracts";
+import type { HubCatalogModel } from "@t3tools/provider-core/server/ProviderHost";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
@@ -144,8 +145,26 @@ const HubProviders = Schema.Struct({
   ),
 });
 type HubManagementProvider = (typeof HubProviders.Type)["providers"][number];
-// GET /v8/management/models, the hub's exposed catalog in OpenAI list form.
-const HubModels = Schema.Struct({ data: Schema.Array(Schema.Struct({ id: Schema.String })) });
+// GET /v8/management/models, the hub's exposed catalog in OpenAI list form, with each model's
+// optional speed tiers in Pi's `serviceTiers` shape.
+const HubModels = Schema.Struct({
+  data: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      service_tiers: Schema.optional(
+        Schema.NullOr(
+          Schema.Array(
+            Schema.Struct({
+              id: Schema.String,
+              name: Schema.optional(Schema.String),
+              description: Schema.optional(Schema.String),
+            }),
+          ),
+        ),
+      ),
+    }),
+  ),
+});
 const OptionalNumber = Schema.optional(Schema.NullOr(Schema.Number));
 const HubUsageWindow = Schema.Struct({
   id: Schema.String,
@@ -971,10 +990,22 @@ export const makeCliproxyApi = Effect.gen(function* () {
 
   const readModels = Effect.fn("CliproxyApi.readModels")(function* (
     hub: CliproxyHub,
-  ): Effect.fn.Return<ReadonlyArray<string>, UsageLimitSourceError> {
+  ): Effect.fn.Return<ReadonlyArray<HubCatalogModel>, UsageLimitSourceError> {
     return yield* managementRequest(hub, "v8/management/models").pipe(
       Effect.flatMap(decodeHubModels),
-      Effect.map((response) => [...new Set(response.data.map((model) => model.id))]),
+      Effect.map((response) => {
+        const models = new Map<string, HubCatalogModel>();
+        for (const { id, service_tiers } of response.data) {
+          if (models.has(id)) continue;
+          const serviceTiers = (service_tiers ?? []).map(({ id, name, description }) => ({
+            id,
+            name: name ?? id,
+            ...(description === undefined ? {} : { description }),
+          }));
+          models.set(id, serviceTiers.length === 0 ? { id } : { id, serviceTiers });
+        }
+        return [...models.values()];
+      }),
       Effect.mapError((error) =>
         isUsageLimitSourceError(error)
           ? error

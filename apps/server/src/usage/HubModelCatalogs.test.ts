@@ -30,8 +30,9 @@ const hubConfig = (url: string, enabled = true, managementKey: SettingsSecretVal
 const sourceId = (id: string) => UsageLimitSourceId.make(id);
 type HubAnswer = { readonly models: ReadonlyArray<string> } | "failing";
 
-const modelsOnly = (catalogs: ReadonlyArray<{ readonly models: ReadonlyArray<string> }>) =>
-  catalogs.map((catalog) => catalog.models);
+const modelsOnly = (
+  catalogs: ReadonlyArray<{ readonly models: ReadonlyArray<{ readonly id: string }> }>,
+) => catalogs.map((catalog) => catalog.models.map((model) => model.id));
 
 const setup = (
   sources: Record<string, ReturnType<typeof hubConfig>>,
@@ -90,7 +91,7 @@ it.effect(
     const hub = setup({ hub: hubConfig(HUB) }, [[HUB, { models: ["cliproxyapi/first"] }]]);
     return Effect.gen(function* () {
       const catalogs = yield* makeHubModelCatalogs;
-      assert.deepEqual(yield* catalogs, [{ url: HUB, models: ["cliproxyapi/first"] }]);
+      assert.deepEqual(yield* catalogs, [{ url: HUB, models: [{ id: "cliproxyapi/first" }] }]);
       assert.equal(hub.reads.length, 1);
 
       yield* TestClock.adjust(Duration.seconds(59));
@@ -203,7 +204,9 @@ it.effect(
       });
       hub.answers.set(HUB, { models: ["cliproxyapi/from-working-key"] });
       const prevReads = hub.reads.length;
-      assert.deepEqual(yield* catalogs, [{ url: HUB, models: ["cliproxyapi/from-working-key"] }]);
+      assert.deepEqual(yield* catalogs, [
+        { url: HUB, models: [{ id: "cliproxyapi/from-working-key" }] },
+      ]);
       assert.equal(hub.reads.length - prevReads, 2);
     }).pipe(Effect.provide(hub.layer));
   },

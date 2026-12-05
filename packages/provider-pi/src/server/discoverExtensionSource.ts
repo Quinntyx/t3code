@@ -3,14 +3,16 @@
  * provider. The variables are the whole configuration: whatever T3 sets on this instance shows up
  * in Pi's model picker without touching the user's `models.json`.
  */
+import type { HubModelCatalog } from "@t3tools/provider-core/server/ProviderHost";
+
 export const PI_T3_DISCOVER_EXTENSION_FILENAME = "pi-t3-discover-extension.ts";
 
-/** JSON `[{ url, models }]`: each usage hub's catalog, read by T3 with the hub's management key. */
+/** JSON `HubModelCatalog[]`: each usage hub's catalog, read by T3 with the hub's management key. */
 const PI_T3_HUB_MODELS_ENV = "T3_HUB_MODELS";
 
 export function withHubModelsEnvironment(
   environment: NodeJS.ProcessEnv,
-  catalogs: ReadonlyArray<{ readonly url: string; readonly models: ReadonlyArray<string> }>,
+  catalogs: ReadonlyArray<HubModelCatalog>,
 ): NodeJS.ProcessEnv {
   const { [PI_T3_HUB_MODELS_ENV]: _stale, ...rest } = environment;
   return catalogs.length === 0
@@ -34,7 +36,30 @@ type HubModel = {
   readonly name?: string;
   readonly context_window?: number;
   readonly max_tokens?: number;
+  readonly service_tiers?: unknown;
 };
+
+type ServiceTier = { readonly id: string; readonly name: string; readonly description?: string };
+
+function serviceTiersOf(value: unknown): ServiceTier[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const tiers = value.flatMap((tier) =>
+    typeof tier?.id === "string" && tier.id.length > 0
+      ? [
+          {
+            id: tier.id,
+            name: typeof tier.name === "string" ? tier.name : tier.id,
+            ...(typeof tier.description === "string" ? { description: tier.description } : {}),
+          },
+        ]
+      : [],
+  );
+  return tiers.length > 0 ? tiers : undefined;
+}
+
+function withServiceTiers<T extends object>(model: T, tiers: ServiceTier[] | undefined) {
+  return tiers ? { ...model, serviceTiers: tiers } : model;
+}
 
 function hubs(): Array<[string, Hub]> {
   const found = new Map<string, Hub>();
@@ -73,18 +98,24 @@ async function listModels(baseUrl: string, api: string, apiKey: string, signal: 
 }
 
 function toPiModel(model: HubModel) {
-  return {
-    id: model.id,
-    name: model.name ?? model.id,
-    reasoning: false,
-    input: ["text", "image"] as const,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: model.context_window ?? DEFAULT_CONTEXT_WINDOW,
-    maxTokens: model.max_tokens ?? DEFAULT_MAX_TOKENS,
-  };
+  return withServiceTiers(
+    {
+      id: model.id,
+      name: model.name ?? model.id,
+      reasoning: false,
+      input: ["text", "image"] as const,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: model.context_window ?? DEFAULT_CONTEXT_WINDOW,
+      maxTokens: model.max_tokens ?? DEFAULT_MAX_TOKENS,
+    },
+    serviceTiersOf(model.service_tiers),
+  );
 }
 
-type HubCatalog = { readonly url: string; readonly models: ReadonlyArray<string> };
+type HubCatalog = {
+  readonly url: string;
+  readonly models: ReadonlyArray<{ readonly id: string; readonly serviceTiers?: unknown }>;
+};
 
 function hubCatalogs(): HubCatalog[] {
   try {
@@ -111,7 +142,9 @@ function originOf(url: string | undefined): string | undefined {
 type RegistryModel = ReturnType<ExtensionContext["modelRegistry"]["getAll"]>[number];
 
 // A provider in models.json whose base URL is on a hub's host gains the hub's other models. Each
-// added model copies the shape of one the user configured there; listing it keeps its own.
+// added model copies the shape of one the user configured there; listing it keeps its own. Hub
+// speed tiers reach every model that does not set its own \`serviceTiers\`, and never come from the
+// template, so one model's Fast tier cannot leak onto another.
 function addHubModels(pi: ExtensionAPI, models: ReadonlyArray<RegistryModel>) {
   const catalogs = new Map<string, HubCatalog>();
   for (const catalog of hubCatalogs()) {
@@ -127,20 +160,35 @@ function addHubModels(pi: ExtensionAPI, models: ReadonlyArray<RegistryModel>) {
     const catalog = existing
       .map((model) => catalogs.get(originOf(model.baseUrl) ?? ""))
       .find((entry) => entry !== undefined);
-    const template = existing[0];
-    if (!catalog || !template) continue;
+    if (!catalog || !existing[0]) continue;
+    const { serviceTiers: _templateTiers, ...template } = existing[0];
+    const tiersById = new Map(
+      catalog.models.map((model) => [model.id, serviceTiersOf(model.serviceTiers)]),
+    );
+    let tiered = false;
+    const kept = existing.map((model) => {
+      const tiers = tiersById.get(model.id);
+      if (!tiers || model.serviceTiers !== undefined) return model;
+      tiered = true;
+      return withServiceTiers(model, tiers);
+    });
     const known = new Set(existing.map((model) => model.id));
-    const added = catalog.models.filter((id) => !known.has(id));
-    if (added.length === 0) continue;
+    const added = catalog.models.filter((model) => !known.has(model.id));
+    if (!tiered && added.length === 0) continue;
     pi.registerProvider(provider, {
       models: [
-        ...existing,
-        ...added.map((id) => ({
-          ...template,
-          id,
-          name: id,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        })),
+        ...kept,
+        ...added.map((model) =>
+          withServiceTiers(
+            {
+              ...template,
+              id: model.id,
+              name: model.id,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            },
+            tiersById.get(model.id),
+          ),
+        ),
       ],
     });
   }
