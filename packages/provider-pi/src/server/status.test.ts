@@ -354,22 +354,26 @@ describe("PiProvider", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("folds a hub's :fast sibling into its base model only within that hub", () =>
+  it.effect("folds a :fast sibling into its base only when no route is lost", () =>
     Effect.gen(function* () {
-      const spawner = yield* piDiscoverySpawner({
-        models: [
-          { provider: "cliproxy", id: "my-custom-model", reasoning: true },
-          { provider: "cliproxy", id: "my-custom-model:fast", reasoning: true },
-          { provider: "cliproxy-b", id: "glm-5.3-flash" },
-          { provider: "inco", id: "glm-5.3-flash:fast" },
-          {
-            provider: "columbia-codex",
-            id: "gpt-6.1-sol",
-            serviceTiers: [{ id: "priority", name: "Fast" }],
-          },
-          { provider: "columbia-codex", id: "gpt-6.1-sol:fast" },
-        ],
-      });
+      const fastTier = [{ id: "priority", name: "Fast" }];
+      const inventory = [
+        { provider: "cliproxy", id: "my-custom-model", reasoning: true },
+        { provider: "cliproxy", id: "my-custom-model:fast", reasoning: true },
+        { provider: "cliproxy-b", id: "glm-5.3-flash" },
+        { provider: "inco", id: "glm-5.3-flash:fast" },
+        { provider: "columbia-codex", id: "gpt-6.1-sol", serviceTiers: fastTier },
+        { provider: "columbia-codex", id: "gpt-6.1-sol:fast" },
+        { provider: "flex-hub", id: "gpt-6.1-sol", serviceTiers: [{ id: "flex", name: "Flex" }] },
+        { provider: "flex-hub", id: "gpt-6.1-sol:fast" },
+        { provider: "hub", id: "gpt-6.2-sol", serviceTiers: fastTier },
+        { provider: "hub", id: "gpt-6.2-sol:fast" },
+      ];
+      // The hub adds gpt-6.2-sol only through an extension, so text generation cannot run it.
+      const spawner = yield* piDiscoverySpawner(
+        { models: inventory },
+        { models: inventory.filter((model) => model.id !== "gpt-6.2-sol") },
+      );
       const snapshot = yield* checkPiProviderStatus(settings).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       );
@@ -381,6 +385,10 @@ describe("PiProvider", () => {
           "cliproxy-b/glm-5.3-flash",
           "inco/glm-5.3-flash:fast",
           "columbia-codex/gpt-6.1-sol",
+          "flex-hub/gpt-6.1-sol",
+          "flex-hub/gpt-6.1-sol:fast",
+          "hub/gpt-6.2-sol",
+          "hub/gpt-6.2-sol:fast",
         ],
       );
       const paired = snapshot.models.find((model) => model.slug === "cliproxy/my-custom-model");
@@ -394,7 +402,8 @@ describe("PiProvider", () => {
         tiered?.capabilities?.optionDescriptors?.map((descriptor) => descriptor.id),
         ["serviceTier"],
       );
-      assert.deepEqual(tiered?.aliases, ["columbia-codex/gpt-6.1-sol:fast"]);
+      // No alias: a selection saved on the hidden sibling keeps running the sibling.
+      assert.equal(tiered?.aliases, undefined);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 

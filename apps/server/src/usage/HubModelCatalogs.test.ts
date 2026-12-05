@@ -28,7 +28,7 @@ const hubConfig = (url: string, enabled = true, managementKey: SettingsSecretVal
 });
 
 const sourceId = (id: string) => UsageLimitSourceId.make(id);
-type HubAnswer = { readonly models: ReadonlyArray<string> } | "failing";
+type HubAnswer = { readonly models: ReadonlyArray<string | Record<string, unknown>> } | "failing";
 
 const modelsOnly = (
   catalogs: ReadonlyArray<{ readonly models: ReadonlyArray<{ readonly id: string }> }>,
@@ -55,7 +55,11 @@ const setup = (
         ? HttpClientResponse.fromWeb(request, Response.json({}, { status: 503 }))
         : HttpClientResponse.fromWeb(
             request,
-            Response.json({ data: answer.models.map((id) => ({ id })) }),
+            Response.json({
+              data: answer.models.map((model) =>
+                typeof model === "string" ? { id: model } : model,
+              ),
+            }),
           );
     }),
   );
@@ -202,10 +206,22 @@ it.effect(
           [sourceId("working")]: hubConfig(HUB, true, "good-key"),
         },
       });
-      hub.answers.set(HUB, { models: ["cliproxyapi/from-working-key"] });
+      hub.answers.set(HUB, {
+        models: [
+          { id: "cliproxyapi/from-working-key", service_tiers: [{ id: "priority", name: "Fast" }] },
+        ],
+      });
       const prevReads = hub.reads.length;
       assert.deepEqual(yield* catalogs, [
-        { url: HUB, models: [{ id: "cliproxyapi/from-working-key" }] },
+        {
+          url: HUB,
+          models: [
+            {
+              id: "cliproxyapi/from-working-key",
+              serviceTiers: [{ id: "priority", name: "Fast" }],
+            },
+          ],
+        },
       ]);
       assert.equal(hub.reads.length - prevReads, 2);
     }).pipe(Effect.provide(hub.layer));

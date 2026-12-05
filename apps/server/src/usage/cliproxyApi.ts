@@ -9,7 +9,7 @@ import {
   type UsageLimitSourceConfig,
   type UsageLimitSourceUnmeteredProvider,
 } from "@t3tools/contracts";
-import type { HubCatalogModel } from "@t3tools/provider-core/server/ProviderHost";
+import type { HubCatalogModel, HubServiceTier } from "@t3tools/provider-core/server/ProviderHost";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
@@ -17,6 +17,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
 
@@ -140,26 +141,34 @@ const HubProviders = Schema.Struct({
   ),
 });
 type HubManagementProvider = (typeof HubProviders.Type)["providers"][number];
-// GET /v8/management/models, the hub's exposed catalog in OpenAI list form, with each model's
-// optional speed tiers in Pi's `serviceTiers` shape.
+// GET /v8/management/models, the hub's exposed catalog in OpenAI list form. Speed tiers are read
+// leniently by `hubServiceTiers` so one malformed tier never discards the whole catalog.
 const HubModels = Schema.Struct({
   data: Schema.Array(
-    Schema.Struct({
-      id: Schema.String,
-      service_tiers: Schema.optional(
-        Schema.NullOr(
-          Schema.Array(
-            Schema.Struct({
-              id: Schema.String,
-              name: Schema.optional(Schema.String),
-              description: Schema.optional(Schema.String),
-            }),
-          ),
-        ),
-      ),
-    }),
+    Schema.Struct({ id: Schema.String, service_tiers: Schema.optional(Schema.Unknown) }),
   ),
 });
+
+const nonEmptyString = (value: unknown) =>
+  typeof value === "string" && value.trim() !== "" ? value : undefined;
+
+const hubServiceTiers = (value: unknown): ReadonlyArray<HubServiceTier> => {
+  if (!Array.isArray(value)) return [];
+  const tiers = new Map<string, HubServiceTier>();
+  for (const tier of value) {
+    if (!Predicate.isObject(tier)) continue;
+    const id = nonEmptyString(tier["id"]);
+    if (id === undefined || tiers.has(id)) continue;
+    const description = nonEmptyString(tier["description"]);
+    tiers.set(id, {
+      id,
+      name: nonEmptyString(tier["name"]) ?? id,
+      ...(description === undefined ? {} : { description }),
+    });
+  }
+  return [...tiers.values()];
+};
+
 const OptionalNumber = Schema.optional(Schema.NullOr(Schema.Number));
 const HubUsageWindow = Schema.Struct({
   id: Schema.String,
@@ -989,11 +998,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
         const models = new Map<string, HubCatalogModel>();
         for (const { id, service_tiers } of response.data) {
           if (models.has(id)) continue;
-          const serviceTiers = (service_tiers ?? []).map(({ id, name, description }) => ({
-            id,
-            name: name ?? id,
-            ...(description === undefined ? {} : { description }),
-          }));
+          const serviceTiers = hubServiceTiers(service_tiers);
           models.set(id, serviceTiers.length === 0 ? { id } : { id, serviceTiers });
         }
         return [...models.values()];
