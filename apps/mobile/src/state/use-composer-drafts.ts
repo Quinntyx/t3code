@@ -1464,6 +1464,8 @@ export function appendComposerDraftAttachments(
     readonly appendReference?: boolean;
     readonly insertion?: ComposerDraftInsertion;
     readonly maxAttachments?: number;
+    /** Leaves the draft unchanged unless every attachment is accepted. */
+    readonly allOrNothing?: boolean;
   },
 ): number {
   if (incoming.length === 0) {
@@ -1501,7 +1503,7 @@ export function appendComposerDraftAttachments(
         : attachments.length;
     const accepted = attachments.slice(0, Math.min(remaining, contextCapacity));
     rejected = attachments.slice(accepted.length);
-    if (accepted.length === 0) {
+    if (accepted.length === 0 || (options?.allOrNothing && rejected.length > 0)) {
       return current;
     }
     let draft = { ...existing, attachments: [...existing.attachments, ...accepted] };
