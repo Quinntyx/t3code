@@ -155,7 +155,7 @@ const HubModels = Schema.Struct({
 });
 
 const nonEmptyString = (value: unknown) =>
-  typeof value === "string" && value.trim() !== "" ? value : undefined;
+  typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
 
 const hubServiceTiers = (value: unknown): ReadonlyArray<HubServiceTier> => {
   if (!Array.isArray(value)) return [];

@@ -19,8 +19,9 @@ async function startSession(
   env: NodeJS.ProcessEnv,
   models: ReadonlyArray<RegistryModel>,
   options: {
-    readonly nativeProviders?: ReadonlyArray<string>;
+    readonly registeredProviders?: ReadonlyArray<string>;
     readonly otherModels?: ReadonlyArray<RegistryModel>;
+    readonly refusedProviders?: ReadonlyArray<string>;
   } = {},
 ) {
   const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
@@ -37,8 +38,10 @@ async function startSession(
     pi: {
       on: (name: string, handler: (event: unknown, ctx: unknown) => void) =>
         handlers.set(name, handler),
-      registerProvider: (name: string, config: { models: ReadonlyArray<RegistryModel> }) =>
-        registered.push({ name, config }),
+      registerProvider: (name: string, config: { models: ReadonlyArray<RegistryModel> }) => {
+        if (options.refusedProviders?.includes(name)) throw new Error("invalid provider");
+        registered.push({ name, config });
+      },
     },
   });
   handlers.get("session_start")?.(
@@ -46,8 +49,7 @@ async function startSession(
     {
       modelRegistry: {
         getAll: () => models,
-        getRegisteredNativeProvider: (name: string) =>
-          options.nativeProviders?.includes(name) ? { id: name } : undefined,
+        getRegisteredProviderIds: () => options.registeredProviders ?? [],
         getProvider: (name: string) => ({
           getAllModels: () =>
             [...models, ...(options.otherModels ?? [])].filter((model) => model.provider === name),
@@ -150,11 +152,16 @@ describe("Pi hub model catalogs", () => {
       clone(template, "z-ai/glm-5.3-flash"),
     ]);
 
-    const tiersOnly = hubEnv([
-      { url: "http://hub.test:8317", models: [{ id: "gpt-6.1-sol", serviceTiers: priority }] },
-    ]);
+    // A tier alone re-registers the provider; non-chat models survive and are never cloned.
     const image = { ...sol, id: "gpt-image-3", type: "image" };
-    assert.deepEqual(await startSession(tiersOnly, [sol], { otherModels: [image] }), [
+    const virtual = { provider: "cliproxyapi", id: "auto", api: "pi-virtual" };
+    const withImageId = hubEnv([
+      {
+        url: "http://hub.test:8317",
+        models: [{ id: "gpt-6.1-sol", serviceTiers: priority }, { id: "gpt-image-3" }],
+      },
+    ]);
+    assert.deepEqual(await startSession(withImageId, [sol, virtual], { otherModels: [image] }), [
       { name: "cliproxyapi", config: { models: [{ ...sol, serviceTiers: priority }, image] } },
     ]);
   });
@@ -187,10 +194,29 @@ describe("Pi hub model catalogs", () => {
     ]);
   });
 
-  it("never re-registers a provider another extension registered natively", async () => {
+  it("leaves extension-registered providers alone and survives a refused registration", async () => {
     const env = hubEnv([
       { url: "http://hub.test:8317", models: [{ id: "gpt-6.1-sol", serviceTiers: priority }] },
     ]);
-    assert.deepEqual(await startSession(env, [sol], { nativeProviders: ["cliproxyapi"] }), []);
+    const second = { ...sol, provider: "cliproxyapi-2" };
+    assert.deepEqual(
+      await startSession(env, [sol, second], { registeredProviders: ["cliproxyapi"] }),
+      [{ name: "cliproxyapi-2", config: { models: [{ ...second, serviceTiers: priority }] } }],
+    );
+    assert.deepEqual(
+      await startSession(env, [sol, second], { refusedProviders: ["cliproxyapi"] }),
+      [{ name: "cliproxyapi-2", config: { models: [{ ...second, serviceTiers: priority }] } }],
+    );
+  });
+
+  it("leaves out a catalog too large for one environment variable", () => {
+    const models = Array.from({ length: 2000 }, (_, index) => ({
+      id: `model-${index}`,
+      serviceTiers: [{ id: "priority", name: "Fast", description: "Priority processing" }],
+    }));
+    assert.deepEqual(
+      withHubModelsEnvironment({ KEEP: "1" }, [{ url: "http://hub.test", models }]),
+      { KEEP: "1" },
+    );
   });
 });
