@@ -92,7 +92,11 @@ export function CapabilitiesSettingsPanel() {
   const install = useAtomCommand(serverEnvironment.installMcpServer, { reportFailure: true });
   const removeServer = useAtomCommand(serverEnvironment.removeMcpServer, { reportFailure: true });
   const remove = (id: string, environmentIds: ReadonlyArray<EnvironmentId>) => {
-    for (const environmentId of environmentIds) void removeServer({ environmentId, input: { id } });
+    for (const environmentId of environmentIds) {
+      // An environment this connection may only read keeps its copy.
+      if (!readEnvironmentScope(environmentId, AuthSettingsWriteScope)) continue;
+      void removeServer({ environmentId, input: { id } });
+    }
   };
   const writable = targets.filter((target) =>
     readEnvironmentScope(target.environmentId, AuthSettingsWriteScope),

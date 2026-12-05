@@ -143,6 +143,8 @@ const make = Effect.gen(function* () {
   // Several may wait at once, one per browser that started a sign-in; the callback's state says which.
   const pending = new Map<string, ReadonlyArray<PendingSignIn>>();
   const challenges = new Map<string, Challenge>();
+  // Counts sign-outs per id, so a sign-in still discovering when one lands is not kept.
+  const signOuts = new Map<string, number>();
   // Whether each id holds tokens, kept as this service writes them: every state snapshot asks.
   const holding = new Map<string, boolean>();
   const locks = new Map<string, Semaphore.Semaphore>();
@@ -250,6 +252,7 @@ const make = Effect.gen(function* () {
   });
 
   const start = Effect.fn("McpRemoteAuth.start")(function* (id: string, resource: string) {
+    const signedOutBefore = signOuts.get(id) ?? 0;
     const previous = yield* read(id);
     // Hints from another endpoint, as before an update moved it, describe that endpoint only.
     const known = challenges.get(id);
@@ -320,9 +323,14 @@ const make = Effect.gen(function* () {
     }
     const { authorizationUrl, ...kept } = flow;
     yield* locked(id)(
-      Effect.sync(() =>
-        pending.set(id, [...(pending.get(id) ?? []).filter((open) => open.expiresAt >= now), kept]),
-      ),
+      Effect.gen(function* () {
+        if ((signOuts.get(id) ?? 0) !== signedOutBefore) {
+          return yield* signInError(
+            "The server was signed out meanwhile. Start the sign-in again.",
+          );
+        }
+        pending.set(id, [...(pending.get(id) ?? []).filter((open) => open.expiresAt >= now), kept]);
+      }),
     );
     return authorizationUrl.toString();
   });
@@ -386,6 +394,7 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         pending.delete(id);
         challenges.delete(id);
+        signOuts.set(id, (signOuts.get(id) ?? 0) + 1);
         yield* secrets
           .remove(registeredMcpOAuthSecretName(id))
           .pipe(Effect.mapError(() => signInError("The stored sign-in could not be deleted.")));

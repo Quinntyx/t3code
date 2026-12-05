@@ -796,22 +796,40 @@ export const sameMcpListing = (origin: McpCatalogRef | undefined, ref: McpCatalo
   return false;
 };
 
-const versionParts = (version: string) =>
-  /^v?(\d+(?:\.\d+)*)(?:$|[-+])/u.exec(version.trim())?.[1]?.split(".").map(Number);
+/** A version as semver reads it, with an optional `v`; undefined for anything else. */
+const parseVersion = (version: string) => {
+  const match = /^v?(\d+(?:\.\d+)*)(?:-([0-9a-z.-]+))?(?:\+[0-9a-z.-]+)?$/iu.exec(version.trim());
+  if (match === null) return undefined;
+  return { core: match[1]!.split(".").map(Number), pre: match[2]?.split(".") ?? [] };
+};
+
+/** Semver precedence between two prerelease identifier lists; no list ranks above any list. */
+const comparePrerelease = (left: ReadonlyArray<string>, right: ReadonlyArray<string>) => {
+  if (left.length === 0 || right.length === 0) return right.length - left.length;
+  for (let index = 0; index < Math.min(left.length, right.length); index += 1) {
+    const [a, b] = [left[index]!, right[index]!];
+    if (a === b) continue;
+    const [numericA, numericB] = [/^\d+$/u.test(a), /^\d+$/u.test(b)];
+    if (numericA && numericB) return Number(a) - Number(b);
+    if (numericA !== numericB) return numericA ? -1 : 1;
+    return a < b ? -1 : 1;
+  }
+  return left.length - right.length;
+};
 
 /**
- * Whether `candidate` is a later version than `installed`. Dotted numbers, with an optional `v`,
- * compare as numbers; anything else counts as later only when it differs.
+ * Whether `candidate` is a later version than `installed`, by semver precedence. Versions semver
+ * cannot read count as later only when they differ.
  */
 export const isNewerMcpVersion = (candidate: string, installed: string): boolean => {
-  const next = versionParts(candidate);
-  const current = versionParts(installed);
-  if (next === undefined || current === undefined) return candidate !== installed;
-  for (let index = 0; index < Math.max(next.length, current.length); index += 1) {
-    const difference = (next[index] ?? 0) - (current[index] ?? 0);
+  const next = parseVersion(candidate);
+  const current = parseVersion(installed);
+  if (next === undefined || current === undefined) return candidate.trim() !== installed.trim();
+  for (let index = 0; index < Math.max(next.core.length, current.core.length); index += 1) {
+    const difference = (next.core[index] ?? 0) - (current.core[index] ?? 0);
     if (difference !== 0) return difference > 0;
   }
-  return false;
+  return comparePrerelease(next.pre, current.pre) > 0;
 };
 
 /**
@@ -914,9 +932,9 @@ const configuredValues = (
   const text = new Map<string, string>();
   const lists = new Map<string, ReadonlyArray<string>>();
   for (const field of fields) {
-    // A switch left unset shows off, so it launches as off rather than as an empty value.
-    const value =
-      config[field.key] ?? field.default ?? (field.type === "boolean" ? false : undefined);
+    // Emptied text is unset, so the default applies again; a switch left unset launches as off.
+    const configured = config[field.key] === "" ? undefined : config[field.key];
+    const value = configured ?? field.default ?? (field.type === "boolean" ? false : undefined);
     if (Array.isArray(value)) lists.set(field.key, value);
     text.set(
       field.key,

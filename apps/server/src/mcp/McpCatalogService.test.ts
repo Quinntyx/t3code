@@ -6,6 +6,7 @@ import {
 } from "@t3tools/contracts";
 import type { SourceControlMcpDiscovery } from "@t3tools/source-control-core/server/driver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { listMcpVariants } from "@t3tools/shared/mcpRegistration";
 import * as Effect from "effect/Effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
@@ -75,7 +76,8 @@ const notesNext = {
 const bundled = {
   name: "io.acme/native",
   version: "1.0.0",
-  packages: ["linux-x64", "darwin-arm64"].map((platform) => ({
+  // Build tools also write `win` and `mac`, which must not match inside `darwin`.
+  packages: ["linux-x64", "darwin-arm64", "win-x64", "mac-x64"].map((platform) => ({
     registryType: "mcpb",
     identifier: `https://downloads.acme.dev/native-${platform}.mcpb`,
     transport: { type: "stdio" },
@@ -161,6 +163,9 @@ const layerCatalog = (
   );
 
 const ref = { kind: "registry", registry: "official", name: notes.name, version: "1.2.0" } as const;
+/** The variants of `notes` the dialog would send, by their keys. */
+const NPM = "package npm @acme/notes";
+const REMOTE = listMcpVariants(notes).find((variant) => variant.kind === "remote")!.key;
 
 describe("McpCatalogService", () => {
   it.effect("lists registry servers as views and the registry's next page", () =>
@@ -192,7 +197,7 @@ describe("McpCatalogService", () => {
       const result = yield* catalog.install({
         id: "notes-a1b2c3",
         toolName: "notes",
-        source: { kind: "listing", ref, variant: { kind: "package", index: 1 } },
+        source: { kind: "listing", ref, variant: NPM },
         // A number field given text, and a key the server never declared, are both dropped.
         config: { NOTES_LIMIT: "ten", UNDECLARED: "x" },
       });
@@ -213,7 +218,7 @@ describe("McpCatalogService", () => {
       const retried = yield* catalog.install({
         id: "notes-a1b2c3",
         toolName: "notes",
-        source: { kind: "listing", ref, variant: { kind: "package", index: 1 } },
+        source: { kind: "listing", ref, variant: NPM },
         config: {},
       });
       expect(retried).toEqual(result);
@@ -240,7 +245,7 @@ describe("McpCatalogService", () => {
       yield* catalog.install({
         id: "notes-a1b2c3",
         toolName: "team_notes",
-        source: { kind: "listing", ref, variant: { kind: "package", index: 1 } },
+        source: { kind: "listing", ref, variant: NPM },
         config: { NOTES_TOKEN: "mine", NOTES_REGION: "eu", NOTES_LIMIT: 5 },
       });
       const installed = yield* saved("notes-a1b2c3");
@@ -262,7 +267,7 @@ describe("McpCatalogService", () => {
       yield* catalog.install({
         id: "notes-remote",
         toolName: "notes_remote",
-        source: { kind: "listing", ref, variant: { kind: "remote", index: 0 } },
+        source: { kind: "listing", ref, variant: REMOTE },
         config: { "X-Api-Key": "key" },
       });
       const moved = yield* Effect.flip(catalog.update({ id: "notes-remote", ref: next }));
@@ -326,7 +331,7 @@ describe("McpCatalogService", () => {
       const listing = {
         kind: "listing",
         ref: { kind: "registry", registry: "official", name: bundled.name, version: "1.0.0" },
-        variant: { kind: "bundle", index: 0 },
+        variant: "bundle",
       } as const;
       yield* catalog.install({ id: "native-a", toolName: "native_a", source: listing, config: {} });
       yield* catalog.install({ id: "native-b", toolName: "native_b", source: listing, config: {} });
@@ -350,7 +355,8 @@ describe("McpCatalogService", () => {
   it.effect.each([
     { platform: "linux", arch: "x64", downloads: "native-linux-x64.mcpb" },
     { platform: "darwin", arch: "arm64", downloads: "native-darwin-arm64.mcpb" },
-    { platform: "win32", arch: "x64", downloads: undefined },
+    { platform: "win32", arch: "x64", downloads: "native-win-x64.mcpb" },
+    { platform: "darwin", arch: "x64", downloads: "native-mac-x64.mcpb" },
     // The linux bundle is for x64, so an arm64 machine gets none rather than the wrong binary.
     { platform: "linux", arch: "arm64", downloads: undefined },
   ] as const)(
@@ -364,7 +370,7 @@ describe("McpCatalogService", () => {
           source: {
             kind: "listing",
             ref: { kind: "registry", registry: "official", name: bundled.name, version: "1.0.0" },
-            variant: { kind: "bundle", index: 0 },
+            variant: "bundle",
           },
           config: {},
         });
@@ -386,7 +392,7 @@ describe("McpCatalogService", () => {
             source: {
               kind: "listing",
               ref: { kind: "registry", registry: "official", name: bundled.name, version: "1.0.0" },
-              variant: { kind: "bundle", index: 0 },
+              variant: "bundle",
             },
             config: {},
           }),

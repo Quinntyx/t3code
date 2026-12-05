@@ -443,6 +443,18 @@ describe("resolveMcpConnection", () => {
       expected: { command: "npx", args: ["-y", "@acme/notes-mcp@1.4.2"], env: {} },
     },
     {
+      label: "an emptied optional value with its default",
+      document: serverJson([
+        stdioPackage({ environmentVariables: [{ name: "LOG_LEVEL", default: "info" }] }),
+      ]),
+      config: { LOG_LEVEL: "" },
+      expected: {
+        command: "npx",
+        args: ["-y", "@acme/notes-mcp@1.4.2"],
+        env: { LOG_LEVEL: "info" },
+      },
+    },
+    {
       label: "a PyPI package whose version is the latest tag, unpinned",
       document: serverJson([
         stdioPackage({ registryType: "pypi", identifier: "acme-notes", version: "latest" }),
@@ -753,6 +765,27 @@ describe("mcpUpdateVersion", () => {
     // A registry that withdraws a release lists an older one as latest; that is not an update.
     { label: "an older version", metadata, variants: [npm], version: "0.9.0", update: undefined },
     { label: "a two-digit minor", metadata, variants: [npm], version: "1.10.0", update: "1.10.0" },
+    {
+      label: "a release over its own release candidate",
+      metadata: { ...metadata, version: "1.1.0-rc.1" },
+      variants: [npm],
+      version: "1.1.0",
+      update: "1.1.0",
+    },
+    {
+      label: "a later beta",
+      metadata: { ...metadata, version: "1.1.0-beta.2" },
+      variants: [npm],
+      version: "1.1.0-beta.10",
+      update: "1.1.0-beta.10",
+    },
+    {
+      label: "a release candidate of the installed release",
+      metadata,
+      variants: [npm],
+      version: "1.0.0-rc.1",
+      update: undefined,
+    },
     {
       label: "a version without the package it runs",
       metadata,

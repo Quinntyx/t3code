@@ -6,7 +6,9 @@ import { expect, it } from "@effect/vitest";
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import { FetchHttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -17,6 +19,9 @@ import * as McpRemoteAuth from "./McpRemoteAuth.ts";
 import { connectRemote } from "./RemoteMcpConnection.ts";
 
 const CALLBACK = "http://127.0.0.1:33418/callback";
+
+/** While set, the resource metadata answers only once `release` resolves; `reached` says it waits. */
+let metadataHold: { readonly reached: () => void; readonly release: Promise<void> } | undefined;
 
 /** Client registrations the fixture accepted, across every test. */
 let registrations = 0;
@@ -47,10 +52,12 @@ const fixture = () =>
           const server = NodeHttp.createServer((req, res) => {
             const url = new URL(req.url ?? "/", origin);
             if (url.pathname === "/metadata-named-only-by-the-challenge") {
-              return json(res, {
-                resource: `${origin}/mcp`,
-                authorization_servers: [`${origin}/as`],
-              });
+              const hold = metadataHold;
+              hold?.reached();
+              void (hold?.release ?? Promise.resolve()).then(() =>
+                json(res, { resource: `${origin}/mcp`, authorization_servers: [`${origin}/as`] }),
+              );
+              return;
             }
             if (url.pathname === "/.well-known/oauth-authorization-server/as") {
               return json(res, {
@@ -291,4 +298,28 @@ it.live("asks a connection it cannot renew to sign in, registering no client", (
     expect((yield* Effect.flip(listTools(url, auth))).needsSignIn).toBe(true);
     expect(registrations).toBe(before);
   }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.live("voids a sign-in whose start was still discovering at sign-out", () =>
+  Effect.gen(function* () {
+    const { origin } = yield* startFixture;
+    const url = `${origin}/mcp`;
+    const auth = yield* McpRemoteAuth.McpRemoteAuth;
+    yield* Effect.flip(listTools(url, auth));
+    const reached = yield* Deferred.make<void>();
+    let release = () => {};
+    metadataHold = {
+      reached: () => Deferred.doneUnsafe(reached, Effect.void),
+      release: new Promise<void>((done) => (release = done)),
+    };
+    const starting = yield* auth.start("notes", url).pipe(Effect.flip, Effect.forkScoped);
+    yield* Deferred.await(reached);
+    yield* auth.forget("notes");
+    release();
+    expect((yield* Fiber.join(starting)).message).toContain("signed out meanwhile");
+  }).pipe(
+    Effect.scoped,
+    Effect.ensuring(Effect.sync(() => void (metadataHold = undefined))),
+    Effect.provide(layer),
+  ),
 );

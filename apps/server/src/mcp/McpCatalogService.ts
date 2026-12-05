@@ -117,11 +117,11 @@ const registryItem = (
 
 const asArray = (value: unknown): ReadonlyArray<unknown> => (Array.isArray(value) ? value : []);
 
-// Release assets name platforms the way their build tools do, not as Node reports them. No short
-// aliases: `win` is inside `darwin`.
+// Release assets name platforms the way their build tools do, not as Node reports them. Aliases
+// match whole words, so `win` is not found inside `darwin`.
 const PLATFORM_NAMES: Readonly<Record<string, ReadonlyArray<string>>> = {
-  darwin: ["darwin", "macos", "osx"],
-  win32: ["win32", "windows"],
+  darwin: ["darwin", "macos", "osx", "mac"],
+  win32: ["win32", "windows", "win"],
   linux: ["linux"],
 };
 const ARCH_NAMES: Readonly<Record<string, ReadonlyArray<string>>> = {
@@ -132,7 +132,9 @@ const ARCH_NAMES: Readonly<Record<string, ReadonlyArray<string>>> = {
 /** The platforms or architectures `name` names, by the aliases in `table`. */
 const tagsOf = (name: string, table: Readonly<Record<string, ReadonlyArray<string>>>) =>
   Object.keys(table).filter((key) =>
-    (table[key] ?? []).some((alias) => name.toLowerCase().includes(alias)),
+    (table[key] ?? []).some((alias) =>
+      new RegExp(`(^|[^a-z0-9])${alias}($|[^a-z0-9])`, "u").test(name.toLowerCase()),
+    ),
   );
 
 /**
@@ -161,19 +163,30 @@ const versionOf = (ref: McpCatalogRef, document: unknown) =>
   ref.kind === "registry"
     ? ref.version
     : ref.artifact.kind === "release-asset"
-      ? ref.artifact.tag
+      ? // Bitbucket's Downloads are files, not releases, so they carry no version to update by.
+        ref.provider === "bitbucket"
+        ? undefined
+        : ref.artifact.tag
       : asString(asRecord(document)?.version)?.trim() || undefined;
 
+const variantGone = (key: string | undefined) =>
+  failure(
+    "unsupported",
+    key === undefined
+      ? "This listing does not say which package or remote to run."
+      : "This version no longer offers the package or remote the server runs.",
+  );
+
 /**
- * The variant of a new version that is the one an install runs, found by what it is rather than
- * where the version lists it, so an update never switches packages or endpoints.
+ * The variant a listing names by `key`, found by what it runs rather than where the listing puts
+ * it, so every environment and every version picks the same package or endpoint.
  */
 const keyedVariant = (key: string | undefined, document: unknown) => {
   const found = listMcpVariants(document).find(
     (variant) => variant.unsupported === undefined && variant.key === key,
   );
   return found === undefined
-    ? failure("unsupported", "This version no longer offers the package or remote the server runs.")
+    ? variantGone(key)
     : ({ kind: found.kind, index: found.index } satisfies McpVariantRef);
 };
 
@@ -363,10 +376,13 @@ const make = Effect.gen(function* () {
     },
     {
       capacity: 128,
-      // A page that could not read some host, as before signing in to it, is asked again at once,
-      // so signing in shows its repositories.
+      // A page that could not read some host, as before signing in to it, or that found nothing,
+      // as before linking a forge or pushing the repository, is asked again at once.
       timeToLive: Exit.match({
-        onSuccess: (page) => (page.unavailable.length > 0 ? Duration.zero : Duration.minutes(2)),
+        onSuccess: (page) =>
+          page.unavailable.length > 0 || page.repositories.length === 0
+            ? Duration.zero
+            : Duration.minutes(2),
         onFailure: () => Duration.zero,
       }),
     },
@@ -484,12 +500,15 @@ const make = Effect.gen(function* () {
         `${REGISTRIES[ref.registry]}/${encodeURIComponent(ref.name)}/versions/${encodeURIComponent(ref.version)}`,
       );
       return yield* fromServerJson(serverOf(yield* fetchJson(url, "The registry")), (bundle) =>
-        downloadMcpArtifact({
-          httpClient: http,
-          url: bundle,
-          maxBytes: McpBundleInstaller.MAX_MCPB_BYTES,
-          label: bundle.host,
-        }),
+        // A listing names any address; it gets no request to this machine or its network.
+        bundle.protocol === "https:"
+          ? downloadMcpArtifact({
+              httpClient: http,
+              url: bundle,
+              maxBytes: McpBundleInstaller.MAX_MCPB_BYTES,
+              label: bundle.host,
+            })
+          : Effect.fail(failure("unsupported", "The bundle's address is not HTTPS.")),
       );
     }
     const discovery = discoveryFor(ref.provider);
@@ -537,6 +556,7 @@ const make = Effect.gen(function* () {
   const save = (
     change: (
       current: ReadonlyArray<RegisteredMcpServerEntry>,
+      plain: ReadonlyArray<RegisteredMcpServerEntry>,
     ) => Effect.Effect<ReadonlyArray<RegisteredMcpServerEntry>, McpCatalogError>,
   ) =>
     settings.updateRegisteredMcpServers(change).pipe(
@@ -692,12 +712,16 @@ const make = Effect.gen(function* () {
     const existing = (yield* registered).find((entry) => entry.id === input.id);
     if (existing !== undefined && sameInstall(existing)) return resultOf(existing);
     const { source } = input;
+    const wanted = source.kind === "listing" ? source.variant : undefined;
     const resolved =
       source.kind === "listing"
-        ? yield* resolve(source.ref, () => source.variant)
+        ? yield* resolve(source.ref, (document) =>
+            wanted === undefined ? undefined : keyedVariant(wanted, document),
+          )
         : yield* pasted(source.document, source.bundleDir);
     const { result } = yield* withPrepared(ref, resolved, (prepared) =>
       Effect.gen(function* () {
+        if (wanted !== undefined && prepared.variant !== wanted) return yield* variantGone(wanted);
         const config: Record<string, McpConfigValue> = Object.fromEntries(
           prepared.fields.flatMap((field) => {
             const value = input.config[field.key];
@@ -755,6 +779,8 @@ const make = Effect.gen(function* () {
     const resolved = yield* resolve(input.ref, (document) => keyedVariant(runs, document));
     const { result } = yield* withPrepared(input.ref, resolved, (prepared) =>
       Effect.gen(function* () {
+        // A release or source archive resolves to a bundle whatever the install ran.
+        if (prepared.variant !== runs) return yield* variantGone(runs);
         const installed = current.metadata?.version;
         if (
           installed !== undefined &&
@@ -766,11 +792,8 @@ const make = Effect.gen(function* () {
             "That listing is not newer than the installed version.",
           );
         }
-        // Only this service replaces a source, and only under the lock this runs in.
-        const latest = (yield* registered).find((entry) => entry.id === input.id);
-        if (latest === undefined) return yield* notInstalled;
         let replaced: RegisteredMcpServerEntry | undefined;
-        const saved = yield* save((entries) => {
+        const saved = yield* save((entries, plain) => {
           const stored = entries.find((entry) => entry.id === input.id);
           if (stored === undefined) return Effect.fail(notInstalled);
           if (sameRef(stored.metadata?.origin, input.ref)) return Effect.succeed(entries);
@@ -781,7 +804,11 @@ const make = Effect.gen(function* () {
           }
           replaced = stored;
           // The switch and values come from the stored entry, so one changed meanwhile is kept.
-          const config = carriedConfig(stored.config, latest.config, prepared.fields);
+          const config = carriedConfig(
+            stored.config,
+            plain.find((entry) => entry.id === input.id)?.config ?? {},
+            prepared.fields,
+          );
           const missing = missingMcpFields(prepared.fields, config);
           return Effect.succeed(
             entries.map((entry) =>

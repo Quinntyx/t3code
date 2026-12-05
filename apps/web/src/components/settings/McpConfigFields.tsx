@@ -259,13 +259,21 @@ function FieldControl({
   }
 
   if (field.type === "number") {
-    const commit = (next: string) => {
+    const parse = (next: string) => {
       const parsed = Number(next);
-      if (next.trim() === "" || Number.isNaN(parsed)) return onChange(undefined);
-      onChange(Math.min(field.max ?? Infinity, Math.max(field.min ?? -Infinity, parsed)));
+      return next.trim() === "" || Number.isNaN(parsed) ? undefined : parsed;
+    };
+    const commit = (next: string) => {
+      const parsed = parse(next);
+      onChange(
+        parsed === undefined
+          ? undefined
+          : Math.min(field.max ?? Infinity, Math.max(field.min ?? -Infinity, parsed)),
+      );
     };
     const text = typeof value === "number" ? String(value) : "";
     if (live) {
+      // Bounds apply on leaving the field: a minimum of 1024 must not swallow the 8 of 8080.
       return (
         <Input
           size="sm"
@@ -275,7 +283,8 @@ function FieldControl({
           min={field.min}
           max={field.max}
           value={text}
-          onChange={(event) => commit(event.currentTarget.value)}
+          onChange={(event) => onChange(parse(event.currentTarget.value))}
+          onBlur={(event) => commit(event.currentTarget.value)}
         />
       );
     }

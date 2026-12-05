@@ -364,29 +364,25 @@ describe("GitHub MCP discovery", () => {
     });
   });
 
-  it.effect(
-    "stops at the inspection budget and resumes after the last inspected repository",
-    () => {
-      const nodes = Array.from({ length: 50 }, (_, index) =>
-        repository(
-          `acme/repo${index}`,
-          index === 24 || index === 25 ? { serverJson: blob(serverJson) } : {},
-        ),
-      );
-      const { layer, requests } = harness(() => ({ body: page(nodes) }));
+  it.effect("reads a whole listing page in one request, since its root files come with it", () => {
+    const nodes = Array.from({ length: 50 }, (_, index) =>
+      repository(
+        `acme/repo${index}`,
+        index === 24 || index === 45 ? { serverJson: blob(serverJson) } : {},
+      ),
+    );
+    const { layer, requests } = harness(() => ({ body: page(nodes) }));
 
-      return Effect.gen(function* () {
-        const initial = yield* list().pipe(Effect.provide(layer));
-        expect(initial.repositories.map((repo) => repo.repository)).toEqual(["acme/repo24"]);
-        expect(initial.nextCursor).not.toBeNull();
-
-        const continued = yield* list("", initial.nextCursor ?? "").pipe(Effect.provide(layer));
-        expect(continued.repositories.map((repo) => repo.repository)).toEqual(["acme/repo25"]);
-        expect(continued.nextCursor).toBeNull();
-        expect(requests.map((sent) => variablesOf(sent)?.cursor ?? null)).toEqual([null, null]);
-      });
-    },
-  );
+    return Effect.gen(function* () {
+      const listed = yield* list().pipe(Effect.provide(layer));
+      expect(listed.repositories.map((repo) => repo.repository)).toEqual([
+        "acme/repo24",
+        "acme/repo45",
+      ]);
+      expect(listed.nextCursor).toBeNull();
+      expect(requests).toHaveLength(1);
+    });
+  });
 
   it.effect("downloads the url artifact of the repository's own release download", () => {
     const { layer, requests } = harness((sent) => {

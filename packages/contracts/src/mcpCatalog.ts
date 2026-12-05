@@ -3,7 +3,6 @@ import * as Schema from "effect/Schema";
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 import {
   McpCatalogRef,
-  McpVariantRef,
   McpVariantView,
   RegisteredMcpServerConfigValue,
 } from "./registeredMcpServer.ts";
@@ -60,7 +59,8 @@ export const McpInstallSource = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("listing"),
     ref: McpCatalogRef,
-    variant: Schema.optionalKey(McpVariantRef),
+    /** The chosen variant's `key`, which each destination finds in its own copy of the listing. */
+    variant: Schema.optionalKey(TrimmedNonEmptyString),
   }),
   Schema.Struct({
     kind: Schema.Literal("document"),

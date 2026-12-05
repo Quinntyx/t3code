@@ -1,7 +1,6 @@
 import { McpCatalogError } from "@t3tools/contracts";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import {
-  MCP_DISCOVERY_INSPECT_LIMIT,
   MCP_DISCOVERY_PAGE_SIZE,
   MCP_DISCOVERY_SCAN_LIMIT,
   type SourceControlMcpDiscovery,
@@ -318,14 +317,11 @@ export const make = Effect.gen(function* () {
     const next: Record<string, Position> = {};
     const finished = new Set<string>();
     let examined = 0;
-    let inspected = 0;
     for (const host of targets) {
       let position = saved[host] ?? { after: null, offset: 0 };
-      while (
-        repositories.length < MCP_DISCOVERY_PAGE_SIZE &&
-        examined < MCP_DISCOVERY_SCAN_LIMIT &&
-        inspected < MCP_DISCOVERY_INSPECT_LIMIT
-      ) {
+      // The listing query returns each repository's root files too, so inspecting costs nothing
+      // and only the page and scan limits apply.
+      while (repositories.length < MCP_DISCOVERY_PAGE_SIZE && examined < MCP_DISCOVERY_SCAN_LIMIT) {
         const answered = yield* policy
           .request(
             { host, operation: "mcpRepositories", resource: "graphql", allowReserve: false },
@@ -350,20 +346,27 @@ export const make = Effect.gen(function* () {
         for (; index < page.nodes.length; index += 1) {
           if (
             repositories.length >= MCP_DISCOVERY_PAGE_SIZE ||
-            examined >= MCP_DISCOVERY_SCAN_LIMIT ||
-            inspected >= MCP_DISCOVERY_INSPECT_LIMIT
+            examined >= MCP_DISCOVERY_SCAN_LIMIT
           ) {
             break;
           }
           examined += 1;
           const node = asRecord(page.nodes[index]);
-          // Checked on the listing entry, before the repository's files or releases are read.
-          if (!matchesMcpQuery(asString(node?.nameWithOwner), asString(node?.description), query)) {
-            continue;
-          }
-          inspected += 1;
           const repository = toRepository(host, node);
-          if (repository !== undefined) repositories.push(repository);
+          // The server's own names count too, since the directory may show one of them.
+          const names = [repository?.serverJson, repository?.manifest].flatMap((document) => {
+            const record = asRecord(document);
+            return [record?.title, record?.display_name, record?.name].flatMap(
+              (name) => asString(name) ?? [],
+            );
+          });
+          const named = [asString(node?.nameWithOwner), ...names].join(" ");
+          if (
+            repository !== undefined &&
+            matchesMcpQuery(named, asString(node?.description), query)
+          ) {
+            repositories.push(repository);
+          }
         }
         if (index < page.nodes.length) {
           position = { after: position.after, offset: index };

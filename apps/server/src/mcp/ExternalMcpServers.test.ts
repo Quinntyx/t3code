@@ -102,7 +102,7 @@ const layerTestSettings = (initial: ReadonlyArray<Entry>) =>
         updateRegisteredMcpServers: (change) =>
           Ref.get(settings).pipe(
             Effect.flatMap((current) =>
-              change(current.registeredMcpServers).pipe(
+              change(current.registeredMcpServers, current.registeredMcpServers).pipe(
                 Effect.flatMap((registeredMcpServers) =>
                   publish({ ...current, registeredMcpServers }),
                 ),

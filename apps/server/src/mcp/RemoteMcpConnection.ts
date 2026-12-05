@@ -245,6 +245,7 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
 
   const listTools = Effect.gen(function* () {
     const collected: Array<McpSchema.Tool> = [];
+    const seen = new Set<string>();
     let cursor: string | undefined;
     do {
       const page = yield* settle((client) =>
@@ -255,7 +256,10 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
           McpSchema.Tool.make(tool as ConstructorParameters<typeof McpSchema.Tool>[0]),
         ),
       );
-      cursor = page.nextCursor;
+      // A server that hands back a cursor it gave before would page forever.
+      cursor =
+        page.nextCursor !== undefined && seen.has(page.nextCursor) ? undefined : page.nextCursor;
+      if (cursor !== undefined) seen.add(cursor);
     } while (cursor !== undefined);
     return collected;
   });

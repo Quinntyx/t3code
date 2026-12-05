@@ -136,9 +136,10 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
       ? EMPTY_LINKED_CATALOG_ATOM
       : linkedCatalogAtom(JSON.stringify([environmentIds, query, cursors])),
   );
+  // A row per repository; each environment keeps the copy it read, at the commit it read it.
   const items = new Map<
     string,
-    { readonly item: McpCatalogItem; readonly environmentIds: EnvironmentId[] }
+    { readonly item: McpCatalogItem; readonly listings: Map<EnvironmentId, McpCatalogItem> }
   >();
   const unavailable: McpCatalogUnavailable[] = [];
   const nextCursors: Record<string, string> = {};
@@ -171,16 +172,15 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
         }
       }
       for (const item of value.items) {
-        // One repository is one row, though environments may have read it at different commits.
         const ref =
           item.ref.kind === "repository"
             ? JSON.stringify([item.ref.provider, item.ref.host, item.ref.repository])
             : JSON.stringify(item.ref);
         const existing = items.get(ref);
         if (existing === undefined) {
-          items.set(ref, { item, environmentIds: [environmentId] });
-        } else if (!existing.environmentIds.includes(environmentId)) {
-          existing.environmentIds.push(environmentId);
+          items.set(ref, { item, listings: new Map([[environmentId, item]]) });
+        } else if (!existing.listings.has(environmentId)) {
+          existing.listings.set(environmentId, item);
         }
       }
     }
@@ -251,19 +251,26 @@ export function McpDirectory() {
     debounced,
   );
   const publicItems = mergeCatalogItems([github.items, official.items]);
-  // Both registries can list one server; a row stands for every listing of its name, so an install
-  // from either is seen as installed and offered its own update.
-  const listingsOf = (item: McpCatalogItem) =>
-    item.ref.kind === "registry"
-      ? [...github.items, ...official.items].filter((other) => other.name === item.name)
-      : [item];
+  // Both registries can list one server, so a public row stands for every listing of its name. A
+  // repository row stands for each environment's own copy, which is what that environment installs.
+  const listingsOf = (item: McpCatalogItem, environmentId: EnvironmentId) => {
+    if (item.ref.kind === "registry") {
+      return [...github.items, ...official.items].filter((other) => other.name === item.name);
+    }
+    const own = linked.items
+      .find((candidate) => candidate.item === item)
+      ?.listings.get(environmentId);
+    return [own ?? item];
+  };
   const writableIds = writable.map((target) => target.environmentId);
   const entriesByEnvironment = new Map(
     targets.map((target) => [target.environmentId, target.settings.registeredMcpServers]),
   );
   const hasListing = (environmentId: EnvironmentId, item: McpCatalogItem) =>
     (entriesByEnvironment.get(environmentId) ?? []).some((entry) =>
-      listingsOf(item).some((listing) => sameMcpListing(entry.metadata?.origin, listing.ref)),
+      listingsOf(item, environmentId).some((listing) =>
+        sameMcpListing(entry.metadata?.origin, listing.ref),
+      ),
     );
   const updater = useMcpServerUpdate();
   /** The installs among `environmentIds` that a listing of `item`'s server is a newer version of. */
@@ -271,7 +278,7 @@ export function McpDirectory() {
     targets.flatMap((target) =>
       environmentIds.includes(target.environmentId)
         ? target.settings.registeredMcpServers.flatMap((entry) =>
-            listingsOf(item).flatMap((listing) => {
+            listingsOf(item, target.environmentId).flatMap((listing) => {
               const version = mcpUpdateVersion(entry.metadata, listing);
               return version === undefined
                 ? []
@@ -445,9 +452,10 @@ export function McpDirectory() {
             )}
             {linked.items.length > 0 ? (
               <DiscoveryList>
-                {linked.items.map(({ item, environmentIds }) =>
-                  row(item, environmentIds, environmentIds),
-                )}
+                {linked.items.map(({ item, listings }) => {
+                  const environmentIds = [...listings.keys()];
+                  return row(item, environmentIds, environmentIds);
+                })}
               </DiscoveryList>
             ) : linked.loading ? (
               <p className="py-2 text-sm text-muted-foreground">
@@ -479,7 +487,12 @@ export function McpDirectory() {
       {installing === null ? null : (
         <McpInstallDialog
           item={installing.item}
-          listings={listingsOf(installing.item)}
+          listingFor={(environmentId) =>
+            installing.item.ref.kind === "registry"
+              ? installing.item
+              : listingsOf(installing.item, environmentId)[0]!
+          }
+          installedOn={(environmentId) => hasListing(environmentId, installing.item)}
           linkedEnvironmentIds={installing.environmentIds}
           onClose={() => setInstalling(null)}
         />

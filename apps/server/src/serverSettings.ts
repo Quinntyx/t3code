@@ -312,12 +312,14 @@ export class ServerSettingsService extends Context.Service<
 
     /**
      * Replaces the registered MCP servers with what `change` makes of them while no other write
-     * can run, so a check `change` makes still holds when it saves. Entries carry their stored form:
-     * a value kept in the secret store reads as the redaction marker and keeps its secret.
+     * can run, so a check `change` makes still holds when it saves. `current` is the stored form,
+     * where a value kept in the secret store reads as the redaction marker and keeps its secret;
+     * `plain` is the same entries with those values read back, for checking them.
      */
     readonly updateRegisteredMcpServers: <E>(
       change: (
         current: ReadonlyArray<RegisteredMcpServerEntry>,
+        plain: ReadonlyArray<RegisteredMcpServerEntry>,
       ) => Effect.Effect<ReadonlyArray<RegisteredMcpServerEntry>, E>,
     ) => Effect.Effect<ServerSettings, ServerSettingsError | E>;
 
@@ -388,7 +390,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       ),
     updateRegisteredMcpServers: (change) =>
       updateTestSettings((currentSettings) =>
-        change(currentSettings.registeredMcpServers).pipe(
+        change(currentSettings.registeredMcpServers, currentSettings.registeredMcpServers).pipe(
           Effect.map((registeredMcpServers) => ({ ...currentSettings, registeredMcpServers })),
         ),
       ),
@@ -1511,7 +1513,10 @@ const make = Effect.gen(function* () {
       ),
     updateRegisteredMcpServers: (change) =>
       updateAndPersistSettings({}, (current) =>
-        change(current.registeredMcpServers).pipe(
+        materializeSettingsSecrets(current).pipe(
+          Effect.flatMap((plain) =>
+            change(current.registeredMcpServers, plain.registeredMcpServers),
+          ),
           Effect.map((registeredMcpServers) => ({ ...current, registeredMcpServers })),
         ),
       ),
