@@ -235,6 +235,8 @@ describe("thread usage", () => {
     // Still missing after an import that saw everything: a floor, with nothing left to wait for.
     expect(read(waitingRows, { drainedAtMs: T0 + 10 * MINUTE }).pendingSinceMs).toBeNull();
     expect(read(waitingRows, null).pendingSinceMs).toBeNull();
+    // An unreachable hub leaves the floor without anything to wait for.
+    expect(read(waitingRows, { answering: false }).pendingSinceMs).toBeNull();
     // A hub row without a response id could be that same response, so it waits while one is missing.
     const unidentified = row("hub", 5.5, 9, { unidentified: true });
     expect(summary(read([...waitingRows, unidentified], {}))).not.toContainEqual([

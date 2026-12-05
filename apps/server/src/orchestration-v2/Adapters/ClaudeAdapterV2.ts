@@ -6104,6 +6104,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     threadId: ThreadId,
   ) {
     if (adapterOptions.usageTagging === undefined) return undefined;
+    // Claude may then skip the settings file the endpoint was read from.
+    const launchFlags = parseCliArgs(
+      adapterOptions.settings.launchArgs,
+      claudeLaunchArgParseOptions,
+    ).flags;
+    if (launchFlags["setting-sources"] !== undefined) return undefined;
     // Bedrock, Vertex and Foundry bypass the base URL, and managed settings would replace the
     // endpoint or the headers T3 sets, so the tag could not be trusted to reach the hub.
     for (const name of [

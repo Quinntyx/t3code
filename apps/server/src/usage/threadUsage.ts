@@ -222,7 +222,7 @@ export function threadUsageTurns(
       const hub = row.sourceId === null ? undefined : proxy.hubs.get(row.sourceId);
       if (
         span.turn.completedAt !== null &&
-        hub !== undefined &&
+        hub?.answering === true &&
         (hub.drainedAtMs === null || hub.drainedAtMs < span.completedAtMs + HUB_ROW_WRITE_GRACE_MS)
       ) {
         pendingSinceMs = Math.max(pendingSinceMs ?? 0, span.completedAtMs);

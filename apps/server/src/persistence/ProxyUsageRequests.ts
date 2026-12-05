@@ -222,7 +222,12 @@ const make = Effect.gen(function* () {
               ON CONFLICT (source_id, url) DO UPDATE SET
                 ledger_id = excluded.ledger_id,
                 cursor = excluded.cursor,
-                drained_at_ms = COALESCE(excluded.drained_at_ms, proxy_usage_cursors.drained_at_ms)
+                -- A recreated ledger has drained nothing yet.
+                drained_at_ms = CASE
+                  WHEN excluded.ledger_id <> proxy_usage_cursors.ledger_id
+                    THEN excluded.drained_at_ms
+                  ELSE COALESCE(excluded.drained_at_ms, proxy_usage_cursors.drained_at_ms)
+                END
             `;
           }),
         )
