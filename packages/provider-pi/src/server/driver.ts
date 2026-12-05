@@ -173,6 +173,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
                   probeCwd,
                   host.compatibility,
                   discoverExtensionPath,
+                  hubModels,
                 ),
               ),
             ),

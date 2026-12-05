@@ -368,11 +368,25 @@ describe("PiProvider", () => {
             serviceTiers: [{ id: "priority", name: "Fast" }],
           },
           { provider: "columbia-codex", id: "gpt-6.1-sol:fast" },
+          { provider: "hub", id: "gpt-6.2-sol", baseUrl: "http://hub.test:8317/v1" },
+          { provider: "hub", id: "gpt-6.2-sol:fast", baseUrl: "http://hub.test:8317/v1" },
+          { provider: "elsewhere", id: "gpt-6.2-sol", baseUrl: "http://other.test/v1" },
         ],
       });
-      const snapshot = yield* checkPiProviderStatus(settings).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      );
+      const hubModels = [
+        {
+          url: "http://hub.test:8317/management.html",
+          models: [{ id: "gpt-6.2-sol", serviceTiers: [{ id: "priority", name: "Fast" }] }],
+        },
+      ];
+      const snapshot = yield* checkPiProviderStatus(
+        settings,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        hubModels,
+      ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
       assert.deepEqual(
         snapshot.models.map((model) => model.slug),
         [
@@ -382,8 +396,18 @@ describe("PiProvider", () => {
           "inco/glm-5.3-flash:fast",
           "columbia-codex/gpt-6.1-sol",
           "columbia-codex/gpt-6.1-sol:fast",
+          "hub/gpt-6.2-sol",
+          "hub/gpt-6.2-sol:fast",
+          "elsewhere/gpt-6.2-sol",
         ],
       );
+      // The hub's tiers give its model a speed picker; the same id on another host gets none.
+      const speeds = (slug: string) =>
+        snapshot.models
+          .find((model) => model.slug === slug)
+          ?.capabilities?.optionDescriptors?.map((descriptor) => descriptor.id);
+      assert.deepEqual(speeds("hub/gpt-6.2-sol"), ["serviceTier"]);
+      assert.deepEqual(speeds("elsewhere/gpt-6.2-sol"), []);
       const paired = snapshot.models.find((model) => model.slug === "cliproxy/my-custom-model");
       assert.deepEqual(
         paired?.capabilities?.optionDescriptors?.map((descriptor) => descriptor.id),

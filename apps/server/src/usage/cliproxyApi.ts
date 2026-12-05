@@ -1005,7 +1005,8 @@ export const makeCliproxyApi = Effect.gen(function* () {
       Effect.map((response) => {
         const models = new Map<string, HubCatalogModel>();
         for (const { id, service_tiers } of response.data) {
-          if (models.has(id)) continue;
+          // Pi rejects a whole inventory over one blank id.
+          if (id.trim() === "" || models.has(id)) continue;
           const serviceTiers = hubServiceTiers(service_tiers);
           models.set(id, serviceTiers.length === 0 ? { id } : { id, serviceTiers });
         }

@@ -2780,16 +2780,47 @@ describe("PiAdapterV2", () => {
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("applies the selected service tier without changing thinking", () =>
+  it.effect("applies a tier the model or its hub offers, without changing thinking", () =>
     Effect.gen(function* () {
+      const host = yield* ProviderHost.ProviderHost;
       const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const hub = "http://hub.test:8317";
+      fake.queueModels([
+        {
+          provider: "columbia-codex",
+          id: "gpt-6.1-sol",
+          serviceTiers: [{ id: "priority" }, { id: "ultrafast" }],
+        },
+        { provider: "cliproxyapi", id: "gpt-6.2-sol", baseUrl: `${hub}/v1` },
+        { provider: "cliproxyapi", id: "gpt-6.2-sol:fast", baseUrl: `${hub}/v1` },
+        { provider: "cliproxyapi", id: "glm-5.3-flash", baseUrl: `${hub}/v1` },
+      ]);
+      const { runtime, takeEvent } = yield* openRuntime(fake).pipe(
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          hubModels: Effect.succeed([
+            {
+              url: hub,
+              models: [
+                { id: "gpt-6.2-sol", serviceTiers: [{ id: "priority", name: "Fast" }] },
+                { id: "glm-5.3-flash" },
+              ],
+            },
+          ]),
+        }),
+      );
       const providerThread = yield* runtime.ensureThread({
         threadId: THREAD_ID,
         modelSelection: modelSelection("default"),
         runtimePolicy,
       });
-      const turn = (text: string, serviceTier: string | undefined, ordinal: number) =>
+      const turn = (
+        text: string,
+        serviceTier: string | undefined,
+        ordinal: number,
+        model = "columbia-codex/gpt-6.1-sol",
+        fastMode = false,
+      ) =>
         Effect.gen(function* () {
           yield* startTurn(
             runtime,
@@ -2799,10 +2830,11 @@ describe("PiAdapterV2", () => {
             text,
             {
               instanceId: PI_INSTANCE_ID,
-              model: "columbia-codex/gpt-6.1-sol",
+              model,
               options: [
                 { id: "thinking", value: "high" },
                 ...(serviceTier === undefined ? [] : [{ id: "serviceTier", value: serviceTier }]),
+                ...(fastMode ? [{ id: "fastMode", value: true }] : []),
               ],
             },
             ordinal,
@@ -2821,9 +2853,31 @@ describe("PiAdapterV2", () => {
       fake.omitPromptDisposition();
       yield* turn("Standard", "default", 4);
       yield* turn("Unset", undefined, 5);
+      yield* turn("Hub fast", "priority", 6, "cliproxyapi/gpt-6.2-sol");
+      yield* turn("Not offered", "priority", 7, "cliproxyapi/glm-5.3-flash");
+      // A Fast flag saved before the hub listed tiers no longer runs the `:fast` sibling.
+      yield* turn("Stale fast", undefined, 8, "cliproxyapi/gpt-6.2-sol", true);
 
-      assert.deepEqual(fake.promptServiceTiers, ["priority", "priority", "ultrafast", null, null]);
-      assert.deepEqual(fake.promptThinkingLevels, ["high", "high", "high", "high", "high"]);
+      assert.deepEqual(fake.promptServiceTiers, [
+        "priority",
+        "priority",
+        "ultrafast",
+        null,
+        null,
+        "priority",
+        null,
+        null,
+      ]);
+      assert.deepEqual(
+        fake
+          .allRequests()
+          .flatMap((request) => (request["type"] === "set_model" ? [request["modelId"]] : [])),
+        ["gpt-6.1-sol", "gpt-6.2-sol", "glm-5.3-flash", "gpt-6.2-sol"],
+      );
+      assert.deepEqual(
+        fake.promptThinkingLevels,
+        Array.from({ length: 8 }, () => "high"),
+      );
       assert.deepEqual(
         fake
           .allRequests()
@@ -2836,6 +2890,8 @@ describe("PiAdapterV2", () => {
           `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
           `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
           `/${PI_T3_SERVICE_TIER_COMMAND} ultrafast`,
+          `/${PI_T3_SERVICE_TIER_COMMAND}`,
+          `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
           `/${PI_T3_SERVICE_TIER_COMMAND}`,
         ],
       );

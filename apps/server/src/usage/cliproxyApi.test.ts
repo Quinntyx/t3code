@@ -1033,6 +1033,7 @@ describe("CLIProxyAPI v8 provider discovery", () => {
               { id: "mimo-v2.6-pro", service_tiers: [] },
               { id: "explode-mid", service_tiers: null },
               { id: "z-ai/glm-5.3-flash", service_tiers: "fast" },
+              { id: " " },
             ],
           },
         },

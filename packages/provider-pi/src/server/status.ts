@@ -7,6 +7,8 @@ import {
   type ServerProviderUsageRoute,
 } from "@t3tools/contracts";
 import type { PiSettings } from "../settings.ts";
+import type { HubModelCatalog } from "@t3tools/provider-core/server/ProviderHost";
+import { piServiceTiers } from "./discoverExtensionSource.ts";
 import { pairFastModelVariants } from "@t3tools/shared/model";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
@@ -116,6 +118,7 @@ function piUsageDriver(provider: string, api: string | undefined): ProviderDrive
 function parseDiscoveredModels(
   data: unknown,
   state: unknown,
+  hubModels: ReadonlyArray<HubModelCatalog> = [],
 ): Result.Result<
   {
     readonly models: ReadonlyArray<ServerProviderModel>;
@@ -157,13 +160,14 @@ function parseDiscoveredModels(
     const slug = `${provider}/${id}`;
     if (seen.has(slug)) continue;
     seen.add(slug);
+    const serviceTiers = piServiceTiers(model, hubModels);
     parsed.push({
       slug,
       name: recordString(model, "name") ?? slug,
       subProvider: provider,
       isCustom: false,
       capabilities: piModelCapabilities(
-        model,
+        serviceTiers === undefined ? model : { ...(model as object), serviceTiers },
         provider === activeProvider && id === activeModelId
           ? recordString(state, "thinkingLevel")
           : undefined,
@@ -270,6 +274,7 @@ const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function
   piSettings: PiSettings,
   environment: NodeJS.ProcessEnv,
   launchArgs: ReadonlyArray<string>,
+  hubModels: ReadonlyArray<HubModelCatalog>,
   cwd?: string,
   discoverExtensionPath?: string,
 ) {
@@ -322,7 +327,9 @@ const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function
         ),
     ),
   );
-  const discovered = yield* Effect.fromResult(parseDiscoveredModels(modelsData, stateData));
+  const discovered = yield* Effect.fromResult(
+    parseDiscoveredModels(modelsData, stateData, hubModels),
+  );
   const { slashCommands, skills } = parsePiDiscoveredCommands(commandsData);
   const textGenerationModelSlugs = yield* Fiber.join(textGenerationModelSlugsFiber);
   // Pi lists only models of providers it holds credentials for, including extension, virtual and
@@ -492,6 +499,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
   compatibility: ProviderCompatibilityLookup = noCompatibilityPolicy,
   /** Registers discovered services so their models reach the picker, not just a live session. */
   discoverExtensionPath?: string,
+  hubModels: ReadonlyArray<HubModelCatalog> = [],
 ): Effect.fn.Return<ServerProviderDraft, never, ChildProcessSpawner.ChildProcessSpawner> {
   const environment = environmentOverride ?? (yield* HostProcess.Environment);
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
@@ -635,6 +643,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
     piSettings,
     probeEnvironment,
     resolvedLaunchArgs.args,
+    hubModels,
     cwd,
     discoverExtensionPath,
   ).pipe(

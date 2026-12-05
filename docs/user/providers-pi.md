@@ -35,15 +35,14 @@ update it through that manager instead. For example, a Nix profile installation 
 
 ## Models from a CLIProxyAPI hub
 
-When a [connected hub](usage.md#connect-a-cliproxyapi-hub) supports provider discovery, every
-provider in Pi's `models.json` whose `baseUrl` is on the same host and port as the hub's URL also
-gets every model the hub exposes. Keep the provider and its key there with at least one model on
-that host, which the added models copy for reasoning, input types, and limits. A model you list
-yourself keeps its own settings. When the hub lists a model with `service_tiers`, that model gets
-the speed picker described below, whether you listed it or the hub added it. Providers that a Pi
-extension registers are left as they are. T3 Code rereads the hub about once a minute, and Pi picks
-up the list when a session starts. A hub that has never answered adds nothing; one that stops
-answering keeps its last list.
+When a [connected hub](usage.md#connect-a-cliproxyapi-hub) supports provider discovery, every Pi
+provider whose `baseUrl` is on the same host and port as the hub's URL also gets every model the hub
+exposes. Keep the provider and its key in Pi's `models.json` with at least one model, which the
+added models copy for reasoning, input types, and limits. A model you list yourself keeps its own
+settings. When the hub lists a model with `service_tiers`, that model on the hub's host gets the
+speed picker described below, whether you listed it or the hub added it. T3 Code rereads the hub
+about once a minute, and a Pi session uses the list from when it started. A hub that has never
+answered adds nothing; one that stops answering keeps its last list.
 
 ## What Carries Over
 
@@ -53,7 +52,8 @@ overriding it. Other models keep their Pi defaults when no level is selected. A 
 extension registers with `serviceTiers` (for example `[{ "id": "priority", "name": "Fast" }]`)
 gets a speed picker with Standard plus those tiers. Pi ignores `serviceTiers` in `models.json`.
 A chosen tier is sent as the request's `service_tier`; Standard sends none and leaves the
-endpoint's default. When one Pi provider lists both `my-model` and `my-model:fast`, the picker
+endpoint's default. Titles and commit messages run Pi without extensions, so they never send a
+tier. When one Pi provider lists both `my-model` and `my-model:fast`, the picker
 shows `my-model` once with the Standard / Fast speed control: Standard runs `my-model` and Fast runs
 `my-model:fast`. If `my-model` already has its own speed picker, both stay listed; turn off
 `my-model:fast` in Settings → Providers → Models if you only want the picker. A `:fast` model
