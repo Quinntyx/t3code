@@ -200,13 +200,15 @@ describe("thread usage", () => {
       row(9, 40, { delegate: true }),
       row(1, 50, { thread: "other" }),
     ];
-    const read = (hubImport: Partial<ProxyUsageHubImport> | null) =>
+    const read = (hubImport: Partial<ProxyUsageHubImport> | null, hubRows = rows) =>
       threadUsageTurns("main", threadRecords, T0 + 10 * MINUTE, {
-        rows,
+        rows: hubRows,
         hubs:
           hubImport === null
             ? new Map()
-            : new Map([["hub", { answering: true, drainedAtMs: null, ...hubImport }]]),
+            : new Map([
+                ["hub", { present: true, answering: true, drainedAtMs: null, ...hubImport }],
+              ]),
       });
     const settled = read({ drainedAtMs: T0 + 10 * MINUTE });
     expect(
@@ -222,16 +224,39 @@ describe("thread usage", () => {
     expect([settled.incompleteGroups, settled.pendingSinceMs]).toEqual([[], null]);
     // The last import began before the third turn's rows could all have been written.
     const behind = read({ drainedAtMs: T0 + 5.5 * MINUTE });
-    expect([behind.incompleteGroups, behind.pendingSinceMs]).toEqual([["main"], T0 + 6 * MINUTE]);
-    // An unreachable hub leaves the floor without anything to wait for.
-    expect(read({ answering: false }).pendingSinceMs).toBeNull();
-    // A removed hub's imported rows are final.
-    expect(read(null).incompleteGroups).toEqual([]);
+    // Its native subagents report under the same tag, so both totals are floors meanwhile.
+    expect([behind.incompleteGroups, behind.pendingSinceMs, behind.awaitingHub]).toEqual([
+      ["main", "delegates"],
+      T0 + 6 * MINUTE,
+      true,
+    ]);
+    // An unreachable hub schedules no import, but the panel keeps reading until it recovers.
+    const unreachable = read({ answering: false });
+    expect([unreachable.pendingSinceMs, unreachable.awaitingHub]).toEqual([null, true]);
+    // A hub since removed is final up to its last drain and a floor after it, with nothing to wait for.
+    expect(read({ present: false, drainedAtMs: T0 + 10 * MINUTE }).incompleteGroups).toEqual([]);
+    const removed = read({ present: false, answering: false, drainedAtMs: T0 + 5.5 * MINUTE });
+    expect([removed.incompleteGroups, removed.awaitingHub]).toEqual([["main", "delegates"], false]);
+    // A running hub-metered turn asks for fresh rows.
+    const live = records("main", claude, "claude-opus-5-5", [
+      { from: 0, to: 2, usage: { ...usage(1_000, 0), meteredByHub: "hub" } },
+    ]);
+    const runningTurn = threadUsageTurns(
+      "main",
+      {
+        ...live,
+        providerTurns: live.providerTurns.map((turn) => ({ ...turn, completedAt: null })),
+      },
+      T0 + 10 * MINUTE,
+      { rows: [], hubs: new Map() },
+    );
+    expect([runningTurn.running, runningTurn.incompleteGroups]).toEqual([
+      true,
+      ["main", "delegates"],
+    ]);
     expect(
-      threadUsageTurns("main", threadRecords, T0 + 10 * MINUTE, {
-        rows: [row(9, 10, { delegate: true, incomplete: true })],
-        hubs: new Map(),
-      }).incompleteGroups,
+      read({ drainedAtMs: T0 + 10 * MINUTE }, [row(9, 10, { delegate: true, incomplete: true })])
+        .incompleteGroups,
     ).toEqual(["delegates"]);
     // Nothing imported yet still reads as a floor, not as no usage.
     expect(

@@ -182,6 +182,10 @@ export function threadUsageTurns(
   readonly incompleteGroups: ReadonlyArray<ThreadUsageGroup>;
   /** When the latest settled hub-metered turn whose rows may still be on the hub ended. */
   readonly pendingSinceMs: number | null;
+  /** A settled hub-metered turn waits on a hub T3 still imports, answering or not. */
+  readonly awaitingHub: boolean;
+  /** A hub-metered turn is still running, so its rows keep arriving. */
+  readonly running: boolean;
 } {
   const runs = new Map(records.runs.map((run) => [run.id, run]));
   const attempts = new Map(records.attempts.map((attempt) => [attempt.id, attempt]));
@@ -203,22 +207,26 @@ export function threadUsageTurns(
   });
   const hubSpans = spans.filter((span) => span.turn.turnTokenUsage?.meteredByHub !== undefined);
   let pendingSinceMs: number | null = null;
+  let awaitingHub = false;
+  let running = false;
   for (const span of hubSpans) {
-    if (span.turn.completedAt === null) {
-      // Its requests are still running; what the hub has written so far is a floor.
-      incompleteGroups.add(group);
-      continue;
-    }
-    // A removed or disabled hub keeps the rows already imported, and those are final.
     const hub = proxy.hubs.get(span.turn.turnTokenUsage!.meteredByHub!);
-    if (hub === undefined) continue;
-    if (
+    const imported =
+      span.turn.completedAt !== null &&
+      hub !== undefined &&
       hub.drainedAtMs !== null &&
-      hub.drainedAtMs >= span.completedAtMs + HUB_ROW_WRITE_GRACE_MS
-    ) {
+      hub.drainedAtMs >= span.completedAtMs + HUB_ROW_WRITE_GRACE_MS;
+    if (imported) continue;
+    // Native subagents' rows arrive under the same tag, so both totals are floors meanwhile.
+    incompleteGroups.add(group);
+    incompleteGroups.add("delegates");
+    if (span.turn.completedAt === null) {
+      running = true;
       continue;
     }
-    incompleteGroups.add(group);
+    // A hub since removed or turned off will not deliver more, but the total stays a floor.
+    if (hub?.present !== true) continue;
+    awaitingHub = true;
     if (hub.answering) pendingSinceMs = Math.max(pendingSinceMs ?? 0, span.completedAtMs);
   }
   // Claude's fast mode is a request option the hub does not record, so a main-agent request inside
@@ -294,7 +302,7 @@ export function threadUsageTurns(
       });
     }
   }
-  return { turns, incompleteGroups: [...incompleteGroups], pendingSinceMs };
+  return { turns, incompleteGroups: [...incompleteGroups], pendingSinceMs, awaitingHub, running };
 }
 
 const addTotals = (left: UsageTokenTotals, right: UsageTokenTotals): UsageTokenTotals => ({

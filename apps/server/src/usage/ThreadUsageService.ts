@@ -17,6 +17,7 @@ import {
 } from "./threadUsage.ts";
 import * as UsageService from "./UsageService.ts";
 
+const RUNNING_TURN_IMPORT_AGE_MS = 20_000;
 const USAGE_FIELDS = ["runs", "attempts", "providerThreads", "providerTurns"] as const;
 
 export class ThreadUsageService extends Context.Service<
@@ -58,11 +59,15 @@ const make = Effect.gen(function* () {
         { concurrency: "unbounded" },
       );
       const proxy = yield* proxyUsage.read([threadId, ...delegates]);
+      const rowsByThread = Map.groupBy(proxy.rows, (row) => row.threadId);
+      const forThread = (id: ThreadId) => ({ rows: rowsByThread.get(id) ?? [], hubs: proxy.hubs });
       const nowMs = yield* Clock.currentTimeMillis;
       const counted = new Set([threadId, ...delegates]);
       const usages = [
-        threadUsageTurns("main", main, nowMs, proxy),
-        ...children.map((records) => threadUsageTurns("delegates", records, nowMs, proxy)),
+        threadUsageTurns("main", main, nowMs, forThread(threadId)),
+        ...children.map((records) =>
+          threadUsageTurns("delegates", records, nowMs, forThread(records.thread.id)),
+        ),
       ];
       const result = buildThreadUsage({
         turns: usages.flatMap((usage) => usage.turns),
@@ -83,9 +88,14 @@ const make = Effect.gen(function* () {
       if (pendingSinceMs !== null) {
         yield* proxyUsage.importAfter(pendingSinceMs + HUB_ROW_WRITE_GRACE_MS);
       }
+      // A running hub-metered turn keeps its figures this fresh while the panel reads it.
+      if (usages.some((usage) => usage.running)) {
+        yield* proxyUsage.importAfter(nowMs - RUNNING_TURN_IMPORT_AGE_MS);
+      }
+      const pendingImport = usages.some((usage) => usage.awaitingHub);
       return {
         ...result,
-        ...(pendingSinceMs === null ? {} : { pendingImport: true }),
+        ...(pendingImport ? { pendingImport: true } : {}),
         durationMs: threadRunDurationMs(main, mainBeforeReadMs),
         readAt: DateTime.formatIso(
           DateTime.makeUnsafe(threadRunDurationReadAtMs(main, mainBeforeReadMs)),

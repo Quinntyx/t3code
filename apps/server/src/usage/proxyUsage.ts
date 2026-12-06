@@ -62,6 +62,7 @@ export type ProxyUsageRequest = typeof ProxyUsageRequest.Type;
 // Rows decode one at a time, so one row outside the contract cannot block the rest of the feed.
 export const ProxyUsageRequestsPage = Schema.Struct({
   ledger_id: Schema.String.check(Schema.isMinLength(1)),
+  server_time: Schema.String,
   oldest_seq: Count,
   next_cursor: Count,
   has_more: Schema.Boolean,

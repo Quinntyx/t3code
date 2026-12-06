@@ -10,7 +10,7 @@ export default Effect.gen(function* () {
     CREATE TABLE IF NOT EXISTS proxy_usage_requests (
       ledger_id TEXT NOT NULL,
       seq INTEGER NOT NULL,
-      request_id TEXT NOT NULL,
+      request_id TEXT,
       thread_id TEXT NOT NULL,
       driver TEXT NOT NULL,
       provider_instance_id TEXT NOT NULL,

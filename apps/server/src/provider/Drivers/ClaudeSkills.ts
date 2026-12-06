@@ -685,13 +685,22 @@ export const readClaudeSettingsEnv = Effect.fn("readClaudeSettingsEnv")(function
 const ManagedEndpointEnv = Schema.Struct({
   env: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
 });
+/** Settings that send Claude's requests somewhere other than `ANTHROPIC_BASE_URL`. */
+export const CLAUDE_ALTERNATE_ROUTE_ENV_KEYS = [
+  "ANTHROPIC_UNIX_SOCKET",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+  "CLAUDE_CODE_USE_GATEWAY",
+  "CLAUDE_CODE_USE_MANTLE",
+  "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+  "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+] as const;
 // Where Claude's requests go, and which headers they carry.
 const ENDPOINT_ENV_KEYS = [
   "ANTHROPIC_BASE_URL",
   "ANTHROPIC_CUSTOM_HEADERS",
-  "CLAUDE_CODE_USE_BEDROCK",
-  "CLAUDE_CODE_USE_VERTEX",
-  "CLAUDE_CODE_USE_FOUNDRY",
+  ...CLAUDE_ALTERNATE_ROUTE_ENV_KEYS,
 ];
 const decodeManagedEndpointEnv = Schema.decodeUnknownEffect(fromLenientJson(ManagedEndpointEnv));
 

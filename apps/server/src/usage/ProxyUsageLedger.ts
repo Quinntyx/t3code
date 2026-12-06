@@ -75,6 +75,8 @@ export interface ProxyUsageTaggingService {
 
 /** What T3 knows about one enabled hub that keeps a request ledger. */
 export interface ProxyUsageHubImport {
+  /** Enabled in settings with its ledger on, so T3 keeps importing it. */
+  readonly present: boolean;
   /** Imports are succeeding, so rows not here yet are on their way. */
   readonly answering: boolean;
   /** T3 time at which the last import that reached the end of the hub's ledger began. */
@@ -96,7 +98,7 @@ export class ProxyUsageLedger extends Context.Service<
       {
         /** Hub rows, and Claude's own figures with their hub for responses without one yet. */
         readonly rows: ReadonlyArray<ProxyUsageRow>;
-        /** By source id. A hub missing here was removed, disabled or has its ledger off. */
+        /** By source id, including hubs since removed or turned off that T3 once imported. */
         readonly hubs: ReadonlyMap<string, ProxyUsageHubImport>;
       },
       ProxyUsageRequestsRepositoryError
@@ -174,7 +176,7 @@ export const make = Effect.gen(function* () {
       }
       const id = response.ledger_id;
       ledgerId = id;
-      // The lost rows' turns stay short of rows, so they fall back to Claude's own figures.
+      // The rows are gone; the turns they belonged to keep what was imported before.
       if (after > 0 && after + 1 < response.oldest_seq) {
         yield* Effect.logWarning("proxy usage rows expired on the hub before T3 imported them", {
           hub: hub.config.url,
@@ -187,7 +189,6 @@ export const make = Effect.gen(function* () {
         const row = proxyUsageRecord(id, request, tagPrefix);
         return row === null ? [] : [row];
       });
-      // Their responses stay unmatched, so Claude's own figures keep standing in for them.
       const malformed = decoded.length - valid.length + ours.length - records.length;
       if (malformed > 0) {
         yield* Effect.logWarning("proxy usage rows outside the contract were skipped", {
@@ -200,7 +201,8 @@ export const make = Effect.gen(function* () {
         ledgerId: id,
         cursor: response.next_cursor,
         records,
-        ...(response.has_more ? {} : { drainedAtMs: startedAtMs }),
+        // A page with skipped rows does not prove the turns before it complete.
+        ...(response.has_more || malformed > 0 ? {} : { drainedAtMs: startedAtMs }),
       });
       after = response.next_cursor;
       if (!response.has_more) return;
@@ -208,6 +210,7 @@ export const make = Effect.gen(function* () {
   });
 
   const runImport = Effect.gen(function* () {
+    lastImportStartedAtMs = yield* Clock.currentTimeMillis;
     const tagPrefix = proxyUsageTagPrefix(yield* environment.getEnvironmentId);
     yield* Effect.forEach(
       yield* enabledHubs,
@@ -250,7 +253,9 @@ export const make = Effect.gen(function* () {
   );
 
   let scheduledAtMs: number | null = null;
+  let lastImportStartedAtMs: number | null = null;
   const importAfter = Effect.fn("ProxyUsageLedger.importAfter")(function* (afterMs: number) {
+    if (lastImportStartedAtMs !== null && lastImportStartedAtMs >= afterMs) return;
     if (scheduledAtMs !== null && scheduledAtMs >= afterMs) return;
     const at = afterMs;
     scheduledAtMs = at;
@@ -270,11 +275,15 @@ export const make = Effect.gen(function* () {
     const nowMs = yield* Clock.currentTimeMillis;
     const current = yield* Ref.get(health);
     const hubs = new Map<string, ProxyUsageHubImport>();
+    for (const [sourceId, drainedAtMs] of yield* repository.drainedBySource) {
+      hubs.set(sourceId, { present: false, answering: false, drainedAtMs });
+    }
     for (const hub of yield* enabledHubs) {
       const entry = current.get(healthKey(hub));
       if (entry?.state === "disabled") continue;
       const stored = yield* repository.importState({ sourceId: hub.sourceId, url: hub.config.url });
       hubs.set(hub.sourceId, {
+        present: true,
         // Before the first answer the startup import is on its way; a stuck import goes stale.
         answering:
           entry === undefined ||
@@ -286,6 +295,23 @@ export const make = Effect.gen(function* () {
       rows: yield* repository.rowsForThreads(threadIds),
       hubs,
     };
+  });
+
+  // Only whether the ledger answers, without importing, so one slow hub cannot hold back another.
+  const probeHub = Effect.fn("ProxyUsageLedger.probeHub")(function* (hub: Hub, tagPrefix: string) {
+    const state = yield* Effect.gen(function* () {
+      const managementKey = yield* readSourceManagementKey(secrets, hub.config);
+      if (managementKey.length === 0) return "unreachable" as const;
+      const response = yield* api.readUsageRequests(
+        { url: hub.config.url, managementKey },
+        { after: 0, limit: 1, tagPrefix },
+      );
+      return response === "disabled" ? ("disabled" as const) : ("answering" as const);
+    }).pipe(
+      Effect.timeout("3 seconds"),
+      Effect.orElseSucceed(() => "unreachable" as const),
+    );
+    yield* record(hub, state);
   });
 
   const tagFor = Effect.fn("ProxyUsageLedger.tagFor")(function* (input: ProxyUsageTagInput) {
@@ -307,7 +333,11 @@ export const make = Effect.gen(function* () {
     let state = yield* check;
     if (state.answering === undefined && state.states.includes(undefined)) {
       // The tag is fixed for the process's lifetime, so a launch waits briefly for the check.
-      yield* sync.pipe(Effect.timeout("3 seconds"), Effect.ignore);
+      const tagPrefix = proxyUsageTagPrefix(yield* environment.getEnvironmentId);
+      yield* Effect.forEach(hubs, (hub) => probeHub(hub, tagPrefix), {
+        concurrency: "unbounded",
+        discard: true,
+      });
       state = yield* check;
     }
     if (state.answering === undefined) return null;

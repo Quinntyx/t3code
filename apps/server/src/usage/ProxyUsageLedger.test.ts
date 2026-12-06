@@ -83,7 +83,7 @@ describe("proxy usage wire contract", () => {
     }),
   );
 
-  it("drops rows it cannot attribute and keeps empty ones, which still match a response", () => {
+  it("drops rows it cannot attribute or place in time, and keeps empty ones", () => {
     expect(
       proxyUsageRecord("l", request(1, 5, null, "t3:1:env-1:Bad Driver:x:t"), "t3:1:env-1:"),
     ).toBeNull();
@@ -191,7 +191,7 @@ describe("ProxyUsageLedger", () => {
       yield* ledger.sync;
       const first = yield* ledger.read([thread]);
       expect(totalsByGroup(first.rows)).toEqual({ main: 10, delegates: 30 });
-      expect(first.hubs.get("hub-0")).toEqual({ answering: true, drainedAtMs: 0 });
+      expect(first.hubs.get("hub-0")).toEqual({ present: true, answering: true, drainedAtMs: 0 });
       expect(queries.every((query) => query.get("tag_prefix") === "t3:1:env-1:")).toBe(true);
 
       // A later import resumes from the cursor instead of reading everything again.

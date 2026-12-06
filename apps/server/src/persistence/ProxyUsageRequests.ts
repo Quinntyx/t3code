@@ -64,6 +64,11 @@ export class ProxyUsageRequestsRepository extends Context.Service<
     readonly savePage: (
       page: ProxyUsagePage,
     ) => Effect.Effect<void, ProxyUsageRequestsRepositoryError>;
+    /** The latest drain of every hub T3 has imported, under any of its URLs. */
+    readonly drainedBySource: Effect.Effect<
+      ReadonlyMap<string, number | null>,
+      ProxyUsageRequestsRepositoryError
+    >;
     readonly rowsForThreads: (
       threadIds: ReadonlyArray<ThreadId>,
     ) => Effect.Effect<ReadonlyArray<ProxyUsageRow>, ProxyUsageRequestsRepositoryError>;
@@ -90,6 +95,16 @@ const make = Effect.gen(function* () {
     `,
   });
 
+  const readDrains = SqlSchema.findAll({
+    Request: Schema.Void,
+    Result: Schema.Struct({ sourceId: Schema.String, drainedAtMs: Schema.NullOr(Schema.Int) }),
+    execute: () => sql`
+      SELECT source_id AS "sourceId", MAX(drained_at_ms) AS "drainedAtMs"
+      FROM proxy_usage_cursors
+      GROUP BY source_id
+    `,
+  });
+
   // Unclassified tokens are left out of every price-bearing total and flag the row instead.
   const readRows = SqlSchema.findAll({
     Request: Schema.Array(ThreadId),
@@ -99,7 +114,7 @@ const make = Effect.gen(function* () {
         thread_id AS "threadId",
         driver AS "driver",
         provider_instance_id AS "providerInstanceId",
-        COALESCE(model, response_model) AS "model",
+        model AS "model",
         agent_id IS NOT NULL AS "delegate",
         started_at_ms AS "startedAtMs",
         finished_at_ms AS "finishedAtMs",
@@ -139,8 +154,8 @@ const make = Effect.gen(function* () {
                   reasoning_tokens, unclassified_tokens
                 )
                 VALUES (
-                  ${record.ledgerId}, ${record.seq}, ${request.request_id ?? ""}, ${record.threadId},
-                  ${record.driver}, ${record.providerInstanceId}, ${request.model ?? record.model},
+                  ${record.ledgerId}, ${record.seq}, ${request.request_id}, ${record.threadId},
+                  ${record.driver}, ${record.providerInstanceId}, ${record.model},
                   ${request.response_model}, ${record.responseId}, ${request.service_tier},
                   ${request.response_service_tier}, ${request.agent_id},
                   ${request.parent_agent_id}, ${request.failed ? 1 : 0}, ${record.startedAtMs},
@@ -173,6 +188,12 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(toSqlOrDecodeError("saveProxyUsagePage")));
     }),
 
+    drainedBySource: readDrains(undefined).pipe(
+      NodeSqliteClient.readOnly,
+      Effect.map((rows) => new Map(rows.map((row) => [row.sourceId, row.drainedAtMs]))),
+      Effect.mapError(toSqlOrDecodeError("readProxyUsageDrains")),
+      Effect.withSpan("ProxyUsageRequestsRepository.drainedBySource"),
+    ),
     rowsForThreads: Effect.fn("ProxyUsageRequestsRepository.rowsForThreads")(function (threadIds) {
       if (threadIds.length === 0) return Effect.succeed([]);
       return readRows(threadIds).pipe(

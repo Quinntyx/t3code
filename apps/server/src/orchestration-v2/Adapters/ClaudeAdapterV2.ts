@@ -189,6 +189,7 @@ import {
   claudeLaunchArgDirectories,
   claudeLaunchArgParseOptions,
   claudeLaunchArgPluginDirectories,
+  CLAUDE_ALTERNATE_ROUTE_ENV_KEYS,
   claudeManagedSettingsSetEndpoint,
   customClaudeApiEndpointHost,
   discoverClaudeSkills,
@@ -6129,15 +6130,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     ) {
       return undefined;
     }
-    // Bedrock, Vertex and Foundry bypass the base URL, and managed settings would replace the
-    // endpoint or the headers T3 sets, so the tag could not be trusted to reach the hub.
-    for (const name of [
-      "CLAUDE_CODE_USE_BEDROCK",
-      "CLAUDE_CODE_USE_VERTEX",
-      "CLAUDE_CODE_USE_FOUNDRY",
-    ]) {
-      if (isClaudeEnvTruthy(yield* resolveClaudeEnv(cwd, launchArgSettings, name)))
-        return undefined;
+    // Other providers and a Unix socket bypass the base URL, and managed settings would replace
+    // the endpoint or the headers T3 sets, so the tag could not be trusted to reach the hub.
+    for (const name of CLAUDE_ALTERNATE_ROUTE_ENV_KEYS) {
+      const value = yield* resolveClaudeEnv(cwd, launchArgSettings, name);
+      const routed =
+        name === "ANTHROPIC_UNIX_SOCKET" ? (value?.trim() ?? "") !== "" : isClaudeEnvTruthy(value);
+      if (routed) return undefined;
     }
     const managedEndpoint = yield* claudeManagedSettingsSetEndpoint(
       adapterOptions.environment,
