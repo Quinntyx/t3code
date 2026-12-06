@@ -183,7 +183,12 @@ import type {
   ThreadFeedEntry,
   ThreadFeedLatestRun,
 } from "../../lib/threadActivity";
+import {
+  derivePendingEmailRequests,
+  flushPendingEmailDraftEdits,
+} from "@t3tools/client-runtime/email-request";
 import { PendingApprovalCard } from "./PendingApprovalCard";
+import { PendingEmailDraftPanel } from "./PendingEmailDraftPanel";
 import { ComposerErrorNotice } from "./ComposerErrorNotice";
 import { ManagedRuntimeModeNotice } from "./ManagedRuntimeModeNotice";
 import { FreshSessionNotice } from "./FreshSessionNotice";
@@ -407,6 +412,9 @@ const COMPOSER_HEIGHT_SETTLE_MS = 220;
 const NO_RUN_STOP_ATOM = Atom.make<RunStopPresentation | null>(null).pipe(
   Atom.withLabel("mobile-thread-run-stop:empty"),
 );
+const EMPTY_VISIBLE_TURN_ITEMS_ATOM = Atom.make<
+  ReadonlyArray<import("@t3tools/contracts").OrchestrationV2ProjectedTurnItem>
+>(Object.freeze([])).pipe(Atom.withLabel("mobile-thread-visible-turn-items:detail-empty"));
 
 // Anchors, the submitted message, follow state and pending scrolls belong to
 // one thread, so the body remounts when the thread changes.
@@ -593,6 +601,12 @@ function ThreadDetailBody(
       ? NO_RUN_STOP_ATOM
       : environmentThreadDetails.runStopAtom(props.selectedThreadDetailRef),
   );
+  const visibleTurnItems = useAtomValue(
+    props.selectedThreadDetailRef === null
+      ? EMPTY_VISIBLE_TURN_ITEMS_ATOM
+      : environmentThreadDetails.visibleTurnItemsAtom(props.selectedThreadDetailRef),
+  );
+  const pendingEmailRequests = derivePendingEmailRequests(visibleTurnItems);
   // A background Stop matters only while that work is still pending.
   const runStop =
     anyRunStop?.background && props.selectedThread.pendingBackgroundTasks.length === 0
@@ -1366,6 +1380,11 @@ function ThreadDetailBody(
           }
         : undefined;
     let dismissingKeyboard = false;
+    // Flush any unsaved local edits in open email drafts before the agent's next turn starts.
+    await flushPendingEmailDraftEdits(props.environmentId, props.selectedThread.id);
+    if (scope.aborted) {
+      return null;
+    }
     const messageId = await props.onSendMessage(followUp, declineBeforeDispatch, () => {
       if (
         scope.aborted ||
@@ -1846,6 +1865,16 @@ function ThreadDetailBody(
                           onEditTask={props.creationState.onEditTask}
                         />
                       </Animated.View>
+                    ) : null}
+                    {pendingEmailRequests.length > 0 ? (
+                      <View className="shrink-0 px-4 pb-3">
+                        <PendingEmailDraftPanel
+                          environmentId={props.environmentId}
+                          pendingEmailRequests={pendingEmailRequests}
+                          maxHeightStyle={approvalHeightStyle}
+                          onInputFocusChange={handleOwnedInputFocusChange}
+                        />
+                      </View>
                     ) : null}
                     {props.activePendingApproval || props.activePendingUserInput ? (
                       <Animated.View

@@ -16,10 +16,10 @@ it("hides compose_email from outside clients, which cannot act as a thread", () 
   });
 });
 
-it("offers compose_email to a thread's agent while drafts are on", () => {
+it("offers compose_email, read_email_draft, and edit_email_draft to a thread's agent while drafts are on", () => {
   expect(emailConnector({ thread, email: true })).toMatchObject({
     enabled: true,
-    tools: ["compose_email"],
+    tools: ["compose_email", "read_email_draft", "edit_email_draft"],
   });
   expect(emailConnector({ thread, email: false })).toMatchObject({
     enabled: false,

@@ -177,6 +177,9 @@ export interface ComposerPromptEditorProps {
   cursor: number;
   richTextEnabled?: boolean;
   literalText?: boolean;
+  /** Disable @mention/$skill/model/context chip parsing while keeping full WYSIWYG Markdown. */
+  inlineTokens?: boolean;
+  testId?: string;
   contextRecords: ComposerDraftContextRecords;
   buildContextClipboardFragment?:
     | ((contextIds: ReadonlyArray<string>) => string | null)
@@ -984,6 +987,8 @@ function ComposerPromptEditorTiptapInner(
     cursor,
     richTextEnabled,
     literalText = false,
+    inlineTokens = true,
+    testId = "composer-editor",
     contextRecords,
     buildContextClipboardFragment,
     importContextFragment,
@@ -1013,15 +1018,16 @@ function ComposerPromptEditorTiptapInner(
     restoreFocusRef,
   } = props;
   const richText = !literalText && (richTextEnabled ?? false);
+  const parseInlineTokens = !literalText && inlineTokens;
   const clampEditorCursor = (text: string, position: number) =>
-    literalText
+    !parseInlineTokens
       ? Math.max(
           0,
           Math.min(text.length, Number.isFinite(position) ? Math.floor(position) : text.length),
         )
       : clampCollapsedComposerCursor(text, position);
   const expandEditorCursor = (text: string, position: number) =>
-    literalText ? position : expandCollapsedComposerCursor(text, position);
+    !parseInlineTokens ? position : expandCollapsedComposerCursor(text, position);
 
   const latestValueRef = useRef(value);
   // The editor config is built once, so its handlers reach the current callbacks through here.
@@ -1047,7 +1053,7 @@ function ComposerPromptEditorTiptapInner(
     value,
     cursor: initialCursor,
     expandedCursor: initialExpandedCursor,
-    contextIds: literalText ? [] : collectInlineContextIds(value),
+    contextIds: parseInlineTokens ? collectInlineContextIds(value) : [],
   });
   const selectionRangeRef = useRef({ start: initialExpandedCursor, end: initialExpandedCursor });
   const isApplyingControlledUpdateRef = useRef(false);
@@ -1077,7 +1083,7 @@ function ComposerPromptEditorTiptapInner(
 
   const handleEditorChange = (updated: TiptapEditor, transaction: Transaction) => {
     const map = serializeEditorDoc(updated.state.doc);
-    const contextIds = literalText ? [] : [...map.contextIds];
+    const contextIds = parseInlineTokens ? [...map.contextIds] : [];
     const { from, to } = updated.state.selection;
     const fromFlat = pmToFlat(map, from);
     const toFlat = pmToFlat(map, to);
@@ -1086,7 +1092,11 @@ function ComposerPromptEditorTiptapInner(
       0,
       Math.min(map.value.length, flatToMarkdown(map, fromFlat)),
     );
-    const nextCursor = collapseExpandedComposerCursor(map.value, nextExpandedCursor, literalText);
+    const nextCursor = collapseExpandedComposerCursor(
+      map.value,
+      nextExpandedCursor,
+      !parseInlineTokens,
+    );
     const nextSelectionRange = {
       start: Math.min(nextExpandedCursor, flatToMarkdown(map, toFlat)),
       end: Math.max(nextExpandedCursor, flatToMarkdown(map, toFlat)),
@@ -1143,7 +1153,7 @@ function ComposerPromptEditorTiptapInner(
       "composer-tiptap -m-1 block max-h-52 min-h-[calc(2lh+--spacing(2))] overflow-y-auto p-1 whitespace-pre-wrap wrap-break-word bg-transparent leading-relaxed text-foreground focus:outline-none",
       className,
     ),
-    "data-testid": "composer-editor",
+    "data-testid": testId,
     "data-composer-rich-text": richText ? "true" : "false",
     role: "textbox",
     "aria-multiline": "true",
@@ -1172,6 +1182,7 @@ function ComposerPromptEditorTiptapInner(
       content: buildDocJson(value, (name) => composerSkillMeta(skills, name), {
         styling: richText,
         literalText,
+        inlineTokens: parseInlineTokens,
         isKnownModel: (instanceId, model) => modelKeys.has(modelMentionKey(instanceId, model)),
       }),
       editable: !disabled,
@@ -1494,10 +1505,10 @@ function ComposerPromptEditorTiptapInner(
           }
           const importFragment = readCallbacks().importContextFragment;
           let text =
-            !literalText && importFragment
+            parseInlineTokens && importFragment
               ? importPastedComposerText(clipboardData, importFragment)
               : pastedText;
-          const tokens = literalText ? [] : collectComposerPromptInlineTokens(`${text}\n`);
+          const tokens = parseInlineTokens ? collectComposerPromptInlineTokens(`${text}\n`) : [];
           const isChip = (token: (typeof tokens)[number] | undefined) =>
             token?.type === "mention" ||
             (token?.type === "skill" && skillLabelFor(token.value) !== null) ||
@@ -1513,7 +1524,7 @@ function ComposerPromptEditorTiptapInner(
           }
           const { $from } = view.state.selection;
           const lineBefore = $from.parent.textBetween(0, $from.parentOffset, undefined, "\uFFFC");
-          const literalLength = literalText
+          const literalLength = !parseInlineTokens
             ? 0
             : pastedPathQueryLength(lineBefore, text, readCallbacks().isPathQueryActive?.());
           const editorInstance = (view.dom as TiptapEditorHTMLElement).editor;
@@ -1525,7 +1536,14 @@ function ComposerPromptEditorTiptapInner(
             insertMarkdownParagraphs(
               text,
               skillLabelFor,
-              { styling: richText, blocks: !nested, literalText, literalLength, isKnownModel },
+              {
+                styling: richText,
+                blocks: !nested,
+                literalText,
+                inlineTokens: parseInlineTokens,
+                literalLength,
+                isKnownModel,
+              },
               (content) => {
                 editorInstance
                   .chain()
@@ -1559,7 +1577,7 @@ function ComposerPromptEditorTiptapInner(
       },
       onUpdate: ({ editor: updated, transaction }) => {
         // Undo can restore a chip for a skill or model the environment no longer offers.
-        if (!literalText && isHistoryTransaction(transaction)) {
+        if (parseInlineTokens && isHistoryTransaction(transaction)) {
           const stale = skillChipReplacements(
             updated.state.doc,
             skillLabelFor,
@@ -1709,7 +1727,12 @@ function ComposerPromptEditorTiptapInner(
     if (previousSnapshot.value !== value) {
       saveCitationDraft(editor, previousSnapshot.value);
       editor.commands.setContent(
-        buildDocJson(value, skillLabelFor, { styling: richText, literalText, isKnownModel }),
+        buildDocJson(value, skillLabelFor, {
+          styling: richText,
+          literalText,
+          inlineTokens: parseInlineTokens,
+          isKnownModel,
+        }),
         {
           emitUpdate: false,
         },
@@ -1754,6 +1777,7 @@ function ComposerPromptEditorTiptapInner(
     expandEditorCursor,
     initialExpandedCursor,
     literalText,
+    parseInlineTokens,
     richText,
     skillLabelFor,
     isKnownModel,
@@ -1763,14 +1787,14 @@ function ComposerPromptEditorTiptapInner(
   // Reconcile loaded or switched provider skills and models without rebuilding citation node views.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- replaces skill and model chip nodes in the Tiptap document when the provider skill or model list loads or changes
   useEffect(() => {
-    if (!editor || literalText) return;
+    if (!editor || !parseInlineTokens) return;
     const replacements = skillChipReplacements(
       editor.state.doc,
       (name) => composerSkillMeta(skills, name),
       (instanceId, model) => modelKeys.has(modelMentionKey(instanceId, model)),
     );
     if (replacements.length > 0) replaceSkillChips(editor, replacements);
-  }, [editor, literalText, modelKeys, skills]);
+  }, [editor, parseInlineTokens, modelKeys, skills]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the mounted editor's visible text anchored while its DOM width changes
   useLayoutEffect(() => {
@@ -2013,6 +2037,7 @@ function insertMarkdownParagraphs(
     styling: boolean;
     blocks?: boolean;
     literalText?: boolean;
+    inlineTokens?: boolean;
     literalLength?: number;
     isKnownModel?: IsKnownModel;
   },

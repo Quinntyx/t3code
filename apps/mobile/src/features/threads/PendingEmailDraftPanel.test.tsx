@@ -1,0 +1,230 @@
+import { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import type { EmailRequestItem } from "@t3tools/client-runtime/email-request";
+import * as DateTime from "effect/DateTime";
+import { Atom } from "effect/reactivity";
+import type { ReactNode } from "react";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { describe, expect, it, vi } from "vite-plus/test";
+
+const mockState = vi.hoisted(() => ({
+  answerCalls: [] as Array<unknown>,
+  updateDraftCalls: [] as Array<unknown>,
+  answerAtom: null as unknown,
+}));
+
+type Children = { children?: ReactNode };
+
+vi.mock("react-native", () => ({
+  Platform: { OS: "android" },
+  Keyboard: { dismiss: vi.fn() },
+  ActivityIndicator: () => null,
+  Modal: ({ visible, children }: Children & { visible?: boolean }) =>
+    visible ? <div data-modal="true">{children}</div> : null,
+  View: ({ children }: Children) => <div>{children}</div>,
+  ScrollView: ({ children }: Children) => <div>{children}</div>,
+  Pressable: ({
+    children,
+    onPress,
+    accessibilityLabel,
+  }: Children & { onPress?: () => void; accessibilityLabel?: string }) => (
+    <button type="button" aria-label={accessibilityLabel} onClick={onPress}>
+      {children}
+    </button>
+  ),
+}));
+
+vi.mock("react-native-reanimated", () => ({
+  default: { View: ({ children }: Children) => <div>{children}</div> },
+}));
+
+vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
+vi.mock("../../components/ui/AppText", () => ({
+  AppText: ({ children, testID }: Children & { testID?: string }) => (
+    <span data-testid={testID}>{children}</span>
+  ),
+  AppTextInput: (props: {
+    accessibilityLabel?: string;
+    value?: string;
+    onChangeText?: (value: string) => void;
+    onFocus?: () => void;
+    onBlur?: () => void;
+  }) => (
+    <input
+      aria-label={props.accessibilityLabel}
+      value={props.value ?? ""}
+      onChange={(event) => props.onChangeText?.(event.currentTarget.value)}
+      onFocus={props.onFocus}
+      onBlur={props.onBlur}
+    />
+  ),
+}));
+vi.mock("../../components/ui/Button", () => ({
+  Button: (props: { label: string; onPress?: () => void; disabled?: boolean }) => (
+    <button type="button" disabled={props.disabled} onClick={props.onPress}>
+      {props.label}
+    </button>
+  ),
+}));
+vi.mock("../../lib/attachmentUpload", () => ({
+  uploadComposerAttachment: vi.fn(),
+}));
+vi.mock("../../lib/composerImages", () => ({
+  pickComposerFiles: vi.fn(async () => ({ attachments: [] })),
+  pickComposerMedia: vi.fn(async () => ({ attachments: [] })),
+}));
+vi.mock("../../state/server", () => ({
+  serverEnvironment: {
+    answerEmailRequest: { kind: "answer", permissionAtom: () => mockState.answerAtom },
+    updateEmailDraft: { kind: "update", permissionAtom: () => mockState.answerAtom },
+    searchEmailInbox: { kind: "search", permissionAtom: () => mockState.answerAtom },
+    resolveEmailReply: { kind: "resolve", permissionAtom: () => mockState.answerAtom },
+  },
+}));
+vi.mock("../../state/use-atom-command", () => ({
+  useAtomCommand: (command: { kind?: string }) => async (args: { input: unknown }) => {
+    if (command.kind === "answer") {
+      mockState.answerCalls.push(args.input);
+      return { _tag: "Success" as const, value: undefined };
+    }
+    if (command.kind === "update") {
+      mockState.updateDraftCalls.push(args.input);
+      const payload = args.input as { draft: EmailRequestItem["draft"]; baseRevision?: number };
+      return {
+        _tag: "Success" as const,
+        value: {
+          draft: payload.draft,
+          revision: (payload.baseRevision ?? 1) + 1,
+          lastEditedBy: "user" as const,
+        },
+      };
+    }
+    return { _tag: "Success" as const, value: { available: false, accounts: [], messages: [] } };
+  },
+}));
+
+import { PendingEmailDraftPanel } from "./PendingEmailDraftPanel";
+
+const envId = EnvironmentId.make("env-mobile-email");
+const threadId = ThreadId.make("thread-mobile-email");
+const now = DateTime.makeUnsafe("2026-12-06T12:00:00Z");
+
+function makeEmailItem(
+  id: string,
+  subject: string,
+  body: string,
+  ordinal: number,
+): EmailRequestItem {
+  return {
+    id: TurnItemId.make(id),
+    threadId,
+    runId: null,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal,
+    status: "waiting",
+    title: subject,
+    startedAt: now,
+    completedAt: null,
+    updatedAt: now,
+    type: "email_request",
+    accounts: [{ name: "work", from: "Me <me@example.com>" }],
+    draft: {
+      account: "work",
+      to: ["ada@example.com"],
+      cc: [],
+      bcc: [],
+      subject,
+      body,
+    },
+    initialDraft: {
+      account: "work",
+      to: ["ada@example.com"],
+      cc: [],
+      bcc: [],
+      subject,
+      body,
+    },
+    draftRevision: 1,
+    agentSeenRevision: 1,
+    lastEditedBy: "agent",
+    emailStatus: "pending",
+  };
+}
+
+describe("PendingEmailDraftPanel (mobile)", () => {
+  it("paginates pending drafts, reports input focus ownership for Android keyboard stability, and preserves edits on discard", async () => {
+    mockState.answerCalls = [];
+    mockState.updateDraftCalls = [];
+    mockState.answerAtom = Atom.make(true);
+
+    const focusChanges: boolean[] = [];
+    const first = makeEmailItem("m-email-1", "Mobile First", "Body 1", 1);
+    const second = makeEmailItem("m-email-2", "Mobile Second", "Body 2", 2);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <PendingEmailDraftPanel
+            environmentId={envId}
+            pendingEmailRequests={[first, second]}
+            onInputFocusChange={(focused) => focusChanges.push(focused)}
+          />,
+        );
+      });
+
+      expect(
+        container.querySelector('[data-testid="email-draft-pagination-count"]')?.textContent,
+      ).toBe("1/2");
+
+      // Focus subject input -> notifies owned keyboard focus = true (prevents Android keyboard drop).
+      const subjectInput = container.querySelector(
+        'input[aria-label="Subject"]',
+      ) as HTMLInputElement;
+      expect(subjectInput.value).toBe("Mobile First");
+      await act(async () => {
+        subjectInput.focus();
+      });
+      expect(focusChanges.at(-1)).toBe(true);
+
+      // Paginate to second draft.
+      const nextBtn = container.querySelector(
+        'button[aria-label="Next email draft"]',
+      ) as HTMLButtonElement;
+      await act(async () => {
+        nextBtn.click();
+      });
+      expect(
+        container.querySelector('[data-testid="email-draft-pagination-count"]')?.textContent,
+      ).toBe("2/2");
+      const secondSubject = container.querySelector(
+        'input[aria-label="Subject"]',
+      ) as HTMLInputElement;
+      expect(secondSubject.value).toBe("Mobile Second");
+
+      // Discard preserves current draft payload.
+      const discardBtn = Array.from(container.querySelectorAll("button")).find(
+        (btn) => btn.textContent === "Discard",
+      );
+      await act(async () => {
+        discardBtn?.click();
+      });
+      expect(mockState.answerCalls).toHaveLength(1);
+      expect(mockState.answerCalls[0]).toMatchObject({
+        turnItemId: second.id,
+        answer: { type: "discard", draft: { subject: "Mobile Second" } },
+      });
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+    }
+  });
+});

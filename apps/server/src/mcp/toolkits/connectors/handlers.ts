@@ -41,7 +41,7 @@ export const emailConnector = (
   const drafts = scope.thread !== undefined && scope.email !== false;
   const inbox = scope.thread !== undefined && scope.emailInbox === true;
   const tools = [
-    ...(drafts ? ["compose_email"] : []),
+    ...(drafts ? ["compose_email", "read_email_draft", "edit_email_draft"] : []),
     ...(inbox
       ? ["email_accounts", "email_search", "email_read", "email_attachment", "email_refresh"]
       : []),
@@ -137,6 +137,50 @@ export const layer = McpToolAccess.toLayer(ConnectorsToolkit, {
       return yield* emailRequests.draft({
         threadId: thread.thread.threadId,
         providerInstanceId: thread.thread.providerInstanceId,
+        requestNamespace: scope.requestNamespace,
+        request,
+      });
+    }),
+  ),
+  read_email_draft: McpToolAccess.readsAsCaller((request) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      if (scope.email === false) {
+        return yield* new OrchestratorMcpFailure({ code: "capability_denied", message: EMAIL_OFF });
+      }
+      const thread = yield* McpInvocationContext.requireThreadScope(scope, "read_email_draft");
+      if (thread.thread.botSession === true) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message:
+            "Persistent bot sessions cannot access thread email drafts directly; delegate to a worker thread.",
+        });
+      }
+      const emailRequests = yield* EmailRequests.EmailRequests;
+      return yield* emailRequests.readDraft({
+        threadId: thread.thread.threadId,
+        requestNamespace: scope.requestNamespace,
+        request,
+      });
+    }),
+  ),
+  edit_email_draft: McpToolAccess.actsAsCaller((request) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      if (scope.email === false) {
+        return yield* new OrchestratorMcpFailure({ code: "capability_denied", message: EMAIL_OFF });
+      }
+      const thread = yield* McpInvocationContext.requireThreadScope(scope, "edit_email_draft");
+      if (thread.thread.botSession === true) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message:
+            "Persistent bot sessions cannot edit thread email drafts directly; delegate to a worker thread.",
+        });
+      }
+      const emailRequests = yield* EmailRequests.EmailRequests;
+      return yield* emailRequests.editDraft({
+        threadId: thread.thread.threadId,
         requestNamespace: scope.requestNamespace,
         request,
       });

@@ -1,0 +1,107 @@
+import {
+  flushPendingEmailDraftEdits,
+  type EmailRequestItem,
+} from "@t3tools/client-runtime/email-request";
+import type { EnvironmentId } from "@t3tools/contracts";
+import { T, useGT } from "gt-react";
+import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, MailIcon } from "lucide-react";
+import { memo, useState } from "react";
+
+import { cn } from "~/lib/utils";
+import { Button } from "../ui/button";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
+import { ComposerBanner } from "./ComposerBanner";
+import { EmailDraftComposer } from "./EmailRequestCard";
+
+export const ComposerEmailDraftPanel = memo(function ComposerEmailDraftPanel(props: {
+  readonly environmentId: EnvironmentId;
+  readonly pendingEmailRequests: ReadonlyArray<EmailRequestItem>;
+}) {
+  const gt = useGT();
+  const { pendingEmailRequests } = props;
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [collapsed, setCollapsed] = useState(false);
+
+  if (pendingEmailRequests.length === 0) return null;
+
+  const matchedIndex =
+    selectedId === null
+      ? -1
+      : pendingEmailRequests.findIndex((candidate) => candidate.id === selectedId);
+  const activeIndex = matchedIndex >= 0 ? matchedIndex : 0;
+  const activeItem = pendingEmailRequests[activeIndex]!;
+  const total = pendingEmailRequests.length;
+  const subjectPreview = activeItem.draft.subject.trim() || gt("(no subject)");
+
+  const goToIndex = async (nextIndex: number) => {
+    const wrapped = (nextIndex + total) % total;
+    const nextItem = pendingEmailRequests[wrapped];
+    if (!nextItem || nextItem.id === activeItem.id) return;
+    await flushPendingEmailDraftEdits(props.environmentId, activeItem.threadId);
+    setSelectedId(nextItem.id);
+  };
+
+  return (
+    <div data-email-draft-panel="true">
+      <Collapsible open={!collapsed} onOpenChange={(open) => setCollapsed(!open)}>
+        <ComposerBanner.Row className="px-2 py-1">
+          <ComposerBanner.Icon>
+            <MailIcon className="size-3.5" aria-hidden />
+          </ComposerBanner.Icon>
+          <CollapsibleTrigger
+            render={<button type="button" />}
+            aria-label={collapsed ? gt("Show email draft") : gt("Hide email draft")}
+            data-email-draft-toggle={collapsed ? "collapsed" : "expanded"}
+            className="col-start-2 row-start-1 flex min-w-0 cursor-pointer items-center gap-1 rounded-(--composer-banner-inner-radius) px-1 py-0.5 text-start hover:bg-foreground/5 focus-visible:outline-2 focus-visible:outline-ring"
+          >
+            <span className="shrink-0 font-medium text-foreground">
+              <T>Email draft</T>
+            </span>
+            <ComposerBanner.Separator />
+            <span className="min-w-0 flex-1 truncate text-muted-foreground">{subjectPreview}</span>
+          </CollapsibleTrigger>
+          <ComposerBanner.Actions className="gap-0.5">
+            {total > 1 ? (
+              <span className="inline-flex items-center gap-0.5">
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label={gt("Previous email draft")}
+                  onClick={() => void goToIndex(activeIndex - 1)}
+                >
+                  <ChevronLeftIcon className="size-3.5" />
+                </Button>
+                <ComposerBanner.Count data-testid="email-draft-pagination-count">
+                  {activeIndex + 1}/{total}
+                </ComposerBanner.Count>
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label={gt("Next email draft")}
+                  onClick={() => void goToIndex(activeIndex + 1)}
+                >
+                  <ChevronRightIcon className="size-3.5" />
+                </Button>
+              </span>
+            ) : null}
+            <CollapsibleTrigger
+              render={<Button type="button" size="icon-xs" variant="ghost" />}
+              aria-label={collapsed ? gt("Show email draft") : gt("Hide email draft")}
+            >
+              <ChevronDownIcon className={cn("size-3.5", collapsed && "rotate-180")} />
+            </CollapsibleTrigger>
+          </ComposerBanner.Actions>
+        </ComposerBanner.Row>
+        <CollapsiblePanel>
+          <EmailDraftComposer
+            key={activeItem.id}
+            environmentId={props.environmentId}
+            item={activeItem}
+          />
+        </CollapsiblePanel>
+      </Collapsible>
+    </div>
+  );
+});

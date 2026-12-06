@@ -2705,6 +2705,13 @@ export function buildThreadFeed(
     const item = row.item;
     if (turnItemIsWorkspacePreparation(item) && !item.deferredWork) continue;
     if (item.type === "todo_list" || item.type === "checkpoint") continue;
+    // Local pending email drafts mount above the composer instead of sitting fixed in the feed.
+    if (
+      item.type === "email_request" &&
+      item.emailStatus === "pending" &&
+      row.visibility === "local"
+    )
+      continue;
     if (
       item.type === "user_message" &&
       item.inputIntent === "queued_turn" &&

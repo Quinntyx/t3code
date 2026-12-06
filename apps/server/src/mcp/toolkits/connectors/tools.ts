@@ -11,8 +11,12 @@ import {
   EmailTagResult,
   OrchestratorMcpComposeEmailInput,
   OrchestratorMcpComposeEmailResult,
+  OrchestratorMcpEditEmailDraftInput,
+  OrchestratorMcpEditEmailDraftResult,
   OrchestratorMcpExternalConnectorsResult,
   OrchestratorMcpFailure,
+  OrchestratorMcpReadEmailDraftInput,
+  OrchestratorMcpReadEmailDraftResult,
 } from "@t3tools/contracts";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
@@ -37,7 +41,7 @@ const ExternalConnectorsTool = Tool.make("external_connectors", {
 
 const ComposeEmailTool = Tool.make("compose_email", {
   description:
-    "Draft an email or reply in a card for the user to review, edit and send or discard. A request to reply authorizes a draft, never an unreviewed send. Always use this tool, not a shell, SMTP or mail client. Returns `pending`; the outcome arrives as a message in this thread. Do not wait, poll, or call it again to check.",
+    "Draft a Markdown email or reply (rendered to HTML on send, with optional attachments) in the composer for the user to review, edit and send or discard. A request to reply authorizes a draft, never an unreviewed send. Always use this tool, not a shell, SMTP or mail client. Returns `pending` and `turnItemId`; the outcome arrives as a message in this thread. Use `read_email_draft` to inspect user edits (including after send or discard) and `edit_email_draft` to update an open draft.",
   parameters: OrchestratorMcpComposeEmailInput,
   success: OrchestratorMcpComposeEmailResult,
   failure: OrchestratorMcpFailure,
@@ -51,6 +55,42 @@ const ComposeEmailTool = Tool.make("compose_email", {
   .annotate(Tool.Title, "Draft an email for the user to send")
   .annotate(Tool.Destructive, false)
   .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWhileEmailOff);
+
+const ReadEmailDraftTool = Tool.make("read_email_draft", {
+  description:
+    "Read the current text, recipients, reply context, attachments, and user edits of an email draft in this thread (works while pending, and after sent or discarded). Call this before `edit_email_draft` whenever the user may have edited the draft.",
+  parameters: OrchestratorMcpReadEmailDraftInput,
+  success: OrchestratorMcpReadEmailDraftResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    EmailRequests.EmailRequests,
+  ],
+})
+  .annotate(Tool.Title, "Read an email draft")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWhileEmailOff);
+
+const EditEmailDraftTool = Tool.make("edit_email_draft", {
+  description:
+    "Update an open email draft in this thread (recipients, subject, Markdown body or targeted edits, reply target, or attachments). Fails with a conflict error if the user edited the draft since you last read it. Call `read_email_draft` first so user edits are never overwritten.",
+  parameters: OrchestratorMcpEditEmailDraftInput,
+  success: OrchestratorMcpEditEmailDraftResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    EmailRequests.EmailRequests,
+  ],
+})
+  .annotate(Tool.Title, "Edit an open email draft")
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWhileEmailOff);
 
 const EmailAccountsTool = Tool.make("email_accounts", {
@@ -140,6 +180,8 @@ const EmailRefreshTool = Tool.make("email_refresh", {
 export const ConnectorsToolkit = Toolkit.make(
   ExternalConnectorsTool,
   ComposeEmailTool,
+  ReadEmailDraftTool,
+  EditEmailDraftTool,
   EmailAccountsTool,
   EmailSearchTool,
   EmailReadTool,

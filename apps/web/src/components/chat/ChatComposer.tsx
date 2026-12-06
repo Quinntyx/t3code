@@ -228,6 +228,10 @@ import {
 import { CollapsedComposerStopAction, ComposerPrimaryActions } from "./ComposerPrimaryActions";
 import { ComposerFooterPrimaryActions } from "./ComposerFooterControls";
 import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
+import { ComposerEmailDraftPanel } from "./ComposerEmailDraftPanel";
+import type { EmailRequestItem } from "@t3tools/client-runtime/email-request";
+
+const EMPTY_PENDING_EMAIL_REQUESTS: ReadonlyArray<EmailRequestItem> = [];
 import { resolveComposerMenuActiveItemId } from "./composerMenuHighlight";
 import { buildPullRequestReferenceContext } from "../pullRequest/pullRequestDetail.logic";
 import { getComposerPromptInjectionState, getComposerReasoningStep } from "./composerProviderState";
@@ -424,6 +428,7 @@ export interface ChatComposerProps {
   pendingApprovals: PendingApproval[];
   onHeldRequestIdsChange: (requestIds: ReadonlySet<string>) => void;
   pendingUserInputs: PendingUserInput[];
+  pendingEmailRequests?: ReadonlyArray<EmailRequestItem>;
   activePendingIsResponding: boolean;
   respondingRequestIds: RuntimeRequestId[];
 
@@ -567,6 +572,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     pendingApprovals,
     onHeldRequestIdsChange,
     pendingUserInputs: incomingPendingUserInputs,
+    pendingEmailRequests = EMPTY_PENDING_EMAIL_REQUESTS,
     activePendingIsResponding: incomingPendingIsResponding,
     respondingRequestIds,
     runtimeMode,
@@ -3936,18 +3942,38 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }}
       onDragEnterCapture={(event) => {
         if (isInsideRestingComposerControlScope(event.target)) return;
+        if (
+          event.target instanceof Element &&
+          event.target.closest('[data-email-draft-panel="true"]')
+        )
+          return;
         composerMentionDragHandlers.onDragEnter(event);
       }}
       onDragOverCapture={(event) => {
         if (isInsideRestingComposerControlScope(event.target)) return;
+        if (
+          event.target instanceof Element &&
+          event.target.closest('[data-email-draft-panel="true"]')
+        )
+          return;
         composerMentionDragHandlers.onDragOver(event);
       }}
       onDragLeaveCapture={(event) => {
         if (isInsideRestingComposerControlScope(event.target)) return;
+        if (
+          event.target instanceof Element &&
+          event.target.closest('[data-email-draft-panel="true"]')
+        )
+          return;
         onComposerMentionDragLeaveCapture(event);
       }}
       onDropCapture={(event) => {
         if (isInsideRestingComposerControlScope(event.target)) return;
+        if (
+          event.target instanceof Element &&
+          event.target.closest('[data-email-draft-panel="true"]')
+        )
+          return;
         composerMentionDragHandlers.onDrop(event);
       }}
       className="mx-auto w-full min-w-0 max-w-(--chat-content-max-width)"
@@ -3957,6 +3983,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       <ComposerBanner.Dock>
         <ComposerBanner.Column>
           <ComposerBannerStack items={shelfItems} />
+          {pendingEmailRequests.length > 0 ? (
+            <ComposerBanner.Attachment>
+              <ComposerBanner.Root data-chat-composer-email-drawer="true" variant="info">
+                <ComposerEmailDraftPanel
+                  environmentId={environmentId}
+                  pendingEmailRequests={pendingEmailRequests}
+                />
+              </ComposerBanner.Root>
+            </ComposerBanner.Attachment>
+          ) : null}
           {showComposerTopDrawer ? (
             <ComposerBanner.Attachment>
               <ComposerBanner.Root data-chat-composer-top-drawer="true" variant="info">

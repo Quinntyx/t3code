@@ -67,6 +67,19 @@ export class MailInbox extends Context.Service<
     readonly attachment: (
       input: EmailAttachmentInput,
     ) => Effect.Effect<typeof EmailAttachmentResult.Type, EmailInboxError>;
+    readonly attachmentBytes: (input: {
+      readonly account: string;
+      readonly messageId: string;
+      readonly part: number;
+      readonly maxBytes?: number;
+    }) => Effect.Effect<
+      {
+        readonly contentType: string;
+        readonly filename?: string;
+        readonly bytes: Uint8Array;
+      },
+      EmailInboxError
+    >;
     readonly refresh: () => Effect.Effect<typeof EmailRefreshResult.Type, EmailInboxError>;
     readonly replyContext: (
       ref: EmailMessageRef,
@@ -503,6 +516,71 @@ const make = Effect.gen(function* () {
       untrusted: true as const,
     };
   });
+  const attachmentBytes = Effect.fn("MailInbox.attachmentBytes")(function* (input: {
+    readonly account: string;
+    readonly messageId: string;
+    readonly part: number;
+    readonly maxBytes?: number;
+  }) {
+    const request = yield* decodeAttachment({
+      account: input.account,
+      messageId: input.messageId,
+      part: input.part,
+    });
+    const message = yield* loadMessage(request, true);
+    const part = partsOf(message).find((item) => item.id === request.part);
+    if (part === undefined) return yield* new EmailInboxError({ reason: "unknown_part" });
+    const { settings, query } = yield* configuration(request.account);
+    const limit = Math.min(input.maxBytes ?? 25 * 1024 * 1024, OUTPUT_LIMIT);
+    const extracted = yield* Effect.gen(function* () {
+      const handle = yield* spawner.spawn(
+        ChildProcess.make(
+          "notmuch",
+          [
+            ...(settings.emailNotmuchConfigFile
+              ? [`--config=${expandHome(settings.emailNotmuchConfigFile)}`]
+              : []),
+            "show",
+            "--format=raw",
+            `--part=${request.part}`,
+            "--entire-thread=false",
+            "--decrypt=false",
+            "--",
+            scopedQuery(query, exactId(request.messageId)),
+          ],
+          { stdin: "ignore", stderr: "ignore", shell: false },
+        ),
+      );
+      return yield* Effect.all(
+        [
+          handle.stdout.pipe(
+            Stream.mapError((cause) => new EmailInboxError({ reason: "backend_failed", cause })),
+            Stream.limitBytes(limit, () =>
+              Stream.fail(new EmailInboxError({ reason: "output_limit" })),
+            ),
+            Stream.runCollect,
+            Effect.map((chunks) => Buffer.concat(chunks)),
+          ),
+          handle.exitCode,
+        ],
+        { concurrency: "unbounded" },
+      );
+    }).pipe(
+      Effect.mapError((cause) =>
+        isInboxError(cause) ? cause : new EmailInboxError({ reason: "backend_failed", cause }),
+      ),
+      Effect.scoped,
+      Effect.timeoutOption(30_000),
+    );
+    if (Option.isNone(extracted)) return yield* new EmailInboxError({ reason: "timeout" });
+    const [bytes, code] = extracted.value;
+    if (code !== 0) return yield* new EmailInboxError({ reason: "backend_failed" });
+    return {
+      contentType: part["content-type"],
+      ...(part.filename === undefined ? {} : { filename: part.filename }),
+      bytes: new Uint8Array(bytes),
+    };
+  });
   const refresh = Effect.fn("MailInbox.refresh")(function* () {
     return yield* refreshLock.withPermit(
       Effect.gen(function* () {
@@ -567,12 +645,23 @@ const make = Effect.gen(function* () {
     if (raw.value.length > 128_000) return yield* new EmailInboxError({ reason: "output_limit" });
     const headers = { ...message.headers };
     for (const line of raw.value.replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/)) {
-      const match = /^(Reply-To|References|Message-ID):\s*(.*)$/i.exec(line);
+      const match = /^(Reply-To|References|Message-ID|To|Cc|From|Subject|Date):\s*(.*)$/i.exec(
+        line,
+      );
       if (match?.[1] && match[2]) headers[match[1].toLowerCase()] = match[2];
     }
     return { ...summary(ref.account, message), headers };
   });
-  return MailInbox.of({ accounts, search, read, tag, attachment, refresh, replyContext });
+  return MailInbox.of({
+    accounts,
+    search,
+    read,
+    tag,
+    attachment,
+    attachmentBytes,
+    refresh,
+    replyContext,
+  });
 });
 
 export const layer = Layer.effect(MailInbox, make);

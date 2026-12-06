@@ -751,7 +751,10 @@ it("lists enabled feature tools and sends chips as T3 projects them", () => {
 
   for (const [email, expected] of [
     [undefined, []],
-    [{ drafts: true, inbox: false, tagging: true }, ["compose_email"]],
+    [
+      { drafts: true, inbox: false, tagging: true },
+      ["compose_email", "read_email_draft", "edit_email_draft"],
+    ],
     [
       { drafts: false, inbox: true, tagging: false },
       ["email_accounts", "email_search", "email_read", "email_attachment", "email_refresh"],
@@ -760,6 +763,8 @@ it("lists enabled feature tools and sends chips as T3 projects them", () => {
       { drafts: true, inbox: true, tagging: true },
       [
         "compose_email",
+        "read_email_draft",
+        "edit_email_draft",
         "email_accounts",
         "email_search",
         "email_read",
@@ -775,7 +780,13 @@ it("lists enabled feature tools and sends chips as T3 projects them", () => {
       email,
     })
       .t3.map((tool) => normalizeToolName(tool.name))
-      .filter((name) => name.startsWith("email_") || name === "compose_email");
+      .filter(
+        (name) =>
+          name.startsWith("email_") ||
+          name === "compose_email" ||
+          name === "read_email_draft" ||
+          name === "edit_email_draft",
+      );
     assert.deepEqual(enabled, [...expected]);
   }
 

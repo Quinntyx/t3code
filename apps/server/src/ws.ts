@@ -2352,6 +2352,12 @@ export const layerWsRpc = (
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(emailRequests.answer(input)),
           ),
+        [WS_METHODS.emailUpdateDraft]: (input) =>
+          Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
+            Effect.andThen(emailRequests.updateDraft(input)),
+          ),
+        [WS_METHODS.emailSearchInbox]: (input) => emailRequests.searchInbox(input),
+        [WS_METHODS.emailResolveReply]: (input) => emailRequests.resolveReply(input),
         [WS_METHODS.emailListAccounts]: () => mailer.report,
         [WS_METHODS.agentFeedbackAnswerRequest]: (input) => feedbackStore.answer(input),
         [WS_METHODS.scheduledTasksListWebhookDeliveries]: (input) =>

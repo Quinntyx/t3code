@@ -4,6 +4,7 @@ import {
   type OrchestrationV2EmailAccount,
   type OrchestrationV2EmailDraft,
 } from "@t3tools/contracts";
+import { renderEmailMarkdownToHtml } from "@t3tools/shared/emailHtml";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -29,13 +30,22 @@ import {
 const CREDENTIAL_TIMEOUT = Duration.seconds(30);
 const SMTP_TIMEOUTS = { connectionTimeout: 30_000, greetingTimeout: 30_000, socketTimeout: 60_000 };
 
+export interface ResolvedEmailAttachment {
+  readonly filename: string;
+  readonly contentType: string;
+  readonly content: Uint8Array;
+}
+
 /** Sends mail as the server host's aerc accounts. */
 export class Mailer extends Context.Service<
   Mailer,
   {
     /** Empty when this host has no aerc account that can send. */
     readonly accounts: Effect.Effect<ReadonlyArray<OrchestrationV2EmailAccount>>;
-    readonly send: (draft: OrchestrationV2EmailDraft) => Effect.Effect<void, EmailRequestError>;
+    readonly send: (
+      draft: OrchestrationV2EmailDraft,
+      attachments?: ReadonlyArray<ResolvedEmailAttachment>,
+    ) => Effect.Effect<void, EmailRequestError>;
     /** Every account in the configured accounts.conf and whether it can send, for settings. */
     readonly report: Effect.Effect<EmailAccountsReport>;
   }
@@ -181,10 +191,14 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const send: Mailer["Service"]["send"] = Effect.fn("Mailer.send")(function* (draft) {
+  const send: Mailer["Service"]["send"] = Effect.fn("Mailer.send")(function* (
+    draft,
+    attachments = [],
+  ) {
     const account = findAercAccount(yield* loadAccounts, draft.account);
     if (account === undefined) return yield* new EmailRequestError({ reason: "unknown_account" });
     const transport = yield* transportFor(account);
+    const html = renderEmailMarkdownToHtml(draft.body);
     // No timeout of our own: abandoning a send that may still deliver invites a duplicate on retry.
     // The transport's own socket timeouts end a stalled send as a failure.
     yield* Effect.tryPromise({
@@ -196,6 +210,16 @@ const make = Effect.gen(function* () {
           ...(draft.bcc.length > 0 ? { bcc: [...draft.bcc] } : {}),
           subject: draft.subject,
           text: draft.body,
+          html,
+          ...(attachments.length > 0
+            ? {
+                attachments: attachments.map((att) => ({
+                  filename: att.filename,
+                  content: Buffer.from(att.content),
+                  contentType: att.contentType,
+                })),
+              }
+            : {}),
           ...(draft.inReplyTo === undefined ? {} : { inReplyTo: draft.inReplyTo }),
           ...(draft.references === undefined ? {} : { references: [...draft.references] }),
         }),

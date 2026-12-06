@@ -39,6 +39,7 @@ const withService = <A, E>(
   body: (input: {
     readonly service: EmailRequests.EmailRequests["Service"];
     readonly sent: Array<OrchestrationV2EmailDraft>;
+    readonly sentAttachments: Array<ReadonlyArray<Mailer.ResolvedEmailAttachment>>;
     readonly dispatched: Array<OrchestrationV2ServerCommand>;
   }) => Effect.Effect<A, E>,
   options: {
@@ -53,15 +54,50 @@ const withService = <A, E>(
 ) =>
   Effect.gen(function* () {
     const sent: Array<OrchestrationV2EmailDraft> = [];
+    const sentAttachments: Array<ReadonlyArray<Mailer.ResolvedEmailAttachment>> = [];
     const dispatched: Array<OrchestrationV2ServerCommand> = [];
     let emailStatus: OrchestrationV2EmailRequestStatus = "pending";
     let cardId: string = turnItemId;
     let cardDraft = drafted;
+    let cardInitialDraft: OrchestrationV2EmailDraft | undefined = drafted;
+    let cardRevision = 1;
+    let cardSeenRevision = 1;
+    let cardLastEditedBy: "agent" | "user" = "agent";
     let cardEdited: ReadonlyArray<OrchestrationV2EmailEditedField> | undefined = undefined;
     let recorded = false;
     const layerDependencies = Layer.mergeAll(
       NodeCrypto.layer,
       Layer.mock(MailInbox.MailInbox)({
+        accounts: Effect.succeed({
+          accounts: [{ name: "gmail" }],
+          taggingEnabled: false,
+          refreshAvailable: false,
+        }),
+        search: () =>
+          Effect.succeed({
+            messages: [
+              {
+                account: "gmail",
+                messageId: "original@example.invalid",
+                timestamp: 1,
+                tags: ["inbox"],
+                headersTruncated: false,
+                headers: {
+                  From: "Ada <ada@example.invalid>",
+                  Subject: "Tuesday meeting",
+                },
+              },
+            ],
+            total: 1,
+            nextOffset: null,
+            freshness: "existing_index_remote_unverified" as const,
+          }),
+        attachmentBytes: () =>
+          Effect.succeed({
+            contentType: "application/pdf",
+            filename: "agenda.pdf",
+            bytes: new Uint8Array([1, 2, 3, 4]),
+          }),
         replyContext: () =>
           Effect.succeed({
             account: "gmail",
@@ -71,6 +107,9 @@ const withService = <A, E>(
             headersTruncated: false,
             headers: {
               From: "Ada <ada@example.invalid>",
+              To: "Ada <ada@gmail.com>, Bob <bob@example.invalid>",
+              Cc: "Carol <carol@example.invalid>",
+              Subject: "Tuesday meeting",
               "reply-to": "reply@example.invalid",
               references: "<earlier@example.invalid>",
               "message-id": "<original@example.invalid>",
@@ -82,7 +121,7 @@ const withService = <A, E>(
         Mailer.Mailer.of({
           accounts: Effect.succeed(accounts),
           report: Effect.succeed({ file: "accounts.conf", accounts: [] }),
-          send: (draft) =>
+          send: (draft, attachments) =>
             Effect.gen(function* () {
               if (options.sendGate !== undefined) {
                 yield* Deferred.succeed(options.sendGate.started, undefined);
@@ -95,6 +134,7 @@ const withService = <A, E>(
                 });
               }
               sent.push(draft);
+              sentAttachments.push(attachments ?? []);
             }),
         }),
       ),
@@ -104,7 +144,7 @@ const withService = <A, E>(
           Effect.sync(
             () =>
               ({
-                thread: { id: threadId, deletedAt: null },
+                thread: { id: threadId, deletedAt: null, worktreePath: null },
                 runs: [
                   {
                     id: "run-1",
@@ -120,9 +160,14 @@ const withService = <A, E>(
                     threadId,
                     runId: "run-1",
                     nodeId: "node-root",
+                    ordinal: 1,
                     type: "email_request",
                     accounts,
                     draft: cardDraft,
+                    ...(cardInitialDraft === undefined ? {} : { initialDraft: cardInitialDraft }),
+                    draftRevision: cardRevision,
+                    agentSeenRevision: cardSeenRevision,
+                    lastEditedBy: cardLastEditedBy,
                     emailStatus,
                     ...(cardEdited === undefined ? {} : { edited: cardEdited }),
                   },
@@ -133,11 +178,27 @@ const withService = <A, E>(
           Effect.sync(() => {
             dispatched.push(command);
             if (command.type !== "email_request.record") return {} as never;
+            const pendingRevisionAdvances =
+              emailStatus === "pending" &&
+              command.emailStatus === "pending" &&
+              ((command.draftRevision !== undefined && command.draftRevision > cardRevision) ||
+                (command.agentSeenRevision !== undefined &&
+                  command.agentSeenRevision > cardSeenRevision));
             cardId = command.turnItemId;
-            if (!recorded || emailRecordReplaces(emailStatus, command.emailStatus)) {
+            if (
+              !recorded ||
+              pendingRevisionAdvances ||
+              emailRecordReplaces(emailStatus, command.emailStatus)
+            ) {
+              if (!recorded) {
+                cardInitialDraft = command.initialDraft ?? command.draft;
+              }
               recorded = true;
               emailStatus = command.emailStatus;
               cardDraft = command.draft;
+              cardRevision = command.draftRevision ?? cardRevision;
+              cardSeenRevision = command.agentSeenRevision ?? cardSeenRevision;
+              cardLastEditedBy = command.lastEditedBy ?? cardLastEditedBy;
               cardEdited = command.edited;
             }
             return {} as never;
@@ -146,7 +207,7 @@ const withService = <A, E>(
     );
     return yield* Effect.gen(function* () {
       const service = yield* EmailRequests.EmailRequests;
-      return yield* body({ service, sent, dispatched });
+      return yield* body({ service, sent, sentAttachments, dispatched });
     }).pipe(Effect.provide(EmailRequests.layer.pipe(Layer.provide(layerDependencies))));
   });
 
@@ -359,6 +420,7 @@ it.effect("retrying with the same clientRequestId returns the card's current out
       const afterSend = yield* service.draft({ ...draftInput, request });
       assert.deepEqual(afterSend, {
         status: "sent",
+        turnItemId: first.turnItemId,
         message: "Email sent.",
         from: "Ada <ada@gmail.com>",
         to: edited.to,
@@ -367,6 +429,183 @@ it.effect("retrying with the same clientRequestId returns the card's current out
         subject: "Office hours",
         edited: ["from", "to", "cc", "bcc", "body"],
       });
+    }),
+  ),
+);
+
+it.effect(
+  "blocks edit_email_draft when the user edited the draft until read_email_draft is called, then allows edits",
+  () =>
+    withService(({ service }) =>
+      Effect.gen(function* () {
+        const created = yield* service.draft(draftInput);
+        if (created.status !== "pending") assert.fail("expected pending");
+
+        const userUpdate = yield* service.updateDraft({
+          threadId,
+          turnItemId: created.turnItemId,
+          baseRevision: 1,
+          draft: { ...drafted, body: "User rewrote the intro.\n\nOriginal closing." },
+        });
+        assert.equal(userUpdate.revision, 2);
+        assert.equal(userUpdate.lastEditedBy, "user");
+
+        // Attempting to edit before reading must fail with conflict.
+        const conflict = yield* service
+          .editDraft({
+            threadId,
+            requestNamespace: "test",
+            request: {
+              turnItemId: created.turnItemId,
+              body: "Stale agent overwrite",
+            },
+          })
+          .pipe(Effect.flip);
+        assert.equal(conflict.code, "conflict");
+        assert.include(conflict.message, "read_email_draft");
+
+        // Reading returns the user's changes and advances agentSeenRevision.
+        const read = yield* service.readDraft({
+          threadId,
+          requestNamespace: "test",
+          request: { turnItemId: created.turnItemId },
+        });
+        assert.equal(read.revision, 2);
+        assert.equal(read.lastEditedBy, "user");
+        assert.equal(read.draft.body, "User rewrote the intro.\n\nOriginal closing.");
+        assert.include(read.editedFields, "body");
+        assert.equal(read.initialDraft?.body, "Hi");
+
+        // Targeted edit now succeeds.
+        const edited = yield* service.editDraft({
+          threadId,
+          requestNamespace: "test",
+          request: {
+            turnItemId: created.turnItemId,
+            edits: [{ oldText: "Original closing.", newText: "Thanks,\nAda" }],
+          },
+        });
+        assert.equal(edited.revision, 3);
+        assert.equal(edited.draft.body, "User rewrote the intro.\n\nThanks,\nAda");
+      }),
+    ),
+);
+
+it.effect("preserves user edits on discard so read_email_draft can inspect what changed", () =>
+  withService(({ service, dispatched }) =>
+    Effect.gen(function* () {
+      const created = yield* service.draft(draftInput);
+      if (created.status !== "pending") assert.fail("expected pending");
+
+      yield* service.answer({
+        threadId,
+        turnItemId: created.turnItemId,
+        answer: {
+          type: "discard",
+          draft: { ...drafted, subject: "Changed before discard", body: "Unsent edits" },
+        },
+      });
+      const record = dispatched.at(-1) as Extract<
+        OrchestrationV2ServerCommand,
+        { type: "email_request.record" }
+      >;
+      assert.equal(record.emailStatus, "discarded");
+      assert.include(record.wake?.text ?? "", "Edited fields before discarding");
+
+      const read = yield* service.readDraft({
+        threadId,
+        requestNamespace: "test",
+        request: { turnItemId: created.turnItemId },
+      });
+      assert.equal(read.status, "discarded");
+      assert.equal(read.draft.subject, "Changed before discard");
+      assert.equal(read.draft.body, "Unsent edits");
+      assert.include(read.editedFields, "subject");
+      assert.include(read.editedFields, "body");
+    }),
+  ),
+);
+
+it.effect("supports replyAll, inbox search, resolveReply, and inbox MIME part attachments", () =>
+  withService(({ service, sentAttachments }) =>
+    Effect.gen(function* () {
+      const searched = yield* service.searchInbox({ query: "Tuesday" });
+      assert.isTrue(searched.available);
+      assert.equal(searched.messages.length, 1);
+
+      const resolved = yield* service.resolveReply({
+        ref: { account: "gmail", messageId: "original@example.invalid" },
+        replyAll: true,
+      });
+      assert.deepEqual(resolved.suggestedTo, ["reply@example.invalid"]);
+      assert.deepEqual(resolved.suggestedCc, [
+        "Bob <bob@example.invalid>",
+        "Carol <carol@example.invalid>",
+      ]);
+      assert.equal(resolved.suggestedSubject, "Re: Tuesday meeting");
+
+      const created = yield* service.draft({
+        ...draftInput,
+        request: {
+          to: [],
+          subject: "",
+          body: "See **attached** agenda.",
+          replyTo: { account: "gmail", messageId: "original@example.invalid" },
+          replyAll: true,
+          attachments: [
+            {
+              inboxMessage: { account: "gmail", messageId: "original@example.invalid" },
+              part: 2,
+            },
+          ],
+        },
+      });
+      if (created.status !== "pending") assert.fail("expected pending");
+
+      const read = yield* service.readDraft({
+        threadId,
+        requestNamespace: "test",
+        request: { turnItemId: created.turnItemId },
+      });
+      assert.equal(read.draft.attachments.length, 1);
+      assert.equal(read.draft.attachments[0]?.filename, "agenda.pdf");
+      assert.deepEqual(read.draft.cc, [
+        "Bob <bob@example.invalid>",
+        "Carol <carol@example.invalid>",
+      ]);
+
+      yield* service.answer({
+        threadId,
+        turnItemId: created.turnItemId,
+        answer: {
+          type: "send",
+          draft: {
+            account: "gmail",
+            to: ["reply@example.invalid"],
+            cc: read.draft.cc,
+            bcc: [],
+            subject: read.draft.subject,
+            body: read.draft.body,
+            attachments: [
+              {
+                id: read.draft.attachments[0]!.id,
+                filename: "agenda.pdf",
+                mimeType: "application/pdf",
+                sizeBytes: 4,
+                source: {
+                  kind: "inbox_part",
+                  account: "gmail",
+                  messageId: "original@example.invalid",
+                  part: 2,
+                },
+              },
+            ],
+          },
+        },
+      });
+      assert.equal(sentAttachments[0]?.length, 1);
+      assert.equal(sentAttachments[0]?.[0]?.filename, "agenda.pdf");
+      assert.equal(sentAttachments[0]?.[0]?.content.byteLength, 4);
     }),
   ),
 );

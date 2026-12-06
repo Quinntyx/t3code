@@ -232,3 +232,57 @@ it.effect("manual settle and archive close open email cards and clear waiting st
     );
   }).pipe(Effect.provide(layerTest)),
 );
+
+it.effect(
+  "allows pending draft revisions and agentSeenRevision updates while keeping initialDraft",
+  () =>
+    Effect.gen(function* () {
+      const { orchestrator, projections, threadId, run, turnItemId } =
+        yield* seedPendingDraft("revisions");
+      const userEdited = { ...draft, body: "User edited body" };
+      yield* orchestrator.dispatch({
+        type: "email_request.record",
+        commandId: CommandId.make("record-email-user-edit"),
+        threadId,
+        runId: run.id,
+        nodeId: run.rootNodeId!,
+        turnItemId,
+        accounts,
+        draft: userEdited,
+        draftRevision: 2,
+        agentSeenRevision: 1,
+        lastEditedBy: "user",
+        emailStatus: "pending",
+      });
+      const afterUser = (yield* projections.getThreadRecords(threadId, ["turnItems"], {
+        turnItemTypes: ["email_request"],
+      })).turnItems[0];
+      assert.equal(afterUser?.type, "email_request");
+      if (afterUser?.type === "email_request") {
+        assert.equal(afterUser.draft.body, "User edited body");
+        assert.equal(afterUser.initialDraft?.body, draft.body);
+        assert.equal(afterUser.draftRevision, 2);
+        assert.equal(afterUser.agentSeenRevision, 1);
+        assert.equal(afterUser.lastEditedBy, "user");
+      }
+
+      yield* orchestrator.dispatch({
+        type: "email_request.record",
+        commandId: CommandId.make("record-email-agent-read"),
+        threadId,
+        runId: run.id,
+        nodeId: run.rootNodeId!,
+        turnItemId,
+        accounts,
+        draft: userEdited,
+        draftRevision: 2,
+        agentSeenRevision: 2,
+        lastEditedBy: "user",
+        emailStatus: "pending",
+      });
+      const afterRead = (yield* projections.getThreadRecords(threadId, ["turnItems"], {
+        turnItemTypes: ["email_request"],
+      })).turnItems[0];
+      assert.equal(afterRead?.type === "email_request" ? afterRead.agentSeenRevision : null, 2);
+    }).pipe(Effect.provide(layerTest)),
+);

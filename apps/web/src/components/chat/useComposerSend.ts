@@ -1,4 +1,5 @@
 import { msg } from "gt-react";
+import { flushPendingEmailDraftEdits } from "@t3tools/client-runtime/email-request";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
@@ -484,6 +485,11 @@ export function useComposerSend(input: ComposerSendInput) {
         onAdvanceActivePendingUserInput();
       }
       return;
+    }
+
+    // Flush any unsaved local edits in open email drafts so the agent sees them on its next turn.
+    if (activeThread) {
+      await flushPendingEmailDraftEdits(environmentId, activeThread.id);
     }
 
     const notifyDirectAnnotationAttached = () => {

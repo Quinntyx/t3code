@@ -4,10 +4,10 @@ import type {
   OrchestrationV2EmailAttachment,
   OrchestrationV2EmailDraft,
   OrchestrationV2EmailReplyContext,
-  OrchestrationV2ProjectedTurnItem,
   OrchestrationV2TurnItem,
   ThreadId,
 } from "@t3tools/contracts";
+import type { ThreadStructureVisibleTurnItem } from "./state/models.ts";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
@@ -216,7 +216,7 @@ export async function flushPendingEmailDraftEdits(
 
 /** Returns local pending email drafts for the active thread in chronological order. */
 export function derivePendingEmailRequests(
-  turnItems: ReadonlyArray<OrchestrationV2ProjectedTurnItem>,
+  turnItems: ReadonlyArray<ThreadStructureVisibleTurnItem>,
 ): ReadonlyArray<EmailRequestItem> {
   const pending: Array<EmailRequestItem> = [];
   for (const row of turnItems) {

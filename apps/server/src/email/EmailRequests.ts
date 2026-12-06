@@ -1,19 +1,36 @@
-// An agent drafts an email into a card; the user edits it and the server sends it. The agent never
-// holds mail credentials. Drafting does not wait (provider CLIs abandon a long tool call): the
-// answer reaches the agent as a notification.
+// An agent drafts an email into a collaborative composer mounted above the chat input;
+// both the user and agent can read and edit it (with conflict protection so the agent
+// never overwrites unread user edits), and the server sends it as HTML when the user
+// presses Send. The agent never holds mail credentials.
 import {
   CommandId,
   EmailRequestError,
   MessageId,
   OrchestratorMcpFailure,
   TurnItemId,
+  type EmailInboxSearchRpcInput,
+  type EmailInboxSearchRpcResult,
+  type EmailMessageRef,
   type EmailRequestAnswerInput,
+  type EmailRequestUpdateDraftInput,
+  type EmailRequestUpdateDraftResult,
+  type EmailResolveReplyInput,
+  type EmailResolveReplyResult,
+  type OrchestrationV2EmailAccount,
+  type OrchestrationV2EmailAttachment,
   type OrchestrationV2EmailDraft,
   type OrchestrationV2EmailEditedField,
+  type OrchestrationV2EmailReplyContext,
   type OrchestrationV2Notification,
   type OrchestrationV2TurnItem,
   type OrchestratorMcpComposeEmailInput,
   type OrchestratorMcpComposeEmailResult,
+  type OrchestratorMcpEditEmailDraftInput,
+  type OrchestratorMcpEditEmailDraftResult,
+  type OrchestratorMcpEmailAttachmentInput,
+  type OrchestratorMcpEmailDraftView,
+  type OrchestratorMcpReadEmailDraftInput,
+  type OrchestratorMcpReadEmailDraftResult,
   type ProviderInstanceId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -21,10 +38,21 @@ import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 
+import {
+  parseThreadSegmentFromAttachmentId,
+  PENDING_ATTACHMENT_THREAD_SEGMENT,
+  planAttachmentClaim,
+  resolveAttachmentPathById,
+  SCRATCH_ATTACHMENT_THREAD_SEGMENT,
+  toSafeThreadAttachmentSegment,
+} from "../attachmentStore.ts";
+import * as ServerConfig from "../config.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { findAercAccount } from "./aercAccounts.ts";
 import * as Mailer from "./Mailer.ts";
@@ -39,22 +67,140 @@ type EmailRequestWake = {
   readonly notification: OrchestrationV2Notification;
 };
 
-const EDITABLE_FIELDS = [
-  ["from", "account"],
-  ["to", "to"],
-  ["cc", "cc"],
-  ["bcc", "bcc"],
-  ["subject", "subject"],
-  ["body", "body"],
-] as const;
+const MAX_EMAIL_ATTACHMENTS = 20;
+const MAX_EMAIL_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
+const MIME_BY_EXT: Record<string, string> = {
+  ".pdf": "application/pdf",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".txt": "text/plain",
+  ".md": "text/markdown",
+  ".csv": "text/csv",
+  ".json": "application/json",
+  ".html": "text/html",
+  ".htm": "text/html",
+  ".xml": "application/xml",
+  ".zip": "application/zip",
+  ".gz": "application/gzip",
+  ".tar": "application/x-tar",
+  ".doc": "application/msword",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xls": "application/vnd.ms-excel",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".ppt": "application/vnd.ms-powerpoint",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+};
+
+const inferMimeType = (filename: string): string => {
+  const dot = filename.lastIndexOf(".");
+  if (dot < 0) return "application/octet-stream";
+  return MIME_BY_EXT[filename.slice(dot).toLowerCase()] ?? "application/octet-stream";
+};
+
+const extractEmailAddress = (raw: string): string => {
+  const angle = /<([^<>\s]+@[^<>\s]+)>/.exec(raw)?.[1];
+  return (angle ?? raw).trim().toLowerCase();
+};
+
+const parseHeaderAddressList = (headerValue: string | undefined): Array<string> => {
+  if (!headerValue) return [];
+  const result: Array<string> = [];
+  let current = "";
+  let quoted = false;
+  let angled = false;
+  for (const ch of headerValue) {
+    if (ch === '"') quoted = !quoted;
+    else if (ch === "<") angled = true;
+    else if (ch === ">") angled = false;
+    if (!quoted && !angled && (ch === "," || ch === ";")) {
+      const trimmed = current.trim();
+      if (trimmed) result.push(trimmed);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  const trimmed = current.trim();
+  if (trimmed) result.push(trimmed);
+  return result;
+};
+
+const normalizeDraft = (draft: OrchestrationV2EmailDraft) => ({
+  account: draft.account,
+  to: draft.to,
+  cc: draft.cc,
+  bcc: draft.bcc,
+  subject: draft.subject,
+  body: draft.body,
+  inReplyTo: draft.inReplyTo ?? null,
+  references: draft.references ?? [],
+  replyTo: draft.replyTo ?? null,
+  attachments: draft.attachments ?? [],
+});
+
+const draftsEqual = (left: OrchestrationV2EmailDraft, right: OrchestrationV2EmailDraft): boolean =>
+  JSON.stringify(normalizeDraft(left)) === JSON.stringify(normalizeDraft(right));
+
+const diffDraftFields = (
+  baseline: OrchestrationV2EmailDraft,
+  current: OrchestrationV2EmailDraft,
+): Array<OrchestrationV2EmailEditedField> => {
+  const left = normalizeDraft(baseline);
+  const right = normalizeDraft(current);
+  const fields: Array<OrchestrationV2EmailEditedField> = [];
+  if (left.account !== right.account) fields.push("from");
+  if (JSON.stringify(left.to) !== JSON.stringify(right.to)) fields.push("to");
+  if (JSON.stringify(left.cc) !== JSON.stringify(right.cc)) fields.push("cc");
+  if (JSON.stringify(left.bcc) !== JSON.stringify(right.bcc)) fields.push("bcc");
+  if (left.subject !== right.subject) fields.push("subject");
+  if (left.body !== right.body) fields.push("body");
+  if (
+    JSON.stringify([left.replyTo, left.inReplyTo, left.references]) !==
+    JSON.stringify([right.replyTo, right.inReplyTo, right.references])
+  ) {
+    fields.push("replyTo");
+  }
+  if (JSON.stringify(left.attachments) !== JSON.stringify(right.attachments)) {
+    fields.push("attachments");
+  }
+  return fields;
+};
+
+const toDraftView = (
+  draft: OrchestrationV2EmailDraft,
+  accounts: ReadonlyArray<OrchestrationV2EmailAccount>,
+): OrchestratorMcpEmailDraftView => ({
+  from: findAercAccount(accounts, draft.account)?.from ?? draft.account,
+  account: draft.account,
+  to: [...draft.to],
+  cc: [...draft.cc],
+  bcc: [...draft.bcc],
+  subject: draft.subject,
+  body: draft.body,
+  ...(draft.replyTo === undefined ? {} : { replyTo: draft.replyTo }),
+  attachments: (draft.attachments ?? []).map((att) => ({
+    id: att.id,
+    filename: att.filename,
+    mimeType: att.mimeType,
+    sizeBytes: att.sizeBytes,
+  })),
+});
 
 export class EmailRequests extends Context.Service<
   EmailRequests,
   {
     /**
-     * Shows the draft in the calling thread and returns at once. A retry with
-     * the same clientRequestId and MCP credential returns the card's current
-     * outcome.
+     * Shows the draft in the calling thread's composer and returns at once. A retry with
+     * the same clientRequestId and MCP credential returns the draft's current outcome.
      */
     readonly draft: (input: {
       readonly threadId: ThreadId;
@@ -62,7 +208,26 @@ export class EmailRequests extends Context.Service<
       readonly requestNamespace: string;
       readonly request: OrchestratorMcpComposeEmailInput;
     }) => Effect.Effect<OrchestratorMcpComposeEmailResult, OrchestratorMcpFailure>;
+    readonly readDraft: (input: {
+      readonly threadId: ThreadId;
+      readonly requestNamespace: string;
+      readonly request: OrchestratorMcpReadEmailDraftInput;
+    }) => Effect.Effect<OrchestratorMcpReadEmailDraftResult, OrchestratorMcpFailure>;
+    readonly editDraft: (input: {
+      readonly threadId: ThreadId;
+      readonly requestNamespace: string;
+      readonly request: OrchestratorMcpEditEmailDraftInput;
+    }) => Effect.Effect<OrchestratorMcpEditEmailDraftResult, OrchestratorMcpFailure>;
+    readonly updateDraft: (
+      input: EmailRequestUpdateDraftInput,
+    ) => Effect.Effect<EmailRequestUpdateDraftResult, EmailRequestError>;
     readonly answer: (input: EmailRequestAnswerInput) => Effect.Effect<void, EmailRequestError>;
+    readonly searchInbox: (
+      input: EmailInboxSearchRpcInput,
+    ) => Effect.Effect<EmailInboxSearchRpcResult, EmailRequestError>;
+    readonly resolveReply: (
+      input: EmailResolveReplyInput,
+    ) => Effect.Effect<EmailResolveReplyResult, EmailRequestError>;
   }
 >()("t3/email/EmailRequests") {}
 
@@ -80,18 +245,23 @@ const cardId = (threadId: ThreadId, requestNamespace: string, key: string) =>
     `turn-item:email-request:${encodeURIComponent(threadId)}:${encodeURIComponent(requestNamespace)}:${encodeURIComponent(key)}`,
   );
 
-const pendingResult = (turnItemId: TurnItemId): OrchestratorMcpComposeEmailResult => ({
+const pendingResult = (
+  turnItemId: TurnItemId,
+  revision: number,
+): OrchestratorMcpComposeEmailResult => ({
   status: "pending",
   turnItemId,
+  revision,
 });
 
 const resultOf = (card: EmailRequestItem): OrchestratorMcpComposeEmailResult => {
   switch (card.emailStatus) {
     case "pending":
-      return pendingResult(card.id);
+      return pendingResult(card.id, card.draftRevision ?? 1);
     case "sent":
       return {
         status: "sent",
+        turnItemId: card.id,
         message: "Email sent.",
         from: findAercAccount(card.accounts, card.draft.account)?.from ?? card.draft.account,
         to: card.draft.to,
@@ -102,7 +272,7 @@ const resultOf = (card: EmailRequestItem): OrchestratorMcpComposeEmailResult => 
       };
     case "discarded":
     case "cancelled":
-      return { status: card.emailStatus };
+      return { status: card.emailStatus, turnItemId: card.id };
   }
 };
 
@@ -110,22 +280,37 @@ const draftSubject = (draft: OrchestrationV2EmailDraft) => draft.subject.trim() 
 
 /**
  * The notification an answer sends the agent: what the user sent or discarded,
- * never mail credentials or the edited body.
+ * never mail credentials. The agent can call `read_email_draft` to inspect full text/edits.
  */
 const outcomeNotice = (
   outcome:
     | {
         readonly status: "sent";
+        readonly turnItemId: TurnItemId;
         readonly from: string;
         readonly draft: OrchestrationV2EmailDraft;
         readonly edited: ReadonlyArray<OrchestrationV2EmailEditedField>;
       }
-    | { readonly status: "discarded"; readonly draft: OrchestrationV2EmailDraft },
+    | {
+        readonly status: "discarded";
+        readonly turnItemId: TurnItemId;
+        readonly draft: OrchestrationV2EmailDraft;
+        readonly edited: ReadonlyArray<OrchestrationV2EmailEditedField>;
+      },
 ): Omit<EmailRequestWake, "messageId"> => {
   const subject = draftSubject(outcome.draft);
   if (outcome.status === "discarded") {
+    const parts = [
+      `The user discarded the email draft "${subject}" (${outcome.turnItemId}).`,
+      ...(outcome.edited.length > 0
+        ? [
+            `Edited fields before discarding: ${outcome.edited.join(", ")}. Call read_email_draft with turnItemId "${outcome.turnItemId}" if you need to inspect their edits.`,
+          ]
+        : []),
+      "Do not draft or send it again unless the user asks.",
+    ];
     return {
-      text: `The user discarded the email draft "${subject}". Do not draft or send it again unless the user asks.`,
+      text: parts.join(" "),
       notification: {
         source: { kind: "background_task" },
         outcome: "cancelled",
@@ -133,14 +318,20 @@ const outcomeNotice = (
       },
     };
   }
+  const attachmentCount = outcome.draft.attachments?.length ?? 0;
   const parts = [
-    `The user sent the email "${subject}" from ${outcome.from}${
+    `The user sent the email "${subject}" (${outcome.turnItemId}) from ${outcome.from}${
       outcome.draft.to.length > 0 ? ` to ${outcome.draft.to.join(", ")}` : ""
     }.`,
     ...(outcome.draft.cc.length > 0 ? [`Cc: ${outcome.draft.cc.join(", ")}.`] : []),
     ...(outcome.draft.bcc.length > 0 ? [`Bcc: ${outcome.draft.bcc.join(", ")}.`] : []),
+    ...(attachmentCount > 0
+      ? [`Attachments: ${attachmentCount} ${attachmentCount === 1 ? "file" : "files"}.`]
+      : []),
     ...(outcome.edited.length > 0
-      ? [`Edited fields before sending: ${outcome.edited.join(", ")}.`]
+      ? [
+          `Edited fields before sending: ${outcome.edited.join(", ")}. Call read_email_draft with turnItemId "${outcome.turnItemId}" if you need to inspect the final sent text.`,
+        ]
       : []),
   ];
   return {
@@ -158,7 +349,11 @@ const make = Effect.gen(function* () {
   const mailer = yield* Mailer.Mailer;
   const random = yield* SecureRandom.SecureRandom;
   const inbox = yield* Effect.serviceOption(MailInbox.MailInbox);
-  // One send or discard per card at a time; the next one rereads the card after it.
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const pathService = yield* Effect.serviceOption(Path.Path);
+
+  // One mutation/send/discard per card at a time; the next one rereads the card after it.
   const sending = new Map<string, Deferred.Deferred<void>>();
   const exclusive = Effect.fn("EmailRequests.exclusive")(function* <A, E>(
     turnItemId: string,
@@ -181,7 +376,7 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const loadCard = (threadId: ThreadId, turnItemId: string) =>
+  const loadEmailCards = (threadId: ThreadId) =>
     threadManagement
       .getThreadRecords(threadId, ["turnItems"], {
         turnItemTypes: ["email_request"],
@@ -189,13 +384,465 @@ const make = Effect.gen(function* () {
       })
       .pipe(
         Effect.map((records) => {
-          const item = records.turnItems.find((candidate) => candidate.id === turnItemId);
-          // A deleted thread's cards went with it.
-          return item?.type === "email_request" && records.thread.deletedAt === null
-            ? item
-            : undefined;
+          if (records.thread.deletedAt !== null) {
+            return { thread: records.thread, items: [] as Array<EmailRequestItem> };
+          }
+          const items = records.turnItems.filter(
+            (candidate): candidate is EmailRequestItem => candidate.type === "email_request",
+          );
+          return { thread: records.thread, items };
         }),
       );
+
+  const loadCard = (threadId: ThreadId, turnItemId: string) =>
+    loadEmailCards(threadId).pipe(
+      Effect.map(({ items }) => items.find((candidate) => candidate.id === turnItemId)),
+    );
+
+  const buildReplyDerived = Effect.fn("EmailRequests.buildReplyDerived")(function* (
+    ref: EmailMessageRef,
+    accounts: ReadonlyArray<OrchestrationV2EmailAccount>,
+    replyAll: boolean,
+  ) {
+    if (Option.isNone(inbox)) {
+      return yield* failure(
+        "capability_denied",
+        "Native inbox access is unavailable; do not use direct mail commands.",
+      );
+    }
+    const reply = yield* inbox.value
+      .replyContext(ref)
+      .pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
+    const header = (name: string) =>
+      reply.headers[name] ??
+      Object.entries(reply.headers).find(([key]) => key.toLowerCase() === name)?.[1];
+    const replyAddress = header("reply-to") || header("from");
+    const originalId =
+      header("message-id")?.match(/<[^<>\s]+>/)?.[0] ??
+      (/^[^<>\s"]+$/.test(reply.messageId) ? `<${reply.messageId}>` : undefined);
+    const references =
+      originalId === undefined
+        ? undefined
+        : [
+            ...new Set([
+              ...(header("references")?.match(/<[^<>\s]+>/g) ?? []).slice(-20),
+              originalId,
+            ]),
+          ];
+    const matchedAccount = findAercAccount(accounts, reply.account);
+    const ownEmail = matchedAccount ? extractEmailAddress(matchedAccount.from) : null;
+    const suggestedTo = replyAddress ? [replyAddress] : [];
+    const seenAddresses = new Set<string>(suggestedTo.map(extractEmailAddress));
+    if (ownEmail) seenAddresses.add(ownEmail);
+    const suggestedCc: Array<string> = [];
+    if (replyAll) {
+      for (const candidate of [
+        ...parseHeaderAddressList(header("to")),
+        ...parseHeaderAddressList(header("cc")),
+      ]) {
+        const normalized = extractEmailAddress(candidate);
+        if (!normalized || seenAddresses.has(normalized)) continue;
+        seenAddresses.add(normalized);
+        suggestedCc.push(candidate);
+      }
+    }
+    const originalSubject = header("subject")?.trim();
+    const suggestedSubject =
+      originalSubject === undefined || originalSubject === ""
+        ? ""
+        : /^re:/i.test(originalSubject)
+          ? originalSubject
+          : `Re: ${originalSubject}`;
+    const replyTo: OrchestrationV2EmailReplyContext = {
+      account: reply.account,
+      messageId: reply.messageId,
+      ...(originalSubject ? { subject: originalSubject } : {}),
+      ...(header("from") ? { from: header("from") } : {}),
+      ...(header("date") ? { date: header("date") } : {}),
+    };
+    return {
+      reply,
+      replyTo,
+      inReplyTo: originalId,
+      references,
+      suggestedAccount: matchedAccount?.name,
+      suggestedTo,
+      suggestedCc,
+      suggestedSubject,
+    };
+  });
+
+  const resolveAgentAttachment = Effect.fn("EmailRequests.resolveAgentAttachment")(function* (
+    input: OrchestratorMcpEmailAttachmentInput,
+    workspaceCwd: string | null,
+  ) {
+    if ("path" in input) {
+      if (Option.isNone(fileSystem) || Option.isNone(pathService)) {
+        return yield* failure("orchestration_error", "Host filesystem access is unavailable.");
+      }
+      const fs = fileSystem.value;
+      const pathMod = pathService.value;
+      const resolvedPath = pathMod.isAbsolute(input.path)
+        ? pathMod.normalize(input.path)
+        : workspaceCwd
+          ? pathMod.resolve(workspaceCwd, input.path)
+          : null;
+      if (resolvedPath === null) {
+        return yield* failure(
+          "invalid_request",
+          `Relative attachment path "${input.path}" requires a thread workspace; provide an absolute path.`,
+        );
+      }
+      const stat = yield* fs
+        .stat(resolvedPath)
+        .pipe(
+          Effect.mapError(() =>
+            failure("invalid_request", `Attachment file not found: "${input.path}".`),
+          ),
+        );
+      if (stat.type !== "File") {
+        return yield* failure("invalid_request", `Attachment path is not a file: "${input.path}".`);
+      }
+      const sizeBytes = Number(stat.size);
+      if (!Number.isFinite(sizeBytes) || sizeBytes > MAX_EMAIL_ATTACHMENT_BYTES) {
+        return yield* failure(
+          "invalid_request",
+          `Attachment "${input.path}" exceeds the 25 MiB email attachment limit.`,
+        );
+      }
+      const filename = input.filename ?? pathMod.basename(resolvedPath);
+      return {
+        id: yield* random.uuidV4(),
+        filename,
+        mimeType: inferMimeType(filename),
+        sizeBytes,
+        source: { kind: "host_file" as const, path: resolvedPath },
+      } satisfies OrchestrationV2EmailAttachment;
+    }
+
+    if (Option.isNone(inbox)) {
+      return yield* failure(
+        "capability_denied",
+        "Native inbox access is unavailable; cannot attach inbox MIME parts.",
+      );
+    }
+    const extracted = yield* inbox.value
+      .attachmentBytes({
+        account: input.inboxMessage.account,
+        messageId: input.inboxMessage.messageId,
+        part: input.part,
+        maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
+      })
+      .pipe(Effect.mapError((error) => failure("invalid_request", error.message)));
+    const filename = input.filename ?? extracted.filename ?? `attachment-${input.part}`;
+    return {
+      id: yield* random.uuidV4(),
+      filename,
+      mimeType: extracted.contentType || inferMimeType(filename),
+      sizeBytes: extracted.bytes.byteLength,
+      source: {
+        kind: "inbox_part" as const,
+        account: input.inboxMessage.account,
+        messageId: input.inboxMessage.messageId,
+        part: input.part,
+      },
+    } satisfies OrchestrationV2EmailAttachment;
+  });
+
+  const validateAttachmentTotals = <E>(
+    attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
+    onError: (detail: string) => E,
+  ): Effect.Effect<void, E> => {
+    if (attachments.length > MAX_EMAIL_ATTACHMENTS) {
+      return Effect.fail(onError(`At most ${MAX_EMAIL_ATTACHMENTS} attachments are allowed.`));
+    }
+    const totalBytes = attachments.reduce((sum, item) => sum + item.sizeBytes, 0);
+    if (totalBytes > MAX_EMAIL_ATTACHMENT_BYTES) {
+      return Effect.fail(onError("Total attachment size exceeds 25 MiB."));
+    }
+    return Effect.void;
+  };
+
+  /**
+   * Validates and claims client-submitted attachments:
+   * - `host_file` is permitted only if it already exists on the stored draft (attached by agent).
+   * - `uploaded` pending/scratch ids are claimed into this thread's segment; existing ids must belong to this thread.
+   * - `inbox_part` is permitted if already stored or validated against `MailInbox`.
+   */
+  const normalizeClientAttachments = Effect.fn("EmailRequests.normalizeClientAttachments")(
+    function* (
+      threadId: ThreadId,
+      existing: ReadonlyArray<OrchestrationV2EmailAttachment>,
+      incoming: ReadonlyArray<OrchestrationV2EmailAttachment>,
+    ) {
+      yield* validateAttachmentTotals(
+        incoming,
+        (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
+      );
+      if (incoming.length === 0) return [];
+      const existingHostPaths = new Set(
+        existing
+          .filter((att) => att.source.kind === "host_file")
+          .map((att) => (att.source.kind === "host_file" ? att.source.path : "")),
+      );
+      const existingInboxKeys = new Set(
+        existing
+          .filter((att) => att.source.kind === "inbox_part")
+          .map((att) =>
+            att.source.kind === "inbox_part"
+              ? `${att.source.account}\0${att.source.messageId}\0${att.source.part}`
+              : "",
+          ),
+      );
+      const threadSegment = toSafeThreadAttachmentSegment(threadId);
+      const normalized: Array<OrchestrationV2EmailAttachment> = [];
+      for (const att of incoming) {
+        if (att.source.kind === "host_file") {
+          if (!existingHostPaths.has(att.source.path)) {
+            return yield* new EmailRequestError({
+              reason: "invalid_attachment",
+              detail: `Unrecognized host attachment "${att.filename}".`,
+            });
+          }
+          normalized.push(att);
+          continue;
+        }
+        if (att.source.kind === "inbox_part") {
+          const key = `${att.source.account}\0${att.source.messageId}\0${att.source.part}`;
+          if (!existingInboxKeys.has(key)) {
+            if (Option.isNone(inbox)) {
+              return yield* new EmailRequestError({
+                reason: "invalid_attachment",
+                detail: "Inbox access is unavailable for this attachment.",
+              });
+            }
+            yield* inbox.value
+              .attachmentBytes({
+                account: att.source.account,
+                messageId: att.source.messageId,
+                part: att.source.part,
+                maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
+              })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new EmailRequestError({
+                      reason: "invalid_attachment",
+                      detail: cause.message,
+                      cause,
+                    }),
+                ),
+              );
+          }
+          normalized.push(att);
+          continue;
+        }
+        // uploaded attachment
+        if (Option.isNone(serverConfig) || Option.isNone(fileSystem)) {
+          return yield* new EmailRequestError({
+            reason: "invalid_attachment",
+            detail: "Attachment storage is unavailable on this server.",
+          });
+        }
+        const segment = parseThreadSegmentFromAttachmentId(att.source.attachmentId);
+        if (segment !== null && segment === threadSegment) {
+          const existingPath = resolveAttachmentPathById({
+            attachmentsDir: serverConfig.value.attachmentsDir,
+            attachmentId: att.source.attachmentId,
+          });
+          if (!existingPath) {
+            return yield* new EmailRequestError({
+              reason: "invalid_attachment",
+              detail: `Uploaded attachment "${att.filename}" is no longer available.`,
+            });
+          }
+          normalized.push(att);
+          continue;
+        }
+        if (
+          segment === PENDING_ATTACHMENT_THREAD_SEGMENT ||
+          segment === SCRATCH_ATTACHMENT_THREAD_SEGMENT
+        ) {
+          const plan = planAttachmentClaim({
+            attachmentsDir: serverConfig.value.attachmentsDir,
+            threadId,
+            attachmentId: att.source.attachmentId,
+          });
+          if (!plan.ok) {
+            return yield* new EmailRequestError({
+              reason: "invalid_attachment",
+              detail: plan.reason,
+            });
+          }
+          yield* fileSystem.value.copyFile(plan.currentPath, plan.finalPath).pipe(
+            Effect.mapError(
+              (cause) =>
+                new EmailRequestError({
+                  reason: "invalid_attachment",
+                  detail: `Could not claim attachment "${att.filename}".`,
+                  cause,
+                }),
+            ),
+          );
+          normalized.push({
+            ...att,
+            source: { kind: "uploaded", attachmentId: plan.finalId },
+          });
+          continue;
+        }
+        return yield* new EmailRequestError({
+          reason: "invalid_attachment",
+          detail: `Attachment "${att.filename}" does not belong to this thread.`,
+        });
+      }
+      return normalized;
+    },
+  );
+
+  const resolveAttachmentsForSend = Effect.fn("EmailRequests.resolveAttachmentsForSend")(function* (
+    attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
+  ) {
+    if (attachments.length === 0) return [];
+    const resolved: Array<Mailer.ResolvedEmailAttachment> = [];
+    for (const att of attachments) {
+      if (att.source.kind === "uploaded") {
+        if (Option.isNone(serverConfig) || Option.isNone(fileSystem)) {
+          return yield* new EmailRequestError({
+            reason: "invalid_attachment",
+            detail: "Attachment storage is unavailable.",
+          });
+        }
+        const filePath = resolveAttachmentPathById({
+          attachmentsDir: serverConfig.value.attachmentsDir,
+          attachmentId: att.source.attachmentId,
+        });
+        if (!filePath) {
+          return yield* new EmailRequestError({
+            reason: "invalid_attachment",
+            detail: `Attachment "${att.filename}" could not be found.`,
+          });
+        }
+        const content = yield* fileSystem.value.readFile(filePath).pipe(
+          Effect.mapError(
+            (cause) =>
+              new EmailRequestError({
+                reason: "invalid_attachment",
+                detail: `Could not read attachment "${att.filename}".`,
+                cause,
+              }),
+          ),
+        );
+        resolved.push({ filename: att.filename, contentType: att.mimeType, content });
+      } else if (att.source.kind === "host_file") {
+        if (Option.isNone(fileSystem)) {
+          return yield* new EmailRequestError({
+            reason: "invalid_attachment",
+            detail: "Host filesystem access is unavailable.",
+          });
+        }
+        const content = yield* fileSystem.value.readFile(att.source.path).pipe(
+          Effect.mapError(
+            (cause) =>
+              new EmailRequestError({
+                reason: "invalid_attachment",
+                detail: `Could not read attachment "${att.filename}".`,
+                cause,
+              }),
+          ),
+        );
+        if (content.byteLength > MAX_EMAIL_ATTACHMENT_BYTES) {
+          return yield* new EmailRequestError({
+            reason: "invalid_attachment",
+            detail: `Attachment "${att.filename}" exceeds 25 MiB.`,
+          });
+        }
+        resolved.push({ filename: att.filename, contentType: att.mimeType, content });
+      } else {
+        if (Option.isNone(inbox)) {
+          return yield* new EmailRequestError({
+            reason: "invalid_attachment",
+            detail: "Inbox access is unavailable for this attachment.",
+          });
+        }
+        const extracted = yield* inbox.value
+          .attachmentBytes({
+            account: att.source.account,
+            messageId: att.source.messageId,
+            part: att.source.part,
+            maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new EmailRequestError({
+                  reason: "invalid_attachment",
+                  detail: cause.message,
+                  cause,
+                }),
+            ),
+          );
+        resolved.push({
+          filename: att.filename,
+          contentType: att.mimeType || extracted.contentType,
+          content: extracted.bytes,
+        });
+      }
+    }
+    return resolved;
+  });
+
+  const resolveTargetDraft = Effect.fn("EmailRequests.resolveTargetDraft")(function* (
+    threadId: ThreadId,
+    requestedId: TurnItemId | undefined,
+    requirePending: boolean,
+  ) {
+    const { thread, items } = yield* loadEmailCards(threadId).pipe(
+      Effect.mapError((error) =>
+        failure("orchestration_error", `Could not read email drafts: ${errorMessage(error)}`),
+      ),
+    );
+    const pendingItems = items.filter((item) => item.emailStatus === "pending");
+    if (requestedId !== undefined) {
+      const match = items.find((item) => item.id === requestedId);
+      if (match === undefined) {
+        return yield* failure(
+          "invalid_request",
+          `Email draft "${requestedId}" was not found in this thread.`,
+        );
+      }
+      if (requirePending && match.emailStatus !== "pending") {
+        return yield* failure(
+          "invalid_request",
+          `Email draft "${requestedId}" is already ${match.emailStatus} and can no longer be edited.`,
+        );
+      }
+      return { thread, item: match, pendingItems };
+    }
+    if (pendingItems.length === 1) {
+      return { thread, item: pendingItems[0]!, pendingItems };
+    }
+    if (pendingItems.length > 1) {
+      const list = pendingItems
+        .map((item) => `${item.id} ("${draftSubject(item.draft)}")`)
+        .join(", ");
+      return yield* failure(
+        "invalid_request",
+        `Multiple email drafts are open in this thread; specify turnItemId: ${list}.`,
+      );
+    }
+    if (!requirePending && items.length > 0) {
+      const latest = items.reduce((best, candidate) =>
+        candidate.ordinal > best.ordinal ? candidate : best,
+      );
+      return { thread, item: latest, pendingItems };
+    }
+    return yield* failure(
+      "invalid_request",
+      requirePending
+        ? "There is no open email draft in this thread."
+        : "There are no email drafts in this thread.",
+    );
+  });
 
   const draft: EmailRequests["Service"]["draft"] = Effect.fn("EmailRequests.draft")(function* ({
     threadId,
@@ -221,23 +868,11 @@ const make = Effect.gen(function* () {
       );
       if (existing !== undefined) return resultOf(existing);
     }
-    const reply =
+    const derivedReply =
       request.replyTo === undefined
         ? undefined
-        : yield* Option.match(inbox, {
-            onNone: () =>
-              Effect.fail(
-                failure(
-                  "capability_denied",
-                  "Native inbox access is unavailable; do not use direct mail commands.",
-                ),
-              ),
-            onSome: (service) =>
-              service
-                .replyContext(request.replyTo!)
-                .pipe(Effect.mapError((error) => failure("orchestration_error", error.message))),
-          });
-    const sender = request.from ?? reply?.account;
+        : yield* buildReplyDerived(request.replyTo, accounts, request.replyAll === true);
+    const sender = request.from ?? derivedReply?.reply.account;
     const account = sender === undefined ? accounts[0] : findAercAccount(accounts, sender);
     if (account === undefined) {
       return yield* failure(
@@ -265,36 +900,38 @@ const make = Effect.gen(function* () {
         "Drafting an email requires an active run owned by this MCP provider session.",
       );
     }
+    const workspaceCwd = projection.thread.worktreePath ?? null;
+    const attachments: Array<OrchestrationV2EmailAttachment> = [];
+    for (const attInput of request.attachments ?? []) {
+      attachments.push(yield* resolveAgentAttachment(attInput, workspaceCwd));
+    }
+    yield* validateAttachmentTotals(attachments, (detail) => failure("invalid_request", detail));
+
     const runId = run.id;
     const nodeId = run.rootNodeId;
-    const header = (name: string) =>
-      reply?.headers[name] ??
-      Object.entries(reply?.headers ?? {}).find(([key]) => key.toLowerCase() === name)?.[1];
-    const replyAddress = header("reply-to") || header("from");
-    const originalId =
-      header("message-id")?.match(/<[^<>\s]+>/)?.[0] ??
-      (reply !== undefined && /^[^<>\s"]+$/.test(reply.messageId)
-        ? `<${reply.messageId}>`
-        : undefined);
-    const references =
-      originalId === undefined
-        ? undefined
-        : [
-            ...new Set([
-              ...(header("references")?.match(/<[^<>\s]+>/g) ?? []).slice(-20),
-              originalId,
-            ]),
-          ];
+    const mergedCc = [
+      ...(request.cc ?? []),
+      ...(derivedReply?.suggestedCc ?? []).filter(
+        (addr) =>
+          !(request.cc ?? []).some(
+            (existingAddr) => extractEmailAddress(existingAddr) === extractEmailAddress(addr),
+          ),
+      ),
+    ];
     const initial: OrchestrationV2EmailDraft = {
       account: account.name,
-      to: request.to.length === 0 && replyAddress ? [replyAddress] : request.to,
-      cc: request.cc ?? [],
+      to:
+        request.to.length === 0 && (derivedReply?.suggestedTo.length ?? 0) > 0
+          ? derivedReply!.suggestedTo
+          : request.to,
+      cc: mergedCc,
       bcc: request.bcc ?? [],
-      subject:
-        request.subject ||
-        (reply === undefined ? "" : `Re: ${header("subject") ?? ""}`.replace(/^Re: Re:/i, "Re:")),
+      subject: request.subject || derivedReply?.suggestedSubject || "",
       body: request.body,
-      ...(originalId === undefined ? {} : { inReplyTo: originalId, references }),
+      ...(derivedReply?.inReplyTo === undefined ? {} : { inReplyTo: derivedReply.inReplyTo }),
+      ...(derivedReply?.references === undefined ? {} : { references: derivedReply.references }),
+      ...(derivedReply?.replyTo === undefined ? {} : { replyTo: derivedReply.replyTo }),
+      ...(attachments.length > 0 ? { attachments } : {}),
     };
     yield* threadManagement
       .dispatch({
@@ -308,6 +945,10 @@ const make = Effect.gen(function* () {
         turnItemId,
         accounts,
         draft: initial,
+        initialDraft: initial,
+        draftRevision: 1,
+        agentSeenRevision: 1,
+        lastEditedBy: "agent",
         emailStatus: "pending",
       })
       .pipe(
@@ -316,7 +957,354 @@ const make = Effect.gen(function* () {
         ),
       );
     yield* Effect.annotateCurrentSpan({ "email_request.status": "pending" });
-    return pendingResult(turnItemId);
+    return pendingResult(turnItemId, 1);
+  });
+
+  const readDraft: EmailRequests["Service"]["readDraft"] = Effect.fn("EmailRequests.readDraft")(
+    function* ({ threadId, requestNamespace, request }) {
+      const target = yield* resolveTargetDraft(threadId, request.turnItemId, false);
+      const item = yield* exclusive(
+        target.item.id,
+        Effect.gen(function* () {
+          const fresh = yield* loadCard(threadId, target.item.id).pipe(
+            Effect.mapError((error) =>
+              failure("orchestration_error", `Could not read email draft: ${errorMessage(error)}`),
+            ),
+          );
+          if (fresh === undefined) {
+            return yield* failure("invalid_request", `Email draft "${target.item.id}" not found.`);
+          }
+          const currentRev = fresh.draftRevision ?? 1;
+          const seenRev = fresh.agentSeenRevision ?? currentRev;
+          if (
+            fresh.emailStatus === "pending" &&
+            seenRev < currentRev &&
+            fresh.runId !== null &&
+            fresh.nodeId !== null
+          ) {
+            const readKey = yield* random.uuidV4();
+            yield* threadManagement
+              .dispatch({
+                type: "email_request.record",
+                commandId: CommandId.make(
+                  `command:mcp:${encodeURIComponent(requestNamespace)}:email-read:${encodeURIComponent(fresh.id)}:${currentRev}:${readKey}`,
+                ),
+                threadId,
+                runId: fresh.runId,
+                nodeId: fresh.nodeId,
+                turnItemId: fresh.id,
+                accounts: fresh.accounts,
+                draft: fresh.draft,
+                initialDraft: fresh.initialDraft ?? fresh.draft,
+                draftRevision: currentRev,
+                agentSeenRevision: currentRev,
+                lastEditedBy: fresh.lastEditedBy ?? "user",
+                emailStatus: "pending",
+              })
+              .pipe(
+                Effect.mapError((error) =>
+                  failure(
+                    "orchestration_error",
+                    `Could not record draft read revision: ${errorMessage(error)}`,
+                  ),
+                ),
+              );
+          }
+          return fresh;
+        }),
+      );
+      const baseline = item.initialDraft ?? item.draft;
+      const editedFields = diffDraftFields(baseline, item.draft);
+      const otherPending = target.pendingItems
+        .filter((candidate) => candidate.id !== item.id)
+        .map((candidate) => ({
+          turnItemId: candidate.id,
+          subject: candidate.draft.subject,
+          to: [...candidate.draft.to],
+        }));
+      return {
+        turnItemId: item.id,
+        status: item.emailStatus,
+        revision: item.draftRevision ?? 1,
+        lastEditedBy: item.lastEditedBy ?? "agent",
+        draft: toDraftView(item.draft, item.accounts),
+        ...(editedFields.length > 0 ? { initialDraft: toDraftView(baseline, item.accounts) } : {}),
+        editedFields,
+        availableAccounts: item.accounts.map(({ name, from }) => ({ name, from })),
+        ...(otherPending.length > 0 ? { otherPendingDrafts: otherPending } : {}),
+      };
+    },
+  );
+
+  const editDraft: EmailRequests["Service"]["editDraft"] = Effect.fn("EmailRequests.editDraft")(
+    function* ({ threadId, requestNamespace, request }) {
+      if (request.body !== undefined && request.edits !== undefined) {
+        return yield* failure(
+          "invalid_request",
+          "Pass either `body` or `edits`, not both in the same edit_email_draft call.",
+        );
+      }
+      const target = yield* resolveTargetDraft(threadId, request.turnItemId, true);
+      return yield* exclusive(
+        target.item.id,
+        Effect.gen(function* () {
+          const item = yield* loadCard(threadId, target.item.id).pipe(
+            Effect.mapError((error) =>
+              failure("orchestration_error", `Could not read email draft: ${errorMessage(error)}`),
+            ),
+          );
+          if (item === undefined || item.runId === null || item.nodeId === null) {
+            return yield* failure("invalid_request", `Email draft "${target.item.id}" not found.`);
+          }
+          if (item.emailStatus !== "pending") {
+            return yield* failure(
+              "invalid_request",
+              `Email draft "${item.id}" is already ${item.emailStatus} and cannot be edited.`,
+            );
+          }
+          const currentRev = item.draftRevision ?? 1;
+          const seenRev = item.agentSeenRevision ?? currentRev;
+          if (currentRev > seenRev) {
+            return yield* failure(
+              "conflict",
+              `The user edited this email draft since you last read it (current revision ${currentRev}, last read revision ${seenRev}). Call read_email_draft first so you do not overwrite their changes.`,
+            );
+          }
+          if (request.expectedRevision !== undefined && request.expectedRevision !== currentRev) {
+            return yield* failure(
+              "conflict",
+              `Draft revision mismatch: expected ${request.expectedRevision}, current revision is ${currentRev}. Call read_email_draft first.`,
+            );
+          }
+
+          let nextAccount = item.draft.account;
+          if (request.from !== undefined) {
+            const matched = findAercAccount(item.accounts, request.from);
+            if (matched === undefined) {
+              return yield* failure(
+                "invalid_request",
+                `No account matches from "${request.from}". Accounts: ${item.accounts
+                  .map((candidate) => `${candidate.name} (${candidate.from})`)
+                  .join(", ")}.`,
+              );
+            }
+            nextAccount = matched.name;
+          }
+
+          let nextBody = item.draft.body;
+          if (request.body !== undefined) {
+            nextBody = request.body;
+          } else if (request.edits !== undefined) {
+            for (const edit of request.edits) {
+              const firstIndex = nextBody.indexOf(edit.oldText);
+              if (firstIndex < 0) {
+                return yield* failure(
+                  "invalid_request",
+                  `Could not find text to replace in the current draft body: "${edit.oldText.slice(0, 80)}". Call read_email_draft to inspect the latest body.`,
+                );
+              }
+              const secondIndex = nextBody.indexOf(edit.oldText, firstIndex + edit.oldText.length);
+              if (secondIndex >= 0) {
+                return yield* failure(
+                  "invalid_request",
+                  `Multiple occurrences matched in the draft body for "${edit.oldText.slice(0, 80)}". Include more surrounding context in oldText.`,
+                );
+              }
+              nextBody =
+                nextBody.slice(0, firstIndex) +
+                edit.newText +
+                nextBody.slice(firstIndex + edit.oldText.length);
+            }
+          }
+
+          let nextReplyTo = item.draft.replyTo;
+          let nextInReplyTo = item.draft.inReplyTo;
+          let nextReferences = item.draft.references;
+          let nextTo = request.to ?? item.draft.to;
+          let nextCc = request.cc ?? item.draft.cc;
+          let nextSubject = request.subject ?? item.draft.subject;
+
+          if (request.replyTo === null) {
+            nextReplyTo = undefined;
+            nextInReplyTo = undefined;
+            nextReferences = undefined;
+          } else if (request.replyTo !== undefined) {
+            const derived = yield* buildReplyDerived(
+              request.replyTo,
+              item.accounts,
+              request.replyAll === true,
+            );
+            nextReplyTo = derived.replyTo;
+            nextInReplyTo = derived.inReplyTo;
+            nextReferences = derived.references;
+            if (request.from === undefined && derived.suggestedAccount !== undefined) {
+              nextAccount = derived.suggestedAccount;
+            }
+            if (request.to === undefined && nextTo.length === 0 && derived.suggestedTo.length > 0) {
+              nextTo = derived.suggestedTo;
+            }
+            if (request.cc === undefined && derived.suggestedCc.length > 0) {
+              nextCc = [
+                ...nextCc,
+                ...derived.suggestedCc.filter(
+                  (addr) =>
+                    !nextCc.some(
+                      (existingAddr) =>
+                        extractEmailAddress(existingAddr) === extractEmailAddress(addr),
+                    ),
+                ),
+              ];
+            }
+            if (request.subject === undefined && !nextSubject.trim() && derived.suggestedSubject) {
+              nextSubject = derived.suggestedSubject;
+            }
+          }
+
+          const removeIds = new Set(request.removeAttachmentIds ?? []);
+          const nextAttachments: Array<OrchestrationV2EmailAttachment> = (
+            item.draft.attachments ?? []
+          ).filter((att) => !removeIds.has(att.id));
+          if (request.addAttachments && request.addAttachments.length > 0) {
+            const workspaceCwd = target.thread.worktreePath ?? null;
+            for (const attInput of request.addAttachments) {
+              nextAttachments.push(yield* resolveAgentAttachment(attInput, workspaceCwd));
+            }
+          }
+          yield* validateAttachmentTotals(nextAttachments, (detail) =>
+            failure("invalid_request", detail),
+          );
+
+          const nextDraft: OrchestrationV2EmailDraft = {
+            account: nextAccount,
+            to: nextTo,
+            cc: nextCc,
+            bcc: request.bcc ?? item.draft.bcc,
+            subject: nextSubject,
+            body: nextBody,
+            ...(nextInReplyTo === undefined ? {} : { inReplyTo: nextInReplyTo }),
+            ...(nextReferences === undefined ? {} : { references: nextReferences }),
+            ...(nextReplyTo === undefined ? {} : { replyTo: nextReplyTo }),
+            ...(nextAttachments.length > 0 ? { attachments: nextAttachments } : {}),
+          };
+          const nextRev = currentRev + 1;
+          const editKey = yield* random.uuidV4();
+          yield* threadManagement
+            .dispatch({
+              type: "email_request.record",
+              commandId: CommandId.make(
+                `command:mcp:${encodeURIComponent(requestNamespace)}:email-edit:${encodeURIComponent(item.id)}:${nextRev}:${editKey}`,
+              ),
+              threadId,
+              runId: item.runId,
+              nodeId: item.nodeId,
+              turnItemId: item.id,
+              accounts: item.accounts,
+              draft: nextDraft,
+              initialDraft: item.initialDraft ?? item.draft,
+              draftRevision: nextRev,
+              agentSeenRevision: nextRev,
+              lastEditedBy: "agent",
+              emailStatus: "pending",
+            })
+            .pipe(
+              Effect.mapError((error) =>
+                failure(
+                  "orchestration_error",
+                  `Could not save email draft edits: ${errorMessage(error)}`,
+                ),
+              ),
+            );
+          return {
+            status: "updated" as const,
+            turnItemId: item.id,
+            revision: nextRev,
+            draft: toDraftView(nextDraft, item.accounts),
+          };
+        }),
+      );
+    },
+  );
+
+  const updateDraft: EmailRequests["Service"]["updateDraft"] = Effect.fn(
+    "EmailRequests.updateDraft",
+  )(function* (input) {
+    return yield* exclusive(
+      input.turnItemId,
+      Effect.gen(function* () {
+        const item = yield* loadCard(input.threadId, input.turnItemId).pipe(
+          Effect.mapError((cause) => new EmailRequestError({ reason: "load_failed", cause })),
+        );
+        if (item === undefined || item.runId === null || item.nodeId === null) {
+          return yield* new EmailRequestError({ reason: "not_found" });
+        }
+        if (item.emailStatus !== "pending") {
+          return yield* new EmailRequestError({ reason: "already_answered" });
+        }
+        const currentRev = item.draftRevision ?? 1;
+        const seenRev = item.agentSeenRevision ?? currentRev;
+        if (input.baseRevision !== undefined && input.baseRevision !== currentRev) {
+          return yield* new EmailRequestError({
+            reason: "draft_conflict",
+            detail: `Expected revision ${input.baseRevision}, server is at revision ${currentRev}.`,
+          });
+        }
+        if (findAercAccount(item.accounts, input.draft.account) === undefined) {
+          return yield* new EmailRequestError({ reason: "unknown_account" });
+        }
+        const normalizedAttachments = yield* normalizeClientAttachments(
+          input.threadId,
+          item.draft.attachments ?? [],
+          input.draft.attachments ?? [],
+        );
+        const nextDraft: OrchestrationV2EmailDraft = {
+          account: input.draft.account,
+          to: input.draft.to,
+          cc: input.draft.cc,
+          bcc: input.draft.bcc,
+          subject: input.draft.subject,
+          body: input.draft.body,
+          ...(input.draft.inReplyTo === undefined ? {} : { inReplyTo: input.draft.inReplyTo }),
+          ...(input.draft.references === undefined || input.draft.references.length === 0
+            ? {}
+            : { references: input.draft.references }),
+          ...(input.draft.replyTo === undefined ? {} : { replyTo: input.draft.replyTo }),
+          ...(normalizedAttachments.length > 0 ? { attachments: normalizedAttachments } : {}),
+        };
+        if (draftsEqual(item.draft, nextDraft)) {
+          return {
+            draft: item.draft,
+            revision: currentRev,
+            lastEditedBy: item.lastEditedBy ?? "agent",
+          };
+        }
+        const nextRev = currentRev + 1;
+        const updateKey = yield* random.uuidV4();
+        yield* threadManagement
+          .dispatch({
+            type: "email_request.record",
+            commandId: CommandId.make(`email-request:${item.id}:update:${nextRev}:${updateKey}`),
+            threadId: input.threadId,
+            runId: item.runId,
+            nodeId: item.nodeId,
+            turnItemId: item.id,
+            accounts: item.accounts,
+            draft: nextDraft,
+            initialDraft: item.initialDraft ?? item.draft,
+            draftRevision: nextRev,
+            agentSeenRevision: seenRev,
+            lastEditedBy: "user",
+            emailStatus: "pending",
+          })
+          .pipe(
+            Effect.mapError((cause) => new EmailRequestError({ reason: "record_failed", cause })),
+          );
+        return {
+          draft: nextDraft,
+          revision: nextRev,
+          lastEditedBy: "user" as const,
+        };
+      }),
+    );
   });
 
   const answer: EmailRequests["Service"]["answer"] = Effect.fn("EmailRequests.answer")(
@@ -338,18 +1326,21 @@ const make = Effect.gen(function* () {
     if (item === undefined || item.runId === null || item.nodeId === null) {
       return yield* new EmailRequestError({ reason: "not_found" });
     }
-    // Any time while the card is open: the agent hears the answer as a
-    // notification, whether or not its run is still going.
     if (item.emailStatus !== "pending") {
       return yield* new EmailRequestError({ reason: "already_answered" });
     }
     const runId = item.runId;
     const nodeId = item.nodeId;
+    const baseline = item.initialDraft ?? item.draft;
+    const currentRev = item.draftRevision ?? 1;
+    const seenRev = item.agentSeenRevision ?? currentRev;
+
     const record = (
       emailStatus: "sent" | "discarded",
-      sent: OrchestrationV2EmailDraft,
+      finalDraft: OrchestrationV2EmailDraft,
       wake: EmailRequestWake,
-      edited?: ReadonlyArray<OrchestrationV2EmailEditedField>,
+      edited: ReadonlyArray<OrchestrationV2EmailEditedField>,
+      nextRev: number,
     ) =>
       threadManagement
         .dispatch({
@@ -360,30 +1351,91 @@ const make = Effect.gen(function* () {
           nodeId,
           turnItemId: item.id,
           accounts: item.accounts,
-          draft: sent,
+          draft: finalDraft,
+          initialDraft: baseline,
+          draftRevision: nextRev,
+          agentSeenRevision: seenRev,
+          lastEditedBy: draftsEqual(item.draft, finalDraft)
+            ? (item.lastEditedBy ?? "agent")
+            : "user",
           emailStatus,
-          ...(edited === undefined ? {} : { edited }),
+          edited,
           wake,
         })
         .pipe(
           Effect.mapError((cause) => new EmailRequestError({ reason: "record_failed", cause })),
         );
+
     if (input.answer.type === "discard") {
-      return yield* record("discarded", item.draft, {
-        messageId: MessageId.make(`message:email-request:${item.id}`),
-        ...outcomeNotice({ status: "discarded", draft: item.draft }),
-      });
+      let discardedDraft = item.draft;
+      if (input.answer.draft !== undefined) {
+        const incoming = input.answer.draft;
+        const attachments = yield* normalizeClientAttachments(
+          input.threadId,
+          item.draft.attachments ?? [],
+          incoming.attachments ?? [],
+        ).pipe(Effect.orElseSucceed(() => item.draft.attachments ?? []));
+        discardedDraft = {
+          account:
+            findAercAccount(item.accounts, incoming.account) !== undefined
+              ? incoming.account
+              : item.draft.account,
+          to: incoming.to,
+          cc: incoming.cc,
+          bcc: incoming.bcc,
+          subject: incoming.subject,
+          body: incoming.body,
+          ...(incoming.inReplyTo === undefined ? {} : { inReplyTo: incoming.inReplyTo }),
+          ...(incoming.references === undefined || incoming.references.length === 0
+            ? {}
+            : { references: incoming.references }),
+          ...(incoming.replyTo === undefined ? {} : { replyTo: incoming.replyTo }),
+          ...(attachments.length > 0 ? { attachments } : {}),
+        };
+      }
+      const edited = diffDraftFields(baseline, discardedDraft);
+      const nextRev = draftsEqual(item.draft, discardedDraft) ? currentRev : currentRev + 1;
+      return yield* record(
+        "discarded",
+        discardedDraft,
+        {
+          messageId: MessageId.make(`message:email-request:${item.id}`),
+          ...outcomeNotice({
+            status: "discarded",
+            turnItemId: item.id,
+            draft: discardedDraft,
+            edited,
+          }),
+        },
+        edited,
+        nextRev,
+      );
     }
-    const { account, to, cc, bcc, subject, body } = input.answer.draft;
+
+    const incoming = input.answer.draft;
+    const normalizedAttachments = yield* normalizeClientAttachments(
+      input.threadId,
+      item.draft.attachments ?? [],
+      incoming.attachments ?? [],
+    );
+    const hasExplicitReplyField =
+      incoming.replyTo !== undefined ||
+      incoming.inReplyTo !== undefined ||
+      incoming.references !== undefined;
+    const inReplyTo = hasExplicitReplyField ? incoming.inReplyTo : item.draft.inReplyTo;
+    const references = hasExplicitReplyField ? incoming.references : item.draft.references;
+    const replyTo = hasExplicitReplyField ? incoming.replyTo : item.draft.replyTo;
     const sent: OrchestrationV2EmailDraft = {
-      account,
-      to,
-      cc,
-      bcc,
-      subject,
-      body,
-      ...(item.draft.inReplyTo === undefined ? {} : { inReplyTo: item.draft.inReplyTo }),
-      ...(item.draft.references === undefined ? {} : { references: item.draft.references }),
+      account: incoming.account,
+      to: incoming.to,
+      cc: incoming.cc,
+      bcc: incoming.bcc,
+      subject: incoming.subject,
+      body: incoming.body,
+      ...(inReplyTo === undefined ? {} : { inReplyTo }),
+      ...(references === undefined || references.length === 0 ? {} : { references }),
+      ...(replyTo === undefined ? {} : { replyTo }),
+      ...(normalizedAttachments.length > 0 ? { attachments: normalizedAttachments } : {}),
     };
     if (sent.to.length + sent.cc.length + sent.bcc.length === 0) {
       return yield* new EmailRequestError({ reason: "no_recipients" });
@@ -391,24 +1443,109 @@ const make = Effect.gen(function* () {
     if (findAercAccount(item.accounts, sent.account) === undefined) {
       return yield* new EmailRequestError({ reason: "unknown_account" });
     }
-    yield* mailer.send(sent);
+    const resolvedAttachments = yield* resolveAttachmentsForSend(sent.attachments ?? []);
+    yield* mailer.send(sent, resolvedAttachments);
     const from = findAercAccount(item.accounts, sent.account)?.from ?? sent.account;
-    const edited = EDITABLE_FIELDS.filter(
-      ([, field]) => JSON.stringify(item.draft[field]) !== JSON.stringify(sent[field]),
-    ).map(([name]) => name);
+    const edited = diffDraftFields(baseline, sent);
+    const nextRev = draftsEqual(item.draft, sent) ? currentRev : currentRev + 1;
     // The mail has left, so the card must say so; a retry here never sends twice.
     yield* record(
       "sent",
       sent,
       {
         messageId: MessageId.make(`message:email-request:${item.id}`),
-        ...outcomeNotice({ status: "sent", from, draft: sent, edited }),
+        ...outcomeNotice({ status: "sent", turnItemId: item.id, from, draft: sent, edited }),
       },
       edited,
+      nextRev,
     ).pipe(Effect.retry({ schedule: Schedule.exponential("200 millis"), times: 4 }));
   });
 
-  return EmailRequests.of({ draft, answer });
+  const searchInbox: EmailRequests["Service"]["searchInbox"] = Effect.fn(
+    "EmailRequests.searchInbox",
+  )(function* (input) {
+    if (Option.isNone(inbox)) {
+      return {
+        available: false,
+        accounts: [],
+        messages: [],
+        unavailableReason: "Native inbox access is off. Enable it in Settings → Email.",
+      };
+    }
+    const accountsResult = yield* inbox.value.accounts.pipe(
+      Effect.match({
+        onSuccess: (value) => ({ ok: true as const, value }),
+        onFailure: (error) => ({ ok: false as const, message: error.message }),
+      }),
+    );
+    if (!accountsResult.ok) {
+      return {
+        available: false,
+        accounts: [],
+        messages: [],
+        unavailableReason: accountsResult.message,
+      };
+    }
+    const accountNames = accountsResult.value.accounts.map((item) => item.name);
+    const targetAccount = input.account ?? accountNames[0];
+    if (targetAccount === undefined) {
+      return {
+        available: false,
+        accounts: [],
+        messages: [],
+        unavailableReason: "No inbox accounts are configured in Settings → Email.",
+      };
+    }
+    const query = input.query.trim() || "*";
+    const searched = yield* inbox.value
+      .search({
+        account: targetAccount,
+        query,
+        limit: input.limit ?? 20,
+      })
+      .pipe(
+        Effect.mapError(
+          (cause) => new EmailRequestError({ reason: "load_failed", detail: cause.message, cause }),
+        ),
+      );
+    return {
+      available: true,
+      accounts: accountNames,
+      messages: searched.messages,
+    };
+  });
+
+  const resolveReply: EmailRequests["Service"]["resolveReply"] = Effect.fn(
+    "EmailRequests.resolveReply",
+  )(function* (input) {
+    const accounts = yield* mailer.accounts;
+    const derived = yield* buildReplyDerived(input.ref, accounts, input.replyAll === true).pipe(
+      Effect.mapError(
+        (cause) => new EmailRequestError({ reason: "load_failed", detail: cause.message, cause }),
+      ),
+    );
+    return {
+      replyTo: derived.replyTo,
+      ...(derived.inReplyTo === undefined ? {} : { inReplyTo: derived.inReplyTo }),
+      ...(derived.references === undefined ? {} : { references: derived.references }),
+      ...(derived.suggestedAccount === undefined
+        ? {}
+        : { suggestedAccount: derived.suggestedAccount }),
+      suggestedTo: derived.suggestedTo,
+      suggestedCc: derived.suggestedCc,
+      suggestedSubject: derived.suggestedSubject,
+    };
+  });
+
+  return EmailRequests.of({
+    draft,
+    readDraft,
+    editDraft,
+    updateDraft,
+    answer,
+    searchInbox,
+    resolveReply,
+  });
 });
 
 export const layer = Layer.effect(EmailRequests, make);

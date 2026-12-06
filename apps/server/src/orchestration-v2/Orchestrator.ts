@@ -11815,8 +11815,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const nodeId = existing?.nodeId ?? command.nodeId;
       const now = yield* DateTime.now;
       const pending = command.emailStatus === "pending";
+      const existingDraftRevision = existing?.draftRevision ?? 1;
+      const existingAgentSeenRevision = existing?.agentSeenRevision ?? existingDraftRevision;
+      const pendingRevisionAdvances =
+        existing !== undefined &&
+        existing.emailStatus === "pending" &&
+        pending &&
+        ((command.draftRevision !== undefined && command.draftRevision > existingDraftRevision) ||
+          (command.agentSeenRevision !== undefined &&
+            command.agentSeenRevision > existingAgentSeenRevision));
       const unchanged =
-        existing !== undefined && !emailRecordReplaces(existing.emailStatus, command.emailStatus);
+        existing !== undefined &&
+        !pendingRevisionAdvances &&
+        !emailRecordReplaces(existing.emailStatus, command.emailStatus);
+      const nextInitialDraft = existing?.initialDraft ?? command.initialDraft ?? existing?.draft;
+      const nextDraftRevision = command.draftRevision ?? existingDraftRevision;
+      const nextAgentSeenRevision = command.agentSeenRevision ?? existingAgentSeenRevision;
+      const nextLastEditedBy = command.lastEditedBy ?? existing?.lastEditedBy;
       const turnItem: OrchestrationV2TurnItem = unchanged
         ? existing
         : {
@@ -11849,6 +11864,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             type: "email_request",
             accounts: command.accounts,
             draft: command.draft,
+            ...(nextInitialDraft === undefined ? {} : { initialDraft: nextInitialDraft }),
+            draftRevision: nextDraftRevision,
+            agentSeenRevision: nextAgentSeenRevision,
+            ...(nextLastEditedBy === undefined ? {} : { lastEditedBy: nextLastEditedBy }),
             emailStatus: command.emailStatus,
             ...(command.edited === undefined ? {} : { edited: command.edited }),
           };
