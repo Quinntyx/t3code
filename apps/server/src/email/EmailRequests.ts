@@ -605,113 +605,200 @@ const make = Effect.gen(function* () {
     };
   });
 
-  const resolveAgentAttachment = Effect.fn("EmailRequests.resolveAgentAttachment")(function* (
+  const cleanupStagedFiles = (paths: ReadonlyArray<string>) =>
+    Option.isNone(fileSystem) || paths.length === 0
+      ? Effect.void
+      : Effect.forEach(paths, (targetPath) =>
+          fileSystem.value.remove(targetPath).pipe(Effect.ignore),
+        ).pipe(Effect.asVoid);
+
+  /**
+   * Validates all agent attachments and enforces count + aggregate size limits BEFORE writing any
+   * staged copies to thread storage, cleaning up any partial writes if staging fails.
+   */
+  const resolveAgentAttachments = Effect.fn("EmailRequests.resolveAgentAttachments")(function* (
     threadId: ThreadId,
-    input: OrchestratorMcpEmailAttachmentInput,
+    existingAttachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
+    inputs: ReadonlyArray<OrchestratorMcpEmailAttachmentInput>,
     workspaceCwd: string | null,
   ) {
-    if ("path" in input) {
-      if (Option.isNone(fileSystem) || Option.isNone(pathService)) {
-        return yield* failure("orchestration_error", "Host filesystem access is unavailable.");
-      }
-      const fs = fileSystem.value;
-      const pathMod = pathService.value;
-      const { realPath } = yield* validateHostFileInWorkspace(
-        input.path,
-        workspaceCwd,
-        fs,
-        pathMod,
-        (detail) => failure("capability_denied", detail),
-        (detail) => failure("invalid_request", detail),
-      );
-      const bytes = yield* fs
-        .readFile(realPath)
-        .pipe(
-          Effect.mapError(() =>
-            failure("invalid_request", `Could not read attachment "${input.path}".`),
-          ),
-        );
-      if (bytes.byteLength < 1 || bytes.byteLength > MAX_EMAIL_ATTACHMENT_BYTES) {
-        return yield* failure(
-          "invalid_request",
-          `Attachment "${input.path}" size is out of bounds (1 B to 25 MiB).`,
-        );
-      }
-      const filename = input.filename ?? pathMod.basename(realPath);
-      const mimeType = inferMimeType(filename);
-      let stagedAttachmentId: string | undefined;
-      if (Option.isSome(serverConfig)) {
-        const candidateId = createAttachmentId(threadId, attachmentFileExtension(filename));
-        if (candidateId !== null) {
-          const targetPath = resolveAttachmentPath({
-            attachmentsDir: serverConfig.value.attachmentsDir,
-            attachment: {
-              type: "file",
-              id: candidateId,
-              name: filename,
-              mimeType,
-              sizeBytes: bytes.byteLength,
-            },
-          });
-          if (targetPath !== null) {
-            yield* fs
-              .makeDirectory(serverConfig.value.attachmentsDir, { recursive: true })
-              .pipe(
-                Effect.mapError(() =>
-                  failure("orchestration_error", "Could not prepare attachment storage."),
-                ),
-              );
-            yield* fs
-              .writeFile(targetPath, bytes)
-              .pipe(
-                Effect.mapError(() =>
-                  failure("orchestration_error", `Could not stage attachment "${filename}".`),
-                ),
-              );
-            stagedAttachmentId = candidateId;
-          }
-        }
-      }
+    if (inputs.length === 0) {
       return {
-        id: yield* random.uuidV4(),
-        filename,
-        mimeType,
-        sizeBytes: bytes.byteLength,
-        source: {
-          kind: "host_file" as const,
-          path: realPath,
-          ...(stagedAttachmentId !== undefined ? { stagedAttachmentId } : {}),
-        },
-      } satisfies OrchestrationV2EmailAttachment;
+        attachments: [] as Array<OrchestrationV2EmailAttachment>,
+        stagedPaths: [] as Array<string>,
+      };
+    }
+    if (existingAttachments.length + inputs.length > MAX_EMAIL_ATTACHMENTS) {
+      return yield* failure(
+        "invalid_request",
+        `At most ${MAX_EMAIL_ATTACHMENTS} attachments are allowed.`,
+      );
+    }
+    let runningBytes = existingAttachments.reduce((sum, item) => sum + item.sizeBytes, 0);
+    type PreparedAttachment =
+      | {
+          readonly kind: "host_file";
+          readonly filename: string;
+          readonly mimeType: string;
+          readonly realPath: string;
+          readonly bytes: Uint8Array;
+        }
+      | {
+          readonly kind: "inbox_part";
+          readonly attachment: OrchestrationV2EmailAttachment;
+        };
+    const prepared: Array<PreparedAttachment> = [];
+
+    // Phase 1: Validate every file and enforce aggregate limits before any durable staging writes.
+    for (const input of inputs) {
+      if ("path" in input) {
+        if (Option.isNone(fileSystem) || Option.isNone(pathService)) {
+          return yield* failure("orchestration_error", "Host filesystem access is unavailable.");
+        }
+        const fs = fileSystem.value;
+        const pathMod = pathService.value;
+        const { realPath } = yield* validateHostFileInWorkspace(
+          input.path,
+          workspaceCwd,
+          fs,
+          pathMod,
+          (detail) => failure("capability_denied", detail),
+          (detail) => failure("invalid_request", detail),
+        );
+        const bytes = yield* fs
+          .readFile(realPath)
+          .pipe(
+            Effect.mapError(() =>
+              failure("invalid_request", `Could not read attachment "${input.path}".`),
+            ),
+          );
+        if (bytes.byteLength < 1 || bytes.byteLength > MAX_EMAIL_ATTACHMENT_BYTES) {
+          return yield* failure(
+            "invalid_request",
+            `Attachment "${input.path}" size is out of bounds (1 B to 25 MiB).`,
+          );
+        }
+        if (runningBytes + bytes.byteLength > MAX_EMAIL_ATTACHMENT_BYTES) {
+          return yield* failure("invalid_request", "Total attachment size exceeds 25 MiB.");
+        }
+        runningBytes += bytes.byteLength;
+        const filename = input.filename ?? pathMod.basename(realPath);
+        prepared.push({
+          kind: "host_file",
+          filename,
+          mimeType: inferMimeType(filename),
+          realPath,
+          bytes,
+        });
+      } else {
+        if (Option.isNone(inbox)) {
+          return yield* failure(
+            "capability_denied",
+            "Native inbox access is unavailable; cannot attach inbox MIME parts.",
+          );
+        }
+        const extracted = yield* inbox.value
+          .attachmentBytes({
+            account: input.inboxMessage.account,
+            messageId: input.inboxMessage.messageId,
+            part: input.part,
+            maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
+          })
+          .pipe(Effect.mapError((error) => failure("invalid_request", error.message)));
+        if (
+          extracted.bytes.byteLength < 1 ||
+          extracted.bytes.byteLength > MAX_EMAIL_ATTACHMENT_BYTES
+        ) {
+          return yield* failure(
+            "invalid_request",
+            `Inbox attachment part ${input.part} size is out of bounds (1 B to 25 MiB).`,
+          );
+        }
+        if (runningBytes + extracted.bytes.byteLength > MAX_EMAIL_ATTACHMENT_BYTES) {
+          return yield* failure("invalid_request", "Total attachment size exceeds 25 MiB.");
+        }
+        runningBytes += extracted.bytes.byteLength;
+        const filename = input.filename ?? extracted.filename ?? `attachment-${input.part}`;
+        prepared.push({
+          kind: "inbox_part",
+          attachment: {
+            id: yield* random.uuidV4(),
+            filename,
+            mimeType: extracted.contentType || inferMimeType(filename),
+            sizeBytes: extracted.bytes.byteLength,
+            source: {
+              kind: "inbox_part" as const,
+              account: input.inboxMessage.account,
+              messageId: input.inboxMessage.messageId,
+              part: input.part,
+            },
+          },
+        });
+      }
     }
 
-    if (Option.isNone(inbox)) {
-      return yield* failure(
-        "capability_denied",
-        "Native inbox access is unavailable; cannot attach inbox MIME parts.",
-      );
-    }
-    const extracted = yield* inbox.value
-      .attachmentBytes({
-        account: input.inboxMessage.account,
-        messageId: input.inboxMessage.messageId,
-        part: input.part,
-        maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
-      })
-      .pipe(Effect.mapError((error) => failure("invalid_request", error.message)));
-    const filename = input.filename ?? extracted.filename ?? `attachment-${input.part}`;
-    return {
-      id: yield* random.uuidV4(),
-      filename,
-      mimeType: extracted.contentType || inferMimeType(filename),
-      sizeBytes: extracted.bytes.byteLength,
-      source: {
-        kind: "inbox_part" as const,
-        account: input.inboxMessage.account,
-        messageId: input.inboxMessage.messageId,
-        part: input.part,
-      },
-    } satisfies OrchestrationV2EmailAttachment;
+    // Phase 2: Stage host files into thread storage; clean up any written files on failure.
+    const attachments: Array<OrchestrationV2EmailAttachment> = [];
+    const stagedPaths: Array<string> = [];
+    const stageAll = Effect.gen(function* () {
+      for (const item of prepared) {
+        if (item.kind === "inbox_part") {
+          attachments.push(item.attachment);
+          continue;
+        }
+        let stagedAttachmentId: string | undefined;
+        if (Option.isSome(serverConfig) && Option.isSome(fileSystem)) {
+          const candidateId = createAttachmentId(threadId, attachmentFileExtension(item.filename));
+          if (candidateId !== null) {
+            const targetPath = resolveAttachmentPath({
+              attachmentsDir: serverConfig.value.attachmentsDir,
+              attachment: {
+                type: "file",
+                id: candidateId,
+                name: item.filename,
+                mimeType: item.mimeType,
+                sizeBytes: item.bytes.byteLength,
+              },
+            });
+            if (targetPath !== null) {
+              yield* fileSystem.value
+                .makeDirectory(serverConfig.value.attachmentsDir, { recursive: true })
+                .pipe(
+                  Effect.mapError(() =>
+                    failure("orchestration_error", "Could not prepare attachment storage."),
+                  ),
+                );
+              yield* fileSystem.value
+                .writeFile(targetPath, item.bytes)
+                .pipe(
+                  Effect.mapError(() =>
+                    failure(
+                      "orchestration_error",
+                      `Could not stage attachment "${item.filename}".`,
+                    ),
+                  ),
+                );
+              stagedPaths.push(targetPath);
+              stagedAttachmentId = candidateId;
+            }
+          }
+        }
+        attachments.push({
+          id: yield* random.uuidV4(),
+          filename: item.filename,
+          mimeType: item.mimeType,
+          sizeBytes: item.bytes.byteLength,
+          source: {
+            kind: "host_file" as const,
+            path: item.realPath,
+            ...(stagedAttachmentId !== undefined ? { stagedAttachmentId } : {}),
+          },
+        });
+      }
+    }).pipe(Effect.tapError(() => cleanupStagedFiles(stagedPaths)));
+
+    yield* stageAll;
+    return { attachments, stagedPaths };
   });
 
   const validateAttachmentTotals = <E>(
@@ -756,9 +843,11 @@ const make = Effect.gen(function* () {
         });
       }
       if (incoming.length === 0) return [];
+      const existingById = new Map<string, OrchestrationV2EmailAttachment>();
       const existingHostByPath = new Map<string, OrchestrationV2EmailAttachment>();
       const existingInboxByKey = new Map<string, OrchestrationV2EmailAttachment>();
       for (const att of existing) {
+        existingById.set(att.id, att);
         if (att.source.kind === "host_file") {
           existingHostByPath.set(att.source.path, att);
         } else if (att.source.kind === "inbox_part") {
@@ -770,9 +859,20 @@ const make = Effect.gen(function* () {
       }
       const threadSegment = toSafeThreadAttachmentSegment(threadId);
       const normalized: Array<OrchestrationV2EmailAttachment> = [];
+      const pendingClaims: Array<{
+        readonly filename: string;
+        readonly currentPath: string;
+        readonly finalPath: string;
+      }> = [];
       for (const att of incoming) {
         if (att.source.kind === "host_file") {
-          const trusted = existingHostByPath.get(att.source.path);
+          const byId = existingById.get(att.id);
+          const trusted =
+            byId !== undefined &&
+            byId.source.kind === "host_file" &&
+            byId.source.path === att.source.path
+              ? byId
+              : existingHostByPath.get(att.source.path);
           if (trusted === undefined) {
             return yield* new EmailRequestError({
               reason: "invalid_attachment",
@@ -784,7 +884,13 @@ const make = Effect.gen(function* () {
         }
         if (att.source.kind === "inbox_part") {
           const key = `${att.source.account}\0${att.source.messageId}\0${att.source.part}`;
-          const trusted = existingInboxByKey.get(key);
+          const byId = existingById.get(att.id);
+          const trusted =
+            byId !== undefined &&
+            byId.source.kind === "inbox_part" &&
+            `${byId.source.account}\0${byId.source.messageId}\0${byId.source.part}` === key
+              ? byId
+              : existingInboxByKey.get(key);
           if (trusted !== undefined) {
             normalized.push(trusted);
             continue;
@@ -891,16 +997,11 @@ const make = Effect.gen(function* () {
               detail: `Uploaded attachment "${att.filename}" exceeds 25 MiB.`,
             });
           }
-          yield* fileSystem.value.copyFile(plan.currentPath, plan.finalPath).pipe(
-            Effect.mapError(
-              (cause) =>
-                new EmailRequestError({
-                  reason: "invalid_attachment",
-                  detail: `Could not claim attachment "${att.filename}".`,
-                  cause,
-                }),
-            ),
-          );
+          pendingClaims.push({
+            filename: att.filename,
+            currentPath: plan.currentPath,
+            finalPath: plan.finalPath,
+          });
           normalized.push({
             ...att,
             sizeBytes: measuredBytes,
@@ -913,10 +1014,30 @@ const make = Effect.gen(function* () {
           detail: `Attachment "${att.filename}" does not belong to this thread.`,
         });
       }
+      // Enforce count and aggregate size limits BEFORE claiming any pending uploads to disk.
       yield* validateAttachmentTotals(
         normalized,
         (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
       );
+      if (pendingClaims.length > 0 && Option.isSome(fileSystem)) {
+        const copiedPaths: Array<string> = [];
+        const fs = fileSystem.value;
+        yield* Effect.gen(function* () {
+          for (const claim of pendingClaims) {
+            yield* fs.copyFile(claim.currentPath, claim.finalPath).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new EmailRequestError({
+                    reason: "invalid_attachment",
+                    detail: `Could not claim attachment "${claim.filename}".`,
+                    cause,
+                  }),
+              ),
+            );
+            copiedPaths.push(claim.finalPath);
+          }
+        }).pipe(Effect.tapError(() => cleanupStagedFiles(copiedPaths)));
+      }
       return normalized;
     },
   );
@@ -1179,11 +1300,12 @@ const make = Effect.gen(function* () {
       );
     }
     const workspaceCwd = yield* resolveWorkspaceCwd(projection.thread);
-    const attachments: Array<OrchestrationV2EmailAttachment> = [];
-    for (const attInput of request.attachments ?? []) {
-      attachments.push(yield* resolveAgentAttachment(threadId, attInput, workspaceCwd));
-    }
-    yield* validateAttachmentTotals(attachments, (detail) => failure("invalid_request", detail));
+    const { attachments, stagedPaths } = yield* resolveAgentAttachments(
+      threadId,
+      [],
+      request.attachments ?? [],
+      workspaceCwd,
+    );
 
     const runId = run.id;
     const nodeId = run.rootNodeId;
@@ -1235,6 +1357,7 @@ const make = Effect.gen(function* () {
         emailStatus: "pending",
       })
       .pipe(
+        Effect.tapError(() => cleanupStagedFiles(stagedPaths)),
         Effect.mapError((error) =>
           failure("orchestration_error", `Could not record the email: ${errorMessage(error)}`),
         ),
@@ -1386,7 +1509,7 @@ const make = Effect.gen(function* () {
                   `Could not find text to replace in the current draft body: "${edit.oldText.slice(0, 80)}". Call read_email_draft to inspect the latest body.`,
                 );
               }
-              const secondIndex = nextBody.indexOf(edit.oldText, firstIndex + edit.oldText.length);
+              const secondIndex = nextBody.indexOf(edit.oldText, firstIndex + 1);
               if (secondIndex >= 0) {
                 return yield* failure(
                   "invalid_request",
@@ -1428,8 +1551,8 @@ const make = Effect.gen(function* () {
             const switchingReplyTarget =
               request.replyTo !== undefined &&
               (item.draft.replyTo === undefined ||
-                item.draft.replyTo.messageId !== request.replyTo.messageId ||
-                item.draft.replyTo.account !== request.replyTo.account);
+                item.draft.replyTo.messageId !== derived.replyTo.messageId ||
+                item.draft.replyTo.account !== derived.replyTo.account);
             nextReplyTo = derived.replyTo;
             nextInReplyTo = derived.inReplyTo;
             nextReferences = derived.references;
@@ -1447,7 +1570,10 @@ const make = Effect.gen(function* () {
             ) {
               nextTo = derived.suggestedTo;
             }
-            if (request.cc === undefined) {
+            if (
+              request.cc === undefined &&
+              (switchingReplyTarget || request.replyAll !== undefined)
+            ) {
               const nextToAddresses = new Set(nextTo.map(extractEmailAddress));
               nextCc =
                 request.replyAll === true
@@ -1469,18 +1595,25 @@ const make = Effect.gen(function* () {
           }
 
           const removeIds = new Set(request.removeAttachmentIds ?? []);
-          const nextAttachments: Array<OrchestrationV2EmailAttachment> = (
+          const keptAttachments: Array<OrchestrationV2EmailAttachment> = (
             item.draft.attachments ?? []
           ).filter((att) => !removeIds.has(att.id));
-          if (request.addAttachments && request.addAttachments.length > 0) {
-            const workspaceCwd = yield* resolveWorkspaceCwd(target.thread);
-            for (const attInput of request.addAttachments) {
-              nextAttachments.push(yield* resolveAgentAttachment(threadId, attInput, workspaceCwd));
-            }
-          }
+          const addedResult =
+            request.addAttachments && request.addAttachments.length > 0
+              ? yield* resolveAgentAttachments(
+                  threadId,
+                  keptAttachments,
+                  request.addAttachments,
+                  yield* resolveWorkspaceCwd(target.thread),
+                )
+              : { attachments: [], stagedPaths: [] as Array<string> };
+          const nextAttachments: Array<OrchestrationV2EmailAttachment> = [
+            ...keptAttachments,
+            ...addedResult.attachments,
+          ];
           yield* validateAttachmentTotals(nextAttachments, (detail) =>
             failure("invalid_request", detail),
-          );
+          ).pipe(Effect.tapError(() => cleanupStagedFiles(addedResult.stagedPaths)));
 
           const nextDraft: OrchestrationV2EmailDraft = {
             account: nextAccount,
@@ -1515,6 +1648,7 @@ const make = Effect.gen(function* () {
               emailStatus: "pending",
             })
             .pipe(
+              Effect.tapError(() => cleanupStagedFiles(addedResult.stagedPaths)),
               Effect.mapError((error) =>
                 failure(
                   "orchestration_error",
@@ -1550,7 +1684,7 @@ const make = Effect.gen(function* () {
         }
         const currentRev = item.draftRevision ?? 1;
         const seenRev = item.agentSeenRevision ?? currentRev;
-        if (input.baseRevision !== undefined && input.baseRevision !== currentRev) {
+        if (input.baseRevision !== currentRev) {
           return yield* new EmailRequestError({
             reason: "draft_conflict",
             detail: `Expected revision ${input.baseRevision}, server is at revision ${currentRev}.`,
@@ -1645,7 +1779,7 @@ const make = Effect.gen(function* () {
     const baseline = item.initialDraft ?? item.draft;
     const currentRev = item.draftRevision ?? 1;
     const seenRev = item.agentSeenRevision ?? currentRev;
-    if (input.baseRevision !== undefined && input.baseRevision !== currentRev) {
+    if (input.baseRevision !== currentRev) {
       return yield* new EmailRequestError({
         reason: "draft_conflict",
         detail: `Draft has newer edits (expected revision ${input.baseRevision}, server is at revision ${currentRev}). Review the latest draft before continuing.`,

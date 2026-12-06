@@ -4905,6 +4905,25 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           `;
           for (const row of rows) messageOrdinals.set(row.message_id, row.ordinal);
         }
+        const pendingEmailRequests =
+          fields !== undefined
+            ? undefined
+            : (yield* decodeRows(
+                decodeTurnItemPayload,
+                threadId,
+              )(
+                yield* sql<PayloadRow>`
+                  SELECT payload_json
+                  FROM orchestration_v2_projection_turn_items
+                  WHERE thread_id = ${threadId}
+                    AND type = 'email_request'
+                    AND status = 'waiting'
+                  ORDER BY ordinal ASC, turn_item_id ASC
+                `,
+              )).filter(
+                (item): item is Extract<OrchestrationV2TurnItem, { type: "email_request" }> =>
+                  item.type === "email_request" && item.emailStatus === "pending",
+              );
         const orderedMessages = sortMessagesByTurnItemOrder(messages, turnItems, messageOrdinals);
         const projection = {
           thread,
@@ -4916,6 +4935,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           providerThreads,
           providerTurns,
           runtimeRequests,
+          ...(pendingEmailRequests !== undefined && pendingEmailRequests.length > 0
+            ? { pendingEmailRequests }
+            : {}),
           messages: orderedMessages,
           plans,
           turnItems,

@@ -199,7 +199,7 @@ function ReplyToPicker(props: {
   const [available, setAvailable] = useState<boolean | null>(null);
   const [unavailableReason, setUnavailableReason] = useState<string | null>(null);
   const [messages, setMessages] = useState<ReadonlyArray<EmailMessageSummary>>([]);
-  const [selectedAccount, setSelectedAccount] = useState<string | undefined>(undefined);
+  const [selectedAccount, setSelectedAccount] = useState<string | undefined>(props.defaultAccount);
   const [accounts, setAccounts] = useState<ReadonlyArray<string>>([]);
   const requestSeqRef = useRef(0);
 
@@ -221,11 +221,9 @@ function ReplyToPicker(props: {
       setUnavailableReason(result.value.unavailableReason ?? null);
       setAccounts(result.value.accounts);
       setMessages(result.value.messages);
-      if (accountOverride === undefined && result.value.accounts.length > 0) {
-        const preferred = result.value.accounts.includes(props.defaultAccount)
-          ? props.defaultAccount
-          : (result.value.account ?? result.value.accounts[0]);
-        setSelectedAccount(preferred);
+      const resolvedAccount = result.value.account ?? result.value.accounts[0];
+      if (resolvedAccount && resolvedAccount !== selectedAccount) {
+        setSelectedAccount(resolvedAccount);
       }
       return;
     }
@@ -391,6 +389,9 @@ export function EmailDraftComposer(props: {
   const createUploadUrl = useAtomCommand(attachmentEnvironment.createUploadUrl, {
     label: "create email attachment upload url",
   });
+  const deleteUpload = useAtomCommand(attachmentEnvironment.remove, {
+    label: "remove failed email attachment upload",
+  });
   useRegisterWebEmailDraftTransport(props.environmentId, item.threadId);
 
   // Reconcile standalone cards (outside ComposerEmailDraftPanel).
@@ -406,7 +407,13 @@ export function EmailDraftComposer(props: {
   const snapshot = useSyncExternalStore(subscribeToDraft, () =>
     emailDraftController.getSnapshot(props.environmentId, item),
   );
-  const { fields, agentConflictRevision, externalBodyVersion, pendingUploads } = snapshot;
+  const {
+    fields,
+    agentConflictRevision,
+    externalBodyVersion,
+    pendingUploads,
+    pendingReplyResolutions,
+  } = snapshot;
 
   const [bodyCursor, setBodyCursor] = useState(() => fields.body.length);
   const [seenExternalBodyVersion, setSeenExternalBodyVersion] = useState(externalBodyVersion);
@@ -435,8 +442,10 @@ export function EmailDraftComposer(props: {
   const locked = submitting || !canAnswer;
   const hasConflict = agentConflictRevision !== null;
   const hasUploading = pendingUploads > 0 || uploading.length > 0;
+  const hasPendingReply = pendingReplyResolutions > 0;
   const canSend =
     !hasUploading &&
+    !hasPendingReply &&
     !hasConflict &&
     emailRequestAnswerInput(item, { type: "send", fields }) !== null;
 
@@ -499,15 +508,32 @@ export function EmailDraftComposer(props: {
     }
     const uploadUrl = resolveAssetUrl(connection.httpBaseUrl, uploadMeta.value.relativeUrl);
     if (!uploadUrl) {
+      void deleteUpload({
+        environmentId: props.environmentId,
+        input: { attachmentId: uploadMeta.value.attachmentId },
+      });
       setError(gt("Could not resolve upload URL for “{name}”.", { name: file.name }));
       return;
     }
-    const response = await fetch(uploadUrl, {
-      method: "POST",
-      headers: { "Content-Type": mimeType },
-      body: file,
-    });
+    let response: Response;
+    try {
+      response = await fetch(uploadUrl, {
+        method: "POST",
+        headers: { "Content-Type": mimeType },
+        body: file,
+      });
+    } catch (cause) {
+      void deleteUpload({
+        environmentId: props.environmentId,
+        input: { attachmentId: uploadMeta.value.attachmentId },
+      });
+      throw cause;
+    }
     if (!response.ok) {
+      void deleteUpload({
+        environmentId: props.environmentId,
+        input: { attachmentId: uploadMeta.value.attachmentId },
+      });
       setError(gt("Upload failed for “{name}”.", { name: file.name }));
       return;
     }
@@ -533,23 +559,35 @@ export function EmailDraftComposer(props: {
     if (validation.error !== null) {
       setError(validation.error);
     }
-    for (const candidate of validation.accepted) {
-      const file = candidate.file;
-      const tempId = randomUUID();
-      emailDraftController.beginUpload(props.environmentId, item);
-      setUploading((current) => [
-        ...current,
-        { tempId, filename: file.name, sizeBytes: file.size },
-      ]);
-      await uploadSingleFile(file)
-        .catch(() => {
-          setError(gt("Could not upload “{name}”.", { name: file.name }));
-        })
-        .finally(() => {
-          emailDraftController.endUpload(props.environmentId, item.threadId, item.id);
-          setUploading((current) => current.filter((entry) => entry.tempId !== tempId));
-        });
-    }
+    if (validation.accepted.length === 0) return;
+    // Scope upload ownership across the whole batch so Send stays disabled between files.
+    const batchEntries = validation.accepted.map((candidate) => ({
+      file: candidate.file,
+      tempId: randomUUID(),
+    }));
+    emailDraftController.beginUpload(props.environmentId, item);
+    setUploading((current) => [
+      ...current,
+      ...batchEntries.map(({ tempId, file }) => ({
+        tempId,
+        filename: file.name,
+        sizeBytes: file.size,
+      })),
+    ]);
+    const runBatch = async () => {
+      for (const { file, tempId } of batchEntries) {
+        await uploadSingleFile(file)
+          .catch(() => {
+            setError(gt("Could not upload “{name}”.", { name: file.name }));
+          })
+          .finally(() => {
+            setUploading((current) => current.filter((entry) => entry.tempId !== tempId));
+          });
+      }
+    };
+    await runBatch().finally(() => {
+      emailDraftController.endUpload(props.environmentId, item.threadId, item.id);
+    });
   };
 
   const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -576,21 +614,30 @@ export function EmailDraftComposer(props: {
 
   const handlePickReply = async (message: EmailMessageSummary, replyAll: boolean) => {
     setError(null);
-    const result = await resolveReplyRpc({
-      environmentId: props.environmentId,
-      input: {
-        ref: { account: message.account, messageId: message.messageId },
-        replyAll,
-      },
-    });
-    if (result._tag !== "Success") {
-      if (!isAtomCommandInterrupted(result)) {
-        pipe(squashAtomCommandFailure(result), (f) => emailRequestFailureMessage(f, m), setError);
+    emailDraftController.beginReplyResolution(props.environmentId, item);
+    const runLookup = async () => {
+      const result = await resolveReplyRpc({
+        environmentId: props.environmentId,
+        input: {
+          ref: { account: message.account, messageId: message.messageId },
+          replyAll,
+        },
+      });
+      if (result._tag !== "Success") {
+        if (!isAtomCommandInterrupted(result)) {
+          pipe(squashAtomCommandFailure(result), (f) => emailRequestFailureMessage(f, m), setError);
+        }
+        return;
       }
-      return;
-    }
-    const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
-    applyLocalChange(applyResolvedEmailReply(latest, item.accounts, result.value, replyAll), true);
+      const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
+      applyLocalChange(
+        applyResolvedEmailReply(latest, item.accounts, result.value, replyAll),
+        true,
+      );
+    };
+    await runLookup().finally(() => {
+      emailDraftController.endReplyResolution(props.environmentId, item.threadId, item.id);
+    });
   };
 
   const clearReply = () => {
@@ -619,7 +666,11 @@ export function EmailDraftComposer(props: {
 
   const send = async (type: "send" | "discard") => {
     const preSnap = emailDraftController.getSnapshot(props.environmentId, item);
-    if (inFlight.current || ((hasUploading || preSnap.pendingUploads > 0) && type === "send")) {
+    if (
+      inFlight.current ||
+      (type === "send" &&
+        (hasUploading || preSnap.pendingUploads > 0 || preSnap.pendingReplyResolutions > 0))
+    ) {
       return;
     }
     if (preSnap.agentConflictRevision !== null) {
@@ -638,7 +689,10 @@ export function EmailDraftComposer(props: {
     const runAnswer = async () => {
       await emailDraftController.flushDraft(props.environmentId, item.threadId, item.id);
       const latestSnap = emailDraftController.getSnapshot(props.environmentId, item);
-      if (type === "send" && latestSnap.pendingUploads > 0) {
+      if (
+        type === "send" &&
+        (latestSnap.pendingUploads > 0 || latestSnap.pendingReplyResolutions > 0)
+      ) {
         return;
       }
       if (latestSnap.agentConflictRevision !== null) {
@@ -657,7 +711,15 @@ export function EmailDraftComposer(props: {
         return;
       }
       if (isAtomCommandInterrupted(result)) return;
-      pipe(squashAtomCommandFailure(result), (f) => emailRequestFailureMessage(f, m), setError);
+      const failureMessage = emailDraftController.ingestAnswerFailure(
+        props.environmentId,
+        item,
+        squashAtomCommandFailure(result),
+        m,
+      );
+      if (failureMessage !== null) {
+        setError(failureMessage);
+      }
     };
     await runAnswer().finally(() => {
       inFlight.current = false;

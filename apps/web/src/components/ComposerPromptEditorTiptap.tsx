@@ -1460,7 +1460,9 @@ function ComposerPromptEditorTiptapInner(
           const endMd = flatToMarkdown(map, pmToFlat(map, to));
           if (parseInlineTokens && selectionTouchesMentionBoundary(map.value, startMd, endMd))
             return false;
-          const markTr = surroundSelectionWithMark(view.state, from, to, text);
+          const markTr = surroundSelectionWithMark(view.state, from, to, text, {
+            inlineTokens: parseInlineTokens,
+          });
           if (markTr) {
             view.dispatch(markTr);
             return true;

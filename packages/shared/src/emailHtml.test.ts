@@ -52,10 +52,12 @@ describe("renderEmailMarkdownToHtml", () => {
     expect(html).not.toContain("<del>");
   });
 
-  it("preserves markdown image syntax verbatim and emits a single text-align on aligned table cells", () => {
+  it("preserves inline and reference-style markdown image syntax verbatim and emits a single text-align on aligned table cells", () => {
     const html = renderEmailMarkdownToHtml(
       [
-        "See ![Architecture diagram](https://example.com/arch.png)",
+        "See ![Architecture diagram](https://example.com/arch.png) and ![Flow][flow-ref].",
+        "",
+        "[flow-ref]: https://example.com/flow.png",
         "",
         "| Metric | Value |",
         "| :--- | :---: |",
@@ -65,6 +67,7 @@ describe("renderEmailMarkdownToHtml", () => {
 
     expect(html).not.toContain("<img");
     expect(html).toContain("![Architecture diagram](https://example.com/arch.png)");
+    expect(html).toContain("![Flow][flow-ref]");
     expect(html).toContain('text-align:center;"');
     expect(html).not.toContain("text-align:left;text-align:center;");
   });

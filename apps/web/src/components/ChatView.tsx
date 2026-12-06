@@ -1,5 +1,4 @@
 import { m } from "../i18n/messages";
-import { derivePendingEmailRequests } from "@t3tools/client-runtime/email-request";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
 import type { ChatImageAttachment, ScratchKey } from "@t3tools/contracts";
@@ -313,6 +312,7 @@ import {
   useQuietThreadProjection,
   useThreadUpdatedAt,
   useThreadLastVisitedAt,
+  usePendingEmailRequests,
   useQuietThreadVisibleTurnItems,
   useThreadError,
   useThreadStatus,
@@ -2766,7 +2766,7 @@ export default function ChatView(props: ChatViewProps) {
     hasMoreHistory: serverThreadHistory.hasMoreHistory,
     latestUserMessageAt: serverThread?.latestUserMessageAt ?? null,
   });
-  const pendingEmailRequests = derivePendingEmailRequests(serverVisibleTurnItems);
+  const pendingEmailRequests = usePendingEmailRequests(routeThreadDetailRef);
   const pendingHandoffSelection =
     (composerModelSelectionApplies ? composerSelectedModelSelection : null) ??
     activeThread?.modelSelection;

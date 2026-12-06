@@ -185,9 +185,9 @@ import type {
   ThreadFeedLatestRun,
 } from "../../lib/threadActivity";
 import {
-  derivePendingEmailRequests,
   emailDraftController,
   flushPendingEmailDraftEdits,
+  type EmailRequestItem,
 } from "@t3tools/client-runtime/email-request";
 import { PendingApprovalCard } from "./PendingApprovalCard";
 import { PendingEmailDraftPanel } from "./PendingEmailDraftPanel";
@@ -414,9 +414,9 @@ const COMPOSER_HEIGHT_SETTLE_MS = 220;
 const NO_RUN_STOP_ATOM = Atom.make<RunStopPresentation | null>(null).pipe(
   Atom.withLabel("mobile-thread-run-stop:empty"),
 );
-const EMPTY_VISIBLE_TURN_ITEMS_ATOM = Atom.make<
-  ReadonlyArray<import("@t3tools/contracts").OrchestrationV2ProjectedTurnItem>
->(Object.freeze([])).pipe(Atom.withLabel("mobile-thread-visible-turn-items:detail-empty"));
+const EMPTY_PENDING_EMAIL_REQUESTS_ATOM = Atom.make<ReadonlyArray<EmailRequestItem>>(
+  Object.freeze([]),
+).pipe(Atom.withLabel("mobile-thread-pending-email-requests:detail-empty"));
 
 // Anchors, the submitted message, follow state and pending scrolls belong to
 // one thread, so the body remounts when the thread changes.
@@ -610,12 +610,11 @@ function ThreadDetailBody(
       ? NO_RUN_STOP_ATOM
       : environmentThreadDetails.runStopAtom(props.selectedThreadDetailRef),
   );
-  const visibleTurnItems = useAtomValue(
+  const pendingEmailRequests = useAtomValue(
     props.selectedThreadDetailRef === null
-      ? EMPTY_VISIBLE_TURN_ITEMS_ATOM
-      : environmentThreadDetails.visibleTurnItemsAtom(props.selectedThreadDetailRef),
+      ? EMPTY_PENDING_EMAIL_REQUESTS_ATOM
+      : environmentThreadDetails.pendingEmailRequestsAtom(props.selectedThreadDetailRef),
   );
-  const pendingEmailRequests = derivePendingEmailRequests(visibleTurnItems);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- prunes closed email sessions and clears Android focus ownership when the last draft disappears
   useEffect(() => {
     if (pendingEmailRequests.length === 0) {

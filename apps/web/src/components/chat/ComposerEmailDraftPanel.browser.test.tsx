@@ -46,6 +46,7 @@ vi.mock("../../state/server", async (importOriginal) => {
 vi.mock("../../state/attachments", () => ({
   attachmentEnvironment: {
     createUploadUrl: { kind: "upload" },
+    remove: { kind: "remove-upload" },
   },
 }));
 
@@ -207,6 +208,12 @@ describe("ComposerEmailDraftPanel", () => {
       .toHaveTextContent("1/2");
     await expect.element(screen.getByRole("button", { name: "Send" })).toBeDisabled();
     emailDraftController.endUpload(envId, first.threadId, first.id);
+    await expect.element(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+
+    // In-flight reply resolution also disables Send until resolution finishes.
+    emailDraftController.beginReplyResolution(envId, first);
+    await expect.element(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    emailDraftController.endReplyResolution(envId, first.threadId, first.id);
     await expect.element(screen.getByRole("button", { name: "Send" })).toBeEnabled();
 
     // Edit subject and discard: edited subject is sent in the discard payload.

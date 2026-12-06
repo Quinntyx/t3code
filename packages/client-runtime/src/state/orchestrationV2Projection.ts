@@ -428,6 +428,24 @@ export function applyOrchestrationV2ProjectionEvent(
       return { ...base, plans: upsertEntity(base.plans, event.payload) };
     case "turn-item.updated": {
       let payload = restoreTurnItemBodies(event.payload, latestBodies(projection));
+      let nextPendingEmailRequests = projection.pendingEmailRequests;
+      if (payload.type === "email_request") {
+        const currentPending = projection.pendingEmailRequests ?? [];
+        if (payload.emailStatus === "pending") {
+          const existingIndex = currentPending.findIndex((item) => item.id === payload.id);
+          nextPendingEmailRequests =
+            existingIndex === -1
+              ? [...currentPending, payload].sort((left, right) => left.ordinal - right.ordinal)
+              : replaceProjectionArrayItem(currentPending, existingIndex, payload);
+        } else if (currentPending.some((item) => item.id === payload.id)) {
+          nextPendingEmailRequests = currentPending.filter((item) => item.id !== payload.id);
+        }
+      }
+      const baseWithPendingEmails: OrchestrationV2ThreadProjection =
+        nextPendingEmailRequests === projection.pendingEmailRequests ||
+        nextPendingEmailRequests === undefined
+          ? base
+          : { ...base, pendingEmailRequests: nextPendingEmailRequests };
       // Streamed updates land on the newest items, so search from the end.
       let itemIndex = projection.turnItems.length - 1;
       while (itemIndex >= 0 && projection.turnItems[itemIndex]!.id !== payload.id) {
@@ -441,13 +459,15 @@ export function applyOrchestrationV2ProjectionEvent(
         itemIndex === -1 &&
         shouldDropMissingPartialTurnItem(projection, payload, latestLocalTurnOrdinal)
       ) {
-        return projection;
+        return nextPendingEmailRequests === projection.pendingEmailRequests
+          ? projection
+          : baseWithPendingEmails;
       }
       const turnItems =
         itemIndex === -1
           ? [...projection.turnItems, payload]
           : replaceProjectionArrayItem(projection.turnItems, itemIndex, payload);
-      const next = { ...base, turnItems };
+      const next = { ...baseWithPendingEmails, turnItems };
       // Only interrupt requests can change another item's visibility. Streaming
       // text/tool updates must not recheck every row against every run.
       const previous = itemIndex === -1 ? undefined : projection.turnItems[itemIndex];

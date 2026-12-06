@@ -255,6 +255,7 @@ it.effect("sends the user's edited email, records edits, and wakes the agent", (
       yield* service.answer({
         threadId,
         turnItemId,
+        baseRevision: 1,
         answer: { type: "send", draft: edited },
       });
       assert.deepEqual(sent, [edited]);
@@ -280,6 +281,7 @@ it.effect("a double click sends once", () =>
       const answer = service.answer({
         threadId,
         turnItemId,
+        baseRevision: 1,
         answer: { type: "send", draft: drafted },
       });
       const results = yield* Effect.all([Effect.result(answer), Effect.result(answer)], {
@@ -297,6 +299,7 @@ it.effect("discarding sends nothing, wakes the agent, and answers the card once"
       yield* service.answer({
         threadId,
         turnItemId,
+        baseRevision: 1,
         answer: { type: "discard" },
       });
       const record = dispatched[0] as Extract<
@@ -310,6 +313,7 @@ it.effect("discarding sends nothing, wakes the agent, and answers the card once"
         .answer({
           threadId,
           turnItemId,
+          baseRevision: 1,
           answer: { type: "send", draft: drafted },
         })
         .pipe(Effect.flip);
@@ -327,6 +331,7 @@ it.effect("sends even after the drafting run has completed, and still rejects in
           yield* service.answer({
             threadId,
             turnItemId,
+            baseRevision: 1,
             answer: { type: "send", draft: drafted },
           });
           assert.deepEqual(sent, [drafted]);
@@ -339,6 +344,7 @@ it.effect("sends even after the drafting run has completed, and still rejects in
           .answer({
             threadId,
             turnItemId,
+            baseRevision: 1,
             answer: { type: "send", draft: { ...drafted, to: [] } },
           })
           .pipe(Effect.flip);
@@ -347,6 +353,7 @@ it.effect("sends even after the drafting run has completed, and still rejects in
           .answer({
             threadId,
             turnItemId,
+            baseRevision: 1,
             answer: { type: "send", draft: { ...drafted, account: "work" } },
           })
           .pipe(Effect.flip);
@@ -365,6 +372,7 @@ it.effect("a failed send leaves the card pending and says why", () =>
           .answer({
             threadId,
             turnItemId,
+            baseRevision: 1,
             answer: { type: "send", draft: drafted },
           })
           .pipe(Effect.flip);
@@ -447,6 +455,7 @@ it.effect("retrying with the same clientRequestId returns the card's current out
       yield* service.answer({
         threadId,
         turnItemId: first.turnItemId,
+        baseRevision: 1,
         answer: { type: "send", draft: edited },
       });
       const afterSend = yield* service.draft({ ...draftInput, request });
@@ -568,6 +577,7 @@ it.effect("preserves user edits on discard so read_email_draft can inspect what 
       yield* service.answer({
         threadId,
         turnItemId: created.turnItemId,
+        baseRevision: 1,
         answer: {
           type: "discard",
           draft: { ...drafted, subject: "Changed before discard", body: "Unsent edits" },
@@ -645,6 +655,7 @@ it.effect("supports replyAll, inbox search, resolveReply, and inbox MIME part at
       yield* service.answer({
         threadId,
         turnItemId: created.turnItemId,
+        baseRevision: 1,
         answer: {
           type: "send",
           draft: {
@@ -912,6 +923,37 @@ it.effect(
           "Carol <carol@example.invalid>",
         ]);
 
+        // Re-passing the same replyTo without replyAll preserves existing cc recipients.
+        const keptCc = yield* service.editDraft({
+          threadId,
+          requestNamespace: "test",
+          request: {
+            turnItemId: created.turnItemId,
+            expectedRevision: 4,
+            replyTo: { account: "gmail", messageId: "msg-1@example.com" },
+            body: "aaa",
+          },
+        });
+        assert.equal(keptCc.revision, 5);
+        assert.deepEqual(keptCc.draft.cc, [
+          "Bob <bob@example.invalid>",
+          "Carol <carol@example.invalid>",
+        ]);
+
+        // Overlapping oldText match ("aa" in "aaa") is rejected as ambiguous.
+        const overlapErr = yield* service
+          .editDraft({
+            threadId,
+            requestNamespace: "test",
+            request: {
+              turnItemId: created.turnItemId,
+              expectedRevision: 5,
+              edits: [{ oldText: "aa", newText: "bb" }],
+            },
+          })
+          .pipe(Effect.flip);
+        assert.equal(overlapErr.code, "invalid_request");
+
         // Stale updateDraft conflict carries the authoritative currentDraft and currentRevision.
         const conflict = yield* service
           .updateDraft({
@@ -922,8 +964,104 @@ it.effect(
           })
           .pipe(Effect.flip);
         assert.equal(conflict.reason, "draft_conflict");
-        assert.equal(conflict.currentRevision, 4);
+        assert.equal(conflict.currentRevision, 5);
         assert.deepEqual(conflict.currentDraft?.bcc, ["keep-me@example.com"]);
       }),
+    ),
+);
+
+it.effect(
+  "preserves distinct attachment IDs when the same workspace file is attached twice and leaves no staged orphans on rejected batches",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-email-dup-" });
+        const workspaceRoot = path.join(tempRoot, "workspace");
+        const baseDir = path.join(tempRoot, "t3home");
+        const attachmentsDir = path.join(baseDir, "userdata", "attachments");
+        yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+        yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+
+        const reportPath = path.join(workspaceRoot, "report.txt");
+        yield* fs.writeFileString(reportPath, "same-source-bytes");
+
+        yield* withService(
+          ({ service }) =>
+            Effect.gen(function* () {
+              // Batch exceeding 20 attachments must fail BEFORE staging any file into attachmentsDir.
+              const tooMany = yield* service
+                .draft({
+                  ...draftInput,
+                  request: {
+                    ...draftInput.request,
+                    attachments: Array.from({ length: 21 }, (_, idx) => ({
+                      path: "report.txt",
+                      filename: `copy-${idx}.txt`,
+                    })),
+                  },
+                })
+                .pipe(Effect.flip);
+              assert.equal(tooMany.code, "invalid_request");
+              assert.deepEqual(yield* fs.readDirectory(attachmentsDir), []);
+
+              // Attaching the same workspace file twice under two filenames preserves both distinct IDs across updateDraft.
+              const created = yield* service.draft({
+                ...draftInput,
+                request: {
+                  ...draftInput.request,
+                  attachments: [
+                    { path: "report.txt", filename: "first.txt" },
+                    { path: "report.txt", filename: "second.txt" },
+                  ],
+                },
+              });
+              if (created.status !== "pending") assert.fail("expected pending");
+              const read = yield* service.readDraft({
+                threadId,
+                requestNamespace: "test",
+                request: { turnItemId: created.turnItemId },
+              });
+              assert.equal(read.draft.attachments.length, 2);
+              const [a, b] = read.draft.attachments;
+              assert.notEqual(a!.id, b!.id);
+
+              const updated = yield* service.updateDraft({
+                threadId,
+                turnItemId: created.turnItemId,
+                baseRevision: 1,
+                draft: {
+                  ...drafted,
+                  body: "User edited body",
+                  attachments: [
+                    {
+                      id: a!.id,
+                      filename: "first.txt",
+                      mimeType: "text/plain",
+                      sizeBytes: 17,
+                      source: { kind: "host_file", path: reportPath },
+                    },
+                    {
+                      id: b!.id,
+                      filename: "second.txt",
+                      mimeType: "text/plain",
+                      sizeBytes: 17,
+                      source: { kind: "host_file", path: reportPath },
+                    },
+                  ],
+                },
+              });
+              assert.deepEqual(
+                updated.draft.attachments?.map((att) => ({ id: att.id, filename: att.filename })),
+                [
+                  { id: a!.id, filename: "first.txt" },
+                  { id: b!.id, filename: "second.txt" },
+                ],
+              );
+            }),
+          { workspaceRoot, baseDir, attachmentsDir },
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
     ),
 );

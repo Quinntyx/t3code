@@ -487,22 +487,6 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
 
-    // Flush any unsaved local edits in open email drafts so the agent sees them on its next turn.
-    if (activeThread) {
-      const emailSynced = await flushPendingEmailDraftEdits(environmentId, activeThread.id);
-      if (!emailSynced) {
-        toastManager.add(
-          stackedThreadToast({
-            type: "warning",
-            title: m(msg("Could not sync email draft edits")),
-            description: m(
-              msg("Your latest edits in the open email draft may not be visible to the agent yet."),
-            ),
-          }),
-        );
-      }
-    }
-
     const notifyDirectAnnotationAttached = () => {
       if (!directAnnotation) return;
       toastManager.add(
@@ -579,6 +563,24 @@ export function useComposerSend(input: ComposerSendInput) {
         }),
       );
       return;
+    }
+    // Flush any unsaved local edits in open email drafts after connection/read-only/in-flight guards pass.
+    sendInFlightRef.current = true;
+    const emailSynced = await flushPendingEmailDraftEdits(environmentId, activeThread.id).finally(
+      () => {
+        sendInFlightRef.current = false;
+      },
+    );
+    if (!emailSynced) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "warning",
+          title: m(msg("Could not sync email draft edits")),
+          description: m(
+            msg("Your latest edits in the open email draft may not be visible to the agent yet."),
+          ),
+        }),
+      );
     }
     const heldForImages = directAnnotation ? null : holdComposerSend(composerDraftTarget);
     if (heldForImages) {

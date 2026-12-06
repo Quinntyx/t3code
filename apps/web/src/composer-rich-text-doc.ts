@@ -313,6 +313,7 @@ export function surroundSelectionWithMark(
   from: number,
   to: number,
   marker: string,
+  options?: { readonly inlineTokens?: boolean },
 ) {
   const markType = state.schema.marks[SURROUND_MARKS[marker] ?? ""];
   if (!markType || touchesMarkdownSource(state, from, to)) return null;
@@ -340,7 +341,10 @@ export function surroundSelectionWithMark(
   });
   const paragraph = state.schema.nodes.paragraph!.create(null, children);
   const markdown = serializeEditorDoc(state.doc.type.create(null, paragraph)).value;
-  const rebuilt = buildTiptapContent(markdown, () => null, { blocks: false });
+  const rebuilt = buildTiptapContent(markdown, () => null, {
+    blocks: false,
+    inlineTokens: options?.inlineTokens ?? true,
+  });
   const restored = state.schema.nodeFromJSON({ type: "doc", content: rebuilt });
   return paragraph.content.eq(restored.firstChild!.content) ? tr : null;
 }

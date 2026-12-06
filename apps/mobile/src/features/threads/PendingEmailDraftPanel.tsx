@@ -31,14 +31,13 @@ import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } fro
 import {
   ActivityIndicator,
   Keyboard,
-  KeyboardAvoidingView,
   Modal,
-  Platform,
   Pressable,
   ScrollView,
   View,
   type ViewStyle,
 } from "react-native";
+import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import Animated, { type AnimatedStyle } from "react-native-reanimated";
 
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
@@ -321,7 +320,7 @@ function PendingEmailDraftEditor(props: {
   const snapshot = useSyncExternalStore(subscribeToDraft, () =>
     emailDraftController.getSnapshot(props.environmentId, item),
   );
-  const { fields, agentConflictRevision, pendingUploads } = snapshot;
+  const { fields, agentConflictRevision, pendingUploads, pendingReplyResolutions } = snapshot;
 
   const [showCopiesManual, setShowCopiesManual] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -330,7 +329,7 @@ function PendingEmailDraftEditor(props: {
   // Reply picker modal state
   const [replyModalOpen, setReplyModalOpen] = useState(false);
   const [replyQuery, setReplyQuery] = useState("");
-  const [replyAccount, setReplyAccount] = useState<string | undefined>(undefined);
+  const [replyAccount, setReplyAccount] = useState<string | undefined>(fields.account);
   const [replyAccounts, setReplyAccounts] = useState<ReadonlyArray<string>>([]);
   const [replyLoading, setReplyLoading] = useState(false);
   const [replyAvailable, setReplyAvailable] = useState<boolean | null>(null);
@@ -399,6 +398,7 @@ function PendingEmailDraftEditor(props: {
   const hasConflict = agentConflictRevision !== null;
   const canSend =
     pendingUploads === 0 &&
+    pendingReplyResolutions === 0 &&
     !hasConflict &&
     emailRequestAnswerInput(item, { type: "send", fields }) !== null;
 
@@ -437,11 +437,9 @@ function PendingEmailDraftEditor(props: {
     setReplyAvailable(result.value.available);
     setReplyUnavailableReason(result.value.unavailableReason ?? null);
     setReplyAccounts(result.value.accounts);
-    if (accountFilter === undefined && result.value.accounts.length > 0) {
-      const preferred = result.value.accounts.includes(fields.account)
-        ? fields.account
-        : (result.value.account ?? result.value.accounts[0]);
-      setReplyAccount(preferred);
+    const resolvedAccount = result.value.account ?? result.value.accounts[0];
+    if (resolvedAccount && resolvedAccount !== replyAccount) {
+      setReplyAccount(resolvedAccount);
     }
     setReplyMessages(result.value.messages);
   });
@@ -461,21 +459,30 @@ function PendingEmailDraftEditor(props: {
   const handlePickReply = async (message: EmailMessageSummary, replyAll: boolean) => {
     setError(null);
     setReplyModalOpen(false);
-    const result = await resolveReplyRpc({
-      environmentId: props.environmentId,
-      input: {
-        ref: { account: message.account, messageId: message.messageId },
-        replyAll,
-      },
-    });
-    if (result._tag !== "Success") {
-      if (!isAtomCommandInterrupted(result)) {
-        pipe(squashAtomCommandFailure(result), (f) => emailRequestFailureMessage(f, m), setError);
+    emailDraftController.beginReplyResolution(props.environmentId, item);
+    const runLookup = async () => {
+      const result = await resolveReplyRpc({
+        environmentId: props.environmentId,
+        input: {
+          ref: { account: message.account, messageId: message.messageId },
+          replyAll,
+        },
+      });
+      if (result._tag !== "Success") {
+        if (!isAtomCommandInterrupted(result)) {
+          pipe(squashAtomCommandFailure(result), (f) => emailRequestFailureMessage(f, m), setError);
+        }
+        return;
       }
-      return;
-    }
-    const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
-    applyLocalChange(applyResolvedEmailReply(latest, item.accounts, result.value, replyAll), true);
+      const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
+      applyLocalChange(
+        applyResolvedEmailReply(latest, item.accounts, result.value, replyAll),
+        true,
+      );
+    };
+    await runLookup().finally(() => {
+      emailDraftController.endReplyResolution(props.environmentId, item.threadId, item.id);
+    });
   };
 
   const attachPicked = async (kind: "files" | "media") => {
@@ -489,6 +496,7 @@ function PendingEmailDraftEditor(props: {
       const picked = await pickComposerFiles({
         existingCount: currentAttachments.length,
         maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
+        preserveOriginalImages: true,
       });
       pickedList = picked.files;
       pickerError = picked.error;
@@ -542,7 +550,12 @@ function PendingEmailDraftEditor(props: {
 
   const send = async (type: "send" | "discard") => {
     const preSnap = emailDraftController.getSnapshot(props.environmentId, item);
-    if (inFlight.current || (preSnap.pendingUploads > 0 && type === "send")) return;
+    if (
+      inFlight.current ||
+      (type === "send" && (preSnap.pendingUploads > 0 || preSnap.pendingReplyResolutions > 0))
+    ) {
+      return;
+    }
     if (preSnap.agentConflictRevision !== null) {
       setError(gt("Review the agent's update before sending or discarding."));
       return;
@@ -559,7 +572,10 @@ function PendingEmailDraftEditor(props: {
     const runAnswer = async () => {
       await emailDraftController.flushDraft(props.environmentId, item.threadId, item.id);
       const latestSnap = emailDraftController.getSnapshot(props.environmentId, item);
-      if (type === "send" && latestSnap.pendingUploads > 0) {
+      if (
+        type === "send" &&
+        (latestSnap.pendingUploads > 0 || latestSnap.pendingReplyResolutions > 0)
+      ) {
         return;
       }
       if (latestSnap.agentConflictRevision !== null) {
@@ -578,11 +594,15 @@ function PendingEmailDraftEditor(props: {
         return;
       }
       if (isAtomCommandInterrupted(result)) return;
-      pipe(
+      const failureMessage = emailDraftController.ingestAnswerFailure(
+        props.environmentId,
+        item,
         squashAtomCommandFailure(result),
-        (failure) => emailRequestFailureMessage(failure, m),
-        setError,
+        m,
       );
+      if (failureMessage !== null) {
+        setError(failureMessage);
+      }
     };
     await runAnswer().finally(() => {
       inFlight.current = false;
@@ -622,6 +642,8 @@ function PendingEmailDraftEditor(props: {
   return (
     <>
       <ScrollView
+        className="min-h-0"
+        style={{ flexShrink: 1 }}
         keyboardShouldPersistTaps="handled"
         nestedScrollEnabled
         contentContainerClassName="gap-3 p-4"
@@ -870,10 +892,7 @@ function PendingEmailDraftEditor(props: {
         transparent
         onRequestClose={() => setReplyModalOpen(false)}
       >
-        <KeyboardAvoidingView
-          behavior={Platform.OS === "ios" ? "padding" : "height"}
-          className="flex-1 justify-end bg-black/50"
-        >
+        <KeyboardAvoidingView behavior="padding" className="flex-1 justify-end bg-black/50">
           <View className="max-h-[75%] gap-3 rounded-t-3xl border-t border-border bg-card-alt p-4">
             <View className="flex-row items-center justify-between">
               <Text className="font-t3-bold text-base text-foreground">

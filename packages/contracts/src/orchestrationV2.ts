@@ -2102,6 +2102,12 @@ const OrchestrationV2FeedbackRequestFields = {
   feedbackStatus: AgentFeedbackRequestStatus,
 } as const;
 
+export const OrchestrationV2EmailRequestTurnItem = Schema.Struct({
+  ...OrchestrationV2TurnItemBaseFields,
+  ...OrchestrationV2EmailRequestFields,
+});
+export type OrchestrationV2EmailRequestTurnItem = typeof OrchestrationV2EmailRequestTurnItem.Type;
+
 export const OrchestrationV2TurnItem = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
@@ -2308,10 +2314,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ...OrchestrationV2TurnItemBaseFields,
     ...OrchestrationV2LinkRequestFields,
   }),
-  Schema.Struct({
-    ...OrchestrationV2TurnItemBaseFields,
-    ...OrchestrationV2EmailRequestFields,
-  }),
+  OrchestrationV2EmailRequestTurnItem,
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
     ...OrchestrationV2FeedbackRequestFields,
@@ -2556,6 +2559,8 @@ export const OrchestrationV2ThreadProjection = Schema.Struct({
   providerThreads: Schema.Array(OrchestrationV2ProviderThread),
   providerTurns: Schema.Array(OrchestrationV2ProviderTurn),
   runtimeRequests: Schema.Array(OrchestrationV2RuntimeRequest),
+  /** All local pending email drafts for this thread, independent of timeline history pagination. */
+  pendingEmailRequests: Schema.optionalKey(Schema.Array(OrchestrationV2EmailRequestTurnItem)),
   messages: Schema.Array(OrchestrationV2ConversationMessage),
   plans: Schema.Array(OrchestrationV2PlanArtifact),
   turnItems: turnItemArray(OrchestrationV2TurnItem),

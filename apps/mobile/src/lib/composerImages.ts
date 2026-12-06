@@ -312,6 +312,7 @@ export async function createComposerFileAttachment(input: {
 export async function pickComposerFiles(input: {
   readonly existingCount: number;
   readonly maxBytes?: number;
+  readonly preserveOriginalImages?: boolean;
   readonly acceptSelection?: () => boolean;
 }): Promise<{
   readonly files: ReadonlyArray<DraftComposerAttachment>;
@@ -361,7 +362,9 @@ export async function pickComposerFiles(input: {
     // SAF can return blank display names, but the wire contract rejects them; fill before persisting.
     const name = file.name.trim().length > 0 ? file.name : "file";
     try {
-      const mimeType = imageMimeType({ name, mimeType: file.mimeType ?? "" });
+      const mimeType = input.preserveOriginalImages
+        ? null
+        : imageMimeType({ name, mimeType: file.mimeType ?? "" });
       const attachment = await createComposerFileAttachment({
         uri: file.uri,
         name,

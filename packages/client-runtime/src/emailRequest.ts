@@ -14,7 +14,7 @@ import type {
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
-import type { ThreadStructureVisibleTurnItem } from "./state/models.ts";
+import type { ThreadStructure, ThreadStructureVisibleTurnItem } from "./state/models.ts";
 
 export type EmailRequestItem = Extract<OrchestrationV2TurnItem, { readonly type: "email_request" }>;
 
@@ -292,6 +292,7 @@ export interface EmailDraftSnapshot {
   readonly agentConflictRevision: number | null;
   readonly syncError: string | null;
   readonly pendingUploads: number;
+  readonly pendingReplyResolutions: number;
   /** Monotonic counter incremented when the body is replaced from outside user typing (e.g. agent edit). */
   readonly externalBodyVersion: number;
 }
@@ -307,6 +308,8 @@ interface DraftSession {
   serverDraft: OrchestrationV2EmailDraft;
   /** Monotonic epoch bumped on accept/keep/clear/clean-reconcile to discard stale in-flight RPC replies. */
   syncEpoch: number;
+  /** Monotonic counter bumped on every local user edit so canonical server responses never trigger retry loops. */
+  localEditVersion: number;
   transport: EmailDraftSyncTransport | null;
   syncTimer: ReturnType<typeof setTimeout> | null;
   syncLoop: Promise<boolean> | null;
@@ -315,7 +318,7 @@ interface DraftSession {
 
 const sessions = new Map<string, DraftSession>();
 const sessionListeners = new Map<string, Set<() => void>>();
-const threadTransports = new Map<string, EmailDraftSyncTransport>();
+const threadTransports = new Map<string, Array<EmailDraftSyncTransport>>();
 const fallbackSnapshots = new WeakMap<object, EmailDraftSnapshot>();
 
 const sessionKey = (environmentId: EnvironmentId, threadId: ThreadId, turnItemId: string) =>
@@ -333,11 +336,9 @@ function notifyKey(key: string): void {
 }
 
 function resolveTransport(session: DraftSession): EmailDraftSyncTransport | null {
-  return (
-    session.transport ??
-    threadTransports.get(threadPrefix(session.environmentId, session.threadId)) ??
-    null
-  );
+  if (session.transport !== null) return session.transport;
+  const stack = threadTransports.get(threadPrefix(session.environmentId, session.threadId));
+  return stack && stack.length > 0 ? stack[stack.length - 1]! : null;
 }
 
 function buildFallbackSnapshot(
@@ -354,6 +355,7 @@ function buildFallbackSnapshot(
     agentConflictRevision: null,
     syncError: null,
     pendingUploads: 0,
+    pendingReplyResolutions: 0,
     externalBodyVersion: 0,
   };
   fallbackSnapshots.set(item, snap);
@@ -381,11 +383,13 @@ function createSession(
       agentConflictRevision: null,
       syncError: null,
       pendingUploads: 0,
+      pendingReplyResolutions: 0,
       externalBodyVersion: 0,
     },
     serverRevision: rev,
     serverDraft: item.draft,
     syncEpoch: 0,
+    localEditVersion: 0,
     transport: transport ?? null,
     syncTimer: null,
     syncLoop: null,
@@ -500,6 +504,7 @@ function runSerializedSync(session: DraftSession): Promise<boolean> {
       }
       const epoch = session.syncEpoch;
       const sentBaseRevision = session.snapshot.baseRevision;
+      const sentEditVersion = session.localEditVersion;
       const res = await transport.updateDraft({
         threadId: session.threadId,
         turnItemId: session.turnItemId,
@@ -579,20 +584,39 @@ function runSerializedSync(session: DraftSession): Promise<boolean> {
 
       session.serverRevision = res.result.revision;
       session.serverDraft = res.result.draft;
-      const latestDraft = emailDraftFromFields(nextFields);
-      const stillMatches = emailDraftsEqual(latestDraft, res.result.draft);
-      session.snapshot = {
-        ...session.snapshot,
-        fields: nextFields,
-        baseRevision: res.result.revision,
-        seenServerRevision: res.result.revision,
-        dirty: !stillMatches,
-        agentConflictRevision: null,
-        syncError: null,
-      };
-      notifyKey(session.key);
-      if (!stillMatches) {
-        session.resyncRequested = true;
+      const userEditedDuringFlight = session.localEditVersion !== sentEditVersion;
+      if (!userEditedDuringFlight) {
+        // No new local edits occurred while saving: adopt the server's canonical snapshot cleanly
+        // so server normalization can never trigger an infinite autosave retry loop.
+        const canonicalFields = emailComposerFields(res.result.draft);
+        const bodyNormalized = canonicalFields.body !== nextFields.body;
+        session.snapshot = {
+          ...session.snapshot,
+          fields: canonicalFields,
+          baseRevision: res.result.revision,
+          seenServerRevision: res.result.revision,
+          dirty: false,
+          agentConflictRevision: null,
+          syncError: null,
+          externalBodyVersion: session.snapshot.externalBodyVersion + (bodyNormalized ? 1 : 0),
+        };
+        notifyKey(session.key);
+      } else {
+        const latestDraft = emailDraftFromFields(nextFields);
+        const stillMatches = emailDraftsEqual(latestDraft, res.result.draft);
+        session.snapshot = {
+          ...session.snapshot,
+          fields: nextFields,
+          baseRevision: res.result.revision,
+          seenServerRevision: res.result.revision,
+          dirty: !stillMatches,
+          agentConflictRevision: null,
+          syncError: null,
+        };
+        notifyKey(session.key);
+        if (!stillMatches) {
+          session.resyncRequested = true;
+        }
       }
     } while (session.resyncRequested);
     return allSucceeded;
@@ -650,9 +674,20 @@ export const emailDraftController = {
     transport: EmailDraftSyncTransport,
   ): () => void {
     const prefix = threadPrefix(environmentId, threadId);
-    threadTransports.set(prefix, transport);
+    let stack = threadTransports.get(prefix);
+    if (stack === undefined) {
+      stack = [];
+      threadTransports.set(prefix, stack);
+    }
+    stack.push(transport);
     return () => {
-      if (threadTransports.get(prefix) === transport) {
+      const current = threadTransports.get(prefix);
+      if (current === undefined) return;
+      const index = current.lastIndexOf(transport);
+      if (index !== -1) {
+        current.splice(index, 1);
+      }
+      if (current.length === 0) {
         threadTransports.delete(prefix);
       }
     };
@@ -707,6 +742,7 @@ export const emailDraftController = {
     if (options?.transport !== undefined) {
       session.transport = options.transport;
     }
+    session.localEditVersion += 1;
     session.snapshot = {
       ...session.snapshot,
       fields: nextFields,
@@ -751,6 +787,73 @@ export const emailDraftController = {
       pendingUploads: nextCount,
     };
     notifyKey(key);
+  },
+
+  beginReplyResolution(
+    environmentId: EnvironmentId,
+    item: Pick<EmailRequestItem, "id" | "threadId" | "draft" | "draftRevision">,
+  ): void {
+    const key = sessionKey(environmentId, item.threadId, item.id);
+    const session = sessions.get(key) ?? createSession(environmentId, item);
+    session.snapshot = {
+      ...session.snapshot,
+      pendingReplyResolutions: session.snapshot.pendingReplyResolutions + 1,
+    };
+    notifyKey(key);
+  },
+
+  endReplyResolution(environmentId: EnvironmentId, threadId: ThreadId, turnItemId: string): void {
+    const key = sessionKey(environmentId, threadId, turnItemId);
+    const session = sessions.get(key);
+    if (session === undefined) return;
+    const nextCount = Math.max(0, session.snapshot.pendingReplyResolutions - 1);
+    if (nextCount === session.snapshot.pendingReplyResolutions) return;
+    session.snapshot = {
+      ...session.snapshot,
+      pendingReplyResolutions: nextCount,
+    };
+    notifyKey(key);
+  },
+
+  /**
+   * Ingests a failure returned by `email.answerRequest` (Send/Discard) into the draft session:
+   * - `draft_conflict` updates the authoritative server snapshot and raises the conflict banner.
+   * - `already_answered`/`not_found` evicts the stale session.
+   * Returns a user-facing error message when the failure is neither a conflict nor terminal closure.
+   */
+  ingestAnswerFailure(
+    environmentId: EnvironmentId,
+    item: Pick<EmailRequestItem, "id" | "threadId" | "draft" | "draftRevision">,
+    failure: unknown,
+    resolve: MFunctionType = mFallback,
+  ): string | null {
+    const classified = interpretEmailDraftUpdateFailure(failure, resolve);
+    const key = sessionKey(environmentId, item.threadId, item.id);
+    if (classified.conflict) {
+      const session = sessions.get(key) ?? createSession(environmentId, item);
+      if (
+        classified.currentRevision !== undefined &&
+        classified.currentDraft !== undefined &&
+        classified.currentRevision >= session.serverRevision
+      ) {
+        session.serverRevision = classified.currentRevision;
+        session.serverDraft = classified.currentDraft;
+      }
+      session.snapshot = {
+        ...session.snapshot,
+        seenServerRevision: session.serverRevision,
+        agentConflictRevision: Math.max(session.serverRevision, session.snapshot.baseRevision + 1),
+        syncError: null,
+      };
+      notifyKey(key);
+      return null;
+    }
+    if (classified.closed) {
+      const session = sessions.get(key);
+      if (session !== undefined) clearSession(session);
+      return null;
+    }
+    return classified.error ?? emailRequestFailureMessage(failure, resolve);
   },
 
   /** Appends uploaded attachments directly onto the session (even if the editor is currently off-page). */
@@ -882,21 +985,49 @@ export async function flushPendingEmailDraftEdits(
   return results.every(Boolean);
 }
 
-/** Returns local pending email drafts for the active thread in chronological order. */
+/**
+ * Returns all local pending email drafts for the active thread in chronological order.
+ * Prefers the history-independent `pendingEmailRequests` projection list when available and merges
+ * any local pending rows from `visibleTurnItems` so older drafts never vanish on history paging.
+ */
 export function derivePendingEmailRequests(
-  turnItems: ReadonlyArray<ThreadStructureVisibleTurnItem>,
+  source:
+    | Pick<ThreadStructure, "visibleTurnItems" | "pendingEmailRequests">
+    | ReadonlyArray<ThreadStructureVisibleTurnItem>,
 ): ReadonlyArray<EmailRequestItem> {
-  const pending: Array<EmailRequestItem> = [];
-  for (const row of turnItems) {
+  const byId = new Map<string, EmailRequestItem>();
+  const isRowList = Array.isArray(source);
+  const rows: ReadonlyArray<ThreadStructureVisibleTurnItem> = isRowList
+    ? source
+    : (source as Pick<ThreadStructure, "visibleTurnItems" | "pendingEmailRequests">)
+        .visibleTurnItems;
+  const projected = isRowList
+    ? undefined
+    : (source as Pick<ThreadStructure, "visibleTurnItems" | "pendingEmailRequests">)
+        .pendingEmailRequests;
+  if (projected !== undefined) {
+    for (const item of projected) {
+      if (item.emailStatus === "pending") {
+        byId.set(item.id, item);
+      }
+    }
+  }
+  for (const row of rows) {
     if (
       row.visibility === "local" &&
       row.item.type === "email_request" &&
       row.item.emailStatus === "pending"
     ) {
-      pending.push(row.item);
+      const existing = byId.get(row.item.id);
+      if (
+        existing === undefined ||
+        (row.item.draftRevision ?? 1) >= (existing.draftRevision ?? 1)
+      ) {
+        byId.set(row.item.id, row.item);
+      }
     }
   }
-  return pending.sort((left, right) => left.ordinal - right.ordinal);
+  return Array.from(byId.values()).sort((left, right) => left.ordinal - right.ordinal);
 }
 
 const hasRecipients = (draft: OrchestrationV2EmailDraft) =>
@@ -965,7 +1096,7 @@ export function emailRequestDisplay(
 }
 
 export function emailRequestAnswerInput(
-  item: Pick<EmailRequestItem, "id" | "threadId">,
+  item: Pick<EmailRequestItem, "id" | "threadId" | "draftRevision">,
   answer:
     | {
         readonly type: "send";
@@ -978,11 +1109,12 @@ export function emailRequestAnswerInput(
         readonly baseRevision?: number;
       },
 ): EmailRequestAnswerInput | null {
+  const baseRevision = answer.baseRevision ?? item.draftRevision ?? 1;
   if (answer.type === "discard") {
     return {
       threadId: item.threadId,
       turnItemId: item.id,
-      ...(answer.baseRevision !== undefined ? { baseRevision: answer.baseRevision } : {}),
+      baseRevision,
       answer: {
         type: "discard",
         ...(answer.fields ? { draft: emailDraftFromFields(answer.fields) } : {}),
@@ -994,7 +1126,7 @@ export function emailRequestAnswerInput(
   return {
     threadId: item.threadId,
     turnItemId: item.id,
-    ...(answer.baseRevision !== undefined ? { baseRevision: answer.baseRevision } : {}),
+    baseRevision,
     answer: { type: "send", draft },
   };
 }

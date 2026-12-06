@@ -36,6 +36,10 @@ vi.mock("react-native", () => ({
   ),
 }));
 
+vi.mock("react-native-keyboard-controller", () => ({
+  KeyboardAvoidingView: ({ children }: Children) => <div>{children}</div>,
+}));
+
 vi.mock("react-native-reanimated", () => ({
   default: { View: ({ children }: Children) => <div>{children}</div> },
 }));

@@ -12,7 +12,7 @@ import {
 export const EmailRequestAnswerInput = Schema.Struct({
   threadId: ThreadId,
   turnItemId: TurnItemId,
-  baseRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+  baseRevision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
   answer: Schema.Union([
     Schema.Struct({ type: Schema.Literal("send"), draft: OrchestrationV2EmailDraft }),
     Schema.Struct({
@@ -27,7 +27,7 @@ export const EmailRequestUpdateDraftInput = Schema.Struct({
   threadId: ThreadId,
   turnItemId: TurnItemId,
   draft: OrchestrationV2EmailDraft,
-  baseRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+  baseRevision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
 });
 export type EmailRequestUpdateDraftInput = typeof EmailRequestUpdateDraftInput.Type;
 

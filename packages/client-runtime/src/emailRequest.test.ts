@@ -476,4 +476,77 @@ describe("emailRequest client-runtime helpers", () => {
     expect(batch.ok).toBe(false);
     expect(batch.accepted).toEqual([{ name: "ok.txt", sizeBytes: 128 }]);
   });
+
+  it("ref-counts thread transports across child unmounts, stops canonicalization loops, tracks reply resolution, ingests answer conflicts, and keeps paged-out drafts", async () => {
+    const item = makeItem("rc-1", 1, { draftRevision: 1 });
+    let parentCalls = 0;
+    const parentTransport: EmailDraftSyncTransport = {
+      updateDraft: async (input) => {
+        parentCalls += 1;
+        // Simulate server canonicalizing subject/attachments differently from local fields.
+        return {
+          ok: true,
+          result: {
+            draft: { ...input.draft, subject: "Canonical Subject" },
+            revision: input.baseRevision + 1,
+            lastEditedBy: "user",
+          },
+        };
+      },
+    };
+    const childTransport: EmailDraftSyncTransport = {
+      updateDraft: async () => ({
+        ok: false,
+        conflict: false,
+        error: "child should be unregistered",
+      }),
+    };
+
+    const unregisterParent = emailDraftController.registerTransport(
+      envId,
+      threadId,
+      parentTransport,
+    );
+    const unregisterChild = emailDraftController.registerTransport(envId, threadId, childTransport);
+    // Child unmounts (e.g. panel collapses): parent's transport must remain active!
+    unregisterChild();
+
+    emailDraftController.reconcile(envId, item);
+    emailDraftController.edit(envId, item, {
+      ...emailComposerFields(item.draft),
+      body: "Collapsed edit",
+    });
+    expect(await flushPendingEmailDraftEdits(envId, threadId)).toBe(true);
+    // Canonical response from server must NOT trigger a second retry loop!
+    expect(parentCalls).toBe(1);
+    expect(emailDraftController.getSnapshot(envId, item).fields.subject).toBe("Canonical Subject");
+    expect(emailDraftController.getSnapshot(envId, item).dirty).toBe(false);
+
+    // Reply resolution counter blocks Send per session.
+    emailDraftController.beginReplyResolution(envId, item);
+    expect(emailDraftController.getSnapshot(envId, item).pendingReplyResolutions).toBe(1);
+    emailDraftController.endReplyResolution(envId, threadId, item.id);
+    expect(emailDraftController.getSnapshot(envId, item).pendingReplyResolutions).toBe(0);
+
+    // Answer draft_conflict ingests authoritative server state and surfaces conflict banner.
+    const msgText = emailDraftController.ingestAnswerFailure(envId, item, {
+      reason: "draft_conflict",
+      currentRevision: 5,
+      currentDraft: { ...item.draft, body: "Agent rev 5" },
+    });
+    expect(msgText).toBeNull();
+    expect(emailDraftController.getSnapshot(envId, item).agentConflictRevision).toBe(5);
+    const adopted = emailDraftController.acceptAgentVersion(envId, item);
+    expect(adopted.baseRevision).toBe(5);
+    expect(adopted.fields.body).toBe("Agent rev 5");
+
+    // derivePendingEmailRequests preserves drafts from projection.pendingEmailRequests even when visibleTurnItems is empty.
+    const derived = derivePendingEmailRequests({
+      pendingEmailRequests: [item],
+      visibleTurnItems: [],
+    });
+    expect(derived.map((d) => d.id)).toEqual([item.id]);
+
+    unregisterParent();
+  });
 });

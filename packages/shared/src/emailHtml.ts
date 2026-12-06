@@ -63,12 +63,16 @@ type MdastNode = {
   alt?: string | null;
   url?: string;
   title?: string | null;
+  label?: string | null;
+  identifier?: string;
+  referenceType?: "shortcut" | "collapsed" | "full";
   children?: MdastNode[];
 };
 
 /**
- * Converts raw HTML and Markdown images into literal text so raw `<tag>` text and image syntax
- * seen in the editor are preserved verbatim instead of being silently stripped by HTML sanitization.
+ * Converts raw HTML and Markdown images (inline and reference-style) into literal text so raw
+ * `<tag>` text and image syntax seen in the editor are preserved verbatim instead of being
+ * silently stripped by HTML sanitization.
  */
 function remarkNormalizeEmailNodes() {
   return (tree: MdastNode) => {
@@ -82,6 +86,17 @@ function remarkNormalizeEmailNodes() {
         const url = node.url ?? "";
         const title = node.title ? ` "${node.title}"` : "";
         return { type: "text", value: `![${alt}](${url}${title})` };
+      }
+      if (node.type === "imageReference") {
+        const alt = node.alt ?? "";
+        const refLabel = node.label ?? node.identifier ?? "";
+        const literal =
+          node.referenceType === "shortcut"
+            ? `![${alt}]`
+            : node.referenceType === "collapsed"
+              ? `![${alt}][]`
+              : `![${alt}][${refLabel}]`;
+        return { type: "text", value: literal };
       }
       if (Array.isArray(node.children)) {
         const childIsBlockContainer =
@@ -177,9 +192,12 @@ function serializeNode(node: HastNode, inPre: boolean): string {
   const tag = node.tagName.toLowerCase();
   const props = node.properties ?? {};
 
-  // Email clients frequently strip form inputs; render task checkboxes as Unicode marks.
-  if (tag === "input" && props.type === "checkbox") {
-    return props.checked === true ? "&#9745;&nbsp;" : "&#9744;&nbsp;";
+  // Email clients frequently strip form inputs; render task checkboxes as Unicode marks and drop other inputs.
+  if (tag === "input") {
+    if (props.type === "checkbox") {
+      return props.checked === true ? "&#9745;&nbsp;" : "&#9744;&nbsp;";
+    }
+    return "";
   }
 
   // If sanitization stripped an unsafe href (e.g. javascript:), render plain text instead of a styled linkless <a>.
