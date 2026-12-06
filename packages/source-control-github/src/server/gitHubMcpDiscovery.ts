@@ -43,6 +43,20 @@ interface Position {
   readonly offset: number;
 }
 
+/** What both queries read of a repository, so a listing and a single read describe it alike. */
+const REPOSITORY_FIELDS = `
+  nameWithOwner
+  description
+  url
+  isPrivate
+  defaultBranchRef { target { ... on Commit { oid } } }
+  serverJson: object(expression: "HEAD:server.json") { ... on Blob { byteSize text } }
+  manifestJson: object(expression: "HEAD:manifest.json") { ... on Blob { byteSize text } }
+  latestRelease {
+    tagName
+    releaseAssets(first: ${MAX_RELEASE_ASSETS}) { nodes { name } }
+  }`;
+
 const REPOSITORIES_QUERY = `query McpRepositories($cursor: String) {
   viewer {
     repositories(
@@ -52,21 +66,13 @@ const REPOSITORIES_QUERY = `query McpRepositories($cursor: String) {
       orderBy: { field: UPDATED_AT, direction: DESC }
     ) {
       pageInfo { hasNextPage endCursor }
-      nodes {
-        nameWithOwner
-        description
-        url
-        isPrivate
-        defaultBranchRef { target { ... on Commit { oid } } }
-        serverJson: object(expression: "HEAD:server.json") { ... on Blob { byteSize text } }
-        manifestJson: object(expression: "HEAD:manifest.json") { ... on Blob { byteSize text } }
-        latestRelease {
-          tagName
-          releaseAssets(first: ${MAX_RELEASE_ASSETS}) { nodes { name } }
-        }
-      }
+      nodes { ${REPOSITORY_FIELDS} }
     }
   }
+}`;
+
+const REPOSITORY_QUERY = `query McpRepository($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) { ${REPOSITORY_FIELDS} }
 }`;
 
 const parseJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
@@ -252,7 +258,11 @@ export const make = Effect.gen(function* () {
   }).pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
 
   const graphql =
-    (host: string, cursor: string | null) => (headers: Readonly<Record<string, string>>) =>
+    (
+      host: string,
+      request: { readonly query: string; readonly variables: Readonly<Record<string, unknown>> },
+    ) =>
+    (headers: Readonly<Record<string, string>>) =>
       Effect.gen(function* () {
         const fail = (cause: unknown) =>
           new GitHubRequestPolicy.GitHubApiRequestError({
@@ -265,10 +275,7 @@ export const make = Effect.gen(function* () {
           .execute(
             HttpClientRequest.post(endpoint).pipe(
               HttpClientRequest.acceptJson,
-              HttpClientRequest.bodyJsonUnsafe({
-                query: REPOSITORIES_QUERY,
-                variables: { cursor },
-              }),
+              HttpClientRequest.bodyJsonUnsafe(request),
             ),
           )
           .pipe(
@@ -327,7 +334,7 @@ export const make = Effect.gen(function* () {
         const answered = yield* policy
           .request(
             { host, operation: "mcpRepositories", resource: "graphql", allowReserve: false },
-            graphql(host, position.after),
+            graphql(host, { query: REPOSITORIES_QUERY, variables: { cursor: position.after } }),
           )
           .pipe(
             Effect.map((page) => ({ _tag: "page", page }) as const),
@@ -395,6 +402,25 @@ export const make = Effect.gen(function* () {
           : Buffer.from(encodeCursor({ v: 2, pages: next })).toString("base64url"),
       unavailable,
     };
+  });
+
+  const readRepository: SourceControlMcpDiscovery["readRepository"] = Effect.fn(
+    "GitHubMcpDiscovery.readRepository",
+  )(function* (input) {
+    const [owner, name] = input.repository.split("/");
+    if (repositoryPath(input.repository) === undefined) return undefined;
+    const host = normalizeHost(input.host);
+    const answer = yield* policy
+      .request(
+        { host, operation: "mcpRepositories", resource: "graphql", allowReserve: false },
+        graphql(host, { query: REPOSITORY_QUERY, variables: { owner, name } }),
+      )
+      .pipe(
+        Effect.mapError((error: GitHubRequestPolicy.GitHubApiError) =>
+          unavailable(`GitHub could not read ${input.repository}: ${error.message}`),
+        ),
+      );
+    return toRepository(host, asRecord(asRecord(answer)?.data)?.repository);
   });
 
   const readRootFile: SourceControlMcpDiscovery["readRootFile"] = Effect.fn(
@@ -514,5 +540,10 @@ export const make = Effect.gen(function* () {
     },
   );
 
-  return { listRepositories, readRootFile, download } satisfies SourceControlMcpDiscovery;
+  return {
+    listRepositories,
+    readRepository,
+    readRootFile,
+    download,
+  } satisfies SourceControlMcpDiscovery;
 });

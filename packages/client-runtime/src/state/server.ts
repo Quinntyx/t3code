@@ -978,6 +978,17 @@ export function createServerEnvironmentAtoms<R, E>(
       Atom.withLabel(`environment-data:server:fetched-machine-catalogs:${environmentId}`),
     ),
   );
+  const mcpServerUpdates = createEnvironmentRpcQueryAtomFamily(runtime, {
+    label: "environment-data:server:mcp-servers:updates",
+    tag: WS_METHODS.serverListMcpServerUpdates,
+    staleTimeMs: 5 * 60_000,
+  });
+  // An install, update or removal changes which servers have updates, so the list is read again.
+  const refreshMcpServerUpdates = (
+    registry: AtomRegistry.AtomRegistry,
+    environmentId: EnvironmentId,
+  ) => Effect.sync(() => registry.refresh(mcpServerUpdates({ environmentId, input: {} })));
+
   const configProjectionFamily = Atom.family((environmentId: EnvironmentId) =>
     runtime
       .atom((get) =>
@@ -1769,6 +1780,7 @@ export function createServerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.serverSearchMcpCatalog,
       staleTimeMs: 2 * 60_000,
     }),
+    mcpServerUpdates,
     mcpServerStates: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:server:mcp-server-states",
       tag: WS_METHODS.serverSubscribeMcpServerStates,
@@ -1916,6 +1928,7 @@ export function createServerEnvironmentAtoms<R, E>(
     installMcpServer: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:mcp-catalog:install",
       tag: WS_METHODS.serverInstallMcpServer,
+      onSuccess: ({ environmentId }, registry) => refreshMcpServerUpdates(registry, environmentId),
       concurrency: {
         mode: "singleFlight",
         key: ({ environmentId, input }) => `${environmentId}:${input.id}`,
@@ -1924,6 +1937,7 @@ export function createServerEnvironmentAtoms<R, E>(
     updateMcpServer: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:mcp-catalog:update",
       tag: WS_METHODS.serverUpdateMcpServer,
+      onSuccess: ({ environmentId }, registry) => refreshMcpServerUpdates(registry, environmentId),
       concurrency: {
         mode: "singleFlight",
         key: ({ environmentId, input }) => `${environmentId}:${input.id}`,
@@ -1932,6 +1946,7 @@ export function createServerEnvironmentAtoms<R, E>(
     removeMcpServer: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:mcp-catalog:remove",
       tag: WS_METHODS.serverRemoveMcpServer,
+      onSuccess: ({ environmentId }, registry) => refreshMcpServerUpdates(registry, environmentId),
       concurrency: {
         mode: "singleFlight",
         key: ({ environmentId, input }) => `${environmentId}:${input.id}`,

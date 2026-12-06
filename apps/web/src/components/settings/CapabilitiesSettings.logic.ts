@@ -105,9 +105,9 @@ export const readCustomServer = (text: string): CustomServerRead => {
   return { kind: "document", json };
 };
 
-/** Whether T3 can install some variant of `item`; a release bundle is described only after install. */
+/** Whether T3 can install some option of `item`. */
 export const installable = (item: McpCatalogItem) =>
-  item.variants === undefined || item.variants.some((variant) => variant.unsupported === undefined);
+  item.options.some((option) => option.unsupported === undefined);
 
 /**
  * Public results arrive per registry and show one listing per name: the first that T3 can

@@ -2,8 +2,10 @@ import * as Schema from "effect/Schema";
 
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 import {
-  McpCatalogRef,
-  McpVariantView,
+  McpArtifact,
+  McpInstallOption,
+  McpListingId,
+  McpVariantRef,
   RegisteredMcpServerConfigValue,
 } from "./registeredMcpServer.ts";
 import { SourceControlProviderKind } from "./sourceControl.ts";
@@ -14,21 +16,17 @@ const MCP_CATALOG_QUERY_MAX_LENGTH = 200;
 export const McpCatalogSource = Schema.Literals(["official", "github", "linked"]);
 export type McpCatalogSource = typeof McpCatalogSource.Type;
 
+/** A directory row: which server it is, how it reads, and every way to install it. */
 export const McpCatalogItem = Schema.Struct({
-  ref: McpCatalogRef,
+  listing: McpListingId,
   /** The server's registry name, or the repository path; the same server shares it across sources. */
   name: TrimmedNonEmptyString,
   displayName: TrimmedNonEmptyString,
   description: Schema.optionalKey(Schema.String),
-  version: Schema.optionalKey(TrimmedNonEmptyString),
   iconUrl: Schema.optionalKey(TrimmedNonEmptyString),
   repositoryUrl: Schema.optionalKey(TrimmedNonEmptyString),
   websiteUrl: Schema.optionalKey(TrimmedNonEmptyString),
-  /**
-   * The ways it can run and the settings each asks for, without any value from the listing.
-   * Absent for a release asset whose manifest is only inside the archive.
-   */
-  variants: Schema.optionalKey(Schema.Array(McpVariantView)),
+  options: Schema.Array(McpInstallOption),
 });
 export type McpCatalogItem = typeof McpCatalogItem.Type;
 
@@ -58,9 +56,9 @@ export type McpCatalogSearchResult = typeof McpCatalogSearchResult.Type;
 export const McpInstallSource = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("listing"),
-    ref: McpCatalogRef,
-    /** The chosen variant's `key`, which each destination finds in its own copy of the listing. */
-    variant: Schema.optionalKey(TrimmedNonEmptyString),
+    listing: McpListingId,
+    artifact: McpArtifact,
+    variant: Schema.optionalKey(McpVariantRef),
   }),
   Schema.Struct({
     kind: Schema.Literal("document"),
@@ -81,12 +79,34 @@ export const McpCatalogInstallInput = Schema.Struct({
 });
 export type McpCatalogInstallInput = typeof McpCatalogInstallInput.Type;
 
-/** Moves an installed server to `ref`, a newer listing of the server it was installed from. */
+/**
+ * Moves an installed server to another option of the listing it came from, keeping its id, tool
+ * name and switch. Values carry over when the option continues the one it ran; otherwise only
+ * numbers and switches do, and `config` gives the rest.
+ */
 export const McpServerUpdateInput = Schema.Struct({
   id: TrimmedNonEmptyString,
-  ref: McpCatalogRef,
+  artifact: McpArtifact,
+  variant: Schema.optionalKey(McpVariantRef),
+  config: Schema.optionalKey(Schema.Record(Schema.String, RegisteredMcpServerConfigValue)),
 });
 export type McpServerUpdateInput = typeof McpServerUpdateInput.Type;
+
+/**
+ * A later version of the listing an installed server came from, found by the environment itself.
+ * `continues` is the option that runs the same package or endpoint, when exactly one does; without
+ * it, the user picks among `options` and enters the settings again.
+ */
+export const McpServerUpdate = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  version: TrimmedNonEmptyString,
+  continues: Schema.optionalKey(McpInstallOption),
+  options: Schema.Array(McpInstallOption),
+});
+export type McpServerUpdate = typeof McpServerUpdate.Type;
+
+export const McpServerUpdates = Schema.Struct({ updates: Schema.Array(McpServerUpdate) });
+export type McpServerUpdates = typeof McpServerUpdates.Type;
 
 export const McpCatalogInstallResult = Schema.Struct({
   id: TrimmedNonEmptyString,

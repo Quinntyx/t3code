@@ -421,7 +421,20 @@ export const make = Effect.gen(function* () {
     });
   });
 
-  return { listRepositories, readRootFile, download } satisfies SourceControlMcpDiscovery;
+  const readRepository: SourceControlMcpDiscovery["readRepository"] = Effect.fn(
+    "BitbucketMcpDiscovery.readRepository",
+  )(function* (input) {
+    const record = asRecord(asJson(yield* readText(repositoryPath(input.repository))));
+    if (record === undefined) return undefined;
+    return (yield* inspectRepository(normalizeHost(input.host), record)) ?? undefined;
+  });
+
+  return {
+    listRepositories,
+    readRepository,
+    readRootFile,
+    download,
+  } satisfies SourceControlMcpDiscovery;
 });
 
 /** The file names in a repository's Downloads payload. */

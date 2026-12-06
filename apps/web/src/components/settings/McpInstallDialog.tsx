@@ -2,8 +2,7 @@ import {
   AuthSettingsWriteScope,
   type EnvironmentId,
   type McpCatalogItem,
-  type McpCatalogRef,
-  type McpVariantView as McpVariant,
+  type McpInstallOption,
   type RegisteredMcpServerConfigValue,
 } from "@t3tools/contracts";
 import { isValidMcpToolName, type McpConfigValue } from "@t3tools/shared/mcpRegistration";
@@ -39,41 +38,49 @@ interface DestinationRow {
   readonly message: string | null;
 }
 
-const variantLabel = (variant: McpVariant, gt: ReturnType<typeof useGT>) =>
-  variant.kind === "remote"
-    ? gt("Connect to {label}", { label: variant.label })
-    : variant.kind === "bundle"
+const optionLabel = (option: McpInstallOption, gt: ReturnType<typeof useGT>) =>
+  option.kind === "remote"
+    ? gt("Connect to {label}", { label: option.label })
+    : option.kind === "bundle"
       ? gt("Install its bundle for each machine's platform")
-      : gt("Run on this machine ({label})", { label: variant.label });
+      : gt("Run on this machine ({label})", { label: option.label });
+
+/** An option's identity in the form: its pinned content and the entry it runs. */
+const optionKey = (option: McpInstallOption) =>
+  JSON.stringify([option.artifact, option.variant ?? null]);
 
 /**
- * Installs one directory listing on the chosen environments. The id is chosen once, so a retry
- * finishes the same registration instead of creating a second one.
+ * Installs one directory listing on the chosen environments. Every option pins its content, so
+ * each destination installs the same thing. The id is chosen once, so a retry finishes the same
+ * registration instead of creating a second one. With `replacing`, it moves that server to the
+ * chosen option instead, keeping its id, tool name and switch.
  */
 export function McpInstallDialog({
   item,
-  listingFor,
   installedOn,
   linkedEnvironmentIds,
+  replacing,
   onClose,
 }: {
-  /** The listing the directory row shows, whose variants and fields the form offers. */
   readonly item: McpCatalogItem;
-  /** The copy of the listing an environment found itself, which is what it installs. */
-  readonly listingFor: (environmentId: EnvironmentId) => McpCatalogItem;
-  /** Whether an environment already has a server from any listing this row stands for. */
+  /** Whether an environment already has a server from this listing. */
   readonly installedOn: (environmentId: EnvironmentId) => boolean;
   /** Empty for a public listing, which every writable environment can install. */
   readonly linkedEnvironmentIds: ReadonlyArray<EnvironmentId>;
+  readonly replacing?: { readonly environmentId: EnvironmentId; readonly id: string } | undefined;
   readonly onClose: () => void;
 }) {
   const gt = useGT();
   const { scope, targets } = useSettingsScope();
   const install = useAtomCommand(serverEnvironment.installMcpServer, { reportFailure: false });
-  const writable = targets.filter((target) =>
-    readEnvironmentScope(target.environmentId, AuthSettingsWriteScope),
+  const update = useAtomCommand(serverEnvironment.updateMcpServer, { reportFailure: false });
+  const writable = targets.filter(
+    (target) =>
+      readEnvironmentScope(target.environmentId, AuthSettingsWriteScope) &&
+      (replacing === undefined || target.environmentId === replacing.environmentId),
   );
-  const hasListing = installedOn;
+  const hasListing = (environmentId: EnvironmentId) =>
+    replacing === undefined && installedOn(environmentId);
   const defaults = writable.filter(
     (target) =>
       !hasListing(target.environmentId) &&
@@ -84,28 +91,18 @@ export function McpInstallDialog({
   const [chosen, setChosen] = useState<ReadonlyArray<EnvironmentId>>(
     defaults.map((target) => target.environmentId),
   );
-  // Bundles published per platform are one choice: each destination picks its own.
-  const variants = (item.variants ?? []).filter(
-    (variant, index, all) =>
-      variant.unsupported === undefined &&
-      (variant.kind !== "bundle" ||
-        all.findIndex((other) => other.kind === "bundle" && other.unsupported === undefined) ===
-          index),
-  );
-  const [variant, setVariant] = useState<McpVariant | null>(variants[0] ?? null);
+  const options = item.options.filter((option) => option.unsupported === undefined);
+  const [option, setOption] = useState<McpInstallOption | null>(options[0] ?? null);
   const [toolName, setToolName] = useState(() => defaultToolName(item.name));
   const [values, setValues] = useState<Readonly<Record<string, McpConfigValue>>>({});
   const [id] = useState(() => newServerId(item.name));
   const [rows, setRows] = useState<ReadonlyArray<DestinationRow> | null>(null);
-  // Each environment's listing as the first attempt sent it, so a retry installs the same one
-  // even after the directory has reread the repository at a newer commit.
-  const [sentRefs, setSentRefs] = useState<ReadonlyMap<EnvironmentId, McpCatalogRef>>(new Map());
   const [busy, setBusy] = useState(false);
 
   // After the first attempt, a retry must run what the others installed. The tool prefix may
   // differ per environment, so a retry can change it where one was taken.
   const locked = rows !== null;
-  const fields = variant?.fields ?? [];
+  const fields = option?.fields ?? [];
   const missing = fields.filter((field) => {
     const value = values[field.key];
     return (
@@ -122,13 +119,16 @@ export function McpInstallDialog({
         (row) => row.environmentId === target.environmentId && row.status === "installed",
       ),
   );
-  const toolNameProblem = !isValidMcpToolName(toolName)
-    ? gt("Start with a lowercase letter and use only a-z, 0-9, _ and -.")
-    : notInstalled.some((target) =>
-          target.settings.registeredMcpServers.some((entry) => entry.toolName === toolName),
-        )
-      ? gt("Another registered server already uses that tool name.")
-      : null;
+  const toolNameProblem =
+    replacing !== undefined
+      ? null
+      : !isValidMcpToolName(toolName)
+        ? gt("Start with a lowercase letter and use only a-z, 0-9, _ and -.")
+        : notInstalled.some((target) =>
+              target.settings.registeredMcpServers.some((entry) => entry.toolName === toolName),
+            )
+          ? gt("Another registered server already uses that tool name.")
+          : null;
 
   const run = async (destinationIds: ReadonlyArray<EnvironmentId>) => {
     const byId = new Map(writable.map((target) => [target.environmentId, target.label]));
@@ -151,27 +151,29 @@ export function McpInstallDialog({
       // A pasted key often carries a stray space or newline; one typed with spaces keeps them inside.
       config[key] = secret.has(key) && typeof value === "string" ? value.trim() : value;
     }
-    const refs = new Map(sentRefs);
-    for (const environmentId of destinationIds) {
-      if (!refs.has(environmentId)) refs.set(environmentId, listingFor(environmentId).ref);
-    }
-    setSentRefs(refs);
+    if (option === null) return;
+    const chosenOption = {
+      artifact: option.artifact,
+      ...(option.variant === undefined ? {} : { variant: option.variant }),
+    };
     const results = await Promise.all(
       destinationIds.map(async (environmentId): Promise<DestinationRow> => {
         const label = byId.get(environmentId) ?? environmentId;
-        const result = await install({
-          environmentId,
-          input: {
-            id,
-            toolName,
-            source: {
-              kind: "listing",
-              ref: refs.get(environmentId) ?? listingFor(environmentId).ref,
-              ...(variant === null ? {} : { variant: variant.key }),
-            },
-            config,
-          },
-        });
+        const result =
+          replacing === undefined
+            ? await install({
+                environmentId,
+                input: {
+                  id,
+                  toolName,
+                  source: { kind: "listing", listing: item.listing, ...chosenOption },
+                  config,
+                },
+              })
+            : await update({
+                environmentId,
+                input: { id: replacing.id, ...chosenOption, config },
+              });
         if (result._tag === "Failure") {
           return {
             environmentId,
@@ -243,45 +245,47 @@ export function McpInstallDialog({
               </div>
             )}
 
-            {variants.length > 1 ? (
+            {options.length > 1 ? (
               <div className="grid gap-2">
                 <span className="text-sm font-medium">{gt("How it runs")}</span>
                 <RadioGroup
                   disabled={locked}
-                  value={variant === null ? "" : variant.key}
+                  value={option === null ? "" : optionKey(option)}
                   onValueChange={(next) => {
-                    const picked = variants.find((candidate) => candidate.key === next);
-                    setVariant(picked ?? null);
+                    const picked = options.find((candidate) => optionKey(candidate) === next);
+                    setOption(picked ?? null);
                     setValues({});
                   }}
                 >
-                  {variants.map((candidate) => (
-                    <label key={candidate.key} className="flex items-start gap-2 text-sm">
-                      <RadioGroupItem value={candidate.key} className="mt-0.5" />
-                      <span>{variantLabel(candidate, gt)}</span>
+                  {options.map((candidate) => (
+                    <label key={optionKey(candidate)} className="flex items-start gap-2 text-sm">
+                      <RadioGroupItem value={optionKey(candidate)} className="mt-0.5" />
+                      <span>{optionLabel(candidate, gt)}</span>
                     </label>
                   ))}
                 </RadioGroup>
               </div>
             ) : null}
 
-            <div className="grid gap-1.5">
-              <span className="text-sm font-medium">{gt("Tool name prefix")}</span>
-              <Input
-                size="sm"
-                spellCheck={false}
-                aria-label={gt("Tool name prefix")}
-                aria-invalid={toolNameProblem !== null}
-                value={toolName}
-                onChange={(event) => setToolName(event.currentTarget.value.trim())}
-              />
-              <p className="text-xs text-muted-foreground">
-                {toolNameProblem ??
-                  gt("Agents call its tools as {pattern}.", { pattern: `${toolName}_<tool>` })}
-              </p>
-            </div>
+            {replacing !== undefined ? null : (
+              <div className="grid gap-1.5">
+                <span className="text-sm font-medium">{gt("Tool name prefix")}</span>
+                <Input
+                  size="sm"
+                  spellCheck={false}
+                  aria-label={gt("Tool name prefix")}
+                  aria-invalid={toolNameProblem !== null}
+                  value={toolName}
+                  onChange={(event) => setToolName(event.currentTarget.value.trim())}
+                />
+                <p className="text-xs text-muted-foreground">
+                  {toolNameProblem ??
+                    gt("Agents call its tools as {pattern}.", { pattern: `${toolName}_<tool>` })}
+                </p>
+              </div>
+            )}
 
-            {item.variants === undefined ? (
+            {option !== null && option.fields === undefined ? (
               <p className="text-sm text-muted-foreground">
                 <T>This bundle's settings appear after it is installed.</T>
               </p>

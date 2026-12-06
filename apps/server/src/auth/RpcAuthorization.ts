@@ -113,6 +113,8 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.serverInstallMcpServer]: AuthSettingsWriteScope,
   [WS_METHODS.serverUpdateMcpServer]: AuthSettingsWriteScope,
   [WS_METHODS.serverRemoveMcpServer]: AuthSettingsWriteScope,
+  // Checking for updates reads linked repositories with the environment's forge credentials.
+  [WS_METHODS.serverListMcpServerUpdates]: AuthSettingsWriteScope,
   [WS_METHODS.serverRestartMcpServer]: AuthSettingsWriteScope,
   [WS_METHODS.serverMcpServerSignInStart]: AuthProvidersManageScope,
   [WS_METHODS.serverMcpServerSignInComplete]: AuthProvidersManageScope,

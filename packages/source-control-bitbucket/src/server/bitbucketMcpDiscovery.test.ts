@@ -292,6 +292,24 @@ it.effect("asks for a sign-in instead of listing repositories without a credenti
   }),
 );
 
+it.effect("reads one repository as a listing describes it", () =>
+  Effect.gen(function* () {
+    const fixture = answers();
+    fixture.set("/repositories/acme/toolkit", encodeJson(repository("acme/toolkit", "Toolkit")));
+    const discovery = yield* makeDiscovery(makeApi((path) => fixture.get(path)));
+    const found = yield* discovery.readRepository({
+      host: "bitbucket.org",
+      repository: "acme/toolkit",
+    });
+    assert.strictEqual(found?.commit, "toolkitsha");
+    assert.deepStrictEqual(found?.serverJson, { name: "toolkit" });
+    assert.strictEqual(
+      yield* discovery.readRepository({ host: "bitbucket.org", repository: "acme/gone" }),
+      undefined,
+    );
+  }),
+);
+
 it.effect("reads a root file at the requested commit", () =>
   Effect.gen(function* () {
     const fixture = answers();

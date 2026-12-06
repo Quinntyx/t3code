@@ -201,6 +201,27 @@ it.effect("reports a host it cannot read and still lists the other hosts' reposi
   }),
 );
 
+it.effect("reads one repository as a listing describes it", () =>
+  Effect.gen(function* () {
+    const fixture = answers();
+    fixture.set(
+      "forgejo.test repos/acme/tools",
+      encodeJson(repository("forgejo.test", "acme/tools", "Deploy toolkit")),
+    );
+    const discovery = yield* discoveryFor(fixture);
+    const found = yield* discovery.readRepository({
+      host: "forgejo.test",
+      repository: "acme/tools",
+    });
+    assert.strictEqual(found?.commit, "toolssha");
+    assert.deepStrictEqual(found?.serverJson, { name: "tools" });
+    assert.strictEqual(
+      yield* discovery.readRepository({ host: "forgejo.test", repository: "acme/gone" }),
+      undefined,
+    );
+  }),
+);
+
 it.effect("reads a root file at the requested commit", () =>
   Effect.gen(function* () {
     const fixture = answers();

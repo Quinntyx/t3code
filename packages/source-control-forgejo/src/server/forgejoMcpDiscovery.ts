@@ -475,5 +475,22 @@ export const make = Effect.gen(function* () {
     },
   );
 
-  return { listRepositories, readRootFile, download } satisfies SourceControlMcpDiscovery;
+  const readRepository: SourceControlMcpDiscovery["readRepository"] = Effect.fn(
+    "ForgejoMcpDiscovery.readRepository",
+  )(function* (input) {
+    const login = yield* loginFor(input.host);
+    if (login === undefined) return undefined;
+    const path = `repos/${input.repository.split("/").map(encodeURIComponent).join("/")}`;
+    const answer = yield* api(login, path, input.repository).pipe(Effect.option);
+    const record = Option.isSome(answer) ? asRecord(asJson(answer.value.stdout)) : undefined;
+    if (record === undefined) return undefined;
+    return (yield* inspectRepository(login, record)) ?? undefined;
+  });
+
+  return {
+    listRepositories,
+    readRepository,
+    readRootFile,
+    download,
+  } satisfies SourceControlMcpDiscovery;
 });

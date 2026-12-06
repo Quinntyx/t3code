@@ -5,7 +5,6 @@ import {
   type McpCatalogSource,
   type McpCatalogUnavailable,
 } from "@t3tools/contracts";
-import { mcpUpdateVersion, sameMcpListing } from "@t3tools/shared/mcpRegistration";
 import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult, Atom } from "effect/reactivity";
 import * as Cause from "effect/Cause";
@@ -22,7 +21,7 @@ import { DiscoveryList } from "../ui/discovery-list";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
 import { installable, mergeCatalogItems } from "./CapabilitiesSettings.logic";
 import { McpInstallDialog } from "./McpInstallDialog";
-import { catalogPageAtom, useMcpServerUpdate } from "./mcpServerUpdate";
+import { catalogPageAtom } from "./mcpServerUpdate";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsSection } from "./settingsLayout";
 
@@ -136,10 +135,11 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
       ? EMPTY_LINKED_CATALOG_ATOM
       : linkedCatalogAtom(JSON.stringify([environmentIds, query, cursors])),
   );
-  // A row per repository; each environment keeps the copy it read, at the commit it read it.
+  // A row per repository. Its options pin their content, so one environment's copy installs the
+  // same thing on every environment that can read the repository.
   const items = new Map<
     string,
-    { item: McpCatalogItem; readonly listings: Map<EnvironmentId, McpCatalogItem> }
+    { item: McpCatalogItem; readonly environmentIds: EnvironmentId[] }
   >();
   const unavailable: McpCatalogUnavailable[] = [];
   const nextCursors: Record<string, string> = {};
@@ -172,17 +172,17 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
         }
       }
       for (const item of value.items) {
-        const key = listingKey(item);
+        const key = JSON.stringify(item.listing);
         const existing = items.get(key);
         if (existing === undefined) {
-          items.set(key, { item, listings: new Map([[environmentId, item]]) });
+          items.set(key, { item, environmentIds: [environmentId] });
           continue;
         }
-        if (!existing.listings.has(environmentId)) existing.listings.set(environmentId, item);
-        // The row shows a copy T3 can install whenever any environment found one.
-        if (!installable(existing.item) && installable(item)) {
-          items.set(key, { item, listings: existing.listings });
+        if (!existing.environmentIds.includes(environmentId)) {
+          existing.environmentIds.push(environmentId);
         }
+        // The row shows a copy T3 can install whenever any environment found one.
+        if (!installable(existing.item) && installable(item)) existing.item = item;
       }
     }
     if (nextCursor !== null) nextCursors[environmentId] = nextCursor;
@@ -211,12 +211,6 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
   };
 }
 
-/** A row's identity: one repository whatever commit each environment read it at. */
-const listingKey = (item: McpCatalogItem) =>
-  item.ref.kind === "repository"
-    ? JSON.stringify([item.ref.provider, item.ref.host, item.ref.repository])
-    : JSON.stringify(item.ref);
-
 // Product names stay as they are in every language.
 const FORGE_NAMES: Readonly<Record<string, string>> = {
   github: "GitHub",
@@ -226,9 +220,9 @@ const FORGE_NAMES: Readonly<Record<string, string>> = {
 };
 
 const sourceLabel = (item: McpCatalogItem, gt: ReturnType<typeof useGT>) =>
-  item.ref.kind === "repository"
-    ? (FORGE_NAMES[item.ref.provider] ?? item.ref.provider)
-    : item.ref.registry === "github"
+  item.listing.kind === "repository"
+    ? (FORGE_NAMES[item.listing.provider] ?? item.listing.provider)
+    : item.listing.registry === "github"
       ? gt("GitHub registry")
       : gt("MCP Registry");
 
@@ -258,50 +252,19 @@ export function McpDirectory() {
     debounced,
   );
   const publicItems = mergeCatalogItems([github.items, official.items]);
-  // Both registries can list one server, so a public row stands for every listing of its name. A
-  // repository row stands for each environment's own copy, which is what that environment installs.
-  const listingsOf = (item: McpCatalogItem, environmentId: EnvironmentId) => {
-    if (item.ref.kind === "registry") {
-      return [...github.items, ...official.items].filter((other) => other.name === item.name);
-    }
-    const own = linked.items
-      .find((candidate) => listingKey(candidate.item) === listingKey(item))
-      ?.listings.get(environmentId);
-    return [own ?? item];
-  };
   const writableIds = writable.map((target) => target.environmentId);
   const entriesByEnvironment = new Map(
     targets.map((target) => [target.environmentId, target.settings.registeredMcpServers]),
   );
+  // Both registries can list one server under one name, and the directory shows it once, so an
+  // install from either counts.
   const hasListing = (environmentId: EnvironmentId, item: McpCatalogItem) =>
-    (entriesByEnvironment.get(environmentId) ?? []).some((entry) =>
-      listingsOf(item, environmentId).some((listing) =>
-        sameMcpListing(entry.metadata?.origin, listing.ref),
-      ),
-    );
-  const updater = useMcpServerUpdate();
-  /** The installs among `environmentIds` that a listing of `item`'s server is a newer version of. */
-  const outdated = (item: McpCatalogItem, environmentIds: ReadonlyArray<EnvironmentId>) =>
-    targets.flatMap((target) =>
-      environmentIds.includes(target.environmentId)
-        ? target.settings.registeredMcpServers.flatMap((entry) =>
-            listingsOf(item, target.environmentId).flatMap((listing) => {
-              const version = mcpUpdateVersion(entry.metadata, listing);
-              return version === undefined
-                ? []
-                : [
-                    {
-                      environmentId: target.environmentId,
-                      id: entry.id,
-                      label: target.label,
-                      item: listing,
-                      version,
-                    },
-                  ];
-            }),
-          )
-        : [],
-    );
+    (entriesByEnvironment.get(environmentId) ?? []).some((entry) => {
+      const installed = entry.metadata?.listing;
+      return item.listing.kind === "registry"
+        ? installed?.kind === "registry" && installed.name === item.listing.name
+        : JSON.stringify(installed) === JSON.stringify(item.listing);
+    });
 
   /**
    * Installed only when every environment the listing can reach already has it; a partial install
@@ -315,9 +278,9 @@ export function McpDirectory() {
     // An environment this connection cannot change is browsed, not installed to.
     if (installOn.length === 0) return null;
     const installed = installOn.filter((environmentId) => hasListing(environmentId, item)).length;
-    const updates = outdated(item, installOn);
     const everywhere = installed > 0 && installed === installOn.length;
-    if (everywhere && updates.length === 0) {
+    // Updates show on each installed server, where its environment reports them.
+    if (everywhere) {
       return (
         <span className="text-sm text-muted-foreground">
           <T>Installed</T>
@@ -326,29 +289,14 @@ export function McpDirectory() {
     }
     return (
       <div className="flex flex-col items-end gap-1">
-        {updates[0] === undefined ? null : (
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={updater.busy}
-            onClick={() => void updater.run(updates)}
-          >
-            {/* Environments can each have found another version; one label must not claim one. */}
-            {updates.every((update) => update.version === updates[0]!.version)
-              ? gt("Update to {version}", { version: updates[0].version })
-              : gt("Update")}
-          </Button>
-        )}
-        {everywhere ? null : (
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => setInstalling({ item, environmentIds: linked })}
-          >
-            <T>Install</T>
-          </Button>
-        )}
-        {installed === 0 || everywhere ? null : (
+        <Button
+          size="sm"
+          variant="secondary"
+          onClick={() => setInstalling({ item, environmentIds: linked })}
+        >
+          <T>Install</T>
+        </Button>
+        {installed === 0 ? null : (
           <span className="text-xs text-muted-foreground">
             {gt("Installed on {count} of {total}", {
               count: String(installed),
@@ -366,14 +314,12 @@ export function McpDirectory() {
     environmentIds: ReadonlyArray<EnvironmentId>,
     linkedEnvironmentIds?: ReadonlyArray<EnvironmentId>,
   ) => {
-    const variants = item.variants ?? [];
-    const unsupported =
-      variants.length > 0 && variants.every((v) => v.unsupported)
-        ? (variants.find((variant) => variant.unsupported)?.unsupported ?? null)
-        : null;
+    const unsupported = installable(item)
+      ? null
+      : (item.options.find((option) => option.unsupported)?.unsupported ?? null);
     return (
       <CatalogRow
-        key={JSON.stringify(item.ref)}
+        key={JSON.stringify(item.listing)}
         item={item}
         action={
           unsupported === null ? (
@@ -462,10 +408,9 @@ export function McpDirectory() {
             )}
             {linked.items.length > 0 ? (
               <DiscoveryList>
-                {linked.items.map(({ item, listings }) => {
-                  const environmentIds = [...listings.keys()];
-                  return row(item, environmentIds, environmentIds);
-                })}
+                {linked.items.map(({ item, environmentIds }) =>
+                  row(item, environmentIds, environmentIds),
+                )}
               </DiscoveryList>
             ) : linked.loading ? (
               <p className="py-2 text-sm text-muted-foreground">
@@ -497,11 +442,6 @@ export function McpDirectory() {
       {installing === null ? null : (
         <McpInstallDialog
           item={installing.item}
-          listingFor={(environmentId) =>
-            installing.item.ref.kind === "registry"
-              ? installing.item
-              : listingsOf(installing.item, environmentId)[0]!
-          }
           installedOn={(environmentId) => hasListing(environmentId, installing.item)}
           linkedEnvironmentIds={installing.environmentIds}
           onClose={() => setInstalling(null)}

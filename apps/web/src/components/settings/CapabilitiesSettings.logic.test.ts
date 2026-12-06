@@ -27,10 +27,20 @@ const entry = (
   ...overrides,
 });
 
+const remote = (unsupported?: string) => ({
+  artifact: { kind: "registry" as const, version: "1.0.0" },
+  variant: { kind: "remote" as const, index: 0 },
+  kind: "remote" as const,
+  label: "https://mcp.acme.dev",
+  fields: [],
+  ...(unsupported === undefined ? {} : { unsupported }),
+});
+
 const catalogItem = (name: string, registry: "official" | "github"): McpCatalogItem => ({
-  ref: { kind: "registry", registry, name, version: "1.0.0" },
+  listing: { kind: "registry", registry, name },
   name,
   displayName: name,
+  options: [remote()],
 });
 
 describe("newServerId", () => {
@@ -126,23 +136,15 @@ describe("mergeCatalogItems", () => {
   ])("keeps the first listing of each name", ({ lists, expected }) => {
     const merged = mergeCatalogItems(lists);
     expect(merged.map((item) => item.name)).toEqual(expected);
-    if (merged.length === 3) expect(merged[1]?.ref).toMatchObject({ registry: "github" });
+    if (merged.length === 3) expect(merged[1]?.listing).toMatchObject({ registry: "github" });
   });
 
   it("keeps a listing T3 can install over an earlier one it cannot", () => {
-    const remote = (unsupported?: string) => ({
-      kind: "remote" as const,
-      index: 0,
-      label: "https://mcp.acme.dev",
-      key: "remote 0123456789abcdef",
-      fields: [],
-      ...(unsupported === undefined ? {} : { unsupported }),
-    });
     const merged = mergeCatalogItems([
-      [{ ...catalogItem("a", "github"), variants: [remote("This remote uses sse.")] }],
-      [{ ...catalogItem("a", "official"), variants: [remote()] }],
+      [{ ...catalogItem("a", "github"), options: [remote("This remote uses sse.")] }],
+      [catalogItem("a", "official")],
     ]);
-    expect(merged.map((item) => item.ref)).toEqual([
+    expect(merged.map((item) => item.listing)).toEqual([
       expect.objectContaining({ registry: "official" }),
     ]);
   });

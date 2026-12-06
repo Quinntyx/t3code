@@ -1,12 +1,11 @@
 import type {
   EnvironmentId,
-  McpCatalogItem,
   McpCatalogSource,
-  RegisteredMcpServerEntry,
+  McpInstallOption,
+  McpServerUpdate,
 } from "@t3tools/contracts";
-import { mcpUpdateVersion } from "@t3tools/shared/mcpRegistration";
 import { useAtomValue } from "@effect/atom-react";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { AsyncResult } from "effect/reactivity";
 import { useGT } from "gt-react";
 import { useState } from "react";
 
@@ -29,39 +28,18 @@ export const catalogPageAtom = (key: string) => {
   });
 };
 
-const NO_LISTING_ATOM = Atom.make<Atom.Type<ReturnType<typeof catalogPageAtom>>>(
-  AsyncResult.initial(),
-).pipe(Atom.withLabel("web:mcp-listing-update:none"));
+const NO_UPDATES: ReadonlyMap<string, McpServerUpdate> = new Map();
 
-/**
- * The newer listing of the server `entry` was installed from, found by searching where it came
- * from for its name: its registry, or the environment's own repositories for its repository's
- * path. Null while searching, or when it is current.
- */
-export function useMcpListingUpdate(
-  environmentId: EnvironmentId,
-  entry: RegisteredMcpServerEntry,
-): { readonly item: McpCatalogItem; readonly version: string } | null {
-  const origin = entry.metadata?.origin;
-  const result = useAtomValue(
-    origin === undefined
-      ? NO_LISTING_ATOM
-      : catalogPageAtom(
-          JSON.stringify(
-            origin.kind === "registry"
-              ? [environmentId, origin.registry, origin.name, null]
-              : [environmentId, "linked", origin.repository, null],
-          ),
-        ),
-  );
-  for (const item of AsyncResult.getOrElse(result, () => null)?.items ?? []) {
-    const version = mcpUpdateVersion(entry.metadata, item);
-    if (version !== undefined) return { item, version };
-  }
-  return null;
+/** The later versions an environment found for the servers it installed, by server id. */
+export function useMcpServerUpdates(environmentId: EnvironmentId) {
+  const result = useAtomValue(serverEnvironment.mcpServerUpdates({ environmentId, input: {} }));
+  const updates = AsyncResult.getOrElse(result, () => null)?.updates;
+  return updates === undefined
+    ? NO_UPDATES
+    : new Map(updates.map((update) => [update.id, update] as const));
 }
 
-/** Updates each install in `targets` to its listing, reporting each result as a toast. */
+/** Moves each server in `targets` to the option its update names, reporting each as a toast. */
 export function useMcpServerUpdate() {
   const gt = useGT();
   const update = useAtomCommand(serverEnvironment.updateMcpServer, { reportFailure: false });
@@ -70,26 +48,32 @@ export function useMcpServerUpdate() {
     targets: ReadonlyArray<{
       readonly environmentId: EnvironmentId;
       readonly id: string;
-      readonly label: string;
-      readonly item: McpCatalogItem;
+      readonly name: string;
       readonly version: string;
+      readonly option: McpInstallOption;
     }>,
   ) => {
     setBusy(true);
     await Promise.all(
-      targets.map(async ({ environmentId, id, label, item, version }) => {
-        const result = await update({ environmentId, input: { id, ref: item.ref } });
-        const where = targets.length > 1 ? label : item.displayName;
+      targets.map(async ({ environmentId, id, name, version, option }) => {
+        const result = await update({
+          environmentId,
+          input: {
+            id,
+            artifact: option.artifact,
+            ...(option.variant === undefined ? {} : { variant: option.variant }),
+          },
+        });
         if (result._tag === "Failure") {
           toastManager.add({
             type: "error",
-            title: gt("{name} was not updated", { name: where }),
+            title: gt("{name} was not updated", { name }),
             description: formatEnvironmentQueryError(result.cause),
           });
         } else if (result.value.missing.length > 0) {
           toastManager.add({
             type: "warning",
-            title: gt("{name} updated to {version}", { name: where, version }),
+            title: gt("{name} updated to {version}", { name, version }),
             description: gt("It stays off until you set {settings}.", {
               settings: result.value.missing.join(", "),
             }),
@@ -97,7 +81,7 @@ export function useMcpServerUpdate() {
         } else {
           toastManager.add({
             type: "success",
-            title: gt("{name} updated to {version}", { name: where, version }),
+            title: gt("{name} updated to {version}", { name, version }),
           });
         }
       }),

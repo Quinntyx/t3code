@@ -1,8 +1,7 @@
 import {
-  type McpCatalogRef,
+  type McpArtifact,
   type McpConfigFieldView,
-  type McpVariantView,
-  type RegisteredMcpServerMetadata,
+  type McpInstallOption,
   type RegisteredMcpServerView,
   maxMcpToolPrefixLength,
 } from "@t3tools/contracts";
@@ -761,30 +760,44 @@ export const visibleMcpConfig = (
     }),
   );
 
-/** Every way `json` can run, with the settings each asks for, as a directory listing shows it. */
-export function mcpListingVariants(json: unknown): ReadonlyArray<McpVariantView> {
+/**
+ * Every way a listing's document can be installed from `artifact`, with the settings each asks for,
+ * judged as a directory listing. Bundles published one per platform are one option, since each
+ * environment takes its own.
+ */
+export function mcpDocumentOptions(
+  json: unknown,
+  artifact: McpArtifact,
+  version: string | undefined,
+): ReadonlyArray<McpInstallOption> {
   const document = asRecord(json) ?? {};
+  const base = { artifact, ...(version === undefined ? {} : { version }) };
   if (isMcpb(document)) {
     const parsed = parseMcpb(document);
     return [
       {
+        ...base,
         kind: "bundle",
-        index: 0,
         label: "mcpb",
-        key: "bundle",
         ...(parsed.ok ? {} : { unsupported: parsed.message }),
         fields: parsed.ok ? parsed.registration.fields.map(mcpFieldView) : [],
       },
     ];
   }
-  return listMcpVariants(document, true).map((variant) => ({
-    kind: variant.kind,
-    index: variant.index,
-    label: variant.label,
-    key: variant.key,
-    ...(variant.unsupported === undefined ? {} : { unsupported: variant.unsupported }),
-    fields: variantFields(document, variant).map(mcpFieldView),
-  }));
+  const variants = listMcpVariants(document, true);
+  const bundle =
+    variants.find((variant) => variant.kind === "bundle" && variant.unsupported === undefined) ??
+    variants.find((variant) => variant.kind === "bundle");
+  return variants
+    .filter((variant) => variant.kind !== "bundle" || variant === bundle)
+    .map((variant) => ({
+      ...base,
+      variant: { kind: variant.kind, index: variant.index },
+      kind: variant.kind,
+      label: variant.label,
+      ...(variant.unsupported === undefined ? {} : { unsupported: variant.unsupported }),
+      fields: variantFields(document, variant).map(mcpFieldView),
+    }));
 }
 
 /** What clients are shown of a stored source: the settings it asks for, and a remote's origin. */
@@ -801,25 +814,6 @@ export function mcpRegistrationView(source: ConnectionEntry["source"]): Register
     ...(remote?.ok === true ? { remoteOrigin: remote.value.origin } : {}),
   };
 }
-
-/**
- * Whether a registered entry came from the same listing as `ref`. A registry listing is the same
- * server at another version, and a repository listing is the same file at another commit.
- */
-export const sameMcpListing = (origin: McpCatalogRef | undefined, ref: McpCatalogRef): boolean => {
-  if (origin === undefined) return false;
-  if (origin.kind === "registry" && ref.kind === "registry") {
-    return origin.registry === ref.registry && origin.name === ref.name;
-  }
-  if (origin.kind === "repository" && ref.kind === "repository") {
-    return (
-      origin.provider === ref.provider &&
-      origin.host === ref.host &&
-      origin.repository === ref.repository
-    );
-  }
-  return false;
-};
 
 /** A version as semver reads it, with an optional `v`; undefined for anything else. */
 const parseVersion = (version: string) => {
@@ -855,36 +849,6 @@ export const isNewerMcpVersion = (candidate: string, installed: string): boolean
     if (difference !== 0) return difference > 0;
   }
   return comparePrerelease(next.pre, current.pre) > 0;
-};
-
-/**
- * The version `item` would update an install with `metadata` to: set only when it lists the same
- * server at a later version that still offers the variant it runs.
- */
-export const mcpUpdateVersion = (
-  metadata: RegisteredMcpServerMetadata | undefined,
-  item: {
-    readonly ref: McpCatalogRef;
-    readonly version?: string | undefined;
-    readonly variants?: ReadonlyArray<Pick<McpVariantView, "key" | "unsupported">> | undefined;
-  },
-): string | undefined => {
-  if (
-    metadata?.version === undefined ||
-    item.version === undefined ||
-    !isNewerMcpVersion(item.version, metadata.version) ||
-    !sameMcpListing(metadata.origin, item.ref)
-  ) {
-    return undefined;
-  }
-  // A release listing is described by its bundle alone, which installs as a bundle.
-  const offered =
-    item.variants === undefined
-      ? metadata.variant === "bundle"
-      : item.variants.some(
-          (variant) => variant.unsupported === undefined && variant.key === metadata.variant,
-        );
-  return offered ? item.version : undefined;
 };
 
 /** The document T3 stores for a server added by its endpoint address alone. */

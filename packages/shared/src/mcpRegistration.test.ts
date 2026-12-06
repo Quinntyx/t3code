@@ -1,16 +1,14 @@
-import { SourceControlProviderKind, type McpCatalogRef } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   isValidMcpToolName,
   parseMcpRegistration,
+  isNewerMcpVersion,
   listMcpVariants,
-  mcpUpdateVersion,
-  mcpListingVariants,
+  mcpDocumentOptions,
   mcpRegistrationView,
   remoteMcpDocument,
   resolveMcpConnection,
-  sameMcpListing,
   visibleMcpConfig,
   type McpConfigValue,
 } from "./mcpRegistration.ts";
@@ -653,13 +651,13 @@ describe("what clients are shown", () => {
   };
 
   it("lists variants and their settings without any text value from the listing", () => {
-    const variants = mcpListingVariants(document);
-    const text = JSON.stringify(variants);
+    const options = mcpDocumentOptions(document, { kind: "registry", version: "1.0.0" }, "1.0.0");
+    const text = JSON.stringify(options);
     for (const value of ["sk-literal", "eu-west-1", "sk-in-path", "sk-header"]) {
       expect(text).not.toContain(value);
     }
     expect(
-      variants[0]?.fields.map((field) => [field.key, field.default, field.hasDefault]),
+      options[0]?.fields?.map((field) => [field.key, field.default, field.hasDefault]),
     ).toEqual(
       // A fixed value is part of the document, not a setting.
       [
@@ -716,139 +714,26 @@ describe("isValidMcpToolName", () => {
   });
 });
 
-describe("sameMcpListing", () => {
-  const registry = (registry: "official" | "github", version: string): McpCatalogRef => ({
-    kind: "registry",
-    registry,
-    name: "io.acme/notes",
-    version,
-  });
-  const repository = (host: string, commit: string, assetName = "notes.mcpb"): McpCatalogRef => ({
-    kind: "repository",
-    provider: SourceControlProviderKind.make("github"),
-    host,
-    repository: "acme/notes",
-    commit,
-    artifact: { kind: "release-asset", tag: "v1", assetNames: [assetName] },
-  });
-
+describe("isNewerMcpVersion", () => {
   it.each([
-    { origin: registry("github", "1.0.0"), ref: registry("github", "2.0.0"), same: true },
-    { origin: registry("github", "1.0.0"), ref: registry("official", "1.0.0"), same: false },
-    {
-      origin: repository("github.com", "abc123", "notes.mcpb"),
-      ref: repository("github.com", "def456", "notes-linux-x64.mcpb"),
-      same: true,
-    },
-    {
-      origin: repository("github.com", "abc123"),
-      ref: repository("gitlab.com", "abc123"),
-      same: false,
-    },
-    { origin: undefined, ref: registry("github", "1.0.0"), same: false },
-    { origin: registry("github", "1.0.0"), ref: repository("github.com", "abc123"), same: false },
-    { origin: repository("github.com", "abc123"), ref: registry("github", "1.0.0"), same: false },
-  ])("compares an origin with another listing", ({ origin, ref, same }) => {
-    expect(sameMcpListing(origin, ref)).toBe(same);
+    { candidate: "1.1.0", installed: "1.0.0", newer: true },
+    { candidate: "1.0.0", installed: "1.0.0", newer: false },
+    // A registry that withdraws a release lists an older one as latest; that is not an update.
+    { candidate: "0.9.0", installed: "1.0.0", newer: false },
+    { candidate: "1.10.0", installed: "1.9.0", newer: true },
+    { candidate: "v2.0.0", installed: "1.9.0", newer: true },
+    { candidate: "1.1.0", installed: "1.1.0-rc.1", newer: true },
+    { candidate: "1.1.0-beta.10", installed: "1.1.0-beta.2", newer: true },
+    { candidate: "1.0.0-rc.1", installed: "1.0.0", newer: false },
+    // A commit or file name has no order, so a different one is the later one.
+    { candidate: "c0ffee1234ab", installed: "deadbeef0000", newer: true },
+    { candidate: "notes-2.mcpb", installed: "notes-2.mcpb", newer: false },
+  ])("calls $candidate over $installed newer: $newer", ({ candidate, installed, newer }) => {
+    expect(isNewerMcpVersion(candidate, installed)).toBe(newer);
   });
 });
 
-describe("mcpUpdateVersion", () => {
-  const origin: McpCatalogRef = {
-    kind: "registry",
-    registry: "official",
-    name: "io.acme/notes",
-    version: "1.0.0",
-  };
-  const npm = { key: "package npm @acme/notes" };
-  const metadata = { origin, version: "1.0.0", variant: npm.key };
-  const release = (kind: "release-asset" | "server-json"): McpCatalogRef => ({
-    kind: "repository",
-    provider: SourceControlProviderKind.make("github"),
-    host: "github.com",
-    repository: "acme/notes",
-    commit: "abc123",
-    artifact:
-      kind === "release-asset"
-        ? { kind, tag: "v1.0.0", assetNames: ["notes.mcpb"] }
-        : { kind: "server-json" },
-  });
-  it.each([
-    { label: "a newer version", metadata, variants: [npm], version: "1.1.0", update: "1.1.0" },
-    {
-      label: "the installed version",
-      metadata,
-      variants: [npm],
-      version: "1.0.0",
-      update: undefined,
-    },
-    // A registry that withdraws a release lists an older one as latest; that is not an update.
-    { label: "an older version", metadata, variants: [npm], version: "0.9.0", update: undefined },
-    { label: "a two-digit minor", metadata, variants: [npm], version: "1.10.0", update: "1.10.0" },
-    {
-      label: "a release over its own release candidate",
-      metadata: { ...metadata, version: "1.1.0-rc.1" },
-      variants: [npm],
-      version: "1.1.0",
-      update: "1.1.0",
-    },
-    {
-      label: "a later beta",
-      metadata: { ...metadata, version: "1.1.0-beta.2" },
-      variants: [npm],
-      version: "1.1.0-beta.10",
-      update: "1.1.0-beta.10",
-    },
-    {
-      label: "a release candidate of the installed release",
-      metadata,
-      variants: [npm],
-      version: "1.0.0-rc.1",
-      update: undefined,
-    },
-    {
-      label: "a version without the package it runs",
-      metadata,
-      variants: [{ key: "package pypi acme-notes" }],
-      version: "1.1.0",
-      update: undefined,
-    },
-    {
-      label: "a version whose package it runs is unsupported",
-      metadata,
-      variants: [{ ...npm, unsupported: "no" }],
-      version: "1.1.0",
-      update: undefined,
-    },
-    {
-      label: "a release of a release install",
-      metadata: { origin: release("release-asset"), version: "v1.0.0", variant: "bundle" },
-      ref: release("release-asset"),
-      variants: undefined,
-      version: "v1.1.0",
-      update: "v1.1.0",
-    },
-    {
-      // The maintainer added a server.json that still lists the bundle, so the install follows it.
-      label: "a server.json listing of a release install",
-      metadata: { origin: release("release-asset"), version: "v1.0.0", variant: "bundle" },
-      ref: release("server-json"),
-      variants: [{ key: "bundle" }],
-      version: "1.1.0",
-      update: "1.1.0",
-    },
-    {
-      label: "a pasted server",
-      metadata: undefined,
-      variants: [npm],
-      version: "1.1.0",
-      update: undefined,
-    },
-  ])("offers $label as $update", ({ metadata, ref, variants, version, update }) => {
-    const item = { ref: ref ?? { ...origin, version }, version, variants };
-    expect(mcpUpdateVersion(metadata, item)).toBe(update);
-  });
-
+describe("mcpDocumentOptions", () => {
   it("keys a variant by what it runs, not by how it is labelled or versioned", () => {
     const keys = (document: unknown) => listMcpVariants(document).map((variant) => variant.key);
     const image = (identifier: string) => ({
@@ -871,5 +756,29 @@ describe("mcpUpdateVersion", () => {
     });
     expect(new Set(team).size).toBe(2);
     expect(team.join(" ")).not.toContain("team");
+  });
+
+  it("offers bundles published one per platform as one option, pinned to the artifact", () => {
+    const document = {
+      name: "io.acme/native",
+      packages: ["linux-x64", "darwin-arm64"].map((platform) => ({
+        registryType: "mcpb",
+        identifier: `https://downloads.acme.dev/native-${platform}.mcpb`,
+        transport: { type: "stdio" },
+      })),
+      remotes: [{ type: "streamable-http", url: "https://mcp.acme.dev/mcp" }],
+    };
+    const artifact = { kind: "registry", version: "1.0.0" } as const;
+    expect(
+      mcpDocumentOptions(document, artifact, "1.0.0").map((option) => [
+        option.kind,
+        option.variant,
+        option.artifact,
+        option.version,
+      ]),
+    ).toEqual([
+      ["bundle", { kind: "bundle", index: 0 }, artifact, "1.0.0"],
+      ["remote", { kind: "remote", index: 0 }, artifact, "1.0.0"],
+    ]);
   });
 });

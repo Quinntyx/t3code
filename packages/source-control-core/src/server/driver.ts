@@ -102,6 +102,14 @@ export interface SourceControlMcpDiscovery {
     },
     McpCatalogError
   >;
+  /**
+   * `repository` described as `listRepositories` would describe it, read now at its default
+   * branch's head; undefined when it has no MCP files or the account cannot read it.
+   */
+  readonly readRepository: (input: {
+    readonly host: string;
+    readonly repository: string;
+  }) => Effect.Effect<SourceControlMcpRepository | undefined, McpCatalogError>;
   /** A root file of `repository` at `commit`, parsed as JSON. */
   readonly readRootFile: (input: {
     readonly host: string;

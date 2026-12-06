@@ -13,42 +13,45 @@ export const RegisteredMcpServerConfigValue = Schema.Union([
 ]);
 export type RegisteredMcpServerConfigValue = typeof RegisteredMcpServerConfigValue.Type;
 
-/** What a destination environment fetches to install a listing, resolved there with its own access. */
-export const McpCatalogRef = Schema.Union([
+/** Which server a listing is, whatever its version or commit. */
+export const McpListingId = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("registry"),
     registry: Schema.Literals(["official", "github"]),
     name: TrimmedNonEmptyString,
-    version: TrimmedNonEmptyString,
   }),
   Schema.Struct({
     kind: Schema.Literal("repository"),
     provider: SourceControlProviderKind,
     host: TrimmedNonEmptyString,
     repository: TrimmedNonEmptyString,
-    /** The commit the listing was read at; a repository file installs from exactly this. */
-    commit: TrimmedNonEmptyString,
-    artifact: Schema.Union([
-      Schema.Struct({ kind: Schema.Literal("server-json") }),
-      Schema.Struct({ kind: Schema.Literal("manifest") }),
-      Schema.Struct({
-        kind: Schema.Literal("release-asset"),
-        tag: TrimmedNonEmptyString,
-        /** Every bundle the release ships; each destination picks the one for its own platform. */
-        assetNames: Schema.NonEmptyArray(TrimmedNonEmptyString),
-      }),
-    ]),
   }),
 ]);
-export type McpCatalogRef = typeof McpCatalogRef.Type;
+export type McpListingId = typeof McpListingId.Type;
 
-/** Where a directory install came from; absent on pasted servers. */
+/**
+ * The content a listing installs from, pinned so every environment that reads it gets the same
+ * document: a registry version, a repository's root `server.json` or its files at a commit, or a
+ * release, whose bundle each environment picks for its own platform.
+ */
+export const McpArtifact = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("registry"), version: TrimmedNonEmptyString }),
+  Schema.Struct({ kind: Schema.Literal("file"), commit: TrimmedNonEmptyString }),
+  Schema.Struct({ kind: Schema.Literal("archive"), commit: TrimmedNonEmptyString }),
+  Schema.Struct({
+    kind: Schema.Literal("release"),
+    tag: TrimmedNonEmptyString,
+    assetNames: Schema.NonEmptyArray(TrimmedNonEmptyString),
+  }),
+]);
+export type McpArtifact = typeof McpArtifact.Type;
+
+/** Where a directory install came from; absent on pasted servers, which are not updated. */
 export const RegisteredMcpServerMetadata = Schema.Struct({
-  origin: Schema.optionalKey(McpCatalogRef),
-  /** The version installed, as its listing names it, so a newer listing can offer an update. */
+  listing: Schema.optionalKey(McpListingId),
+  artifact: Schema.optionalKey(McpArtifact),
+  /** The version installed, as its listing names it. */
   version: Schema.optionalKey(TrimmedNonEmptyString),
-  /** The variant's `key`: the package or remote it runs, which an update keeps running. */
-  variant: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type RegisteredMcpServerMetadata = typeof RegisteredMcpServerMetadata.Type;
 
@@ -99,18 +102,21 @@ export const McpConfigFieldView = Schema.Struct({
 });
 export type McpConfigFieldView = typeof McpConfigFieldView.Type;
 
-/** One variant of a listing as clients see it, with the settings it asks for. */
-export const McpVariantView = Schema.Struct({
-  ...McpVariantRef.fields,
+/** One way to install a listing: its pinned content and, in a `server.json`, the entry it runs. */
+export const McpInstallOption = Schema.Struct({
+  artifact: McpArtifact,
+  /** The `server.json` entry; absent for a bundle that is not listed in one. */
+  variant: Schema.optionalKey(McpVariantRef),
+  kind: Schema.Literals(["package", "bundle", "remote"]),
   /** A package name, or a remote's origin; never a remote's path or query, which can carry a key. */
   label: Schema.String,
-  /** What it runs whatever its version; an update looks for the same key in the next one. */
-  key: Schema.String,
+  version: Schema.optionalKey(TrimmedNonEmptyString),
   /** Why T3 cannot run it; absent when it can. */
   unsupported: Schema.optionalKey(Schema.String),
-  fields: Schema.Array(McpConfigFieldView),
+  /** The settings it asks for; absent for a release bundle, whose manifest is inside it. */
+  fields: Schema.optionalKey(Schema.Array(McpConfigFieldView)),
 });
-export type McpVariantView = typeof McpVariantView.Type;
+export type McpInstallOption = typeof McpInstallOption.Type;
 
 /** What clients are shown of a registered server's source in place of the document. */
 export const RegisteredMcpServerView = Schema.Struct({

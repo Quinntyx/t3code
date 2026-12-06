@@ -6,7 +6,6 @@ import {
 } from "@t3tools/contracts";
 import type { SourceControlMcpDiscovery } from "@t3tools/source-control-core/server/driver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { listMcpVariants } from "@t3tools/shared/mcpRegistration";
 import * as Effect from "effect/Effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
@@ -98,7 +97,7 @@ const layerHttp = Layer.succeed(
         ? {
             server: request.url.includes("native")
               ? bundled
-              : request.url.endsWith("/2.0.0")
+              : request.url.endsWith("/2.0.0") || request.url.endsWith("/latest")
                 ? notesNext
                 : notes,
           }
@@ -111,6 +110,7 @@ const layerHttp = Layer.succeed(
 const failingDiscovery: SourceControlMcpDiscovery = {
   listRepositories: () =>
     Effect.fail(new McpCatalogError({ reason: "unavailable", message: "gh is signed out." })),
+  readRepository: () => Effect.die("unused"),
   readRootFile: () => Effect.die("unused"),
   download: () => Effect.die("unused"),
 };
@@ -162,10 +162,18 @@ const layerCatalog = (
     ),
   );
 
-const ref = { kind: "registry", registry: "official", name: notes.name, version: "1.2.0" } as const;
-/** The variants of `notes` the dialog would send, by their keys. */
-const NPM = "package npm @acme/notes";
-const REMOTE = listMcpVariants(notes).find((variant) => variant.kind === "remote")!.key;
+const listing = { kind: "registry", registry: "official", name: notes.name } as const;
+const AT_1_2 = { kind: "registry", version: "1.2.0" } as const;
+const AT_2_0 = { kind: "registry", version: "2.0.0" } as const;
+/** The npm package of `notes` 1.2.0, and its remote. */
+const NPM = { kind: "package", index: 1 } as const;
+const REMOTE = { kind: "remote", index: 0 } as const;
+const native = {
+  kind: "listing",
+  listing: { kind: "registry", registry: "official", name: bundled.name },
+  artifact: { kind: "registry", version: "1.0.0" },
+  variant: { kind: "bundle", index: 0 },
+} as const;
 
 describe("McpCatalogService", () => {
   it.effect("lists registry servers as views and the registry's next page", () =>
@@ -174,17 +182,22 @@ describe("McpCatalogService", () => {
       const result = yield* catalog.search({ source: "official", query: "notes" });
       expect(result.nextCursor).toBe("page-2");
       expect(result.items).toEqual([
-        expect.objectContaining({ ref, name: notes.name, displayName: "Acme Notes" }),
+        expect.objectContaining({ listing, name: notes.name, displayName: "Acme Notes" }),
       ]);
-      // Every variant is listed, so the index the dialog sends means the same here; no value is.
-      const variants = result.items[0]?.variants ?? [];
-      expect(variants.map((variant) => [variant.kind, variant.index, variant.unsupported])).toEqual(
+      // Every entry is an option pinned to this version, so what the dialog sends means the same on
+      // every environment; no value from the listing is sent.
+      const options = result.items[0]?.options ?? [];
+      expect(
+        options.map((option) => [option.variant, option.artifact, option.unsupported]),
+      ).toEqual([
         [
-          ["package", 0, "Packages from nuget are not supported. Supported: npm, pypi, oci."],
-          ["package", 1, undefined],
-          ["remote", 0, undefined],
+          { kind: "package", index: 0 },
+          AT_1_2,
+          "Packages from nuget are not supported. Supported: npm, pypi, oci.",
         ],
-      );
+        [NPM, AT_1_2, undefined],
+        [REMOTE, AT_1_2, undefined],
+      ]);
       expect(JSON.stringify(result.items)).not.toContain("published-token");
       expect(requested.at(-1)).toContain("search=notes");
     }).pipe(Effect.provide(layerCatalog())),
@@ -197,7 +210,7 @@ describe("McpCatalogService", () => {
       const result = yield* catalog.install({
         id: "notes-a1b2c3",
         toolName: "notes",
-        source: { kind: "listing", ref, variant: NPM },
+        source: { kind: "listing", listing, artifact: AT_1_2, variant: NPM },
         // A number field given text, and a key the server never declared, are both dropped.
         config: { NOTES_LIMIT: "ten", UNDECLARED: "x" },
       });
@@ -210,7 +223,7 @@ describe("McpCatalogService", () => {
         enabled: false,
         config: {},
         name: "Acme Notes",
-        metadata: { origin: ref, version: "1.2.0" },
+        metadata: { listing, artifact: AT_1_2, version: "1.2.0" },
         source: { kind: "server.json", document: notes, variant: { kind: "package", index: 1 } },
       });
 
@@ -218,7 +231,7 @@ describe("McpCatalogService", () => {
       const retried = yield* catalog.install({
         id: "notes-a1b2c3",
         toolName: "notes",
-        source: { kind: "listing", ref, variant: NPM },
+        source: { kind: "listing", listing, artifact: AT_1_2, variant: NPM },
         config: {},
       });
       expect(retried).toEqual(result);
@@ -226,7 +239,7 @@ describe("McpCatalogService", () => {
         catalog.install({
           id: "notes-a1b2c3",
           toolName: "notes",
-          source: { kind: "listing", ref: { ...ref, version: "2.0.0" } },
+          source: { kind: "listing", listing, artifact: AT_2_0 },
           config: {},
         }),
       );
@@ -245,42 +258,50 @@ describe("McpCatalogService", () => {
       yield* catalog.install({
         id: "notes-a1b2c3",
         toolName: "team_notes",
-        source: { kind: "listing", ref, variant: NPM },
+        source: { kind: "listing", listing, artifact: AT_1_2, variant: NPM },
         config: { NOTES_TOKEN: "mine", NOTES_REGION: "eu", NOTES_LIMIT: 5 },
       });
-      const installed = yield* saved("notes-a1b2c3");
-      const next = { ...ref, version: "2.0.0" };
-      const result = yield* catalog.update({ id: "notes-a1b2c3", ref: next });
+      // The environment finds the later version itself, and the npm package it runs, which 2.0.0
+      // lists first where the pypi package now sits at 1.
+      const [found] = yield* catalog.updates;
+      expect(found).toMatchObject({
+        id: "notes-a1b2c3",
+        version: "2.0.0",
+        continues: { artifact: AT_2_0, variant: { kind: "package", index: 0 } },
+      });
+      const next = { id: "notes-a1b2c3", artifact: AT_2_0, variant: found!.continues!.variant! };
+      const result = yield* catalog.update(next);
       // The new required setting keeps it off until it is set, as an install would.
       expect(result).toEqual({ id: "notes-a1b2c3", enabled: false, missing: ["NOTES_SPACE"] });
       const updated = yield* saved("notes-a1b2c3");
       expect(updated).toMatchObject({
         toolName: "team_notes",
-        metadata: { origin: next, version: "2.0.0", variant: installed?.metadata?.variant },
-        // The npm package it ran, not the pypi package now listed where npm was.
+        metadata: { listing, artifact: AT_2_0, version: "2.0.0" },
         source: { document: notesNext, variant: { kind: "package", index: 0 } },
       });
       expect(updated?.config).toEqual({ NOTES_TOKEN: "mine", NOTES_REGION: "eu" });
-      expect(yield* catalog.update({ id: "notes-a1b2c3", ref: next })).toEqual(result);
+      expect(yield* catalog.update(next)).toEqual(result);
+      // A registry that withdrew 2.0.0 and lists 1.2.0 again does not move the server back.
+      const older = yield* Effect.flip(
+        catalog.update({ id: "notes-a1b2c3", artifact: AT_1_2, variant: NPM }),
+      );
+      expect(older.message).toContain("not newer");
 
-      // The new version moved its endpoint; an update never switches the address a key goes to.
+      // 2.0.0 moved the endpoint, so nothing continues the remote: the user picks again, and a key
+      // entered for the old address is not sent to the new one.
       yield* catalog.install({
         id: "notes-remote",
         toolName: "notes_remote",
-        source: { kind: "listing", ref, variant: REMOTE },
+        source: { kind: "listing", listing, artifact: AT_1_2, variant: REMOTE },
         config: { "X-Api-Key": "key" },
       });
-      const moved = yield* Effect.flip(catalog.update({ id: "notes-remote", ref: next }));
-      expect(moved.message).toContain("no longer offers");
-      expect((yield* saved("notes-remote"))?.metadata?.version).toBe("1.2.0");
-
-      const other = yield* Effect.flip(
-        catalog.update({ id: "notes-a1b2c3", ref: { ...next, name: "io.acme/other" } }),
-      );
-      expect(other.reason).toBe("invalid-input");
-      // A registry that withdrew 2.0.0 and lists 1.2.0 again does not move the server back.
-      const older = yield* Effect.flip(catalog.update({ id: "notes-a1b2c3", ref }));
-      expect(older.message).toContain("not newer");
+      const remoteUpdate = (yield* catalog.updates).find((entry) => entry.id === "notes-remote");
+      expect(remoteUpdate?.continues).toBeUndefined();
+      expect(remoteUpdate?.options.map((option) => option.variant?.kind)).toContain("remote");
+      expect(
+        yield* catalog.update({ id: "notes-remote", artifact: AT_2_0, variant: REMOTE }),
+      ).toEqual({ id: "notes-remote", enabled: false, missing: ["X-Api-Key"] });
+      expect((yield* saved("notes-remote"))?.config).toEqual({});
     }).pipe(Effect.provide(layerCatalog())),
   );
 
@@ -328,13 +349,8 @@ describe("McpCatalogService", () => {
       const settings = yield* ServerSettings.ServerSettingsService;
       released.servers.length = 0;
       released.bundles.length = 0;
-      const listing = {
-        kind: "listing",
-        ref: { kind: "registry", registry: "official", name: bundled.name, version: "1.0.0" },
-        variant: "bundle",
-      } as const;
-      yield* catalog.install({ id: "native-a", toolName: "native_a", source: listing, config: {} });
-      yield* catalog.install({ id: "native-b", toolName: "native_b", source: listing, config: {} });
+      yield* catalog.install({ id: "native-a", toolName: "native_a", source: native, config: {} });
+      yield* catalog.install({ id: "native-b", toolName: "native_b", source: native, config: {} });
 
       // Another install still runs from the same bundle, so it stays.
       yield* catalog.remove("native-a");
@@ -367,11 +383,7 @@ describe("McpCatalogService", () => {
         const install = catalog.install({
           id: `native-${platform}`,
           toolName: `native_${platform}`,
-          source: {
-            kind: "listing",
-            ref: { kind: "registry", registry: "official", name: bundled.name, version: "1.0.0" },
-            variant: "bundle",
-          },
+          source: native,
           config: {},
         });
         if (downloads === undefined) {
@@ -389,11 +401,7 @@ describe("McpCatalogService", () => {
           catalog.install({
             id: "linux-only-native",
             toolName: "linux_only",
-            source: {
-              kind: "listing",
-              ref: { kind: "registry", registry: "official", name: bundled.name, version: "1.0.0" },
-              variant: "bundle",
-            },
+            source: native,
             config: {},
           }),
         );
@@ -414,7 +422,12 @@ describe("McpCatalogService", () => {
     Effect.gen(function* () {
       const catalog = yield* McpCatalogService.McpCatalogService;
       const error = yield* Effect.flip(
-        catalog.install({ id, toolName, source: { kind: "listing", ref }, config: {} }),
+        catalog.install({
+          id,
+          toolName,
+          source: { kind: "listing", listing, artifact: AT_1_2 },
+          config: {},
+        }),
       );
       expect(error.reason).toBe("conflict");
     }).pipe(
@@ -446,18 +459,23 @@ describe("McpCatalogService", () => {
   );
 
   it.effect(
-    "offers a repository's bundle when its server.json has nothing T3 can run, described by the bundle alone",
+    "offers a repository's server.json entries, release bundles and source side by side",
     () =>
       Effect.gen(function* () {
         const catalog = yield* McpCatalogService.McpCatalogService;
         const result = yield* catalog.search({ source: "linked", query: "" });
-        expect(result.items.map((item) => item.ref)).toEqual([
-          expect.objectContaining({
-            artifact: { kind: "release-asset", tag: "v1", assetNames: ["tool.mcpb"] },
-          }),
+        expect(result.items.map((item) => item.listing)).toEqual([
+          { kind: "repository", provider: "github", host: "github.com", repository: "me/tool" },
         ]);
-        expect(result.items[0]?.variants).toBeUndefined();
-        expect(result.items[0]?.version).toBe("v1");
+        // Nothing hides anything: the remote T3 cannot run shows why, and the release still installs.
+        expect(
+          result.items[0]?.options.map((option) => [option.kind, option.artifact, option.version]),
+        ).toEqual([
+          ["remote", { kind: "file", commit: "c0ffee" }, "c0ffee"],
+          ["bundle", { kind: "release", tag: "v1", assetNames: ["tool.mcpb"] }, "v1"],
+          ["bundle", { kind: "archive", commit: "c0ffee" }, "c0ffee"],
+        ]);
+        expect(result.items[0]?.options[1]?.fields).toBeUndefined();
       }).pipe(
         Effect.provide(
           layerCatalog([], {

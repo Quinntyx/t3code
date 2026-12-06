@@ -211,6 +211,26 @@ describe("GitLab MCP discovery", () => {
     });
   });
 
+  it.effect("reads one project as a listing describes it", () => {
+    const { layer } = harness((sent) => {
+      const path = apiPath(sent);
+      if (path === `projects/${encodeURIComponent("group/bundle")}`) {
+        return json(projects.find((project) => project.path_with_namespace === "group/bundle"));
+      }
+      return restAnswer(sent);
+    });
+
+    return Effect.gen(function* () {
+      const made = yield* gitLabMcpDiscovery.make;
+      expect(
+        yield* made.readRepository({ host: "gitlab.com", repository: "group/bundle" }),
+      ).toMatchObject({ repository: "group/bundle", commit: "b0b0b0", serverJson });
+      expect(
+        yield* made.readRepository({ host: "gitlab.com", repository: "group/gone" }),
+      ).toBeUndefined();
+    }).pipe(Effect.provide(layer));
+  });
+
   it.effect("finds a project whose only match is on a later page", () => {
     const generated = qualifyingAnswers(["group/needle"]);
     const { layer, requests } = harness((sent) => {

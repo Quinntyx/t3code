@@ -93,6 +93,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.serverInstallMcpServer]: "server",
   [WS_METHODS.serverUpdateMcpServer]: "server",
   [WS_METHODS.serverRemoveMcpServer]: "server",
+  [WS_METHODS.serverListMcpServerUpdates]: "server",
   [WS_METHODS.serverRestartMcpServer]: "server",
   [WS_METHODS.serverSubscribeMcpServerStates]: "server",
   [WS_METHODS.serverMcpServerSignInStart]: "server",

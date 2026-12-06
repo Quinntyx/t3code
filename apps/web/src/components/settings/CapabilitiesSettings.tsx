@@ -40,6 +40,7 @@ import {
   type CustomServerRead,
 } from "./CapabilitiesSettings.logic";
 import { McpDirectory } from "./McpDirectory";
+import { useMcpServerUpdates } from "./mcpServerUpdate";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 import { useSettingsScope } from "./SettingsScopeContext";
@@ -124,9 +125,14 @@ export function CapabilitiesSettingsPanel() {
                     {entry.name}
                   </Link>
                 }
-                description={gt("Agents call its tools as {pattern}.", {
-                  pattern: `${entry.toolName}_<tool>`,
-                })}
+                description={
+                  <>
+                    {gt("Agents call its tools as {pattern}.", {
+                      pattern: `${entry.toolName}_<tool>`,
+                    })}{" "}
+                    <UpdateLink environmentId={environment.environmentId} id={entry.id} />
+                  </>
+                }
                 status={status(environment.environmentId, entry)}
                 control={
                   <Switch
@@ -272,6 +278,24 @@ function ServerStatus({
     <StatusBadge variant={statusVariant(state, enabled)} note={enabled ? state?.error : undefined}>
       {label}
     </StatusBadge>
+  );
+}
+
+/** The later version an environment found for a server, linking to its page to update it. */
+function UpdateLink({
+  environmentId,
+  id,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly id: string;
+}) {
+  const gt = useGT();
+  const update = useMcpServerUpdates(environmentId).get(id);
+  if (update === undefined) return null;
+  return (
+    <Link to="/settings/mcp/$serverId" params={{ serverId: id }} className="hover:underline">
+      {gt("Update to {version}", { version: update.version })}
+    </Link>
   );
 }
 

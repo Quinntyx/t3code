@@ -453,5 +453,31 @@ export const make = Effect.gen(function* () {
     },
   );
 
-  return { listRepositories, readRootFile, download } satisfies SourceControlMcpDiscovery;
+  const readRepository: SourceControlMcpDiscovery["readRepository"] = Effect.fn(
+    "GitLabMcpDiscovery.readRepository",
+  )(function* (input) {
+    const host = normalizeHost(input.host);
+    const token = yield* hostToken(host);
+    if (token === undefined) {
+      return yield* unavailable(`No GitLab credential is available for ${host}.`);
+    }
+    const raw = asRecord(
+      json(
+        yield* api(
+          host,
+          token,
+          `projects/${encodeURIComponent(input.repository)}`,
+          MAX_API_BYTES,
+        ).pipe(Effect.orElseSucceed(() => undefined)),
+      ),
+    );
+    return raw === undefined ? undefined : yield* inspect(host, token, raw);
+  });
+
+  return {
+    listRepositories,
+    readRepository,
+    readRootFile,
+    download,
+  } satisfies SourceControlMcpDiscovery;
 });

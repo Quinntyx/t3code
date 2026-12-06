@@ -238,6 +238,33 @@ describe("GitHub MCP discovery", () => {
     });
   });
 
+  it.effect("reads one repository with the same fields a listing reads", () => {
+    const { layer, requests } = harness((sent) => {
+      const variables = (sent.query as { readonly variables?: { readonly name?: unknown } } | null)
+        ?.variables;
+      return {
+        body: JSON.stringify({
+          data: {
+            repository:
+              variables?.name === "tool"
+                ? repository("acme/tool", { serverJson: blob(serverJson) })
+                : null,
+          },
+        }),
+      };
+    });
+
+    return Effect.gen(function* () {
+      const made = yield* gitHubMcpDiscovery.make;
+      const found = yield* made.readRepository({ host: "github.com", repository: "acme/tool" });
+      expect(found).toMatchObject({ repository: "acme/tool", commit: "c0ffee", serverJson });
+      expect(requests[0]?.query).toMatchObject({ variables: { owner: "acme", name: "tool" } });
+      expect(
+        yield* made.readRepository({ host: "github.com", repository: "acme/gone" }),
+      ).toBeUndefined();
+    }).pipe(Effect.provide(layer));
+  });
+
   it.effect("finds a repository whose only match is on a later page", () => {
     const { layer, requests } = harness((sent) =>
       variablesOf(sent)?.cursor === "page-2"
