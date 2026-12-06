@@ -88,6 +88,8 @@ import {
 } from "@t3tools/shared/mcpApp";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as ProviderProcesses from "../../process/providerProcesses.ts";
+import * as ProxyUsageLedger from "../../usage/ProxyUsageLedger.ts";
+import { withProxyUsageTagHeader } from "../../usage/proxyUsage.ts";
 import * as SpawnWorker from "../../process/SpawnWorker.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
@@ -140,6 +142,7 @@ import {
   type RunId,
   type ThreadId,
   type TurnModelTokenUsage,
+  type TurnTokenUsage,
   resolveIdleCompaction,
   isDelegatedAppThread,
 } from "@t3tools/contracts";
@@ -186,6 +189,8 @@ import {
   claudeLaunchArgDirectories,
   claudeLaunchArgParseOptions,
   claudeLaunchArgPluginDirectories,
+  CLAUDE_ALTERNATE_ROUTE_ENV_KEYS,
+  claudeManagedSettingsSetEndpoint,
   customClaudeApiEndpointHost,
   discoverClaudeSkills,
   readClaudeSettingsEnv,
@@ -2332,6 +2337,15 @@ function claudeLiveSelectionFlagSettings(
   };
 }
 
+function withUsageMetering<Usage extends TurnTokenUsage | undefined>(
+  context: { readonly usageHub: string | null },
+  usage: Usage,
+): Usage {
+  return usage === undefined || context.usageHub === null
+    ? usage
+    : ({ ...usage, meteredByHub: context.usageHub } as Usage);
+}
+
 // A delegated child is its own SDK session, so Claude Code gives it the main-conversation cache
 // TTL. When the user sets Claude's subagentPromptCacheTtl, the child follows it like a native
 // subagent would. A resumed session's first request otherwise goes out before its MCP servers
@@ -2446,6 +2460,8 @@ export function makeClaudeQueryOptions(input: {
   readonly appendSystemPromptFileText?: string;
   // Flag settings, because a user's settings.json env beats the process env in Claude Code.
   readonly toolSearchOverride?: "true";
+  /** The effective ANTHROPIC_CUSTOM_HEADERS with this thread's usage tag added. */
+  readonly customHeaders?: string;
 }): ClaudeAgentSdkQueryOptions {
   const compiledSelection = compileClaudeModelSelection(input.modelSelection, input.modelCatalog);
   const {
@@ -2517,6 +2533,7 @@ export function makeClaudeQueryOptions(input: {
   // A settings file path cannot take extra keys, so it goes through unchanged.
   const effectiveQuerySettings =
     (input.toolSearchOverride === undefined &&
+      input.customHeaders === undefined &&
       aliasOverrideEnv === undefined &&
       autoCompactWindow === undefined) ||
     typeof compactQuerySettings === "string"
@@ -2533,6 +2550,9 @@ export function makeClaudeQueryOptions(input: {
             ...(input.toolSearchOverride === undefined
               ? {}
               : { ENABLE_TOOL_SEARCH: input.toolSearchOverride }),
+            ...(input.customHeaders === undefined
+              ? {}
+              : { ANTHROPIC_CUSTOM_HEADERS: input.customHeaders }),
           },
         } as ClaudeSdkSettings);
   const deviceInstructions = input.mcpServers !== undefined && input.deviceToolsAvailable === true;
@@ -5396,6 +5416,8 @@ interface ActiveClaudeTurnContext {
   usageArrival: number | undefined;
   // The attached process's ledger names, which live in that process's context.
   readonly ledgerModelNames: ReadonlyMap<string, string>;
+  // The usage limit source whose hub receives the attached process's usage tag.
+  readonly usageHub: string | null;
   readonly rootModels: Set<string>;
   // The open segment's root and subagent messages' usage by id.
   readonly mainMessages: Map<string, TurnModelTokenUsage>;
@@ -5499,6 +5521,7 @@ interface ClaudeLiveQueryContext {
   unsealedResults: Array<SDKMessage>;
   // The model this process's ledger names each raw model id.
   readonly ledgerModelNames: Map<string, string>;
+  readonly usageHub: string | null;
   // Messages a window of this process already settled; background subagents can replay them.
   readonly sealedMessageIds: Set<string>;
   // Per process, not per session: a relative temp dir follows the cwd this CLI
@@ -5906,6 +5929,8 @@ export interface ClaudeAdapterV2Options {
   readonly random: SecureRandom.SecureRandom["Service"];
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
   readonly queryRunner: ClaudeAgentSdkQueryRunnerShape;
+  /** Tags a thread's requests through a CLIProxyAPI hub; absent means never tag. */
+  readonly usageTagging?: ProxyUsageLedger.ProxyUsageTaggingService;
   readonly scopedLimitNames?: Ref.Ref<ClaudeScopedLimitNames>;
   readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
   /**
@@ -6084,6 +6109,58 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     resolveClaudeEnv(cwd, launchArgSettings, "ENABLE_TOOL_SEARCH").pipe(
       Effect.map(claudeToolSearchOverride),
     );
+  const resolveProxyUsageHeaders = Effect.fn("ClaudeAdapterV2.resolveProxyUsageHeaders")(function* (
+    cwd: string | null,
+    launchArgSettings: ClaudeSdkSettings | undefined,
+    threadId: ThreadId,
+  ) {
+    if (adapterOptions.usageTagging === undefined) return undefined;
+    // Claude may then skip the settings file the endpoint was read from.
+    const launchFlags = parseCliArgs(
+      adapterOptions.settings.launchArgs,
+      claudeLaunchArgParseOptions,
+    ).flags;
+    if (launchFlags["setting-sources"] !== undefined) return undefined;
+    // Claude resolves a relative config directory against its own cwd, not the one read here.
+    const configDirectory = adapterOptions.environment.CLAUDE_CONFIG_DIR?.trim() ?? "";
+    if (
+      adapterOptions.settings.homePath.trim().length === 0 &&
+      configDirectory.length > 0 &&
+      !path.isAbsolute(configDirectory)
+    ) {
+      return undefined;
+    }
+    // Other providers and a Unix socket bypass the base URL, and managed settings would replace
+    // the endpoint or the headers T3 sets, so the tag could not be trusted to reach the hub.
+    for (const name of CLAUDE_ALTERNATE_ROUTE_ENV_KEYS) {
+      const value = yield* resolveClaudeEnv(cwd, launchArgSettings, name);
+      const routed =
+        name === "ANTHROPIC_UNIX_SOCKET" ? (value?.trim() ?? "") !== "" : isClaudeEnvTruthy(value);
+      if (routed) return undefined;
+    }
+    const managedEndpoint = yield* claudeManagedSettingsSetEndpoint(
+      adapterOptions.environment,
+      homePath,
+    ).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+    if (managedEndpoint) return undefined;
+    const tagged = yield* adapterOptions.usageTagging.tagFor({
+      baseUrl: yield* resolveClaudeEnv(cwd, launchArgSettings, "ANTHROPIC_BASE_URL"),
+      driver: CLAUDE_PROVIDER,
+      providerInstanceId: adapterOptions.instanceId,
+      threadId,
+    });
+    if (tagged === null) return undefined;
+    return {
+      headers: withProxyUsageTagHeader(
+        yield* resolveClaudeEnv(cwd, launchArgSettings, "ANTHROPIC_CUSTOM_HEADERS"),
+        tagged.tag,
+      ),
+      sourceId: tagged.sourceId,
+    };
+  });
 
   const resolveAutoCompactWindow = Effect.fn("ClaudeAdapterV2.resolveAutoCompactWindow")(function* (
     cwd: string | null,
@@ -6717,14 +6794,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           context.subagentsByTaskId.size > 0 || context.subagentsByToolUseId.size > 0;
 
         const liveTurnTokenUsage = (context: ActiveClaudeTurnContext) =>
-          liveClaudeTurnTokenUsage({
-            sealedSegments: context.sealedSegments,
-            mainMessages: context.mainMessages,
-            subagentMessages: context.subagentMessages,
-            hasSubagents: turnHasSubagents(context),
-            ledgerModelNames: context.ledgerModelNames,
-            rootModels: context.rootModels,
-          });
+          withUsageMetering(
+            context,
+            liveClaudeTurnTokenUsage({
+              sealedSegments: context.sealedSegments,
+              mainMessages: context.mainMessages,
+              subagentMessages: context.subagentMessages,
+              hasSubagents: turnHasSubagents(context),
+              ledgerModelNames: context.ledgerModelNames,
+              rootModels: context.rootModels,
+            }),
+          );
 
         const recordTurnMessageUsage = (
           context: ActiveClaudeTurnContext,
@@ -10215,14 +10295,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     status: input.status,
                     completedAt: input.completedAt,
                   }),
-                  turnTokenUsage: claudeTurnTokenUsage(
-                    [...input.context.sealedSegments, lastSegment],
-                    {
+                  turnTokenUsage: withUsageMetering(
+                    input.context,
+                    claudeTurnTokenUsage([...input.context.sealedSegments, lastSegment], {
                       hasSubagents: turnHasSubagents(input.context),
                       status: input.status,
                       rootModels: input.context.rootModels,
                       ledgerModelNames: input.context.ledgerModelNames,
-                    },
+                    }),
                   ),
                 },
               }),
@@ -13715,7 +13795,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           // Read before closing the live process so a bad path leaves it running.
-          const [appendSystemPromptFileText, toolSearchOverride] = yield* Effect.all(
+          const [appendSystemPromptFileText, toolSearchOverride, usageTag] = yield* Effect.all(
             [
               readClaudeAppendSystemPromptFile({
                 settings: adapterOptions.settings,
@@ -13724,6 +13804,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 path,
               }),
               resolveToolSearchOverride(turnInput.runtimePolicy.cwd, launchArgSettings),
+              resolveProxyUsageHeaders(
+                turnInput.runtimePolicy.cwd,
+                launchArgSettings,
+                turnInput.appThread.id,
+              ),
             ],
             { concurrency: "unbounded" },
           );
@@ -13795,6 +13880,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             supportedDialogKinds: ["resume_return"],
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
+            ...(usageTag === undefined ? {} : { customHeaders: usageTag.headers }),
           });
           const resolvedTurnCwd = yield* fileSystem
             .realPath(turnInput.runtimePolicy.cwd ?? ".")
@@ -13879,6 +13965,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             resultsArrived: 0,
             unsealedResults: [],
             ledgerModelNames: new Map(),
+            // Only what reached the flag settings proves the process sends the tag.
+            usageHub:
+              usageTag !== undefined &&
+              typeof queryOptions.settings === "object" &&
+              queryOptions.settings.env?.ANTHROPIC_CUSTOM_HEADERS === usageTag.headers
+                ? usageTag.sourceId
+                : null,
             sealedMessageIds: new Set(),
             taskOutputRoot: claudeTaskOutputRoot(
               adapterOptions.environment,
@@ -14209,6 +14302,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               turnUsageDirty: false,
               usageArrival: undefined,
               ledgerModelNames: querySession.ledgerModelNames,
+              usageHub: querySession.usageHub,
               rootModels: new Set(),
               mainMessages: new Map(),
               subagentMessages: new Map(),
@@ -15646,6 +15740,7 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
     const serverConfig = yield* ServerConfig.ServerConfig;
     const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
+    const usageTagging = yield* ProxyUsageLedger.ProxyUsageTagging;
     const baseEnvironment = yield* mergeClaudeProcessEnvironment(
       config,
       environment,
@@ -15670,6 +15765,7 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
       queryRunner,
       continuationRequests,
       installationGate,
+      usageTagging,
       ...hooks,
     });
   },

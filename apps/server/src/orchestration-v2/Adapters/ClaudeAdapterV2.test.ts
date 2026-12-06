@@ -3861,6 +3861,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly offer?: (message: SDKUserMessage) => Effect.Effect<void>;
     readonly promptSuggestions?: boolean;
     readonly routeModelCatalog?: ClaudeAdapterV2.ClaudeAdapterV2Options["routeModelCatalog"];
+    readonly usageTagging?: ClaudeAdapterV2.ClaudeAdapterV2Options["usageTagging"];
   }) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -3927,6 +3928,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         idAllocator,
         ...(options?.onSessionInit ? { onSessionInit: options.onSessionInit } : {}),
         ...(options?.routeModelCatalog ? { routeModelCatalog: options.routeModelCatalog } : {}),
+        ...(options?.usageTagging ? { usageTagging: options.usageTagging } : {}),
         continuationRequests: {
           offer: (request) =>
             Effect.sync(() => {
@@ -5627,6 +5629,75 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ),
           ),
         ),
+    );
+
+    it.effect("adds the usage tag to the user's own custom headers only for a hub endpoint", () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-usage-tag-" });
+        const openedHeaders = (baseUrl: string, launchArgs = "") =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              yield* fileSystem.writeFileString(
+                path.join(home, "settings.json"),
+                JSON.stringify({
+                  env: { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_CUSTOM_HEADERS: "X-Team: core" },
+                }),
+              );
+              const harness = yield* makeWakeHarnessWithOptions({
+                settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: home, launchArgs },
+                usageTagging: {
+                  tagFor: (input) =>
+                    Effect.succeed(
+                      input.baseUrl === "http://hub.test:8317"
+                        ? { tag: `t3:1:env:${input.threadId}`, sourceId: "hub" }
+                        : null,
+                    ),
+                },
+              });
+              yield* harness.runtime.startTurn(
+                makeClaudeTestTurnInput({
+                  threadId: harness.threadId,
+                  providerThread: harness.providerThread,
+                  now: yield* DateTime.now,
+                  attemptId: RunAttemptId.make("attempt-usage-tag"),
+                  text: "Run git status.",
+                  attachments: [],
+                  runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+                }),
+              );
+              const settings = harness.getOpenedOptions()?.settings;
+              return {
+                threadId: harness.threadId,
+                headers:
+                  typeof settings === "object" ? settings.env?.ANTHROPIC_CUSTOM_HEADERS : undefined,
+              };
+            }),
+          );
+        const tagged = yield* openedHeaders("http://hub.test:8317");
+        assert.equal(tagged.headers, `X-Team: core\nX-Usage-Tag: t3:1:env:${tagged.threadId}`);
+        assert.isUndefined((yield* openedHeaders("https://api.anthropic.com")).headers);
+        // Claude might then not load the settings file the hub address came from.
+        assert.isUndefined(
+          (yield* openedHeaders("http://hub.test:8317", "--setting-sources project")).headers,
+        );
+        // Server-managed settings outrank T3's and may route Claude elsewhere.
+        yield* fileSystem.writeFileString(
+          path.join(home, "remote-settings.json"),
+          JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://gateway.example" } }),
+        );
+        assert.isUndefined((yield* openedHeaders("http://hub.test:8317")).headers);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
     );
 
     it.effect("pins tool search on when the user's Claude settings choose auto", () =>
@@ -10947,6 +11018,56 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
         ),
       ),
+  );
+
+  it.effect("marks every usage report of a tagged process with the hub that meters it", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarnessWithOptions({
+        environment: { ANTHROPIC_BASE_URL: "http://hub.test:8317" },
+        usageTagging: {
+          tagFor: (input) => Effect.succeed({ tag: `t3:1:env:${input.threadId}`, sourceId: "hub" }),
+        },
+      });
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-hub-metered"),
+          text: "Continue.",
+          attachments: [],
+        }),
+      );
+      const usage = { input_tokens: 10, output_tokens: 1 };
+      for (const frame of [
+        usageStreamFrame({
+          type: "message_start",
+          message: { id: "msg_hub", model: "claude-sonnet-4-6", usage },
+        }),
+        usageSnapshotFrame("msg_hub", "00000000-0000-4000-8000-000000000690", usage),
+        makeResultFrame({ uuid: "00000000-0000-4000-8000-000000000691", result: "Done." }),
+      ]) {
+        yield* Queue.offer(harness.sdkMessages, frame);
+      }
+      assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
+      const metered = harness.events.flatMap((event) =>
+        event.type === "provider_turn.updated" && event.providerTurn.turnTokenUsage !== undefined
+          ? [[event.providerTurn.status, event.providerTurn.turnTokenUsage.meteredByHub]]
+          : [],
+      );
+      assert.isTrue(metered.some(([status]) => status === "completed"));
+      assert.isTrue(metered.some(([status]) => status === "running"));
+      assert.deepEqual(new Set(metered.map(([, hub]) => hub)), new Set(["hub"]));
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
   );
 
   it.effect("merges cumulative stream usage into the message_start counts", () =>

@@ -682,6 +682,84 @@ export const readClaudeSettingsEnv = Effect.fn("readClaudeSettingsEnv")(function
   return settingsEnv;
 });
 
+const ManagedEndpointEnv = Schema.Struct({
+  env: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+});
+/** Settings that send Claude's requests somewhere other than `ANTHROPIC_BASE_URL`. */
+export const CLAUDE_ALTERNATE_ROUTE_ENV_KEYS = [
+  "ANTHROPIC_UNIX_SOCKET",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+  "CLAUDE_CODE_USE_GATEWAY",
+  "CLAUDE_CODE_USE_MANTLE",
+  "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+  "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+] as const;
+// Where Claude's requests go, and which headers they carry.
+const ENDPOINT_ENV_KEYS = [
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_CUSTOM_HEADERS",
+  ...CLAUDE_ALTERNATE_ROUTE_ENV_KEYS,
+];
+const decodeManagedEndpointEnv = Schema.decodeUnknownEffect(fromLenientJson(ManagedEndpointEnv));
+
+/**
+ * Whether managed settings, which outrank the flag settings T3 Code passes, may set Claude's
+ * endpoint, provider or headers: server-managed settings Claude cached in its config directory,
+ * managed files and their drop-ins. Windows registry and macOS profile policy cannot be read
+ * here, so a Windows host or a Mac with a Claude Code profile always answers yes.
+ */
+export const claudeManagedSettingsSetEndpoint = Effect.fn("claudeManagedSettingsSetEndpoint")(
+  function* (
+    environment: NodeJS.ProcessEnv,
+    claudeHomePath: string,
+  ): Effect.fn.Return<boolean, never, FileSystem.FileSystem | Path.Path> {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const platform = yield* HostProcess.Platform;
+    if (platform === "win32") return true;
+    if (platform === "darwin") {
+      const profiles = [
+        "/Library/Managed Preferences/com.anthropic.claudecode.plist",
+        ...(environment.USER
+          ? [`/Library/Managed Preferences/${environment.USER}/com.anthropic.claudecode.plist`]
+          : []),
+      ];
+      for (const profile of profiles) {
+        if (yield* fileSystem.exists(profile).pipe(Effect.orElseSucceed(() => true))) return true;
+      }
+    }
+    const managedDirectory = claudeManagedDirectory(path, platform, environment);
+    const dropInDirectory =
+      managedDirectory === undefined
+        ? undefined
+        : path.join(managedDirectory, "managed-settings.d");
+    const dropIns =
+      dropInDirectory === undefined
+        ? []
+        : (yield* fileSystem.readDirectory(dropInDirectory).pipe(Effect.orElseSucceed(() => [])))
+            .filter((name) => name.endsWith(".json") && !name.startsWith("."))
+            .map((name) => path.join(dropInDirectory, name));
+    for (const settingsPath of [
+      path.join(claudeHomePath, "remote-settings.json"),
+      ...claudeManagedSettingsPaths(path, platform, environment),
+      ...dropIns,
+    ]) {
+      if (!(yield* fileSystem.exists(settingsPath).pipe(Effect.orElseSucceed(() => true))))
+        continue;
+      // A policy file that exists but cannot be read may still set either value.
+      const env = yield* fileSystem.readFileString(settingsPath).pipe(
+        Effect.flatMap(decodeManagedEndpointEnv),
+        Effect.map((settings) => settings.env ?? {}),
+        Effect.orElseSucceed(() => null),
+      );
+      if (env === null || ENDPOINT_ENV_KEYS.some((key) => env[key] !== undefined)) return true;
+    }
+    return false;
+  },
+);
+
 /** The host of an `ANTHROPIC_BASE_URL` that is not Anthropic's own API. */
 export function customClaudeApiEndpointHost(baseUrl: string | undefined): string | undefined {
   const endpoint = URL.parse(baseUrl?.trim() ?? "");

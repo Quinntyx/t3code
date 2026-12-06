@@ -36,6 +36,11 @@ import {
   makeUnavailableUsageLimits,
   makeUsageLimits,
 } from "@t3tools/provider-core/server/usageLimits";
+import {
+  decodeProxyUsageRequestsPage,
+  isLedgerDisabled,
+  PROXY_USAGE_REQUESTS_PATH,
+} from "./proxyUsage.ts";
 
 /** A hub with its management key already read from wherever the setting keeps it. */
 export interface CliproxyHub {
@@ -577,12 +582,8 @@ export const makeCliproxyApi = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
   const architecture = yield* HostProcess.Architecture;
 
-  const managementRequest = Effect.fn("CliproxyApi.managementRequest")(function* (
-    hub: CliproxyHub,
-    path: string,
-    body?: unknown,
-  ) {
-    const url = yield* Effect.try({
+  const managementUrl = (hub: CliproxyHub, path: string) =>
+    Effect.try({
       try: () => {
         const base = new URL(hub.url);
         // Users often paste the hub's web panel URL, which ends in management.html.
@@ -591,6 +592,13 @@ export const makeCliproxyApi = Effect.gen(function* () {
       },
       catch: () => new UsageLimitSourceError({ detail: "The hub URL is not valid." }),
     });
+
+  const managementRequest = Effect.fn("CliproxyApi.managementRequest")(function* (
+    hub: CliproxyHub,
+    path: string,
+    body?: unknown,
+  ) {
+    const url = yield* managementUrl(hub, path);
     const request = (
       body === undefined ? HttpClientRequest.get(url) : HttpClientRequest.post(url)
     ).pipe(HttpClientRequest.setHeader("Authorization", `Bearer ${hub.managementKey}`));
@@ -980,5 +988,40 @@ export const makeCliproxyApi = Effect.gen(function* () {
     );
   });
 
-  return { readAccounts, readSourceUsage, readModels, consume, clearAccountCooldowns };
+  // The deadline covers the body too: a hub that stalls after its headers must not hold the
+  // import open.
+  const readUsageRequests = Effect.fn("CliproxyApi.readUsageRequests")(function* (
+    hub: CliproxyHub,
+    query: { readonly after: number; readonly limit: number; readonly tagPrefix: string },
+  ) {
+    const params = new URLSearchParams({
+      after: String(query.after),
+      limit: String(query.limit),
+      tag_prefix: query.tagPrefix,
+    });
+    const url = yield* managementUrl(hub, `${PROXY_USAGE_REQUESTS_PATH}?${params}`);
+    const response = yield* client.execute(
+      HttpClientRequest.get(url).pipe(
+        HttpClientRequest.setHeader("Authorization", `Bearer ${hub.managementKey}`),
+      ),
+    );
+    // A hub without the route, or with its ledger off, holds no tagged requests. Any other 503
+    // is an outage.
+    if (response.status === 404) return "disabled" as const;
+    if (response.status === 503) {
+      const failure = yield* response.json.pipe(Effect.orElseSucceed(() => null));
+      if (isLedgerDisabled(failure)) return "disabled" as const;
+    }
+    const ok = yield* HttpClientResponse.filterStatusOk(response);
+    return yield* decodeProxyUsageRequestsPage(yield* ok.json);
+  }, Effect.timeout("15 seconds"));
+
+  return {
+    readAccounts,
+    readSourceUsage,
+    readModels,
+    readUsageRequests,
+    consume,
+    clearAccountCooldowns,
+  };
 });
