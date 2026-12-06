@@ -109,20 +109,25 @@ export const readCustomServer = (text: string): CustomServerRead => {
 export const installable = (item: McpCatalogItem) =>
   item.options.some((option) => option.unsupported === undefined);
 
+/** What a listing offers, as one comparable string: the kind and label of each option. */
+const offerOf = (item: McpCatalogItem) =>
+  JSON.stringify(item.options.map((option) => [option.kind, option.label, option.unsupported]));
+
 /**
- * Public results arrive per registry and show one listing per name: the first that T3 can
- * install, in the order the lists come, so a listing it cannot run never hides one it can.
+ * Public results arrive per registry. Both registries often list one server identically, and
+ * that shows once; listings of one name that offer different things both show, so neither hides
+ * a way to run the other has.
  */
 export const mergeCatalogItems = (
   lists: ReadonlyArray<ReadonlyArray<McpCatalogItem>>,
 ): ReadonlyArray<McpCatalogItem> => {
-  const byName = new Map<string, McpCatalogItem>();
-  for (const item of lists.flat()) {
-    const kept = byName.get(item.name);
-    if (kept === undefined || (!installable(kept) && installable(item)))
-      byName.set(item.name, item);
-  }
-  return [...byName.values()];
+  const seen = new Set<string>();
+  return lists.flat().filter((item) => {
+    const key = JSON.stringify([item.name, offerOf(item)]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 };
 
 export interface InstalledServerRow {

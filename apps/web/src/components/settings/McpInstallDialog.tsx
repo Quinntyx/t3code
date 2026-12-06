@@ -41,9 +41,11 @@ interface DestinationRow {
 const optionLabel = (option: McpInstallOption, gt: ReturnType<typeof useGT>) =>
   option.kind === "remote"
     ? gt("Connect to {label}", { label: option.label })
-    : option.kind === "bundle"
-      ? gt("Install its bundle for each machine's platform")
-      : gt("Run on this machine ({label})", { label: option.label });
+    : option.artifact.kind === "archive"
+      ? gt("Install from the repository's files")
+      : option.kind === "bundle"
+        ? gt("Install its bundle for each machine's platform")
+        : gt("Run on this machine ({label})", { label: option.label });
 
 /** An option's identity in the form: its pinned content and the entry it runs. */
 const optionKey = (option: McpInstallOption) =>
@@ -131,6 +133,7 @@ export function McpInstallDialog({
           : null;
 
   const run = async (destinationIds: ReadonlyArray<EnvironmentId>) => {
+    if (option === null) return;
     const byId = new Map(writable.map((target) => [target.environmentId, target.label]));
     const rowFor = (environmentId: EnvironmentId): DestinationRow => ({
       environmentId,
@@ -151,7 +154,6 @@ export function McpInstallDialog({
       // A pasted key often carries a stray space or newline; one typed with spaces keeps them inside.
       config[key] = secret.has(key) && typeof value === "string" ? value.trim() : value;
     }
-    if (option === null) return;
     const chosenOption = {
       artifact: option.artifact,
       ...(option.variant === undefined ? {} : { variant: option.variant }),

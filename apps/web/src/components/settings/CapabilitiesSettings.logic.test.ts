@@ -133,18 +133,19 @@ describe("mergeCatalogItems", () => {
       ],
       expected: ["a", "b", "c"],
     },
-  ])("keeps the first listing of each name", ({ lists, expected }) => {
+  ])("shows a server both registries list alike once", ({ lists, expected }) => {
     const merged = mergeCatalogItems(lists);
     expect(merged.map((item) => item.name)).toEqual(expected);
     if (merged.length === 3) expect(merged[1]?.listing).toMatchObject({ registry: "github" });
   });
 
-  it("keeps a listing T3 can install over an earlier one it cannot", () => {
+  it("shows both listings of a name when they offer different things", () => {
     const merged = mergeCatalogItems([
       [{ ...catalogItem("a", "github"), options: [remote("This remote uses sse.")] }],
       [catalogItem("a", "official")],
     ]);
     expect(merged.map((item) => item.listing)).toEqual([
+      expect.objectContaining({ registry: "github" }),
       expect.objectContaining({ registry: "official" }),
     ]);
   });

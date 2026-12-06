@@ -5,12 +5,12 @@ import {
   type McpCatalogSource,
   type McpCatalogUnavailable,
 } from "@t3tools/contracts";
-import { useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { AsyncResult, Atom } from "effect/reactivity";
 import * as Cause from "effect/Cause";
 import { T, useGT } from "gt-react";
 import { SearchIcon, ServerIcon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useContext, useState, type ReactNode } from "react";
 
 import { readEnvironmentScope } from "../../state/session";
 import { formatEnvironmentQueryError } from "../../state/query";
@@ -73,18 +73,28 @@ function useCatalogPages(
     const value = AsyncResult.getOrElse(result, () => null);
     return value === null ? [] : [value];
   });
-  const failed = results.find((result) => result._tag === "Failure");
+  const registry = useContext(RegistryContext);
+  const failedAt = results.findIndex((result) => result._tag === "Failure");
+  const failed = results[failedAt];
   const last = settled.at(-1) ?? null;
+  const next = last?.nextCursor ?? null;
   return {
     items: settled.flatMap((page) => page.items),
     unavailable: settled.flatMap((page) => page.unavailable),
-    nextCursor: last?.nextCursor ?? null,
+    // A page that failed is asked for again in place; otherwise the next one is.
+    canLoadMore: failed !== undefined || (next !== null && !cursors.includes(next)),
     loading: results.some((result) => result.waiting),
     error: failed?._tag === "Failure" ? formatEnvironmentQueryError(failed.cause) : null,
     loadMore: () => {
-      const cursor = last?.nextCursor ?? null;
-      if (key === null || cursor === null || cursors.includes(cursor)) return;
-      setPagination({ key, cursors: [...cursors, cursor] });
+      if (key === null) return;
+      if (failed !== undefined) {
+        registry.refresh(
+          catalogPageAtom(JSON.stringify([environmentId, source, query, cursors[failedAt]])),
+        );
+        return;
+      }
+      if (next === null || cursors.includes(next)) return;
+      setPagination({ key, cursors: [...cursors, next] });
     },
   };
 }
@@ -135,6 +145,7 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
       ? EMPTY_LINKED_CATALOG_ATOM
       : linkedCatalogAtom(JSON.stringify([environmentIds, query, cursors])),
   );
+  const registry = useContext(RegistryContext);
   // A row per repository. Its options pin their content, so one environment's copy installs the
   // same thing on every environment that can read the repository.
   const items = new Map<
@@ -144,12 +155,17 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
   const unavailable: McpCatalogUnavailable[] = [];
   const nextCursors: Record<string, string> = {};
   const errors: string[] = [];
+  // Pages that failed for a reason other than access, which Load more asks for again in place.
+  const failedPages: Array<{
+    readonly environmentId: EnvironmentId;
+    readonly cursor: string | null;
+  }> = [];
   let loading = false;
   // Hidden only when no environment may list forges; one without the grant hides only its own.
   let deniedEnvironments = 0;
   for (const { environmentId, results } of rows) {
     let nextCursor: string | null = null;
-    for (const result of results) {
+    for (const [index, result] of results.entries()) {
       if (result.waiting) loading = true;
       if (result._tag === "Failure") {
         const failure = Cause.findErrorOption(result.cause);
@@ -158,6 +174,10 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
           deniedEnvironments += 1;
         } else {
           errors.push(formatEnvironmentQueryError(result.cause));
+          failedPages.push({
+            environmentId,
+            cursor: (cursors[environmentId] ?? [null])[index] ?? null,
+          });
         }
       }
       const value = AsyncResult.getOrElse(result, () => null);
@@ -199,8 +219,11 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
     // section to show rather than an empty one.
     denied: deniedEnvironments === rows.length,
     error: errors[0] ?? null,
-    canLoadMore: pending.length > 0,
+    canLoadMore: pending.length > 0 || failedPages.length > 0,
     loadMore: () => {
+      for (const { environmentId, cursor } of failedPages) {
+        registry.refresh(catalogPageAtom(JSON.stringify([environmentId, "linked", query, cursor])));
+      }
       if (pending.length === 0) return;
       const next: Record<string, ReadonlyArray<string | null>> = { ...cursors };
       for (const { environmentId, cursor } of pending) {
@@ -384,13 +407,13 @@ export function McpDirectory() {
               <div className="flex flex-wrap gap-2">
                 <LoadMore
                   label={gt("Load more from GitHub")}
-                  shown={github.nextCursor !== null}
+                  shown={github.canLoadMore}
                   loading={github.loading}
                   onLoadMore={github.loadMore}
                 />
                 <LoadMore
                   label={gt("Load more from the official registry")}
-                  shown={official.nextCursor !== null}
+                  shown={official.canLoadMore}
                   loading={official.loading}
                   onLoadMore={official.loadMore}
                 />

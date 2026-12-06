@@ -9,6 +9,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerSettings from "../serverSettings.ts";
 import * as SourceControlDrivers from "../sourceControl/builtInDrivers.ts";
@@ -116,7 +117,11 @@ const failingDiscovery: SourceControlMcpDiscovery = {
 };
 
 /** What removal asked the runtime and the installer to let go of. */
-const released = { servers: [] as Array<string>, bundles: [] as Array<string> };
+const released = {
+  servers: [] as Array<string>,
+  bundles: [] as Array<string>,
+  signedOut: [] as Array<string>,
+};
 /** The next bundle the fake installer unpacks declares it runs on linux alone. */
 let linuxOnlyBundle = false;
 
@@ -157,6 +162,7 @@ const layerCatalog = (
         Layer.mock(ExternalMcpServers.ExternalMcpServers)({
           release: (id) => Effect.sync(() => void released.servers.push(id)),
           restart: () => Effect.void,
+          signOut: (id) => Effect.sync(() => void released.signedOut.push(id)),
         }),
       ),
     ),
@@ -343,6 +349,85 @@ describe("McpCatalogService", () => {
       }).pipe(Effect.provide(layerCatalog())),
   );
 
+  it.effect("answers a repeated bundle update from what is installed, downloading nothing", () =>
+    Effect.gen(function* () {
+      const catalog = yield* McpCatalogService.McpCatalogService;
+      const installed = yield* catalog.install({
+        id: "native-a",
+        toolName: "native_a",
+        source: native,
+        config: {},
+      });
+      const downloads = requested.length;
+      expect(
+        yield* catalog.update({
+          id: "native-a",
+          artifact: native.artifact,
+          variant: native.variant,
+        }),
+      ).toEqual(installed);
+      expect(requested.length).toBe(downloads);
+    }).pipe(
+      Effect.provide(layerCatalog()),
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provideService(HostProcess.Architecture, "x64"),
+    ),
+  );
+
+  it.effect(
+    "offers a repository's source again at a new commit whose manifest kept its version",
+    () => {
+      const manifest = {
+        manifest_version: "0.3",
+        name: "tool",
+        version: "1.0.0",
+        server: { mcp_config: { command: "node" } },
+      };
+      const repo = (commit: string) => ({
+        host: "github.com",
+        repository: "me/tool",
+        url: "https://github.com/me/tool",
+        isPrivate: true,
+        commit,
+        manifest,
+      });
+      let head = "aaaa";
+      return Effect.gen(function* () {
+        const catalog = yield* McpCatalogService.McpCatalogService;
+        const listing = {
+          kind: "repository",
+          provider: SourceControlProviderKind.make("github"),
+          host: "github.com",
+          repository: "me/tool",
+        } as const;
+        yield* catalog.install({
+          id: "tool-a",
+          toolName: "tool",
+          source: { kind: "listing", listing, artifact: { kind: "archive", commit: "aaaa" } },
+          config: {},
+        });
+        expect(yield* catalog.updates).toEqual([]);
+        head = "bbbb";
+        // Each listing is read again once its last reading is five minutes old.
+        yield* TestClock.adjust("6 minutes");
+        const [found] = yield* catalog.updates;
+        expect(found).toMatchObject({
+          id: "tool-a",
+          version: "1.0.0",
+          continues: { artifact: { kind: "archive", commit: "bbbb" } },
+        });
+      }).pipe(
+        Effect.provide(
+          layerCatalog([], {
+            ...failingDiscovery,
+            readRepository: () => Effect.sync(() => repo(head)),
+            download: () => Effect.succeed(new Uint8Array()),
+          }),
+        ),
+      );
+    },
+  );
+
   it.effect("removes a server, stopping it before deleting the bundle it installed", () =>
     Effect.gen(function* () {
       const catalog = yield* McpCatalogService.McpCatalogService;
@@ -459,7 +544,7 @@ describe("McpCatalogService", () => {
   );
 
   it.effect(
-    "offers a repository's server.json entries, release bundles and source side by side",
+    "offers a repository's server.json entries beside its release bundles, and its source only without one",
     () =>
       Effect.gen(function* () {
         const catalog = yield* McpCatalogService.McpCatalogService;
@@ -473,7 +558,6 @@ describe("McpCatalogService", () => {
         ).toEqual([
           ["remote", { kind: "file", commit: "c0ffee" }, "c0ffee"],
           ["bundle", { kind: "release", tag: "v1", assetNames: ["tool.mcpb"] }, "v1"],
-          ["bundle", { kind: "archive", commit: "c0ffee" }, "c0ffee"],
         ]);
         expect(result.items[0]?.options[1]?.fields).toBeUndefined();
       }).pipe(

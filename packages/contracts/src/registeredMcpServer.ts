@@ -46,21 +46,23 @@ export const McpArtifact = Schema.Union([
 ]);
 export type McpArtifact = typeof McpArtifact.Type;
 
-/** Where a directory install came from; absent on pasted servers, which are not updated. */
-export const RegisteredMcpServerMetadata = Schema.Struct({
-  listing: Schema.optionalKey(McpListingId),
-  artifact: Schema.optionalKey(McpArtifact),
-  /** The version installed, as its listing names it. */
-  version: Schema.optionalKey(TrimmedNonEmptyString),
-});
-export type RegisteredMcpServerMetadata = typeof RegisteredMcpServerMetadata.Type;
-
 /** One way to run a `server.json` server: an entry in its `packages` or its `remotes`. */
 export const McpVariantRef = Schema.Struct({
   kind: Schema.Literals(["package", "bundle", "remote"]),
   index: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
 });
 export type McpVariantRef = typeof McpVariantRef.Type;
+
+/** Where a directory install came from; absent on pasted servers, which are not updated. */
+export const RegisteredMcpServerMetadata = Schema.Struct({
+  listing: Schema.optionalKey(McpListingId),
+  artifact: Schema.optionalKey(McpArtifact),
+  /** The `server.json` entry installed, which with `artifact` is exactly what was chosen. */
+  variant: Schema.optionalKey(McpVariantRef),
+  /** The version installed, as its listing names it. */
+  version: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type RegisteredMcpServerMetadata = typeof RegisteredMcpServerMetadata.Type;
 
 /**
  * The document verbatim, so the launch command can be re-derived without the registry. The server

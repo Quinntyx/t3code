@@ -364,15 +364,15 @@ const readServerJsonPackage = (
   const packageArguments = readArguments(entry.packageArguments, "argument");
   // A registry tag such as `latest` is not a version a runner can pin.
   const version = asString(entry.version)?.trim() ?? "";
-  const pinned = version !== "" && version !== "latest";
   const baseArgs =
     registryType === "npm"
       ? [
           ...(runtimeHint === undefined ? ["-y"] : []),
-          pinned ? `${identifier}@${version}` : identifier,
+          version === "" ? identifier : `${identifier}@${version}`,
         ]
       : registryType === "pypi"
-        ? [pinned ? `${identifier}==${version}` : identifier]
+        ? // `==latest` is no version pip knows, so the latest tag runs unpinned.
+          [version === "" || version === "latest" ? identifier : `${identifier}==${version}`]
         : ["run", "-i", "--rm", identifier];
   return {
     ok: true,
@@ -796,7 +796,10 @@ export function mcpDocumentOptions(
       kind: variant.kind,
       label: variant.label,
       ...(variant.unsupported === undefined ? {} : { unsupported: variant.unsupported }),
-      fields: variantFields(document, variant).map(mcpFieldView),
+      // A bundle's settings are in its own manifest, read once it is unpacked.
+      ...(variant.kind === "bundle"
+        ? {}
+        : { fields: variantFields(document, variant).map(mcpFieldView) }),
     }));
 }
 
@@ -837,13 +840,13 @@ const comparePrerelease = (left: ReadonlyArray<string>, right: ReadonlyArray<str
 };
 
 /**
- * Whether `candidate` is a later version than `installed`, by semver precedence. Versions semver
- * cannot read count as later only when they differ.
+ * Whether `candidate` is a later version than `installed`, by semver precedence. A version semver
+ * cannot read has no order, so it is never later.
  */
 export const isNewerMcpVersion = (candidate: string, installed: string): boolean => {
   const next = parseVersion(candidate);
   const current = parseVersion(installed);
-  if (next === undefined || current === undefined) return candidate.trim() !== installed.trim();
+  if (next === undefined || current === undefined) return false;
   for (let index = 0; index < Math.max(next.core.length, current.core.length); index += 1) {
     const difference = (next.core[index] ?? 0) - (current.core[index] ?? 0);
     if (difference !== 0) return difference > 0;
@@ -921,9 +924,9 @@ const configuredValues = (
   const text = new Map<string, string>();
   const lists = new Map<string, ReadonlyArray<string>>();
   for (const field of fields) {
-    // Emptied text is unset, so the default applies again; a switch left unset launches as off.
-    const configured = config[field.key] === "" ? undefined : config[field.key];
-    const value = configured ?? field.default ?? (field.type === "boolean" ? false : undefined);
+    // A switch left unset shows off, so it launches as off rather than as an empty value.
+    const value =
+      config[field.key] ?? field.default ?? (field.type === "boolean" ? false : undefined);
     if (Array.isArray(value)) lists.set(field.key, value);
     text.set(
       field.key,

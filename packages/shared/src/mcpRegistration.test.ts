@@ -461,16 +461,13 @@ describe("resolveMcpConnection", () => {
       },
     },
     {
-      label: "an emptied optional value with its default",
+      // As main launched it: a value saved empty stays empty.
+      label: "an optional value saved empty, without its default",
       document: serverJson([
         stdioPackage({ environmentVariables: [{ name: "LOG_LEVEL", default: "info" }] }),
       ]),
       config: { LOG_LEVEL: "" },
-      expected: {
-        command: "npx",
-        args: ["-y", "@acme/notes-mcp@1.4.2"],
-        env: { LOG_LEVEL: "info" },
-      },
+      expected: { command: "npx", args: ["-y", "@acme/notes-mcp@1.4.2"], env: {} },
     },
     {
       label: "a PyPI package whose version is the latest tag, unpinned",
@@ -725,9 +722,9 @@ describe("isNewerMcpVersion", () => {
     { candidate: "1.1.0", installed: "1.1.0-rc.1", newer: true },
     { candidate: "1.1.0-beta.10", installed: "1.1.0-beta.2", newer: true },
     { candidate: "1.0.0-rc.1", installed: "1.0.0", newer: false },
-    // A commit or file name has no order, so a different one is the later one.
-    { candidate: "c0ffee1234ab", installed: "deadbeef0000", newer: true },
-    { candidate: "notes-2.mcpb", installed: "notes-2.mcpb", newer: false },
+    // A tag semver cannot read has no order, so neither way is an update.
+    { candidate: "nightly-2", installed: "nightly-1", newer: false },
+    { candidate: "release-1.2", installed: "release-1.3", newer: false },
   ])("calls $candidate over $installed newer: $newer", ({ candidate, installed, newer }) => {
     expect(isNewerMcpVersion(candidate, installed)).toBe(newer);
   });

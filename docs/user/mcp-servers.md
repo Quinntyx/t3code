@@ -13,7 +13,7 @@ Choose **Install**. If the server declares settings, such as an API key, fill th
 
 Under **All environments**, one install goes to every environment you tick. Each environment fetches the server with its own access, so a private repository only installs where that environment's account can read it, and each environment reports its own result.
 
-Each environment checks the servers it installed from the directory against their listings, and a newer version shows as **Update to** that version in the installed list and on the server's page. An update that runs the same package or remote endpoint keeps the server's tool name, its on/off switch, its sign-in and every setting the new version still takes. When the new version runs something else, such as an endpoint at a new address, **Update to** lets you choose how it runs and enter its settings again; the server keeps its name and switch. If the new version needs a setting the old one didn't, the server stays off until you set it. A repository's version is its latest release tag, the `version` in its `server.json` or `manifest.json`, or else its latest commit; for Bitbucket Downloads it is the newest bundle file.
+Each environment checks the servers it installed from the directory against their listings, and a newer version shows as **Update to** that version in the installed list and on the server's page. An update that runs the same package or remote endpoint keeps the server's tool name, its on/off switch, its sign-in and every setting the new version still takes. When the new version runs something else, such as an endpoint at a new address, **Update to** lets you choose how it runs and enter its settings again; the server keeps its name and switch. If the new version needs a setting the old one didn't, the server stays off until you set it. A repository's version is its latest release tag, the `version` in its `server.json` or `manifest.json`, or else its latest commit, and a new commit of a repository installed from its files counts as an update. A version must be a semver step up, so a tag such as `nightly` is not offered as one, and Bitbucket Downloads, which carry no version, are not updated.
 
 ## Add a server yourself
 
@@ -21,7 +21,7 @@ Under **Add a server**, paste a `server.json`, an MCPB `manifest.json` (with the
 
 ## Remote servers and sign-in
 
-T3 Code connects to remote servers over Streamable HTTP. A remote server that needs a key takes it as a setting. One that needs you to sign in shows **Needs sign-in** on its page: choose **Sign in**, approve access in the page that opens, then copy the address your browser ends up on (a `127.0.0.1` page that may not load) and paste it back. The sign-in is kept by the environment that connects to the server, and **Sign out** removes it.
+T3 Code connects to remote servers over Streamable HTTP; a listing whose only remote uses the older SSE transport shows why it cannot be installed. A remote server that needs a key takes it as a setting. One that needs you to sign in shows **Needs sign-in** on its page: choose **Sign in**, approve access in the page that opens, then copy the address your browser ends up on (a `127.0.0.1` page that may not load) and paste it back. The sign-in is kept by the environment that connects to the server, and **Sign out** removes it.
 
 ## Manage a server
 
