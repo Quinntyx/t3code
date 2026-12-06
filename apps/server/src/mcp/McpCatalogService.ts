@@ -457,16 +457,14 @@ const make = Effect.gen(function* () {
     },
     {
       capacity: 128,
-      // A page that could not read some host, as before signing in to it, is asked again at once.
-      // One that found nothing, as before pushing the repository, is kept only briefly, so typing
-      // a search does not scan every forge per keystroke.
+      // A page that missed a host, as before signing in to it or for an organization that refuses
+      // the token, or that found nothing, is kept only briefly: a fix shows soon, and typing a
+      // search still does not scan every forge per keystroke.
       timeToLive: Exit.match({
         onSuccess: (page) =>
-          page.unavailable.length > 0
-            ? Duration.zero
-            : page.repositories.length === 0
-              ? Duration.seconds(20)
-              : Duration.minutes(2),
+          page.unavailable.length > 0 || page.repositories.length === 0
+            ? Duration.seconds(20)
+            : Duration.minutes(2),
         onFailure: () => Duration.zero,
       }),
     },
