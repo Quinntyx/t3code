@@ -3,6 +3,7 @@ import {
   type ProviderOptionChoice,
   type ProviderOptionDescriptor,
 } from "@t3tools/contracts";
+import type { HubModelCatalog, HubServiceTier } from "@t3tools/provider-core/server/ProviderHost";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import * as Predicate from "effect/Predicate";
 
@@ -30,15 +31,16 @@ export const EMPTY_PI_MODEL_CAPABILITIES: ModelCapabilities = createModelCapabil
 });
 
 /** Selecting Standard sends no `service_tier`, leaving the endpoint's default. */
-export const PI_STANDARD_SERVICE_TIER = "default";
+const PI_STANDARD_SERVICE_TIER = "default";
 
 export function piModelCapabilities(
   model: unknown,
   defaultThinkingLevel: unknown,
+  hubModels: ReadonlyArray<HubModelCatalog> = [],
 ): ModelCapabilities {
   const optionDescriptors = [
     thinkingDescriptor(model, defaultThinkingLevel),
-    serviceTierDescriptor(model),
+    serviceTierDescriptor(piSpeedTiers(model, hubModels)),
   ].filter(Predicate.isNotUndefined);
   return optionDescriptors.length === 0
     ? EMPTY_PI_MODEL_CAPABILITIES
@@ -64,25 +66,64 @@ function thinkingDescriptor(
   };
 }
 
-// Pi has no service tier concept; provider extensions advertise `serviceTiers` on a model,
-// and T3's injected extension sends the chosen id as the request's `service_tier`.
-function serviceTierDescriptor(model: unknown): ProviderOptionDescriptor | undefined {
-  const tiers = recordField(model, "serviceTiers");
-  if (!Array.isArray(tiers)) return undefined;
-  const seen = new Set<string>([PI_STANDARD_SERVICE_TIER]);
-  const options: Array<ProviderOptionChoice> = [];
+const nonEmptyString = (value: unknown) =>
+  typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
+
+const originOf = (url: unknown) => {
+  try {
+    return typeof url === "string" ? new URL(url).origin : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+// Pi drops `serviceTiers` from models.json, so a hub model's tiers come from the hub that serves
+// its host. Like the discovery extension, the last hub listed for a host is the one that counts.
+function hubServiceTiers(model: unknown, hubModels: ReadonlyArray<HubModelCatalog>): unknown {
+  const origin = originOf(recordField(model, "baseUrl"));
+  if (origin === undefined) return undefined;
+  for (let index = hubModels.length - 1; index >= 0; index -= 1) {
+    const catalog = hubModels[index]!;
+    if (originOf(catalog.url) !== origin) continue;
+    return catalog.models.find((entry) => entry.id === recordField(model, "id"))?.serviceTiers;
+  }
+  return undefined;
+}
+
+/**
+ * The speed tiers T3 offers for a Pi model: its own `serviceTiers` (set by a provider extension),
+ * else its hub's. The picker and the tier the adapter sends both read this one list.
+ */
+export function piSpeedTiers(
+  model: unknown,
+  hubModels: ReadonlyArray<HubModelCatalog> = [],
+): ReadonlyArray<HubServiceTier> {
+  const own = recordField(model, "serviceTiers");
+  const tiers = own === undefined ? hubServiceTiers(model, hubModels) : own;
+  if (!Array.isArray(tiers)) return [];
+  const speeds = new Map<string, HubServiceTier>();
   for (const tier of tiers) {
-    const id = recordField(tier, "id");
-    if (typeof id !== "string" || id.trim() === "" || seen.has(id)) continue;
-    seen.add(id);
-    const name = recordField(tier, "name");
-    const description = recordField(tier, "description");
-    options.push({
+    const id = nonEmptyString(recordField(tier, "id"));
+    if (id === undefined || id === PI_STANDARD_SERVICE_TIER || speeds.has(id)) continue;
+    const description = nonEmptyString(recordField(tier, "description"));
+    speeds.set(id, {
       id,
-      label: typeof name === "string" && name.trim() !== "" ? name : id,
-      ...(typeof description === "string" && description.trim() !== "" ? { description } : {}),
+      name: nonEmptyString(recordField(tier, "name")) ?? id,
+      ...(description === undefined ? {} : { description }),
     });
   }
+  return [...speeds.values()];
+}
+
+// T3's injected extension sends the chosen id as the request's `service_tier`.
+function serviceTierDescriptor(
+  tiers: ReadonlyArray<HubServiceTier>,
+): ProviderOptionDescriptor | undefined {
+  const options = tiers.map(({ id, name, description }): ProviderOptionChoice => ({
+    id,
+    label: name,
+    ...(description === undefined ? {} : { description }),
+  }));
   if (options.length === 0) return undefined;
   return {
     id: "serviceTier",

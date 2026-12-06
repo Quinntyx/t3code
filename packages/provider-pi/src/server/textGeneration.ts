@@ -97,6 +97,8 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
         env: launch.env,
       }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 
+      // Text generation runs Pi without extensions and cannot send a tier, so a saved Fast flag
+      // keeps the `:fast` sibling here even where chat turns would use the base's tier.
       const model = fastVariantDispatchModel(modelSelection);
       if (model !== "default") {
         // Reject unusable custom slugs; silently using Pi's default would misreport the requested model.

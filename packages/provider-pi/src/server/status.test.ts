@@ -184,9 +184,9 @@ const BROKEN_ADVISORY = {
 describe("PiProvider", () => {
   it.effect("reports a version the policy rates broken as an error", () =>
     Effect.gen(function* () {
-      const snapshot = yield* checkPiProviderStatus(settings, undefined, undefined, () =>
-        Effect.succeed(BROKEN_ADVISORY),
-      ).pipe(
+      const snapshot = yield* checkPiProviderStatus(settings, {
+        compatibility: () => Effect.succeed(BROKEN_ADVISORY),
+      }).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, piProbeSpawner("0.84.2")),
       );
       assert.equal(snapshot.status, "error");
@@ -379,14 +379,9 @@ describe("PiProvider", () => {
           models: [{ id: "gpt-6.2-sol", serviceTiers: [{ id: "priority", name: "Fast" }] }],
         },
       ];
-      const snapshot = yield* checkPiProviderStatus(
-        settings,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        hubModels,
-      ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+      const snapshot = yield* checkPiProviderStatus(settings, { hubModels }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      );
       assert.deepEqual(
         snapshot.models.map((model) => model.slug),
         [

@@ -167,14 +167,13 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
           {
             provider: (host.hubModels ?? Effect.succeed([])).pipe(
               Effect.flatMap((hubModels) =>
-                checkPiProviderStatus(
-                  effectiveConfig,
-                  withHubModelsEnvironment(processEnv, hubModels),
-                  probeCwd,
-                  host.compatibility,
-                  discoverExtensionPath,
+                checkPiProviderStatus(effectiveConfig, {
+                  environment: withHubModelsEnvironment(processEnv, hubModels),
+                  cwd: probeCwd,
+                  compatibility: host.compatibility,
+                  ...(discoverExtensionPath === undefined ? {} : { discoverExtensionPath }),
                   hubModels,
-                ),
+                }),
               ),
             ),
             usageLimits: readPiOpenCodeGoUsageLimits({

@@ -8,7 +8,6 @@ import {
 } from "@t3tools/contracts";
 import type { PiSettings } from "../settings.ts";
 import type { HubModelCatalog } from "@t3tools/provider-core/server/ProviderHost";
-import { piServiceTiers } from "./discoverExtensionSource.ts";
 import { pairFastModelVariants } from "@t3tools/shared/model";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
@@ -160,17 +159,17 @@ function parseDiscoveredModels(
     const slug = `${provider}/${id}`;
     if (seen.has(slug)) continue;
     seen.add(slug);
-    const serviceTiers = piServiceTiers(model, hubModels);
     parsed.push({
       slug,
       name: recordString(model, "name") ?? slug,
       subProvider: provider,
       isCustom: false,
       capabilities: piModelCapabilities(
-        serviceTiers === undefined ? model : { ...(model as object), serviceTiers },
+        model,
         provider === activeProvider && id === activeModelId
           ? recordString(state, "thinkingLevel")
           : undefined,
+        hubModels,
       ),
     });
   }
@@ -494,12 +493,20 @@ export const buildInitialPiProviderSnapshot = Effect.fn(
 
 export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function* (
   piSettings: PiSettings,
-  environmentOverride?: NodeJS.ProcessEnv,
-  cwd?: string,
-  compatibility: ProviderCompatibilityLookup = noCompatibilityPolicy,
-  /** Registers discovered services so their models reach the picker, not just a live session. */
-  discoverExtensionPath?: string,
-  hubModels: ReadonlyArray<HubModelCatalog> = [],
+  {
+    environment: environmentOverride,
+    cwd,
+    compatibility = noCompatibilityPolicy,
+    discoverExtensionPath,
+    hubModels = [],
+  }: {
+    readonly environment?: NodeJS.ProcessEnv;
+    readonly cwd?: string;
+    readonly compatibility?: ProviderCompatibilityLookup;
+    /** Registers discovered services so their models reach the picker, not just a live session. */
+    readonly discoverExtensionPath?: string;
+    readonly hubModels?: ReadonlyArray<HubModelCatalog>;
+  } = {},
 ): Effect.fn.Return<ServerProviderDraft, never, ChildProcessSpawner.ChildProcessSpawner> {
   const environment = environmentOverride ?? (yield* HostProcess.Environment);
   const checkedAt = DateTime.formatIso(yield* DateTime.now);

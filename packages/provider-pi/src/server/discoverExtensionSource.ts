@@ -4,14 +4,13 @@
  * in Pi's model picker without touching the user's `models.json`.
  */
 import type { HubModelCatalog } from "@t3tools/provider-core/server/ProviderHost";
-import * as Predicate from "effect/Predicate";
 
 export const PI_T3_DISCOVER_EXTENSION_FILENAME = "pi-t3-discover-extension.ts";
 
 /** JSON `[{ url, models }]`: each usage hub's model ids, read by T3 with the hub's management key. */
 const PI_T3_HUB_MODELS_ENV = "T3_HUB_MODELS";
 
-// Speed tiers stay in T3 (see `piServiceTiers`), so Pi only needs the ids.
+// Speed tiers stay in T3 (see `piSpeedTiers`), so Pi only needs the ids.
 export function withHubModelsEnvironment(
   environment: NodeJS.ProcessEnv,
   catalogs: ReadonlyArray<HubModelCatalog>,
@@ -19,31 +18,6 @@ export function withHubModelsEnvironment(
   const { [PI_T3_HUB_MODELS_ENV]: _stale, ...rest } = environment;
   const ids = catalogs.map(({ url, models }) => ({ url, models: models.map((model) => model.id) }));
   return catalogs.length === 0 ? rest : { ...rest, [PI_T3_HUB_MODELS_ENV]: JSON.stringify(ids) };
-}
-
-const originOf = (url: unknown) => {
-  try {
-    return typeof url === "string" ? new URL(url).origin : undefined;
-  } catch {
-    return undefined;
-  }
-};
-
-/**
- * A Pi model's own `serviceTiers`, else the tiers a hub on the model's host lists for its id. Pi
- * drops `serviceTiers` from models.json, so hub models get their speed picker this way.
- */
-export function piServiceTiers(model: unknown, catalogs: ReadonlyArray<HubModelCatalog>): unknown {
-  if (!Predicate.isObject(model)) return undefined;
-  if (model["serviceTiers"] !== undefined) return model["serviceTiers"];
-  const origin = originOf(model["baseUrl"]);
-  if (origin === undefined) return undefined;
-  for (const catalog of catalogs) {
-    if (originOf(catalog.url) !== origin) continue;
-    const tiers = catalog.models.find((entry) => entry.id === model["id"])?.serviceTiers;
-    if (tiers !== undefined) return tiers;
-  }
-  return undefined;
 }
 
 export const PI_T3_DISCOVER_EXTENSION_SOURCE = `\

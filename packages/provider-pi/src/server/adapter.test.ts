@@ -26,6 +26,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -317,7 +318,16 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
         // Pi reapplies the target model's configured thinking default.
         thinkingLevel = "low";
         currentModel = `${String(record["provider"])}/${String(record["modelId"])}`;
-        return base;
+        {
+          // Pi answers set_model with the model's current record.
+          const selected = models.find(
+            (model) =>
+              Predicate.isObject(model) &&
+              model["provider"] === record["provider"] &&
+              model["id"] === record["modelId"],
+          );
+          return selected === undefined ? base : { ...base, data: selected };
+        }
       case "set_thinking_level":
         if (failThinking) {
           failThinking = false;
@@ -2857,6 +2867,11 @@ describe("PiAdapterV2", () => {
       yield* turn("Not offered", "priority", 7, "cliproxyapi/glm-5.3-flash");
       // A Fast flag saved before the hub listed tiers no longer runs the `:fast` sibling.
       yield* turn("Stale fast", undefined, 8, "cliproxyapi/gpt-6.2-sol", true);
+      // Pi reloads glm-5.3-flash under the same slug, now with its own tier.
+      fake.queueModels([
+        { provider: "cliproxyapi", id: "glm-5.3-flash", serviceTiers: [{ id: "fast" }] },
+      ]);
+      yield* turn("Reloaded", "fast", 9, "cliproxyapi/glm-5.3-flash");
 
       assert.deepEqual(fake.promptServiceTiers, [
         "priority",
@@ -2867,16 +2882,17 @@ describe("PiAdapterV2", () => {
         "priority",
         null,
         null,
+        "fast",
       ]);
       assert.deepEqual(
         fake
           .allRequests()
           .flatMap((request) => (request["type"] === "set_model" ? [request["modelId"]] : [])),
-        ["gpt-6.1-sol", "gpt-6.2-sol", "glm-5.3-flash", "gpt-6.2-sol"],
+        ["gpt-6.1-sol", "gpt-6.2-sol", "glm-5.3-flash", "gpt-6.2-sol", "glm-5.3-flash"],
       );
       assert.deepEqual(
         fake.promptThinkingLevels,
-        Array.from({ length: 8 }, () => "high"),
+        Array.from({ length: 9 }, () => "high"),
       );
       assert.deepEqual(
         fake
@@ -2893,6 +2909,7 @@ describe("PiAdapterV2", () => {
           `/${PI_T3_SERVICE_TIER_COMMAND}`,
           `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
           `/${PI_T3_SERVICE_TIER_COMMAND}`,
+          `/${PI_T3_SERVICE_TIER_COMMAND} fast`,
         ],
       );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),

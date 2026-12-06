@@ -88,8 +88,8 @@ import {
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
 import { PI_FILE_CHANGE_TOOLS, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
-import { piServiceTiers, withHubModelsEnvironment } from "./discoverExtensionSource.ts";
-import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
+import { withHubModelsEnvironment } from "./discoverExtensionSource.ts";
+import { piSpeedTiers } from "./modelCapabilities.ts";
 import { piFailureClassification } from "./usageLimits.ts";
 
 export const PI_PROVIDER = ProviderDriverKind.make("pi");
@@ -949,18 +949,18 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       let discoveredModels: ReadonlyArray<unknown> | null = null;
       // Pi's own inventory plus T3 custom models; null trusts a Fast choice before discovery.
       let availableModels: Set<string> | null = null;
-      // The tiers the picker offers for a slug: the model's own, else its hub's.
+      // Refreshed each turn, so a tier the picker shows is a tier the turn can send.
+      let currentHubModels = hubModels;
+      // The record set_model returned, which can be newer than discovery when Pi reloads a model.
+      let runningModel: unknown = undefined;
+      const piModelSlug = (model: unknown) =>
+        `${recordString(model, "provider")}/${recordString(model, "id")}`;
       const serviceTierIds = (slug: string) => {
-        const model = discoveredModels?.find(
-          (entry) => `${recordString(entry, "provider")}/${recordString(entry, "id")}` === slug,
-        );
-        const tiers = piServiceTiers(model, hubModels);
-        return Array.isArray(tiers)
-          ? tiers.flatMap((tier) => {
-              const id = recordString(tier, "id");
-              return id && id !== PI_STANDARD_SERVICE_TIER ? [id] : [];
-            })
-          : [];
+        const model =
+          runningModel !== undefined && piModelSlug(runningModel) === slug
+            ? runningModel
+            : discoveredModels?.find((entry) => piModelSlug(entry) === slug);
+        return piSpeedTiers(model, currentHubModels).map((tier) => tier.id);
       };
       // As in the picker, a base with its own speed tiers is not paired with its `:fast` sibling.
       const dispatchModel = (selection: ModelSelection) =>
@@ -3576,6 +3576,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       );
 
       const applySelection = Effect.fnUntraced(function* (modelSelection: ModelSelection) {
+        currentHubModels = yield* host.hubModels ?? Effect.succeed(currentHubModels);
         const thinking = getModelSelectionStringOptionValue(modelSelection, "thinking");
         // Fast on a paired catalog model runs its exact `:fast` sibling slug.
         const model = dispatchModel(modelSelection);
@@ -3594,6 +3595,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         if (modelSelection.model === PI_INHERIT_MODEL_SLUG) {
           if (appliedModel !== null && baselineModel !== null) {
             const restoredModel = yield* request({ type: "set_model", ...baselineModel });
+            runningModel = restoredModel;
             appliedThinking = null;
             contextWindow = rememberModelContextWindow(restoredModel);
             appliedModel = null;
@@ -3646,6 +3648,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           );
           // Pi resets thinking to the target model's configured default on set_model.
           appliedThinking = null;
+          runningModel = selectedModel;
           contextWindow = rememberModelContextWindow(selectedModel);
           appliedModel = resolvedModel;
           const updatedAt = yield* DateTime.now;
