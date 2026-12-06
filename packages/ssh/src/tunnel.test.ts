@@ -1494,7 +1494,7 @@ server.listen(Number(flag("--port") ?? 0), "127.0.0.1", () => {
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
-  it.live("a reconnect names the previous server while it is still shutting down", () =>
+  it.live("a reconnect replaces a previous server stuck shutting down", () =>
     Effect.gen(function* () {
       const { fs, fakeServer, sshAsLocalShell, stateDir } = yield* prepare("an unrelated process");
       const launch = SshTunnel.launchOrReuseRemoteServer(target, undefined, {
@@ -1502,11 +1502,11 @@ server.listen(Number(flag("--port") ?? 0), "127.0.0.1", () => {
       }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, sshAsLocalShell));
 
       const first = yield* launch;
-      const pid = Number((yield* fs.readFileString(`${stateDir}/pid`)).trim());
+      const stuckPid = Number((yield* fs.readFileString(`${stateDir}/pid`)).trim());
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
           try {
-            process.kill(pid, "SIGKILL");
+            process.kill(stuckPid, "SIGKILL");
           } catch {}
         }),
       );
@@ -1515,12 +1515,18 @@ server.listen(Number(flag("--port") ?? 0), "127.0.0.1", () => {
         Effect.provide(FetchHttpClient.layer),
       );
 
-      const error = yield* Effect.flip(launch);
-      assert.include(
-        error.message,
-        `The previous remote T3 server (PID ${pid}) is still shutting down.`,
+      const second = yield* launch;
+      const newPid = Number((yield* fs.readFileString(`${stateDir}/pid`)).trim());
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          try {
+            process.kill(newPid, "SIGKILL");
+          } catch {}
+        }),
       );
-      assert.isTrue(yield* isRunning(pid), "the launcher signalled the stopping server");
+      assert.equal(second.remoteServerKind, "managed");
+      assert.notEqual(newPid, stuckPid);
+      assert.isFalse(yield* isRunning(stuckPid), "the stuck server was left running");
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
