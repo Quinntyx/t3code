@@ -1,10 +1,12 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   EmailRequestError,
   type OrchestrationV2EmailDraft,
   type OrchestrationV2EmailEditedField,
   type OrchestrationV2EmailRequestStatus,
+  ProjectId,
   ProviderInstanceId,
   type OrchestrationV2ServerCommand,
   ThreadId,
@@ -12,9 +14,14 @@ import {
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 
+import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
+import * as ServerConfig from "../config.ts";
 import { emailRecordReplaces } from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as EmailRequests from "./EmailRequests.ts";
 import * as Mailer from "./Mailer.ts";
@@ -50,6 +57,9 @@ const withService = <A, E>(
       readonly started: Deferred.Deferred<void>;
       readonly open: Deferred.Deferred<void>;
     };
+    readonly workspaceRoot?: string;
+    readonly baseDir?: string;
+    readonly attachmentsDir?: string;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -65,8 +75,31 @@ const withService = <A, E>(
     let cardLastEditedBy: "agent" | "user" = "agent";
     let cardEdited: ReadonlyArray<OrchestrationV2EmailEditedField> | undefined = undefined;
     let recorded = false;
+    const extraLayers = [
+      ...(options.workspaceRoot !== undefined
+        ? [
+            Layer.mock(ProjectStore.ProjectStoreV2)({
+              get: () =>
+                Effect.succeedSome({
+                  id: ProjectId.make("project-1"),
+                  workspaceRoot: options.workspaceRoot!,
+                } as never),
+            }),
+          ]
+        : []),
+      ...(options.attachmentsDir !== undefined && options.baseDir !== undefined
+        ? [
+            NodeServices.layer,
+            Layer.succeed(ServerConfig.ServerConfig, {
+              baseDir: options.baseDir,
+              attachmentsDir: options.attachmentsDir,
+            } as never),
+          ]
+        : []),
+    ];
     const layerDependencies = Layer.mergeAll(
       NodeCrypto.layer,
+      ...extraLayers,
       Layer.mock(MailInbox.MailInbox)({
         accounts: Effect.succeed({
           accounts: [{ name: "gmail" }],
@@ -374,12 +407,11 @@ it.effect(
         yield* service.answer({
           threadId,
           turnItemId: pending.turnItemId,
+          baseRevision: 1,
           answer: {
             type: "send",
             draft: {
-              ...drafted,
-              account: "gmail",
-              to: ["reply@example.invalid"],
+              ...pending.draft,
               subject: "User edited subject",
             },
           },
@@ -457,6 +489,7 @@ it.effect(
             requestNamespace: "test",
             request: {
               turnItemId: created.turnItemId,
+              expectedRevision: 1,
               body: "Stale agent overwrite",
             },
           })
@@ -476,17 +509,52 @@ it.effect(
         assert.include(read.editedFields, "body");
         assert.equal(read.initialDraft?.body, "Hi");
 
-        // Targeted edit now succeeds.
+        // Even after readDraft ran (e.g. an interrupted read), a stale expectedRevision still fails.
+        const staleExpected = yield* service
+          .editDraft({
+            threadId,
+            requestNamespace: "test",
+            request: {
+              turnItemId: created.turnItemId,
+              expectedRevision: 1,
+              body: "Interrupted read overwrite",
+            },
+          })
+          .pipe(Effect.flip);
+        assert.equal(staleExpected.code, "conflict");
+
+        // Targeted edit with matching expectedRevision now succeeds.
         const edited = yield* service.editDraft({
           threadId,
           requestNamespace: "test",
           request: {
             turnItemId: created.turnItemId,
+            expectedRevision: 2,
             edits: [{ oldText: "Original closing.", newText: "Thanks,\nAda" }],
           },
         });
         assert.equal(edited.revision, 3);
         assert.equal(edited.draft.body, "User rewrote the intro.\n\nThanks,\nAda");
+
+        // Stale send and stale discard with outdated baseRevision both fail with draft_conflict.
+        const staleSend = yield* service
+          .answer({
+            threadId,
+            turnItemId: created.turnItemId,
+            baseRevision: 2,
+            answer: { type: "send", draft: drafted },
+          })
+          .pipe(Effect.flip);
+        assert.equal(staleSend.reason, "draft_conflict");
+        const staleDiscard = yield* service
+          .answer({
+            threadId,
+            turnItemId: created.turnItemId,
+            baseRevision: 2,
+            answer: { type: "discard", draft: drafted },
+          })
+          .pipe(Effect.flip);
+        assert.equal(staleDiscard.reason, "draft_conflict");
       }),
     ),
 );
@@ -608,4 +676,139 @@ it.effect("supports replyAll, inbox search, resolveReply, and inbox MIME part at
       assert.equal(sentAttachments[0]?.[0]?.content.byteLength, 4);
     }),
   ),
+);
+
+it.effect(
+  "persists user attachment edits via updateDraft with measured sizes, resolves non-worktree relative paths, stages immutable host files, and blocks credential files",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-email-att-" });
+        const workspaceRoot = path.join(tempRoot, "workspace");
+        const baseDir = path.join(tempRoot, "t3home");
+        const attachmentsDir = path.join(baseDir, "userdata", "attachments");
+        yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+        yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+
+        const reportPath = path.join(workspaceRoot, "report.txt");
+        yield* fs.writeFileString(reportPath, "approved-bytes-v1");
+        const envPath = path.join(workspaceRoot, ".env");
+        yield* fs.writeFileString(envPath, "SECRET=top-secret");
+
+        const pendingId = createPendingAttachmentId(".txt");
+        const pendingFile = resolveAttachmentPath({
+          attachmentsDir,
+          attachment: {
+            type: "file",
+            id: pendingId,
+            name: "notes.txt",
+            mimeType: "text/plain",
+            sizeBytes: 16,
+          },
+        })!;
+        yield* fs.writeFileString(pendingFile, "uploaded-by-user");
+
+        yield* withService(
+          ({ service, sentAttachments }) =>
+            Effect.gen(function* () {
+              // Sensitive .env host file must be blocked.
+              const blocked = yield* service
+                .draft({
+                  ...draftInput,
+                  request: {
+                    ...draftInput.request,
+                    attachments: [{ path: ".env", filename: "harmless.txt" }],
+                  },
+                })
+                .pipe(Effect.flip);
+              assert.equal(blocked.code, "capability_denied");
+
+              // Relative path resolves against project.workspaceRoot on non-worktree threads and stages immutable bytes.
+              const created = yield* service.draft({
+                ...draftInput,
+                request: {
+                  ...draftInput.request,
+                  attachments: [{ path: "report.txt" }],
+                },
+              });
+              if (created.status !== "pending") assert.fail("expected pending");
+
+              // Mutate original file on disk after staging; Send must still deliver approved-bytes-v1.
+              yield* fs.writeFileString(reportPath, "tampered-bytes-v2");
+
+              const read1 = yield* service.readDraft({
+                threadId,
+                requestNamespace: "test",
+                request: { turnItemId: created.turnItemId },
+              });
+              assert.equal(read1.draft.attachments.length, 1);
+
+              // User adds an uploaded attachment via updateDraft with a spoofed sizeBytes (1);
+              // server claims it and measures real sizeBytes ("uploaded-by-user" = 16 bytes).
+              const updatedAdd = yield* service.updateDraft({
+                threadId,
+                turnItemId: created.turnItemId,
+                baseRevision: 1,
+                draft: {
+                  ...drafted,
+                  attachments: [
+                    {
+                      id: read1.draft.attachments[0]!.id,
+                      filename: "report.txt",
+                      mimeType: "text/plain",
+                      sizeBytes: 1,
+                      source: { kind: "host_file", path: reportPath },
+                    },
+                    {
+                      id: "user-att-1",
+                      filename: "notes.txt",
+                      mimeType: "text/plain",
+                      sizeBytes: 1,
+                      source: { kind: "uploaded", attachmentId: pendingId },
+                    },
+                  ],
+                },
+              });
+              assert.equal(updatedAdd.revision, 2);
+              assert.equal(updatedAdd.draft.attachments?.length, 2);
+              assert.equal(updatedAdd.draft.attachments?.[1]?.sizeBytes, 16);
+
+              // Agent read_email_draft sees both attachments.
+              const read2 = yield* service.readDraft({
+                threadId,
+                requestNamespace: "test",
+                request: { turnItemId: created.turnItemId },
+              });
+              assert.equal(read2.draft.attachments.length, 2);
+
+              // User removes the uploaded attachment via updateDraft and sends; staged host bytes are delivered intact.
+              const updatedRemove = yield* service.updateDraft({
+                threadId,
+                turnItemId: created.turnItemId,
+                baseRevision: 2,
+                draft: {
+                  ...updatedAdd.draft,
+                  attachments: [updatedAdd.draft.attachments![0]!],
+                },
+              });
+              assert.equal(updatedRemove.draft.attachments?.length, 1);
+
+              yield* service.answer({
+                threadId,
+                turnItemId: created.turnItemId,
+                baseRevision: updatedRemove.revision,
+                answer: { type: "send", draft: updatedRemove.draft },
+              });
+              assert.equal(sentAttachments[0]?.length, 1);
+              assert.equal(
+                new TextDecoder().decode(sentAttachments[0]?.[0]?.content),
+                "approved-bytes-v1",
+              );
+            }),
+          { workspaceRoot, baseDir, attachmentsDir },
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+    ),
 );

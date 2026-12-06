@@ -1,17 +1,18 @@
 import {
+  emailDraftController,
   flushPendingEmailDraftEdits,
   type EmailRequestItem,
 } from "@t3tools/client-runtime/email-request";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
 import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, MailIcon } from "lucide-react";
-import { memo, useState } from "react";
+import { memo, useEffect, useState } from "react";
 
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { ComposerBanner } from "./ComposerBanner";
-import { EmailDraftComposer } from "./EmailRequestCard";
+import { EmailDraftComposer, useWebEmailDraftSyncTransport } from "./EmailRequestCard";
 
 export const ComposerEmailDraftPanel = memo(function ComposerEmailDraftPanel(props: {
   readonly environmentId: EnvironmentId;
@@ -21,6 +22,16 @@ export const ComposerEmailDraftPanel = memo(function ComposerEmailDraftPanel(pro
   const { pendingEmailRequests } = props;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
+  const transport = useWebEmailDraftSyncTransport(props.environmentId);
+
+  // Reconcile every pending draft in this thread (including collapsed or off-page drafts)
+  // so agent updates while hidden are never dropped or hidden on expand/page switch.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reconciles external server revisions into the module-level headless draft controller
+  useEffect(() => {
+    for (const item of pendingEmailRequests) {
+      emailDraftController.reconcile(props.environmentId, item, transport);
+    }
+  }, [props.environmentId, pendingEmailRequests, transport]);
 
   if (pendingEmailRequests.length === 0) return null;
 
@@ -43,7 +54,15 @@ export const ComposerEmailDraftPanel = memo(function ComposerEmailDraftPanel(pro
 
   return (
     <div data-email-draft-panel="true">
-      <Collapsible open={!collapsed} onOpenChange={(open) => setCollapsed(!open)}>
+      <Collapsible
+        open={!collapsed}
+        onOpenChange={(open) => {
+          if (!open) {
+            void flushPendingEmailDraftEdits(props.environmentId, activeItem.threadId);
+          }
+          setCollapsed(!open);
+        }}
+      >
         <ComposerBanner.Row className="px-2 py-1">
           <ComposerBanner.Icon>
             <MailIcon className="size-3.5" aria-hidden />

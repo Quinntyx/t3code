@@ -2,17 +2,17 @@ import { useAtomValue } from "@effect/atom-react";
 import { pipe } from "effect/Function";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
+  applyResolvedEmailReply,
   EMAIL_REQUEST_NO_PERMISSION_NOTE,
   EMAIL_REQUEST_PRIVACY_NOTE,
-  emailComposerEdits,
-  emailComposerFields,
-  emailDraftFromFields,
-  emailDraftsEqual,
+  emailDraftController,
   emailRequestAnswerInput,
   emailRequestDisplay,
   emailRequestFailureMessage,
-  registerEmailDraftFlusher,
+  MAX_EMAIL_ATTACHMENT_BYTES,
+  MAX_EMAIL_ATTACHMENTS,
   type EmailComposerFields,
+  type EmailDraftSyncTransport,
   type EmailRequestItem,
 } from "@t3tools/client-runtime/email-request";
 import {
@@ -23,11 +23,10 @@ import type {
   EmailMessageSummary,
   EnvironmentId,
   OrchestrationV2EmailAttachment,
-  OrchestrationV2EmailDraft,
   OrchestrationV2ProjectedTurnItem,
   ServerProviderSkill,
 } from "@t3tools/contracts";
-import { T, useGT } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import {
   CheckIcon,
   CornerUpLeftIcon,
@@ -45,6 +44,7 @@ import {
   useId,
   useRef,
   useState,
+  useSyncExternalStore,
   type ChangeEvent,
   type ClipboardEvent,
   type DragEvent,
@@ -75,8 +75,6 @@ import { WorkLogRow } from "./WorkLog";
 
 const EMPTY_SKILLS: ReadonlyArray<ServerProviderSkill> = [];
 const EMPTY_CONTEXT_RECORDS: ComposerDraftContextRecords = EMPTY_COMPOSER_CONTEXT_RECORDS;
-const DRAFT_SYNC_DEBOUNCE_MS = 400;
-const MAX_EMAIL_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
 interface UploadingAttachment {
   readonly tempId: string;
@@ -84,13 +82,46 @@ interface UploadingAttachment {
   readonly sizeBytes: number;
 }
 
+export function useWebEmailDraftSyncTransport(
+  environmentId: EnvironmentId,
+): EmailDraftSyncTransport {
+  const m = useMessages();
+  const updateDraftRpc = useAtomCommand(serverEnvironment.updateEmailDraft, {
+    label: "update email draft",
+  });
+  const updateDraftEvent = useEffectEvent(
+    async (input: Parameters<EmailDraftSyncTransport["updateDraft"]>[0]) => {
+      const result = await updateDraftRpc({ environmentId, input });
+      if (result._tag === "Success") {
+        return { ok: true as const, result: result.value };
+      }
+      if (isAtomCommandInterrupted(result)) {
+        return { ok: false as const, conflict: false };
+      }
+      const failure = squashAtomCommandFailure(result);
+      const isConflict =
+        typeof failure === "object" &&
+        failure !== null &&
+        "reason" in failure &&
+        failure.reason === "draft_conflict";
+      return {
+        ok: false as const,
+        conflict: isConflict,
+        error: isConflict ? undefined : emailRequestFailureMessage(failure, m),
+      };
+    },
+  );
+  return { updateDraft: (input) => updateDraftEvent(input) };
+}
+
 export function EmailRequestCard(props: {
   readonly environmentId: EnvironmentId;
   readonly item: EmailRequestItem;
   readonly visibility: OrchestrationV2ProjectedTurnItem["visibility"];
 }) {
+  const m = useMessages();
   const { item } = props;
-  const display = emailRequestDisplay(item, props.visibility);
+  const display = emailRequestDisplay(item, props.visibility, m);
   if (display.kind === "answered" || display.kind === "pending-elsewhere") {
     const Icon =
       display.kind === "pending-elsewhere"
@@ -334,6 +365,7 @@ export function EmailDraftComposer(props: {
   readonly standalone?: boolean;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const { item } = props;
   const ids = {
     to: useId(),
@@ -345,27 +377,32 @@ export function EmailDraftComposer(props: {
   const answer = useAtomCommand(serverEnvironment.answerEmailRequest, {
     label: "answer email request",
   });
-  const updateDraftRpc = useAtomCommand(serverEnvironment.updateEmailDraft, {
-    label: "update email draft",
-  });
   const resolveReplyRpc = useAtomCommand(serverEnvironment.resolveEmailReply, {
     label: "resolve email reply",
   });
   const createUploadUrl = useAtomCommand(attachmentEnvironment.createUploadUrl, {
     label: "create email attachment upload url",
   });
+  const transport = useWebEmailDraftSyncTransport(props.environmentId);
 
-  const [draftState, setDraftState] = useState(() => {
-    const initial = emailComposerEdits.getState(item);
-    return {
-      fields: initial.fields,
-      baseRevision: initial.baseRevision,
-      dirty: initial.dirty,
-      seenServerRevision: item.draftRevision ?? 1,
-      agentConflictRevision: null as number | null,
-    };
-  });
-  const [bodyCursor, setBodyCursor] = useState(() => emailComposerEdits.get(item).body.length);
+  // Reconcile standalone cards (outside ComposerEmailDraftPanel) and register transport.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reconciles incoming server revisions into the headless draft controller
+  useEffect(() => {
+    emailDraftController.reconcile(props.environmentId, item, transport);
+  }, [props.environmentId, item, transport]);
+
+  const snapshot = useSyncExternalStore(
+    (listener) => emailDraftController.subscribe(props.environmentId, item, listener),
+    () => emailDraftController.getSnapshot(props.environmentId, item),
+  );
+  const { fields, agentConflictRevision, externalBodyVersion } = snapshot;
+
+  const [bodyCursor, setBodyCursor] = useState(() => fields.body.length);
+  const [seenExternalBodyVersion, setSeenExternalBodyVersion] = useState(externalBodyVersion);
+  if (externalBodyVersion !== seenExternalBodyVersion) {
+    setSeenExternalBodyVersion(externalBodyVersion);
+    setBodyCursor(fields.body.length);
+  }
   const [showCcManual, setShowCcManual] = useState(false);
   const [showBccManual, setShowBccManual] = useState(false);
   const [uploading, setUploading] = useState<ReadonlyArray<UploadingAttachment>>([]);
@@ -373,38 +410,10 @@ export function EmailDraftComposer(props: {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const serverRevision = item.draftRevision ?? 1;
-  if (serverRevision > draftState.seenServerRevision) {
-    if (!draftState.dirty) {
-      const next = emailComposerFields(item.draft);
-      setDraftState({
-        fields: next,
-        baseRevision: serverRevision,
-        dirty: false,
-        seenServerRevision: serverRevision,
-        agentConflictRevision: null,
-      });
-      setBodyCursor(next.body.length);
-    } else {
-      setDraftState({
-        ...draftState,
-        seenServerRevision: serverRevision,
-        agentConflictRevision:
-          item.lastEditedBy === "agent" ? serverRevision : draftState.agentConflictRevision,
-      });
-    }
-  }
-
-  const { fields, agentConflictRevision } = draftState;
   const showCc = showCcManual || fields.cc.trim().length > 0;
   const showBcc = showBccManual || fields.bcc.trim().length > 0;
+  const visibleError = error ?? snapshot.syncError;
 
-  const fieldsRef = useRef(fields);
-  const lastSyncedDraftRef = useRef<OrchestrationV2EmailDraft>(item.draft);
-  const baseRevisionRef = useRef<number>(draftState.baseRevision);
-  const dirtyRef = useRef<boolean>(draftState.dirty);
-  const syncTimerRef = useRef<number | null>(null);
-  const syncInFlightRef = useRef<Promise<void> | null>(null);
   const inFlight = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const bodyEditorRef = useRef<ComposerPromptEditorHandle>(null);
@@ -413,166 +422,38 @@ export function EmailDraftComposer(props: {
     serverEnvironment.answerEmailRequest.permissionAtom(props.environmentId),
   );
   const locked = submitting || !canAnswer;
+  const hasConflict = agentConflictRevision !== null;
   const hasUploading = uploading.length > 0;
-  const canSend = !hasUploading && emailRequestAnswerInput(item, { type: "send", fields }) !== null;
+  const canSend =
+    !hasUploading &&
+    !hasConflict &&
+    emailRequestAnswerInput(item, { type: "send", fields }) !== null;
 
-  const syncNow = useEffectEvent(async () => {
-    if (syncTimerRef.current !== null) {
-      window.clearTimeout(syncTimerRef.current);
-      syncTimerRef.current = null;
-    }
-    if (syncInFlightRef.current !== null) {
-      await syncInFlightRef.current;
-    }
-    if (!canAnswer || inFlight.current) return;
-    const currentFields = fieldsRef.current;
-    const draft = emailDraftFromFields(currentFields);
-    if (emailDraftsEqual(draft, lastSyncedDraftRef.current)) {
-      dirtyRef.current = false;
-      emailComposerEdits.markSynced(item, currentFields, baseRevisionRef.current);
-      setDraftState((prev) => (prev.dirty ? { ...prev, dirty: false } : prev));
-      return;
-    }
-    const run = (async () => {
-      const result = await updateDraftRpc({
-        environmentId: props.environmentId,
-        input: {
-          threadId: item.threadId,
-          turnItemId: item.id,
-          draft,
-          baseRevision: baseRevisionRef.current,
-        },
-      });
-      if (result._tag === "Success") {
-        lastSyncedDraftRef.current = result.value.draft;
-        baseRevisionRef.current = result.value.revision;
-        const latestDraft = emailDraftFromFields(fieldsRef.current);
-        const stillSame = emailDraftsEqual(latestDraft, draft);
-        if (stillSame) {
-          dirtyRef.current = false;
-          const syncedFields = emailComposerFields(result.value.draft);
-          const attachmentsChanged =
-            JSON.stringify(syncedFields.attachments) !==
-            JSON.stringify(fieldsRef.current.attachments);
-          const nextFields = attachmentsChanged
-            ? { ...fieldsRef.current, attachments: syncedFields.attachments }
-            : fieldsRef.current;
-          fieldsRef.current = nextFields;
-          emailComposerEdits.markSynced(item, nextFields, result.value.revision);
-          setDraftState((prev) => ({
-            ...prev,
-            fields: nextFields,
-            baseRevision: result.value.revision,
-            seenServerRevision: Math.max(prev.seenServerRevision, result.value.revision),
-            dirty: false,
-            agentConflictRevision: null,
-          }));
-        } else {
-          setDraftState((prev) => ({
-            ...prev,
-            baseRevision: result.value.revision,
-            seenServerRevision: Math.max(prev.seenServerRevision, result.value.revision),
-          }));
-        }
-        return;
-      }
-      if (isAtomCommandInterrupted(result)) return;
-      const failure = squashAtomCommandFailure(result);
-      if (
-        typeof failure === "object" &&
-        failure !== null &&
-        "reason" in failure &&
-        failure.reason === "draft_conflict"
-      ) {
-        setDraftState((prev) => ({
-          ...prev,
-          agentConflictRevision: item.draftRevision ?? baseRevisionRef.current + 1,
-        }));
-      }
-    })();
-    syncInFlightRef.current = run;
-    await run.finally(() => {
-      if (syncInFlightRef.current === run) syncInFlightRef.current = null;
-    });
-  });
-
-  const scheduleSync = () => {
-    if (syncTimerRef.current !== null) window.clearTimeout(syncTimerRef.current);
-    syncTimerRef.current = window.setTimeout(() => {
-      syncTimerRef.current = null;
-      void syncNow();
-    }, DRAFT_SYNC_DEBOUNCE_MS);
+  const syncNow = () => {
+    if (!canAnswer || inFlight.current) return Promise.resolve(true);
+    return emailDraftController.flushDraft(props.environmentId, item.threadId, item.id);
   };
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers flusher for regular chat sends and clears debounce timer on unmount
-  useEffect(() => {
-    const unregister = registerEmailDraftFlusher(props.environmentId, item.threadId, item.id, () =>
-      syncNow(),
-    );
-    return () => {
-      unregister();
-      if (syncTimerRef.current !== null) {
-        window.clearTimeout(syncTimerRef.current);
-        syncTimerRef.current = null;
-      }
-    };
-  }, [props.environmentId, item.threadId, item.id]);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps imperative sync refs aligned with committed render-phase state reconciliation
-  useEffect(() => {
-    fieldsRef.current = draftState.fields;
-    baseRevisionRef.current = draftState.baseRevision;
-    dirtyRef.current = draftState.dirty;
-    if (!draftState.dirty) {
-      lastSyncedDraftRef.current = emailDraftFromFields(draftState.fields);
-      emailComposerEdits.markSynced(item, draftState.fields, draftState.baseRevision);
-    }
-  }, [draftState.fields, draftState.baseRevision, draftState.dirty, item]);
-
   const applyLocalChange = (next: EmailComposerFields, immediateSync = false) => {
-    fieldsRef.current = next;
-    dirtyRef.current = true;
-    emailComposerEdits.set(item, next, { baseRevision: baseRevisionRef.current, dirty: true });
-    setDraftState((prev) => ({ ...prev, fields: next, dirty: true }));
-    if (immediateSync) {
-      void syncNow();
-    } else {
-      scheduleSync();
-    }
+    emailDraftController.edit(props.environmentId, item, next, {
+      immediateSync,
+      transport,
+    });
   };
 
   const updateField =
     <K extends keyof EmailComposerFields>(field: K) =>
     (value: EmailComposerFields[K]) => {
-      applyLocalChange({ ...fieldsRef.current, [field]: value });
+      const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
+      applyLocalChange({ ...latest, [field]: value });
     };
 
   const applyAgentVersion = () => {
-    const next = emailComposerFields(item.draft);
-    fieldsRef.current = next;
-    lastSyncedDraftRef.current = item.draft;
-    baseRevisionRef.current = serverRevision;
-    dirtyRef.current = false;
-    emailComposerEdits.markSynced(item, next, serverRevision);
-    setDraftState({
-      fields: next,
-      baseRevision: serverRevision,
-      dirty: false,
-      seenServerRevision: serverRevision,
-      agentConflictRevision: null,
-    });
-    setBodyCursor(next.body.length);
+    emailDraftController.acceptAgentVersion(props.environmentId, item);
   };
 
   const keepMyEditsOverAgent = () => {
-    baseRevisionRef.current = serverRevision;
-    setDraftState((prev) => ({
-      ...prev,
-      baseRevision: serverRevision,
-      seenServerRevision: Math.max(prev.seenServerRevision, serverRevision),
-      agentConflictRevision: null,
-    }));
-    void syncNow();
+    void emailDraftController.keepUserVersion(props.environmentId, item, transport);
   };
 
   const uploadSingleFile = async (file: File) => {
@@ -593,10 +474,16 @@ export function EmailDraftComposer(props: {
     });
     if (uploadMeta._tag !== "Success") {
       if (!isAtomCommandInterrupted(uploadMeta)) {
-        setError(
-          emailRequestFailureMessage(squashAtomCommandFailure(uploadMeta)) ||
-            gt("Could not upload “{name}”.", { name: file.name }),
-        );
+        const failure = squashAtomCommandFailure(uploadMeta);
+        const detail =
+          typeof failure === "object" &&
+          failure !== null &&
+          "message" in failure &&
+          typeof failure.message === "string" &&
+          failure.message.trim().length > 0
+            ? failure.message
+            : gt("Could not upload “{name}”.", { name: file.name });
+        setError(detail);
       }
       return;
     }
@@ -621,10 +508,11 @@ export function EmailDraftComposer(props: {
       sizeBytes: file.size,
       source: { kind: "uploaded", attachmentId: uploadMeta.value.attachmentId },
     };
+    const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
     applyLocalChange(
       {
-        ...fieldsRef.current,
-        attachments: [...fieldsRef.current.attachments, nextAttachment],
+        ...latest,
+        attachments: [...latest.attachments, nextAttachment],
       },
       true,
     );
@@ -633,11 +521,30 @@ export function EmailDraftComposer(props: {
   const uploadFiles = async (fileList: ReadonlyArray<File>) => {
     if (locked || fileList.length === 0) return;
     setError(null);
+    let projectedCount = emailDraftController.getSnapshot(props.environmentId, item).fields
+      .attachments.length;
+    let projectedBytes = emailDraftController
+      .getSnapshot(props.environmentId, item)
+      .fields.attachments.reduce((sum, att) => sum + att.sizeBytes, 0);
     for (const file of fileList) {
+      if (file.size < 1) {
+        setError(gt("“{name}” is empty and cannot be attached.", { name: file.name }));
+        continue;
+      }
       if (file.size > MAX_EMAIL_ATTACHMENT_BYTES) {
         setError(gt("“{name}” exceeds the 25 MB attachment limit.", { name: file.name }));
         continue;
       }
+      if (projectedCount + 1 > MAX_EMAIL_ATTACHMENTS) {
+        setError(gt("At most {count} attachments are allowed.", { count: MAX_EMAIL_ATTACHMENTS }));
+        break;
+      }
+      if (projectedBytes + file.size > MAX_EMAIL_ATTACHMENT_BYTES) {
+        setError(gt("Total attachment size exceeds 25 MB."));
+        continue;
+      }
+      projectedCount += 1;
+      projectedBytes += file.size;
       const tempId = randomUUID();
       setUploading((current) => [
         ...current,
@@ -686,44 +593,19 @@ export function EmailDraftComposer(props: {
     });
     if (result._tag !== "Success") {
       if (!isAtomCommandInterrupted(result)) {
-        pipe(squashAtomCommandFailure(result), emailRequestFailureMessage, setError);
+        pipe(squashAtomCommandFailure(result), (f) => emailRequestFailureMessage(f, m), setError);
       }
       return;
     }
-    const resolved = result.value;
-    const current = fieldsRef.current;
-    const nextAccount =
-      resolved.suggestedAccount &&
-      item.accounts.some((candidate) => candidate.name === resolved.suggestedAccount)
-        ? resolved.suggestedAccount
-        : current.account;
-    const nextTo = resolved.suggestedTo.length > 0 ? resolved.suggestedTo.join(", ") : current.to;
-    const nextCc =
-      replyAll && resolved.suggestedCc.length > 0 ? resolved.suggestedCc.join(", ") : current.cc;
-    const nextSubject =
-      !current.subject.trim() || /^re:/i.test(current.subject.trim())
-        ? resolved.suggestedSubject || current.subject
-        : current.subject;
-    applyLocalChange(
-      {
-        ...current,
-        account: nextAccount,
-        to: nextTo,
-        cc: nextCc,
-        subject: nextSubject,
-        replyTo: resolved.replyTo,
-        inReplyTo: resolved.inReplyTo,
-        references: resolved.references,
-      },
-      true,
-    );
+    const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
+    applyLocalChange(applyResolvedEmailReply(latest, item.accounts, result.value, replyAll), true);
   };
 
   const clearReply = () => {
-    const current = fieldsRef.current;
+    const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
     applyLocalChange(
       {
-        ...current,
+        ...latest,
         replyTo: undefined,
         inReplyTo: undefined,
         references: undefined,
@@ -733,47 +615,64 @@ export function EmailDraftComposer(props: {
   };
 
   const removeAttachment = (attachmentId: string) => {
+    const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
     applyLocalChange(
       {
-        ...fieldsRef.current,
-        attachments: fieldsRef.current.attachments.filter((att) => att.id !== attachmentId),
+        ...latest,
+        attachments: latest.attachments.filter((att) => att.id !== attachmentId),
       },
       true,
     );
   };
 
-  const send = async (
-    reply:
-      | { readonly type: "send"; readonly fields: EmailComposerFields }
-      | { readonly type: "discard"; readonly fields: EmailComposerFields },
-  ) => {
-    if (hasUploading && reply.type === "send") return;
-    if (syncTimerRef.current !== null) {
-      window.clearTimeout(syncTimerRef.current);
-      syncTimerRef.current = null;
+  const send = async (type: "send" | "discard") => {
+    if (inFlight.current || (hasUploading && type === "send")) return;
+    const preSnap = emailDraftController.getSnapshot(props.environmentId, item);
+    if (preSnap.agentConflictRevision !== null) {
+      setError(gt("Review the agent's update before sending or discarding."));
+      return;
     }
-    if (syncInFlightRef.current !== null) {
-      await syncInFlightRef.current;
+    if (
+      type === "send" &&
+      emailRequestAnswerInput(item, { type: "send", fields: preSnap.fields }) === null
+    ) {
+      return;
     }
-    const input = emailRequestAnswerInput(item, { type: reply.type, fields: fieldsRef.current });
-    if (input === null || inFlight.current) return;
     inFlight.current = true;
     setSubmitting(true);
     setError(null);
-    const result = await answer({ environmentId: props.environmentId, input }).finally(() => {
+    const runAnswer = async () => {
+      await emailDraftController.flushDraft(props.environmentId, item.threadId, item.id);
+      const latestSnap = emailDraftController.getSnapshot(props.environmentId, item);
+      if (latestSnap.agentConflictRevision !== null) {
+        setError(gt("The agent updated this draft. Review their changes first."));
+        return;
+      }
+      const input = emailRequestAnswerInput(item, {
+        type,
+        fields: latestSnap.fields,
+        baseRevision: latestSnap.baseRevision,
+      });
+      if (input === null) return;
+      const result = await answer({ environmentId: props.environmentId, input });
+      if (result._tag === "Success") {
+        emailDraftController.clear(props.environmentId, item.threadId, item.id);
+        return;
+      }
+      if (isAtomCommandInterrupted(result)) return;
+      pipe(squashAtomCommandFailure(result), (f) => emailRequestFailureMessage(f, m), setError);
+    };
+    await runAnswer().finally(() => {
       inFlight.current = false;
       setSubmitting(false);
     });
-    if (result._tag === "Success") return emailComposerEdits.clear(item);
-    if (isAtomCommandInterrupted(result)) return;
-    pipe(squashAtomCommandFailure(result), emailRequestFailureMessage, setError);
   };
 
   const handleContainerKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !locked) {
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !locked && !hasConflict) {
       event.preventDefault();
       event.stopPropagation();
-      void send({ type: "send", fields: fieldsRef.current });
+      void send("send");
     }
   };
 
@@ -902,8 +801,10 @@ export function EmailDraftComposer(props: {
               value={fields.account}
               disabled={locked}
               onValueChange={(next) => {
-                if (next !== null)
-                  applyLocalChange({ ...fieldsRef.current, account: next as string }, true);
+                if (next !== null) {
+                  const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
+                  applyLocalChange({ ...latest, account: next as string }, true);
+                }
               }}
             >
               <SelectTrigger
@@ -1018,8 +919,8 @@ export function EmailDraftComposer(props: {
               }
             }}
             onCommandKeyDown={(key, event) => {
-              if (key === "Enter" && (event.metaKey || event.ctrlKey) && !locked) {
-                void send({ type: "send", fields: fieldsRef.current });
+              if (key === "Enter" && (event.metaKey || event.ctrlKey) && !locked && !hasConflict) {
+                void send("send");
                 return true;
               }
               return false;
@@ -1036,6 +937,11 @@ export function EmailDraftComposer(props: {
               >
                 <PaperclipIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden />
                 <span className="truncate">{att.filename}</span>
+                {att.source.kind === "host_file" ? (
+                  <span className="max-w-44 truncate text-2xs text-muted-foreground">
+                    ({att.source.path})
+                  </span>
+                ) : null}
                 <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
                   {formatBytes(att.sizeBytes)}
                 </span>
@@ -1066,13 +972,13 @@ export function EmailDraftComposer(props: {
           </div>
         ) : null}
       </div>
-      {error !== null ? (
+      {visibleError !== null ? (
         <p
           id={ids.error}
           role="alert"
           className="border-t border-border/60 px-3 py-2 text-xs text-destructive"
         >
-          {error}
+          {visibleError}
         </p>
       ) : null}
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-t border-border/60 px-3 py-2">
@@ -1096,7 +1002,7 @@ export function EmailDraftComposer(props: {
             onPick={handlePickReply}
           />
           <p className="hidden min-w-0 truncate pl-1 text-xs text-muted-foreground sm:block">
-            {canAnswer ? EMAIL_REQUEST_PRIVACY_NOTE : EMAIL_REQUEST_NO_PERMISSION_NOTE}
+            {canAnswer ? m(EMAIL_REQUEST_PRIVACY_NOTE) : m(EMAIL_REQUEST_NO_PERMISSION_NOTE)}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
@@ -1104,8 +1010,8 @@ export function EmailDraftComposer(props: {
             type="button"
             size="xs"
             variant="ghost-muted"
-            disabled={locked}
-            onClick={() => void send({ type: "discard", fields: fieldsRef.current })}
+            disabled={locked || hasConflict}
+            onClick={() => void send("discard")}
           >
             <T>Discard</T>
           </Button>
@@ -1114,8 +1020,8 @@ export function EmailDraftComposer(props: {
             size="sm"
             aria-keyshortcuts="Meta+Enter Control+Enter"
             disabled={locked || !canSend}
-            aria-describedby={error !== null ? ids.error : undefined}
-            onClick={() => void send({ type: "send", fields: fieldsRef.current })}
+            aria-describedby={visibleError !== null ? ids.error : undefined}
+            onClick={() => void send("send")}
           >
             <SendIcon aria-hidden />
             {submitting ? gt("Sending…") : gt("Send")}

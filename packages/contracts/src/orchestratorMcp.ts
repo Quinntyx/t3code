@@ -1102,8 +1102,9 @@ export const OrchestratorMcpEditEmailDraftInput = Schema.Struct({
   turnItemId: Schema.optional(TurnItemId).annotate({
     description: "Target pending email draft ID. Omit only when one pending draft is open.",
   }),
-  expectedRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))).annotate({
-    description: "Optional optimistic-lock revision from compose_email or read_email_draft.",
+  expectedRevision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).annotate({
+    description:
+      "Required optimistic-lock revision from compose_email, read_email_draft, or the previous edit_email_draft.",
   }),
   from: Schema.optional(TrimmedNonEmptyString),
   to: Schema.optional(OrchestratorMcpEmailAddresses),

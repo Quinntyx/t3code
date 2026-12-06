@@ -1,5 +1,5 @@
 import { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
-import type { EmailRequestItem } from "@t3tools/client-runtime/email-request";
+import { emailDraftController, type EmailRequestItem } from "@t3tools/client-runtime/email-request";
 import * as DateTime from "effect/DateTime";
 import { Atom } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -166,6 +166,7 @@ function makeEmailItem(
 }
 
 function setup() {
+  emailDraftController.resetAllForTest();
   mockState.canAnswer = true;
   mockState.answerCalls = [];
   mockState.updateDraftCalls = [];
@@ -203,6 +204,7 @@ describe("ComposerEmailDraftPanel", () => {
     expect(mockState.answerCalls).toHaveLength(1);
     expect(mockState.answerCalls[0]).toMatchObject({
       turnItemId: first.id,
+      baseRevision: 2,
       answer: {
         type: "discard",
         draft: { subject: "Edited before discard" },
@@ -233,5 +235,17 @@ describe("ComposerEmailDraftPanel", () => {
     await expect.element(screen.getByLabelText("Subject")).toHaveValue("Re: Q4 Plan");
     await expect.element(screen.getByLabelText("Cc")).toHaveValue("Bob <bob@example.com>");
     await expect.element(screen.getByText("Ada <ada@example.com> · Q4 Plan")).toBeVisible();
+
+    // Switching from Reply All to single-sender Reply clears previous CC recipients (hiding the Cc row).
+    await userEvent.click(screen.getByRole("button", { name: "Reply to…" }));
+    await expect.element(page.getByText("Q4 Plan")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Reply", exact: true }));
+    await vi.waitFor(() => {
+      const lastUpdate = mockState.updateDraftCalls.at(-1) as
+        | { draft: EmailRequestItem["draft"] }
+        | undefined;
+      expect(lastUpdate?.draft.cc).toEqual([]);
+    });
+    expect(screen.getByLabelText("Cc").query()).toBeNull();
   });
 });

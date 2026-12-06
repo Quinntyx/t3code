@@ -841,7 +841,11 @@ export function ComposerPromptEditorTiptap(props: ComposerPromptEditorProps) {
       initialExpandedCursor={
         selection?.value === props.value && selection.cursor === props.cursor
           ? selection.expandedCursor
-          : expandCollapsedComposerCursor(props.value, props.cursor, props.literalText)
+          : expandCollapsedComposerCursor(
+              props.value,
+              props.cursor,
+              props.literalText || props.inlineTokens === false,
+            )
       }
       onChange={onChange}
     />
@@ -1132,7 +1136,7 @@ function ComposerPromptEditorTiptapInner(
     };
     const inCodeBlock = updated.state.selection.$from.parent.type.spec.code === true;
     const suppressTrigger =
-      literalText ||
+      !parseInlineTokens ||
       inCodeBlock ||
       [updated.state.selection.$from.nodeBefore, updated.state.selection.$from.nodeAfter].some(
         (node) => node?.isInline && node.isAtom && !node.isText && node.type.name !== "hardBreak",
@@ -1454,7 +1458,8 @@ function ComposerPromptEditorTiptapInner(
           const map = serializeEditorDoc(view.state.doc);
           const startMd = flatToMarkdown(map, pmToFlat(map, from));
           const endMd = flatToMarkdown(map, pmToFlat(map, to));
-          if (selectionTouchesMentionBoundary(map.value, startMd, endMd)) return false;
+          if (parseInlineTokens && selectionTouchesMentionBoundary(map.value, startMd, endMd))
+            return false;
           const markTr = surroundSelectionWithMark(view.state, from, to, text);
           if (markTr) {
             view.dispatch(markTr);
@@ -1470,7 +1475,7 @@ function ComposerPromptEditorTiptapInner(
           if (!clipboardData) return false;
           if (
             clipboardData.files.length > 0 &&
-            (literalText || !readPastedComposerContext(clipboardData)?.records.length)
+            (!parseInlineTokens || !readPastedComposerContext(clipboardData)?.records.length)
           )
             return false;
           const pastedText = readPastedPlainText(clipboardData);
@@ -1642,9 +1647,9 @@ function ComposerPromptEditorTiptapInner(
     const expandedCursor = Math.max(0, Math.min(map.value.length, flatToMarkdown(map, fromFlat)));
     const next: typeof snapshot = {
       value: map.value,
-      cursor: collapseExpandedComposerCursor(map.value, expandedCursor, literalText),
+      cursor: collapseExpandedComposerCursor(map.value, expandedCursor, !parseInlineTokens),
       expandedCursor,
-      contextIds: literalText ? [] : [...map.contextIds],
+      contextIds: parseInlineTokens ? [...map.contextIds] : [],
     };
     const toFlat = pmToFlat(map, to);
     selectionRangeRef.current = {
@@ -1840,7 +1845,7 @@ function ComposerPromptEditorTiptapInner(
       snapshotRef.current.value,
       boundedCursor,
       snapshotRef.current.expandedCursor,
-      literalText,
+      !parseInlineTokens,
       snapshotRef.current.contextIds,
       false,
     );
@@ -1857,7 +1862,7 @@ function ComposerPromptEditorTiptapInner(
       focusAt: (cursor) => focusAt(cursor),
       focusAtEnd: () => {
         focusAt(
-          literalText
+          !parseInlineTokens
             ? snapshotRef.current.value.length
             : collapseExpandedComposerCursor(
                 snapshotRef.current.value,
@@ -1926,7 +1931,7 @@ function ComposerPromptEditorTiptapInner(
           : edgeRect.bottom - caretRect.bottom < threshold;
       },
     }),
-    [editor, focusAt, literalText, readSnapshot],
+    [editor, focusAt, parseInlineTokens, readSnapshot],
   );
 
   const handleCopyCut = (event: React.ClipboardEvent, cut: boolean) => {
@@ -1936,7 +1941,7 @@ function ComposerPromptEditorTiptapInner(
     const { from, to } = editor.state.selection;
     if (from === to) return;
     const text = serializeSelection(editor.state.doc, from, to);
-    const contextIds = literalText ? [] : Array.from(new Set(collectInlineContextIds(text)));
+    const contextIds = parseInlineTokens ? Array.from(new Set(collectInlineContextIds(text))) : [];
     const fragment = contextIds.length > 0 ? build?.(contextIds) : null;
     event.preventDefault();
     clipboardData.setData("text/plain", text);

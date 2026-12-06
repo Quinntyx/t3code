@@ -1,5 +1,5 @@
 import { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
-import type { EmailRequestItem } from "@t3tools/client-runtime/email-request";
+import { emailDraftController, type EmailRequestItem } from "@t3tools/client-runtime/email-request";
 import * as DateTime from "effect/DateTime";
 import { Atom } from "effect/reactivity";
 import type { ReactNode } from "react";
@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 const mockState = vi.hoisted(() => ({
   answerCalls: [] as Array<unknown>,
   updateDraftCalls: [] as Array<unknown>,
+  keyboardDismiss: vi.fn(),
   answerAtom: null as unknown,
 }));
 
@@ -17,7 +18,8 @@ type Children = { children?: ReactNode };
 
 vi.mock("react-native", () => ({
   Platform: { OS: "android" },
-  Keyboard: { dismiss: vi.fn() },
+  Keyboard: { dismiss: mockState.keyboardDismiss },
+  KeyboardAvoidingView: ({ children }: Children) => <div>{children}</div>,
   ActivityIndicator: () => null,
   Modal: ({ visible, children }: Children & { visible?: boolean }) =>
     visible ? <div data-modal="true">{children}</div> : null,
@@ -70,8 +72,8 @@ vi.mock("../../lib/attachmentUpload", () => ({
   uploadComposerAttachment: vi.fn(),
 }));
 vi.mock("../../lib/composerImages", () => ({
-  pickComposerFiles: vi.fn(async () => ({ attachments: [] })),
-  pickComposerMedia: vi.fn(async () => ({ attachments: [] })),
+  pickComposerFiles: vi.fn(async () => ({ files: [], error: null })),
+  pickComposerMedia: vi.fn(async () => ({ attachments: [], error: null })),
 }));
 vi.mock("../../state/server", () => ({
   serverEnvironment: {
@@ -156,9 +158,11 @@ function makeEmailItem(
 }
 
 describe("PendingEmailDraftPanel (mobile)", () => {
-  it("paginates pending drafts, reports input focus ownership for Android keyboard stability, and preserves edits on discard", async () => {
+  it("paginates pending drafts, reports input focus ownership for Android keyboard stability, avoids dismissing unfocused keyboard on collapse, and preserves edits + baseRevision on discard", async () => {
+    emailDraftController.resetAllForTest();
     mockState.answerCalls = [];
     mockState.updateDraftCalls = [];
+    mockState.keyboardDismiss.mockReset();
     mockState.answerAtom = Atom.make(true);
 
     const focusChanges: boolean[] = [];
@@ -183,13 +187,30 @@ describe("PendingEmailDraftPanel (mobile)", () => {
         container.querySelector('[data-testid="email-draft-pagination-count"]')?.textContent,
       ).toBe("1/2");
 
-      // Focus subject input -> notifies owned keyboard focus = true (prevents Android keyboard drop).
+      // Collapsing when email panel does NOT own focus must not dismiss another editor's keyboard.
+      const collapseBtn = container.querySelector(
+        'button[aria-label="Collapse email draft"]',
+      ) as HTMLButtonElement;
+      await act(async () => {
+        collapseBtn.click();
+      });
+      expect(mockState.keyboardDismiss).not.toHaveBeenCalled();
+
+      const expandBtn = container.querySelector(
+        'button[aria-label="Expand email draft"]',
+      ) as HTMLButtonElement;
+      await act(async () => {
+        expandBtn.click();
+      });
+
+      // Focus subject input (twice, simulating duplicate Android onFocus) -> notifies owned keyboard focus = true.
       const subjectInput = container.querySelector(
         'input[aria-label="Subject"]',
       ) as HTMLInputElement;
       expect(subjectInput.value).toBe("Mobile First");
       await act(async () => {
         subjectInput.focus();
+        subjectInput.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
       });
       expect(focusChanges.at(-1)).toBe(true);
 
@@ -218,6 +239,7 @@ describe("PendingEmailDraftPanel (mobile)", () => {
       expect(mockState.answerCalls).toHaveLength(1);
       expect(mockState.answerCalls[0]).toMatchObject({
         turnItemId: second.id,
+        baseRevision: 1,
         answer: { type: "discard", draft: { subject: "Mobile Second" } },
       });
     } finally {

@@ -1976,6 +1976,8 @@ export const OrchestrationV2EmailAttachmentSource = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("host_file"),
     path: TrimmedNonEmptyString,
+    /** Immutable thread-scoped attachment copy staged when the agent added the file. */
+    stagedAttachmentId: Schema.optional(TrimmedNonEmptyString),
   }),
   Schema.Struct({
     kind: Schema.Literal("inbox_part"),

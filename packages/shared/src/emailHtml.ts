@@ -125,6 +125,33 @@ function escapeHtmlAttr(value: string): string {
   return escapeHtmlText(value).replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
 
+function isTaskList(node: HastNode): boolean {
+  for (const child of node.children ?? []) {
+    if (child.type !== "element" || child.tagName?.toLowerCase() !== "li") continue;
+    for (const grand of child.children ?? []) {
+      if (
+        grand.type === "element" &&
+        grand.tagName?.toLowerCase() === "input" &&
+        grand.properties?.type === "checkbox"
+      ) {
+        return true;
+      }
+      if (grand.type === "element" && grand.tagName?.toLowerCase() === "p") {
+        for (const inner of grand.children ?? []) {
+          if (
+            inner.type === "element" &&
+            inner.tagName?.toLowerCase() === "input" &&
+            inner.properties?.type === "checkbox"
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function serializeNode(node: HastNode, inPre: boolean): string {
   if (node.type === "text") {
     return escapeHtmlText(node.value ?? "");
@@ -143,6 +170,11 @@ function serializeNode(node: HastNode, inPre: boolean): string {
     return props.checked === true ? "&#9745;&nbsp;" : "&#9744;&nbsp;";
   }
 
+  // If sanitization stripped an unsafe href (e.g. javascript:), render plain text instead of a styled linkless <a>.
+  if (tag === "a" && (typeof props.href !== "string" || props.href.length === 0)) {
+    return (node.children ?? []).map((child) => serializeNode(child, inPre)).join("");
+  }
+
   const attrs: string[] = [];
   if (tag === "a" && typeof props.href === "string" && props.href.length > 0) {
     attrs.push(`href="${escapeHtmlAttr(props.href)}"`);
@@ -157,7 +189,11 @@ function serializeNode(node: HastNode, inPre: boolean): string {
   }
 
   let style =
-    tag === "code" && inPre ? "font-family:inherit;font-size:inherit;" : TAG_INLINE_STYLES[tag];
+    tag === "code" && inPre
+      ? "font-family:inherit;font-size:inherit;"
+      : tag === "ul" && isTaskList(node)
+        ? "margin:0 0 12px 0;padding-left:4px;list-style-type:none;"
+        : TAG_INLINE_STYLES[tag];
   if ((tag === "td" || tag === "th") && typeof props.align === "string") {
     const align = props.align.toLowerCase();
     if (align === "left" || align === "center" || align === "right") {

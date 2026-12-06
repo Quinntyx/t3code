@@ -644,11 +644,18 @@ const make = Effect.gen(function* () {
     if (Option.isNone(raw)) return yield* new EmailInboxError({ reason: "timeout" });
     if (raw.value.length > 128_000) return yield* new EmailInboxError({ reason: "output_limit" });
     const headers = { ...message.headers };
+    const existingLower = new Set(Object.keys(headers).map((key) => key.toLowerCase()));
     for (const line of raw.value.replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/)) {
       const match = /^(Reply-To|References|Message-ID|To|Cc|From|Subject|Date):\s*(.*)$/i.exec(
         line,
       );
-      if (match?.[1] && match[2]) headers[match[1].toLowerCase()] = match[2];
+      if (match?.[1] && match[2]) {
+        const lower = match[1].toLowerCase();
+        if (!existingLower.has(lower)) {
+          headers[lower] = match[2];
+          existingLower.add(lower);
+        }
+      }
     }
     return { ...summary(ref.account, message), headers };
   });

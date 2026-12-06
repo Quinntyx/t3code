@@ -11817,21 +11817,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const pending = command.emailStatus === "pending";
       const existingDraftRevision = existing?.draftRevision ?? 1;
       const existingAgentSeenRevision = existing?.agentSeenRevision ?? existingDraftRevision;
+      const candidateDraftRevision = command.draftRevision ?? existingDraftRevision;
+      const candidateAgentSeenRevision = command.agentSeenRevision ?? existingAgentSeenRevision;
       const pendingRevisionAdvances =
         existing !== undefined &&
         existing.emailStatus === "pending" &&
         pending &&
-        ((command.draftRevision !== undefined && command.draftRevision > existingDraftRevision) ||
-          (command.agentSeenRevision !== undefined &&
-            command.agentSeenRevision > existingAgentSeenRevision));
+        candidateDraftRevision >= existingDraftRevision &&
+        candidateAgentSeenRevision >= existingAgentSeenRevision &&
+        (candidateDraftRevision > existingDraftRevision ||
+          candidateAgentSeenRevision > existingAgentSeenRevision);
       const unchanged =
         existing !== undefined &&
         !pendingRevisionAdvances &&
         !emailRecordReplaces(existing.emailStatus, command.emailStatus);
       const nextInitialDraft = existing?.initialDraft ?? command.initialDraft ?? existing?.draft;
-      const nextDraftRevision = command.draftRevision ?? existingDraftRevision;
-      const nextAgentSeenRevision = command.agentSeenRevision ?? existingAgentSeenRevision;
+      const nextDraftRevision = pendingRevisionAdvances
+        ? candidateDraftRevision
+        : Math.max(candidateDraftRevision, existingDraftRevision);
+      const nextAgentSeenRevision = pendingRevisionAdvances
+        ? candidateAgentSeenRevision
+        : Math.max(candidateAgentSeenRevision, existingAgentSeenRevision);
       const nextLastEditedBy = command.lastEditedBy ?? existing?.lastEditedBy;
+      const nextDraft =
+        pendingRevisionAdvances && candidateDraftRevision === existingDraftRevision
+          ? existing.draft
+          : command.draft;
       const turnItem: OrchestrationV2TurnItem = unchanged
         ? existing
         : {
@@ -11857,13 +11868,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : command.emailStatus === "sent"
                 ? "completed"
                 : "cancelled",
-            title: command.draft.subject || "Email",
+            title: nextDraft.subject || "Email",
             startedAt: existing?.startedAt ?? now,
             completedAt: pending ? null : now,
             updatedAt: now,
             type: "email_request",
             accounts: command.accounts,
-            draft: command.draft,
+            draft: nextDraft,
             ...(nextInitialDraft === undefined ? {} : { initialDraft: nextInitialDraft }),
             draftRevision: nextDraftRevision,
             agentSeenRevision: nextAgentSeenRevision,

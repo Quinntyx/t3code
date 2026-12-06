@@ -284,5 +284,29 @@ it.effect(
         turnItemTypes: ["email_request"],
       })).turnItems[0];
       assert.equal(afterRead?.type === "email_request" ? afterRead.agentSeenRevision : null, 2);
+
+      // A stale command with a lower draftRevision must never downgrade draftRevision or overwrite draft.
+      yield* orchestrator.dispatch({
+        type: "email_request.record",
+        commandId: CommandId.make("record-email-stale-downgrade"),
+        threadId,
+        runId: run.id,
+        nodeId: run.rootNodeId!,
+        turnItemId,
+        accounts,
+        draft: { ...draft, body: "Stale downgrade body" },
+        draftRevision: 1,
+        agentSeenRevision: 3,
+        lastEditedBy: "agent",
+        emailStatus: "pending",
+      });
+      const afterStale = (yield* projections.getThreadRecords(threadId, ["turnItems"], {
+        turnItemTypes: ["email_request"],
+      })).turnItems[0];
+      assert.equal(afterStale?.type, "email_request");
+      if (afterStale?.type === "email_request") {
+        assert.equal(afterStale.draftRevision, 2);
+        assert.equal(afterStale.draft.body, "User edited body");
+      }
     }).pipe(Effect.provide(layerTest)),
 );

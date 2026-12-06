@@ -493,7 +493,9 @@ function ThreadDetailBody(
   const liveKeyboardHeight = useKeyboardState((state) => state.height);
   // Android can lose IME hide callbacks on backgrounding. Quarantine translation on resume unless focused input retained its keyboard.
   const [keyboardStateSuspect, setKeyboardStateSuspect] = useState(false);
-  const ownedInputFocusedRef = useRef(false);
+  const ownedInputFocusedOwnersRef = useRef<Set<"composer" | "user-input" | "email-draft">>(
+    new Set(),
+  );
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to AppState on Android to mark keyboard state suspect when the app resumes
   useEffect(() => {
     if (Platform.OS !== "android") {
@@ -501,7 +503,7 @@ function ThreadDetailBody(
     }
     const subscription = AppState.addEventListener("change", (state) => {
       if (state === "active") {
-        setKeyboardStateSuspect(!ownedInputFocusedRef.current);
+        setKeyboardStateSuspect(ownedInputFocusedOwnersRef.current.size === 0);
       }
     });
     return () => {
@@ -514,12 +516,17 @@ function ThreadDetailBody(
     setKeyboardStateSuspect(false);
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Any keyboard visibility or height report clears the suspect flag set when the app resumed.
   }, [isKeyboardVisible, liveKeyboardHeight]);
-  const handleOwnedInputFocusChange = (focused: boolean) => {
-    ownedInputFocusedRef.current = focused;
+  const handleOwnedInputFocusChange = (
+    owner: "composer" | "user-input" | "email-draft",
+    focused: boolean,
+  ) => {
     if (focused) {
+      ownedInputFocusedOwnersRef.current.add(owner);
       if (deviceType === "duo-folded" || deviceType === "duo-unfolded")
         setComposerOwnsKeyboard(true);
       setKeyboardStateSuspect(false);
+    } else {
+      ownedInputFocusedOwnersRef.current.delete(owner);
     }
   };
   const windowHeight = useWindowDimensions().height;
@@ -1872,7 +1879,12 @@ function ThreadDetailBody(
                           environmentId={props.environmentId}
                           pendingEmailRequests={pendingEmailRequests}
                           maxHeightStyle={approvalHeightStyle}
-                          onInputFocusChange={handleOwnedInputFocusChange}
+                          stackedWithBlockingPanel={Boolean(
+                            props.activePendingApproval || props.activePendingUserInput,
+                          )}
+                          onInputFocusChange={(focused) =>
+                            handleOwnedInputFocusChange("email-draft", focused)
+                          }
                         />
                       </View>
                     ) : null}
@@ -1925,7 +1937,9 @@ function ThreadDetailBody(
                                 ? (event) => userInputCardTop.set(event.nativeEvent.layout.y)
                                 : undefined
                             }
-                            onInputFocusChange={handleOwnedInputFocusChange}
+                            onInputFocusChange={(focused) =>
+                              handleOwnedInputFocusChange("user-input", focused)
+                            }
                             drafts={props.activePendingUserInputDrafts}
                             answers={props.activePendingUserInputAnswers}
                             respondingUserInputId={props.respondingUserInputId}
@@ -2070,7 +2084,7 @@ function ThreadDetailBody(
                         canSwitchProvider={props.canSwitchThreadProvider}
                         onHeightChange={handleComposerHeightChange}
                         onEditorFocusChange={(focused) => {
-                          handleOwnedInputFocusChange(focused);
+                          handleOwnedInputFocusChange("composer", focused);
                           props.draftMode?.onEditorFocusChange?.(focused);
                         }}
                       />

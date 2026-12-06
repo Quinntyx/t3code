@@ -80,7 +80,7 @@ const withInbox = <A, E>(
             : JSON.stringify([[[message(tags, !options.missing), []]]]);
           if (args.includes("--format=raw"))
             text = args.includes("--part=0")
-              ? "Reply-To: reply@example.invalid\r\nReferences: <earlier@example.invalid>\r\n\t<parent@example.invalid>\r\n\r\nbody"
+              ? "Subject: =?UTF-8?B?UmF3IE1JTUU=?=\r\nReply-To: reply@example.invalid\r\nReferences: <earlier@example.invalid>\r\n\t<parent@example.invalid>\r\n\r\nbody"
               : attachmentContents;
           if (options.changeScopeAfterRead)
             settings.emailInboxAccounts = [{ name: "school", query: "path:other/**" }];
@@ -306,7 +306,10 @@ it.effect("extracts only a selected attachment and refreshes only when explicitl
       expect(rest.nextOffset).toBeNull();
       const reply = yield* inbox.replyContext({ account: "school", messageId: identity });
       expect(reply.headers.references).toBe("<earlier@example.invalid> <parent@example.invalid>");
-      expect(reply.headers["reply-to"]).toBe("reply@example.invalid");
+      expect(reply.headers["Reply-To"]).toBe("reply@example.invalid");
+      // Decoded UTF-8 notmuch headers must not be overwritten by raw RFC 2047 headers.
+      expect(reply.headers.Subject).toBe("Meeting");
+      expect(reply.headers.subject).toBeUndefined();
       expect(attachment.filename).toBe("notice.pdf");
       expect(calls.some((call) => call[0] === "/fixture/refresh")).toBe(false);
       expect(yield* inbox.refresh()).toEqual({ status: "completed", remoteAcknowledged: false });

@@ -2,6 +2,7 @@
 // both the user and agent can read and edit it (with conflict protection so the agent
 // never overwrites unread user edits), and the server sends it as HTML when the user
 // presses Send. The agent never holds mail credentials.
+import * as NodeOS from "node:os";
 import {
   CommandId,
   EmailRequestError,
@@ -31,6 +32,7 @@ import {
   type OrchestratorMcpEmailDraftView,
   type OrchestratorMcpReadEmailDraftInput,
   type OrchestratorMcpReadEmailDraftResult,
+  type ProjectId,
   type ProviderInstanceId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -45,14 +47,18 @@ import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 
 import {
+  attachmentFileExtension,
+  createAttachmentId,
   parseThreadSegmentFromAttachmentId,
   PENDING_ATTACHMENT_THREAD_SEGMENT,
   planAttachmentClaim,
+  resolveAttachmentPath,
   resolveAttachmentPathById,
   SCRATCH_ATTACHMENT_THREAD_SEGMENT,
   toSafeThreadAttachmentSegment,
 } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { findAercAccount } from "./aercAccounts.ts";
 import * as Mailer from "./Mailer.ts";
@@ -352,6 +358,48 @@ const make = Effect.gen(function* () {
   const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
   const pathService = yield* Effect.serviceOption(Path.Path);
+  const projectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
+
+  const resolveWorkspaceCwd = Effect.fn("EmailRequests.resolveWorkspaceCwd")(function* (thread: {
+    readonly worktreePath: string | null;
+    readonly projectId: ProjectId;
+  }) {
+    if (thread.worktreePath !== null) return thread.worktreePath;
+    if (Option.isNone(projectStore)) return null;
+    const project = yield* projectStore.value
+      .get(thread.projectId)
+      .pipe(Effect.orElseSucceed(() => Option.none()));
+    return Option.isSome(project) ? project.value.workspaceRoot : null;
+  });
+
+  const isPathInside = (pathMod: Path.Path, candidate: string, parent: string): boolean => {
+    const rel = pathMod.relative(pathMod.resolve(parent), pathMod.resolve(candidate));
+    return rel === "" || (!rel.startsWith("..") && !pathMod.isAbsolute(rel));
+  };
+
+  const isBlockedCredentialPath = (realPath: string, pathMod: Path.Path): boolean => {
+    const home = NodeOS.homedir();
+    const blockedDirs = [
+      pathMod.join(home, ".config", "aerc"),
+      "/etc/aerc",
+      pathMod.join(home, ".ssh"),
+      pathMod.join(home, ".gnupg"),
+      pathMod.join(home, ".aws"),
+      ...(Option.isSome(serverConfig) ? [serverConfig.value.baseDir] : []),
+    ];
+    for (const dir of blockedDirs) {
+      if (isPathInside(pathMod, realPath, dir)) return true;
+    }
+    const base = pathMod.basename(realPath).toLowerCase();
+    return (
+      base === "accounts.conf" ||
+      base === ".env" ||
+      base === ".env.local" ||
+      base === ".netrc" ||
+      base === "id_rsa" ||
+      base === "id_ed25519"
+    );
+  };
 
   // One mutation/send/discard per card at a time; the next one rereads the card after it.
   const sending = new Map<string, Deferred.Deferred<void>>();
@@ -473,6 +521,7 @@ const make = Effect.gen(function* () {
   });
 
   const resolveAgentAttachment = Effect.fn("EmailRequests.resolveAgentAttachment")(function* (
+    threadId: ThreadId,
     input: OrchestratorMcpEmailAttachmentInput,
     workspaceCwd: string | null,
   ) {
@@ -493,8 +542,21 @@ const make = Effect.gen(function* () {
           `Relative attachment path "${input.path}" requires a thread workspace; provide an absolute path.`,
         );
       }
+      const realPath = yield* fs
+        .realPath(resolvedPath)
+        .pipe(
+          Effect.mapError(() =>
+            failure("invalid_request", `Attachment file not found: "${input.path}".`),
+          ),
+        );
+      if (isBlockedCredentialPath(realPath, pathMod)) {
+        return yield* failure(
+          "capability_denied",
+          `Refusing to attach sensitive host file "${input.path}".`,
+        );
+      }
       const stat = yield* fs
-        .stat(resolvedPath)
+        .stat(realPath)
         .pipe(
           Effect.mapError(() =>
             failure("invalid_request", `Attachment file not found: "${input.path}".`),
@@ -503,20 +565,74 @@ const make = Effect.gen(function* () {
       if (stat.type !== "File") {
         return yield* failure("invalid_request", `Attachment path is not a file: "${input.path}".`);
       }
-      const sizeBytes = Number(stat.size);
-      if (!Number.isFinite(sizeBytes) || sizeBytes > MAX_EMAIL_ATTACHMENT_BYTES) {
+      const statBytes = Number(stat.size);
+      if (!Number.isFinite(statBytes) || statBytes < 1) {
+        return yield* failure("invalid_request", `Attachment "${input.path}" is empty.`);
+      }
+      if (statBytes > MAX_EMAIL_ATTACHMENT_BYTES) {
         return yield* failure(
           "invalid_request",
           `Attachment "${input.path}" exceeds the 25 MiB email attachment limit.`,
         );
       }
-      const filename = input.filename ?? pathMod.basename(resolvedPath);
+      const bytes = yield* fs
+        .readFile(realPath)
+        .pipe(
+          Effect.mapError(() =>
+            failure("invalid_request", `Could not read attachment "${input.path}".`),
+          ),
+        );
+      if (bytes.byteLength < 1 || bytes.byteLength > MAX_EMAIL_ATTACHMENT_BYTES) {
+        return yield* failure(
+          "invalid_request",
+          `Attachment "${input.path}" size is out of bounds (1 B to 25 MiB).`,
+        );
+      }
+      const filename = input.filename ?? pathMod.basename(realPath);
+      const mimeType = inferMimeType(filename);
+      let stagedAttachmentId: string | undefined;
+      if (Option.isSome(serverConfig)) {
+        const candidateId = createAttachmentId(threadId, attachmentFileExtension(filename));
+        if (candidateId !== null) {
+          const targetPath = resolveAttachmentPath({
+            attachmentsDir: serverConfig.value.attachmentsDir,
+            attachment: {
+              type: "file",
+              id: candidateId,
+              name: filename,
+              mimeType,
+              sizeBytes: bytes.byteLength,
+            },
+          });
+          if (targetPath !== null) {
+            yield* fs
+              .makeDirectory(serverConfig.value.attachmentsDir, { recursive: true })
+              .pipe(
+                Effect.mapError(() =>
+                  failure("orchestration_error", "Could not prepare attachment storage."),
+                ),
+              );
+            yield* fs
+              .writeFile(targetPath, bytes)
+              .pipe(
+                Effect.mapError(() =>
+                  failure("orchestration_error", `Could not stage attachment "${filename}".`),
+                ),
+              );
+            stagedAttachmentId = candidateId;
+          }
+        }
+      }
       return {
         id: yield* random.uuidV4(),
         filename,
-        mimeType: inferMimeType(filename),
-        sizeBytes,
-        source: { kind: "host_file" as const, path: resolvedPath },
+        mimeType,
+        sizeBytes: bytes.byteLength,
+        source: {
+          kind: "host_file" as const,
+          path: realPath,
+          ...(stagedAttachmentId !== undefined ? { stagedAttachmentId } : {}),
+        },
       } satisfies OrchestrationV2EmailAttachment;
     }
 
@@ -556,7 +672,16 @@ const make = Effect.gen(function* () {
     if (attachments.length > MAX_EMAIL_ATTACHMENTS) {
       return Effect.fail(onError(`At most ${MAX_EMAIL_ATTACHMENTS} attachments are allowed.`));
     }
-    const totalBytes = attachments.reduce((sum, item) => sum + item.sizeBytes, 0);
+    let totalBytes = 0;
+    for (const item of attachments) {
+      if (!Number.isFinite(item.sizeBytes) || item.sizeBytes < 1) {
+        return Effect.fail(onError(`Attachment "${item.filename}" is empty.`));
+      }
+      if (item.sizeBytes > MAX_EMAIL_ATTACHMENT_BYTES) {
+        return Effect.fail(onError(`Attachment "${item.filename}" exceeds 25 MiB.`));
+      }
+      totalBytes += item.sizeBytes;
+    }
     if (totalBytes > MAX_EMAIL_ATTACHMENT_BYTES) {
       return Effect.fail(onError("Total attachment size exceeds 25 MiB."));
     }
@@ -564,9 +689,9 @@ const make = Effect.gen(function* () {
   };
 
   /**
-   * Validates and claims client-submitted attachments:
-   * - `host_file` is permitted only if it already exists on the stored draft (attached by agent).
-   * - `uploaded` pending/scratch ids are claimed into this thread's segment; existing ids must belong to this thread.
+   * Validates and claims client-submitted attachments using server-measured file sizes:
+   * - `host_file` is permitted only if it already exists on the stored draft (preserving server metadata).
+   * - `uploaded` pending/scratch ids are claimed into this thread's segment; sizes are measured via `fs.stat`.
    * - `inbox_part` is permitted if already stored or validated against `MailInbox`.
    */
   const normalizeClientAttachments = Effect.fn("EmailRequests.normalizeClientAttachments")(
@@ -575,66 +700,73 @@ const make = Effect.gen(function* () {
       existing: ReadonlyArray<OrchestrationV2EmailAttachment>,
       incoming: ReadonlyArray<OrchestrationV2EmailAttachment>,
     ) {
-      yield* validateAttachmentTotals(
-        incoming,
-        (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
-      );
+      if (incoming.length > MAX_EMAIL_ATTACHMENTS) {
+        return yield* new EmailRequestError({
+          reason: "invalid_attachment",
+          detail: `At most ${MAX_EMAIL_ATTACHMENTS} attachments are allowed.`,
+        });
+      }
       if (incoming.length === 0) return [];
-      const existingHostPaths = new Set(
-        existing
-          .filter((att) => att.source.kind === "host_file")
-          .map((att) => (att.source.kind === "host_file" ? att.source.path : "")),
-      );
-      const existingInboxKeys = new Set(
-        existing
-          .filter((att) => att.source.kind === "inbox_part")
-          .map((att) =>
-            att.source.kind === "inbox_part"
-              ? `${att.source.account}\0${att.source.messageId}\0${att.source.part}`
-              : "",
-          ),
-      );
+      const existingHostByPath = new Map<string, OrchestrationV2EmailAttachment>();
+      const existingInboxByKey = new Map<string, OrchestrationV2EmailAttachment>();
+      for (const att of existing) {
+        if (att.source.kind === "host_file") {
+          existingHostByPath.set(att.source.path, att);
+        } else if (att.source.kind === "inbox_part") {
+          existingInboxByKey.set(
+            `${att.source.account}\0${att.source.messageId}\0${att.source.part}`,
+            att,
+          );
+        }
+      }
       const threadSegment = toSafeThreadAttachmentSegment(threadId);
       const normalized: Array<OrchestrationV2EmailAttachment> = [];
       for (const att of incoming) {
         if (att.source.kind === "host_file") {
-          if (!existingHostPaths.has(att.source.path)) {
+          const trusted = existingHostByPath.get(att.source.path);
+          if (trusted === undefined) {
             return yield* new EmailRequestError({
               reason: "invalid_attachment",
               detail: `Unrecognized host attachment "${att.filename}".`,
             });
           }
-          normalized.push(att);
+          normalized.push(trusted);
           continue;
         }
         if (att.source.kind === "inbox_part") {
           const key = `${att.source.account}\0${att.source.messageId}\0${att.source.part}`;
-          if (!existingInboxKeys.has(key)) {
-            if (Option.isNone(inbox)) {
-              return yield* new EmailRequestError({
-                reason: "invalid_attachment",
-                detail: "Inbox access is unavailable for this attachment.",
-              });
-            }
-            yield* inbox.value
-              .attachmentBytes({
-                account: att.source.account,
-                messageId: att.source.messageId,
-                part: att.source.part,
-                maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
-              })
-              .pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new EmailRequestError({
-                      reason: "invalid_attachment",
-                      detail: cause.message,
-                      cause,
-                    }),
-                ),
-              );
+          const trusted = existingInboxByKey.get(key);
+          if (trusted !== undefined) {
+            normalized.push(trusted);
+            continue;
           }
-          normalized.push(att);
+          if (Option.isNone(inbox)) {
+            return yield* new EmailRequestError({
+              reason: "invalid_attachment",
+              detail: "Inbox access is unavailable for this attachment.",
+            });
+          }
+          const extracted = yield* inbox.value
+            .attachmentBytes({
+              account: att.source.account,
+              messageId: att.source.messageId,
+              part: att.source.part,
+              maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new EmailRequestError({
+                    reason: "invalid_attachment",
+                    detail: cause.message,
+                    cause,
+                  }),
+              ),
+            );
+          normalized.push({
+            ...att,
+            sizeBytes: extracted.bytes.byteLength,
+          });
           continue;
         }
         // uploaded attachment
@@ -656,7 +788,20 @@ const make = Effect.gen(function* () {
               detail: `Uploaded attachment "${att.filename}" is no longer available.`,
             });
           }
-          normalized.push(att);
+          const stat = yield* fileSystem.value.stat(existingPath).pipe(
+            Effect.mapError(
+              (cause) =>
+                new EmailRequestError({
+                  reason: "invalid_attachment",
+                  detail: `Uploaded attachment "${att.filename}" could not be read.`,
+                  cause,
+                }),
+            ),
+          );
+          normalized.push({
+            ...att,
+            sizeBytes: Number(stat.size),
+          });
           continue;
         }
         if (
@@ -674,6 +819,29 @@ const make = Effect.gen(function* () {
               detail: plan.reason,
             });
           }
+          const stat = yield* fileSystem.value.stat(plan.currentPath).pipe(
+            Effect.mapError(
+              (cause) =>
+                new EmailRequestError({
+                  reason: "invalid_attachment",
+                  detail: `Uploaded attachment "${att.filename}" could not be found.`,
+                  cause,
+                }),
+            ),
+          );
+          const measuredBytes = Number(stat.size);
+          if (!Number.isFinite(measuredBytes) || measuredBytes < 1) {
+            return yield* new EmailRequestError({
+              reason: "invalid_attachment",
+              detail: `Uploaded attachment "${att.filename}" is empty.`,
+            });
+          }
+          if (measuredBytes > MAX_EMAIL_ATTACHMENT_BYTES) {
+            return yield* new EmailRequestError({
+              reason: "invalid_attachment",
+              detail: `Uploaded attachment "${att.filename}" exceeds 25 MiB.`,
+            });
+          }
           yield* fileSystem.value.copyFile(plan.currentPath, plan.finalPath).pipe(
             Effect.mapError(
               (cause) =>
@@ -686,6 +854,7 @@ const make = Effect.gen(function* () {
           );
           normalized.push({
             ...att,
+            sizeBytes: measuredBytes,
             source: { kind: "uploaded", attachmentId: plan.finalId },
           });
           continue;
@@ -695,6 +864,10 @@ const make = Effect.gen(function* () {
           detail: `Attachment "${att.filename}" does not belong to this thread.`,
         });
       }
+      yield* validateAttachmentTotals(
+        normalized,
+        (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
+      );
       return normalized;
     },
   );
@@ -703,7 +876,41 @@ const make = Effect.gen(function* () {
     attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
   ) {
     if (attachments.length === 0) return [];
+    if (attachments.length > MAX_EMAIL_ATTACHMENTS) {
+      return yield* new EmailRequestError({
+        reason: "invalid_attachment",
+        detail: `At most ${MAX_EMAIL_ATTACHMENTS} attachments are allowed.`,
+      });
+    }
     const resolved: Array<Mailer.ResolvedEmailAttachment> = [];
+    let totalBytes = 0;
+    const recordResolved = Effect.fnUntraced(function* (
+      filename: string,
+      contentType: string,
+      content: Uint8Array,
+    ) {
+      if (content.byteLength < 1) {
+        return yield* new EmailRequestError({
+          reason: "invalid_attachment",
+          detail: `Attachment "${filename}" is empty.`,
+        });
+      }
+      if (content.byteLength > MAX_EMAIL_ATTACHMENT_BYTES) {
+        return yield* new EmailRequestError({
+          reason: "invalid_attachment",
+          detail: `Attachment "${filename}" exceeds 25 MiB.`,
+        });
+      }
+      totalBytes += content.byteLength;
+      if (totalBytes > MAX_EMAIL_ATTACHMENT_BYTES) {
+        return yield* new EmailRequestError({
+          reason: "invalid_attachment",
+          detail: "Total attachment size exceeds 25 MiB.",
+        });
+      }
+      resolved.push({ filename, contentType, content });
+    });
+
     for (const att of attachments) {
       if (att.source.kind === "uploaded") {
         if (Option.isNone(serverConfig) || Option.isNone(fileSystem)) {
@@ -732,7 +939,7 @@ const make = Effect.gen(function* () {
               }),
           ),
         );
-        resolved.push({ filename: att.filename, contentType: att.mimeType, content });
+        yield* recordResolved(att.filename, att.mimeType, content);
       } else if (att.source.kind === "host_file") {
         if (Option.isNone(fileSystem)) {
           return yield* new EmailRequestError({
@@ -740,7 +947,22 @@ const make = Effect.gen(function* () {
             detail: "Host filesystem access is unavailable.",
           });
         }
-        const content = yield* fileSystem.value.readFile(att.source.path).pipe(
+        // Prefer the immutable staged copy captured when the attachment was added.
+        let readPath = att.source.path;
+        if (att.source.stagedAttachmentId !== undefined && Option.isSome(serverConfig)) {
+          const stagedPath = resolveAttachmentPathById({
+            attachmentsDir: serverConfig.value.attachmentsDir,
+            attachmentId: att.source.stagedAttachmentId,
+          });
+          if (!stagedPath) {
+            return yield* new EmailRequestError({
+              reason: "invalid_attachment",
+              detail: `Staged attachment "${att.filename}" could not be found.`,
+            });
+          }
+          readPath = stagedPath;
+        }
+        const content = yield* fileSystem.value.readFile(readPath).pipe(
           Effect.mapError(
             (cause) =>
               new EmailRequestError({
@@ -750,13 +972,7 @@ const make = Effect.gen(function* () {
               }),
           ),
         );
-        if (content.byteLength > MAX_EMAIL_ATTACHMENT_BYTES) {
-          return yield* new EmailRequestError({
-            reason: "invalid_attachment",
-            detail: `Attachment "${att.filename}" exceeds 25 MiB.`,
-          });
-        }
-        resolved.push({ filename: att.filename, contentType: att.mimeType, content });
+        yield* recordResolved(att.filename, att.mimeType, content);
       } else {
         if (Option.isNone(inbox)) {
           return yield* new EmailRequestError({
@@ -781,11 +997,7 @@ const make = Effect.gen(function* () {
                 }),
             ),
           );
-        resolved.push({
-          filename: att.filename,
-          contentType: att.mimeType || extracted.contentType,
-          content: extracted.bytes,
-        });
+        yield* recordResolved(att.filename, att.mimeType || extracted.contentType, extracted.bytes);
       }
     }
     return resolved;
@@ -900,10 +1112,10 @@ const make = Effect.gen(function* () {
         "Drafting an email requires an active run owned by this MCP provider session.",
       );
     }
-    const workspaceCwd = projection.thread.worktreePath ?? null;
+    const workspaceCwd = yield* resolveWorkspaceCwd(projection.thread);
     const attachments: Array<OrchestrationV2EmailAttachment> = [];
     for (const attInput of request.attachments ?? []) {
-      attachments.push(yield* resolveAgentAttachment(attInput, workspaceCwd));
+      attachments.push(yield* resolveAgentAttachment(threadId, attInput, workspaceCwd));
     }
     yield* validateAttachmentTotals(attachments, (detail) => failure("invalid_request", detail));
 
@@ -1070,10 +1282,10 @@ const make = Effect.gen(function* () {
               `The user edited this email draft since you last read it (current revision ${currentRev}, last read revision ${seenRev}). Call read_email_draft first so you do not overwrite their changes.`,
             );
           }
-          if (request.expectedRevision !== undefined && request.expectedRevision !== currentRev) {
+          if (request.expectedRevision !== currentRev) {
             return yield* failure(
               "conflict",
-              `Draft revision mismatch: expected ${request.expectedRevision}, current revision is ${currentRev}. Call read_email_draft first.`,
+              `Draft revision mismatch: expected ${request.expectedRevision}, current revision is ${currentRev}. Call read_email_draft first and retry with expectedRevision ${currentRev}.`,
             );
           }
 
@@ -1124,38 +1336,49 @@ const make = Effect.gen(function* () {
           let nextCc = request.cc ?? item.draft.cc;
           let nextSubject = request.subject ?? item.draft.subject;
 
+          const replyRefToResolve =
+            request.replyTo !== undefined && request.replyTo !== null
+              ? request.replyTo
+              : request.replyAll !== undefined && item.draft.replyTo !== undefined
+                ? { account: item.draft.replyTo.account, messageId: item.draft.replyTo.messageId }
+                : undefined;
+
           if (request.replyTo === null) {
             nextReplyTo = undefined;
             nextInReplyTo = undefined;
             nextReferences = undefined;
-          } else if (request.replyTo !== undefined) {
+          } else if (replyRefToResolve !== undefined) {
             const derived = yield* buildReplyDerived(
-              request.replyTo,
+              replyRefToResolve,
               item.accounts,
               request.replyAll === true,
             );
+            const switchingReplyTarget =
+              request.replyTo !== undefined &&
+              (item.draft.replyTo === undefined ||
+                item.draft.replyTo.messageId !== request.replyTo.messageId ||
+                item.draft.replyTo.account !== request.replyTo.account);
             nextReplyTo = derived.replyTo;
             nextInReplyTo = derived.inReplyTo;
             nextReferences = derived.references;
             if (request.from === undefined && derived.suggestedAccount !== undefined) {
               nextAccount = derived.suggestedAccount;
             }
-            if (request.to === undefined && nextTo.length === 0 && derived.suggestedTo.length > 0) {
+            if (
+              request.to === undefined &&
+              (nextTo.length === 0 || switchingReplyTarget) &&
+              derived.suggestedTo.length > 0
+            ) {
               nextTo = derived.suggestedTo;
             }
-            if (request.cc === undefined && derived.suggestedCc.length > 0) {
-              nextCc = [
-                ...nextCc,
-                ...derived.suggestedCc.filter(
-                  (addr) =>
-                    !nextCc.some(
-                      (existingAddr) =>
-                        extractEmailAddress(existingAddr) === extractEmailAddress(addr),
-                    ),
-                ),
-              ];
+            if (request.cc === undefined) {
+              nextCc = request.replyAll === true ? derived.suggestedCc : [];
             }
-            if (request.subject === undefined && !nextSubject.trim() && derived.suggestedSubject) {
+            if (
+              request.subject === undefined &&
+              (!nextSubject.trim() || switchingReplyTarget) &&
+              derived.suggestedSubject
+            ) {
               nextSubject = derived.suggestedSubject;
             }
           }
@@ -1165,9 +1388,9 @@ const make = Effect.gen(function* () {
             item.draft.attachments ?? []
           ).filter((att) => !removeIds.has(att.id));
           if (request.addAttachments && request.addAttachments.length > 0) {
-            const workspaceCwd = target.thread.worktreePath ?? null;
+            const workspaceCwd = yield* resolveWorkspaceCwd(target.thread);
             for (const attInput of request.addAttachments) {
-              nextAttachments.push(yield* resolveAgentAttachment(attInput, workspaceCwd));
+              nextAttachments.push(yield* resolveAgentAttachment(threadId, attInput, workspaceCwd));
             }
           }
           yield* validateAttachmentTotals(nextAttachments, (detail) =>
@@ -1334,6 +1557,12 @@ const make = Effect.gen(function* () {
     const baseline = item.initialDraft ?? item.draft;
     const currentRev = item.draftRevision ?? 1;
     const seenRev = item.agentSeenRevision ?? currentRev;
+    if (input.baseRevision !== undefined && input.baseRevision !== currentRev) {
+      return yield* new EmailRequestError({
+        reason: "draft_conflict",
+        detail: `Draft has newer edits (expected revision ${input.baseRevision}, server is at revision ${currentRev}). Review the latest draft before continuing.`,
+      });
+    }
 
     const record = (
       emailStatus: "sent" | "discarded",
@@ -1418,13 +1647,6 @@ const make = Effect.gen(function* () {
       item.draft.attachments ?? [],
       incoming.attachments ?? [],
     );
-    const hasExplicitReplyField =
-      incoming.replyTo !== undefined ||
-      incoming.inReplyTo !== undefined ||
-      incoming.references !== undefined;
-    const inReplyTo = hasExplicitReplyField ? incoming.inReplyTo : item.draft.inReplyTo;
-    const references = hasExplicitReplyField ? incoming.references : item.draft.references;
-    const replyTo = hasExplicitReplyField ? incoming.replyTo : item.draft.replyTo;
     const sent: OrchestrationV2EmailDraft = {
       account: incoming.account,
       to: incoming.to,
@@ -1432,9 +1654,11 @@ const make = Effect.gen(function* () {
       bcc: incoming.bcc,
       subject: incoming.subject,
       body: incoming.body,
-      ...(inReplyTo === undefined ? {} : { inReplyTo }),
-      ...(references === undefined || references.length === 0 ? {} : { references }),
-      ...(replyTo === undefined ? {} : { replyTo }),
+      ...(incoming.inReplyTo === undefined ? {} : { inReplyTo: incoming.inReplyTo }),
+      ...(incoming.references === undefined || incoming.references.length === 0
+        ? {}
+        : { references: incoming.references }),
+      ...(incoming.replyTo === undefined ? {} : { replyTo: incoming.replyTo }),
       ...(normalizedAttachments.length > 0 ? { attachments: normalizedAttachments } : {}),
     };
     if (sent.to.length + sent.cc.length + sent.bcc.length === 0) {

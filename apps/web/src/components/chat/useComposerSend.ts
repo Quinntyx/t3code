@@ -489,7 +489,18 @@ export function useComposerSend(input: ComposerSendInput) {
 
     // Flush any unsaved local edits in open email drafts so the agent sees them on its next turn.
     if (activeThread) {
-      await flushPendingEmailDraftEdits(environmentId, activeThread.id);
+      const emailSynced = await flushPendingEmailDraftEdits(environmentId, activeThread.id);
+      if (!emailSynced) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "warning",
+            title: m(msg("Could not sync email draft edits")),
+            description: m(
+              msg("Your latest edits in the open email draft may not be visible to the agent yet."),
+            ),
+          }),
+        );
+      }
     }
 
     const notifyDirectAnnotationAttached = () => {

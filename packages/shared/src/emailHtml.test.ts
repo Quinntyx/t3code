@@ -27,6 +27,7 @@ describe("renderEmailMarkdownToHtml", () => {
     expect(html).toContain("<em>2.4</em>");
     expect(html).toContain("<del>delayed</del>");
     expect(html).toContain('href="https://example.com/2.4"');
+    expect(html).toContain("list-style-type:none;");
     expect(html).toContain("&#9745;&nbsp;");
     expect(html).toContain("&#9744;&nbsp;");
     expect(html).toContain("<blockquote ");
@@ -45,6 +46,7 @@ describe("renderEmailMarkdownToHtml", () => {
     expect(html).not.toContain("<script>");
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(html).not.toContain("javascript:");
+    expect(html).not.toContain("<a ");
     expect(html).toContain("click");
     // Single-tilde paths must not become strikethrough.
     expect(html).not.toContain("<del>");

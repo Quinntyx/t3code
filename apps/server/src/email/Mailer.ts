@@ -51,6 +51,33 @@ export class Mailer extends Context.Service<
   }
 >()("t3/email/Mailer") {}
 
+export function buildMailOptions(
+  from: string,
+  draft: OrchestrationV2EmailDraft,
+  attachments: ReadonlyArray<ResolvedEmailAttachment> = [],
+) {
+  return {
+    from,
+    to: [...draft.to],
+    ...(draft.cc.length > 0 ? { cc: [...draft.cc] } : {}),
+    ...(draft.bcc.length > 0 ? { bcc: [...draft.bcc] } : {}),
+    subject: draft.subject,
+    text: draft.body,
+    html: renderEmailMarkdownToHtml(draft.body),
+    ...(attachments.length > 0
+      ? {
+          attachments: attachments.map((att) => ({
+            filename: att.filename,
+            content: Buffer.from(att.content),
+            contentType: att.contentType,
+          })),
+        }
+      : {}),
+    ...(draft.inReplyTo === undefined ? {} : { inReplyTo: draft.inReplyTo }),
+    ...(draft.references === undefined ? {} : { references: [...draft.references] }),
+  };
+}
+
 const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -198,31 +225,10 @@ const make = Effect.gen(function* () {
     const account = findAercAccount(yield* loadAccounts, draft.account);
     if (account === undefined) return yield* new EmailRequestError({ reason: "unknown_account" });
     const transport = yield* transportFor(account);
-    const html = renderEmailMarkdownToHtml(draft.body);
     // No timeout of our own: abandoning a send that may still deliver invites a duplicate on retry.
     // The transport's own socket timeouts end a stalled send as a failure.
     yield* Effect.tryPromise({
-      try: () =>
-        transport.sendMail({
-          from: account.from,
-          to: [...draft.to],
-          ...(draft.cc.length > 0 ? { cc: [...draft.cc] } : {}),
-          ...(draft.bcc.length > 0 ? { bcc: [...draft.bcc] } : {}),
-          subject: draft.subject,
-          text: draft.body,
-          html,
-          ...(attachments.length > 0
-            ? {
-                attachments: attachments.map((att) => ({
-                  filename: att.filename,
-                  content: Buffer.from(att.content),
-                  contentType: att.contentType,
-                })),
-              }
-            : {}),
-          ...(draft.inReplyTo === undefined ? {} : { inReplyTo: draft.inReplyTo }),
-          ...(draft.references === undefined ? {} : { references: [...draft.references] }),
-        }),
+      try: () => transport.sendMail(buildMailOptions(account.from, draft, attachments)),
       catch: (cause) =>
         new EmailRequestError({
           reason: "send_failed",
