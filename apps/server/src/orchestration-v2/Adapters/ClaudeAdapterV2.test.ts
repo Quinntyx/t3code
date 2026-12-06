@@ -117,7 +117,6 @@ import { AGENT_FEEDBACK_INSTRUCTIONS } from "@t3tools/provider-core/server/runti
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
-import type { ProxyUsageObservation } from "../../usage/proxyUsage.ts";
 import * as ClaudeAdapterV2 from "./ClaudeAdapterV2.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
@@ -5637,7 +5636,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-usage-tag-" });
-        const openedHeaders = (baseUrl: string) =>
+        const openedHeaders = (baseUrl: string, launchArgs = "") =>
           Effect.scoped(
             Effect.gen(function* () {
               yield* fileSystem.writeFileString(
@@ -5647,7 +5646,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 }),
               );
               const harness = yield* makeWakeHarnessWithOptions({
-                settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: home },
+                settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: home, launchArgs },
                 usageTagging: {
                   tagFor: (input) =>
                     Effect.succeed(
@@ -5655,7 +5654,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                         ? { tag: `t3:1:env:${input.threadId}`, sourceId: "hub" }
                         : null,
                     ),
-                  observe: () => {},
                 },
               });
               yield* harness.runtime.startTurn(
@@ -5680,6 +5678,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const tagged = yield* openedHeaders("http://hub.test:8317");
         assert.equal(tagged.headers, `X-Team: core\nX-Usage-Tag: t3:1:env:${tagged.threadId}`);
         assert.isUndefined((yield* openedHeaders("https://api.anthropic.com")).headers);
+        // Claude might then not load the settings file the hub address came from.
+        assert.isUndefined(
+          (yield* openedHeaders("http://hub.test:8317", "--setting-sources project")).headers,
+        );
+        // Server-managed settings outrank T3's and may route Claude elsewhere.
+        yield* fileSystem.writeFileString(
+          path.join(home, "remote-settings.json"),
+          JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://gateway.example" } }),
+        );
+        assert.isUndefined((yield* openedHeaders("http://hub.test:8317")).headers);
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -11012,16 +11020,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
-  it.effect("reports each response of a tagged process with Claude's usage, against its turn", () =>
+  it.effect("marks every usage report of a tagged process with the hub that meters it", () =>
     Effect.gen(function* () {
-      const observed: Array<ProxyUsageObservation> = [];
       const harness = yield* makeWakeHarnessWithOptions({
         environment: { ANTHROPIC_BASE_URL: "http://hub.test:8317" },
         usageTagging: {
           tagFor: (input) => Effect.succeed({ tag: `t3:1:env:${input.threadId}`, sourceId: "hub" }),
-          observe: (observation) => {
-            observed.push(observation);
-          },
         },
       });
       yield* harness.runtime.startTurn(
@@ -11046,35 +11050,14 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* Queue.offer(harness.sdkMessages, frame);
       }
       assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
-      const turnIds = harness.events.flatMap((event) =>
-        event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
-      );
-      // Recorded with the turn's usage, so the turn stays hub-metered even if no response is saved.
       const metered = harness.events.flatMap((event) =>
         event.type === "provider_turn.updated" && event.providerTurn.turnTokenUsage !== undefined
           ? [[event.providerTurn.status, event.providerTurn.turnTokenUsage.meteredByHub]]
           : [],
       );
       assert.isTrue(metered.some(([status]) => status === "completed"));
+      assert.isTrue(metered.some(([status]) => status === "running"));
       assert.deepEqual(new Set(metered.map(([, hub]) => hub)), new Set(["hub"]));
-      assert.deepEqual(
-        observed.map(({ usage: reported, ...observation }) => ({
-          ...observation,
-          inputTokens: reported.inputTokens,
-        })),
-        [
-          {
-            responseId: "msg_hub",
-            threadId: harness.threadId,
-            providerTurnId: turnIds[0]!,
-            sourceId: "hub",
-            driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
-            providerInstanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
-            delegate: false,
-            inputTokens: 10,
-          },
-        ],
-      );
     }).pipe(
       Effect.provide(
         Layer.mergeAll(

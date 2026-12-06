@@ -8,7 +8,6 @@ import type {
   OrchestrationV2ThreadShell,
   ProviderDriverKind,
   ProviderInstanceId,
-  ProviderTurnId,
   ThreadId,
   ThreadUsage,
   ThreadUsageGroup,
@@ -154,8 +153,7 @@ export function delegateThreadIds(
 }
 
 export interface ThreadProxyUsage {
-  /** Hub rows, and Claude's own figures with their hub for responses that have no row yet. */
-  readonly rows: ReadonlyArray<ProxyUsageRow & { readonly sourceId: string | null }>;
+  readonly rows: ReadonlyArray<ProxyUsageRow>;
   /** By usage limit source id; a hub missing here was removed or turned off. */
   readonly hubs: ReadonlyMap<string, ProxyUsageHubImport>;
 }
@@ -164,15 +162,14 @@ const NO_PROXY_USAGE: ThreadProxyUsage = { rows: [], hubs: new Map() };
 
 /**
  * A turn ends only after Claude has the hub's last response, and the hub writes that request's row
- * as it answers, so an import beginning this long after the turn ended has seen all of its rows.
+ * as it answers, so an import beginning this long after the turn ended holds all of its rows.
  */
 export const HUB_ROW_WRITE_GRACE_MS = 1_000;
 
 /**
  * Turns the provider reported usage for. A fork's inherited turns belong to its source's runs.
- * A turn of a tagged Claude process counts response by response instead of through its report:
- * the hub's row when it has arrived, Claude's own figures for that response until then. Hub rows
- * of calls no turn saw, such as helper calls and compaction, always count.
+ * A turn of a tagged Claude process counts through the thread's hub rows instead of its report,
+ * and reads as a floor until an import that began after it ended has its rows.
  */
 export function threadUsageTurns(
   group: ThreadUsageGroup,
@@ -183,7 +180,7 @@ export function threadUsageTurns(
   readonly turns: ReadonlyArray<ThreadUsageTurn>;
   /** Groups with usage a provider could not measure, kept apart from rows so it never counts. */
   readonly incompleteGroups: ReadonlyArray<ThreadUsageGroup>;
-  /** When the latest settled turn still waiting for hub rows ended. */
+  /** When the latest settled hub-metered turn whose rows may still be on the hub ended. */
   readonly pendingSinceMs: number | null;
 } {
   const runs = new Map(records.runs.map((run) => [run.id, run]));
@@ -204,75 +201,50 @@ export function threadUsageTurns(
       turn.startedAt === null ? completedAtMs : DateTime.toEpochMillis(turn.startedAt);
     return [{ turn, attempt, run, driver, startedAtMs, completedAtMs }];
   });
-  const spanById = new Map(spans.map((span) => [span.turn.id, span]));
-  const rows = proxy.rows.filter((row) => row.threadId === records.thread.id);
-  // Recorded with the turn's own usage, so it holds even if the turn's responses were never saved.
-  const tagged = new Set([
-    ...spans.flatMap((span) =>
-      span.turn.turnTokenUsage?.meteredByHub === undefined ? [] : [span.turn.id],
-    ),
-    ...rows.flatMap((row) =>
-      row.providerTurnId !== null && spanById.has(row.providerTurnId) ? [row.providerTurnId] : [],
-    ),
-  ]);
-  // A hub row without a response id could be the missing row of a seen response; one such row per
-  // missing response, started inside that response's turn, waits for it.
-  const unmatched = new Map<ProviderTurnId, number>();
-  for (const row of rows) {
-    if (row.source === "claude" && row.providerTurnId !== null) {
-      unmatched.set(row.providerTurnId, (unmatched.get(row.providerTurnId) ?? 0) + 1);
-    }
-  }
-  const withheld = new Set<(typeof rows)[number]>();
-  for (const row of rows) {
-    if (row.source !== "hub" || !row.unidentified || row.startedAtMs === null) continue;
-    const start = row.startedAtMs;
-    const turnId = [...unmatched.keys()].find((id) => {
-      const span = spanById.get(id);
-      return (
-        span !== undefined &&
-        (unmatched.get(id) ?? 0) > 0 &&
-        start >= span.startedAtMs - HUB_ROW_WRITE_GRACE_MS &&
-        start <= span.completedAtMs + HUB_ROW_WRITE_GRACE_MS
-      );
-    });
-    if (turnId === undefined) continue;
-    unmatched.set(turnId, unmatched.get(turnId)! - 1);
-    withheld.add(row);
-  }
-  const reported = new Set(
-    rows.flatMap((row) => (row.providerTurnId === null ? [] : [row.providerTurnId])),
-  );
+  const hubSpans = spans.filter((span) => span.turn.turnTokenUsage?.meteredByHub !== undefined);
   let pendingSinceMs: number | null = null;
-  for (const row of rows) {
-    const span = row.providerTurnId === null ? undefined : spanById.get(row.providerTurnId);
-    const rowGroup = row.delegate ? "delegates" : group;
-    if (row.source === "claude") {
-      // Another thread's run owns this turn, so that thread counts it.
-      if (span === undefined) continue;
-      incompleteGroups.add(rowGroup);
-      const hub = row.sourceId === null ? undefined : proxy.hubs.get(row.sourceId);
-      if (
-        span.turn.completedAt !== null &&
-        hub?.answering === true &&
-        (hub.drainedAtMs === null || hub.drainedAtMs < span.completedAtMs + HUB_ROW_WRITE_GRACE_MS)
-      ) {
-        pendingSinceMs = Math.max(pendingSinceMs ?? 0, span.completedAtMs);
-      }
-    } else if (withheld.has(row)) {
-      incompleteGroups.add(rowGroup);
+  for (const span of hubSpans) {
+    if (span.turn.completedAt === null) {
+      // Its requests are still running; what the hub has written so far is a floor.
+      incompleteGroups.add(group);
       continue;
     }
+    // A removed or disabled hub keeps the rows already imported, and those are final.
+    const hub = proxy.hubs.get(span.turn.turnTokenUsage!.meteredByHub!);
+    if (hub === undefined) continue;
+    if (
+      hub.drainedAtMs !== null &&
+      hub.drainedAtMs >= span.completedAtMs + HUB_ROW_WRITE_GRACE_MS
+    ) {
+      continue;
+    }
+    incompleteGroups.add(group);
+    if (hub.answering) pendingSinceMs = Math.max(pendingSinceMs ?? 0, span.completedAtMs);
+  }
+  // Claude's fast mode is a request option the hub does not record, so a main-agent request inside
+  // a fast run's turn is priced as that run was.
+  const fastSpans = hubSpans.filter((span) => usageSpeed(span.run.modelSelection) !== "standard");
+  for (const row of proxy.rows) {
+    if (row.threadId !== records.thread.id) continue;
+    const rowGroup = row.delegate ? "delegates" : group;
     if (row.incomplete) incompleteGroups.add(rowGroup);
+    const fast = row.delegate
+      ? undefined
+      : fastSpans.find(
+          (span) =>
+            span.attempt.providerInstanceId === row.providerInstanceId &&
+            row.startedAtMs >= span.startedAtMs &&
+            row.startedAtMs <= span.completedAtMs,
+        );
     turns.push({
       group: rowGroup,
       threadId: records.thread.id,
       providerInstanceId: row.providerInstanceId,
       driver: row.driver,
       model: row.model,
-      speed: span === undefined || row.delegate ? "standard" : usageSpeed(span.run.modelSelection),
-      startedAtMs: row.startedAtMs ?? span!.startedAtMs,
-      completedAtMs: row.finishedAtMs ?? span!.completedAtMs,
+      speed: fast === undefined ? "standard" : usageSpeed(fast.run.modelSelection),
+      startedAtMs: row.startedAtMs,
+      completedAtMs: row.finishedAtMs,
       totals: row.totals,
     });
   }
@@ -280,13 +252,7 @@ export function threadUsageTurns(
     const { turn, attempt, run, driver, startedAtMs, completedAtMs } = span;
     const usage = turn.turnTokenUsage;
     if (usage === undefined || usage.usageStatus === "unavailable" || usage.localCommand) continue;
-    if (tagged.has(turn.id)) {
-      // Its responses were measured but none was saved or linked, so its rows count as unseen calls.
-      if (!reported.has(turn.id) && (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0) > 0) {
-        incompleteGroups.add(group);
-      }
-      continue;
-    }
+    if (usage.meteredByHub !== undefined) continue;
     const mainModel =
       usage.models?.length === 1 ? usage.models[0]! : (turn.model ?? run.modelSelection.model);
     const speed = usageSpeed(run.modelSelection);

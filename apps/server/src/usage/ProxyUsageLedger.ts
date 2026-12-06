@@ -12,7 +12,6 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
@@ -29,7 +28,6 @@ import {
   proxyUsageTagPrefix,
   decodeProxyUsageRequest,
   servedByHub,
-  type ProxyUsageObservation,
   type ProxyUsageRow,
 } from "./proxyUsage.ts";
 import { readSourceManagementKey } from "./UsageLimitSources.ts";
@@ -73,8 +71,6 @@ export interface ProxyUsageTag {
 export interface ProxyUsageTaggingService {
   /** Null unless the endpoint is the address of a hub whose request ledger answers. */
   readonly tagFor: (input: ProxyUsageTagInput) => Effect.Effect<ProxyUsageTag | null>;
-  /** Records a response a tagged process received; returns at once and never fails. */
-  readonly observe: (observation: ProxyUsageObservation) => void;
 }
 
 /** What T3 knows about one enabled hub that keeps a request ledger. */
@@ -99,7 +95,7 @@ export class ProxyUsageLedger extends Context.Service<
     readonly read: (threadIds: ReadonlyArray<ThreadId>) => Effect.Effect<
       {
         /** Hub rows, and Claude's own figures with their hub for responses without one yet. */
-        readonly rows: ReadonlyArray<ProxyUsageRow & { readonly sourceId: string | null }>;
+        readonly rows: ReadonlyArray<ProxyUsageRow>;
         /** By source id. A hub missing here was removed, disabled or has its ledger off. */
         readonly hubs: ReadonlyMap<string, ProxyUsageHubImport>;
       },
@@ -211,32 +207,7 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  // Responses are written as they stream in. A failed batch goes back on the queue, and what is
-  // left is written when the server stops, so a seen response is never mistaken for an unseen one.
-  const observations = yield* Queue.unbounded<ProxyUsageObservation>();
-  const writeObservations = (batch: ReadonlyArray<ProxyUsageObservation>) =>
-    batch.length === 0
-      ? Effect.void
-      : repository
-          .observe(batch)
-          .pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("proxy usage responses not recorded yet", { cause }).pipe(
-                Effect.andThen(Queue.offerAll(observations, batch)),
-                Effect.andThen(Effect.sleep("1 second")),
-              ),
-            ),
-          );
-  yield* Queue.takeAll(observations).pipe(
-    Effect.flatMap(writeObservations),
-    Effect.forever,
-    Effect.forkScoped,
-  );
-  const flushObservations = Queue.clear(observations).pipe(Effect.flatMap(writeObservations));
-  yield* Effect.addFinalizer(() => flushObservations.pipe(Effect.ignore));
-
   const runImport = Effect.gen(function* () {
-    yield* flushObservations;
     const tagPrefix = proxyUsageTagPrefix(yield* environment.getEnvironmentId);
     yield* Effect.forEach(
       yield* enabledHubs,
@@ -312,14 +283,10 @@ export const make = Effect.gen(function* () {
       });
     }
     return {
-      rows: yield* repository.usageForThreads(threadIds),
+      rows: yield* repository.rowsForThreads(threadIds),
       hubs,
     };
   });
-
-  const observe = (observation: ProxyUsageObservation) => {
-    Queue.offerUnsafe(observations, observation);
-  };
 
   const tagFor = Effect.fn("ProxyUsageLedger.tagFor")(function* (input: ProxyUsageTagInput) {
     const { baseUrl } = input;
@@ -364,7 +331,7 @@ export const make = Effect.gen(function* () {
   );
   yield* sync.pipe(Effect.forkScoped);
 
-  return ProxyUsageLedger.of({ sync, importAfter, read, tagFor, observe });
+  return ProxyUsageLedger.of({ sync, importAfter, read, tagFor });
 });
 
 export const layer = Layer.effect(ProxyUsageLedger, make).pipe(
@@ -376,7 +343,7 @@ export const layer = Layer.effect(ProxyUsageLedger, make).pipe(
 export class ProxyUsageTagging extends Context.Reference<ProxyUsageTaggingService>(
   "t3/usage/ProxyUsageTagging",
   {
-    defaultValue: () => ({ tagFor: () => Effect.succeed(null), observe: () => {} }),
+    defaultValue: () => ({ tagFor: () => Effect.succeed(null) }),
   },
 ) {}
 
@@ -384,6 +351,6 @@ export const layerTagging = Layer.effect(
   ProxyUsageTagging,
   Effect.gen(function* () {
     const ledger = yield* ProxyUsageLedger;
-    return { tagFor: ledger.tagFor, observe: ledger.observe };
+    return { tagFor: ledger.tagFor };
   }),
 );

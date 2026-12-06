@@ -3,8 +3,6 @@ import {
   ProviderInstanceId,
   ThreadId,
   type EnvironmentId,
-  type ProviderTurnId,
-  type TurnModelTokenUsage,
   type UsageTokenTotals,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -135,49 +133,28 @@ export function proxyUsageRecord(
     seq: request.seq,
     ...parts.value,
     responseId: nonEmpty(request.response_id),
-    model: nonEmpty(request.response_model) ?? nonEmpty(request.model) ?? "unknown",
+    // The model Claude asked for prices like Claude's own figures; an alias may answer as another.
+    model: nonEmpty(request.model) ?? nonEmpty(request.response_model) ?? "unknown",
     request,
     startedAtMs,
     finishedAtMs: Math.max(startedAtMs, finishedAtMs),
   };
 }
 
-/**
- * One measurement the usage panel counts: a hub row, or Claude's own figures for a response the
- * Claude adapter saw that has no hub row yet. Each response counts through exactly one of them.
- */
+/** One stored hub request, as the usage panel reads it. */
 export interface ProxyUsageRow {
-  readonly source: "hub" | "claude";
   readonly threadId: ThreadId;
   readonly driver: ProviderDriverKind;
   readonly providerInstanceId: ProviderInstanceId;
-  /** The turn the Claude adapter saw this response in; null for calls it never sees. */
-  readonly providerTurnId: ProviderTurnId | null;
   readonly model: string;
   /** Claude Code's native subagents; the main loop and its helper calls are not delegates. */
   readonly delegate: boolean;
-  /** The hub's times; null for Claude's own figures, which are placed over their turn. */
-  readonly startedAtMs: number | null;
-  readonly finishedAtMs: number | null;
+  /** The hub's clock; T3 does not correct for skew. */
+  readonly startedAtMs: number;
+  readonly finishedAtMs: number;
   readonly totals: UsageTokenTotals;
   /** The hub could not classify some tokens, so these totals are a floor. */
   readonly incomplete: boolean;
-  /** A hub row without a response id, which could be a response Claude's figures already cover. */
-  readonly unidentified: boolean;
-}
-
-/** A response the Claude adapter saw in a turn of a tagged process, with Claude's own usage for it. */
-export interface ProxyUsageObservation {
-  readonly responseId: string;
-  readonly threadId: ThreadId;
-  readonly providerTurnId: ProviderTurnId;
-  /** The usage limit source whose hub the process was tagged for. */
-  readonly sourceId: string;
-  readonly driver: ProviderDriverKind;
-  readonly providerInstanceId: ProviderInstanceId;
-  readonly delegate: boolean;
-  /** Input includes cache reads and writes, as in `TurnModelTokenUsage`. */
-  readonly usage: TurnModelTokenUsage;
 }
 
 const CUSTOM_HEADER_LINE = /^\s*([^:\s]+)\s*:/;

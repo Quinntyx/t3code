@@ -6120,6 +6120,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
       claudeLaunchArgParseOptions,
     ).flags;
     if (launchFlags["setting-sources"] !== undefined) return undefined;
+    // Claude resolves a relative config directory against its own cwd, not the one read here.
+    const configDirectory = adapterOptions.environment.CLAUDE_CONFIG_DIR?.trim() ?? "";
+    if (
+      adapterOptions.settings.homePath.trim().length === 0 &&
+      configDirectory.length > 0 &&
+      !path.isAbsolute(configDirectory)
+    ) {
+      return undefined;
+    }
     // Bedrock, Vertex and Foundry bypass the base URL, and managed settings would replace the
     // endpoint or the headers T3 sets, so the tag could not be trusted to reach the hub.
     for (const name of [
@@ -6132,6 +6141,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     }
     const managedEndpoint = yield* claudeManagedSettingsSetEndpoint(
       adapterOptions.environment,
+      homePath,
     ).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
@@ -6807,20 +6817,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         ) => {
           if (context.sealedMessageIds.has(messageId)) return false;
           const changed = recordClaudeMessageUsage(messages, messageId, model, usage);
-          const recorded = messages.get(messageId);
-          // The hub's row for this response replaces these figures once it arrives.
-          if (changed && context.usageHub !== null && recorded !== undefined) {
-            adapterOptions.usageTagging?.observe({
-              responseId: messageId,
-              threadId: context.input.threadId,
-              providerTurnId: context.providerTurnId,
-              sourceId: context.usageHub,
-              driver: CLAUDE_PROVIDER,
-              providerInstanceId: adapterOptions.instanceId,
-              delegate: messages === context.subagentMessages,
-              usage: recorded,
-            });
-          }
           if (changed) {
             context.turnUsageDirty = true;
             context.usageArrival ??= messageArrival.get(message);
