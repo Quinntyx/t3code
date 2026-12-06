@@ -752,7 +752,10 @@ export function EmailDraftComposer(props: {
       window.clearTimeout(syncTimerRef.current);
       syncTimerRef.current = null;
     }
-    const input = emailRequestAnswerInput(item, reply);
+    if (syncInFlightRef.current !== null) {
+      await syncInFlightRef.current;
+    }
+    const input = emailRequestAnswerInput(item, { type: reply.type, fields: fieldsRef.current });
     if (input === null || inFlight.current) return;
     inFlight.current = true;
     setSubmitting(true);
