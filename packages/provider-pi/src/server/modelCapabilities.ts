@@ -79,7 +79,10 @@ const originOf = (url: unknown) => {
 
 // Pi drops `serviceTiers` from models.json, so a hub model's tiers come from the hub that serves
 // its host. Like the discovery extension, the last hub listed for a host is the one that counts.
-function hubServiceTiers(model: unknown, hubModels: ReadonlyArray<HubModelCatalog>): unknown {
+function hubServiceTiers(
+  model: unknown,
+  hubModels: ReadonlyArray<HubModelCatalog>,
+): ReadonlyArray<HubServiceTier> | undefined {
   const origin = originOf(recordField(model, "baseUrl"));
   if (origin === undefined) return undefined;
   for (let index = hubModels.length - 1; index >= 0; index -= 1) {
@@ -90,16 +93,7 @@ function hubServiceTiers(model: unknown, hubModels: ReadonlyArray<HubModelCatalo
   return undefined;
 }
 
-/**
- * The speed tiers T3 offers for a Pi model: its own `serviceTiers` (set by a provider extension),
- * else its hub's. The picker and the tier the adapter sends both read this one list.
- */
-export function piSpeedTiers(
-  model: unknown,
-  hubModels: ReadonlyArray<HubModelCatalog> = [],
-): ReadonlyArray<HubServiceTier> {
-  const own = recordField(model, "serviceTiers");
-  const tiers = own === undefined ? hubServiceTiers(model, hubModels) : own;
+function normalizeSpeedTiers(tiers: unknown): ReadonlyArray<HubServiceTier> {
   if (!Array.isArray(tiers)) return [];
   const speeds = new Map<string, HubServiceTier>();
   for (const tier of tiers) {
@@ -113,6 +107,18 @@ export function piSpeedTiers(
     });
   }
   return [...speeds.values()];
+}
+
+/**
+ * The speed tiers T3 offers for a Pi model: its own `serviceTiers` (set by a provider extension)
+ * when they name any, else its hub's. The picker and the tier the adapter sends both read this.
+ */
+export function piSpeedTiers(
+  model: unknown,
+  hubModels: ReadonlyArray<HubModelCatalog> = [],
+): ReadonlyArray<HubServiceTier> {
+  const own = normalizeSpeedTiers(recordField(model, "serviceTiers"));
+  return own.length > 0 ? own : normalizeSpeedTiers(hubServiceTiers(model, hubModels));
 }
 
 // T3's injected extension sends the chosen id as the request's `service_tier`.

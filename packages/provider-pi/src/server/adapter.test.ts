@@ -300,7 +300,11 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
             ...(currentModel === "default"
               ? {}
               : {
-                  model: {
+                  model: models.find(
+                    (model) =>
+                      Predicate.isObject(model) &&
+                      `${String(model["provider"])}/${String(model["id"])}` === currentModel,
+                  ) ?? {
                     provider: currentModel.slice(0, currentModel.indexOf("/")),
                     id: currentModel.slice(currentModel.indexOf("/") + 1),
                   },
@@ -2795,6 +2799,13 @@ describe("PiAdapterV2", () => {
       const host = yield* ProviderHost.ProviderHost;
       const fake = yield* makeFakePi;
       const hub = "http://hub.test:8317";
+      const fastTier = [{ id: "priority", name: "Fast" }];
+      let hubCatalog: ReadonlyArray<ProviderHost.HubModelCatalog> = [
+        {
+          url: hub,
+          models: [{ id: "gpt-6.2-sol", serviceTiers: fastTier }, { id: "glm-5.3-flash" }],
+        },
+      ];
       fake.queueModels([
         {
           provider: "columbia-codex",
@@ -2808,15 +2819,8 @@ describe("PiAdapterV2", () => {
       const { runtime, takeEvent } = yield* openRuntime(fake).pipe(
         Effect.provideService(ProviderHost.ProviderHost, {
           ...host,
-          hubModels: Effect.succeed([
-            {
-              url: hub,
-              models: [
-                { id: "gpt-6.2-sol", serviceTiers: [{ id: "priority", name: "Fast" }] },
-                { id: "glm-5.3-flash" },
-              ],
-            },
-          ]),
+          hubModels: Effect.sync(() => hubCatalog),
+          cachedHubModels: Effect.sync(() => hubCatalog),
         }),
       );
       const providerThread = yield* runtime.ensureThread({
@@ -2865,13 +2869,24 @@ describe("PiAdapterV2", () => {
       yield* turn("Unset", undefined, 5);
       yield* turn("Hub fast", "priority", 6, "cliproxyapi/gpt-6.2-sol");
       yield* turn("Not offered", "priority", 7, "cliproxyapi/glm-5.3-flash");
+      // The hub lists a tier mid-session; the next turn reads it from the cached catalog.
+      hubCatalog = [
+        {
+          url: hub,
+          models: [
+            { id: "gpt-6.2-sol", serviceTiers: fastTier },
+            { id: "glm-5.3-flash", serviceTiers: fastTier },
+          ],
+        },
+      ];
+      yield* turn("Hub added a tier", "priority", 8, "cliproxyapi/glm-5.3-flash");
       // A Fast flag saved before the hub listed tiers no longer runs the `:fast` sibling.
-      yield* turn("Stale fast", undefined, 8, "cliproxyapi/gpt-6.2-sol", true);
+      yield* turn("Stale fast", undefined, 9, "cliproxyapi/gpt-6.2-sol", true);
       // Pi reloads glm-5.3-flash under the same slug, now with its own tier.
       fake.queueModels([
         { provider: "cliproxyapi", id: "glm-5.3-flash", serviceTiers: [{ id: "fast" }] },
       ]);
-      yield* turn("Reloaded", "fast", 9, "cliproxyapi/glm-5.3-flash");
+      yield* turn("Reloaded", "fast", 10, "cliproxyapi/glm-5.3-flash");
 
       assert.deepEqual(fake.promptServiceTiers, [
         "priority",
@@ -2881,6 +2896,7 @@ describe("PiAdapterV2", () => {
         null,
         "priority",
         null,
+        "priority",
         null,
         "fast",
       ]);
@@ -2892,7 +2908,7 @@ describe("PiAdapterV2", () => {
       );
       assert.deepEqual(
         fake.promptThinkingLevels,
-        Array.from({ length: 9 }, () => "high"),
+        Array.from({ length: 10 }, () => "high"),
       );
       assert.deepEqual(
         fake
@@ -2906,6 +2922,8 @@ describe("PiAdapterV2", () => {
           `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
           `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
           `/${PI_T3_SERVICE_TIER_COMMAND} ultrafast`,
+          `/${PI_T3_SERVICE_TIER_COMMAND}`,
+          `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
           `/${PI_T3_SERVICE_TIER_COMMAND}`,
           `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
           `/${PI_T3_SERVICE_TIER_COMMAND}`,

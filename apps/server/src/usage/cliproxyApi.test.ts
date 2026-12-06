@@ -1034,6 +1034,8 @@ describe("CLIProxyAPI v8 provider discovery", () => {
               { id: "explode-mid", service_tiers: null },
               { id: "z-ai/glm-5.3-flash", service_tiers: "fast" },
               { id: " " },
+              { id: null },
+              "not a model",
             ],
           },
         },

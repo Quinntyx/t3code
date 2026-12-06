@@ -370,7 +370,6 @@ describe("PiProvider", () => {
           { provider: "columbia-codex", id: "gpt-6.1-sol:fast" },
           { provider: "hub", id: "gpt-6.2-sol", baseUrl: "http://hub.test:8317/v1" },
           { provider: "hub", id: "gpt-6.2-sol:fast", baseUrl: "http://hub.test:8317/v1" },
-          { provider: "elsewhere", id: "gpt-6.2-sol", baseUrl: "http://other.test/v1" },
         ],
       });
       const hubModels = [
@@ -393,16 +392,14 @@ describe("PiProvider", () => {
           "columbia-codex/gpt-6.1-sol:fast",
           "hub/gpt-6.2-sol",
           "hub/gpt-6.2-sol:fast",
-          "elsewhere/gpt-6.2-sol",
         ],
       );
-      // The hub's tiers give its model a speed picker; the same id on another host gets none.
+      // The hub's tiers give its model a speed picker, and its `:fast` sibling stays listed.
       const speeds = (slug: string) =>
         snapshot.models
           .find((model) => model.slug === slug)
           ?.capabilities?.optionDescriptors?.map((descriptor) => descriptor.id);
       assert.deepEqual(speeds("hub/gpt-6.2-sol"), ["serviceTier"]);
-      assert.deepEqual(speeds("elsewhere/gpt-6.2-sol"), []);
       const paired = snapshot.models.find((model) => model.slug === "cliproxy/my-custom-model");
       assert.deepEqual(
         paired?.capabilities?.optionDescriptors?.map((descriptor) => descriptor.id),

@@ -122,16 +122,18 @@ function addHubModels(pi: ExtensionAPI, models: ReadonlyArray<RegistryModel>) {
   }
   if (catalogs.size === 0) return;
   const byProvider = new Map<string, RegistryModel[]>();
+  // Virtual models have no baseUrl and fail registration; Pi keeps them apart and re-adds them.
   for (const model of models) {
+    if (!model.baseUrl) continue;
     byProvider.set(model.provider, [...(byProvider.get(model.provider) ?? []), model]);
   }
   for (const [provider, existing] of byProvider) {
-    const catalog = existing
-      .map((model) => catalogs.get(originOf(model.baseUrl) ?? ""))
-      .find((entry) => entry !== undefined);
-    if (!catalog || !existing[0]) continue;
+    // Clone from a model on the hub's host, so added models reach that hub.
+    const source = existing.find((model) => catalogs.has(originOf(model.baseUrl) ?? ""));
+    const catalog = source && catalogs.get(originOf(source.baseUrl) ?? "");
+    if (!source || !catalog) continue;
     // Another model's speed tiers must not reach the hub's models through the template.
-    const { serviceTiers: _templateTiers, ...template } = existing[0] as RegistryModel & {
+    const { serviceTiers: _templateTiers, ...template } = source as RegistryModel & {
       readonly serviceTiers?: unknown;
     };
     const known = new Set(existing.map((model) => model.id));

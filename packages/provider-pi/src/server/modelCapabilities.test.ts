@@ -29,6 +29,11 @@ describe("piSpeedTiers", () => {
       expected: [],
     },
     {
+      label: "its hub's tiers when its own name none",
+      model: { id: "x", baseUrl: "http://hub.test:8317/v1", serviceTiers: [{ id: " " }] },
+      expected: fast,
+    },
+    {
       label: "the model's own tiers over its hub's",
       model: { id: "x", baseUrl: "http://hub.test:8317/v1", serviceTiers: [{ id: "ultrafast" }] },
       expected: [{ id: "ultrafast", name: "ultrafast" }],

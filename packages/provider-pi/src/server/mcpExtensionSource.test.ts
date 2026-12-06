@@ -10,7 +10,7 @@ import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server
 import { PI_T3_MCP_EXTENSION_SOURCE, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
 import { loadMcpBridge } from "./mcpBridge.testkit.ts";
 
-type PiModelRef = { provider: string; id?: string };
+type PiModelRef = { provider: string; id?: string; baseUrl?: string };
 
 type RequestHook = (
   event: { payload: unknown },
@@ -574,13 +574,14 @@ async function loadRequestHook() {
 describe("Pi service tier", () => {
   it("sends the tier only for the model it was set on, until Standard clears it", async () => {
     const hook = await loadRequestHook();
-    const sol = { provider: "cliproxyapi", id: "gpt-6.1-sol" };
+    const sol = { provider: "cliproxyapi", id: "gpt-6.1-sol", baseUrl: "http://hub.test/v1" };
     const payload = { model: "gpt-6.1-sol", reasoning: { effort: "high" } };
     assert.isUndefined(hook({ payload }, { model: sol }));
 
     await hook.setServiceTier("priority", sol);
     assert.deepEqual(hook({ payload }, { model: sol }), { ...payload, service_tier: "priority" });
     assert.isUndefined(hook({ payload }, { model: { provider: "cliproxyapi", id: "other" } }));
+    assert.isUndefined(hook({ payload }, { model: { ...sol, baseUrl: "http://elsewhere/v1" } }));
     assert.isUndefined(hook({ payload }, { model: { provider: "anthropic", id: "gpt-6.1-sol" } }));
 
     await hook.setServiceTier("", sol);

@@ -41,9 +41,10 @@ exposes. Keep the provider and its key in Pi's `models.json` with at least one m
 added models copy for reasoning, input types, and limits. A model you list yourself keeps its own
 settings. When the hub lists a model with `service_tiers`, that model on the hub's host gets the
 speed picker described below, whether you listed it or the hub added it. T3 Code rereads the hub
-when it checks Pi or starts a turn, at most once a minute; models the hub adds reach a Pi session
-when that session starts. A hub that has never answered adds nothing; one that stops answering
-keeps its last list.
+when it checks Pi or opens a session, at most once a minute (every 15 seconds while the hub does
+not answer), and each turn uses the latest list. Models the hub adds reach a Pi session when that
+session starts. A hub that has never answered adds nothing; one that stops answering keeps its
+last list.
 
 ## What Carries Over
 

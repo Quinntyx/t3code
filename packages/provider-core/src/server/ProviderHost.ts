@@ -70,6 +70,8 @@ export class ProviderHost extends Context.Service<
     readonly resolveExtractedTextPath?: (path: string) => Effect.Effect<string | undefined>;
     /** Catalogs of this environment's enabled usage hubs; never fails. */
     readonly hubModels?: Effect.Effect<ReadonlyArray<HubModelCatalog>>;
+    /** The catalogs `hubModels` last read, without waiting on a hub. */
+    readonly cachedHubModels?: Effect.Effect<ReadonlyArray<HubModelCatalog>>;
     /**
      * Counts a running agent for local server discovery, so listeners carrying its
      * T3CODE_THREAD_ID show under its thread. Call the returned function when it stops.

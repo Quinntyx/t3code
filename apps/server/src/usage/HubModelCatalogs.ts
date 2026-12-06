@@ -152,5 +152,8 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
     return catalogsFor(next, latestKeys);
   });
 
-  return permit.withPermits(1)(read());
+  return {
+    read: permit.withPermits(1)(read()),
+    cached: Ref.get(cache).pipe(Effect.map((entries) => catalogsFor(entries, [...entries.keys()]))),
+  };
 });

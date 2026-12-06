@@ -94,8 +94,11 @@ it.effect(
   () => {
     const hub = setup({ hub: hubConfig(HUB) }, [[HUB, { models: ["cliproxyapi/first"] }]]);
     return Effect.gen(function* () {
-      const catalogs = yield* makeHubModelCatalogs;
+      const { read: catalogs, cached } = yield* makeHubModelCatalogs;
       assert.deepEqual(yield* catalogs, [{ url: HUB, models: [{ id: "cliproxyapi/first" }] }]);
+      assert.equal(hub.reads.length, 1);
+      // The cached read answers from the last read without asking the hub.
+      assert.deepEqual(yield* cached, [{ url: HUB, models: [{ id: "cliproxyapi/first" }] }]);
       assert.equal(hub.reads.length, 1);
 
       yield* TestClock.adjust(Duration.seconds(59));
@@ -132,7 +135,7 @@ it.effect(
     );
     return Effect.gen(function* () {
       const settings = yield* ServerSettings.ServerSettingsService;
-      const catalogs = yield* makeHubModelCatalogs;
+      const { read: catalogs } = yield* makeHubModelCatalogs;
 
       // Two identical sources at HUB read once; OTHER_HUB reads once.
       assert.deepEqual(modelsOnly(yield* catalogs), [
@@ -240,7 +243,7 @@ it.effect("keeps last-known-good models on a transient secret lookup failure", (
     { getSecret: () => resolvedSecret },
   );
   return Effect.gen(function* () {
-    const catalogs = yield* makeHubModelCatalogs;
+    const { read: catalogs } = yield* makeHubModelCatalogs;
     assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/gpt-6.2-sol"]]);
     assert.equal(hub.reads.length, 1);
 

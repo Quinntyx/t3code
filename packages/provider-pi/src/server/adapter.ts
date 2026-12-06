@@ -949,9 +949,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       let discoveredModels: ReadonlyArray<unknown> | null = null;
       // Pi's own inventory plus T3 custom models; null trusts a Fast choice before discovery.
       let availableModels: Set<string> | null = null;
-      // Refreshed each turn, so a tier the picker shows is a tier the turn can send.
+      // Updated from the cached catalog each turn, which the picker reads too; never waits on a hub.
       let currentHubModels = hubModels;
-      // The record set_model returned, which can be newer than discovery when Pi reloads a model.
+      // Pi's current record of the model it runs, which can change under one slug when Pi reloads.
       let runningModel: unknown = undefined;
       const piModelSlug = (model: unknown) =>
         `${recordString(model, "provider")}/${recordString(model, "id")}`;
@@ -3576,7 +3576,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       );
 
       const applySelection = Effect.fnUntraced(function* (modelSelection: ModelSelection) {
-        currentHubModels = yield* host.hubModels ?? Effect.succeed(currentHubModels);
+        currentHubModels = yield* host.cachedHubModels ?? Effect.succeed(currentHubModels);
         const thinking = getModelSelectionStringOptionValue(modelSelection, "thinking");
         // Fast on a paired catalog model runs its exact `:fast` sibling slug.
         const model = dispatchModel(modelSelection);
@@ -3590,6 +3590,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           const stateModel = recordField(state, "model");
           const piModel = `${recordString(stateModel, "provider")}/${recordString(stateModel, "id")}`;
           modelDrifted = modelCached && piModel !== appliedModel;
+          if (!modelDrifted) runningModel = stateModel;
           appliedThinking = recordString(state, "thinkingLevel") ?? null;
         }
         if (modelSelection.model === PI_INHERIT_MODEL_SLUG) {

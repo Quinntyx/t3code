@@ -94,6 +94,24 @@ describe("Pi hub model catalogs", () => {
     ]);
   });
 
+  it("clones hub models from a model on the hub's host and never writes virtual models", async () => {
+    const elsewhere = { ...sol, id: "local-model", baseUrl: "http://other.test:9000/v1" };
+    const env = withHubModelsEnvironment({}, [
+      { url: "http://hub.test:8317", models: [{ id: "gpt-6.1-sol" }, { id: "hub-only" }] },
+    ]);
+
+    const virtual = { provider: "cliproxyapi", id: "auto", api: "pi-virtual" };
+    const [registered] = await startSession(env, [elsewhere, virtual, sol]);
+    assert.notInclude(registered?.config.models.map((model) => model.id) ?? [], "auto");
+
+    assert.deepEqual(registered?.config.models.at(-1), {
+      ...sol,
+      id: "hub-only",
+      name: "hub-only",
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    });
+  });
+
   it("leaves providers alone without a catalog or with nothing new in it", async () => {
     assert.deepEqual(await startSession({}, [sol, direct]), []);
     const known = JSON.stringify([{ url: "http://hub.test:8317", models: ["gpt-6.1-sol"] }]);

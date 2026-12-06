@@ -306,8 +306,9 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // choosing the model. T3 checks the tier against the model, including tiers its hub lists that
   // Pi never sees; requests for any other model, such as another extension's, carry none.
   let serviceTier: { readonly id: string; readonly model: string | undefined } | undefined;
-  const modelKey = (model: { provider?: string; id?: string } | undefined) =>
-    model ? model.provider + "/" + model.id : undefined;
+  // The endpoint is part of the key: one slug can move to another endpoint when Pi reloads it.
+  const modelKey = (model: { provider?: string; id?: string; baseUrl?: string } | undefined) =>
+    model ? model.provider + "/" + model.id + " " + model.baseUrl : undefined;
   pi.registerCommand(SERVICE_TIER_COMMAND, {
     description: "Set the service tier T3 Code sends with provider requests",
     handler: async (args, ctx) => {

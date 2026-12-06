@@ -146,13 +146,9 @@ const HubProviders = Schema.Struct({
   ),
 });
 type HubManagementProvider = (typeof HubProviders.Type)["providers"][number];
-// GET /v8/management/models, the hub's exposed catalog in OpenAI list form. Speed tiers are read
-// leniently by `hubServiceTiers` so one malformed tier never discards the whole catalog.
-const HubModels = Schema.Struct({
-  data: Schema.Array(
-    Schema.Struct({ id: Schema.String, service_tiers: Schema.optional(Schema.Unknown) }),
-  ),
-});
+// GET /v8/management/models, the hub's exposed catalog in OpenAI list form. Entries and their speed
+// tiers are read one by one, so a malformed one never discards the whole catalog.
+const HubModels = Schema.Struct({ data: Schema.Array(Schema.Unknown) });
 
 const nonEmptyString = (value: unknown) =>
   typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
@@ -1004,10 +1000,13 @@ export const makeCliproxyApi = Effect.gen(function* () {
       Effect.flatMap(decodeHubModels),
       Effect.map((response) => {
         const models = new Map<string, HubCatalogModel>();
-        for (const { id, service_tiers } of response.data) {
+        for (const entry of response.data) {
+          const id = Predicate.isObject(entry) ? entry["id"] : undefined;
           // Pi rejects a whole inventory over one blank id.
-          if (id.trim() === "" || models.get(id)?.serviceTiers) continue;
-          const serviceTiers = hubServiceTiers(service_tiers);
+          if (typeof id !== "string" || id.trim() === "" || models.get(id)?.serviceTiers) continue;
+          const serviceTiers = hubServiceTiers(
+            Predicate.isObject(entry) ? entry["service_tiers"] : undefined,
+          );
           if (serviceTiers.length > 0) models.set(id, { id, serviceTiers });
           else if (!models.has(id)) models.set(id, { id });
         }
