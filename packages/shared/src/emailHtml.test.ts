@@ -71,4 +71,13 @@ describe("renderEmailMarkdownToHtml", () => {
     expect(html).toContain('text-align:center;"');
     expect(html).not.toContain("text-align:left;text-align:center;");
   });
+
+  it("renders non-1 ordered lists directly following a paragraph to match TipTap", () => {
+    const html = renderEmailMarkdownToHtml(["Agenda", "2. Start here", "3. Next"].join("\n"));
+    expect(html).toContain("<p ");
+    expect(html).toContain("Agenda</p>");
+    expect(html).toContain('<ol start="2"');
+    expect(html).toContain("Start here</li>");
+    expect(html).toContain("Next</li>");
+  });
 });

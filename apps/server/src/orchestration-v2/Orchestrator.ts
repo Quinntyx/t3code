@@ -11832,6 +11832,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         !pendingRevisionAdvances &&
         !emailRecordReplaces(existing.emailStatus, command.emailStatus);
       const nextInitialDraft = existing?.initialDraft ?? command.initialDraft ?? existing?.draft;
+      const nextLastAgentDraft =
+        command.lastAgentDraft ?? existing?.lastAgentDraft ?? nextInitialDraft;
       const nextDraftRevision = pendingRevisionAdvances
         ? candidateDraftRevision
         : Math.max(candidateDraftRevision, existingDraftRevision);
@@ -11876,6 +11878,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             accounts: command.accounts,
             draft: nextDraft,
             ...(nextInitialDraft === undefined ? {} : { initialDraft: nextInitialDraft }),
+            ...(nextLastAgentDraft === undefined ? {} : { lastAgentDraft: nextLastAgentDraft }),
             draftRevision: nextDraftRevision,
             agentSeenRevision: nextAgentSeenRevision,
             ...(nextLastEditedBy === undefined ? {} : { lastEditedBy: nextLastEditedBy }),

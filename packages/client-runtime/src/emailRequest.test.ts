@@ -549,4 +549,53 @@ describe("emailRequest client-runtime helpers", () => {
 
     unregisterParent();
   });
+
+  it("preserves raw typing delimiters on autosave ack, caches subscribers stably, and enforces in-flight upload caps", async () => {
+    const item = makeItem("typing-1", 1, { draftRevision: 1 });
+    const echoTransport: EmailDraftSyncTransport = {
+      updateDraft: async (input) => ({
+        ok: true,
+        result: {
+          draft: input.draft,
+          revision: input.baseRevision + 1,
+          lastEditedBy: "user",
+        },
+      }),
+    };
+
+    const subA = emailDraftController.getSubscriber(envId, threadId, item.id);
+    const subB = emailDraftController.getSubscriber(envId, threadId, item.id);
+    expect(subA).toBe(subB);
+
+    emailDraftController.reconcile(envId, item, echoTransport);
+    emailDraftController.edit(envId, item, {
+      ...emailComposerFields(item.draft),
+      to: "ada@example.com, ",
+      subject: "Quarterly update ",
+    });
+    expect(await emailDraftController.flushDraft(envId, threadId, item.id)).toBe(true);
+    const snap = emailDraftController.getSnapshot(envId, item);
+    expect(snap.fields.to).toBe("ada@example.com, ");
+    expect(snap.fields.subject).toBe("Quarterly update ");
+    expect(snap.dirty).toBe(false);
+    expect(snap.baseRevision).toBe(2);
+
+    // Reserve in-flight bytes and verify an overlapping batch respects the remaining budget.
+    const release = emailDraftController.reserveUploadSlot(envId, item, 20 * 1024 * 1024);
+    const afterReserve = emailDraftController.getSnapshot(envId, item);
+    const batch = validateEmailAttachmentBatch(
+      afterReserve.fields.attachments,
+      [{ name: "second.bin", sizeBytes: 10 * 1024 * 1024 }],
+      undefined,
+      {
+        count: afterReserve.pendingUploadFileCount,
+        bytes: afterReserve.pendingUploadBytes,
+      },
+    );
+    expect(batch.ok).toBe(false);
+    expect(batch.accepted).toEqual([]);
+    release();
+    expect(emailDraftController.getSnapshot(envId, item).pendingUploadFileCount).toBe(0);
+    expect(emailDraftController.getSnapshot(envId, item).pendingUploadBytes).toBe(0);
+  });
 });

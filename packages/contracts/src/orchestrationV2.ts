@@ -2045,6 +2045,8 @@ const OrchestrationV2EmailRequestFields = {
   accounts: Schema.Array(OrchestrationV2EmailAccount),
   draft: OrchestrationV2EmailDraft,
   initialDraft: Schema.optional(OrchestrationV2EmailDraft),
+  /** Snapshot of the agent's latest draft (`compose_email` or `edit_email_draft`), used to diff user edits. */
+  lastAgentDraft: Schema.optional(OrchestrationV2EmailDraft),
   draftRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
   agentSeenRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
   lastEditedBy: Schema.optional(OrchestrationV2EmailDraftEditor),
@@ -4329,6 +4331,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     accounts: Schema.Array(OrchestrationV2EmailAccount),
     draft: OrchestrationV2EmailDraft,
     initialDraft: Schema.optional(OrchestrationV2EmailDraft),
+    lastAgentDraft: Schema.optional(OrchestrationV2EmailDraft),
     draftRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
     agentSeenRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
     lastEditedBy: Schema.optional(OrchestrationV2EmailDraftEditor),

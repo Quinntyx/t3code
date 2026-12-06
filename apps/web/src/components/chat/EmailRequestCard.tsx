@@ -200,8 +200,14 @@ function ReplyToPicker(props: {
   const [unavailableReason, setUnavailableReason] = useState<string | null>(null);
   const [messages, setMessages] = useState<ReadonlyArray<EmailMessageSummary>>([]);
   const [selectedAccount, setSelectedAccount] = useState<string | undefined>(props.defaultAccount);
+  const [syncedDefaultAccount, setSyncedDefaultAccount] = useState(props.defaultAccount);
+  if (props.defaultAccount !== syncedDefaultAccount) {
+    setSyncedDefaultAccount(props.defaultAccount);
+    setSelectedAccount(props.defaultAccount);
+  }
   const [accounts, setAccounts] = useState<ReadonlyArray<string>>([]);
   const requestSeqRef = useRef(0);
+  const skipNextAccountSearchRef = useRef<string | undefined>(undefined);
 
   const executeSearch = async (nextQuery: string, accountOverride?: string) => {
     const seq = ++requestSeqRef.current;
@@ -223,13 +229,15 @@ function ReplyToPicker(props: {
       setMessages(result.value.messages);
       const resolvedAccount = result.value.account ?? result.value.accounts[0];
       if (resolvedAccount && resolvedAccount !== selectedAccount) {
+        // Server fell back to an inbox account name; update the selector without firing a duplicate search.
+        skipNextAccountSearchRef.current = resolvedAccount;
         setSelectedAccount(resolvedAccount);
       }
       return;
     }
     if (isAtomCommandInterrupted(result)) return;
     setAvailable(false);
-    setUnavailableReason(emailRequestFailureMessage(squashAtomCommandFailure(result)));
+    setUnavailableReason(gt("Could not search inbox right now."));
   };
 
   const runSearchFromEffect = useEffectEvent(executeSearch);
@@ -237,6 +245,14 @@ function ReplyToPicker(props: {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads inbox results while the reply picker popover is open
   useEffect(() => {
     if (!open) return;
+    if (
+      skipNextAccountSearchRef.current !== undefined &&
+      skipNextAccountSearchRef.current === selectedAccount
+    ) {
+      skipNextAccountSearchRef.current = undefined;
+      return;
+    }
+    skipNextAccountSearchRef.current = undefined;
     const timer = window.setTimeout(
       () => {
         void runSearchFromEffect(query, selectedAccount);
@@ -313,7 +329,7 @@ function ReplyToPicker(props: {
               {messages.map((message) => {
                 const subject = headerValue(message.headers, "Subject") || gt("(no subject)");
                 const from = headerValue(message.headers, "From") || message.account;
-                const busy = pickingId === message.messageId;
+                const busy = pickingId !== null;
                 return (
                   <div
                     key={`${message.account}:${message.messageId}`}
@@ -402,8 +418,11 @@ export function EmailDraftComposer(props: {
 
   const itemThreadId = item.threadId;
   const itemId = item.id;
-  const subscribeToDraft = (listener: () => void) =>
-    emailDraftController.subscribe(props.environmentId, itemThreadId, itemId, listener);
+  const subscribeToDraft = emailDraftController.getSubscriber(
+    props.environmentId,
+    itemThreadId,
+    itemId,
+  );
   const snapshot = useSyncExternalStore(subscribeToDraft, () =>
     emailDraftController.getSnapshot(props.environmentId, item),
   );
@@ -421,15 +440,22 @@ export function EmailDraftComposer(props: {
     setSeenExternalBodyVersion(externalBodyVersion);
     setBodyCursor(fields.body.length);
   }
-  const [showCcManual, setShowCcManual] = useState(false);
-  const [showBccManual, setShowBccManual] = useState(false);
+  // Latch Cc/Bcc visibility once populated so clearing a prefilled address never unmounts a focused input.
+  const [showCcManual, setShowCcManual] = useState(() => fields.cc.trim().length > 0);
+  const [showBccManual, setShowBccManual] = useState(() => fields.bcc.trim().length > 0);
+  if (!showCcManual && fields.cc.trim().length > 0) {
+    setShowCcManual(true);
+  }
+  if (!showBccManual && fields.bcc.trim().length > 0) {
+    setShowBccManual(true);
+  }
   const [uploading, setUploading] = useState<ReadonlyArray<UploadingAttachment>>([]);
   const [dragActive, setDragActive] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const showCc = showCcManual || fields.cc.trim().length > 0;
-  const showBcc = showBccManual || fields.bcc.trim().length > 0;
+  const showCc = showCcManual;
+  const showBcc = showBccManual;
   const visibleError = error ?? snapshot.syncError;
 
   const inFlight = useRef(false);
@@ -475,9 +501,10 @@ export function EmailDraftComposer(props: {
     void emailDraftController.keepUserVersion(props.environmentId, item);
   };
 
-  const uploadSingleFile = async (file: File) => {
+  const uploadSingleFile = async (file: File, releaseSlot: () => void) => {
     const connection = readPreparedConnection(props.environmentId);
     if (!connection) {
+      releaseSlot();
       setError(gt("Not connected to this environment."));
       return;
     }
@@ -492,6 +519,7 @@ export function EmailDraftComposer(props: {
       },
     });
     if (uploadMeta._tag !== "Success") {
+      releaseSlot();
       if (!isAtomCommandInterrupted(uploadMeta)) {
         const failure = squashAtomCommandFailure(uploadMeta);
         const detail =
@@ -508,6 +536,7 @@ export function EmailDraftComposer(props: {
     }
     const uploadUrl = resolveAssetUrl(connection.httpBaseUrl, uploadMeta.value.relativeUrl);
     if (!uploadUrl) {
+      releaseSlot();
       void deleteUpload({
         environmentId: props.environmentId,
         input: { attachmentId: uploadMeta.value.attachmentId },
@@ -523,6 +552,7 @@ export function EmailDraftComposer(props: {
         body: file,
       });
     } catch (cause) {
+      releaseSlot();
       void deleteUpload({
         environmentId: props.environmentId,
         input: { attachmentId: uploadMeta.value.attachmentId },
@@ -530,6 +560,7 @@ export function EmailDraftComposer(props: {
       throw cause;
     }
     if (!response.ok) {
+      releaseSlot();
       void deleteUpload({
         environmentId: props.environmentId,
         input: { attachmentId: uploadMeta.value.attachmentId },
@@ -544,26 +575,42 @@ export function EmailDraftComposer(props: {
       sizeBytes: file.size,
       source: { kind: "uploaded", attachmentId: uploadMeta.value.attachmentId },
     };
-    emailDraftController.appendAttachments(props.environmentId, item, [nextAttachment]);
+    releaseSlot();
+    const appended = emailDraftController.appendAttachments(props.environmentId, item, [
+      nextAttachment,
+    ]);
+    if (appended === null) {
+      void deleteUpload({
+        environmentId: props.environmentId,
+        input: { attachmentId: uploadMeta.value.attachmentId },
+      });
+    }
   };
 
   const uploadFiles = async (fileList: ReadonlyArray<File>) => {
     if (locked || fileList.length === 0) return;
     setError(null);
-    const existing = emailDraftController.getSnapshot(props.environmentId, item).fields.attachments;
+    const snap = emailDraftController.getSnapshot(props.environmentId, item);
     const validation = validateEmailAttachmentBatch(
-      existing,
+      snap.fields.attachments,
       fileList.map((file) => ({ name: file.name, sizeBytes: file.size, file })),
       m,
+      { count: snap.pendingUploadFileCount, bytes: snap.pendingUploadBytes },
     );
     if (validation.error !== null) {
       setError(validation.error);
     }
     if (validation.accepted.length === 0) return;
-    // Scope upload ownership across the whole batch so Send stays disabled between files.
+    // Scope upload ownership across the whole batch so Send stays disabled between files,
+    // and reserve per-file count/byte budgets up front so overlapping batches enforce caps.
     const batchEntries = validation.accepted.map((candidate) => ({
       file: candidate.file,
       tempId: randomUUID(),
+      releaseSlot: emailDraftController.reserveUploadSlot(
+        props.environmentId,
+        item,
+        candidate.file.size,
+      ),
     }));
     emailDraftController.beginUpload(props.environmentId, item);
     setUploading((current) => [
@@ -575,12 +622,13 @@ export function EmailDraftComposer(props: {
       })),
     ]);
     const runBatch = async () => {
-      for (const { file, tempId } of batchEntries) {
-        await uploadSingleFile(file)
+      for (const { file, tempId, releaseSlot } of batchEntries) {
+        await uploadSingleFile(file, releaseSlot)
           .catch(() => {
             setError(gt("Could not upload “{name}”.", { name: file.name }));
           })
           .finally(() => {
+            releaseSlot();
             setUploading((current) => current.filter((entry) => entry.tempId !== tempId));
           });
       }

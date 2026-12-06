@@ -2185,7 +2185,7 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:email:update-draft",
       tag: WS_METHODS.emailUpdateDraft,
       concurrency: {
-        mode: "singleFlight",
+        mode: "serial",
         key: ({ environmentId, input }) =>
           JSON.stringify([environmentId, input.threadId, input.turnItemId]),
       },

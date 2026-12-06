@@ -901,4 +901,61 @@ describe("provider-thread.updated", () => {
       ProviderThreadId.make("provider-thread-foreign"),
     ]);
   });
+
+  it("evicts pending email requests when their run rolls back and ignores updates from rolled-back runs", () => {
+    const emailItem = {
+      id: TurnItemId.make("item-email-rollback"),
+      threadId,
+      runId,
+      nodeId: "node-1",
+      ordinal: 1,
+      type: "email_request" as const,
+      status: "waiting" as const,
+      title: "Send email",
+      accounts: [{ name: "gmail", from: "Ada <ada@example.com>" }],
+      draft: {
+        account: "gmail",
+        to: ["bob@example.com"],
+        cc: [],
+        bcc: [],
+        subject: "Update",
+        body: "Hello",
+      },
+      draftRevision: 1,
+      emailStatus: "pending" as const,
+      createdAt: now,
+      updatedAt: now,
+    } as unknown as OrchestrationV2TurnItem;
+
+    const withDraft = applyOrchestrationV2ProjectionEvent({ ...emptyProjection, runs: [run] }, {
+      id: "event-email-created",
+      type: "turn-item.updated",
+      threadId,
+      runId,
+      occurredAt: now,
+      payload: emailItem,
+    } as OrchestrationV2DomainEvent);
+    expect(withDraft?.pendingEmailRequests?.map((item) => item.id)).toEqual([emailItem.id]);
+
+    const afterRollback = applyOrchestrationV2ProjectionEvent(withDraft, {
+      id: "event-run-rollback",
+      type: "run.updated",
+      threadId,
+      runId,
+      occurredAt: now,
+      payload: { ...run, status: "rolled_back" },
+    } as OrchestrationV2DomainEvent);
+    expect(afterRollback?.pendingEmailRequests).toEqual([]);
+
+    // A late turn-item.updated for the rolled-back run must not re-add the ghost draft.
+    const afterLateUpdate = applyOrchestrationV2ProjectionEvent(afterRollback, {
+      id: "event-email-late",
+      type: "turn-item.updated",
+      threadId,
+      runId,
+      occurredAt: now,
+      payload: emailItem,
+    } as OrchestrationV2DomainEvent);
+    expect(afterLateUpdate?.pendingEmailRequests).toEqual([]);
+  });
 });

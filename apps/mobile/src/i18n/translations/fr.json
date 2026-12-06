@@ -4884,7 +4884,7 @@
   "efe8657d62633cd4": "Effacer l’objectif",
   "cebceafe7ddc7d5d": "Retour sur l’approbation",
   "0830bd81f19bb753": "Envoyez votre réponse à l’approbation sans pièces jointes ni contexte ajouté.",
-  "2d896db836d2cf39": "Impossible de synchroniser les modifications du brouillon. L’agent risque de voir une version antérieure.",
+  "3a8a1b4f1f2b41d8": "Impossible de synchroniser les modifications du brouillon d’e-mail. Résolvez le conflit du brouillon ou appuyez de nouveau sur Envoyer pour envoyer votre message malgré tout.",
   "d15878f290283f53": "Impossible de modifier le message",
   "dd426ccfb3da6826": "Impossible d’ajouter la citation",
   "ba2b33c3082441c4": "Avec cette citation, le message serait trop long pour être envoyé. Raccourcissez le brouillon ou sélectionnez moins de texte.",

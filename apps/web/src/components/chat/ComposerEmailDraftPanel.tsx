@@ -6,13 +6,15 @@ import {
 import type { EnvironmentId } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
 import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, MailIcon } from "lucide-react";
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useState, useSyncExternalStore } from "react";
 
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { ComposerBanner } from "./ComposerBanner";
 import { EmailDraftComposer, useRegisterWebEmailDraftTransport } from "./EmailRequestCard";
+
+const NOOP_SUBSCRIBE = () => () => {};
 
 export const ComposerEmailDraftPanel = memo(function ComposerEmailDraftPanel(props: {
   readonly environmentId: EnvironmentId;
@@ -39,22 +41,33 @@ export const ComposerEmailDraftPanel = memo(function ComposerEmailDraftPanel(pro
     emailDraftController.pruneThread(props.environmentId, panelThreadId, activeIds);
   }, [props.environmentId, panelThreadId, pendingEmailRequests]);
 
-  if (pendingEmailRequests.length === 0) return null;
-
   const matchedIndex =
     selectedId === null
       ? -1
       : pendingEmailRequests.findIndex((candidate) => candidate.id === selectedId);
   const activeIndex = matchedIndex >= 0 ? matchedIndex : 0;
-  const activeItem = pendingEmailRequests[activeIndex]!;
-  const total = pendingEmailRequests.length;
-  const subjectPreview = activeItem.draft.subject.trim() || gt("(no subject)");
+  const activeItem = pendingEmailRequests[activeIndex];
+  const activeSubscribe =
+    activeItem !== undefined
+      ? emailDraftController.getSubscriber(props.environmentId, activeItem.threadId, activeItem.id)
+      : NOOP_SUBSCRIBE;
+  const activeSnapshot = useSyncExternalStore(activeSubscribe, () =>
+    activeItem !== undefined
+      ? emailDraftController.getSnapshot(props.environmentId, activeItem)
+      : null,
+  );
 
-  const goToIndex = async (nextIndex: number) => {
+  if (activeItem === undefined) return null;
+
+  const total = pendingEmailRequests.length;
+  const subjectPreview =
+    (activeSnapshot?.fields.subject ?? activeItem.draft.subject).trim() || gt("(no subject)");
+
+  const goToIndex = (nextIndex: number) => {
     const wrapped = (nextIndex + total) % total;
     const nextItem = pendingEmailRequests[wrapped];
     if (!nextItem || nextItem.id === activeItem.id) return;
-    await flushPendingEmailDraftEdits(props.environmentId, activeItem.threadId);
+    void emailDraftController.flushDraft(props.environmentId, activeItem.threadId, activeItem.id);
     setSelectedId(nextItem.id);
   };
 
@@ -93,7 +106,7 @@ export const ComposerEmailDraftPanel = memo(function ComposerEmailDraftPanel(pro
                   size="icon-xs"
                   variant="ghost"
                   aria-label={gt("Previous email draft")}
-                  onClick={() => void goToIndex(activeIndex - 1)}
+                  onClick={() => goToIndex(activeIndex - 1)}
                 >
                   <ChevronLeftIcon className="size-3.5" />
                 </Button>
@@ -105,7 +118,7 @@ export const ComposerEmailDraftPanel = memo(function ComposerEmailDraftPanel(pro
                   size="icon-xs"
                   variant="ghost"
                   aria-label={gt("Next email draft")}
-                  onClick={() => void goToIndex(activeIndex + 1)}
+                  onClick={() => goToIndex(activeIndex + 1)}
                 >
                   <ChevronRightIcon className="size-3.5" />
                 </Button>

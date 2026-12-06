@@ -60,6 +60,7 @@ const withService = <A, E>(
     readonly workspaceRoot?: string;
     readonly baseDir?: string;
     readonly attachmentsDir?: string;
+    readonly replyHeaders?: Readonly<Record<string, string>>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -70,6 +71,7 @@ const withService = <A, E>(
     let cardId: string = turnItemId;
     let cardDraft = drafted;
     let cardInitialDraft: OrchestrationV2EmailDraft | undefined = drafted;
+    let cardLastAgentDraft: OrchestrationV2EmailDraft | undefined = drafted;
     let cardRevision = 1;
     let cardSeenRevision = 1;
     let cardLastEditedBy: "agent" | "user" = "agent";
@@ -138,7 +140,7 @@ const withService = <A, E>(
             timestamp: 1,
             tags: ["unread"],
             headersTruncated: false,
-            headers: {
+            headers: options.replyHeaders ?? {
               From: "Ada <ada@example.invalid>",
               To: "Ada <ada@gmail.com>, Bob <bob@example.invalid>",
               Cc: "Carol <carol@example.invalid>",
@@ -198,6 +200,9 @@ const withService = <A, E>(
                     accounts,
                     draft: cardDraft,
                     ...(cardInitialDraft === undefined ? {} : { initialDraft: cardInitialDraft }),
+                    ...(cardLastAgentDraft === undefined
+                      ? {}
+                      : { lastAgentDraft: cardLastAgentDraft }),
                     draftRevision: cardRevision,
                     agentSeenRevision: cardSeenRevision,
                     lastEditedBy: cardLastEditedBy,
@@ -225,6 +230,9 @@ const withService = <A, E>(
             ) {
               if (!recorded) {
                 cardInitialDraft = command.initialDraft ?? command.draft;
+                cardLastAgentDraft = command.lastAgentDraft ?? cardInitialDraft;
+              } else if (command.lastAgentDraft !== undefined) {
+                cardLastAgentDraft = command.lastAgentDraft;
               }
               recorded = true;
               emailStatus = command.emailStatus;
@@ -1064,4 +1072,223 @@ it.effect(
         );
       }).pipe(Effect.provide(NodeServices.layer)),
     ),
+);
+
+it.effect(
+  "binds read-before-edit receipts per caller session and keeps agent edits out of user edit diffs",
+  () =>
+    withService(({ service, dispatched }) =>
+      Effect.gen(function* () {
+        const created = yield* service.draft({
+          ...draftInput,
+          requestNamespace: "session-a",
+        });
+        if (created.status !== "pending") assert.fail("expected pending");
+
+        // User edits the draft -> revision 2.
+        yield* service.updateDraft({
+          threadId,
+          turnItemId: created.turnItemId,
+          baseRevision: 1,
+          draft: { ...drafted, body: "User revised body" },
+        });
+
+        // A different session reads revision 2; that MUST NOT satisfy session-a's edit guard.
+        const readByB = yield* service.readDraft({
+          threadId,
+          requestNamespace: "session-b",
+          request: { turnItemId: created.turnItemId },
+        });
+        assert.equal(readByB.revision, 2);
+
+        const blockedForA = yield* service
+          .editDraft({
+            threadId,
+            requestNamespace: "session-a",
+            request: {
+              turnItemId: created.turnItemId,
+              expectedRevision: 2,
+              body: "Stale session A overwrite",
+            },
+          })
+          .pipe(Effect.flip);
+        assert.equal(blockedForA.code, "conflict");
+        assert.isFalse(blockedForA.message.includes("current revision 2"));
+
+        // Once session-a reads revision 2 itself, its edit succeeds and updates lastAgentDraft.
+        yield* service.readDraft({
+          threadId,
+          requestNamespace: "session-a",
+          request: { turnItemId: created.turnItemId },
+        });
+        const editedByA = yield* service.editDraft({
+          threadId,
+          requestNamespace: "session-a",
+          request: {
+            turnItemId: created.turnItemId,
+            expectedRevision: 2,
+            subject: "Agent polished subject",
+            body: "User revised body\n\nBest,\nAda",
+          },
+        });
+        assert.equal(editedByA.revision, 3);
+
+        // No-op edit_email_draft must NOT bump revision.
+        const noopEdit = yield* service.editDraft({
+          threadId,
+          requestNamespace: "session-a",
+          request: {
+            turnItemId: created.turnItemId,
+            expectedRevision: 3,
+            subject: "Agent polished subject",
+          },
+        });
+        assert.equal(noopEdit.revision, 3);
+
+        // Sending without further user edits must report edited: [] (not misattributing the agent's edit).
+        yield* service.answer({
+          threadId,
+          turnItemId: created.turnItemId,
+          baseRevision: 3,
+          answer: {
+            type: "send",
+            draft: {
+              ...drafted,
+              subject: "Agent polished subject",
+              body: "User revised body\n\nBest,\nAda",
+            },
+          },
+        });
+        const finalRecord = dispatched.findLast(
+          (cmd) => cmd.type === "email_request.record" && cmd.emailStatus === "sent",
+        );
+        assert.isDefined(finalRecord);
+        if (finalRecord?.type === "email_request.record") {
+          assert.deepEqual(finalRecord.edited, []);
+        }
+      }),
+    ),
+);
+
+it.effect(
+  "derives non-self recipients when replying to own sent mail and splits multi-address Reply-To headers",
+  () =>
+    Effect.gen(function* () {
+      // Reply / Reply All to a message sent by the user's own account without Reply-To.
+      yield* withService(
+        ({ service }) =>
+          Effect.gen(function* () {
+            const single = yield* service.resolveReply({
+              ref: { account: "gmail", messageId: "sent-by-self@example.invalid" },
+              replyAll: false,
+            });
+            assert.deepEqual(single.suggestedTo, [
+              "Bob <bob@example.invalid>",
+              "Dan <dan@example.invalid>",
+            ]);
+            assert.deepEqual(single.suggestedCc, []);
+
+            const all = yield* service.resolveReply({
+              ref: { account: "gmail", messageId: "sent-by-self@example.invalid" },
+              replyAll: true,
+            });
+            assert.deepEqual(all.suggestedTo, [
+              "Bob <bob@example.invalid>",
+              "Dan <dan@example.invalid>",
+            ]);
+            assert.deepEqual(all.suggestedCc, ["Carol <carol@example.invalid>"]);
+          }),
+        {
+          replyHeaders: {
+            From: "Ada <ada@gmail.com>",
+            To: "Ada <ada@gmail.com>, Bob <bob@example.invalid>, Dan <dan@example.invalid>",
+            Cc: "Carol <carol@example.invalid>",
+            Subject: "Project update",
+            "message-id": "<sent-by-self@example.invalid>",
+          },
+        },
+      );
+
+      // Multi-address Reply-To splits cleanly and deduplicates Reply All Cc.
+      yield* withService(
+        ({ service }) =>
+          Effect.gen(function* () {
+            const all = yield* service.resolveReply({
+              ref: { account: "gmail", messageId: "multi-reply@example.invalid" },
+              replyAll: true,
+            });
+            assert.deepEqual(all.suggestedTo, [
+              "First <first@example.invalid>",
+              "Second <second@example.invalid>",
+            ]);
+            assert.deepEqual(all.suggestedCc, ["Third <third@example.invalid>"]);
+          }),
+        {
+          replyHeaders: {
+            From: "Sender <sender@example.invalid>",
+            "reply-to": "First <first@example.invalid>, Second <second@example.invalid>",
+            To: "Ada <ada@gmail.com>, Second <second@example.invalid>",
+            Cc: "Third <third@example.invalid>",
+            Subject: "Multi reply",
+            "message-id": "<multi-reply@example.invalid>",
+          },
+        },
+      );
+    }),
+);
+
+it.effect("allows workspace files starting with '..' and hides drafts from rolled-back runs", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-email-dotdot-" });
+      const workspaceRoot = path.join(tempRoot, "workspace");
+      const baseDir = path.join(tempRoot, "t3home");
+      const attachmentsDir = path.join(baseDir, "userdata", "attachments");
+      yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+      yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+      yield* fs.writeFileString(path.join(workspaceRoot, "..notes.md"), "workspace notes");
+
+      yield* withService(
+        ({ service }) =>
+          Effect.gen(function* () {
+            const created = yield* service.draft({
+              ...draftInput,
+              request: {
+                ...draftInput.request,
+                attachments: [{ path: "..notes.md" }],
+              },
+            });
+            assert.equal(created.status, "pending");
+          }),
+        { workspaceRoot, baseDir, attachmentsDir },
+      );
+
+      yield* withService(
+        ({ service }) =>
+          Effect.gen(function* () {
+            const err = yield* service
+              .readDraft({
+                threadId,
+                requestNamespace: "test",
+                request: {},
+              })
+              .pipe(Effect.flip);
+            assert.equal(err.code, "invalid_request");
+
+            const answerErr = yield* service
+              .answer({
+                threadId,
+                turnItemId,
+                baseRevision: 1,
+                answer: { type: "discard" },
+              })
+              .pipe(Effect.flip);
+            assert.equal(answerErr.reason, "not_found");
+          }),
+        { runStatus: "rolled_back" },
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  ),
 );

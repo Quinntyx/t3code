@@ -4918,6 +4918,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   WHERE thread_id = ${threadId}
                     AND type = 'email_request'
                     AND status = 'waiting'
+                    AND (
+                      run_id IS NULL
+                      OR run_id NOT IN (
+                        SELECT run_id
+                        FROM orchestration_v2_projection_runs
+                        WHERE thread_id = ${threadId}
+                          AND status = 'rolled_back'
+                      )
+                    )
                   ORDER BY ordinal ASC, turn_item_id ASC
                 `,
               )).filter(

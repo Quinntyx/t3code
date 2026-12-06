@@ -257,7 +257,7 @@ describe("ComposerEmailDraftPanel", () => {
     await expect.element(screen.getByLabelText("Cc")).toHaveValue("Bob <bob@example.com>");
     await expect.element(screen.getByText("Ada <ada@example.com> · Q4 Plan")).toBeVisible();
 
-    // Switching from Reply All to single-sender Reply clears previous CC recipients (hiding the Cc row).
+    // Switching from Reply All to single-sender Reply clears previous CC recipients while keeping the input mounted.
     await userEvent.click(screen.getByRole("button", { name: "Reply to…" }));
     await expect.element(page.getByText("Q4 Plan")).toBeVisible();
     await userEvent.click(page.getByRole("button", { name: "Reply", exact: true }));
@@ -267,6 +267,6 @@ describe("ComposerEmailDraftPanel", () => {
         | undefined;
       expect(lastUpdate?.draft.cc).toEqual([]);
     });
-    expect(screen.getByLabelText("Cc").query()).toBeNull();
+    await expect.element(screen.getByLabelText("Cc")).toHaveValue("");
   });
 });

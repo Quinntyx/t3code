@@ -4890,7 +4890,7 @@
   "efe8657d62633cd4": "Ziel löschen",
   "cebceafe7ddc7d5d": "Feedback zur Genehmigung",
   "0830bd81f19bb753": "Sende Feedback zur Genehmigung ohne Anhänge oder zusätzlichen Kontext.",
-  "2d896db836d2cf39": "Änderungen am E-Mail-Entwurf konnten nicht synchronisiert werden. Der Agent sieht möglicherweise eine ältere Version des Entwurfs.",
+  "3a8a1b4f1f2b41d8": "Änderungen am E-Mail-Entwurf konnten nicht synchronisiert werden. Löse den Entwurfskonflikt oder tippe erneut auf Senden, um deine Nachricht trotzdem zu senden.",
   "d15878f290283f53": "Nachricht konnte nicht bearbeitet werden",
   "dd426ccfb3da6826": "Zitat konnte nicht hinzugefügt werden",
   "ba2b33c3082441c4": "Durch dieses Zitat würde die Nachricht zu lang zum Senden. Kürze den Entwurf oder wähle weniger Text aus.",

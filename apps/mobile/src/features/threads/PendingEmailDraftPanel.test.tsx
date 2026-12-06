@@ -1,17 +1,24 @@
 import { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import { emailDraftController, type EmailRequestItem } from "@t3tools/client-runtime/email-request";
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
 import { Atom } from "effect/reactivity";
 import type { ReactNode } from "react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+
 const mockState = vi.hoisted(() => ({
   answerCalls: [] as Array<unknown>,
   updateDraftCalls: [] as Array<unknown>,
   keyboardDismiss: vi.fn(),
   answerAtom: null as unknown,
+  pickFilesResult: { files: [] as Array<Record<string, unknown>>, error: null as string | null },
+  uploadAttachment: vi.fn(() => Effect.succeed("att-uploaded-1")),
+  removePersistedFile: vi.fn(async () => {}),
+  releasePendingUploads: vi.fn(async () => {}),
 }));
 
 type Children = { children?: ReactNode };
@@ -73,11 +80,13 @@ vi.mock("../../components/ui/Button", () => ({
   ),
 }));
 vi.mock("../../lib/attachmentUpload", () => ({
-  uploadComposerAttachment: vi.fn(),
+  uploadComposerAttachment: mockState.uploadAttachment,
+  releasePendingAttachmentUploads: mockState.releasePendingUploads,
 }));
 vi.mock("../../lib/composerImages", () => ({
-  pickComposerFiles: vi.fn(async () => ({ files: [], error: null })),
+  pickComposerFiles: vi.fn(async () => mockState.pickFilesResult),
   pickComposerMedia: vi.fn(async () => ({ attachments: [], error: null })),
+  removePersistedComposerAttachmentFile: mockState.removePersistedFile,
 }));
 vi.mock("../../state/server", () => ({
   serverEnvironment: {
@@ -261,6 +270,92 @@ describe("PendingEmailDraftPanel (mobile)", () => {
         baseRevision: 1,
         answer: { type: "discard", draft: { subject: "Mobile Second" } },
       });
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+    }
+  });
+
+  it("keeps prefilled Cc mounted when cleared and cleans up local and orphaned server attachment files", async () => {
+    emailDraftController.resetAllForTest();
+    mockState.answerCalls.length = 0;
+    mockState.updateDraftCalls.length = 0;
+    mockState.removePersistedFile.mockClear();
+    mockState.releasePendingUploads.mockClear();
+    mockState.uploadAttachment.mockReset();
+    mockState.uploadAttachment.mockImplementation(() => Effect.succeed("att-uploaded-1"));
+    mockState.answerAtom = Atom.make(true);
+
+    const draftWithCc: EmailRequestItem = {
+      ...makeEmailItem("mobile-cc-1", "With Cc", "Body", 1),
+      draft: {
+        account: "gmail",
+        to: ["ada@example.com"],
+        cc: ["carol@example.com"],
+        bcc: [],
+        subject: "With Cc",
+        body: "Body",
+      },
+    };
+    const focusChanges: Array<boolean> = [];
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(
+          <PendingEmailDraftPanel
+            environmentId={envId}
+            pendingEmailRequests={[draftWithCc]}
+            onInputFocusChange={(focused) => focusChanges.push(focused)}
+          />,
+        );
+      });
+
+      const ccInput = container.querySelector('input[aria-label="Cc"]') as HTMLInputElement | null;
+      expect(ccInput).not.toBeNull();
+      expect(ccInput?.value).toBe("carol@example.com");
+
+      // Focus Cc and clear it completely: the input must remain mounted so Android keyboard focus stays intact.
+      await act(async () => {
+        ccInput!.focus();
+        ccInput!.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        setter?.call(ccInput, "");
+        ccInput!.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(container.querySelector('input[aria-label="Cc"]')).toBe(ccInput);
+      expect(focusChanges.at(-1)).toBe(true);
+
+      // Pick one rejected (empty) file and one valid file: both local copies must be cleaned up.
+      mockState.pickFilesResult = {
+        files: [
+          {
+            fileUri: "file:///docs/empty.txt",
+            name: "empty.txt",
+            mimeType: "text/plain",
+            sizeBytes: 0,
+          },
+          {
+            fileUri: "file:///docs/report.pdf",
+            name: "report.pdf",
+            mimeType: "application/pdf",
+            sizeBytes: 1024,
+          },
+        ],
+        error: null,
+      };
+      const attachBtn = Array.from(container.querySelectorAll("button")).find(
+        (btn) => btn.textContent === "Attach file",
+      );
+      await act(async () => {
+        attachBtn?.click();
+      });
+      expect(mockState.removePersistedFile).toHaveBeenCalledWith("file:///docs/empty.txt");
+      expect(mockState.removePersistedFile).toHaveBeenCalledWith("file:///docs/report.pdf");
     } finally {
       await act(async () => {
         root.unmount();

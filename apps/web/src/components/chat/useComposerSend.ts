@@ -414,6 +414,10 @@ export function useComposerSend(input: ComposerSendInput) {
   const { sendInFlight: sendInFlightRef } = draftSendState(routeThreadKey);
   const composerSendGenerationRef = useRef(0);
   const environmentUnavailableSendToastSlotRef = useRef(0);
+  const unsyncedEmailSendConfirmRef = useRef<{
+    readonly threadKey: string;
+    readonly prompt: string;
+  } | null>(null);
   // A send awaits uploads before it declines, so it reads the approvals pending by then.
   const pendingApprovalsRef = useRef(pendingApprovals);
   const respondingRequestIdsRef = useRef(respondingRequestIds);
@@ -565,6 +569,8 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
     // Flush any unsaved local edits in open email drafts after connection/read-only/in-flight guards pass.
+    // On failure, stop the first send so the agent never starts on a stale draft silently; pressing Send
+    // a second time with the same prompt explicitly confirms proceeding anyway.
     sendInFlightRef.current = true;
     const emailSynced = await flushPendingEmailDraftEdits(environmentId, activeThread.id).finally(
       () => {
@@ -572,15 +578,28 @@ export function useComposerSend(input: ComposerSendInput) {
       },
     );
     if (!emailSynced) {
-      toastManager.add(
-        stackedThreadToast({
-          type: "warning",
-          title: m(msg("Could not sync email draft edits")),
-          description: m(
-            msg("Your latest edits in the open email draft may not be visible to the agent yet."),
-          ),
-        }),
-      );
+      const confirmed =
+        unsyncedEmailSendConfirmRef.current?.threadKey === routeThreadKey &&
+        unsyncedEmailSendConfirmRef.current.prompt === promptAtSend;
+      if (!confirmed) {
+        unsyncedEmailSendConfirmRef.current = {
+          threadKey: routeThreadKey,
+          prompt: promptAtSend,
+        };
+        toastManager.add(
+          stackedThreadToast({
+            type: "warning",
+            title: m(msg("Could not sync email draft edits")),
+            description: m(
+              msg("Resolve the draft conflict or press Send again to send your message anyway."),
+            ),
+          }),
+        );
+        return;
+      }
+      unsyncedEmailSendConfirmRef.current = null;
+    } else {
+      unsyncedEmailSendConfirmRef.current = null;
     }
     const heldForImages = directAnnotation ? null : holdComposerSend(composerDraftTarget);
     if (heldForImages) {

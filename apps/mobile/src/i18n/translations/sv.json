@@ -4890,7 +4890,7 @@
   "efe8657d62633cd4": "Rensa mål",
   "cebceafe7ddc7d5d": "Feedback på godkännande",
   "0830bd81f19bb753": "Skicka feedback om godkännandet utan bilagor eller tillagd kontext.",
-  "2d896db836d2cf39": "Det gick inte att synkronisera ändringar i e-postutkastet. Agenten kan se en tidigare version.",
+  "3a8a1b4f1f2b41d8": "Det gick inte att synkronisera ändringarna i e-postutkastet. Lös utkastkonflikten eller tryck på Skicka igen för att skicka meddelandet ändå.",
   "d15878f290283f53": "Kunde inte redigera meddelandet",
   "dd426ccfb3da6826": "Det gick inte att lägga till citatet",
   "ba2b33c3082441c4": "Citatet gör meddelandet för långt för att skickas. Korta ned utkastet eller markera mindre text.",

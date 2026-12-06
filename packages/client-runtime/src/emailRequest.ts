@@ -192,10 +192,12 @@ export function validateEmailAttachmentBatch<T extends EmailAttachmentCandidate>
   existingAttachments: ReadonlyArray<Pick<OrchestrationV2EmailAttachment, "sizeBytes">>,
   candidates: ReadonlyArray<T>,
   resolve: MFunctionType = mFallback,
+  inFlight: { readonly count: number; readonly bytes: number } = { count: 0, bytes: 0 },
 ): EmailAttachmentBatchValidation<T> {
   const accepted: Array<T> = [];
-  let runningCount = existingAttachments.length;
-  let runningBytes = existingAttachments.reduce((sum, att) => sum + att.sizeBytes, 0);
+  let runningCount = existingAttachments.length + Math.max(0, inFlight.count);
+  let runningBytes =
+    existingAttachments.reduce((sum, att) => sum + att.sizeBytes, 0) + Math.max(0, inFlight.bytes);
   let error: string | null = null;
 
   for (const file of candidates) {
@@ -292,6 +294,8 @@ export interface EmailDraftSnapshot {
   readonly agentConflictRevision: number | null;
   readonly syncError: string | null;
   readonly pendingUploads: number;
+  readonly pendingUploadFileCount: number;
+  readonly pendingUploadBytes: number;
   readonly pendingReplyResolutions: number;
   /** Monotonic counter incremented when the body is replaced from outside user typing (e.g. agent edit). */
   readonly externalBodyVersion: number;
@@ -318,6 +322,7 @@ interface DraftSession {
 
 const sessions = new Map<string, DraftSession>();
 const sessionListeners = new Map<string, Set<() => void>>();
+const subscriberCache = new Map<string, (listener: () => void) => () => void>();
 const threadTransports = new Map<string, Array<EmailDraftSyncTransport>>();
 const fallbackSnapshots = new WeakMap<object, EmailDraftSnapshot>();
 
@@ -355,6 +360,8 @@ function buildFallbackSnapshot(
     agentConflictRevision: null,
     syncError: null,
     pendingUploads: 0,
+    pendingUploadFileCount: 0,
+    pendingUploadBytes: 0,
     pendingReplyResolutions: 0,
     externalBodyVersion: 0,
   };
@@ -383,6 +390,8 @@ function createSession(
       agentConflictRevision: null,
       syncError: null,
       pendingUploads: 0,
+      pendingUploadFileCount: 0,
+      pendingUploadBytes: 0,
       pendingReplyResolutions: 0,
       externalBodyVersion: 0,
     },
@@ -586,13 +595,20 @@ function runSerializedSync(session: DraftSession): Promise<boolean> {
       session.serverDraft = res.result.draft;
       const userEditedDuringFlight = session.localEditVersion !== sentEditVersion;
       if (!userEditedDuringFlight) {
-        // No new local edits occurred while saving: adopt the server's canonical snapshot cleanly
-        // so server normalization can never trigger an infinite autosave retry loop.
-        const canonicalFields = emailComposerFields(res.result.draft);
-        const bodyNormalized = canonicalFields.body !== nextFields.body;
+        // Keep raw typing strings intact (trailing commas, semicolons, spaces) whenever the
+        // normalized wire draft already matches the server response; adopt canonical fields only
+        // if the server materially transformed another field so autosave never enters a retry loop.
+        const canonicalMatchesLocal = emailDraftsEqual(
+          emailDraftFromFields(nextFields),
+          res.result.draft,
+        );
+        const resolvedFields = canonicalMatchesLocal
+          ? nextFields
+          : emailComposerFields(res.result.draft);
+        const bodyNormalized = !canonicalMatchesLocal && resolvedFields.body !== nextFields.body;
         session.snapshot = {
           ...session.snapshot,
-          fields: canonicalFields,
+          fields: resolvedFields,
           baseRevision: res.result.revision,
           seenServerRevision: res.result.revision,
           dirty: false,
@@ -644,6 +660,36 @@ export const emailDraftController = {
     return existing !== undefined ? existing.snapshot : buildFallbackSnapshot(item);
   },
 
+  /** Returns a referentially stable subscribe function for `useSyncExternalStore`. */
+  getSubscriber(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    turnItemId: string,
+  ): (listener: () => void) => () => void {
+    const key = sessionKey(environmentId, threadId, turnItemId);
+    const cached = subscriberCache.get(key);
+    if (cached !== undefined) return cached;
+    const subscriber = (listener: () => void) => {
+      let listeners = sessionListeners.get(key);
+      if (listeners === undefined) {
+        listeners = new Set();
+        sessionListeners.set(key, listeners);
+      }
+      listeners.add(listener);
+      return () => {
+        const current = sessionListeners.get(key);
+        if (current === undefined) return;
+        current.delete(listener);
+        if (current.size === 0) {
+          sessionListeners.delete(key);
+          subscriberCache.delete(key);
+        }
+      };
+    };
+    subscriberCache.set(key, subscriber);
+    return subscriber;
+  },
+
   /** Keyed by primitive IDs so `useSyncExternalStore` subscribe callbacks stay stable across renders. */
   subscribe(
     environmentId: EnvironmentId,
@@ -651,21 +697,7 @@ export const emailDraftController = {
     turnItemId: string,
     listener: () => void,
   ): () => void {
-    const key = sessionKey(environmentId, threadId, turnItemId);
-    let listeners = sessionListeners.get(key);
-    if (listeners === undefined) {
-      listeners = new Set();
-      sessionListeners.set(key, listeners);
-    }
-    listeners.add(listener);
-    return () => {
-      const current = sessionListeners.get(key);
-      if (current === undefined) return;
-      current.delete(listener);
-      if (current.size === 0) {
-        sessionListeners.delete(key);
-      }
-    };
+    return this.getSubscriber(environmentId, threadId, turnItemId)(listener);
   },
 
   registerTransport(
@@ -787,6 +819,36 @@ export const emailDraftController = {
       pendingUploads: nextCount,
     };
     notifyKey(key);
+  },
+
+  /** Reserves in-flight attachment count & byte budget in the headless controller so overlapping batches enforce caps accurately. */
+  reserveUploadSlot(
+    environmentId: EnvironmentId,
+    item: Pick<EmailRequestItem, "id" | "threadId" | "draft" | "draftRevision">,
+    sizeBytes: number,
+  ): () => void {
+    const key = sessionKey(environmentId, item.threadId, item.id);
+    const session = sessions.get(key) ?? createSession(environmentId, item);
+    const safeBytes = Math.max(0, sizeBytes);
+    session.snapshot = {
+      ...session.snapshot,
+      pendingUploadFileCount: session.snapshot.pendingUploadFileCount + 1,
+      pendingUploadBytes: session.snapshot.pendingUploadBytes + safeBytes,
+    };
+    notifyKey(key);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const current = sessions.get(key);
+      if (current === undefined) return;
+      current.snapshot = {
+        ...current.snapshot,
+        pendingUploadFileCount: Math.max(0, current.snapshot.pendingUploadFileCount - 1),
+        pendingUploadBytes: Math.max(0, current.snapshot.pendingUploadBytes - safeBytes),
+      };
+      notifyKey(key);
+    };
   },
 
   beginReplyResolution(
@@ -961,6 +1023,7 @@ export const emailDraftController = {
     }
     sessions.clear();
     sessionListeners.clear();
+    subscriberCache.clear();
     threadTransports.clear();
   },
 };

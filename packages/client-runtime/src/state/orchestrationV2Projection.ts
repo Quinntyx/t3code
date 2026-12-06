@@ -341,7 +341,19 @@ export function applyOrchestrationV2ProjectionEvent(
           ? { ...event.payload, output: known.output }
           : event.payload;
       const next = { ...base, runs: upsertEntity(base.runs, run) };
-      const visible = { ...next, visibleTurnItems: activeVisibleTurnItems(next) };
+      const filteredPendingEmails =
+        next.pendingEmailRequests === undefined
+          ? undefined
+          : next.pendingEmailRequests.filter((item) => shouldShowLocalTurnItem(next, item));
+      const nextWithPendingEmails: OrchestrationV2ThreadProjection =
+        filteredPendingEmails === undefined ||
+        filteredPendingEmails.length === next.pendingEmailRequests?.length
+          ? next
+          : { ...next, pendingEmailRequests: filteredPendingEmails };
+      const visible = {
+        ...nextWithPendingEmails,
+        visibleTurnItems: activeVisibleTurnItems(nextWithPendingEmails),
+      };
       const wasQueued = known?.status === "queued";
       return wasQueued && event.payload.status !== "queued"
         ? { ...visible, visibleTurnItems: restoreQueuedUserItems(visible, event.payload.id) }
@@ -431,7 +443,7 @@ export function applyOrchestrationV2ProjectionEvent(
       let nextPendingEmailRequests = projection.pendingEmailRequests;
       if (payload.type === "email_request") {
         const currentPending = projection.pendingEmailRequests ?? [];
-        if (payload.emailStatus === "pending") {
+        if (payload.emailStatus === "pending" && shouldShowLocalTurnItem(base, payload)) {
           const existingIndex = currentPending.findIndex((item) => item.id === payload.id);
           nextPendingEmailRequests =
             existingIndex === -1

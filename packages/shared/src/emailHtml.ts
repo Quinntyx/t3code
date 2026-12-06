@@ -243,11 +243,57 @@ function serializeNode(node: HastNode, inPre: boolean): string {
 }
 
 /**
+ * CommonMark only lets ordered lists starting at `1.` interrupt a paragraph without a blank line,
+ * whereas TipTap's Markdown parser accepts ordered lists starting at any number on the next line.
+ * Insert a blank line before a non-1 ordered list item directly following a plain line outside code fences.
+ */
+function normalizeMarkdownBlockSeparators(markdown: string): string {
+  const lines = markdown.split("\n");
+  const out: Array<string> = [];
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLength = 0;
+
+  for (const line of lines) {
+    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+    if (fenceMatch) {
+      const seq = fenceMatch[1]!;
+      if (fenceChar === null) {
+        fenceChar = seq[0] as "`" | "~";
+        fenceLength = seq.length;
+      } else if (
+        seq[0] === fenceChar &&
+        seq.length >= fenceLength &&
+        /^\s*$/.test(line.slice(fenceMatch[0].length))
+      ) {
+        fenceChar = null;
+        fenceLength = 0;
+      }
+      out.push(line);
+      continue;
+    }
+    if (fenceChar === null && out.length > 0) {
+      const prev = out[out.length - 1]!;
+      const orderedNonOne = /^\s*(?!1\.)\d+\.\s+/.test(line);
+      const prevIsPlainLine =
+        prev.trim().length > 0 &&
+        !/^\s*(?:\d+\.|[-*+])\s+/.test(prev) &&
+        !/^\s*>/.test(prev) &&
+        !/^\s*#{1,6}\s+/.test(prev);
+      if (orderedNonOne && prevIsPlainLine) {
+        out.push("");
+      }
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
+/**
  * Renders an email composer's Markdown body into a sanitized, inline-styled HTML document
  * suitable for `multipart/alternative` HTML email delivery.
  */
 export function renderEmailMarkdownToHtml(markdown: string): string {
-  const normalized = markdown.replace(/\r\n?/g, "\n");
+  const normalized = normalizeMarkdownBlockSeparators(markdown.replace(/\r\n?/g, "\n"));
   const tree = emailMarkdownProcessor.runSync(emailMarkdownProcessor.parse(normalized)) as HastNode;
   const fragment = serializeNode(tree, false);
   return `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="${BODY_STYLE}">${fragment}</body></html>`;

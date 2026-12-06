@@ -1,10 +1,12 @@
 # Email
 
-Email is off until you turn it on in **Settings → Email**. Then ask an agent to email someone and it drafts the message in a card in the thread. Check the sender, recipients, subject, and message, edit anything, then press **Send** (or Ctrl/⌘+Enter). T3 Code sends it from your own mail account on the machine running the server, and the agent learns only that it was sent, plus the sender, recipients (To, Cc, and Bcc), and subject you used. **Discard** tells the agent you chose not to send it. Nothing is sent until you press Send. The card works on web, desktop, and mobile.
+Email is off until you turn it on in **Settings → Email**. When an agent drafts an email, the draft opens in a composer docked above the chat input (paginated automatically when multiple drafts are open). On web and desktop, the message body uses T3 Code's Markdown WYSIWYG editor and sends as `multipart/alternative` HTML with a plain-text fallback. You can edit any field, pick an inbox email to reply or reply all to, attach files, or keep messaging the agent below to revise the draft together.
+
+Edits sync to the server so the agent can read your latest changes with `read_email_draft` and update the draft with `edit_email_draft`. If you edit a draft, the agent must read your changes before it can edit the draft again. Press **Send** (or Ctrl/⌘+Enter) to send from your mail account on the server machine, or **Discard** to close the draft without sending. Both Send and Discard preserve your edits so the agent can inspect what changed. Nothing is sent until you press Send. The composer works on web, desktop, and mobile.
 
 T3 Code does not keep mail accounts of its own. It sends with the accounts in [aerc](https://aerc-mail.org)'s `accounts.conf` on the server machine, in the same order as aerc's tabs. By default that is `~/.config/aerc/accounts.conf` (or under `$XDG_CONFIG_HOME`); to use another file, set it in **Settings → Email**, which also lists each account and whether T3 Code can send from it. With more than one account, choose the sender in the card's **From** menu. An account can send if it has `from` and `outgoing` set. `smtp://` and `smtps://` URLs with `plain`, `login`, `xoauth2`, or no authentication work, and so does a sendmail-style command such as `msmtp`. If `outgoing-cred-cmd` is set, T3 Code runs it for the password or OAuth token each time it sends, the same way aerc does. Edits to `accounts.conf` take effect on the next draft without a restart.
 
-For a reply, the agent can select the original message through the native inbox tools. T3 derives the sender account, Reply-To recipient and threading headers before opening the same reviewable card. Nothing is sent automatically.
+For a reply, either you (through **Reply to…**) or the agent (through the native inbox tools) can select the original message. T3 derives the sender account, reply recipients (Reply or Reply All), and threading headers before opening or updating the draft. Agents can also attach files from the thread's workspace or MIME parts from inbox messages, and you can attach files directly from the composer. Nothing is sent automatically.
 
 ## Inbox reading and tagging
 
@@ -20,4 +22,4 @@ Agents use these native tools instead of direct aerc/notmuch commands, mailbox f
 
 ## Sending behavior
 
-T3 Code does not save a copy of sent mail. Gmail and Outlook keep one in your Sent folder, and your next mail sync brings it down. If a send fails, the card stays open with the mail server's error so you can fix it and try again. A draft closes if its agent stops or waits more than 10 minutes.
+T3 Code does not save a copy of sent mail. Gmail and Outlook keep one in your Sent folder, and your next mail sync brings it down. If a send fails, the draft stays open with the mail server's error so you can fix it and try again. Drafts stay open across turns until you send or discard them, or until the thread is archived or settled.

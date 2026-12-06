@@ -1349,6 +1349,7 @@ function ThreadDetailBody(
       : (appAtomRegistry.get(
           environmentThreadDetails.pendingRequestsAtom(props.selectedThreadDetailRef),
         )?.approvals ?? []);
+  const unsyncedEmailSendConfirmRef = useRef<string | null>(null);
   const handleSendMessage = async (
     followUp?: ActiveTurnComposerAction,
     stillSendable?: () => boolean,
@@ -1396,12 +1397,29 @@ function ThreadDetailBody(
         : undefined;
     let dismissingKeyboard = false;
     // Flush any unsaved local edits in open email drafts before the agent's next turn starts.
+    // On failure, hold the first send so the agent never acts on a stale draft silently; pressing
+    // Send again on the same thread confirms proceeding anyway.
     const emailDraftsFlushed = await flushPendingEmailDraftEdits(
       props.environmentId,
       props.selectedThread.id,
     );
     if (scope.aborted) {
       return null;
+    }
+    if (!emailDraftsFlushed) {
+      if (unsyncedEmailSendConfirmRef.current !== targetThreadKey) {
+        unsyncedEmailSendConfirmRef.current = targetThreadKey;
+        setThreadComposerError(
+          targetThreadKey,
+          gt(
+            "Could not sync email draft edits. Resolve the draft conflict or press Send again to send your message anyway.",
+          ),
+        );
+        return null;
+      }
+      unsyncedEmailSendConfirmRef.current = null;
+    } else {
+      unsyncedEmailSendConfirmRef.current = null;
     }
     const messageId = await props.onSendMessage(followUp, declineBeforeDispatch, () => {
       if (
@@ -1414,12 +1432,6 @@ function ThreadDetailBody(
       setSendingWithKeyboard(true);
       dismissingKeyboard = true;
     });
-    if (!emailDraftsFlushed && !scope.aborted) {
-      setThreadComposerError(
-        targetThreadKey,
-        gt("Could not sync email draft edits. The agent may see an earlier version of the draft."),
-      );
-    }
     if (messageId === null || scope.aborted) {
       return messageId;
     }

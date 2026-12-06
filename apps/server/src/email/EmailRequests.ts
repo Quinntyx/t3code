@@ -376,7 +376,10 @@ const make = Effect.gen(function* () {
 
   const isPathInside = (pathMod: Path.Path, candidate: string, parent: string): boolean => {
     const rel = pathMod.relative(pathMod.resolve(parent), pathMod.resolve(candidate));
-    return rel === "" || (!rel.startsWith("..") && !pathMod.isAbsolute(rel));
+    return (
+      rel === "" ||
+      (rel !== ".." && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel))
+    );
   };
 
   const expandHomePath = (pathMod: Path.Path, rawPath: string): string => {
@@ -401,7 +404,10 @@ const make = Effect.gen(function* () {
       ...(Option.isSome(serverConfig) ? [serverConfig.value.baseDir] : []),
     ];
     for (const dir of blockedDirs) {
-      if (isPathInside(pathMod, realPath, dir)) return true;
+      const dirReal = yield* fs.realPath(dir).pipe(Effect.orElseSucceed(() => dir));
+      if (isPathInside(pathMod, realPath, dir) || isPathInside(pathMod, realPath, dirReal)) {
+        return true;
+      }
     }
     if (Option.isSome(serverSettings)) {
       const settings = yield* serverSettings.value.getSettings.pipe(
@@ -509,9 +515,21 @@ const make = Effect.gen(function* () {
     );
   });
 
+  // Per-caller read receipts (`${turnItemId}\0${requestNamespace}` -> highest revision read/authored)
+  // so one MCP session's read cannot satisfy another session's read-before-edit guard.
+  const sessionSeenRevision = new Map<string, number>();
+  const sessionSeenKey = (turnItemId: string, requestNamespace: string) =>
+    `${turnItemId}\u0000${requestNamespace}`;
+  const clearSessionSeenForCard = (turnItemId: string) => {
+    const prefix = `${turnItemId}\u0000`;
+    for (const key of sessionSeenRevision.keys()) {
+      if (key.startsWith(prefix)) sessionSeenRevision.delete(key);
+    }
+  };
+
   const loadEmailCards = (threadId: ThreadId) =>
     threadManagement
-      .getThreadRecords(threadId, ["turnItems"], {
+      .getThreadRecords(threadId, ["turnItems", "runs"], {
         turnItemTypes: ["email_request"],
         messageRoles: [],
       })
@@ -520,8 +538,13 @@ const make = Effect.gen(function* () {
           if (records.thread.deletedAt !== null) {
             return { thread: records.thread, items: [] as Array<EmailRequestItem> };
           }
+          const rolledBackRunIds = new Set(
+            records.runs.filter((run) => run.status === "rolled_back").map((run) => run.id),
+          );
           const items = records.turnItems.filter(
-            (candidate): candidate is EmailRequestItem => candidate.type === "email_request",
+            (candidate): candidate is EmailRequestItem =>
+              candidate.type === "email_request" &&
+              (candidate.runId === null || !rolledBackRunIds.has(candidate.runId)),
           );
           return { thread: records.thread, items };
         }),
@@ -549,7 +572,6 @@ const make = Effect.gen(function* () {
     const header = (name: string) =>
       reply.headers[name] ??
       Object.entries(reply.headers).find(([key]) => key.toLowerCase() === name)?.[1];
-    const replyAddress = header("reply-to") || header("from");
     const originalId =
       header("message-id")?.match(/<[^<>\s]+>/)?.[0] ??
       (/^[^<>\s"]+$/.test(reply.messageId) ? `<${reply.messageId}>` : undefined);
@@ -564,15 +586,29 @@ const make = Effect.gen(function* () {
           ];
     const matchedAccount = findAercAccount(accounts, reply.account);
     const ownEmail = matchedAccount ? extractEmailAddress(matchedAccount.from) : null;
-    const suggestedTo = replyAddress ? [replyAddress] : [];
+    const replyToAddresses = parseHeaderAddressList(header("reply-to"));
+    const fromAddresses = parseHeaderAddressList(header("from"));
+    const toAddresses = parseHeaderAddressList(header("to"));
+    const ccAddresses = parseHeaderAddressList(header("cc"));
+    const isFromSelf =
+      ownEmail !== null &&
+      fromAddresses.length > 0 &&
+      fromAddresses.every((addr) => extractEmailAddress(addr) === ownEmail);
+    const nonSelfToAddresses =
+      ownEmail === null
+        ? toAddresses
+        : toAddresses.filter((addr) => extractEmailAddress(addr) !== ownEmail);
+    const suggestedTo =
+      replyToAddresses.length > 0
+        ? replyToAddresses
+        : isFromSelf && nonSelfToAddresses.length > 0
+          ? nonSelfToAddresses
+          : fromAddresses;
     const seenAddresses = new Set<string>(suggestedTo.map(extractEmailAddress));
     if (ownEmail) seenAddresses.add(ownEmail);
     const suggestedCc: Array<string> = [];
     if (replyAll) {
-      for (const candidate of [
-        ...parseHeaderAddressList(header("to")),
-        ...parseHeaderAddressList(header("cc")),
-      ]) {
+      for (const candidate of [...toAddresses, ...ccAddresses]) {
         const normalized = extractEmailAddress(candidate);
         if (!normalized || seenAddresses.has(normalized)) continue;
         seenAddresses.add(normalized);
@@ -842,7 +878,12 @@ const make = Effect.gen(function* () {
           detail: `At most ${MAX_EMAIL_ATTACHMENTS} attachments are allowed.`,
         });
       }
-      if (incoming.length === 0) return [];
+      if (incoming.length === 0) {
+        return {
+          attachments: [] as Array<OrchestrationV2EmailAttachment>,
+          claimedPaths: [] as Array<string>,
+        };
+      }
       const existingById = new Map<string, OrchestrationV2EmailAttachment>();
       const existingHostByPath = new Map<string, OrchestrationV2EmailAttachment>();
       const existingInboxByKey = new Map<string, OrchestrationV2EmailAttachment>();
@@ -1019,8 +1060,8 @@ const make = Effect.gen(function* () {
         normalized,
         (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
       );
+      const copiedPaths: Array<string> = [];
       if (pendingClaims.length > 0 && Option.isSome(fileSystem)) {
-        const copiedPaths: Array<string> = [];
         const fs = fileSystem.value;
         yield* Effect.gen(function* () {
           for (const claim of pendingClaims) {
@@ -1038,7 +1079,7 @@ const make = Effect.gen(function* () {
           }
         }).pipe(Effect.tapError(() => cleanupStagedFiles(copiedPaths)));
       }
-      return normalized;
+      return { attachments: normalized, claimedPaths: copiedPaths };
     },
   );
 
@@ -1351,6 +1392,7 @@ const make = Effect.gen(function* () {
         accounts,
         draft: initial,
         initialDraft: initial,
+        lastAgentDraft: initial,
         draftRevision: 1,
         agentSeenRevision: 1,
         lastEditedBy: "agent",
@@ -1362,6 +1404,7 @@ const make = Effect.gen(function* () {
           failure("orchestration_error", `Could not record the email: ${errorMessage(error)}`),
         ),
       );
+    sessionSeenRevision.set(sessionSeenKey(turnItemId, requestNamespace), 1);
     yield* Effect.annotateCurrentSpan({ "email_request.status": "pending" });
     return pendingResult(turnItemId, 1);
   });
@@ -1416,10 +1459,11 @@ const make = Effect.gen(function* () {
                 ),
               );
           }
+          sessionSeenRevision.set(sessionSeenKey(fresh.id, requestNamespace), currentRev);
           return fresh;
         }),
       );
-      const baseline = item.initialDraft ?? item.draft;
+      const baseline = item.lastAgentDraft ?? item.initialDraft ?? item.draft;
       const editedFields = diffDraftFields(baseline, item.draft);
       const otherPending = target.pendingItems
         .filter((candidate) => candidate.id !== item.id)
@@ -1470,16 +1514,18 @@ const make = Effect.gen(function* () {
           }
           const currentRev = item.draftRevision ?? 1;
           const seenRev = item.agentSeenRevision ?? currentRev;
-          if (currentRev > seenRev) {
+          const callerSeenRev =
+            sessionSeenRevision.get(sessionSeenKey(item.id, requestNamespace)) ?? 0;
+          if (currentRev > seenRev || callerSeenRev < currentRev) {
             return yield* failure(
               "conflict",
-              `The user edited this email draft since you last read it (current revision ${currentRev}, last read revision ${seenRev}). Call read_email_draft first so you do not overwrite their changes.`,
+              "This email draft has unread changes for your session. Call read_email_draft first so you do not overwrite user or concurrent edits.",
             );
           }
           if (request.expectedRevision !== currentRev) {
             return yield* failure(
               "conflict",
-              `Draft revision mismatch: expected ${request.expectedRevision}, current revision is ${currentRev}. Call read_email_draft first and retry with expectedRevision ${currentRev}.`,
+              `Draft revision mismatch (expected ${request.expectedRevision}). Call read_email_draft first and retry.`,
             );
           }
 
@@ -1627,6 +1673,15 @@ const make = Effect.gen(function* () {
             ...(nextReplyTo === undefined ? {} : { replyTo: nextReplyTo }),
             ...(nextAttachments.length > 0 ? { attachments: nextAttachments } : {}),
           };
+          if (draftsEqual(item.draft, nextDraft)) {
+            yield* cleanupStagedFiles(addedResult.stagedPaths);
+            return {
+              status: "updated" as const,
+              turnItemId: item.id,
+              revision: currentRev,
+              draft: toDraftView(item.draft, item.accounts),
+            };
+          }
           const nextRev = currentRev + 1;
           const editKey = yield* random.uuidV4();
           yield* threadManagement
@@ -1642,6 +1697,7 @@ const make = Effect.gen(function* () {
               accounts: item.accounts,
               draft: nextDraft,
               initialDraft: item.initialDraft ?? item.draft,
+              lastAgentDraft: nextDraft,
               draftRevision: nextRev,
               agentSeenRevision: nextRev,
               lastEditedBy: "agent",
@@ -1656,6 +1712,7 @@ const make = Effect.gen(function* () {
                 ),
               ),
             );
+          sessionSeenRevision.set(sessionSeenKey(item.id, requestNamespace), nextRev);
           return {
             status: "updated" as const,
             turnItemId: item.id,
@@ -1695,11 +1752,12 @@ const make = Effect.gen(function* () {
         if (findAercAccount(item.accounts, input.draft.account) === undefined) {
           return yield* new EmailRequestError({ reason: "unknown_account" });
         }
-        const normalizedAttachments = yield* normalizeClientAttachments(
-          input.threadId,
-          item.draft.attachments ?? [],
-          input.draft.attachments ?? [],
-        );
+        const { attachments: normalizedAttachments, claimedPaths } =
+          yield* normalizeClientAttachments(
+            input.threadId,
+            item.draft.attachments ?? [],
+            input.draft.attachments ?? [],
+          );
         const nextDraft: OrchestrationV2EmailDraft = {
           account: input.draft.account,
           to: input.draft.to,
@@ -1715,6 +1773,7 @@ const make = Effect.gen(function* () {
           ...(normalizedAttachments.length > 0 ? { attachments: normalizedAttachments } : {}),
         };
         if (draftsEqual(item.draft, nextDraft)) {
+          yield* cleanupStagedFiles(claimedPaths);
           return {
             draft: item.draft,
             revision: currentRev,
@@ -1740,6 +1799,7 @@ const make = Effect.gen(function* () {
             emailStatus: "pending",
           })
           .pipe(
+            Effect.tapError(() => cleanupStagedFiles(claimedPaths)),
             Effect.mapError((cause) => new EmailRequestError({ reason: "record_failed", cause })),
           );
         return {
@@ -1776,7 +1836,7 @@ const make = Effect.gen(function* () {
     }
     const runId = item.runId;
     const nodeId = item.nodeId;
-    const baseline = item.initialDraft ?? item.draft;
+    const baseline = item.lastAgentDraft ?? item.initialDraft ?? item.draft;
     const currentRev = item.draftRevision ?? 1;
     const seenRev = item.agentSeenRevision ?? currentRev;
     if (input.baseRevision !== currentRev) {
@@ -1805,7 +1865,7 @@ const make = Effect.gen(function* () {
           turnItemId: item.id,
           accounts: item.accounts,
           draft: finalDraft,
-          initialDraft: baseline,
+          initialDraft: item.initialDraft ?? item.draft,
           draftRevision: nextRev,
           agentSeenRevision: seenRev,
           lastEditedBy: draftsEqual(item.draft, finalDraft)
@@ -1821,13 +1881,20 @@ const make = Effect.gen(function* () {
 
     if (input.answer.type === "discard") {
       let discardedDraft = item.draft;
+      let discardClaimedPaths: ReadonlyArray<string> = [];
       if (input.answer.draft !== undefined) {
         const incoming = input.answer.draft;
-        const attachments = yield* normalizeClientAttachments(
+        const normalized = yield* normalizeClientAttachments(
           input.threadId,
           item.draft.attachments ?? [],
           incoming.attachments ?? [],
-        ).pipe(Effect.orElseSucceed(() => item.draft.attachments ?? []));
+        ).pipe(
+          Effect.orElseSucceed(() => ({
+            attachments: item.draft.attachments ?? [],
+            claimedPaths: [] as ReadonlyArray<string>,
+          })),
+        );
+        discardClaimedPaths = normalized.claimedPaths;
         discardedDraft = {
           account:
             findAercAccount(item.accounts, incoming.account) !== undefined
@@ -1843,12 +1910,12 @@ const make = Effect.gen(function* () {
             ? {}
             : { references: incoming.references }),
           ...(incoming.replyTo === undefined ? {} : { replyTo: incoming.replyTo }),
-          ...(attachments.length > 0 ? { attachments } : {}),
+          ...(normalized.attachments.length > 0 ? { attachments: normalized.attachments } : {}),
         };
       }
       const edited = diffDraftFields(baseline, discardedDraft);
       const nextRev = draftsEqual(item.draft, discardedDraft) ? currentRev : currentRev + 1;
-      return yield* record(
+      yield* record(
         "discarded",
         discardedDraft,
         {
@@ -1862,11 +1929,19 @@ const make = Effect.gen(function* () {
         },
         edited,
         nextRev,
-      );
+      ).pipe(Effect.tapError(() => cleanupStagedFiles(discardClaimedPaths)));
+      clearSessionSeenForCard(item.id);
+      return;
     }
 
     const incoming = input.answer.draft;
-    const normalizedAttachments = yield* normalizeClientAttachments(
+    if (incoming.to.length + incoming.cc.length + incoming.bcc.length === 0) {
+      return yield* new EmailRequestError({ reason: "no_recipients" });
+    }
+    if (findAercAccount(item.accounts, incoming.account) === undefined) {
+      return yield* new EmailRequestError({ reason: "unknown_account" });
+    }
+    const { attachments: normalizedAttachments, claimedPaths } = yield* normalizeClientAttachments(
       input.threadId,
       item.draft.attachments ?? [],
       incoming.attachments ?? [],
@@ -1885,18 +1960,14 @@ const make = Effect.gen(function* () {
       ...(incoming.replyTo === undefined ? {} : { replyTo: incoming.replyTo }),
       ...(normalizedAttachments.length > 0 ? { attachments: normalizedAttachments } : {}),
     };
-    if (sent.to.length + sent.cc.length + sent.bcc.length === 0) {
-      return yield* new EmailRequestError({ reason: "no_recipients" });
-    }
-    if (findAercAccount(item.accounts, sent.account) === undefined) {
-      return yield* new EmailRequestError({ reason: "unknown_account" });
-    }
     const workspaceCwd = yield* resolveWorkspaceCwd(loaded.thread);
     const resolvedAttachments = yield* resolveAttachmentsForSend(
       sent.attachments ?? [],
       workspaceCwd,
-    );
-    yield* mailer.send(sent, resolvedAttachments);
+    ).pipe(Effect.tapError(() => cleanupStagedFiles(claimedPaths)));
+    yield* mailer
+      .send(sent, resolvedAttachments)
+      .pipe(Effect.tapError(() => cleanupStagedFiles(claimedPaths)));
     const from = findAercAccount(item.accounts, sent.account)?.from ?? sent.account;
     const edited = diffDraftFields(baseline, sent);
     const nextRev = draftsEqual(item.draft, sent) ? currentRev : currentRev + 1;
@@ -1911,6 +1982,7 @@ const make = Effect.gen(function* () {
       edited,
       nextRev,
     ).pipe(Effect.retry({ schedule: Schedule.exponential("200 millis"), times: 4 }));
+    clearSessionSeenForCard(item.id);
   });
 
   const searchInbox: EmailRequests["Service"]["searchInbox"] = Effect.fn(
