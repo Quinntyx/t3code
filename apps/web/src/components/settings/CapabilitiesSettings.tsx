@@ -44,7 +44,7 @@ import { useMcpServerUpdates } from "./mcpServerUpdate";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 import { useSettingsScope } from "./SettingsScopeContext";
-import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
+import { useUpdateScopedSettings } from "./useScopedSettings";
 
 const EMPTY_STATES = Atom.make<
   ReadonlyArray<{ servers: ReadonlyArray<McpServerRuntimeState> } | null>
@@ -75,12 +75,13 @@ function useMcpRuntimeStates(environmentIds: ReadonlyArray<EnvironmentId>) {
 export function CapabilitiesSettingsPanel() {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
-  const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
-  const { scope, targets, environment } = useSettingsScope();
+  const { targets } = useSettingsScope();
   const stateOf = useMcpRuntimeStates(targets.map((target) => target.environmentId));
-  const single = scope.kind === "environment";
-  const entries = settings.registeredMcpServers;
+  // One environment, chosen or the only one, lists its servers with their pages and updates.
+  const sole = targets.length === 1 ? targets[0] : undefined;
+  const single = sole !== undefined;
+  const entries = sole?.settings.registeredMcpServers ?? [];
   const grouped = groupInstalledServers(
     targets.map((target) => ({
       environmentId: target.environmentId,
@@ -111,7 +112,7 @@ export function CapabilitiesSettingsPanel() {
       <McpDirectory />
 
       <SettingsSection id="capabilities" title={gt("Installed")}>
-        {single && environment !== null
+        {sole !== undefined
           ? entries.map((entry) => (
               <SettingsRow
                 key={entry.id}
@@ -130,10 +131,10 @@ export function CapabilitiesSettingsPanel() {
                     {gt("Agents call its tools as {pattern}.", {
                       pattern: `${entry.toolName}_<tool>`,
                     })}{" "}
-                    <UpdateLink environmentId={environment.environmentId} id={entry.id} />
+                    <UpdateLink environmentId={sole.environmentId} id={entry.id} />
                   </>
                 }
-                status={status(environment.environmentId, entry)}
+                status={status(sole.environmentId, entry)}
                 control={
                   <Switch
                     checked={entry.enabled}
@@ -146,7 +147,7 @@ export function CapabilitiesSettingsPanel() {
                 resetAction={
                   <RemoveButton
                     name={entry.name}
-                    onClick={() => remove(entry.id, [environment.environmentId])}
+                    onClick={() => remove(entry.id, [sole.environmentId])}
                   />
                 }
               />
@@ -414,6 +415,10 @@ function AddServerForm({
 
   const add = () => {
     if (draft === null) return;
+    if (writable.length === 0) {
+      setError(gt("This connection cannot change settings here."));
+      return;
+    }
     const mcpb = draft.parsed.sourceKind === "mcpb";
     const candidate = { id: newServerId(draft.parsed.name), toolName: toolName.trim() };
     const problem = validateEntry(candidate, existing);

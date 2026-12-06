@@ -77,11 +77,13 @@ const bundled = {
   name: "io.acme/native",
   version: "1.0.0",
   // Build tools also write `win` and `mac`, which must not match inside `darwin`.
-  packages: ["linux-x64", "darwin-arm64", "win-x64", "mac-x64"].map((platform) => ({
-    registryType: "mcpb",
-    identifier: `https://downloads.acme.dev/native-${platform}.mcpb`,
-    transport: { type: "stdio" },
-  })),
+  packages: ["linux-x64", "darwin-arm64", "win-x64", "mac-x64", "linux-armv7", "linux-x86"].map(
+    (platform) => ({
+      registryType: "mcpb",
+      identifier: `https://downloads.acme.dev/native-${platform}.mcpb`,
+      transport: { type: "stdio" },
+    }),
+  ),
 };
 
 const requested: Array<string> = [];
@@ -220,16 +222,16 @@ describe("McpCatalogService", () => {
         // A number field given text, and a key the server never declared, are both dropped.
         config: { NOTES_LIMIT: "ten", UNDECLARED: "x" },
       });
-      // The token has a published default; the region has none, so the server stays off.
-      expect(result).toEqual({ id: "notes-a1b2c3", enabled: false, missing: ["NOTES_REGION"] });
+      // The token has a published default; the region has none, so the server waits for one.
+      expect(result).toEqual({ id: "notes-a1b2c3", enabled: true, missing: ["NOTES_REGION"] });
       expect(requested.at(-1)).toContain("/io.acme%2Fnotes/versions/1.2.0");
       const saved = (yield* settings.getSettings).registeredMcpServers[0];
       expect(saved).toMatchObject({
         id: "notes-a1b2c3",
-        enabled: false,
+        enabled: true,
         config: {},
         name: "Acme Notes",
-        metadata: { listing, artifact: AT_1_2, version: "1.2.0" },
+        metadata: { listing, artifact: AT_1_2, version: "1.2.0", key: "package npm @acme/notes" },
         source: { kind: "server.json", document: notes, variant: { kind: "package", index: 1 } },
       });
 
@@ -277,8 +279,7 @@ describe("McpCatalogService", () => {
       });
       const next = { id: "notes-a1b2c3", artifact: AT_2_0, variant: found!.continues!.variant! };
       const result = yield* catalog.update(next);
-      // The new required setting keeps it off until it is set, as an install would.
-      expect(result).toEqual({ id: "notes-a1b2c3", enabled: false, missing: ["NOTES_SPACE"] });
+      expect(result).toEqual({ id: "notes-a1b2c3", enabled: true, missing: ["NOTES_SPACE"] });
       const updated = yield* saved("notes-a1b2c3");
       expect(updated).toMatchObject({
         toolName: "team_notes",
@@ -306,8 +307,22 @@ describe("McpCatalogService", () => {
       expect(remoteUpdate?.options.map((option) => option.variant?.kind)).toContain("remote");
       expect(
         yield* catalog.update({ id: "notes-remote", artifact: AT_2_0, variant: REMOTE }),
-      ).toEqual({ id: "notes-remote", enabled: false, missing: ["X-Api-Key"] });
+      ).toEqual({ id: "notes-remote", enabled: true, missing: ["X-Api-Key"] });
       expect((yield* saved("notes-remote"))?.config).toEqual({});
+
+      // An install that recorded no key, as earlier builds saved, is not followed.
+      yield* settings.updateRegisteredMcpServers((current) =>
+        Effect.succeed([
+          ...current,
+          {
+            ...current[0]!,
+            id: "notes-unkeyed",
+            toolName: "notes_unkeyed",
+            metadata: { listing, artifact: AT_1_2, version: "1.2.0" },
+          },
+        ]),
+      );
+      expect((yield* catalog.updates).map((entry) => entry.id)).not.toContain("notes-unkeyed");
     }).pipe(Effect.provide(layerCatalog())),
   );
 
@@ -324,6 +339,15 @@ describe("McpCatalogService", () => {
           config: { NOTES_REGION: "eu" },
         });
         expect(result).toEqual({ id: "pasted-x1y2z3", enabled: true, missing: [] });
+        // A retry after a lost answer is the same install, answered again.
+        expect(
+          yield* catalog.install({
+            id: "pasted-x1y2z3",
+            toolName: "pasted",
+            source: { kind: "document", document: notes },
+            config: { NOTES_REGION: "eu" },
+          }),
+        ).toEqual(result);
         const saved = (yield* settings.getSettings).registeredMcpServers[0];
         expect(saved?.source).toEqual({
           kind: "server.json",
@@ -375,7 +399,7 @@ describe("McpCatalogService", () => {
   );
 
   it.effect(
-    "offers a repository's source again at a new commit whose manifest kept its version",
+    "follows a repository's source to new commits, and to a release once one runs here",
     () => {
       const manifest = {
         manifest_version: "0.3",
@@ -383,15 +407,17 @@ describe("McpCatalogService", () => {
         version: "1.0.0",
         server: { mcp_config: { command: "node" } },
       };
-      const repo = (commit: string) => ({
+      let head = "aaaa";
+      let assetNames: Array<string> = [];
+      const repo = () => ({
         host: "github.com",
         repository: "me/tool",
         url: "https://github.com/me/tool",
         isPrivate: true,
-        commit,
+        commit: head,
         manifest,
+        ...(assetNames.length === 0 ? {} : { release: { tag: "v1.1.0", assetNames } }),
       });
-      let head = "aaaa";
       return Effect.gen(function* () {
         const catalog = yield* McpCatalogService.McpCatalogService;
         const listing = {
@@ -413,17 +439,34 @@ describe("McpCatalogService", () => {
         const [found] = yield* catalog.updates;
         expect(found).toMatchObject({
           id: "tool-a",
-          version: "1.0.0",
+          version: "1.0.0 (bbbb)",
           continues: { artifact: { kind: "archive", commit: "bbbb" } },
         });
+
+        // A release with no bundle for this machine leaves the files to follow.
+        assetNames = ["tool-darwin-arm64.mcpb"];
+        yield* TestClock.adjust("6 minutes");
+        expect((yield* catalog.updates)[0]?.continues?.artifact).toEqual({
+          kind: "archive",
+          commit: "bbbb",
+        });
+
+        // Once a release runs here the files are no longer offered, so the user chooses again.
+        assetNames = ["tool-darwin-arm64.mcpb", "tool-linux-x64.mcpb"];
+        yield* TestClock.adjust("6 minutes");
+        const [replaced] = yield* catalog.updates;
+        expect(replaced?.version).toBe("v1.1.0");
+        expect(replaced?.continues).toBeUndefined();
       }).pipe(
         Effect.provide(
           layerCatalog([], {
             ...failingDiscovery,
-            readRepository: () => Effect.sync(() => repo(head)),
+            readRepository: () => Effect.sync(repo),
             download: () => Effect.succeed(new Uint8Array()),
           }),
         ),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.Architecture, "x64"),
       );
     },
   );
@@ -458,7 +501,9 @@ describe("McpCatalogService", () => {
     { platform: "darwin", arch: "arm64", downloads: "native-darwin-arm64.mcpb" },
     { platform: "win32", arch: "x64", downloads: "native-win-x64.mcpb" },
     { platform: "darwin", arch: "x64", downloads: "native-mac-x64.mcpb" },
-    // The linux bundle is for x64, so an arm64 machine gets none rather than the wrong binary.
+    { platform: "linux", arch: "arm", downloads: "native-linux-armv7.mcpb" },
+    { platform: "linux", arch: "ia32", downloads: "native-linux-x86.mcpb" },
+    // Every linux bundle names another architecture, so an arm64 machine gets none.
     { platform: "linux", arch: "arm64", downloads: undefined },
   ] as const)(
     "installs the $platform $arch bundle of a per-platform listing",

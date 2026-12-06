@@ -29,6 +29,7 @@ const entry = (
 
 const remote = (unsupported?: string) => ({
   artifact: { kind: "registry" as const, version: "1.0.0" },
+  key: "remote acme",
   variant: { kind: "remote" as const, index: 0 },
   kind: "remote" as const,
   label: "https://mcp.acme.dev",

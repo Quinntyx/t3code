@@ -25,6 +25,7 @@ import {
   listMcpVariants,
   isNewerMcpVersion,
   type McpConfigField,
+  mcpBundleKey,
   mcpDocumentOptions,
   parseMcpRegistration,
   parseSource,
@@ -82,7 +83,6 @@ const decodeCursor = (cursor: string | undefined) =>
 const encodeCursor = (state: Readonly<Record<string, string>>) =>
   Object.keys(state).length === 0 ? null : Buffer.from(JSON.stringify(state)).toString("base64url");
 
-/** Whether two values describe the same listing, artifact or entry. */
 const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
 
 const listingKey = (listing: McpListingId) => JSON.stringify(listing);
@@ -93,16 +93,19 @@ const serverOf = (entry: unknown) => {
   return asRecord(record?.server) ?? record;
 };
 
+/** Why none of a listing's bundle files runs on the machine asking; undefined when one does. */
+type BundleProblem = (fileNames: ReadonlyArray<string>) => string | undefined;
+
 const registryItem = (
   registry: keyof typeof REGISTRIES,
   entry: unknown,
+  bundleProblem: BundleProblem,
 ): McpCatalogItem | undefined => {
   const server = serverOf(entry);
   const name = asString(server?.name)?.trim();
   const version = asString(server?.version)?.trim();
   if (server === undefined || !name || !version) return undefined;
-  const options = mcpDocumentOptions(server, { kind: "registry", version }, version);
-  // A listing with neither packages nor remotes has nothing to install.
+  const options = mcpDocumentOptions(server, { kind: "registry", version }, version, bundleProblem);
   if (options.length === 0) return undefined;
   const description = asString(server.description);
   // Every client loads the icon, app.t3.codes included, so it must not be plain HTTP.
@@ -133,9 +136,10 @@ const PLATFORM_NAMES: Readonly<Record<string, ReadonlyArray<string>>> = {
 const ARCH_NAMES: Readonly<Record<string, ReadonlyArray<string>>> = {
   x64: ["x64", "amd64", "x86_64"],
   arm64: ["arm64", "aarch64"],
+  ia32: ["ia32", "x86(?!_64)", "i386", "i686"],
+  arm: ["arm", "armv7l?", "armhf"],
 };
 
-/** The platforms or architectures `name` names, by the aliases in `table`. */
 const tagsOf = (name: string, table: Readonly<Record<string, ReadonlyArray<string>>>) =>
   Object.keys(table).filter((key) =>
     (table[key] ?? []).some((alias) =>
@@ -158,12 +162,13 @@ const pickBundle = (names: ReadonlyArray<string>, platform: string, arch: string
     })
     .toSorted((left, right) => right.specificity - left.specificity)[0]?.name;
 
-const noBundleForHere = (platform: string, arch: string) =>
-  failure("unsupported", `This server publishes no bundle for ${platform} ${arch}.`);
+const noBundleMessage = (platform: string, arch: string) =>
+  `This server publishes no bundle for ${platform} ${arch}.`;
 
 /**
- * The version `artifact` installs, as a label: the registry's; a release's tag; a document's own
- * `version`; or else the commit it is at. Bitbucket's Downloads are files with no version.
+ * The version `artifact` installs, as a label: the registry's; a release's tag; or a repository's
+ * commit, after the document's own `version` when it has one, since every commit is new content.
+ * Bitbucket's Downloads are files with no version.
  */
 const versionOf = (
   provider: string | undefined,
@@ -176,41 +181,14 @@ const versionOf = (
     case "release":
       return provider === "bitbucket" ? undefined : artifact.tag;
     case "file":
-    case "archive":
-      return asString(asRecord(document)?.version)?.trim() || artifact.commit.slice(0, 12);
+    case "archive": {
+      const version = asString(asRecord(document)?.version)?.trim();
+      const commit = artifact.commit.slice(0, 7);
+      return version ? `${version} (${commit})` : commit;
+    }
   }
 };
 
-/**
- * Where a bundle comes from, which an update keeps: a `server.json` entry, a release, or the
- * repository's files. Bundles from one place are one thing, since each machine picks its own file.
- */
-const bundleFamily = (artifact: McpArtifact) =>
-  artifact.kind === "release" ? "release" : artifact.kind === "archive" ? "archive" : "listed";
-
-/**
- * What an option runs whatever its version, read from the `server.json` it came from: an update
- * continues an install only when this matches.
- */
-const continuationOf = (option: McpInstallOption, serverJson: unknown) =>
-  option.kind === "bundle"
-    ? `bundle ${bundleFamily(option.artifact)}`
-    : listMcpVariants(serverJson, true).find(
-        (variant) =>
-          variant.kind === option.variant?.kind && variant.index === option.variant.index,
-      )?.key;
-
-/** What a registration runs now, keyed as `continuationOf` keys an option. */
-const installedContinuation = (entry: RegisteredMcpServerEntry) => {
-  const artifact = entry.metadata?.artifact;
-  if (entry.source.kind === "mcpb") {
-    return artifact === undefined ? undefined : `bundle ${bundleFamily(artifact)}`;
-  }
-  const parsed = parseSource(entry.source);
-  return parsed.ok ? parsed.registration.variant?.key : undefined;
-};
-
-/** Whether a registration's recorded selection is exactly `artifact` and `variant`. */
 const selects = (
   metadata: RegisteredMcpServerMetadata | undefined,
   artifact: McpArtifact,
@@ -244,12 +222,40 @@ const isLater = (
 };
 
 /**
+ * The update a listing's current `options` here hold for what `metadata` installed. The one later
+ * option running the same thing continues it. When nothing offered runs that any more, later
+ * options replace it, chosen again. An install that recorded no key is not followed.
+ */
+const updateOf = (
+  metadata: RegisteredMcpServerMetadata | undefined,
+  options: ReadonlyArray<McpInstallOption>,
+): Pick<McpServerUpdate, "version" | "continues"> | undefined => {
+  const installed = metadata?.artifact;
+  if (metadata?.key === undefined || installed === undefined) return undefined;
+  const runnable = options.filter((option) => option.unsupported === undefined);
+  const same = runnable.filter((option) => option.key === metadata.key);
+  const later = (same.length > 0 ? same : runnable).filter(
+    (option) =>
+      option.version !== undefined &&
+      (option.artifact.kind === installed.kind
+        ? isLater(option.artifact, option.version, metadata)
+        : same.length === 0),
+  );
+  const target = later[0];
+  if (target?.version === undefined) return undefined;
+  return same.length > 0 && later.length === 1
+    ? { version: target.version, continues: target }
+    : { version: target.version };
+};
+
+/**
  * A repository's row, with every way it can be installed side by side: each entry of its root
  * `server.json`, its latest release's bundles, and its source files with their MCPB manifest.
  */
 const repositoryItem = (
   provider: SourceControlProviderKind,
   repo: SourceControlMcpRepository,
+  bundleProblem: BundleProblem,
 ): McpCatalogItem | undefined => {
   const manifest = isMcpbManifest(repo.manifest) ? repo.manifest : undefined;
   const fromFile: McpArtifact = { kind: "file", commit: repo.commit };
@@ -263,9 +269,11 @@ const repositoryItem = (
           tag: release.tag,
           assetNames: release.assetNames as readonly [string, ...Array<string>],
         };
+  const releaseProblem = fromRelease && bundleProblem(fromRelease.assetNames);
   // The files run only when the repository commits what its manifest starts, so they are offered
-  // only when no release ships a built bundle.
-  const fromSource = fromRelease === undefined ? manifest : undefined;
+  // only when no release ships a bundle this machine runs.
+  const fromSource =
+    fromRelease === undefined || releaseProblem !== undefined ? manifest : undefined;
   const options: ReadonlyArray<McpInstallOption> = [
     ...(repo.serverJson === undefined
       ? []
@@ -273,14 +281,17 @@ const repositoryItem = (
           repo.serverJson,
           fromFile,
           versionOf(provider, fromFile, repo.serverJson),
+          bundleProblem,
         )),
     ...(fromRelease === undefined
       ? []
       : [
           {
             artifact: fromRelease,
+            key: mcpBundleKey(fromRelease),
             kind: "bundle" as const,
             label: fromRelease.tag,
+            ...(releaseProblem === undefined ? {} : { unsupported: releaseProblem }),
             ...(versionOf(provider, fromRelease, undefined) === undefined
               ? {}
               : { version: versionOf(provider, fromRelease, undefined)! }),
@@ -311,20 +322,17 @@ interface Resolved {
   readonly listedIn?: unknown;
 }
 
-/** The listing, pinned content and `server.json` entry an install came from. */
 interface Origin {
   readonly listing: McpListingId;
   readonly artifact: McpArtifact;
   readonly variant?: McpVariantRef | undefined;
 }
 
-/** A resolved source, unpacked and checked, as a registration would save it. */
 interface Prepared {
   readonly source: RegisteredMcpServerSource;
   readonly fields: ReadonlyArray<McpConfigField>;
   readonly name: string;
   readonly version: string | undefined;
-  /** What it runs, which an update looks for in the next version. */
   readonly key: string | undefined;
 }
 
@@ -395,6 +403,11 @@ const make = Effect.gen(function* () {
   const servers = yield* ExternalMcpServers.ExternalMcpServers;
   const drivers = yield* SourceControlDrivers.SourceControlDrivers;
   const host = { platform: yield* HostProcess.Platform, arch: yield* HostProcess.Architecture };
+  const bundleProblem: BundleProblem = (names) =>
+    pickBundle(names, host.platform, host.arch) === undefined
+      ? noBundleMessage(host.platform, host.arch)
+      : undefined;
+  const noBundleForHere = () => failure("unsupported", noBundleMessage(host.platform, host.arch));
 
   const discoveryFor = (provider: string) =>
     drivers.find((entry) => entry.driver.kind === provider)?.instance.mcpDiscovery;
@@ -424,7 +437,9 @@ const make = Effect.gen(function* () {
     if (cursor !== undefined && cursor !== "") url.searchParams.set("cursor", cursor);
     const page = asRecord(yield* fetchJson(url, "The registry"));
     return {
-      items: asArray(page?.servers).flatMap((entry) => registryItem(registry, entry) ?? []),
+      items: asArray(page?.servers).flatMap(
+        (entry) => registryItem(registry, entry, bundleProblem) ?? [],
+      ),
       nextCursor: asString(asRecord(page?.metadata)?.nextCursor) ?? null,
       unavailable: [],
     } satisfies McpCatalogSearchResult;
@@ -498,7 +513,9 @@ const make = Effect.gen(function* () {
     for (const { provider, page } of pages) {
       if (page.nextCursor !== null) next[provider] = page.nextCursor;
       const kind = provider as SourceControlProviderKind;
-      items.push(...page.repositories.flatMap((repo) => repositoryItem(kind, repo) ?? []));
+      items.push(
+        ...page.repositories.flatMap((repo) => repositoryItem(kind, repo, bundleProblem) ?? []),
+      );
       unavailable.push(...page.unavailable.map((entry) => ({ provider: kind, ...entry })));
     }
     return { items, nextCursor: encodeCursor(next), unavailable } satisfies McpCatalogSearchResult;
@@ -555,7 +572,7 @@ const make = Effect.gen(function* () {
         host.arch,
       );
       const picked = offered.find((bundle) => bundle.file === pickedFile);
-      if (picked === undefined) return yield* noBundleForHere(host.platform, host.arch);
+      if (picked === undefined) return yield* noBundleForHere();
       const url = URL.parse(picked.identifier);
       if (url === null) return yield* failure("unsupported", "The bundle has no download address.");
       return unpack(yield* download(url), asString(picked.pkg?.fileSha256), document);
@@ -607,7 +624,7 @@ const make = Effect.gen(function* () {
         return unpack(yield* download({ kind: "archive", commit: artifact.commit }));
       case "release": {
         const assetName = pickBundle(artifact.assetNames, host.platform, host.arch);
-        if (assetName === undefined) return yield* noBundleForHere(host.platform, host.arch);
+        if (assetName === undefined) return yield* noBundleForHere();
         return unpack(yield* download({ kind: "release-asset", tag: artifact.tag, assetName }));
       }
     }
@@ -624,7 +641,6 @@ const make = Effect.gen(function* () {
     return { id: entry.id, enabled: entry.enabled, missing: missing.map((field) => field.key) };
   };
 
-  /** Saves what `change` makes of the registered servers, answering with the list saved. */
   const save = (
     change: (
       current: ReadonlyArray<RegisteredMcpServerEntry>,
@@ -698,7 +714,6 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  /** Checks a source runs here and reads what a registration records of it. */
   const prepare = Effect.fn("McpCatalogService.prepare")(function* (
     origin: Origin | undefined,
     resolved: Resolved,
@@ -735,7 +750,7 @@ const make = Effect.gen(function* () {
         source.kind === "mcpb"
           ? origin === undefined
             ? undefined
-            : `bundle ${bundleFamily(origin.artifact)}`
+            : mcpBundleKey(origin.artifact)
           : variant?.key,
     } satisfies Prepared;
   });
@@ -745,6 +760,7 @@ const make = Effect.gen(function* () {
     artifact: origin.artifact,
     ...(origin.variant === undefined ? {} : { variant: origin.variant }),
     ...(prepared.version === undefined ? {} : { version: prepared.version }),
+    ...(prepared.key === undefined ? {} : { key: prepared.key }),
   });
 
   /** A pasted document as a source: a server.json at the variant T3 runs, or an MCPB manifest. */
@@ -778,7 +794,6 @@ const make = Effect.gen(function* () {
     });
   };
 
-  /** The values of `config` that `fields` accept. */
   const fitted = (
     fields: ReadonlyArray<McpConfigField>,
     config: Readonly<Record<string, unknown>> | undefined,
@@ -822,15 +837,19 @@ const make = Effect.gen(function* () {
           id: input.id,
           name: prepared.name,
           toolName: input.toolName,
-          enabled: missingMcpFields(prepared.fields, config).length === 0,
+          enabled: true,
           source: prepared.source,
           config,
           ...(origin === undefined ? {} : { metadata: metadataOf(origin, prepared) }),
         };
-        const saved = yield* save((current) => {
-          const same = current.find((candidate) => candidate.id === input.id);
-          if (same !== undefined) {
-            return sameInstall(same)
+        const saved = yield* save((current, plain) => {
+          const existing = plain.find((candidate) => candidate.id === input.id);
+          if (existing !== undefined) {
+            const retried =
+              origin === undefined
+                ? existing.metadata?.listing === undefined && same(existing.source, prepared.source)
+                : sameInstall(existing);
+            return retried
               ? Effect.succeed(current)
               : Effect.fail(
                   failure("conflict", "A server with this id is already installed here."),
@@ -854,29 +873,27 @@ const make = Effect.gen(function* () {
 
   // The listings `currentRows` has been asked for, by key, so its lookup has the listing itself.
   const asked = new Map<string, McpListingId>();
-  /** A listing's current row as this environment reads it, kept briefly per listing. */
   const currentRows = yield* Cache.makeWith(
     (key: string) =>
       Effect.gen(function* () {
         const listing = asked.get(key);
-        if (listing === undefined) return { item: undefined, serverJson: undefined };
+        if (listing === undefined) return undefined;
         if (listing.kind === "registry") {
           const url = new URL(
             `${REGISTRIES[listing.registry]}/${encodeURIComponent(listing.name)}/versions/latest`,
           );
           const entry = yield* fetchJson(url, "The registry");
-          return { item: registryItem(listing.registry, entry), serverJson: serverOf(entry) };
+          return registryItem(listing.registry, entry, bundleProblem);
         }
         const discovery = discoveryFor(listing.provider);
-        if (discovery === undefined) return { item: undefined, serverJson: undefined };
+        if (discovery === undefined) return undefined;
         const repo = yield* discovery.readRepository({
           host: listing.host,
           repository: listing.repository,
         });
-        return {
-          item: repo === undefined ? undefined : repositoryItem(listing.provider, repo),
-          serverJson: repo?.serverJson,
-        };
+        return repo === undefined
+          ? undefined
+          : repositoryItem(listing.provider, repo, bundleProblem);
       }),
     {
       capacity: 256,
@@ -901,28 +918,11 @@ const make = Effect.gen(function* () {
           if (listing === undefined) return [];
           const key = listingKey(listing);
           asked.set(key, listing);
-          const row = yield* Cache.get(currentRows, key);
-          const runnable = (row.item?.options ?? []).filter(
-            (option) => option.unsupported === undefined,
-          );
-          // Later content of the kind installed: a release install follows releases.
-          const later = runnable.filter((option) =>
-            isLater(option.artifact, option.version, entry.metadata),
-          );
-          const target = later.find((option) => option.version !== undefined);
-          if (target?.version === undefined) return [];
-          const runs = installedContinuation(entry);
-          const continuing = later.filter(
-            (option) => continuationOf(option, row.serverJson) === runs,
-          );
-          return [
-            {
-              id: entry.id,
-              version: target.version,
-              ...(continuing.length === 1 ? { continues: continuing[0]! } : {}),
-              options: runnable,
-            } satisfies McpServerUpdate,
-          ];
+          const options = (yield* Cache.get(currentRows, key))?.options ?? [];
+          const found = updateOf(entry.metadata, options);
+          return found === undefined
+            ? []
+            : [{ id: entry.id, ...found, options } satisfies McpServerUpdate];
         }).pipe(Effect.orElseSucceed((): ReadonlyArray<McpServerUpdate> => [])),
       { concurrency: 4 },
     );
@@ -940,11 +940,10 @@ const make = Effect.gen(function* () {
     // Already there, as when a retry follows a response that was lost.
     if (selects(current.metadata, input.artifact, input.variant)) return resultOf(current);
     const origin: Origin = { listing, artifact: input.artifact, variant: input.variant };
-    const runs = installedContinuation(current);
     const resolved = yield* resolve(listing, input.artifact, input.variant);
     const { result } = yield* withPrepared(origin, resolved, (prepared) =>
       Effect.gen(function* () {
-        const continues = prepared.key !== undefined && prepared.key === runs;
+        const continues = prepared.key !== undefined && prepared.key === current.metadata?.key;
         // Moving to the same package or endpoint is only ever forward; another one the user chose.
         if (continues && !isLater(input.artifact, prepared.version, current.metadata)) {
           return yield* failure(
@@ -984,7 +983,6 @@ const make = Effect.gen(function* () {
                 )),
             ...fitted(prepared.fields, input.config),
           };
-          const missing = missingMcpFields(prepared.fields, config);
           return Effect.succeed(
             entries.map((entry) =>
               entry.id === input.id
@@ -994,8 +992,6 @@ const make = Effect.gen(function* () {
                     source: prepared.source,
                     metadata: metadataOf(origin, prepared),
                     config,
-                    // A setting the new version needs keeps it off until it is set.
-                    enabled: missing.length === 0 && entry.enabled,
                   }
                 : entry,
             ),

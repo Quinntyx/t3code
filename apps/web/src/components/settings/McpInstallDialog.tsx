@@ -308,7 +308,7 @@ export function McpInstallDialog({
                 />
                 {missing.length === 0 ? null : (
                   <p className="text-xs text-muted-foreground">
-                    <T>It will stay off until these are set.</T>
+                    <T>It starts once these are set.</T>
                   </p>
                 )}
               </fieldset>
@@ -364,7 +364,7 @@ export function McpInstallDialog({
                       </span>
                     ) : row.missing.length > 0 ? (
                       <span className="text-warning-foreground">
-                        {gt("{environment} installed, off until set: {keys}", {
+                        {gt("{environment} installed, starts once set: {keys}", {
                           environment: row.label,
                           keys: row.missing.join(", "),
                         })}

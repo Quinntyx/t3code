@@ -564,10 +564,17 @@ describe("resolveMcpConnection", () => {
     ).toMatchObject({ ok: true, connection: { launch: { args: ["C:\\b\\dist\\index.js"] } } });
   });
 
-  it("refuses to launch without a required value", () => {
+  it("refuses to launch without a required value, and launches a required switch left unset as off", () => {
     expect(launch(serverJson([npmPackage]))).toEqual({
       ok: false,
       message: "Set TEAM_NOTES_TOKEN before this MCP server can start.",
+    });
+    const withSwitch = stdioPackage({
+      environmentVariables: [{ name: "READ_ONLY", format: "boolean", isRequired: true }],
+    });
+    expect(launch(serverJson([withSwitch]))).toMatchObject({
+      ok: true,
+      connection: { launch: { env: { READ_ONLY: "false" } } },
     });
   });
 });
@@ -769,13 +776,28 @@ describe("mcpDocumentOptions", () => {
     expect(
       mcpDocumentOptions(document, artifact, "1.0.0").map((option) => [
         option.kind,
+        option.key,
         option.variant,
         option.artifact,
         option.version,
       ]),
     ).toEqual([
-      ["bundle", { kind: "bundle", index: 0 }, artifact, "1.0.0"],
-      ["remote", { kind: "remote", index: 0 }, artifact, "1.0.0"],
+      ["bundle", "bundle listed", { kind: "bundle", index: 0 }, artifact, "1.0.0"],
+      [
+        "remote",
+        listMcpVariants(document)[2]?.key,
+        { kind: "remote", index: 0 },
+        artifact,
+        "1.0.0",
+      ],
     ]);
+    // The machine asking judges every platform's file name at once.
+    const judged: Array<ReadonlyArray<string>> = [];
+    const [bundle] = mcpDocumentOptions(document, artifact, "1.0.0", (names) => {
+      judged.push(names);
+      return "No bundle for win32 x64.";
+    });
+    expect(judged).toEqual([["native-linux-x64.mcpb", "native-darwin-arm64.mcpb"]]);
+    expect(bundle?.unsupported).toBe("No bundle for win32 x64.");
   });
 });

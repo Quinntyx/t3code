@@ -61,6 +61,8 @@ export const RegisteredMcpServerMetadata = Schema.Struct({
   variant: Schema.optionalKey(McpVariantRef),
   /** The version installed, as its listing names it. */
   version: Schema.optionalKey(TrimmedNonEmptyString),
+  /** What it runs whatever its version, as `McpInstallOption.key`; an update keeps this. */
+  key: Schema.optionalKey(Schema.String),
 });
 export type RegisteredMcpServerMetadata = typeof RegisteredMcpServerMetadata.Type;
 
@@ -107,6 +109,8 @@ export type McpConfigFieldView = typeof McpConfigFieldView.Type;
 /** One way to install a listing: its pinned content and, in a `server.json`, the entry it runs. */
 export const McpInstallOption = Schema.Struct({
   artifact: McpArtifact,
+  /** What it runs whatever its version: a package without its version, an endpoint, or a bundle's source. */
+  key: Schema.String,
   /** The `server.json` entry; absent for a bundle that is not listed in one. */
   variant: Schema.optionalKey(McpVariantRef),
   kind: Schema.Literals(["package", "bundle", "remote"]),

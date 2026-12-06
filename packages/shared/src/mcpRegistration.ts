@@ -765,10 +765,22 @@ export const visibleMcpConfig = (
  * judged as a directory listing. Bundles published one per platform are one option, since each
  * environment takes its own.
  */
+/**
+ * What a bundle runs whatever its version: bundles from one place (a `server.json`, a release or a
+ * repository's files) are one thing, since each machine picks its own file.
+ */
+export const mcpBundleKey = (artifact: McpArtifact) =>
+  `bundle ${artifact.kind === "release" || artifact.kind === "archive" ? artifact.kind : "listed"}`;
+
+/**
+ * The ways `json` can be installed from `artifact`. `bundleProblem` judges a `server.json`'s bundle
+ * file names for the machine asking, and says why none runs there.
+ */
 export function mcpDocumentOptions(
   json: unknown,
   artifact: McpArtifact,
   version: string | undefined,
+  bundleProblem: (fileNames: ReadonlyArray<string>) => string | undefined = () => undefined,
 ): ReadonlyArray<McpInstallOption> {
   const document = asRecord(json) ?? {};
   const base = { artifact, ...(version === undefined ? {} : { version }) };
@@ -777,6 +789,7 @@ export function mcpDocumentOptions(
     return [
       {
         ...base,
+        key: mcpBundleKey(artifact),
         kind: "bundle",
         label: "mcpb",
         ...(parsed.ok ? {} : { unsupported: parsed.message }),
@@ -785,22 +798,34 @@ export function mcpDocumentOptions(
     ];
   }
   const variants = listMcpVariants(document, true);
-  const bundle =
-    variants.find((variant) => variant.kind === "bundle" && variant.unsupported === undefined) ??
-    variants.find((variant) => variant.kind === "bundle");
+  const packages = Array.isArray(document.packages) ? document.packages : [];
+  const bundles = variants.filter(
+    (variant) => variant.kind === "bundle" && variant.unsupported === undefined,
+  );
+  const bundle = bundles[0] ?? variants.find((variant) => variant.kind === "bundle");
+  const fileNames = bundles.flatMap((variant) => {
+    const identifier = asString(asRecord(packages[variant.index])?.identifier);
+    return identifier === undefined ? [] : [identifier.slice(identifier.lastIndexOf("/") + 1)];
+  });
+  const noBundleHere = bundles.length === 0 ? undefined : bundleProblem(fileNames);
   return variants
     .filter((variant) => variant.kind !== "bundle" || variant === bundle)
-    .map((variant) => ({
-      ...base,
-      variant: { kind: variant.kind, index: variant.index },
-      kind: variant.kind,
-      label: variant.label,
-      ...(variant.unsupported === undefined ? {} : { unsupported: variant.unsupported }),
-      // A bundle's settings are in its own manifest, read once it is unpacked.
-      ...(variant.kind === "bundle"
-        ? {}
-        : { fields: variantFields(document, variant).map(mcpFieldView) }),
-    }));
+    .map((variant) => {
+      const unsupported =
+        variant.unsupported ?? (variant.kind === "bundle" ? noBundleHere : undefined);
+      return {
+        ...base,
+        key: variant.kind === "bundle" ? mcpBundleKey(artifact) : variant.key,
+        variant: { kind: variant.kind, index: variant.index },
+        kind: variant.kind,
+        label: variant.label,
+        ...(unsupported === undefined ? {} : { unsupported }),
+        // A bundle's settings are in its own manifest, read once it is unpacked.
+        ...(variant.kind === "bundle"
+          ? {}
+          : { fields: variantFields(document, variant).map(mcpFieldView) }),
+      } satisfies McpInstallOption;
+    });
 }
 
 /** What clients are shown of a stored source: the settings it asks for, and a remote's origin. */
@@ -895,13 +920,13 @@ export const mcpConfigValueFits = (value: unknown, field: McpConfigField): boole
   }
 };
 
-/** The required fields `config` leaves without a value or default. */
+/** The required fields `config` leaves without a value or default. An unset switch is off. */
 export const missingMcpFields = (
   fields: ReadonlyArray<McpConfigField>,
   config: Readonly<Record<string, McpConfigValue>>,
 ) =>
   fields.filter((field) => {
-    if (!field.required) return false;
+    if (!field.required || field.type === "boolean") return false;
     const value = config[field.key] ?? field.default;
     return value === undefined || value === "" || (Array.isArray(value) && value.length === 0);
   });

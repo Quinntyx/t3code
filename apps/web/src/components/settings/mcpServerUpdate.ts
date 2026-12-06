@@ -74,7 +74,7 @@ export function useMcpServerUpdate() {
           toastManager.add({
             type: "warning",
             title: gt("{name} updated to {version}", { name, version }),
-            description: gt("It stays off until you set {settings}.", {
+            description: gt("It starts once you set {settings}.", {
               settings: result.value.missing.join(", "),
             }),
           });

@@ -109,9 +109,9 @@ export const readCustomServer = (text: string): CustomServerRead => {
 export const installable = (item: McpCatalogItem) =>
   item.options.some((option) => option.unsupported === undefined);
 
-/** What a listing offers, as one comparable string: the kind and label of each option. */
+/** What a listing offers, as one comparable string: what each option runs, and whether it can. */
 const offerOf = (item: McpCatalogItem) =>
-  JSON.stringify(item.options.map((option) => [option.kind, option.label, option.unsupported]));
+  JSON.stringify(item.options.map((option) => [option.key, option.unsupported]));
 
 /**
  * Public results arrive per registry. Both registries often list one server identically, and
