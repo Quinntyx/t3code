@@ -142,6 +142,7 @@ import {
   type RunId,
   type ThreadId,
   type TurnModelTokenUsage,
+  type TurnTokenUsage,
   resolveIdleCompaction,
   isDelegatedAppThread,
 } from "@t3tools/contracts";
@@ -2333,6 +2334,15 @@ function claudeLiveSelectionFlagSettings(
     fastMode: selection.settings.fastMode ?? null,
     ultracode: selection.settings.ultracode ?? null,
   };
+}
+
+function withUsageMetering<Usage extends TurnTokenUsage | undefined>(
+  context: { readonly usageHub: string | null },
+  usage: Usage,
+): Usage {
+  return usage === undefined || context.usageHub === null
+    ? usage
+    : ({ ...usage, meteredByHub: context.usageHub } as Usage);
 }
 
 // A delegated child is its own SDK session, so Claude Code gives it the main-conversation cache
@@ -6775,14 +6785,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           context.subagentsByTaskId.size > 0 || context.subagentsByToolUseId.size > 0;
 
         const liveTurnTokenUsage = (context: ActiveClaudeTurnContext) =>
-          liveClaudeTurnTokenUsage({
-            sealedSegments: context.sealedSegments,
-            mainMessages: context.mainMessages,
-            subagentMessages: context.subagentMessages,
-            hasSubagents: turnHasSubagents(context),
-            ledgerModelNames: context.ledgerModelNames,
-            rootModels: context.rootModels,
-          });
+          withUsageMetering(
+            context,
+            liveClaudeTurnTokenUsage({
+              sealedSegments: context.sealedSegments,
+              mainMessages: context.mainMessages,
+              subagentMessages: context.subagentMessages,
+              hasSubagents: turnHasSubagents(context),
+              ledgerModelNames: context.ledgerModelNames,
+              rootModels: context.rootModels,
+            }),
+          );
 
         const recordTurnMessageUsage = (
           context: ActiveClaudeTurnContext,
@@ -10287,14 +10300,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     status: input.status,
                     completedAt: input.completedAt,
                   }),
-                  turnTokenUsage: claudeTurnTokenUsage(
-                    [...input.context.sealedSegments, lastSegment],
-                    {
+                  turnTokenUsage: withUsageMetering(
+                    input.context,
+                    claudeTurnTokenUsage([...input.context.sealedSegments, lastSegment], {
                       hasSubagents: turnHasSubagents(input.context),
                       status: input.status,
                       rootModels: input.context.rootModels,
                       ledgerModelNames: input.context.ledgerModelNames,
-                    },
+                    }),
                   ),
                 },
               }),

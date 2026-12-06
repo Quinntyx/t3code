@@ -249,6 +249,25 @@ describe("thread usage", () => {
       "standard",
       9,
     ]);
+    // Outside every turn still waiting for a row, it cannot be one of those responses.
+    expect(
+      summary(read([...waitingRows, row("hub", 9.5, 11, { unidentified: true })], {})),
+    ).toContainEqual(["main", "standard", 11]);
+
+    // A tagged turn whose responses were never saved still leaves its total out: its hub rows,
+    // unlinked, already count those calls.
+    const unsaved = threadUsageTurns(
+      "main",
+      records("main", claude, "claude-opus-5-5", [
+        { from: 0, to: 2, usage: { ...usage(1_000, 0), meteredByHub: "hub" } },
+      ]),
+      T0 + 10 * MINUTE,
+      { rows: [row("hub", 1, 600)], hubs: new Map() },
+    );
+    expect([summary(unsaved), unsaved.incompleteGroups]).toEqual([
+      [["main", "standard", 600]],
+      ["main"],
+    ]);
 
     const complete = read([...settledRows, row("hub", 5.5, 30, { turn: 2 })], {
       drainedAtMs: T0 + 10 * MINUTE,

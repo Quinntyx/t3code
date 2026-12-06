@@ -11049,6 +11049,14 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const turnIds = harness.events.flatMap((event) =>
         event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
       );
+      // Recorded with the turn's usage, so the turn stays hub-metered even if no response is saved.
+      const metered = harness.events.flatMap((event) =>
+        event.type === "provider_turn.updated" && event.providerTurn.turnTokenUsage !== undefined
+          ? [[event.providerTurn.status, event.providerTurn.turnTokenUsage.meteredByHub]]
+          : [],
+      );
+      assert.isTrue(metered.some(([status]) => status === "completed"));
+      assert.deepEqual(new Set(metered.map(([, hub]) => hub)), new Set(["hub"]));
       assert.deepEqual(
         observed.map(({ usage: reported, ...observation }) => ({
           ...observation,

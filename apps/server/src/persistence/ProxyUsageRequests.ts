@@ -124,7 +124,7 @@ const make = Effect.gen(function* () {
         requests.driver AS "driver",
         requests.provider_instance_id AS "providerInstanceId",
         responses.provider_turn_id AS "providerTurnId",
-        COALESCE(requests.response_model, requests.model) AS "model",
+        COALESCE(responses.model, requests.response_model, requests.model) AS "model",
         requests.agent_id IS NOT NULL AS "delegate",
         requests.started_at_ms AS "startedAtMs",
         requests.finished_at_ms AS "finishedAtMs",

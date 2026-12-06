@@ -8,6 +8,7 @@ import type {
   OrchestrationV2ThreadShell,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderTurnId,
   ThreadId,
   ThreadUsage,
   ThreadUsageGroup,
@@ -205,12 +206,43 @@ export function threadUsageTurns(
   });
   const spanById = new Map(spans.map((span) => [span.turn.id, span]));
   const rows = proxy.rows.filter((row) => row.threadId === records.thread.id);
-  const tagged = new Set(
-    rows.flatMap((row) =>
+  // Recorded with the turn's own usage, so it holds even if the turn's responses were never saved.
+  const tagged = new Set([
+    ...spans.flatMap((span) =>
+      span.turn.turnTokenUsage?.meteredByHub === undefined ? [] : [span.turn.id],
+    ),
+    ...rows.flatMap((row) =>
       row.providerTurnId !== null && spanById.has(row.providerTurnId) ? [row.providerTurnId] : [],
     ),
+  ]);
+  // A hub row without a response id could be the missing row of a seen response; one such row per
+  // missing response, started inside that response's turn, waits for it.
+  const unmatched = new Map<ProviderTurnId, number>();
+  for (const row of rows) {
+    if (row.source === "claude" && row.providerTurnId !== null) {
+      unmatched.set(row.providerTurnId, (unmatched.get(row.providerTurnId) ?? 0) + 1);
+    }
+  }
+  const withheld = new Set<(typeof rows)[number]>();
+  for (const row of rows) {
+    if (row.source !== "hub" || !row.unidentified || row.startedAtMs === null) continue;
+    const start = row.startedAtMs;
+    const turnId = [...unmatched.keys()].find((id) => {
+      const span = spanById.get(id);
+      return (
+        span !== undefined &&
+        (unmatched.get(id) ?? 0) > 0 &&
+        start >= span.startedAtMs - HUB_ROW_WRITE_GRACE_MS &&
+        start <= span.completedAtMs + HUB_ROW_WRITE_GRACE_MS
+      );
+    });
+    if (turnId === undefined) continue;
+    unmatched.set(turnId, unmatched.get(turnId)! - 1);
+    withheld.add(row);
+  }
+  const reported = new Set(
+    rows.flatMap((row) => (row.providerTurnId === null ? [] : [row.providerTurnId])),
   );
-  const awaitingRows = rows.some((row) => row.source === "claude");
   let pendingSinceMs: number | null = null;
   for (const row of rows) {
     const span = row.providerTurnId === null ? undefined : spanById.get(row.providerTurnId);
@@ -227,8 +259,7 @@ export function threadUsageTurns(
       ) {
         pendingSinceMs = Math.max(pendingSinceMs ?? 0, span.completedAtMs);
       }
-    } else if (row.unidentified && awaitingRows) {
-      // It could be a response Claude's figures already stand in for, so it waits for those.
+    } else if (withheld.has(row)) {
       incompleteGroups.add(rowGroup);
       continue;
     }
@@ -249,7 +280,13 @@ export function threadUsageTurns(
     const { turn, attempt, run, driver, startedAtMs, completedAtMs } = span;
     const usage = turn.turnTokenUsage;
     if (usage === undefined || usage.usageStatus === "unavailable" || usage.localCommand) continue;
-    if (tagged.has(turn.id)) continue;
+    if (tagged.has(turn.id)) {
+      // Its responses were measured but none was saved or linked, so its rows count as unseen calls.
+      if (!reported.has(turn.id) && (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0) > 0) {
+        incompleteGroups.add(group);
+      }
+      continue;
+    }
     const mainModel =
       usage.models?.length === 1 ? usage.models[0]! : (turn.model ?? run.modelSelection.model);
     const speed = usageSpeed(run.modelSelection);
