@@ -214,13 +214,16 @@ describe("PendingEmailDraftPanel (mobile)", () => {
       });
       expect(focusChanges.at(-1)).toBe(true);
 
-      // Paginate to second draft.
+      // Blur the focused field (starting the 60ms release timer) and paginate BEFORE the timer fires:
+      // unmounting the editor must still release Android keyboard ownership (`false`).
       const nextBtn = container.querySelector(
         'button[aria-label="Next email draft"]',
       ) as HTMLButtonElement;
       await act(async () => {
+        subjectInput.blur();
         nextBtn.click();
       });
+      expect(focusChanges.at(-1)).toBe(false);
       expect(
         container.querySelector('[data-testid="email-draft-pagination-count"]')?.textContent,
       ).toBe("2/2");
@@ -228,6 +231,18 @@ describe("PendingEmailDraftPanel (mobile)", () => {
         'input[aria-label="Subject"]',
       ) as HTMLInputElement;
       expect(secondSubject.value).toBe("Mobile Second");
+
+      // In-flight uploads on draft 2 keep Send disabled even when tracked on the headless session.
+      await act(async () => {
+        emailDraftController.beginUpload(envId, second);
+      });
+      const sendBtnWhileUploading = Array.from(container.querySelectorAll("button")).find(
+        (btn) => btn.textContent === "Send",
+      );
+      expect(sendBtnWhileUploading?.disabled).toBe(true);
+      await act(async () => {
+        emailDraftController.endUpload(envId, second.threadId, second.id);
+      });
 
       // Discard preserves current draft payload.
       const discardBtn = Array.from(container.querySelectorAll("button")).find(

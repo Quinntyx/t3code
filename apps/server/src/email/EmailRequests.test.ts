@@ -696,6 +696,8 @@ it.effect(
         yield* fs.writeFileString(reportPath, "approved-bytes-v1");
         const envPath = path.join(workspaceRoot, ".env");
         yield* fs.writeFileString(envPath, "SECRET=top-secret");
+        const outsidePath = path.join(tempRoot, "outside-secret.txt");
+        yield* fs.writeFileString(outsidePath, "outside-workspace-bytes");
 
         const pendingId = createPendingAttachmentId(".txt");
         const pendingFile = resolveAttachmentPath({
@@ -724,6 +726,29 @@ it.effect(
                 })
                 .pipe(Effect.flip);
               assert.equal(blocked.code, "capability_denied");
+
+              // Host files outside the thread workspace (absolute or ../) must be blocked.
+              const escapedAbs = yield* service
+                .draft({
+                  ...draftInput,
+                  request: {
+                    ...draftInput.request,
+                    attachments: [{ path: outsidePath }],
+                  },
+                })
+                .pipe(Effect.flip);
+              assert.equal(escapedAbs.code, "capability_denied");
+
+              const escapedRel = yield* service
+                .draft({
+                  ...draftInput,
+                  request: {
+                    ...draftInput.request,
+                    attachments: [{ path: "../outside-secret.txt" }],
+                  },
+                })
+                .pipe(Effect.flip);
+              assert.equal(escapedRel.code, "capability_denied");
 
               // Relative path resolves against project.workspaceRoot on non-worktree threads and stages immutable bytes.
               const created = yield* service.draft({
@@ -810,5 +835,95 @@ it.effect(
           { workspaceRoot, baseDir, attachmentsDir },
         );
       }).pipe(Effect.provide(NodeServices.layer)),
+    ),
+);
+
+it.effect(
+  "clears bcc on reply-target switch, preserves from/bcc on replyAll toggle, returns authoritative conflict draft, and falls back on unknown inbox account",
+  () =>
+    withService(({ service }) =>
+      Effect.gen(function* () {
+        // Requesting an SMTP account name that is not a configured notmuch inbox falls back cleanly.
+        const searchFallback = yield* service.searchInbox({
+          account: "school",
+          query: "*",
+          limit: 5,
+        });
+        assert.equal(searchFallback.available, true);
+        assert.deepEqual(searchFallback.accounts, ["gmail"]);
+        assert.equal(searchFallback.account, "gmail");
+        assert.equal(searchFallback.messages.length, 1);
+
+        // Start a draft with manual from, cc, and bcc.
+        const created = yield* service.draft({
+          ...draftInput,
+          request: {
+            ...draftInput.request,
+            from: "school",
+            to: ["dan@example.com"],
+            cc: ["old-cc@example.com"],
+            bcc: ["secret-bcc@example.com"],
+          },
+        });
+        if (created.status !== "pending") assert.fail("expected pending");
+
+        // Switching onto a reply target clears stale bcc and replaces cc/to unless explicit.
+        const switched = yield* service.editDraft({
+          threadId,
+          requestNamespace: "test",
+          request: {
+            turnItemId: created.turnItemId,
+            expectedRevision: 1,
+            replyTo: { account: "gmail", messageId: "msg-1@example.com" },
+            replyAll: false,
+          },
+        });
+        assert.equal(switched.revision, 2);
+        assert.deepEqual(switched.draft.cc, []);
+        assert.deepEqual(switched.draft.bcc, []);
+
+        // Set explicit from + bcc, then toggle replyAll on the SAME reply target: from & bcc stay intact.
+        const withBcc = yield* service.editDraft({
+          threadId,
+          requestNamespace: "test",
+          request: {
+            turnItemId: created.turnItemId,
+            expectedRevision: 2,
+            from: "school",
+            bcc: ["keep-me@example.com"],
+          },
+        });
+        assert.equal(withBcc.revision, 3);
+
+        const toggledReplyAll = yield* service.editDraft({
+          threadId,
+          requestNamespace: "test",
+          request: {
+            turnItemId: created.turnItemId,
+            expectedRevision: 3,
+            replyAll: true,
+          },
+        });
+        assert.equal(toggledReplyAll.revision, 4);
+        assert.equal(toggledReplyAll.draft.account, "school");
+        assert.deepEqual(toggledReplyAll.draft.bcc, ["keep-me@example.com"]);
+        assert.deepEqual(toggledReplyAll.draft.cc, [
+          "Bob <bob@example.invalid>",
+          "Carol <carol@example.invalid>",
+        ]);
+
+        // Stale updateDraft conflict carries the authoritative currentDraft and currentRevision.
+        const conflict = yield* service
+          .updateDraft({
+            threadId,
+            turnItemId: created.turnItemId,
+            baseRevision: 1,
+            draft: drafted,
+          })
+          .pipe(Effect.flip);
+        assert.equal(conflict.reason, "draft_conflict");
+        assert.equal(conflict.currentRevision, 4);
+        assert.deepEqual(conflict.currentDraft?.bcc, ["keep-me@example.com"]);
+      }),
     ),
 );

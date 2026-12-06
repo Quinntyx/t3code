@@ -11,6 +11,7 @@ import {
   emailRequestAnswerInput,
   flushPendingEmailDraftEdits,
   parseAddressList,
+  validateEmailAttachmentBatch,
   type EmailDraftSyncTransport,
   type EmailRequestItem,
 } from "./emailRequest.ts";
@@ -112,12 +113,13 @@ describe("emailRequest client-runtime helpers", () => {
     expect(sendInput?.baseRevision).toBe(3);
   });
 
-  it("clears previous CC recipients when switching reply targets from Reply All to Reply", () => {
+  it("clears previous CC and BCC recipients when switching reply targets", () => {
     const item = makeItem("item-reply", 1);
     const initial = emailComposerFields({
       ...item.draft,
       to: ["alice@example.com"],
       cc: ["cc-from-a@example.com"],
+      bcc: ["bcc-from-a@example.com"],
       subject: "Re: Thread A",
       replyTo: { account: "work", messageId: "msg-a", subject: "Thread A" },
       inReplyTo: "<a@example.com>",
@@ -139,6 +141,7 @@ describe("emailRequest client-runtime helpers", () => {
     );
     expect(switchedToReply.to).toBe("bob@example.com");
     expect(switchedToReply.cc).toBe("");
+    expect(switchedToReply.bcc).toBe("");
     expect(switchedToReply.subject).toBe("Re: Thread B");
 
     const switchedToReplyAllEmptyCc = applyResolvedEmailReply(
@@ -284,5 +287,193 @@ describe("emailRequest client-runtime helpers", () => {
     const a = makeItem("a", 1).draft;
     expect(emailDraftsEqual(a, { ...a, attachments: [] })).toBe(true);
     expect(emailDraftsEqual(a, { ...a, body: "Changed" })).toBe(false);
+  });
+
+  it("keeps conflict visible when an older save ack resolves after a newer agent revision arrived", async () => {
+    const item1 = makeItem("race-ack", 1, { draftRevision: 1 });
+    let resolveRev2!: (value: Awaited<ReturnType<EmailDraftSyncTransport["updateDraft"]>>) => void;
+    const transport: EmailDraftSyncTransport = {
+      updateDraft: () =>
+        new Promise((resolve) => {
+          resolveRev2 = resolve;
+        }),
+    };
+
+    emailDraftController.reconcile(envId, item1, transport);
+    emailDraftController.edit(
+      envId,
+      item1,
+      { ...emailComposerFields(item1.draft), body: "User rev 2" },
+      { immediateSync: true, transport },
+    );
+
+    // Agent rev 3 arrives via projection while rev 2 save is still in flight.
+    const item3 = makeItem("race-ack", 1, {
+      draftRevision: 3,
+      lastEditedBy: "agent",
+      draft: { ...item1.draft, body: "Agent rev 3" },
+    });
+    emailDraftController.reconcile(envId, item3, transport);
+    expect(emailDraftController.getSnapshot(envId, item3).agentConflictRevision).toBe(3);
+
+    // Older rev 2 ack resolves: must NOT clear the rev 3 conflict or hide rev 3.
+    resolveRev2({
+      ok: true,
+      result: {
+        draft: { ...item1.draft, body: "User rev 2" },
+        revision: 2,
+        lastEditedBy: "user",
+      },
+    });
+    const flushed = await emailDraftController.flushDraft(envId, threadId, item1.id);
+    expect(flushed).toBe(false);
+    const snap = emailDraftController.getSnapshot(envId, item3);
+    expect(snap.agentConflictRevision).toBe(3);
+    expect(snap.seenServerRevision).toBe(3);
+    expect(snap.dirty).toBe(true);
+
+    // Accepting agent version restores rev 3 cleanly.
+    const accepted = emailDraftController.acceptAgentVersion(envId, item3);
+    expect(accepted.fields.body).toBe("Agent rev 3");
+    expect(accepted.baseRevision).toBe(3);
+    expect(accepted.agentConflictRevision).toBeNull();
+  });
+
+  it("prevents stale in-flight conflict from clobbering acceptAgentVersion and uses authoritative conflict draft", async () => {
+    const item1 = makeItem("race-accept", 1, { draftRevision: 1 });
+    let resolveFirst!: (value: Awaited<ReturnType<EmailDraftSyncTransport["updateDraft"]>>) => void;
+    const transport: EmailDraftSyncTransport = {
+      updateDraft: () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+    };
+
+    emailDraftController.reconcile(envId, item1, transport);
+    emailDraftController.edit(
+      envId,
+      item1,
+      { ...emailComposerFields(item1.draft), body: "Stale edit" },
+      { immediateSync: true, transport },
+    );
+
+    // Agent rev 2 arrives and user accepts it BEFORE rev 1 RPC completes.
+    const item2 = makeItem("race-accept", 1, {
+      draftRevision: 2,
+      lastEditedBy: "agent",
+      draft: { ...item1.draft, body: "Agent rev 2" },
+    });
+    emailDraftController.reconcile(envId, item2, transport);
+    emailDraftController.acceptAgentVersion(envId, item2);
+
+    // Stale rev 1 RPC returns a conflict; epoch guard must discard it (no phantom rev 3).
+    resolveFirst({ ok: false, conflict: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    const snap = emailDraftController.getSnapshot(envId, item2);
+    expect(snap.agentConflictRevision).toBeNull();
+    expect(snap.baseRevision).toBe(2);
+    expect(snap.fields.body).toBe("Agent rev 2");
+
+    // Also verify conflict carrying currentDraft/currentRevision lets acceptAgentVersion adopt rev 3
+    // even if projection item is still at rev 2.
+    const transport2: EmailDraftSyncTransport = {
+      updateDraft: async () => ({
+        ok: false,
+        conflict: true,
+        currentRevision: 3,
+        currentDraft: { ...item1.draft, body: "Agent rev 3 from RPC" },
+      }),
+    };
+    emailDraftController.edit(
+      envId,
+      item2,
+      { ...emailComposerFields(item2.draft), body: "Conflicting edit" },
+      { transport: transport2 },
+    );
+    await emailDraftController.flushDraft(envId, threadId, item2.id);
+    const adopted = emailDraftController.acceptAgentVersion(envId, item2);
+    expect(adopted.baseRevision).toBe(3);
+    expect(adopted.fields.body).toBe("Agent rev 3 from RPC");
+  });
+
+  it("syncs keepUserVersion even when local text reverted to rev 1 while server moved to rev 2", async () => {
+    const item1 = makeItem("keep-revert", 1, { draftRevision: 1 });
+    const calls: Array<{ baseRevision: number | undefined; body: string }> = [];
+    const transport: EmailDraftSyncTransport = {
+      updateDraft: async (input) => {
+        calls.push({ baseRevision: input.baseRevision, body: input.draft.body });
+        return {
+          ok: true,
+          result: {
+            draft: input.draft,
+            revision: (input.baseRevision ?? 1) + 1,
+            lastEditedBy: "user",
+          },
+        };
+      },
+    };
+
+    emailDraftController.reconcile(envId, item1, transport);
+    // User types "AB", then backspaces to original rev-1 body ("Hello").
+    emailDraftController.edit(envId, item1, {
+      ...emailComposerFields(item1.draft),
+      body: "Hello!",
+    });
+    emailDraftController.edit(envId, item1, { ...emailComposerFields(item1.draft), body: "Hello" });
+
+    // Agent edits server to rev 2 "Agent text".
+    const item2 = makeItem("keep-revert", 1, {
+      draftRevision: 2,
+      lastEditedBy: "agent",
+      draft: { ...item1.draft, body: "Agent text" },
+    });
+    emailDraftController.reconcile(envId, item2, transport);
+    expect(emailDraftController.getSnapshot(envId, item2).agentConflictRevision).toBe(2);
+
+    // User clicks Keep mine: must send "Hello" over server rev 2 ("Agent text") -> rev 3.
+    const ok = await emailDraftController.keepUserVersion(envId, item2, transport);
+    expect(ok).toBe(true);
+    expect(calls).toEqual([{ baseRevision: 2, body: "Hello" }]);
+    expect(emailDraftController.getSnapshot(envId, item2).baseRevision).toBe(3);
+  });
+
+  it("evicts closed sessions on already_answered or pruneThread and tracks per-session uploads across page switches", async () => {
+    const itemA = makeItem("closed-a", 1);
+    const itemB = makeItem("upload-b", 2);
+    const closedTransport: EmailDraftSyncTransport = {
+      updateDraft: async () => ({ ok: false, conflict: false, closed: true }),
+    };
+
+    emailDraftController.reconcile(envId, itemA, closedTransport);
+    emailDraftController.edit(envId, itemA, {
+      ...emailComposerFields(itemA.draft),
+      body: "Unsaved",
+    });
+
+    // Flushing a closed draft auto-evicts it and returns true so chat sends are never poisoned.
+    expect(await flushPendingEmailDraftEdits(envId, threadId)).toBe(true);
+
+    // Track per-session pending uploads independently of editor mount state.
+    emailDraftController.reconcile(envId, itemB);
+    emailDraftController.beginUpload(envId, itemB);
+    expect(emailDraftController.getSnapshot(envId, itemB).pendingUploads).toBe(1);
+    emailDraftController.endUpload(envId, threadId, itemB.id);
+    expect(emailDraftController.getSnapshot(envId, itemB).pendingUploads).toBe(0);
+
+    // pruneThread drops drafts no longer in the active pending set.
+    emailDraftController.pruneThread(envId, threadId, new Set());
+    expect(emailDraftController.getSnapshot(envId, itemB).dirty).toBe(false);
+
+    // Shared attachment batch validator rejects empty files cleanly.
+    const batch = validateEmailAttachmentBatch(
+      [],
+      [
+        { name: "empty.txt", sizeBytes: 0 },
+        { name: "ok.txt", sizeBytes: 128 },
+      ],
+    );
+    expect(batch.ok).toBe(false);
+    expect(batch.accepted).toEqual([{ name: "ok.txt", sizeBytes: 128 }]);
   });
 });

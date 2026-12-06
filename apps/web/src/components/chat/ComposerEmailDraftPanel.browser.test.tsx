@@ -195,6 +195,20 @@ describe("ComposerEmailDraftPanel", () => {
       screen.getByTestId("email-draft-body-editor").element().querySelector("strong")?.textContent,
     ).toBe("Ada");
 
+    // Start an upload on draft 1, page to draft 2 and back: Send on draft 1 stays disabled until upload finishes.
+    emailDraftController.beginUpload(envId, first);
+    await userEvent.click(screen.getByRole("button", { name: "Next email draft" }));
+    await expect
+      .element(screen.getByTestId("email-draft-pagination-count"))
+      .toHaveTextContent("2/2");
+    await userEvent.click(screen.getByRole("button", { name: "Previous email draft" }));
+    await expect
+      .element(screen.getByTestId("email-draft-pagination-count"))
+      .toHaveTextContent("1/2");
+    await expect.element(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    emailDraftController.endUpload(envId, first.threadId, first.id);
+    await expect.element(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+
     // Edit subject and discard: edited subject is sent in the discard payload.
     const subjectInput = screen.getByLabelText("Subject");
     await userEvent.clear(subjectInput);

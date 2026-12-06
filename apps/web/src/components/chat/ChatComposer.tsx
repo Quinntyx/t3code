@@ -229,7 +229,7 @@ import { CollapsedComposerStopAction, ComposerPrimaryActions } from "./ComposerP
 import { ComposerFooterPrimaryActions } from "./ComposerFooterControls";
 import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
 import { ComposerEmailDraftPanel } from "./ComposerEmailDraftPanel";
-import type { EmailRequestItem } from "@t3tools/client-runtime/email-request";
+import { emailDraftController, type EmailRequestItem } from "@t3tools/client-runtime/email-request";
 
 const EMPTY_PENDING_EMAIL_REQUESTS: ReadonlyArray<EmailRequestItem> = [];
 import { resolveComposerMenuActiveItemId } from "./composerMenuHighlight";
@@ -628,6 +628,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     onRemoveEditingQueuedAttachment,
     onRestoreEditingQueuedAttachment,
   } = props;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- prunes closed email draft sessions when the last pending draft leaves this thread
+  useEffect(() => {
+    if (
+      activeThreadId !== null &&
+      activeThreadId !== undefined &&
+      pendingEmailRequests.length === 0
+    ) {
+      emailDraftController.pruneThread(environmentId, activeThreadId, new Set());
+    }
+  }, [environmentId, activeThreadId, pendingEmailRequests.length]);
   const {
     activePendingProgress: incomingPendingProgress,
     activePendingResolvedAnswers,
@@ -3987,6 +3997,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             <ComposerBanner.Attachment>
               <ComposerBanner.Root data-chat-composer-email-drawer="true" variant="info">
                 <ComposerEmailDraftPanel
+                  key={pendingEmailRequests[0]!.threadId}
                   environmentId={environmentId}
                   pendingEmailRequests={pendingEmailRequests}
                 />

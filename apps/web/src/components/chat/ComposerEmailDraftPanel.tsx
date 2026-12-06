@@ -12,7 +12,7 @@ import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { ComposerBanner } from "./ComposerBanner";
-import { EmailDraftComposer, useWebEmailDraftSyncTransport } from "./EmailRequestCard";
+import { EmailDraftComposer, useRegisterWebEmailDraftTransport } from "./EmailRequestCard";
 
 export const ComposerEmailDraftPanel = memo(function ComposerEmailDraftPanel(props: {
   readonly environmentId: EnvironmentId;
@@ -22,16 +22,22 @@ export const ComposerEmailDraftPanel = memo(function ComposerEmailDraftPanel(pro
   const { pendingEmailRequests } = props;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
-  const transport = useWebEmailDraftSyncTransport(props.environmentId);
+  const panelThreadId = pendingEmailRequests[0]?.threadId;
+
+  useRegisterWebEmailDraftTransport(props.environmentId, panelThreadId);
 
   // Reconcile every pending draft in this thread (including collapsed or off-page drafts)
-  // so agent updates while hidden are never dropped or hidden on expand/page switch.
+  // and prune sessions for drafts that were answered or cancelled elsewhere.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reconciles external server revisions into the module-level headless draft controller
   useEffect(() => {
+    if (panelThreadId === undefined) return;
+    const activeIds = new Set<string>();
     for (const item of pendingEmailRequests) {
-      emailDraftController.reconcile(props.environmentId, item, transport);
+      activeIds.add(item.id);
+      emailDraftController.reconcile(props.environmentId, item);
     }
-  }, [props.environmentId, pendingEmailRequests, transport]);
+    emailDraftController.pruneThread(props.environmentId, panelThreadId, activeIds);
+  }, [props.environmentId, panelThreadId, pendingEmailRequests]);
 
   if (pendingEmailRequests.length === 0) return null;
 

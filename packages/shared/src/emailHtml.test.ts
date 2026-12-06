@@ -51,4 +51,21 @@ describe("renderEmailMarkdownToHtml", () => {
     // Single-tilde paths must not become strikethrough.
     expect(html).not.toContain("<del>");
   });
+
+  it("preserves markdown image syntax verbatim and emits a single text-align on aligned table cells", () => {
+    const html = renderEmailMarkdownToHtml(
+      [
+        "See ![Architecture diagram](https://example.com/arch.png)",
+        "",
+        "| Metric | Value |",
+        "| :--- | :---: |",
+        "| Latency | 12ms |",
+      ].join("\n"),
+    );
+
+    expect(html).not.toContain("<img");
+    expect(html).toContain("![Architecture diagram](https://example.com/arch.png)");
+    expect(html).toContain('text-align:center;"');
+    expect(html).not.toContain("text-align:left;text-align:center;");
+  });
 });

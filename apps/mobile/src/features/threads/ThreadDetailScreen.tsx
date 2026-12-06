@@ -164,6 +164,7 @@ import {
 } from "./threadMessageJump";
 import {
   clearThreadComposerError,
+  setThreadComposerError,
   threadComposerErrorsAtom,
 } from "../../state/thread-composer-error";
 import {
@@ -185,6 +186,7 @@ import type {
 } from "../../lib/threadActivity";
 import {
   derivePendingEmailRequests,
+  emailDraftController,
   flushPendingEmailDraftEdits,
 } from "@t3tools/client-runtime/email-request";
 import { PendingApprovalCard } from "./PendingApprovalCard";
@@ -614,6 +616,13 @@ function ThreadDetailBody(
       : environmentThreadDetails.visibleTurnItemsAtom(props.selectedThreadDetailRef),
   );
   const pendingEmailRequests = derivePendingEmailRequests(visibleTurnItems);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- prunes closed email sessions and clears Android focus ownership when the last draft disappears
+  useEffect(() => {
+    if (pendingEmailRequests.length === 0) {
+      emailDraftController.pruneThread(props.environmentId, props.selectedThread.id, new Set());
+      ownedInputFocusedOwnersRef.current.delete("email-draft");
+    }
+  }, [props.environmentId, props.selectedThread.id, pendingEmailRequests.length]);
   // A background Stop matters only while that work is still pending.
   const runStop =
     anyRunStop?.background && props.selectedThread.pendingBackgroundTasks.length === 0
@@ -1388,7 +1397,10 @@ function ThreadDetailBody(
         : undefined;
     let dismissingKeyboard = false;
     // Flush any unsaved local edits in open email drafts before the agent's next turn starts.
-    await flushPendingEmailDraftEdits(props.environmentId, props.selectedThread.id);
+    const emailDraftsFlushed = await flushPendingEmailDraftEdits(
+      props.environmentId,
+      props.selectedThread.id,
+    );
     if (scope.aborted) {
       return null;
     }
@@ -1403,6 +1415,12 @@ function ThreadDetailBody(
       setSendingWithKeyboard(true);
       dismissingKeyboard = true;
     });
+    if (!emailDraftsFlushed && !scope.aborted) {
+      setThreadComposerError(
+        targetThreadKey,
+        gt("Could not sync email draft edits. The agent may see an earlier version of the draft."),
+      );
+    }
     if (messageId === null || scope.aborted) {
       return messageId;
     }
@@ -1876,6 +1894,7 @@ function ThreadDetailBody(
                     {pendingEmailRequests.length > 0 ? (
                       <View className="shrink-0 px-4 pb-3">
                         <PendingEmailDraftPanel
+                          key={props.selectedThread.id}
                           environmentId={props.environmentId}
                           pendingEmailRequests={pendingEmailRequests}
                           maxHeightStyle={approvalHeightStyle}

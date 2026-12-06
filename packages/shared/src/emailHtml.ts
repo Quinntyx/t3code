@@ -60,16 +60,28 @@ const EMAIL_SANITIZE_SCHEMA: Schema = {
 type MdastNode = {
   type: string;
   value?: string;
+  alt?: string | null;
+  url?: string;
+  title?: string | null;
   children?: MdastNode[];
 };
 
-/** Converts raw HTML blocks/inlines to plain text so `<tag>` text is escaped rather than dropped. */
-function remarkEscapeRawHtml() {
+/**
+ * Converts raw HTML and Markdown images into literal text so raw `<tag>` text and image syntax
+ * seen in the editor are preserved verbatim instead of being silently stripped by HTML sanitization.
+ */
+function remarkNormalizeEmailNodes() {
   return (tree: MdastNode) => {
     const transform = (node: MdastNode, inBlockContainer: boolean): MdastNode => {
       if (node.type === "html") {
         const textNode: MdastNode = { type: "text", value: node.value ?? "" };
         return inBlockContainer ? { type: "paragraph", children: [textNode] } : textNode;
+      }
+      if (node.type === "image") {
+        const alt = node.alt ?? "";
+        const url = node.url ?? "";
+        const title = node.title ? ` "${node.title}"` : "";
+        return { type: "text", value: `![${alt}](${url}${title})` };
       }
       if (Array.isArray(node.children)) {
         const childIsBlockContainer =
@@ -85,7 +97,7 @@ function remarkEscapeRawHtml() {
 const emailMarkdownProcessor = unified()
   .use(remarkParse)
   .use(remarkGfm, { singleTilde: false })
-  .use(remarkEscapeRawHtml)
+  .use(remarkNormalizeEmailNodes)
   .use(remarkBreaks)
   .use(remarkRehype, { allowDangerousHtml: false })
   .use(rehypeSanitize, EMAIL_SANITIZE_SCHEMA);
@@ -109,8 +121,8 @@ const TAG_INLINE_STYLES: Record<string, string> = {
   code: "padding:1px 4px;background:#f6f8fa;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:0.9em;",
   hr: "border:0;border-top:1px solid #d0d7de;margin:16px 0;",
   table: "border-collapse:collapse;margin:0 0 12px 0;width:auto;",
-  th: "border:1px solid #d0d7de;padding:6px 10px;background:#f6f8fa;font-weight:600;text-align:left;",
-  td: "border:1px solid #d0d7de;padding:6px 10px;text-align:left;",
+  th: "border:1px solid #d0d7de;padding:6px 10px;background:#f6f8fa;font-weight:600;",
+  td: "border:1px solid #d0d7de;padding:6px 10px;",
   a: "color:#0969da;text-decoration:underline;",
 };
 
@@ -194,11 +206,10 @@ function serializeNode(node: HastNode, inPre: boolean): string {
       : tag === "ul" && isTaskList(node)
         ? "margin:0 0 12px 0;padding-left:4px;list-style-type:none;"
         : TAG_INLINE_STYLES[tag];
-  if ((tag === "td" || tag === "th") && typeof props.align === "string") {
-    const align = props.align.toLowerCase();
-    if (align === "left" || align === "center" || align === "right") {
-      style = `${style ?? ""}text-align:${align};`;
-    }
+  if (tag === "td" || tag === "th") {
+    const rawAlign = typeof props.align === "string" ? props.align.toLowerCase() : "";
+    const align = rawAlign === "center" || rawAlign === "right" ? rawAlign : "left";
+    style = `${style ?? ""}text-align:${align};`;
   }
   if (style) {
     attrs.push(`style="${escapeHtmlAttr(style)}"`);

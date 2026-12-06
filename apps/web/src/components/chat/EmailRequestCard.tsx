@@ -9,8 +9,8 @@ import {
   emailRequestAnswerInput,
   emailRequestDisplay,
   emailRequestFailureMessage,
-  MAX_EMAIL_ATTACHMENT_BYTES,
-  MAX_EMAIL_ATTACHMENTS,
+  interpretEmailDraftUpdateFailure,
+  validateEmailAttachmentBatch,
   type EmailComposerFields,
   type EmailDraftSyncTransport,
   type EmailRequestItem,
@@ -25,6 +25,7 @@ import type {
   OrchestrationV2EmailAttachment,
   OrchestrationV2ProjectedTurnItem,
   ServerProviderSkill,
+  ThreadId,
 } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react";
 import {
@@ -82,36 +83,41 @@ interface UploadingAttachment {
   readonly sizeBytes: number;
 }
 
-export function useWebEmailDraftSyncTransport(
+export function useRegisterWebEmailDraftTransport(
   environmentId: EnvironmentId,
-): EmailDraftSyncTransport {
+  threadId: ThreadId | undefined,
+): void {
   const m = useMessages();
   const updateDraftRpc = useAtomCommand(serverEnvironment.updateEmailDraft, {
     label: "update email draft",
   });
-  const updateDraftEvent = useEffectEvent(
-    async (input: Parameters<EmailDraftSyncTransport["updateDraft"]>[0]) => {
-      const result = await updateDraftRpc({ environmentId, input });
-      if (result._tag === "Success") {
-        return { ok: true as const, result: result.value };
-      }
-      if (isAtomCommandInterrupted(result)) {
-        return { ok: false as const, conflict: false };
-      }
-      const failure = squashAtomCommandFailure(result);
-      const isConflict =
-        typeof failure === "object" &&
-        failure !== null &&
-        "reason" in failure &&
-        failure.reason === "draft_conflict";
-      return {
-        ok: false as const,
-        conflict: isConflict,
-        error: isConflict ? undefined : emailRequestFailureMessage(failure, m),
-      };
-    },
-  );
-  return { updateDraft: (input) => updateDraftEvent(input) };
+  const latestRef = useRef({ environmentId, updateDraftRpc, m });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the ref-backed draft transport bound to current command and locale handles without escaping useEffectEvent
+  useEffect(() => {
+    latestRef.current = { environmentId, updateDraftRpc, m };
+  }, [environmentId, updateDraftRpc, m]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers a stable thread-scoped transport in the headless draft controller
+  useEffect(() => {
+    if (threadId === undefined) return;
+    const transport: EmailDraftSyncTransport = {
+      updateDraft: async (input) => {
+        const current = latestRef.current;
+        const result = await current.updateDraftRpc({
+          environmentId: current.environmentId,
+          input,
+        });
+        if (result._tag === "Success") {
+          return { ok: true as const, result: result.value };
+        }
+        if (isAtomCommandInterrupted(result)) {
+          return { ok: false as const, conflict: false };
+        }
+        return interpretEmailDraftUpdateFailure(squashAtomCommandFailure(result), current.m);
+      },
+    };
+    return emailDraftController.registerTransport(environmentId, threadId, transport);
+  }, [environmentId, threadId]);
 }
 
 export function EmailRequestCard(props: {
@@ -197,7 +203,7 @@ function ReplyToPicker(props: {
   const [accounts, setAccounts] = useState<ReadonlyArray<string>>([]);
   const requestSeqRef = useRef(0);
 
-  const runSearch = useEffectEvent(async (nextQuery: string, accountOverride?: string) => {
+  const executeSearch = async (nextQuery: string, accountOverride?: string) => {
     const seq = ++requestSeqRef.current;
     setLoading(true);
     const result = await searchInbox({
@@ -218,7 +224,7 @@ function ReplyToPicker(props: {
       if (accountOverride === undefined && result.value.accounts.length > 0) {
         const preferred = result.value.accounts.includes(props.defaultAccount)
           ? props.defaultAccount
-          : result.value.accounts[0];
+          : (result.value.account ?? result.value.accounts[0]);
         setSelectedAccount(preferred);
       }
       return;
@@ -226,14 +232,16 @@ function ReplyToPicker(props: {
     if (isAtomCommandInterrupted(result)) return;
     setAvailable(false);
     setUnavailableReason(emailRequestFailureMessage(squashAtomCommandFailure(result)));
-  });
+  };
+
+  const runSearchFromEffect = useEffectEvent(executeSearch);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads inbox results while the reply picker popover is open
   useEffect(() => {
     if (!open) return;
     const timer = window.setTimeout(
       () => {
-        void runSearch(query, selectedAccount);
+        void runSearchFromEffect(query, selectedAccount);
       },
       query ? 220 : 0,
     );
@@ -264,7 +272,7 @@ function ReplyToPicker(props: {
                   if (event.key === "Enter") {
                     event.preventDefault();
                     event.stopPropagation();
-                    void runSearch(query, selectedAccount);
+                    void executeSearch(query, selectedAccount);
                   }
                 }}
               />
@@ -383,19 +391,22 @@ export function EmailDraftComposer(props: {
   const createUploadUrl = useAtomCommand(attachmentEnvironment.createUploadUrl, {
     label: "create email attachment upload url",
   });
-  const transport = useWebEmailDraftSyncTransport(props.environmentId);
+  useRegisterWebEmailDraftTransport(props.environmentId, item.threadId);
 
-  // Reconcile standalone cards (outside ComposerEmailDraftPanel) and register transport.
+  // Reconcile standalone cards (outside ComposerEmailDraftPanel).
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reconciles incoming server revisions into the headless draft controller
   useEffect(() => {
-    emailDraftController.reconcile(props.environmentId, item, transport);
-  }, [props.environmentId, item, transport]);
+    emailDraftController.reconcile(props.environmentId, item);
+  }, [props.environmentId, item]);
 
-  const snapshot = useSyncExternalStore(
-    (listener) => emailDraftController.subscribe(props.environmentId, item, listener),
-    () => emailDraftController.getSnapshot(props.environmentId, item),
+  const itemThreadId = item.threadId;
+  const itemId = item.id;
+  const subscribeToDraft = (listener: () => void) =>
+    emailDraftController.subscribe(props.environmentId, itemThreadId, itemId, listener);
+  const snapshot = useSyncExternalStore(subscribeToDraft, () =>
+    emailDraftController.getSnapshot(props.environmentId, item),
   );
-  const { fields, agentConflictRevision, externalBodyVersion } = snapshot;
+  const { fields, agentConflictRevision, externalBodyVersion, pendingUploads } = snapshot;
 
   const [bodyCursor, setBodyCursor] = useState(() => fields.body.length);
   const [seenExternalBodyVersion, setSeenExternalBodyVersion] = useState(externalBodyVersion);
@@ -423,7 +434,7 @@ export function EmailDraftComposer(props: {
   );
   const locked = submitting || !canAnswer;
   const hasConflict = agentConflictRevision !== null;
-  const hasUploading = uploading.length > 0;
+  const hasUploading = pendingUploads > 0 || uploading.length > 0;
   const canSend =
     !hasUploading &&
     !hasConflict &&
@@ -437,7 +448,6 @@ export function EmailDraftComposer(props: {
   const applyLocalChange = (next: EmailComposerFields, immediateSync = false) => {
     emailDraftController.edit(props.environmentId, item, next, {
       immediateSync,
-      transport,
     });
   };
 
@@ -453,7 +463,7 @@ export function EmailDraftComposer(props: {
   };
 
   const keepMyEditsOverAgent = () => {
-    void emailDraftController.keepUserVersion(props.environmentId, item, transport);
+    void emailDraftController.keepUserVersion(props.environmentId, item);
   };
 
   const uploadSingleFile = async (file: File) => {
@@ -508,44 +518,25 @@ export function EmailDraftComposer(props: {
       sizeBytes: file.size,
       source: { kind: "uploaded", attachmentId: uploadMeta.value.attachmentId },
     };
-    const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
-    applyLocalChange(
-      {
-        ...latest,
-        attachments: [...latest.attachments, nextAttachment],
-      },
-      true,
-    );
+    emailDraftController.appendAttachments(props.environmentId, item, [nextAttachment]);
   };
 
   const uploadFiles = async (fileList: ReadonlyArray<File>) => {
     if (locked || fileList.length === 0) return;
     setError(null);
-    let projectedCount = emailDraftController.getSnapshot(props.environmentId, item).fields
-      .attachments.length;
-    let projectedBytes = emailDraftController
-      .getSnapshot(props.environmentId, item)
-      .fields.attachments.reduce((sum, att) => sum + att.sizeBytes, 0);
-    for (const file of fileList) {
-      if (file.size < 1) {
-        setError(gt("“{name}” is empty and cannot be attached.", { name: file.name }));
-        continue;
-      }
-      if (file.size > MAX_EMAIL_ATTACHMENT_BYTES) {
-        setError(gt("“{name}” exceeds the 25 MB attachment limit.", { name: file.name }));
-        continue;
-      }
-      if (projectedCount + 1 > MAX_EMAIL_ATTACHMENTS) {
-        setError(gt("At most {count} attachments are allowed.", { count: MAX_EMAIL_ATTACHMENTS }));
-        break;
-      }
-      if (projectedBytes + file.size > MAX_EMAIL_ATTACHMENT_BYTES) {
-        setError(gt("Total attachment size exceeds 25 MB."));
-        continue;
-      }
-      projectedCount += 1;
-      projectedBytes += file.size;
+    const existing = emailDraftController.getSnapshot(props.environmentId, item).fields.attachments;
+    const validation = validateEmailAttachmentBatch(
+      existing,
+      fileList.map((file) => ({ name: file.name, sizeBytes: file.size, file })),
+      m,
+    );
+    if (validation.error !== null) {
+      setError(validation.error);
+    }
+    for (const candidate of validation.accepted) {
+      const file = candidate.file;
       const tempId = randomUUID();
+      emailDraftController.beginUpload(props.environmentId, item);
       setUploading((current) => [
         ...current,
         { tempId, filename: file.name, sizeBytes: file.size },
@@ -555,6 +546,7 @@ export function EmailDraftComposer(props: {
           setError(gt("Could not upload “{name}”.", { name: file.name }));
         })
         .finally(() => {
+          emailDraftController.endUpload(props.environmentId, item.threadId, item.id);
           setUploading((current) => current.filter((entry) => entry.tempId !== tempId));
         });
     }
@@ -626,8 +618,10 @@ export function EmailDraftComposer(props: {
   };
 
   const send = async (type: "send" | "discard") => {
-    if (inFlight.current || (hasUploading && type === "send")) return;
     const preSnap = emailDraftController.getSnapshot(props.environmentId, item);
+    if (inFlight.current || ((hasUploading || preSnap.pendingUploads > 0) && type === "send")) {
+      return;
+    }
     if (preSnap.agentConflictRevision !== null) {
       setError(gt("Review the agent's update before sending or discarding."));
       return;
@@ -644,6 +638,9 @@ export function EmailDraftComposer(props: {
     const runAnswer = async () => {
       await emailDraftController.flushDraft(props.environmentId, item.threadId, item.id);
       const latestSnap = emailDraftController.getSnapshot(props.environmentId, item);
+      if (type === "send" && latestSnap.pendingUploads > 0) {
+        return;
+      }
       if (latestSnap.agentConflictRevision !== null) {
         setError(gt("The agent updated this draft. Review their changes first."));
         return;
@@ -669,6 +666,10 @@ export function EmailDraftComposer(props: {
   };
 
   const handleContainerKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    // Ignore key events from portaled popovers (such as ReplyToPicker's search box).
+    if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target)) {
+      return;
+    }
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !locked && !hasConflict) {
       event.preventDefault();
       event.stopPropagation();
@@ -928,7 +929,7 @@ export function EmailDraftComposer(props: {
             onPaste={handleBodyPaste}
           />
         </div>
-        {fields.attachments.length > 0 || uploading.length > 0 ? (
+        {fields.attachments.length > 0 || hasUploading ? (
           <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 px-3 py-2">
             {fields.attachments.map((att) => (
               <span
@@ -969,6 +970,12 @@ export function EmailDraftComposer(props: {
                 </span>
               </span>
             ))}
+            {pendingUploads > uploading.length ? (
+              <span className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-muted/30 px-2 py-1 text-xs text-muted-foreground">
+                <LoaderCircleIcon className="size-3 shrink-0 animate-spin" aria-hidden />
+                <T>Uploading…</T>
+              </span>
+            ) : null}
           </div>
         ) : null}
       </div>

@@ -9,8 +9,9 @@ import {
   emailRequestAnswerInput,
   emailRequestFailureMessage,
   flushPendingEmailDraftEdits,
+  interpretEmailDraftUpdateFailure,
   MAX_EMAIL_ATTACHMENT_BYTES,
-  MAX_EMAIL_ATTACHMENTS,
+  validateEmailAttachmentBatch,
   type EmailComposerFields,
   type EmailDraftSyncTransport,
   type EmailRequestItem,
@@ -23,6 +24,7 @@ import type {
   EmailMessageSummary,
   EnvironmentId,
   OrchestrationV2EmailAttachment,
+  ThreadId,
 } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react-native";
 import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
@@ -70,32 +72,39 @@ function Field(props: { readonly label: string; readonly children: React.ReactNo
   );
 }
 
-function useMobileEmailDraftSyncTransport(environmentId: EnvironmentId): EmailDraftSyncTransport {
+function useRegisterMobileEmailDraftTransport(
+  environmentId: EnvironmentId,
+  threadId: ThreadId | undefined,
+): void {
   const m = useMessages();
   const updateDraftRpc = useAtomCommand(serverEnvironment.updateEmailDraft, "update email draft");
-  const updateDraftEvent = useEffectEvent(
-    async (input: Parameters<EmailDraftSyncTransport["updateDraft"]>[0]) => {
-      const result = await updateDraftRpc({ environmentId, input });
-      if (result._tag === "Success") {
-        return { ok: true as const, result: result.value };
-      }
-      if (isAtomCommandInterrupted(result)) {
-        return { ok: false as const, conflict: false };
-      }
-      const failure = squashAtomCommandFailure(result);
-      const isConflict =
-        typeof failure === "object" &&
-        failure !== null &&
-        "reason" in failure &&
-        failure.reason === "draft_conflict";
-      return {
-        ok: false as const,
-        conflict: isConflict,
-        error: isConflict ? undefined : emailRequestFailureMessage(failure, m),
-      };
-    },
-  );
-  return { updateDraft: (input) => updateDraftEvent(input) };
+  const latestRef = useRef({ environmentId, updateDraftRpc, m });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps ref-backed draft transport current without escaping useEffectEvent
+  useEffect(() => {
+    latestRef.current = { environmentId, updateDraftRpc, m };
+  }, [environmentId, updateDraftRpc, m]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers stable thread-scoped transport in the headless draft controller
+  useEffect(() => {
+    if (threadId === undefined) return;
+    const transport: EmailDraftSyncTransport = {
+      updateDraft: async (input) => {
+        const current = latestRef.current;
+        const result = await current.updateDraftRpc({
+          environmentId: current.environmentId,
+          input,
+        });
+        if (result._tag === "Success") {
+          return { ok: true as const, result: result.value };
+        }
+        if (isAtomCommandInterrupted(result)) {
+          return { ok: false as const, conflict: false };
+        }
+        return interpretEmailDraftUpdateFailure(squashAtomCommandFailure(result), current.m);
+      },
+    };
+    return emailDraftController.registerTransport(environmentId, threadId, transport);
+  }, [environmentId, threadId]);
 }
 
 export interface PendingEmailDraftPanelProps {
@@ -113,16 +122,22 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const panelHasFocusRef = useRef(false);
-  const transport = useMobileEmailDraftSyncTransport(props.environmentId);
+  const panelThreadId = pendingEmailRequests[0]?.threadId;
+
+  useRegisterMobileEmailDraftTransport(props.environmentId, panelThreadId);
 
   // Reconcile every pending draft in this thread (including collapsed or off-page drafts)
-  // so agent updates while hidden are never dropped or hidden on expand/page switch.
+  // and prune sessions for drafts that were answered or cancelled elsewhere.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reconciles external server revisions into the module-level headless draft controller
   useEffect(() => {
+    if (panelThreadId === undefined) return;
+    const activeIds = new Set<string>();
     for (const item of pendingEmailRequests) {
-      emailDraftController.reconcile(props.environmentId, item, transport);
+      activeIds.add(item.id);
+      emailDraftController.reconcile(props.environmentId, item);
     }
-  }, [props.environmentId, pendingEmailRequests, transport]);
+    emailDraftController.pruneThread(props.environmentId, panelThreadId, activeIds);
+  }, [props.environmentId, panelThreadId, pendingEmailRequests]);
 
   const handlePanelFocusChange = (focused: boolean) => {
     panelHasFocusRef.current = focused;
@@ -276,7 +291,6 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
         key={activeItem.id}
         environmentId={props.environmentId}
         item={activeItem}
-        transport={transport}
         onInputFocusChange={handlePanelFocusChange}
       />
     </Animated.View>
@@ -288,12 +302,11 @@ type EmailFieldKey = "to" | "cc" | "bcc" | "subject" | "body";
 function PendingEmailDraftEditor(props: {
   readonly environmentId: EnvironmentId;
   readonly item: EmailRequestItem;
-  readonly transport: EmailDraftSyncTransport;
   readonly onInputFocusChange?: (focused: boolean) => void;
 }) {
   const gt = useGT();
   const m = useMessages();
-  const { item, transport, onInputFocusChange } = props;
+  const { item, onInputFocusChange } = props;
   const answer = useAtomCommand(serverEnvironment.answerEmailRequest, "answer email request");
   const searchInboxRpc = useAtomCommand(serverEnvironment.searchEmailInbox, "search email inbox");
   const resolveReplyRpc = useAtomCommand(
@@ -301,14 +314,16 @@ function PendingEmailDraftEditor(props: {
     "resolve email reply",
   );
 
-  const snapshot = useSyncExternalStore(
-    (listener) => emailDraftController.subscribe(props.environmentId, item, listener),
-    () => emailDraftController.getSnapshot(props.environmentId, item),
+  const itemThreadId = item.threadId;
+  const itemId = item.id;
+  const subscribeToDraft = (listener: () => void) =>
+    emailDraftController.subscribe(props.environmentId, itemThreadId, itemId, listener);
+  const snapshot = useSyncExternalStore(subscribeToDraft, () =>
+    emailDraftController.getSnapshot(props.environmentId, item),
   );
-  const { fields, agentConflictRevision } = snapshot;
+  const { fields, agentConflictRevision, pendingUploads } = snapshot;
 
   const [showCopiesManual, setShowCopiesManual] = useState(false);
-  const [uploadingCount, setUploadingCount] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -328,9 +343,17 @@ function PendingEmailDraftEditor(props: {
   const visibleError = error ?? snapshot.syncError;
   const inFlight = useRef(false);
 
-  // Track focused field keys in a Set so duplicate Android onFocus deliveries never drift.
+  // Track focused field keys in a Set so duplicate Android onFocus deliveries never drift,
+  // and track reported ownership so unmounting during the 60ms blur timer always releases focus.
   const focusedFieldsRef = useRef<Set<EmailFieldKey>>(new Set());
+  const focusOwnedRef = useRef(false);
   const blurReleaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const reportFocusOwned = (owned: boolean) => {
+    if (focusOwnedRef.current === owned) return;
+    focusOwnedRef.current = owned;
+    onInputFocusChange?.(owned);
+  };
 
   const handleFieldFocus = (fieldKey: EmailFieldKey) => () => {
     if (blurReleaseTimerRef.current !== null) {
@@ -338,7 +361,7 @@ function PendingEmailDraftEditor(props: {
       blurReleaseTimerRef.current = null;
     }
     focusedFieldsRef.current.add(fieldKey);
-    onInputFocusChange?.(true);
+    reportFocusOwned(true);
   };
 
   const handleFieldBlur = (fieldKey: EmailFieldKey) => () => {
@@ -348,7 +371,7 @@ function PendingEmailDraftEditor(props: {
       blurReleaseTimerRef.current = setTimeout(() => {
         blurReleaseTimerRef.current = null;
         if (focusedFieldsRef.current.size === 0) {
-          onInputFocusChange?.(false);
+          reportFocusOwned(false);
         }
       }, 60);
     }
@@ -359,8 +382,9 @@ function PendingEmailDraftEditor(props: {
       clearTimeout(blurReleaseTimerRef.current);
       blurReleaseTimerRef.current = null;
     }
-    if (focusedFieldsRef.current.size > 0) {
-      focusedFieldsRef.current.clear();
+    focusedFieldsRef.current.clear();
+    if (focusOwnedRef.current) {
+      focusOwnedRef.current = false;
       onInputFocusChange?.(false);
     }
   });
@@ -374,14 +398,13 @@ function PendingEmailDraftEditor(props: {
   const locked = submitting || !canAnswer;
   const hasConflict = agentConflictRevision !== null;
   const canSend =
-    uploadingCount === 0 &&
+    pendingUploads === 0 &&
     !hasConflict &&
     emailRequestAnswerInput(item, { type: "send", fields }) !== null;
 
   const applyLocalChange = (next: EmailComposerFields, immediateSync = false) => {
     emailDraftController.edit(props.environmentId, item, next, {
       immediateSync,
-      transport,
     });
   };
 
@@ -414,10 +437,11 @@ function PendingEmailDraftEditor(props: {
     setReplyAvailable(result.value.available);
     setReplyUnavailableReason(result.value.unavailableReason ?? null);
     setReplyAccounts(result.value.accounts);
-    if (result.value.accounts.length > 0) {
-      setReplyAccount((prev) =>
-        prev && result.value.accounts.includes(prev) ? prev : result.value.accounts[0],
-      );
+    if (accountFilter === undefined && result.value.accounts.length > 0) {
+      const preferred = result.value.accounts.includes(fields.account)
+        ? fields.account
+        : (result.value.account ?? result.value.accounts[0]);
+      setReplyAccount(preferred);
     }
     setReplyMessages(result.value.messages);
   });
@@ -427,12 +451,12 @@ function PendingEmailDraftEditor(props: {
     if (!replyModalOpen) return;
     const timer = setTimeout(
       () => {
-        void runReplySearch(replyQuery, replyAccount ?? fields.account);
+        void runReplySearch(replyQuery, replyAccount);
       },
       replyQuery ? 220 : 0,
     );
     return () => clearTimeout(timer);
-  }, [replyModalOpen, replyQuery, replyAccount, fields.account]);
+  }, [replyModalOpen, replyQuery, replyAccount]);
 
   const handlePickReply = async (message: EmailMessageSummary, replyAll: boolean) => {
     setError(null);
@@ -480,32 +504,13 @@ function PendingEmailDraftEditor(props: {
       setError(pickerError);
     }
     if (pickedList.length === 0) return;
-    let projectedCount = currentAttachments.length;
-    let projectedBytes = currentAttachments.reduce((sum, att) => sum + att.sizeBytes, 0);
-    const eligible: Array<Parameters<typeof uploadComposerAttachment>[1]> = [];
-    for (const att of pickedList) {
-      if (att.sizeBytes < 1) {
-        setError(gt("“{name}” is empty and cannot be attached.", { name: att.name }));
-        continue;
-      }
-      if (att.sizeBytes > MAX_EMAIL_ATTACHMENT_BYTES) {
-        setError(gt("“{name}” exceeds the 25 MB attachment limit.", { name: att.name }));
-        continue;
-      }
-      if (projectedCount + 1 > MAX_EMAIL_ATTACHMENTS) {
-        setError(gt("At most {count} attachments are allowed.", { count: MAX_EMAIL_ATTACHMENTS }));
-        break;
-      }
-      if (projectedBytes + att.sizeBytes > MAX_EMAIL_ATTACHMENT_BYTES) {
-        setError(gt("Total attachment size exceeds 25 MB."));
-        continue;
-      }
-      projectedCount += 1;
-      projectedBytes += att.sizeBytes;
-      eligible.push(att);
+    const validation = validateEmailAttachmentBatch(currentAttachments, pickedList, m);
+    if (validation.error !== null) {
+      setError(validation.error);
     }
+    const eligible = validation.accepted;
     if (eligible.length === 0) return;
-    setUploadingCount((count) => count + eligible.length);
+    emailDraftController.beginUpload(props.environmentId, item);
     const uploadBatch = async () => {
       const uploaded: Array<OrchestrationV2EmailAttachment> = [];
       for (const att of eligible) {
@@ -527,24 +532,17 @@ function PendingEmailDraftEditor(props: {
         }
       }
       if (uploaded.length > 0) {
-        const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
-        applyLocalChange(
-          {
-            ...latest,
-            attachments: [...latest.attachments, ...uploaded],
-          },
-          true,
-        );
+        emailDraftController.appendAttachments(props.environmentId, item, uploaded);
       }
     };
     await uploadBatch().finally(() => {
-      setUploadingCount((count) => Math.max(0, count - eligible.length));
+      emailDraftController.endUpload(props.environmentId, item.threadId, item.id);
     });
   };
 
   const send = async (type: "send" | "discard") => {
-    if (inFlight.current || (uploadingCount > 0 && type === "send")) return;
     const preSnap = emailDraftController.getSnapshot(props.environmentId, item);
+    if (inFlight.current || (preSnap.pendingUploads > 0 && type === "send")) return;
     if (preSnap.agentConflictRevision !== null) {
       setError(gt("Review the agent's update before sending or discarding."));
       return;
@@ -561,6 +559,9 @@ function PendingEmailDraftEditor(props: {
     const runAnswer = async () => {
       await emailDraftController.flushDraft(props.environmentId, item.threadId, item.id);
       const latestSnap = emailDraftController.getSnapshot(props.environmentId, item);
+      if (type === "send" && latestSnap.pendingUploads > 0) {
+        return;
+      }
       if (latestSnap.agentConflictRevision !== null) {
         setError(gt("The agent updated this draft. Review their changes first."));
         return;
@@ -639,9 +640,7 @@ function PendingEmailDraftEditor(props: {
               <Button
                 label={gt("Keep mine")}
                 tone="text"
-                onPress={() =>
-                  void emailDraftController.keepUserVersion(props.environmentId, item, transport)
-                }
+                onPress={() => void emailDraftController.keepUserVersion(props.environmentId, item)}
               />
             </View>
           </View>
@@ -756,7 +755,7 @@ function PendingEmailDraftEditor(props: {
           />
         </Field>
 
-        {fields.attachments.length > 0 || uploadingCount > 0 ? (
+        {fields.attachments.length > 0 || pendingUploads > 0 ? (
           <View className="flex-row flex-wrap gap-2">
             {fields.attachments.map((att) => (
               <View
@@ -803,7 +802,7 @@ function PendingEmailDraftEditor(props: {
                 )}
               </View>
             ))}
-            {uploadingCount > 0 ? (
+            {pendingUploads > 0 ? (
               <View className="flex-row items-center gap-1.5 rounded-full border border-border bg-input px-3 py-1">
                 <ActivityIndicator size="small" />
                 <Text className="font-sans text-xs text-foreground-muted">

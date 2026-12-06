@@ -48,6 +48,7 @@ export type EmailInboxSearchRpcInput = typeof EmailInboxSearchRpcInput.Type;
 export const EmailInboxSearchRpcResult = Schema.Struct({
   available: Schema.Boolean,
   accounts: Schema.Array(Schema.String),
+  account: Schema.optionalKey(Schema.String),
   messages: Schema.Array(EmailMessageSummary),
   unavailableReason: Schema.optional(Schema.String),
 });
@@ -116,6 +117,9 @@ export class EmailRequestError extends Schema.TaggedError<EmailRequestError>()(
     reason: EmailRequestFailureReason,
     /** What the mail server or credential command said, for the user to act on. */
     detail: Schema.optionalKey(Schema.String),
+    /** Authoritative latest server draft returned on `draft_conflict` so clients stay atomic. */
+    currentDraft: Schema.optionalKey(OrchestrationV2EmailDraft),
+    currentRevision: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
     cause: Schema.optionalKey(Schema.Defect()),
   },
 ) {
