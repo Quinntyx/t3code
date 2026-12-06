@@ -1,0 +1,189 @@
+import { defaultSchema, type Schema } from "hast-util-sanitize";
+import rehypeSanitize from "rehype-sanitize";
+import remarkBreaks from "remark-breaks";
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import remarkRehype from "remark-rehype";
+import { unified } from "unified";
+
+type HastNode = {
+  readonly type: string;
+  readonly value?: string;
+  readonly tagName?: string;
+  readonly properties?: Record<string, unknown>;
+  readonly children?: ReadonlyArray<HastNode>;
+};
+
+const EMAIL_SANITIZE_SCHEMA: Schema = {
+  ...defaultSchema,
+  tagNames: [
+    "a",
+    "blockquote",
+    "br",
+    "code",
+    "del",
+    "em",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hr",
+    "input",
+    "li",
+    "ol",
+    "p",
+    "pre",
+    "s",
+    "strong",
+    "table",
+    "tbody",
+    "td",
+    "th",
+    "thead",
+    "tr",
+    "ul",
+  ],
+  attributes: {
+    a: ["href", "title"],
+    input: [["type", "checkbox"], "checked", "disabled"],
+    ol: ["start"],
+    td: ["align"],
+    th: ["align"],
+  },
+  protocols: {
+    href: ["http", "https", "mailto"],
+  },
+};
+
+type MdastNode = {
+  type: string;
+  value?: string;
+  children?: MdastNode[];
+};
+
+/** Converts raw HTML blocks/inlines to plain text so `<tag>` text is escaped rather than dropped. */
+function remarkEscapeRawHtml() {
+  return (tree: MdastNode) => {
+    const transform = (node: MdastNode, inBlockContainer: boolean): MdastNode => {
+      if (node.type === "html") {
+        const textNode: MdastNode = { type: "text", value: node.value ?? "" };
+        return inBlockContainer ? { type: "paragraph", children: [textNode] } : textNode;
+      }
+      if (Array.isArray(node.children)) {
+        const childIsBlockContainer =
+          node.type === "root" || node.type === "blockquote" || node.type === "listItem";
+        node.children = node.children.map((child) => transform(child, childIsBlockContainer));
+      }
+      return node;
+    };
+    transform(tree, true);
+  };
+}
+
+const emailMarkdownProcessor = unified()
+  .use(remarkParse)
+  .use(remarkGfm, { singleTilde: false })
+  .use(remarkEscapeRawHtml)
+  .use(remarkBreaks)
+  .use(remarkRehype, { allowDangerousHtml: false })
+  .use(rehypeSanitize, EMAIL_SANITIZE_SCHEMA);
+
+const VOID_TAGS = new Set(["br", "hr"]);
+
+const TAG_INLINE_STYLES: Record<string, string> = {
+  p: "margin:0 0 12px 0;",
+  h1: "margin:18px 0 10px 0;font-size:20px;line-height:1.3;font-weight:600;",
+  h2: "margin:16px 0 8px 0;font-size:17px;line-height:1.35;font-weight:600;",
+  h3: "margin:14px 0 6px 0;font-size:15px;line-height:1.4;font-weight:600;",
+  h4: "margin:12px 0 6px 0;font-size:14px;line-height:1.4;font-weight:600;",
+  h5: "margin:10px 0 4px 0;font-size:13px;line-height:1.4;font-weight:600;",
+  h6: "margin:10px 0 4px 0;font-size:12px;line-height:1.4;font-weight:600;color:#57606a;",
+  blockquote:
+    "margin:0 0 12px 0;padding:2px 0 2px 12px;border-left:3px solid #d0d7de;color:#57606a;",
+  ul: "margin:0 0 12px 0;padding-left:24px;",
+  ol: "margin:0 0 12px 0;padding-left:24px;",
+  li: "margin:0 0 4px 0;",
+  pre: "margin:0 0 12px 0;padding:10px 12px;background:#f6f8fa;border-radius:6px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:13px;line-height:1.45;",
+  code: "padding:1px 4px;background:#f6f8fa;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:0.9em;",
+  hr: "border:0;border-top:1px solid #d0d7de;margin:16px 0;",
+  table: "border-collapse:collapse;margin:0 0 12px 0;width:auto;",
+  th: "border:1px solid #d0d7de;padding:6px 10px;background:#f6f8fa;font-weight:600;text-align:left;",
+  td: "border:1px solid #d0d7de;padding:6px 10px;text-align:left;",
+  a: "color:#0969da;text-decoration:underline;",
+};
+
+const BODY_STYLE =
+  "margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.55;color:#1f2328;";
+
+function escapeHtmlText(text: string): string {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function escapeHtmlAttr(value: string): string {
+  return escapeHtmlText(value).replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+}
+
+function serializeNode(node: HastNode, inPre: boolean): string {
+  if (node.type === "text") {
+    return escapeHtmlText(node.value ?? "");
+  }
+  if (node.type === "root") {
+    return (node.children ?? []).map((child) => serializeNode(child, inPre)).join("");
+  }
+  if (node.type !== "element" || !node.tagName) {
+    return "";
+  }
+  const tag = node.tagName.toLowerCase();
+  const props = node.properties ?? {};
+
+  // Email clients frequently strip form inputs; render task checkboxes as Unicode marks.
+  if (tag === "input" && props.type === "checkbox") {
+    return props.checked === true ? "&#9745;&nbsp;" : "&#9744;&nbsp;";
+  }
+
+  const attrs: string[] = [];
+  if (tag === "a" && typeof props.href === "string" && props.href.length > 0) {
+    attrs.push(`href="${escapeHtmlAttr(props.href)}"`);
+    if (typeof props.title === "string" && props.title.length > 0) {
+      attrs.push(`title="${escapeHtmlAttr(props.title)}"`);
+    }
+  } else if (tag === "ol" && (typeof props.start === "number" || typeof props.start === "string")) {
+    const start = String(props.start);
+    if (/^\d+$/.test(start) && start !== "1") {
+      attrs.push(`start="${start}"`);
+    }
+  }
+
+  let style =
+    tag === "code" && inPre ? "font-family:inherit;font-size:inherit;" : TAG_INLINE_STYLES[tag];
+  if ((tag === "td" || tag === "th") && typeof props.align === "string") {
+    const align = props.align.toLowerCase();
+    if (align === "left" || align === "center" || align === "right") {
+      style = `${style ?? ""}text-align:${align};`;
+    }
+  }
+  if (style) {
+    attrs.push(`style="${escapeHtmlAttr(style)}"`);
+  }
+
+  const attrStr = attrs.length > 0 ? ` ${attrs.join(" ")}` : "";
+  if (VOID_TAGS.has(tag)) {
+    return `<${tag}${attrStr}>`;
+  }
+  const childInPre = inPre || tag === "pre";
+  const inner = (node.children ?? []).map((child) => serializeNode(child, childInPre)).join("");
+  return `<${tag}${attrStr}>${inner}</${tag}>`;
+}
+
+/**
+ * Renders an email composer's Markdown body into a sanitized, inline-styled HTML document
+ * suitable for `multipart/alternative` HTML email delivery.
+ */
+export function renderEmailMarkdownToHtml(markdown: string): string {
+  const normalized = markdown.replace(/\r\n?/g, "\n");
+  const tree = emailMarkdownProcessor.runSync(emailMarkdownProcessor.parse(normalized)) as HastNode;
+  const fragment = serializeNode(tree, false);
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="${BODY_STYLE}">${fragment}</body></html>`;
+}

@@ -119,6 +119,9 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.eventsAttachDreamingPreset]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: AuthOrchestrationOperateScope,
   [WS_METHODS.emailAnswerRequest]: AuthOrchestrationOperateScope,
+  [WS_METHODS.emailUpdateDraft]: AuthOrchestrationOperateScope,
+  [WS_METHODS.emailSearchInbox]: AuthOrchestrationOperateScope,
+  [WS_METHODS.emailResolveReply]: AuthOrchestrationOperateScope,
   // An answer, a resume and a cancel each decide what a run's agents do next.
   [WS_METHODS.workflowsAnswer]: AuthOrchestrationOperateScope,
   [WS_METHODS.workflowsResume]: AuthOrchestrationOperateScope,

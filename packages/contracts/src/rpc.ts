@@ -554,7 +554,17 @@ import {
   ScheduledTaskMutationResult,
 } from "./scheduledTask.ts";
 import { SecretRequestAnswerInput, SecretRequestError } from "./secretRequest.ts";
-import { EmailAccountsReport, EmailRequestAnswerInput, EmailRequestError } from "./emailRequest.ts";
+import {
+  EmailAccountsReport,
+  EmailInboxSearchRpcInput,
+  EmailInboxSearchRpcResult,
+  EmailRequestAnswerInput,
+  EmailRequestError,
+  EmailRequestUpdateDraftInput,
+  EmailRequestUpdateDraftResult,
+  EmailResolveReplyInput,
+  EmailResolveReplyResult,
+} from "./emailRequest.ts";
 import { AgentFeedbackAnswerInput, AgentFeedbackRequestError } from "./agentFeedback.ts";
 import {
   ProjectCloneActionInput,
@@ -767,6 +777,9 @@ export const WS_METHODS = {
   scheduledTasksRotateWebhookToken: "scheduledTasks.rotateWebhookToken",
   secretsAnswerRequest: "secrets.answerRequest",
   emailAnswerRequest: "email.answerRequest",
+  emailUpdateDraft: "email.updateDraft",
+  emailSearchInbox: "email.searchInbox",
+  emailResolveReply: "email.resolveReply",
   emailListAccounts: "email.listAccounts",
   agentFeedbackAnswerRequest: "agentFeedback.answerRequest",
   guestShareCreate: "guestShare.create",
@@ -2691,6 +2704,24 @@ const WsEmailAnswerRequestRpc = Rpc.make(WS_METHODS.emailAnswerRequest, {
   error: Schema.Union([EmailRequestError, EnvironmentAuthorizationError]),
 });
 
+const WsEmailUpdateDraftRpc = Rpc.make(WS_METHODS.emailUpdateDraft, {
+  payload: EmailRequestUpdateDraftInput,
+  success: EmailRequestUpdateDraftResult,
+  error: Schema.Union([EmailRequestError, EnvironmentAuthorizationError]),
+});
+
+const WsEmailSearchInboxRpc = Rpc.make(WS_METHODS.emailSearchInbox, {
+  payload: EmailInboxSearchRpcInput,
+  success: EmailInboxSearchRpcResult,
+  error: Schema.Union([EmailRequestError, EnvironmentAuthorizationError]),
+});
+
+const WsEmailResolveReplyRpc = Rpc.make(WS_METHODS.emailResolveReply, {
+  payload: EmailResolveReplyInput,
+  success: EmailResolveReplyResult,
+  error: Schema.Union([EmailRequestError, EnvironmentAuthorizationError]),
+});
+
 const WsEmailListAccountsRpc = Rpc.make(WS_METHODS.emailListAccounts, {
   payload: Schema.Struct({}),
   success: EmailAccountsReport,
@@ -3028,6 +3059,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsScheduledTasksRotateWebhookTokenRpc,
   WsSecretsAnswerRequestRpc,
   WsEmailAnswerRequestRpc,
+  WsEmailUpdateDraftRpc,
+  WsEmailSearchInboxRpc,
+  WsEmailResolveReplyRpc,
   WsEmailListAccountsRpc,
   WsAgentFeedbackAnswerRequestRpc,
   WsScheduledTasksListWebhookDeliveriesRpc,

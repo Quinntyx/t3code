@@ -1,7 +1,12 @@
 import type {
   EmailRequestAnswerInput,
+  EnvironmentId,
+  OrchestrationV2EmailAttachment,
   OrchestrationV2EmailDraft,
+  OrchestrationV2EmailReplyContext,
+  OrchestrationV2ProjectedTurnItem,
   OrchestrationV2TurnItem,
+  ThreadId,
 } from "@t3tools/contracts";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
@@ -23,6 +28,10 @@ export interface EmailComposerFields {
   readonly bcc: string;
   readonly subject: string;
   readonly body: string;
+  readonly replyTo?: OrchestrationV2EmailReplyContext | undefined;
+  readonly inReplyTo?: string | undefined;
+  readonly references?: ReadonlyArray<string> | undefined;
+  readonly attachments: ReadonlyArray<OrchestrationV2EmailAttachment>;
 }
 
 /**
@@ -51,18 +60,7 @@ export function parseAddressList(text: string): ReadonlyArray<string> {
 
 const formatAddressList = (addresses: ReadonlyArray<string>) => addresses.join(", ");
 
-// The timeline unmounts rows scrolled out of view; keep edits until the card is answered.
-const editedFields = new Map<string, EmailComposerFields>();
-
-export const emailComposerEdits = {
-  get: (item: Pick<EmailRequestItem, "id" | "draft">) =>
-    editedFields.get(item.id) ?? emailComposerFields(item.draft),
-  set: (item: Pick<EmailRequestItem, "id">, fields: EmailComposerFields) =>
-    void editedFields.set(item.id, fields),
-  clear: (item: Pick<EmailRequestItem, "id">) => void editedFields.delete(item.id),
-};
-
-function emailComposerFields(draft: OrchestrationV2EmailDraft): EmailComposerFields {
+export function emailComposerFields(draft: OrchestrationV2EmailDraft): EmailComposerFields {
   return {
     account: draft.account,
     to: formatAddressList(draft.to),
@@ -70,10 +68,14 @@ function emailComposerFields(draft: OrchestrationV2EmailDraft): EmailComposerFie
     bcc: formatAddressList(draft.bcc),
     subject: draft.subject,
     body: draft.body,
+    ...(draft.replyTo !== undefined ? { replyTo: draft.replyTo } : {}),
+    ...(draft.inReplyTo !== undefined ? { inReplyTo: draft.inReplyTo } : {}),
+    ...(draft.references !== undefined ? { references: draft.references } : {}),
+    attachments: draft.attachments ?? [],
   };
 }
 
-function emailDraftFromFields(fields: EmailComposerFields): OrchestrationV2EmailDraft {
+export function emailDraftFromFields(fields: EmailComposerFields): OrchestrationV2EmailDraft {
   return {
     account: fields.account,
     to: parseAddressList(fields.to),
@@ -81,7 +83,152 @@ function emailDraftFromFields(fields: EmailComposerFields): OrchestrationV2Email
     bcc: parseAddressList(fields.bcc),
     subject: fields.subject.trim(),
     body: fields.body,
+    ...(fields.inReplyTo !== undefined ? { inReplyTo: fields.inReplyTo } : {}),
+    ...(fields.references !== undefined && fields.references.length > 0
+      ? { references: fields.references }
+      : {}),
+    ...(fields.replyTo !== undefined ? { replyTo: fields.replyTo } : {}),
+    ...(fields.attachments.length > 0 ? { attachments: fields.attachments } : {}),
   };
+}
+
+function normalizeDraftForComparison(draft: OrchestrationV2EmailDraft) {
+  return {
+    account: draft.account,
+    to: draft.to,
+    cc: draft.cc,
+    bcc: draft.bcc,
+    subject: draft.subject,
+    body: draft.body,
+    inReplyTo: draft.inReplyTo ?? null,
+    references: draft.references ?? [],
+    replyTo: draft.replyTo ?? null,
+    attachments: draft.attachments ?? [],
+  };
+}
+
+export function emailDraftsEqual(
+  left: OrchestrationV2EmailDraft,
+  right: OrchestrationV2EmailDraft,
+): boolean {
+  return (
+    JSON.stringify(normalizeDraftForComparison(left)) ===
+    JSON.stringify(normalizeDraftForComparison(right))
+  );
+}
+
+interface StoredComposerEdit {
+  readonly fields: EmailComposerFields;
+  readonly baseRevision: number;
+  readonly dirty: boolean;
+}
+
+// Keep edits across panel collapse, pagination switches, and temporary unmounts until answered.
+const editedFields = new Map<string, StoredComposerEdit>();
+
+export const emailComposerEdits = {
+  get: (item: Pick<EmailRequestItem, "id" | "draft" | "draftRevision">): EmailComposerFields => {
+    const serverRevision = item.draftRevision ?? 1;
+    const stored = editedFields.get(item.id);
+    if (stored === undefined) return emailComposerFields(item.draft);
+    // When no local edits are pending and the server advanced, take the server version.
+    if (!stored.dirty && serverRevision > stored.baseRevision) {
+      const fresh = emailComposerFields(item.draft);
+      editedFields.set(item.id, { fields: fresh, baseRevision: serverRevision, dirty: false });
+      return fresh;
+    }
+    return stored.fields;
+  },
+  getState: (
+    item: Pick<EmailRequestItem, "id" | "draft" | "draftRevision">,
+  ): StoredComposerEdit => {
+    const serverRevision = item.draftRevision ?? 1;
+    const stored = editedFields.get(item.id);
+    if (stored === undefined) {
+      return {
+        fields: emailComposerFields(item.draft),
+        baseRevision: serverRevision,
+        dirty: false,
+      };
+    }
+    return stored;
+  },
+  set: (
+    item: Pick<EmailRequestItem, "id" | "draftRevision">,
+    fields: EmailComposerFields,
+    options?: { readonly baseRevision?: number; readonly dirty?: boolean },
+  ) => {
+    const existing = editedFields.get(item.id);
+    editedFields.set(item.id, {
+      fields,
+      baseRevision: options?.baseRevision ?? existing?.baseRevision ?? item.draftRevision ?? 1,
+      dirty: options?.dirty ?? true,
+    });
+  },
+  markSynced: (
+    item: Pick<EmailRequestItem, "id">,
+    fields: EmailComposerFields,
+    revision: number,
+  ) => {
+    editedFields.set(item.id, { fields, baseRevision: revision, dirty: false });
+  },
+  clear: (item: Pick<EmailRequestItem, "id">) => void editedFields.delete(item.id),
+};
+
+const flushers = new Map<string, () => Promise<void>>();
+
+const flusherKey = (environmentId: EnvironmentId, threadId: ThreadId, turnItemId: string) =>
+  `${environmentId}\u0000${threadId}\u0000${turnItemId}`;
+
+const flusherPrefix = (environmentId: EnvironmentId, threadId: ThreadId) =>
+  `${environmentId}\u0000${threadId}\u0000`;
+
+/** Registers an active email draft editor so chat-message sends flush unsaved edits first. */
+export function registerEmailDraftFlusher(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  turnItemId: string,
+  flush: () => Promise<void>,
+): () => void {
+  const key = flusherKey(environmentId, threadId, turnItemId);
+  flushers.set(key, flush);
+  return () => {
+    if (flushers.get(key) === flush) flushers.delete(key);
+  };
+}
+
+/** Flushes any unsaved local email draft edits in this thread before the agent's next turn runs. */
+export async function flushPendingEmailDraftEdits(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+): Promise<void> {
+  const prefix = flusherPrefix(environmentId, threadId);
+  const pending: Array<Promise<void>> = [];
+  for (const [key, flush] of flushers) {
+    if (key.startsWith(prefix)) {
+      pending.push(flush().catch(() => undefined));
+    }
+  }
+  if (pending.length > 0) {
+    await Promise.all(pending);
+  }
+}
+
+/** Returns local pending email drafts for the active thread in chronological order. */
+export function derivePendingEmailRequests(
+  turnItems: ReadonlyArray<OrchestrationV2ProjectedTurnItem>,
+): ReadonlyArray<EmailRequestItem> {
+  const pending: Array<EmailRequestItem> = [];
+  for (const row of turnItems) {
+    if (
+      row.visibility === "local" &&
+      row.item.type === "email_request" &&
+      row.item.emailStatus === "pending"
+    ) {
+      pending.push(row.item);
+    }
+  }
+  return pending.sort((left, right) => left.ordinal - right.ordinal);
 }
 
 const hasRecipients = (draft: OrchestrationV2EmailDraft) =>
@@ -153,10 +300,17 @@ export function emailRequestAnswerInput(
   item: Pick<EmailRequestItem, "id" | "threadId">,
   answer:
     | { readonly type: "send"; readonly fields: EmailComposerFields }
-    | { readonly type: "discard" },
+    | { readonly type: "discard"; readonly fields?: EmailComposerFields },
 ): EmailRequestAnswerInput | null {
   if (answer.type === "discard") {
-    return { threadId: item.threadId, turnItemId: item.id, answer: { type: "discard" } };
+    return {
+      threadId: item.threadId,
+      turnItemId: item.id,
+      answer: {
+        type: "discard",
+        ...(answer.fields ? { draft: emailDraftFromFields(answer.fields) } : {}),
+      },
+    };
   }
   const draft = emailDraftFromFields(answer.fields);
   if (!hasRecipients(draft)) return null;

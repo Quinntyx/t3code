@@ -1968,6 +1968,42 @@ export const OrchestrationV2EmailAccount = Schema.Struct({
 });
 export type OrchestrationV2EmailAccount = typeof OrchestrationV2EmailAccount.Type;
 
+export const OrchestrationV2EmailAttachmentSource = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("uploaded"),
+    attachmentId: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("host_file"),
+    path: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("inbox_part"),
+    account: TrimmedNonEmptyString,
+    messageId: TrimmedNonEmptyString,
+    part: Schema.Int.check(Schema.isGreaterThan(0)),
+  }),
+]);
+export type OrchestrationV2EmailAttachmentSource = typeof OrchestrationV2EmailAttachmentSource.Type;
+
+export const OrchestrationV2EmailAttachment = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  filename: TrimmedNonEmptyString,
+  mimeType: TrimmedNonEmptyString,
+  sizeBytes: Schema.Number,
+  source: OrchestrationV2EmailAttachmentSource,
+});
+export type OrchestrationV2EmailAttachment = typeof OrchestrationV2EmailAttachment.Type;
+
+export const OrchestrationV2EmailReplyContext = Schema.Struct({
+  account: TrimmedNonEmptyString,
+  messageId: TrimmedNonEmptyString,
+  subject: Schema.optional(Schema.String),
+  from: Schema.optional(Schema.String),
+  date: Schema.optional(Schema.String),
+});
+export type OrchestrationV2EmailReplyContext = typeof OrchestrationV2EmailReplyContext.Type;
+
 export const OrchestrationV2EmailDraft = Schema.Struct({
   /** An `OrchestrationV2EmailAccount` name. */
   account: TrimmedNonEmptyString,
@@ -1978,6 +2014,8 @@ export const OrchestrationV2EmailDraft = Schema.Struct({
   body: Schema.String,
   inReplyTo: Schema.optional(Schema.String),
   references: Schema.optional(Schema.Array(Schema.String)),
+  replyTo: Schema.optional(OrchestrationV2EmailReplyContext),
+  attachments: Schema.optional(Schema.Array(OrchestrationV2EmailAttachment)),
 });
 export type OrchestrationV2EmailDraft = typeof OrchestrationV2EmailDraft.Type;
 
@@ -1988,17 +2026,26 @@ export const OrchestrationV2EmailEditedField = Schema.Literals([
   "bcc",
   "subject",
   "body",
+  "replyTo",
+  "attachments",
 ]);
 export type OrchestrationV2EmailEditedField = typeof OrchestrationV2EmailEditedField.Type;
 
+export const OrchestrationV2EmailDraftEditor = Schema.Literals(["agent", "user"]);
+export type OrchestrationV2EmailDraftEditor = typeof OrchestrationV2EmailDraftEditor.Type;
+
 /**
- * An agent drafted an email for the user to review. Once sent, `draft` is what
- * the user actually sent.
+ * An agent drafted an email for the user to review and collaboratively edit.
+ * Once sent or discarded, `draft` holds the latest version (including user edits).
  */
 const OrchestrationV2EmailRequestFields = {
   type: Schema.Literal("email_request"),
   accounts: Schema.Array(OrchestrationV2EmailAccount),
   draft: OrchestrationV2EmailDraft,
+  initialDraft: Schema.optional(OrchestrationV2EmailDraft),
+  draftRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+  agentSeenRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+  lastEditedBy: Schema.optional(OrchestrationV2EmailDraftEditor),
   emailStatus: OrchestrationV2EmailRequestStatus,
   edited: Schema.optional(Schema.Array(OrchestrationV2EmailEditedField)),
 } as const;
@@ -4274,6 +4321,10 @@ const OrchestrationV2InternalCommand = Schema.Union([
     turnItemId: TurnItemId,
     accounts: Schema.Array(OrchestrationV2EmailAccount),
     draft: OrchestrationV2EmailDraft,
+    initialDraft: Schema.optional(OrchestrationV2EmailDraft),
+    draftRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+    agentSeenRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+    lastEditedBy: Schema.optional(OrchestrationV2EmailDraftEditor),
     emailStatus: OrchestrationV2EmailRequestStatus,
     edited: Schema.optional(Schema.Array(OrchestrationV2EmailEditedField)),
     /** Tells the agent how the card ended, in the same commit that closes it. */

@@ -1,0 +1,52 @@
+import { describe, expect, it } from "vite-plus/test";
+
+import { renderEmailMarkdownToHtml } from "./emailHtml.ts";
+
+describe("renderEmailMarkdownToHtml", () => {
+  it("renders rich markdown blocks, inline formatting, links, and task lists into inline-styled HTML", () => {
+    const html = renderEmailMarkdownToHtml(
+      [
+        "# Release Update",
+        "",
+        "Hi **Ada**, the _2.4_ build is ~~delayed~~ ready at [release notes](https://example.com/2.4).",
+        "",
+        "- [x] Verify `build`",
+        "- [ ] Publish",
+        "",
+        "> Looks good to ship.",
+        "",
+        "```ts",
+        "const ok = a < b && c > d;",
+        "```",
+      ].join("\n"),
+    );
+
+    expect(html).toContain('<!DOCTYPE html><html><head><meta charset="utf-8"></head><body');
+    expect(html).toContain("<h1 ");
+    expect(html).toContain("<strong>Ada</strong>");
+    expect(html).toContain("<em>2.4</em>");
+    expect(html).toContain("<del>delayed</del>");
+    expect(html).toContain('href="https://example.com/2.4"');
+    expect(html).toContain("&#9745;&nbsp;");
+    expect(html).toContain("&#9744;&nbsp;");
+    expect(html).toContain("<blockquote ");
+    expect(html).toContain("<pre ");
+    expect(html).toContain("const ok = a &lt; b &amp;&amp; c &gt; d;");
+  });
+
+  it("escapes raw HTML and strips unsafe link protocols", () => {
+    const html = renderEmailMarkdownToHtml(
+      [
+        "<script>alert(1)</script>",
+        "",
+        "Try [click](javascript:alert(1)) and ~/docs/a and ~/docs/b",
+      ].join("\n"),
+    );
+    expect(html).not.toContain("<script>");
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).not.toContain("javascript:");
+    expect(html).toContain("click");
+    // Single-tilde paths must not become strikethrough.
+    expect(html).not.toContain("<del>");
+  });
+});

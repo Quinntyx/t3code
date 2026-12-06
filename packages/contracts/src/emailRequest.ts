@@ -1,18 +1,73 @@
 import * as Schema from "effect/Schema";
 
-import { ThreadId, TurnItemId } from "./baseSchemas.ts";
-import { OrchestrationV2EmailDraft } from "./orchestrationV2.ts";
+import { ThreadId, TrimmedNonEmptyString, TurnItemId } from "./baseSchemas.ts";
+import { EmailMessageRef, EmailMessageSummary } from "./emailInbox.ts";
+import {
+  OrchestrationV2EmailDraft,
+  OrchestrationV2EmailDraftEditor,
+  OrchestrationV2EmailReplyContext,
+} from "./orchestrationV2.ts";
 
-/** The server sends the email itself; the agent learns only that it was sent. */
+/** The server sends the email itself; both send and discard preserve the latest draft edits. */
 export const EmailRequestAnswerInput = Schema.Struct({
   threadId: ThreadId,
   turnItemId: TurnItemId,
   answer: Schema.Union([
     Schema.Struct({ type: Schema.Literal("send"), draft: OrchestrationV2EmailDraft }),
-    Schema.Struct({ type: Schema.Literal("discard") }),
+    Schema.Struct({
+      type: Schema.Literal("discard"),
+      draft: Schema.optional(OrchestrationV2EmailDraft),
+    }),
   ]),
 });
 export type EmailRequestAnswerInput = typeof EmailRequestAnswerInput.Type;
+
+export const EmailRequestUpdateDraftInput = Schema.Struct({
+  threadId: ThreadId,
+  turnItemId: TurnItemId,
+  draft: OrchestrationV2EmailDraft,
+  baseRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+});
+export type EmailRequestUpdateDraftInput = typeof EmailRequestUpdateDraftInput.Type;
+
+export const EmailRequestUpdateDraftResult = Schema.Struct({
+  draft: OrchestrationV2EmailDraft,
+  revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  lastEditedBy: OrchestrationV2EmailDraftEditor,
+});
+export type EmailRequestUpdateDraftResult = typeof EmailRequestUpdateDraftResult.Type;
+
+export const EmailInboxSearchRpcInput = Schema.Struct({
+  account: Schema.optional(TrimmedNonEmptyString),
+  query: Schema.String.check(Schema.isMaxLength(4096)),
+  limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 }))),
+});
+export type EmailInboxSearchRpcInput = typeof EmailInboxSearchRpcInput.Type;
+
+export const EmailInboxSearchRpcResult = Schema.Struct({
+  available: Schema.Boolean,
+  accounts: Schema.Array(Schema.String),
+  messages: Schema.Array(EmailMessageSummary),
+  unavailableReason: Schema.optional(Schema.String),
+});
+export type EmailInboxSearchRpcResult = typeof EmailInboxSearchRpcResult.Type;
+
+export const EmailResolveReplyInput = Schema.Struct({
+  ref: EmailMessageRef,
+  replyAll: Schema.optional(Schema.Boolean),
+});
+export type EmailResolveReplyInput = typeof EmailResolveReplyInput.Type;
+
+export const EmailResolveReplyResult = Schema.Struct({
+  replyTo: OrchestrationV2EmailReplyContext,
+  inReplyTo: Schema.optional(Schema.String),
+  references: Schema.optional(Schema.Array(Schema.String)),
+  suggestedAccount: Schema.optional(TrimmedNonEmptyString),
+  suggestedTo: Schema.Array(TrimmedNonEmptyString),
+  suggestedCc: Schema.Array(TrimmedNonEmptyString),
+  suggestedSubject: Schema.String,
+});
+export type EmailResolveReplyResult = typeof EmailResolveReplyResult.Type;
 
 /** One aerc account and whether T3 Code can send from it. */
 export const EmailAccountStatus = Schema.Struct({
@@ -45,6 +100,8 @@ const EMAIL_REQUEST_FAILURE_MESSAGES = {
   credentials_failed: "Could not get this account's credentials.",
   send_failed: "Could not send the email.",
   record_failed: "Sent the email, but could not update the card.",
+  draft_conflict: "The email draft changed on the server.",
+  invalid_attachment: "One or more attachments are missing or invalid.",
 } as const;
 
 export const EmailRequestFailureReason = Schema.Literals(

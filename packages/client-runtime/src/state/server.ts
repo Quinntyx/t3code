@@ -2181,6 +2181,23 @@ export function createServerEnvironmentAtoms<R, E>(
           JSON.stringify([environmentId, input.threadId, input.turnItemId]),
       },
     }),
+    updateEmailDraft: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:email:update-draft",
+      tag: WS_METHODS.emailUpdateDraft,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.threadId, input.turnItemId]),
+      },
+    }),
+    searchEmailInbox: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:email:search-inbox",
+      tag: WS_METHODS.emailSearchInbox,
+    }),
+    resolveEmailReply: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:email:resolve-reply",
+      tag: WS_METHODS.emailResolveReply,
+    }),
     answerFeedbackRequest: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:agent-feedback:answer-request",
       tag: WS_METHODS.agentFeedbackAnswerRequest,
