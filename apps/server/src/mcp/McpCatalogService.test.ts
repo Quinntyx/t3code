@@ -399,7 +399,7 @@ describe("McpCatalogService", () => {
   );
 
   it.effect(
-    "follows a repository's source to new commits, and to a release once one runs here",
+    "follows a repository's source to new commits, offering a release only where it runs",
     () => {
       const manifest = {
         manifest_version: "0.3",
@@ -443,25 +443,30 @@ describe("McpCatalogService", () => {
           continues: { artifact: { kind: "archive", commit: "bbbb" } },
         });
 
-        // A release with no bundle for this machine leaves the files to follow.
+        // Search shows the same release to every environment; this one judges it for itself.
         assetNames = ["tool-darwin-arm64.mcpb"];
         yield* TestClock.adjust("6 minutes");
-        expect((yield* catalog.updates)[0]?.continues?.artifact).toEqual({
-          kind: "archive",
-          commit: "bbbb",
-        });
+        const release = (option: { readonly kind: string; readonly label: string }) =>
+          option.label === "v1.1.0";
+        const [searched] = (yield* catalog.search({ source: "linked", query: "" })).items;
+        expect(searched?.options.find(release)?.unsupported).toBeUndefined();
+        const [darwinOnly] = yield* catalog.updates;
+        expect(darwinOnly?.continues?.artifact).toEqual({ kind: "archive", commit: "bbbb" });
+        expect(darwinOnly?.options.find(release)?.unsupported).toContain("linux x64");
 
-        // Once a release runs here the files are no longer offered, so the user chooses again.
+        // A release that runs here is offered beside the files the server keeps following.
         assetNames = ["tool-darwin-arm64.mcpb", "tool-linux-x64.mcpb"];
         yield* TestClock.adjust("6 minutes");
-        const [replaced] = yield* catalog.updates;
-        expect(replaced?.version).toBe("v1.1.0");
-        expect(replaced?.continues).toBeUndefined();
+        const [both] = yield* catalog.updates;
+        expect(both?.continues?.artifact).toEqual({ kind: "archive", commit: "bbbb" });
+        expect(both?.options.find(release)?.unsupported).toBeUndefined();
       }).pipe(
         Effect.provide(
           layerCatalog([], {
             ...failingDiscovery,
             readRepository: () => Effect.sync(repo),
+            listRepositories: () =>
+              Effect.sync(() => ({ repositories: [repo()], unavailable: [], nextCursor: null })),
             download: () => Effect.succeed(new Uint8Array()),
           }),
         ),
@@ -589,7 +594,7 @@ describe("McpCatalogService", () => {
   );
 
   it.effect(
-    "offers a repository's server.json entries beside its release bundles, and its source only without one",
+    "offers a repository's server.json entries, its release bundles and its source side by side",
     () =>
       Effect.gen(function* () {
         const catalog = yield* McpCatalogService.McpCatalogService;
@@ -597,12 +602,14 @@ describe("McpCatalogService", () => {
         expect(result.items.map((item) => item.listing)).toEqual([
           { kind: "repository", provider: "github", host: "github.com", repository: "me/tool" },
         ]);
-        // Nothing hides anything: the remote T3 cannot run shows why, and the release still installs.
+        // Nothing hides anything: the remote T3 cannot run shows why, the release still installs,
+        // and the source comes last, for a machine the release has no bundle for.
         expect(
           result.items[0]?.options.map((option) => [option.kind, option.artifact, option.version]),
         ).toEqual([
           ["remote", { kind: "file", commit: "c0ffee" }, "c0ffee"],
           ["bundle", { kind: "release", tag: "v1", assetNames: ["tool.mcpb"] }, "v1"],
+          ["bundle", { kind: "archive", commit: "c0ffee" }, "c0ffee"],
         ]);
         expect(result.items[0]?.options[1]?.fields).toBeUndefined();
       }).pipe(

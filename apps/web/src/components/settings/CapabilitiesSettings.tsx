@@ -34,6 +34,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
   defaultToolName,
   groupInstalledServers,
+  missingSettings,
   newServerId,
   readCustomServer,
   validateEntry,
@@ -104,7 +105,11 @@ export function CapabilitiesSettingsPanel() {
     readEnvironmentScope(target.environmentId, AuthSettingsWriteScope),
   );
   const status = (environmentId: EnvironmentId, entry: RegisteredMcpServerEntry) => (
-    <ServerStatus enabled={entry.enabled} state={stateOf(environmentId, entry.id)} />
+    <ServerStatus
+      enabled={entry.enabled}
+      waiting={isWaiting(entry)}
+      state={stateOf(environmentId, entry.id)}
+    />
   );
 
   return (
@@ -155,7 +160,7 @@ export function CapabilitiesSettingsPanel() {
           : grouped.map((row) => {
               const badges = row.environments.flatMap(({ environmentId, entry }) => {
                 const state = stateOf(environmentId, entry.id);
-                const label = statusLabel(gt, state, entry.enabled);
+                const label = statusLabel(gt, state, entry.enabled, isWaiting(entry));
                 return label === null ? [] : [{ environmentId, entry, state, label }];
               });
               return (
@@ -168,7 +173,7 @@ export function CapabilitiesSettingsPanel() {
                         {badges.map(({ environmentId, entry, state, label }) => (
                           <StatusBadge
                             key={environmentId}
-                            variant={statusVariant(state, entry.enabled)}
+                            variant={statusVariant(state, entry.enabled, isWaiting(entry))}
                             note={entry.enabled ? state?.error : undefined}
                           >
                             {labelOf(environmentId)} · {label}
@@ -226,6 +231,10 @@ export function CapabilitiesSettingsPanel() {
   );
 }
 
+/** A server switched on that cannot start until a required setting is filled in. */
+const isWaiting = (entry: RegisteredMcpServerEntry) =>
+  entry.enabled && missingSettings(entry.view?.fields ?? [], entry.config).length > 0;
+
 /**
  * The badge text for a server, or null when this environment has not reported its runtime yet, so
  * an unknown phase does not read as a server stuck starting.
@@ -234,8 +243,10 @@ const statusLabel = (
   gt: (message: string) => string,
   state: McpServerRuntimeState | undefined,
   enabled: boolean,
+  waiting: boolean,
 ): string | null => {
   if (!enabled) return gt("Off");
+  if (waiting) return gt("Needs settings");
   if (state === undefined) return null;
   switch (state.phase) {
     case "running":
@@ -251,8 +262,13 @@ const statusLabel = (
   }
 };
 
-const statusVariant = (state: McpServerRuntimeState | undefined, enabled: boolean) => {
+const statusVariant = (
+  state: McpServerRuntimeState | undefined,
+  enabled: boolean,
+  waiting: boolean,
+) => {
   if (!enabled || state?.phase === "stopped") return "outline" as const;
+  if (waiting) return "warning" as const;
   switch (state?.phase) {
     case "running":
       return "success" as const;
@@ -267,16 +283,21 @@ const statusVariant = (state: McpServerRuntimeState | undefined, enabled: boolea
 
 function ServerStatus({
   enabled,
+  waiting,
   state,
 }: {
   readonly enabled: boolean;
+  readonly waiting: boolean;
   readonly state: McpServerRuntimeState | undefined;
 }) {
   const gt = useGT();
-  const label = statusLabel(gt, state, enabled);
+  const label = statusLabel(gt, state, enabled, waiting);
   if (label === null) return null;
   return (
-    <StatusBadge variant={statusVariant(state, enabled)} note={enabled ? state?.error : undefined}>
+    <StatusBadge
+      variant={statusVariant(state, enabled, waiting)}
+      note={enabled ? state?.error : undefined}
+    >
       {label}
     </StatusBadge>
   );

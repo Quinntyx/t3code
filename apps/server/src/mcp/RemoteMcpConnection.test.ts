@@ -117,6 +117,21 @@ it.live(
       endpoint.goDown();
       yield* Effect.flip(connection.callTool("echo", {}));
       expect((yield* connection.ended).needsSignIn).toBe(false);
+
+      // A key the user set that the server refuses is reported as the key, not as a sign-in.
+      endpoint.restart();
+      const refused = yield* Effect.flip(
+        connectRemote({
+          url: endpoint.url,
+          headers: { Authorization: "Bearer wrong" },
+          signIn: { accessToken: () => undefined, refresh: async () => {}, refused: () => {} },
+          onNotification: () => Effect.void,
+        }),
+      );
+      expect(refused).toMatchObject({
+        needsSignIn: false,
+        message: expect.stringContaining("key"),
+      });
     }).pipe(Effect.scoped),
 );
 

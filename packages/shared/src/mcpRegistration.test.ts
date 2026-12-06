@@ -5,6 +5,7 @@ import {
   parseMcpRegistration,
   isNewerMcpVersion,
   listMcpVariants,
+  mcpBundleFileName,
   mcpDocumentOptions,
   mcpRegistrationView,
   remoteMcpDocument,
@@ -576,6 +577,16 @@ describe("resolveMcpConnection", () => {
       ok: true,
       connection: { launch: { env: { READ_ONLY: "false" } } },
     });
+    // Declared secret, it is entered as text but still launches as a switch would.
+    const secretSwitch = stdioPackage({
+      environmentVariables: [
+        { name: "TLS_VERIFY", format: "boolean", isRequired: true, isSecret: true },
+      ],
+    });
+    expect(launch(serverJson([secretSwitch]))).toMatchObject({
+      ok: true,
+      connection: { launch: { env: { TLS_VERIFY: "false" } } },
+    });
   });
 });
 
@@ -791,13 +802,14 @@ describe("mcpDocumentOptions", () => {
         "1.0.0",
       ],
     ]);
-    // The machine asking judges every platform's file name at once.
-    const judged: Array<ReadonlyArray<string>> = [];
-    const [bundle] = mcpDocumentOptions(document, artifact, "1.0.0", (names) => {
-      judged.push(names);
-      return "No bundle for win32 x64.";
-    });
-    expect(judged).toEqual([["native-linux-x64.mcpb", "native-darwin-arm64.mcpb"]]);
-    expect(bundle?.unsupported).toBe("No bundle for win32 x64.");
+    // Every platform's file is listed, for each environment to pick its own.
+    expect(mcpDocumentOptions(document, artifact, "1.0.0")[0]?.files).toEqual([
+      "native-linux-x64.mcpb",
+      "native-darwin-arm64.mcpb",
+    ]);
+    // A file is named by its address's path, not by a query that holds a `/`.
+    expect(mcpBundleFileName("https://dl.acme.dev/svc-win32-x64.mcpb?return=/ready")).toBe(
+      "svc-win32-x64.mcpb",
+    );
   });
 });

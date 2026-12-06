@@ -26,7 +26,7 @@ import {
 } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { RadioGroup, RadioGroupItem } from "../ui/radio-group";
-import { defaultToolName, newServerId } from "./CapabilitiesSettings.logic";
+import { defaultToolName, missingSettings, newServerId } from "./CapabilitiesSettings.logic";
 import { McpConfigFields } from "./McpConfigFields";
 import { useSettingsScope } from "./SettingsScopeContext";
 
@@ -105,14 +105,7 @@ export function McpInstallDialog({
   // differ per environment, so a retry can change it where one was taken.
   const locked = rows !== null;
   const fields = option?.fields ?? [];
-  const missing = fields.filter((field) => {
-    const value = values[field.key];
-    return (
-      field.required &&
-      !field.hasDefault &&
-      (value === undefined || value === "" || (Array.isArray(value) && value.length === 0))
-    );
-  });
+  const missing = missingSettings(fields, values);
   const destinations = writable.filter((target) => chosen.includes(target.environmentId));
   // Checked only where it is not installed yet: those that are hold this very prefix.
   const notInstalled = destinations.filter(
@@ -326,7 +319,7 @@ export function McpInstallDialog({
                     >
                       <Checkbox
                         checked={!installed && chosen.includes(target.environmentId)}
-                        disabled={installed}
+                        disabled={installed || locked}
                         onCheckedChange={(checked) =>
                           setChosen((current) =>
                             checked
@@ -394,13 +387,7 @@ export function McpInstallDialog({
           ) : (
             <Button
               disabled={busy}
-              onClick={() =>
-                void run(
-                  failed.flatMap((row) =>
-                    chosen.includes(row.environmentId) ? [row.environmentId] : [],
-                  ),
-                )
-              }
+              onClick={() => void run(failed.map((row) => row.environmentId))}
             >
               <T>Retry failed</T>
             </Button>

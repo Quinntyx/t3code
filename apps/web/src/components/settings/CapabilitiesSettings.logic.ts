@@ -3,6 +3,7 @@ import {
   mcpServerIdFromName,
   type EnvironmentId,
   type McpCatalogItem,
+  type McpConfigFieldView,
   type RegisteredMcpServerEntry,
 } from "@t3tools/contracts";
 import {
@@ -13,6 +14,21 @@ import {
 
 import { msg } from "gt-react";
 import { m } from "~/i18n/messages";
+
+/** The required settings `config` leaves empty with no default; an unset switch is off, not empty. */
+export const missingSettings = (
+  fields: ReadonlyArray<McpConfigFieldView>,
+  config: Readonly<Record<string, unknown>>,
+) =>
+  fields.filter((field) => {
+    const value = config[field.key];
+    return (
+      field.required &&
+      !field.hasDefault &&
+      field.type !== "boolean" &&
+      (value === undefined || value === "" || (Array.isArray(value) && value.length === 0))
+    );
+  });
 
 /**
  * The tool prefix a new server gets: its name slugged, without a registry name's reverse-DNS

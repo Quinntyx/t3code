@@ -119,6 +119,8 @@ export const McpInstallOption = Schema.Struct({
   version: Schema.optionalKey(TrimmedNonEmptyString),
   /** Why T3 cannot run it; absent when it can. */
   unsupported: Schema.optionalKey(Schema.String),
+  /** A bundle's file names, one per platform, of which each environment installs its own. */
+  files: Schema.optionalKey(Schema.Array(Schema.String)),
   /** The settings it asks for; absent for a release bundle, whose manifest is inside it. */
   fields: Schema.optionalKey(Schema.Array(McpConfigFieldView)),
 });

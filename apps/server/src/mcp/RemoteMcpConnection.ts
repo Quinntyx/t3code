@@ -25,6 +25,10 @@ export class RemoteMcpError extends Schema.TaggedError<RemoteMcpError>()("Remote
 
 const decodeCallToolResult = Schema.decodeUnknownSync(McpSchema.CallToolResult);
 
+/** The server refused the key the user set as its Authorization header, which no sign-in replaces. */
+class KeyRefused extends Schema.TaggedError<KeyRefused>()("KeyRefused", {}) {}
+const isKeyRefused = Schema.is(KeyRefused);
+
 /**
  * A failure in fixed words by kind. Transport errors can quote a response body that echoes what
  * was sent, such as a key, so their text never reaches settings, the UI or logs. Only a tool
@@ -37,15 +41,17 @@ const remoteError = (cause: unknown, errorText: "own" | "fixed" = "fixed") => {
   return new RemoteMcpError({
     message: unauthorized
       ? "The server needs you to sign in."
-      : cause instanceof StreamableHTTPError && cause.code !== undefined && cause.code > 0
-        ? `The server answered HTTP ${cause.code}.`
-        : cause instanceof McpError
-          ? errorText === "own"
-            ? cause.message
-            : `The server refused the request (MCP error ${cause.code}).`
-          : cause instanceof RefusedRequest
-            ? cause.message
-            : "The server could not be reached.",
+      : isKeyRefused(cause)
+        ? "The server refused the key in this server's Authorization setting."
+        : cause instanceof StreamableHTTPError && cause.code !== undefined && cause.code > 0
+          ? `The server answered HTTP ${cause.code}.`
+          : cause instanceof McpError
+            ? errorText === "own"
+              ? cause.message
+              : `The server refused the request (MCP error ${cause.code}).`
+            : cause instanceof RefusedRequest
+              ? cause.message
+              : "The server could not be reached.",
     needsSignIn: unauthorized,
   });
 };
@@ -109,9 +115,16 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
   // Renewal and refusals are handled here, beneath the SDK, so every request it makes is covered,
   // the background notification stream included. Requests refused together share one renewal.
   let refreshing: Promise<void> | undefined;
+  const keyed = Object.keys(input.headers).some((name) => name.toLowerCase() === "authorization");
   const fetch: typeof bound = async (url, init) => {
     const sent = signIn.accessToken();
     let response = await bound(url, init);
+    if (response.status === 401 && keyed && sent === undefined) {
+      await response.body?.cancel();
+      const refused = new KeyRefused({});
+      end(remoteError(refused));
+      throw refused;
+    }
     if (response.status === 401) {
       signIn.refused(extractWWWAuthenticateParams(response));
       await response.body?.cancel();

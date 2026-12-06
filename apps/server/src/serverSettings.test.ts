@@ -1543,7 +1543,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
                   ],
                 },
               },
-              config: { NOTE: "undeclared-secret", DIRS: ["list-secret"], LIMIT: 3 },
+              config: {
+                NOTE: "undeclared-secret",
+                DIRS: ["list-secret"],
+                EMPTIED: [],
+                LIMIT: 3,
+              },
             },
           ]),
         );
@@ -1583,6 +1588,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           client.registeredMcpServers.find((server) => server.id === "unrunnable")?.config,
           "LIMIT",
           SECRET_REDACTED,
+        );
+        // An emptied list holds nothing, so it reads as empty rather than as saved.
+        assert.deepEqual(
+          client.registeredMcpServers.find((server) => server.id === "unrunnable")?.config.EMPTIED,
+          [],
         );
         assert.include(JSON.stringify(client), "me@example.test");
         const echoed = yield* service.updateSettings({

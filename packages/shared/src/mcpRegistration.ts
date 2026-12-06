@@ -169,25 +169,14 @@ const readInputField = (
         : type === "boolean"
           ? text === "true"
           : text;
-  // A secret is stored as one string, so a secret input is always a single string field.
-  if (secret) {
-    return {
-      key,
-      label,
-      ...(description === undefined ? {} : { description }),
-      type: "string",
-      required: asBoolean(input?.isRequired) ?? false,
-      secret: true,
-      ...(text === undefined ? {} : { default: text }),
-    };
-  }
+  // Secret changes how a value is entered and kept, never the type and default it launches with.
   return {
     key,
     label,
     ...(description === undefined ? {} : { description }),
     type,
     required: asBoolean(input?.isRequired) ?? false,
-    secret: false,
+    secret,
     ...(defaultValue === undefined ? {} : { default: defaultValue }),
     ...(choices.length === 0 ? {} : { choices }),
     ...(asBoolean(input?.isRepeated) === true ? { multiple: true } : {}),
@@ -302,14 +291,11 @@ const dedupeFields = (fields: ReadonlyArray<McpConfigField>): ReadonlyArray<McpC
       byKey.set(field.key, field);
       continue;
     }
-    const secret = seen.secret || field.secret;
-    const merged = { ...seen, secret, required: seen.required || field.required };
-    byKey.set(
-      field.key,
-      secret && !seen.secret
-        ? { ...merged, type: "string", choices: undefined, multiple: undefined }
-        : merged,
-    );
+    byKey.set(field.key, {
+      ...seen,
+      secret: seen.secret || field.secret,
+      required: seen.required || field.required,
+    });
   }
   return [...byKey.values()];
 };
@@ -761,26 +747,27 @@ export const visibleMcpConfig = (
   );
 
 /**
- * Every way a listing's document can be installed from `artifact`, with the settings each asks for,
- * judged as a directory listing. Bundles published one per platform are one option, since each
- * environment takes its own.
- */
-/**
  * What a bundle runs whatever its version: bundles from one place (a `server.json`, a release or a
  * repository's files) are one thing, since each machine picks its own file.
  */
 export const mcpBundleKey = (artifact: McpArtifact) =>
   `bundle ${artifact.kind === "release" || artifact.kind === "archive" ? artifact.kind : "listed"}`;
 
+/** A bundle's file name, from its download address's path; never its query, which can hold a `/`. */
+export const mcpBundleFileName = (address: string) => {
+  const path = URL.parse(address)?.pathname ?? address;
+  return path.slice(path.lastIndexOf("/") + 1);
+};
+
 /**
- * The ways `json` can be installed from `artifact`. `bundleProblem` judges a `server.json`'s bundle
- * file names for the machine asking, and says why none runs there.
+ * Every way a listing's document can be installed from `artifact`, with the settings each asks for,
+ * judged as a directory listing. Bundles published one per platform are one option, since each
+ * environment takes its own from `files`.
  */
 export function mcpDocumentOptions(
   json: unknown,
   artifact: McpArtifact,
   version: string | undefined,
-  bundleProblem: (fileNames: ReadonlyArray<string>) => string | undefined = () => undefined,
 ): ReadonlyArray<McpInstallOption> {
   const document = asRecord(json) ?? {};
   const base = { artifact, ...(version === undefined ? {} : { version }) };
@@ -803,29 +790,29 @@ export function mcpDocumentOptions(
     (variant) => variant.kind === "bundle" && variant.unsupported === undefined,
   );
   const bundle = bundles[0] ?? variants.find((variant) => variant.kind === "bundle");
-  const fileNames = bundles.flatMap((variant) => {
+  const files = bundles.flatMap((variant) => {
     const identifier = asString(asRecord(packages[variant.index])?.identifier);
-    return identifier === undefined ? [] : [identifier.slice(identifier.lastIndexOf("/") + 1)];
+    return identifier === undefined ? [] : [mcpBundleFileName(identifier)];
   });
-  const noBundleHere = bundles.length === 0 ? undefined : bundleProblem(fileNames);
   return variants
     .filter((variant) => variant.kind !== "bundle" || variant === bundle)
-    .map((variant) => {
-      const unsupported =
-        variant.unsupported ?? (variant.kind === "bundle" ? noBundleHere : undefined);
-      return {
-        ...base,
-        key: variant.kind === "bundle" ? mcpBundleKey(artifact) : variant.key,
-        variant: { kind: variant.kind, index: variant.index },
-        kind: variant.kind,
-        label: variant.label,
-        ...(unsupported === undefined ? {} : { unsupported }),
-        // A bundle's settings are in its own manifest, read once it is unpacked.
-        ...(variant.kind === "bundle"
-          ? {}
-          : { fields: variantFields(document, variant).map(mcpFieldView) }),
-      } satisfies McpInstallOption;
-    });
+    .map(
+      (variant) =>
+        ({
+          ...base,
+          key: variant.kind === "bundle" ? mcpBundleKey(artifact) : variant.key,
+          variant: { kind: variant.kind, index: variant.index },
+          kind: variant.kind,
+          label: variant.label,
+          ...(variant.unsupported === undefined ? {} : { unsupported: variant.unsupported }),
+          // A bundle's settings are in its own manifest, read once it is unpacked.
+          ...(variant.kind === "bundle"
+            ? files.length === 0
+              ? {}
+              : { files }
+            : { fields: variantFields(document, variant).map(mcpFieldView) }),
+        }) satisfies McpInstallOption,
+    );
 }
 
 /** What clients are shown of a stored source: the settings it asks for, and a remote's origin. */

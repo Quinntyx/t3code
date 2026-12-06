@@ -170,6 +170,11 @@ function mapRegisteredMcpServerSecrets(
         return [key, result.redacted ? SECRET_REDACTED : result.value];
       }
       if (Array.isArray(value)) {
+        // An emptied list holds no secret, as emptied text does not, so it reads as empty.
+        if (value.length === 0) {
+          secret(`registered-mcp-list-${id}-${encode(key)}`, "", false);
+          return [key, []];
+        }
         const list = json(`registered-mcp-list-${id}-${encode(key)}`, value, [SECRET_REDACTED]);
         return [key, Array.isArray(list) ? list.filter((item) => typeof item === "string") : []];
       }
