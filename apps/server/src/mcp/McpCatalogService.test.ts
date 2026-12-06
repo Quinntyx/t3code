@@ -329,8 +329,8 @@ describe("McpCatalogService", () => {
       expect(moved.reason).toBe("unsupported");
       expect((yield* saved("notes-remote"))?.config).toEqual({ "X-Api-Key": "key" });
 
-      // The same template, resolved with the new default, is another address: the key it was
-      // given for team-a does not move to team-b.
+      // The same template with a new default is another address: Update is not offered, and the
+      // key given for team-a does not move to team-b.
       const tenantListing = {
         kind: "registry",
         registry: "official",
@@ -348,7 +348,7 @@ describe("McpCatalogService", () => {
         config: { "X-Api-Key": "key-a" },
       });
       const tenantUpdate = (yield* catalog.updates).find((entry) => entry.id === "tenant-a");
-      expect(tenantUpdate?.continues).toBeDefined();
+      expect(tenantUpdate).toEqual({ id: "tenant-a", version: "1.1.0" });
       const tenantMoved = yield* Effect.flip(
         catalog.update({
           id: "tenant-a",
@@ -356,7 +356,7 @@ describe("McpCatalogService", () => {
           variant: REMOTE,
         }),
       );
-      expect(tenantMoved.message).toContain("another address");
+      expect(tenantMoved.reason).toBe("unsupported");
 
       // An install that recorded no key, as earlier builds saved, is not followed.
       yield* settings.updateRegisteredMcpServers((current) =>

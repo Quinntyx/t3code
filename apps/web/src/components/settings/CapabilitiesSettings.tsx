@@ -398,6 +398,8 @@ interface AddDraft {
   readonly read: CustomServerRead;
   readonly json: unknown;
   readonly parsed: ParsedMcpRegistration;
+  /** Chosen once, so adding again after some environment failed finishes the same server. */
+  readonly id: string;
 }
 
 function AddServerForm({
@@ -434,7 +436,12 @@ function AddServerForm({
       setError(parsed.message);
       return;
     }
-    setDraft({ read, json, parsed: parsed.registration });
+    setDraft({
+      read,
+      json,
+      parsed: parsed.registration,
+      id: newServerId(parsed.registration.name),
+    });
     setToolName(defaultToolName(parsed.registration.name));
   };
 
@@ -445,8 +452,12 @@ function AddServerForm({
       return;
     }
     const mcpb = draft.parsed.sourceKind === "mcpb";
-    const candidate = { id: newServerId(draft.parsed.name), toolName: toolName.trim() };
-    const problem = validateEntry(candidate, existing);
+    const candidate = { id: draft.id, toolName: toolName.trim() };
+    // An environment that already added this very server holds its prefix, not a conflict.
+    const problem = validateEntry(
+      candidate,
+      existing.filter((entry) => entry.id !== draft.id),
+    );
     if (problem !== null) {
       setError(problem);
       return;

@@ -5,6 +5,7 @@ import {
   type ExecutionEnvironmentPlatform,
   type McpCatalogItem,
   type McpInstallOption,
+  type McpListingId,
   type McpConfigFieldView,
   type RegisteredMcpServerEntry,
 } from "@t3tools/contracts";
@@ -160,14 +161,19 @@ const offerOf = (item: McpCatalogItem) => JSON.stringify(item.options);
  */
 export const mergeCatalogItems = (
   lists: ReadonlyArray<ReadonlyArray<McpCatalogItem>>,
-): ReadonlyArray<McpCatalogItem> => {
-  const seen = new Set<string>();
-  return lists.flat().filter((item) => {
+): ReadonlyArray<{
+  readonly item: McpCatalogItem;
+  /** Every listing the row stands for, so an install from any of them counts as this row's. */
+  readonly listings: ReadonlyArray<McpListingId>;
+}> => {
+  const rows = new Map<string, { item: McpCatalogItem; listings: McpListingId[] }>();
+  for (const item of lists.flat()) {
     const key = JSON.stringify([item.name, offerOf(item)]);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+    const row = rows.get(key);
+    if (row === undefined) rows.set(key, { item, listings: [item.listing] });
+    else row.listings.push(item.listing);
+  }
+  return [...rows.values()];
 };
 
 export interface InstalledServerRow {

@@ -421,7 +421,7 @@ const make = Effect.gen(function* () {
   const resultOf = (entry: RegisteredMcpServerEntry): McpCatalogInstallResult => {
     const parsed = parseSource(entry.source);
     const missing = parsed.ok ? missingMcpFields(parsed.registration.fields, entry.config) : [];
-    return { id: entry.id, enabled: entry.enabled, missing: missing.map((field) => field.key) };
+    return { id: entry.id, enabled: entry.enabled, missing: missing.map((field) => field.label) };
   };
 
   const save = (

@@ -35,6 +35,11 @@ const startEndpoint = Effect.acquireRelease(
         const server = NodeHttp.createServer((req, res) => {
           const key = req.headers["x-api-key"];
           keysSeen.push(typeof key === "string" ? key : undefined);
+          // A wrong key is refused plainly, as by an endpoint that takes only keys.
+          if (typeof key === "string" && key !== "k") {
+            res.writeHead(401);
+            return res.end();
+          }
           if (key !== "k" && req.headers.authorization !== `Bearer ${bearer}`) {
             res.writeHead(401, {
               "www-authenticate": 'Bearer resource_metadata="https://auth.example/meta"',
@@ -124,6 +129,7 @@ it.live(
         connectRemote({
           url: endpoint.url,
           headers: { "x-api-key": "wrong" },
+          keyed: true,
           signIn: { accessToken: () => undefined, refresh: async () => {}, refused: () => {} },
           onNotification: () => Effect.void,
         }),
@@ -132,6 +138,17 @@ it.live(
         needsSignIn: false,
         message: expect.stringContaining("key"),
       });
+      // A keyed request answered with a sign-in challenge still asks to sign in.
+      const challenged = yield* Effect.flip(
+        connectRemote({
+          url: endpoint.url,
+          headers: { Authorization: "Bearer stale" },
+          keyed: true,
+          signIn: { accessToken: () => undefined, refresh: async () => {}, refused: () => {} },
+          onNotification: () => Effect.void,
+        }),
+      );
+      expect(challenged.needsSignIn).toBe(true);
     }).pipe(Effect.scoped),
 );
 

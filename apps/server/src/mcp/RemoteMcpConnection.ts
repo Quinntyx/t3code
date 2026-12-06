@@ -12,7 +12,6 @@ import {
   credentialedFetch,
   RefusedRequest,
 } from "@t3tools/source-control-core/server/credentialedFetch";
-import { looksLikeMcpCredential } from "@t3tools/shared/mcpRegistration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import { McpSchema } from "effect/ai";
@@ -91,6 +90,8 @@ const scopeError = new RemoteMcpError({
 export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* (input: {
   readonly url: string;
   readonly headers: Readonly<Record<string, string>>;
+  /** The headers carry a key the user set. */
+  readonly keyed?: boolean | undefined;
   readonly signIn: RemoteSignIn;
   readonly onNotification: (method: string, params: unknown) => Effect.Effect<void>;
 }) {
@@ -116,11 +117,17 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
   // Renewal and refusals are handled here, beneath the SDK, so every request it makes is covered,
   // the background notification stream included. Requests refused together share one renewal.
   let refreshing: Promise<void> | undefined;
-  const keyed = Object.keys(input.headers).some(looksLikeMcpCredential);
   const fetch: typeof bound = async (url, init) => {
     const sent = signIn.accessToken();
     let response = await bound(url, init);
-    if (response.status === 401 && keyed && sent === undefined) {
+    // A key refused with no sign-in offered is the key's problem; a challenge that names sign-in
+    // metadata still asks for one, as from an endpoint that takes either.
+    if (
+      response.status === 401 &&
+      input.keyed === true &&
+      sent === undefined &&
+      extractWWWAuthenticateParams(response).resourceMetadataUrl === undefined
+    ) {
       await response.body?.cancel();
       const refused = new KeyRefused({});
       end(remoteError(refused));

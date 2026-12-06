@@ -543,8 +543,24 @@ describe("resolveMcpConnection", () => {
         kind: "http",
         url: "https://mcp.acme.dev/a%20b/mcp",
         headers: { Authorization: "Bearer k" },
+        keyed: true,
       },
     });
+    // A declared secret header carries a key whatever it is called; an open endpoint none.
+    const subscription = {
+      name: "io.acme/notes",
+      remotes: [
+        {
+          type: "streamable-http",
+          url: "https://mcp.acme.dev/mcp",
+          headers: [{ name: "Ocp-Apim-Subscription-Key", isSecret: true }],
+        },
+      ],
+    };
+    expect(launch(subscription, { "Ocp-Apim-Subscription-Key": "k" })).toMatchObject({
+      connection: { keyed: true },
+    });
+    expect(launch(subscription)).toMatchObject({ connection: { keyed: false } });
   });
 
   it("launches an MCPB manifest from its bundle directory", () => {

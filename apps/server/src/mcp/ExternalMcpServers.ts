@@ -552,6 +552,7 @@ const make = Effect.gen(function* () {
       const remote = yield* connectRemote({
         url: connection.url,
         headers: connection.headers,
+        keyed: connection.keyed,
         signIn: yield* remoteAuth.connection(entry.id, connection.url),
         onNotification,
       });

@@ -82,18 +82,26 @@ export function McpInstallDialog({
   const writable = targets.filter((target) =>
     readEnvironmentScope(target.environmentId, AuthSettingsWriteScope),
   );
+  const listingAt = (environmentId: EnvironmentId) =>
+    found === undefined ? item : found.get(environmentId);
   /** `candidate` exactly, if `environmentId` found it too; one that read another revision did not. */
   const ownOption = (candidate: McpInstallOption, environmentId: EnvironmentId) =>
-    (found?.get(environmentId) ?? item).options.find(
-      (own) => optionId(own) === optionId(candidate),
-    );
+    listingAt(environmentId)?.options.find((own) => optionId(own) === optionId(candidate));
   const problemAt = (candidate: McpInstallOption, environmentId: EnvironmentId) => {
+    if (listingAt(environmentId) === undefined) return gt("This environment did not find it.");
     const own = ownOption(candidate, environmentId);
     return own === undefined
       ? gt("Found another version here.")
       : optionProblemOn(own, machine(environmentId));
   };
-  const options = item.options.filter((candidate) => candidate.unsupported === undefined);
+  // Every option some destination found, so each can install what it found.
+  const options = (found === undefined ? [item] : [...found.values()])
+    .flatMap((listing) => listing.options)
+    .filter(
+      (candidate, index, all) =>
+        candidate.unsupported === undefined &&
+        all.findIndex((other) => optionId(other) === optionId(candidate)) === index,
+    );
   const [option, setOption] = useState<McpInstallOption | null>(
     () =>
       options.find((candidate) =>
@@ -269,7 +277,17 @@ export function McpInstallDialog({
                   {options.map((candidate) => (
                     <label key={optionId(candidate)} className="flex items-start gap-2 text-sm">
                       <RadioGroupItem value={optionId(candidate)} className="mt-0.5" />
-                      <span>{optionLabel(candidate, gt)}</span>
+                      <span>
+                        {optionLabel(candidate, gt)}
+                        {candidate.version !== undefined &&
+                        options.some(
+                          (other) =>
+                            other !== candidate &&
+                            optionLabel(other, gt) === optionLabel(candidate, gt),
+                        )
+                          ? ` · ${candidate.version}`
+                          : null}
+                      </span>
                     </label>
                   ))}
                 </RadioGroup>

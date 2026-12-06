@@ -108,7 +108,7 @@ export type McpServerUpdates = typeof McpServerUpdates.Type;
 export const McpCatalogInstallResult = Schema.Struct({
   id: TrimmedNonEmptyString,
   enabled: Schema.Boolean,
-  /** Required settings still unset; the server stays off until they are. */
+  /** The labels of required settings still unset; the server starts once they are. */
   missing: Schema.Array(Schema.String),
 });
 export type McpCatalogInstallResult = typeof McpCatalogInstallResult.Type;

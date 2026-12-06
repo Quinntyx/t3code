@@ -291,22 +291,18 @@ export function McpDirectory() {
   const entriesByEnvironment = new Map(
     targets.map((target) => [target.environmentId, target.settings.registeredMcpServers]),
   );
-  // A name both registries list identically shows once, so an install from either counts there;
-  // a name they offer differently shows twice, and each row counts its own registry's install.
-  const publicNames = publicItems.map((item) => item.name);
-  const shownTwice = new Set(
-    publicNames.filter((name, index) => publicNames.indexOf(name) !== index),
+  // A row counts an install from exactly the listings it stands for.
+  const listingsOf = new Map(
+    publicItems.map(({ item, listings }) => [JSON.stringify(item.listing), listings] as const),
   );
-  const hasListing = (environmentId: EnvironmentId, item: McpCatalogItem) =>
-    (entriesByEnvironment.get(environmentId) ?? []).some((entry) => {
-      const installed = entry.metadata?.listing;
-      const { listing } = item;
-      return listing.kind === "registry"
-        ? installed?.kind === "registry" &&
-            installed.name === listing.name &&
-            (installed.registry === listing.registry || !shownTwice.has(listing.name))
-        : JSON.stringify(installed) === JSON.stringify(listing);
-    });
+  const hasListing = (environmentId: EnvironmentId, item: McpCatalogItem) => {
+    const listings = (listingsOf.get(JSON.stringify(item.listing)) ?? [item.listing]).map(
+      (listing) => JSON.stringify(listing),
+    );
+    return (entriesByEnvironment.get(environmentId) ?? []).some((entry) =>
+      listings.includes(JSON.stringify(entry.metadata?.listing)),
+    );
+  };
 
   /**
    * Installed only when every environment the listing can reach already has it; a partial install
@@ -425,7 +421,9 @@ export function McpDirectory() {
                 </p>
               ) : null}
               {publicItems.length > 0 ? (
-                <DiscoveryList>{publicItems.map((item) => row(item, writableIds))}</DiscoveryList>
+                <DiscoveryList>
+                  {publicItems.map(({ item }) => row(item, writableIds))}
+                </DiscoveryList>
               ) : publicLoading ? null : (
                 <p className="py-4 text-sm text-muted-foreground">
                   <T>No servers match that search.</T>
@@ -540,7 +538,12 @@ function CatalogRow({
         {item.iconUrl === undefined ? (
           <ServerIcon className="size-4 text-muted-foreground" aria-hidden />
         ) : (
-          <img src={item.iconUrl} alt="" className="size-full object-cover" />
+          <img
+            src={item.iconUrl}
+            alt=""
+            referrerPolicy="no-referrer"
+            className="size-full object-cover"
+          />
         )}
       </div>
       <div className="flex min-w-0 flex-1 flex-col gap-1">

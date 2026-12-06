@@ -138,8 +138,14 @@ describe("mergeCatalogItems", () => {
     },
   ])("shows a server both registries list alike once", ({ lists, expected }) => {
     const merged = mergeCatalogItems(lists);
-    expect(merged.map((item) => item.name)).toEqual(expected);
-    if (merged.length === 3) expect(merged[1]?.listing).toMatchObject({ registry: "github" });
+    expect(merged.map(({ item }) => item.name)).toEqual(expected);
+    if (merged.length === 3) {
+      // The row stands for both registries' listings, so an install from either counts.
+      expect(merged[1]?.listings).toEqual([
+        expect.objectContaining({ registry: "github" }),
+        expect.objectContaining({ registry: "official" }),
+      ]);
+    }
   });
 
   it("shows both listings of a name when they offer different things", () => {
@@ -147,7 +153,7 @@ describe("mergeCatalogItems", () => {
       [{ ...catalogItem("a", "github"), options: [remote("This remote uses sse.")] }],
       [catalogItem("a", "official")],
     ]);
-    expect(merged.map((item) => item.listing)).toEqual([
+    expect(merged.map(({ item }) => item.listing)).toEqual([
       expect.objectContaining({ registry: "github" }),
       expect.objectContaining({ registry: "official" }),
     ]);

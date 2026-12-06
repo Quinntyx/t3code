@@ -84,6 +84,8 @@ export type McpConnection =
       readonly kind: "http";
       readonly url: string;
       readonly headers: Readonly<Record<string, string>>;
+      /** It sends a key the user set, which a server can refuse without asking for a sign-in. */
+      readonly keyed: boolean;
     };
 
 export type McpConnectionResult =
@@ -137,7 +139,7 @@ const substitute = (
 // Whole words only: `MAX_TOKENS` is a count, not a token.
 const CREDENTIAL_NAME =
   /^(proxy-)?authorization$|(^|[^a-z])(token|secret|password|passwd|credentials?|api[-_]?key|access[-_]?key|private[-_]?key)($|[^a-z])/iu;
-export const looksLikeMcpCredential = (name: string | undefined) =>
+const looksLikeMcpCredential = (name: string | undefined) =>
   name !== undefined && CREDENTIAL_NAME.test(name);
 
 /**
@@ -539,13 +541,21 @@ const packageKey = (raw: unknown) => {
   return `package ${registryType} ${registryType === "oci" ? imageKey(identifier) : identifier}`;
 };
 
-/** An endpoint as it runs: its address and the headers it takes, so a keyed one stands apart. */
+/**
+ * An endpoint as it runs: its address with the defaults its template fills in, and the headers it
+ * takes, so a keyed one, or one whose default tenant moved, stands apart.
+ */
 const remoteKey = (raw: unknown) => {
   const entry = asRecord(raw);
   const headers = asArray(entry?.headers)
     .flatMap((header) => asString(asRecord(header)?.name)?.toLowerCase() ?? [])
     .sort();
-  return `remote ${fingerprint(`${asString(entry?.url)?.trim() ?? ""}\n${headers.join(",")}`)}`;
+  const defaults = Object.entries(asRecord(entry?.variables) ?? {})
+    .map(([name, variable]) => `${name}=${asString(asRecord(variable)?.default) ?? ""}`)
+    .sort();
+  return `remote ${fingerprint(
+    [asString(entry?.url)?.trim() ?? "", headers.join(","), defaults.join("&")].join("\n"),
+  )}`;
 };
 
 /**
@@ -759,7 +769,11 @@ const mcpFieldView = (field: McpConfigField): McpConfigFieldView => ({
   ...(field.default !== undefined && isVisible(field) && mcpConfigValueFits(field.default, field)
     ? { default: field.default }
     : {}),
-  hasDefault: field.default !== undefined,
+  // An empty default fills nothing in, so a required field with one still needs a value.
+  hasDefault:
+    field.default !== undefined &&
+    field.default !== "" &&
+    !(Array.isArray(field.default) && field.default.length === 0),
   readable: isVisible(field),
   ...(field.choices === undefined ? {} : { choices: field.choices }),
   ...(field.multiple === undefined ? {} : { multiple: field.multiple }),
@@ -1125,16 +1139,26 @@ const resolvePackageLaunch = (value: ServerJsonPackage, values: ConfiguredValues
   return { command: value.command, args, env };
 };
 
-const resolveRemote = (value: ServerJsonRemote, values: ConfiguredValues): McpConnection => ({
-  kind: "http",
-  url: substitute(value.url.template ?? "", values.text, encodeURIComponent),
-  headers: Object.fromEntries(
-    value.headers.flatMap((header) => {
-      const resolved = resolveValue(header, values.text);
-      return resolved === "" ? [] : [[header.name, resolved] as const];
-    }),
-  ),
-});
+/** A header that carries a key: declared secret, built from a secret, or named as a credential. */
+const carriesKey = (header: ServerJsonKeyValue) =>
+  asBoolean(header.input.isSecret) === true ||
+  looksLikeMcpCredential(header.name) ||
+  placeholderKeys(header.template ?? "").some(
+    (key) => asBoolean(asRecord(header.variables[key])?.isSecret) === true,
+  );
+
+const resolveRemote = (value: ServerJsonRemote, values: ConfiguredValues): McpConnection => {
+  const headers = value.headers.flatMap((header) => {
+    const resolved = resolveValue(header, values.text);
+    return resolved === "" ? [] : [{ header, resolved }];
+  });
+  return {
+    kind: "http",
+    url: substitute(value.url.template ?? "", values.text, encodeURIComponent),
+    headers: Object.fromEntries(headers.map(({ header, resolved }) => [header.name, resolved])),
+    keyed: headers.some(({ header }) => carriesKey(header)),
+  };
+};
 
 interface ConnectionOptions {
   readonly home: string;
