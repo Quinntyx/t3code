@@ -2,12 +2,15 @@ import {
   maxMcpToolPrefixLength,
   mcpServerIdFromName,
   type EnvironmentId,
+  type ExecutionEnvironmentPlatform,
   type McpCatalogItem,
+  type McpInstallOption,
   type McpConfigFieldView,
   type RegisteredMcpServerEntry,
 } from "@t3tools/contracts";
 import {
   isValidMcpToolName,
+  mcpOptionProblem,
   parseMcpRegistration,
   remoteMcpDocument,
 } from "@t3tools/shared/mcpRegistration";
@@ -125,9 +128,23 @@ export const readCustomServer = (text: string): CustomServerRead => {
 export const installable = (item: McpCatalogItem) =>
   item.options.some((option) => option.unsupported === undefined);
 
-/** What a listing offers, as one comparable string: what each option runs, and whether it can. */
-const offerOf = (item: McpCatalogItem) =>
-  JSON.stringify(item.options.map((option) => [option.key, option.unsupported]));
+/** An environment's machine as Node names it, as the server judges bundles; unknown when unreported. */
+export const machineOf = (platform: ExecutionEnvironmentPlatform | undefined) =>
+  platform === undefined || platform.os === "unknown"
+    ? undefined
+    : { platform: platform.os === "windows" ? "win32" : platform.os, arch: platform.arch };
+
+/** Why `option` does not run on `machine`; a machine that is not known is judged at install. */
+export const optionProblemOn = (
+  option: McpInstallOption,
+  machine: ReturnType<typeof machineOf>,
+): string | undefined =>
+  machine === undefined
+    ? option.unsupported
+    : mcpOptionProblem(option, machine.platform, machine.arch);
+
+/** Equal only when two listings offer the same things: content, version, settings and all. */
+const offerOf = (item: McpCatalogItem) => JSON.stringify(item.options);
 
 /**
  * Public results arrive per registry. Both registries often list one server identically, and

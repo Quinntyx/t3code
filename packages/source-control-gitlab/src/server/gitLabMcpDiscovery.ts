@@ -18,6 +18,7 @@ import { downloadMcpArtifact } from "@t3tools/source-control-core/server/mcpDown
 import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { mcpBundleFileName } from "@t3tools/shared/mcpRegistration";
 import * as Effect from "effect/Effect";
 import { HttpClient, HttpClientRequest } from "effect/http";
 import * as Option from "effect/Option";
@@ -66,6 +67,21 @@ const notFound = (message: string) => new McpCatalogError({ reason: "not-found",
 
 const unavailable = (message: string) => new McpCatalogError({ reason: "unavailable", message });
 
+/**
+ * A release link's bundle file: its name, or the file its address names, since a link can be
+ * titled for people ("Download for macOS") while it points at `notes-macos.mcpb`.
+ */
+const linkFile = (link: unknown): string | undefined => {
+  const record = asRecord(link);
+  return [
+    asString(record?.name),
+    ...[record?.direct_asset_url, record?.url].map((address) => {
+      const text = asString(address);
+      return text === undefined ? undefined : mcpBundleFileName(text);
+    }),
+  ].find((name) => name?.toLowerCase().endsWith(".mcpb"));
+};
+
 /** The newest release, keeping only its `.mcpb` links, whose `url` a download must use. */
 const readRelease = (
   releases: unknown,
@@ -73,9 +89,7 @@ const readRelease = (
   const release = asRecord(asArray(releases)[0]);
   const tag = asString(release?.tag_name);
   if (tag === undefined) return undefined;
-  const assetNames = mcpbAssetNames(
-    asArray(asRecord(release?.assets)?.links).map((link) => asString(asRecord(link)?.name)),
-  );
+  const assetNames = mcpbAssetNames(asArray(asRecord(release?.assets)?.links).map(linkFile));
   return assetNames.length === 0 ? undefined : { tag, assetNames };
 };
 
@@ -413,9 +427,7 @@ export const make = Effect.gen(function* () {
           MAX_API_BYTES,
         );
         const links = asArray(asRecord(asRecord(json(text))?.assets)?.links);
-        const link = links.find(
-          (candidate) => asString(asRecord(candidate)?.name) === artifact.assetName,
-        );
+        const link = links.find((candidate) => linkFile(candidate) === artifact.assetName);
         // A link's own address can be a browser route, such as a project upload, that answers a
         // token with a sign-in page; its release path downloads through the API with the token.
         const direct = URL.parse(asString(asRecord(link)?.direct_asset_url) ?? "");

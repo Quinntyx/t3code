@@ -8,8 +8,10 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   defaultToolName,
   groupInstalledServers,
+  machineOf,
   mergeCatalogItems,
   newServerId,
+  optionProblemOn,
   readCustomServer,
   validateEntry,
 } from "./CapabilitiesSettings.logic";
@@ -200,5 +202,25 @@ describe("validateEntry", () => {
     { toolName: "notes", others: [entry("other")], invalid: false },
   ])("checks {toolName}", ({ toolName, others, invalid }) => {
     expect(validateEntry(entry("notes", { toolName }), others) === null).toBe(!invalid);
+  });
+});
+
+describe("optionProblemOn", () => {
+  const bundle = {
+    artifact: { kind: "release" as const, tag: "v1", assetNames: ["tool-win32-x64.mcpb"] as const },
+    key: "bundle release",
+    kind: "bundle" as const,
+    label: "v1",
+    files: ["tool-win32-x64.mcpb"],
+  };
+
+  it.each([
+    { os: "windows" as const, arch: "x64" as const, runs: true },
+    { os: "linux" as const, arch: "x64" as const, runs: false },
+    // An environment that does not report its platform is judged when it installs.
+    { os: "unknown" as const, arch: "other" as const, runs: true },
+  ])("judges a Windows bundle on $os $arch", ({ os, arch, runs }) => {
+    const problem = optionProblemOn(bundle, machineOf({ os, arch, machine: undefined }));
+    expect(problem === undefined).toBe(runs);
   });
 });

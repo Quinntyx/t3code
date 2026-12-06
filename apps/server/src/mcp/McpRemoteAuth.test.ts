@@ -66,12 +66,23 @@ const fixture = () =>
                 token_endpoint: `${tokens.endpoint ?? origin}/as/token`,
                 registration_endpoint: `${origin}/as/register`,
                 response_types_supported: ["code"],
+                // It refuses a client asking for a grant it does not list, as some servers do.
+                grant_types_supported: ["authorization_code"],
                 code_challenge_methods_supported: ["S256"],
               });
             }
             if (url.pathname === "/as/register") {
-              registrations += 1;
-              return json(res, { client_id: "t3-client", redirect_uris: [CALLBACK] }, 201);
+              let body = "";
+              req.on("data", (chunk: Buffer) => (body += chunk.toString()));
+              req.on("end", () => {
+                const asked = (JSON.parse(body) as { grant_types?: Array<string> }).grant_types;
+                if (asked?.includes("refresh_token")) {
+                  return json(res, { error: "invalid_client_metadata" }, 400);
+                }
+                registrations += 1;
+                json(res, { client_id: "t3-client", redirect_uris: [CALLBACK] }, 201);
+              });
+              return;
             }
             if (url.pathname === "/as/token") {
               let body = "";
@@ -178,6 +189,12 @@ it.live("signs a remote server in with a pasted callback and connects with its t
     expect(approval.searchParams.get("redirect_uri")).toBe(CALLBACK);
     expect(approval.searchParams.get("resource")).toBe(url);
     const state = approval.searchParams.get("state") ?? "";
+
+    // Completed after the server's address changed, it says so, and the sign-in stays open.
+    const moved = yield* Effect.flip(
+      auth.complete("notes", `${origin}/other`, `${CALLBACK}?code=approved&state=${state}`),
+    );
+    expect(moved.message).toContain("address changed");
 
     // An address from another sign-in is refused and leaves this one waiting.
     const forged = yield* Effect.flip(

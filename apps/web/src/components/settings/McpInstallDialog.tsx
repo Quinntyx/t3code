@@ -26,8 +26,14 @@ import {
 } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { RadioGroup, RadioGroupItem } from "../ui/radio-group";
-import { defaultToolName, missingSettings, newServerId } from "./CapabilitiesSettings.logic";
+import {
+  defaultToolName,
+  missingSettings,
+  newServerId,
+  optionProblemOn,
+} from "./CapabilitiesSettings.logic";
 import { McpConfigFields } from "./McpConfigFields";
+import { useMachineOf } from "./mcpServerUpdate";
 import { useSettingsScope } from "./SettingsScopeContext";
 
 interface DestinationRow {
@@ -52,40 +58,58 @@ const optionKey = (option: McpInstallOption) =>
   JSON.stringify([option.artifact, option.variant ?? null]);
 
 /**
- * Installs one directory listing on the chosen environments. Every option pins its content, so
- * each destination installs the same thing. The id is chosen once, so a retry finishes the same
- * registration instead of creating a second one. With `replacing`, it moves that server to the
- * chosen option instead, keeping its id, tool name and switch.
+ * Installs one directory listing on the chosen environments. Each destination installs the chosen
+ * option as it found it, judged for its own machine. The id is chosen once, so a retry finishes
+ * the same registration instead of creating a second one.
  */
 export function McpInstallDialog({
   item,
+  found,
   installedOn,
   linkedEnvironmentIds,
-  replacing,
   onClose,
 }: {
   readonly item: McpCatalogItem;
+  /** A linked listing as each environment found it; a public one is the same everywhere. */
+  readonly found?: ReadonlyMap<EnvironmentId, McpCatalogItem> | undefined;
   /** Whether an environment already has a server from this listing. */
   readonly installedOn: (environmentId: EnvironmentId) => boolean;
   /** Empty for a public listing, which every writable environment can install. */
   readonly linkedEnvironmentIds: ReadonlyArray<EnvironmentId>;
-  readonly replacing?: { readonly environmentId: EnvironmentId; readonly id: string } | undefined;
   readonly onClose: () => void;
 }) {
   const gt = useGT();
   const { scope, targets } = useSettingsScope();
+  const machine = useMachineOf();
   const install = useAtomCommand(serverEnvironment.installMcpServer, { reportFailure: false });
-  const update = useAtomCommand(serverEnvironment.updateMcpServer, { reportFailure: false });
-  const writable = targets.filter(
-    (target) =>
-      readEnvironmentScope(target.environmentId, AuthSettingsWriteScope) &&
-      (replacing === undefined || target.environmentId === replacing.environmentId),
+  const writable = targets.filter((target) =>
+    readEnvironmentScope(target.environmentId, AuthSettingsWriteScope),
   );
-  const hasListing = (environmentId: EnvironmentId) =>
-    replacing === undefined && installedOn(environmentId);
+  /** `option` as `environmentId` found it: its own listing's option running the same thing. */
+  const ownOption = (candidate: McpInstallOption, environmentId: EnvironmentId) =>
+    (found?.get(environmentId) ?? item).options.find(
+      (own) => own.key === candidate.key && own.artifact.kind === candidate.artifact.kind,
+    );
+  const problemAt = (candidate: McpInstallOption, environmentId: EnvironmentId) => {
+    const own = ownOption(candidate, environmentId);
+    return own === undefined
+      ? gt("Not offered here.")
+      : optionProblemOn(own, machine(environmentId));
+  };
+  const options = item.options.filter((candidate) => candidate.unsupported === undefined);
+  const [option, setOption] = useState<McpInstallOption | null>(
+    () =>
+      options.find((candidate) =>
+        writable.some((target) => problemAt(candidate, target.environmentId) === undefined),
+      ) ??
+      options[0] ??
+      null,
+  );
+  const blocked = (environmentId: EnvironmentId) =>
+    option === null ? undefined : problemAt(option, environmentId);
   const defaults = writable.filter(
     (target) =>
-      !hasListing(target.environmentId) &&
+      !installedOn(target.environmentId) &&
       (scope.kind === "environment" ||
         linkedEnvironmentIds.length === 0 ||
         linkedEnvironmentIds.includes(target.environmentId)),
@@ -93,8 +117,6 @@ export function McpInstallDialog({
   const [chosen, setChosen] = useState<ReadonlyArray<EnvironmentId>>(
     defaults.map((target) => target.environmentId),
   );
-  const options = item.options.filter((option) => option.unsupported === undefined);
-  const [option, setOption] = useState<McpInstallOption | null>(options[0] ?? null);
   const [toolName, setToolName] = useState(() => defaultToolName(item.name));
   const [values, setValues] = useState<Readonly<Record<string, McpConfigValue>>>({});
   const [id] = useState(() => newServerId(item.name));
@@ -106,7 +128,10 @@ export function McpInstallDialog({
   const locked = rows !== null;
   const fields = option?.fields ?? [];
   const missing = missingSettings(fields, values);
-  const destinations = writable.filter((target) => chosen.includes(target.environmentId));
+  const destinations = writable.filter(
+    (target) =>
+      chosen.includes(target.environmentId) && blocked(target.environmentId) === undefined,
+  );
   // Checked only where it is not installed yet: those that are hold this very prefix.
   const notInstalled = destinations.filter(
     (target) =>
@@ -114,16 +139,13 @@ export function McpInstallDialog({
         (row) => row.environmentId === target.environmentId && row.status === "installed",
       ),
   );
-  const toolNameProblem =
-    replacing !== undefined
-      ? null
-      : !isValidMcpToolName(toolName)
-        ? gt("Start with a lowercase letter and use only a-z, 0-9, _ and -.")
-        : notInstalled.some((target) =>
-              target.settings.registeredMcpServers.some((entry) => entry.toolName === toolName),
-            )
-          ? gt("Another registered server already uses that tool name.")
-          : null;
+  const toolNameProblem = !isValidMcpToolName(toolName)
+    ? gt("Start with a lowercase letter and use only a-z, 0-9, _ and -.")
+    : notInstalled.some((target) =>
+          target.settings.registeredMcpServers.some((entry) => entry.toolName === toolName),
+        )
+      ? gt("Another registered server already uses that tool name.")
+      : null;
 
   const run = async (destinationIds: ReadonlyArray<EnvironmentId>) => {
     if (option === null) return;
@@ -147,28 +169,24 @@ export function McpInstallDialog({
       // A pasted key often carries a stray space or newline; one typed with spaces keeps them inside.
       config[key] = secret.has(key) && typeof value === "string" ? value.trim() : value;
     }
-    const chosenOption = {
-      artifact: option.artifact,
-      ...(option.variant === undefined ? {} : { variant: option.variant }),
-    };
     const results = await Promise.all(
       destinationIds.map(async (environmentId): Promise<DestinationRow> => {
         const label = byId.get(environmentId) ?? environmentId;
-        const result =
-          replacing === undefined
-            ? await install({
-                environmentId,
-                input: {
-                  id,
-                  toolName,
-                  source: { kind: "listing", listing: item.listing, ...chosenOption },
-                  config,
-                },
-              })
-            : await update({
-                environmentId,
-                input: { id: replacing.id, ...chosenOption, config },
-              });
+        const own = ownOption(option, environmentId) ?? option;
+        const result = await install({
+          environmentId,
+          input: {
+            id,
+            toolName,
+            source: {
+              kind: "listing",
+              listing: item.listing,
+              artifact: own.artifact,
+              ...(own.variant === undefined ? {} : { variant: own.variant }),
+            },
+            config,
+          },
+        });
         if (result._tag === "Failure") {
           return {
             environmentId,
@@ -262,23 +280,21 @@ export function McpInstallDialog({
               </div>
             ) : null}
 
-            {replacing !== undefined ? null : (
-              <div className="grid gap-1.5">
-                <span className="text-sm font-medium">{gt("Tool name prefix")}</span>
-                <Input
-                  size="sm"
-                  spellCheck={false}
-                  aria-label={gt("Tool name prefix")}
-                  aria-invalid={toolNameProblem !== null}
-                  value={toolName}
-                  onChange={(event) => setToolName(event.currentTarget.value.trim())}
-                />
-                <p className="text-xs text-muted-foreground">
-                  {toolNameProblem ??
-                    gt("Agents call its tools as {pattern}.", { pattern: `${toolName}_<tool>` })}
-                </p>
-              </div>
-            )}
+            <div className="grid gap-1.5">
+              <span className="text-sm font-medium">{gt("Tool name prefix")}</span>
+              <Input
+                size="sm"
+                spellCheck={false}
+                aria-label={gt("Tool name prefix")}
+                aria-invalid={toolNameProblem !== null}
+                value={toolName}
+                onChange={(event) => setToolName(event.currentTarget.value.trim())}
+              />
+              <p className="text-xs text-muted-foreground">
+                {toolNameProblem ??
+                  gt("Agents call its tools as {pattern}.", { pattern: `${toolName}_<tool>` })}
+              </p>
+            </div>
 
             {option !== null && option.fields === undefined ? (
               <p className="text-sm text-muted-foreground">
@@ -311,15 +327,20 @@ export function McpInstallDialog({
               <div className="grid gap-2">
                 <span className="text-sm font-medium">{gt("Install on")}</span>
                 {writable.map((target) => {
-                  const installed = hasListing(target.environmentId);
+                  const installed = installedOn(target.environmentId);
+                  const problem = blocked(target.environmentId);
                   return (
                     <label
                       key={target.environmentId}
                       className="flex items-center gap-2 text-sm text-muted-foreground"
                     >
                       <Checkbox
-                        checked={!installed && chosen.includes(target.environmentId)}
-                        disabled={installed || locked}
+                        checked={
+                          !installed &&
+                          problem === undefined &&
+                          chosen.includes(target.environmentId)
+                        }
+                        disabled={installed || problem !== undefined || locked}
                         onCheckedChange={(checked) =>
                           setChosen((current) =>
                             checked
@@ -333,12 +354,17 @@ export function McpInstallDialog({
                         <span className="text-xs">
                           <T>already installed</T>
                         </span>
-                      ) : null}
+                      ) : problem === undefined ? null : (
+                        <span className="text-xs">{problem}</span>
+                      )}
                     </label>
                   );
                 })}
               </div>
-            ) : null}
+            ) : writable[0] === undefined ||
+              blocked(writable[0].environmentId) === undefined ? null : (
+              <p className="text-sm text-muted-foreground">{blocked(writable[0].environmentId)}</p>
+            )}
 
             {rows === null ? null : (
               <ul className="grid gap-1 text-sm">
@@ -386,7 +412,7 @@ export function McpInstallDialog({
             </Button>
           ) : (
             <Button
-              disabled={busy}
+              disabled={busy || toolNameProblem !== null}
               onClick={() => void run(failed.map((row) => row.environmentId))}
             >
               <T>Retry failed</T>

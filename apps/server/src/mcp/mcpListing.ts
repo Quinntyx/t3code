@@ -12,6 +12,7 @@ import {
   isNewerMcpVersion,
   mcpBundleKey,
   mcpDocumentOptions,
+  mcpOptionProblem,
   parseMcpRegistration,
 } from "@t3tools/shared/mcpRegistration";
 import type { SourceControlMcpRepository } from "@t3tools/source-control-core/server/driver";
@@ -75,45 +76,6 @@ export const registryItem = (
 export const asArray = (value: unknown): ReadonlyArray<unknown> =>
   Array.isArray(value) ? value : [];
 
-// Release assets name platforms the way their build tools do, not as Node reports them. Aliases
-// match whole words, so `win` is not found inside `darwin`.
-const PLATFORM_NAMES: Readonly<Record<string, ReadonlyArray<string>>> = {
-  darwin: ["darwin", "macos", "osx", "mac"],
-  win32: ["win32", "windows", "win"],
-  linux: ["linux"],
-};
-const ARCH_NAMES: Readonly<Record<string, ReadonlyArray<string>>> = {
-  x64: ["x64", "amd64", "x86_64"],
-  arm64: ["arm64", "aarch64"],
-  ia32: ["ia32", "x86(?!_64)", "i386", "i686"],
-  arm: ["arm", "armv7l?", "armhf"],
-};
-
-const tagsOf = (name: string, table: Readonly<Record<string, ReadonlyArray<string>>>) =>
-  Object.keys(table).filter((key) =>
-    (table[key] ?? []).some((alias) =>
-      new RegExp(`(^|[^a-z0-9])${alias}($|[^a-z0-9])`, "u").test(name.toLowerCase()),
-    ),
-  );
-
-/**
- * The bundle for this machine. One that names another platform or architecture never is; of the
- * rest, one naming this machine's beats one naming nothing. Undefined when none fits.
- */
-export const pickBundle = (names: ReadonlyArray<string>, platform: string, arch: string) =>
-  names
-    .flatMap((name) => {
-      const platforms = tagsOf(name, PLATFORM_NAMES);
-      const arches = tagsOf(name, ARCH_NAMES);
-      if (platforms.length > 0 && !platforms.includes(platform)) return [];
-      if (arches.length > 0 && !arches.includes(arch)) return [];
-      return [{ name, specificity: platforms.length + arches.length }];
-    })
-    .toSorted((left, right) => right.specificity - left.specificity)[0]?.name;
-
-export const noBundleMessage = (platform: string, arch: string) =>
-  `This server publishes no bundle for ${platform} ${arch}.`;
-
 /**
  * The version `artifact` installs, as a label: the registry's; a release's tag; a `server.json`'s
  * own `version`; or a repository's files at a commit, after their manifest's `version`, since
@@ -130,10 +92,10 @@ export const versionOf = (
     case "release":
       return provider === "bitbucket" ? undefined : artifact.tag;
     case "file":
+      return asString(asRecord(document)?.version)?.trim() || undefined;
     case "archive": {
       const version = asString(asRecord(document)?.version)?.trim();
       const commit = artifact.commit.slice(0, 7);
-      if (artifact.kind === "file") return version || commit;
       return version ? `${version} (${commit})` : commit;
     }
   }
@@ -173,46 +135,27 @@ export const isLater = (
 };
 
 /**
- * `options` as `platform` and `arch` can run them: a bundle whose files name none for this machine
- * is unsupported here, though another machine reading the same listing may run it.
- */
-export const optionsFor = (
-  options: ReadonlyArray<McpInstallOption>,
-  platform: string,
-  arch: string,
-): ReadonlyArray<McpInstallOption> =>
-  options.map((option) =>
-    option.unsupported !== undefined ||
-    option.files === undefined ||
-    pickBundle(option.files, platform, arch) !== undefined
-      ? option
-      : { ...option, unsupported: noBundleMessage(platform, arch) },
-  );
-
-/**
- * The update a listing's current `options`, judged for this machine, hold for what `metadata`
- * installed. The one later
- * option running the same thing continues it. When nothing offered runs that any more, later
- * options replace it, chosen again. An install that recorded no key is not followed.
+ * The update a listing's current `options` hold for what `metadata` installed, on a machine named
+ * as Node names it: later content of the kind installed that runs there. It continues the install
+ * when exactly one such option runs the same thing; otherwise it only reports the later version.
+ * An install that recorded no key is not followed.
  */
 export const updateOf = (
   metadata: RegisteredMcpServerMetadata | undefined,
   options: ReadonlyArray<McpInstallOption>,
+  platform: string,
+  arch: string,
 ): Pick<McpServerUpdate, "version" | "continues"> | undefined => {
-  const installed = metadata?.artifact;
-  if (metadata?.key === undefined || installed === undefined) return undefined;
-  const runnable = options.filter((option) => option.unsupported === undefined);
-  const same = runnable.filter((option) => option.key === metadata.key);
-  const later = (same.length > 0 ? same : runnable).filter(
+  if (metadata?.key === undefined) return undefined;
+  const later = options.filter(
     (option) =>
-      option.version !== undefined &&
-      (option.artifact.kind === installed.kind
-        ? isLater(option.artifact, option.version, metadata)
-        : same.length === 0),
+      mcpOptionProblem(option, platform, arch) === undefined &&
+      isLater(option.artifact, option.version, metadata),
   );
-  const target = later[0];
+  const continuing = later.filter((option) => option.key === metadata.key);
+  const target = continuing.length === 1 ? continuing[0] : later[0];
   if (target?.version === undefined) return undefined;
-  return same.length > 0 && later.length === 1
+  return continuing.length === 1
     ? { version: target.version, continues: target }
     : { version: target.version };
 };

@@ -77,6 +77,11 @@ const release = {
         url: "https://gitlab.com/group/release/-/releases/v1.0.0/downloads/notes.mcpb",
       },
       { name: "notes.zip", url: "https://example.com/notes.zip" },
+      // Titled for people; its address names the bundle.
+      {
+        name: "Download for macOS",
+        url: "https://gitlab.com/group/release/-/releases/v1.0.0/downloads/notes-macos.mcpb",
+      },
     ],
   },
 };
@@ -198,7 +203,7 @@ describe("GitLab MCP discovery", () => {
       });
       expect(result.repositories[2]?.release).toEqual({
         tag: "v1.0.0",
-        assetNames: ["notes.mcpb"],
+        assetNames: ["notes.mcpb", "notes-macos.mcpb"],
       });
       expect(result.unavailable).toEqual([]);
       expect(result.nextCursor).toBeNull();

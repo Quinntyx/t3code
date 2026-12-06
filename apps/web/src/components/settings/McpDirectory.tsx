@@ -19,9 +19,9 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { DiscoveryList } from "../ui/discovery-list";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
-import { installable, mergeCatalogItems } from "./CapabilitiesSettings.logic";
+import { installable, mergeCatalogItems, optionProblemOn } from "./CapabilitiesSettings.logic";
 import { McpInstallDialog } from "./McpInstallDialog";
-import { catalogPageAtom } from "./mcpServerUpdate";
+import { catalogPageAtom, useMachineOf } from "./mcpServerUpdate";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsSection } from "./settingsLayout";
 
@@ -150,7 +150,12 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
   // same thing on every environment that can read the repository.
   const items = new Map<
     string,
-    { item: McpCatalogItem; readonly environmentIds: EnvironmentId[] }
+    {
+      item: McpCatalogItem;
+      readonly environmentIds: EnvironmentId[];
+      /** What each environment found, which is what each installs. */
+      readonly found: Map<EnvironmentId, McpCatalogItem>;
+    }
   >();
   const unavailable: McpCatalogUnavailable[] = [];
   const nextCursors: Record<string, string> = {};
@@ -195,12 +200,17 @@ function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: s
         const key = JSON.stringify(item.listing);
         const existing = items.get(key);
         if (existing === undefined) {
-          items.set(key, { item, environmentIds: [environmentId] });
+          items.set(key, {
+            item,
+            environmentIds: [environmentId],
+            found: new Map([[environmentId, item]]),
+          });
           continue;
         }
         if (!existing.environmentIds.includes(environmentId)) {
           existing.environmentIds.push(environmentId);
         }
+        existing.found.set(environmentId, item);
         // The row shows a copy T3 can install whenever any environment found one.
         if (!installable(existing.item) && installable(item)) existing.item = item;
       }
@@ -256,7 +266,9 @@ export function McpDirectory() {
   const [installing, setInstalling] = useState<{
     readonly item: McpCatalogItem;
     readonly environmentIds: ReadonlyArray<EnvironmentId>;
+    readonly found?: ReadonlyMap<EnvironmentId, McpCatalogItem> | undefined;
   } | null>(null);
+  const machine = useMachineOf();
   const debounced = useDebouncedValue(query.trim(), SEARCH_DEBOUNCE_MS);
   const writable = targets.filter((target) =>
     readEnvironmentScope(target.environmentId, AuthSettingsWriteScope),
@@ -297,6 +309,7 @@ export function McpDirectory() {
     item: McpCatalogItem,
     installOn: ReadonlyArray<EnvironmentId>,
     linked: ReadonlyArray<EnvironmentId> = [],
+    found?: ReadonlyMap<EnvironmentId, McpCatalogItem>,
   ) => {
     // An environment this connection cannot change is browsed, not installed to.
     if (installOn.length === 0) return null;
@@ -315,7 +328,7 @@ export function McpDirectory() {
         <Button
           size="sm"
           variant="secondary"
-          onClick={() => setInstalling({ item, environmentIds: linked })}
+          onClick={() => setInstalling({ item, environmentIds: linked, found })}
         >
           <T>Install</T>
         </Button>
@@ -331,22 +344,34 @@ export function McpDirectory() {
     );
   };
 
-  /** A listing's row: its install action, or why it cannot be installed. */
+  /**
+   * A listing's row: its install action, or why it cannot be installed, judged for each
+   * environment it would go to, with what that environment found.
+   */
   const row = (
     item: McpCatalogItem,
     environmentIds: ReadonlyArray<EnvironmentId>,
     linkedEnvironmentIds?: ReadonlyArray<EnvironmentId>,
+    found?: ReadonlyMap<EnvironmentId, McpCatalogItem>,
   ) => {
-    const unsupported = installable(item)
+    const problems =
+      environmentIds.length === 0
+        ? item.options.map((option) => option.unsupported)
+        : environmentIds.flatMap((environmentId) =>
+            (found?.get(environmentId) ?? item).options.map((option) =>
+              optionProblemOn(option, machine(environmentId)),
+            ),
+          );
+    const unsupported = problems.includes(undefined)
       ? null
-      : (item.options.find((option) => option.unsupported)?.unsupported ?? null);
+      : (problems.find((problem) => problem !== undefined) ?? null);
     return (
       <CatalogRow
         key={JSON.stringify(item.listing)}
         item={item}
         action={
           unsupported === null ? (
-            listingAction(item, environmentIds, linkedEnvironmentIds)
+            listingAction(item, environmentIds, linkedEnvironmentIds, found)
           ) : (
             <p className="max-w-40 text-right text-xs text-muted-foreground">
               {gt("Can't install: {reason}", { reason: unsupported })}
@@ -431,8 +456,8 @@ export function McpDirectory() {
             )}
             {linked.items.length > 0 ? (
               <DiscoveryList>
-                {linked.items.map(({ item, environmentIds }) =>
-                  row(item, environmentIds, environmentIds),
+                {linked.items.map(({ item, environmentIds, found }) =>
+                  row(item, environmentIds, environmentIds, found),
                 )}
               </DiscoveryList>
             ) : linked.loading ? (
@@ -467,6 +492,7 @@ export function McpDirectory() {
           item={installing.item}
           installedOn={(environmentId) => hasListing(environmentId, installing.item)}
           linkedEnvironmentIds={installing.environmentIds}
+          found={installing.found}
           onClose={() => setInstalling(null)}
         />
       )}

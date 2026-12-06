@@ -20,6 +20,7 @@ import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUt
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import { readSourceControlHostSettings } from "@t3tools/source-control-core/shared/definition";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import { HttpClient, HttpClientRequest } from "effect/http";
 import * as Option from "effect/Option";
@@ -225,7 +226,8 @@ export const make = Effect.gen(function* () {
   const environment = yield* HostProcess.Environment;
   const home = yield* HostProcess.HomeDirectory;
 
-  const candidateHosts = Effect.gen(function* () {
+  // Each new search term lists anew, so the hosts, which ask `gh`, are read once per half minute.
+  const candidateHosts = yield* Effect.gen(function* () {
     const settings = yield* sourceControlHost.settings.get;
     const hostSettings = readSourceControlHostSettings(
       definition.settings,
@@ -255,7 +257,10 @@ export const make = Effect.gen(function* () {
       }
     }
     return [...hosts].filter((host) => hostSettings.hosts[host]?.enabled !== false);
-  }).pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+  }).pipe(
+    Effect.orElseSucceed((): ReadonlyArray<string> => []),
+    Effect.cachedWithTTL(Duration.seconds(30)),
+  );
 
   const graphql =
     (

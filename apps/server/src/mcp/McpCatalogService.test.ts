@@ -294,8 +294,9 @@ describe("McpCatalogService", () => {
       );
       expect(older.message).toContain("not newer");
 
-      // 2.0.0 moved the endpoint, so nothing continues the remote: the user picks again, and a key
-      // entered for the old address is not sent to the new one.
+      // 2.0.0 moved the endpoint, so nothing continues the remote: the later version is reported,
+      // and moving to it is removing the server and installing it again, never an update that
+      // would send the old address's key and sign-in to the new one.
       yield* catalog.install({
         id: "notes-remote",
         toolName: "notes_remote",
@@ -303,12 +304,12 @@ describe("McpCatalogService", () => {
         config: { "X-Api-Key": "key" },
       });
       const remoteUpdate = (yield* catalog.updates).find((entry) => entry.id === "notes-remote");
-      expect(remoteUpdate?.continues).toBeUndefined();
-      expect(remoteUpdate?.options.map((option) => option.variant?.kind)).toContain("remote");
-      expect(
-        yield* catalog.update({ id: "notes-remote", artifact: AT_2_0, variant: REMOTE }),
-      ).toEqual({ id: "notes-remote", enabled: true, missing: ["X-Api-Key"] });
-      expect((yield* saved("notes-remote"))?.config).toEqual({});
+      expect(remoteUpdate).toEqual({ id: "notes-remote", version: "2.0.0" });
+      const moved = yield* Effect.flip(
+        catalog.update({ id: "notes-remote", artifact: AT_2_0, variant: REMOTE }),
+      );
+      expect(moved.reason).toBe("unsupported");
+      expect((yield* saved("notes-remote"))?.config).toEqual({ "X-Api-Key": "key" });
 
       // An install that recorded no key, as earlier builds saved, is not followed.
       yield* settings.updateRegisteredMcpServers((current) =>
@@ -443,23 +444,21 @@ describe("McpCatalogService", () => {
           continues: { artifact: { kind: "archive", commit: "bbbb" } },
         });
 
-        // Search shows the same release to every environment; this one judges it for itself.
+        // A release shows the same to every environment that searches, with its files for each to
+        // judge, and the server installed from the files keeps following them.
         assetNames = ["tool-darwin-arm64.mcpb"];
         yield* TestClock.adjust("6 minutes");
-        const release = (option: { readonly kind: string; readonly label: string }) =>
-          option.label === "v1.1.0";
         const [searched] = (yield* catalog.search({ source: "linked", query: "" })).items;
-        expect(searched?.options.find(release)?.unsupported).toBeUndefined();
-        const [darwinOnly] = yield* catalog.updates;
-        expect(darwinOnly?.continues?.artifact).toEqual({ kind: "archive", commit: "bbbb" });
-        expect(darwinOnly?.options.find(release)?.unsupported).toContain("linux x64");
-
-        // A release that runs here is offered beside the files the server keeps following.
-        assetNames = ["tool-darwin-arm64.mcpb", "tool-linux-x64.mcpb"];
-        yield* TestClock.adjust("6 minutes");
-        const [both] = yield* catalog.updates;
-        expect(both?.continues?.artifact).toEqual({ kind: "archive", commit: "bbbb" });
-        expect(both?.options.find(release)?.unsupported).toBeUndefined();
+        expect(searched?.options.find((option) => option.label === "v1.1.0")).toMatchObject({
+          files: ["tool-darwin-arm64.mcpb"],
+        });
+        expect(searched?.options.find((option) => option.label === "v1.1.0")?.unsupported).toBe(
+          undefined,
+        );
+        expect((yield* catalog.updates)[0]?.continues?.artifact).toEqual({
+          kind: "archive",
+          commit: "bbbb",
+        });
       }).pipe(
         Effect.provide(
           layerCatalog([], {
@@ -607,7 +606,7 @@ describe("McpCatalogService", () => {
         expect(
           result.items[0]?.options.map((option) => [option.kind, option.artifact, option.version]),
         ).toEqual([
-          ["remote", { kind: "file", commit: "c0ffee" }, "c0ffee"],
+          ["remote", { kind: "file", commit: "c0ffee" }, undefined],
           ["bundle", { kind: "release", tag: "v1", assetNames: ["tool.mcpb"] }, "v1"],
           ["bundle", { kind: "archive", commit: "c0ffee" }, "c0ffee"],
         ]);

@@ -303,7 +303,12 @@ const make = Effect.gen(function* () {
             ? previous.client
             : await registerClient(info.authorizationServerUrl, {
                 ...(metadata === undefined ? {} : { metadata }),
-                clientMetadata: CLIENT_METADATA,
+                // A server that advertises no refresh grant may refuse a client asking for one.
+                clientMetadata:
+                  metadata?.grant_types_supported === undefined ||
+                  metadata.grant_types_supported.includes("refresh_token")
+                    ? CLIENT_METADATA
+                    : { ...CLIENT_METADATA, grant_types: ["authorization_code"] },
                 ...(scope === undefined ? {} : { scope }),
                 fetchFn: oauthFetch,
               });
@@ -359,10 +364,15 @@ const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     yield* locked(id)(
       Effect.gen(function* () {
-        const open = (pending.get(id) ?? []).filter(
-          (flow) => flow.resource === resource && flow.expiresAt >= now,
-        );
-        if (open.length === 0) return yield* signInError("This sign-in expired. Start it again.");
+        const live = (pending.get(id) ?? []).filter((flow) => flow.expiresAt >= now);
+        const open = live.filter((flow) => flow.resource === resource);
+        if (open.length === 0) {
+          return yield* signInError(
+            live.length > 0
+              ? "The server's address changed since this sign-in started. Start it again."
+              : "This sign-in expired. Start it again.",
+          );
+        }
         const answered = open.flatMap((flow) => {
           try {
             return [

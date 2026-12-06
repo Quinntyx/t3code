@@ -80,28 +80,25 @@ export const McpCatalogInstallInput = Schema.Struct({
 export type McpCatalogInstallInput = typeof McpCatalogInstallInput.Type;
 
 /**
- * Moves an installed server to another option of the listing it came from, keeping its id, tool
- * name and switch. Values carry over when the option continues the one it ran; otherwise only
- * numbers and switches do, and `config` gives the rest.
+ * Moves an installed server to a later version of what it runs, from the listing it came from,
+ * keeping its id, tool name, switch, sign-in and every value the new version still takes.
  */
 export const McpServerUpdateInput = Schema.Struct({
   id: TrimmedNonEmptyString,
   artifact: McpArtifact,
   variant: Schema.optionalKey(McpVariantRef),
-  config: Schema.optionalKey(Schema.Record(Schema.String, RegisteredMcpServerConfigValue)),
 });
 export type McpServerUpdateInput = typeof McpServerUpdateInput.Type;
 
 /**
  * A later version of the listing an installed server came from, found by the environment itself.
  * `continues` is the option that runs the same package or endpoint, when exactly one does; without
- * it, the user picks among `options` and enters the settings again.
+ * it the later version runs something else, which only removing and installing again switches to.
  */
 export const McpServerUpdate = Schema.Struct({
   id: TrimmedNonEmptyString,
   version: TrimmedNonEmptyString,
   continues: Schema.optionalKey(McpInstallOption),
-  options: Schema.Array(McpInstallOption),
 });
 export type McpServerUpdate = typeof McpServerUpdate.Type;
 

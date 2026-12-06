@@ -759,6 +759,61 @@ export const mcpBundleFileName = (address: string) => {
   return path.slice(path.lastIndexOf("/") + 1);
 };
 
+// Release assets name platforms the way their build tools do, not as Node reports them. Aliases
+// match whole words, so `win` is not found inside `darwin`.
+const PLATFORM_NAMES: Readonly<Record<string, ReadonlyArray<string>>> = {
+  darwin: ["darwin", "macos", "osx", "mac"],
+  win32: ["win32", "windows", "win"],
+  linux: ["linux"],
+};
+const ARCH_NAMES: Readonly<Record<string, ReadonlyArray<string>>> = {
+  x64: ["x64", "amd64", "x86_64"],
+  arm64: ["arm64", "aarch64"],
+  ia32: ["ia32", "x86(?!_64)", "i386", "i686"],
+  arm: ["arm", "armv7l?", "armhf"],
+};
+
+const tagsOf = (name: string, table: Readonly<Record<string, ReadonlyArray<string>>>) =>
+  Object.keys(table).filter((key) =>
+    (table[key] ?? []).some((alias) =>
+      new RegExp(`(^|[^a-z0-9])${alias}($|[^a-z0-9])`, "u").test(name.toLowerCase()),
+    ),
+  );
+
+/**
+ * The bundle for this machine. One that names another platform or architecture never is; of the
+ * rest, one naming this machine's beats one naming nothing. Undefined when none fits.
+ */
+export const pickMcpBundle = (names: ReadonlyArray<string>, platform: string, arch: string) => {
+  let picked: { readonly name: string; readonly specificity: number } | undefined;
+  for (const name of names) {
+    const platforms = tagsOf(name, PLATFORM_NAMES);
+    const arches = tagsOf(name, ARCH_NAMES);
+    if (platforms.length > 0 && !platforms.includes(platform)) continue;
+    if (arches.length > 0 && !arches.includes(arch)) continue;
+    const specificity = platforms.length + arches.length;
+    if (picked === undefined || specificity > picked.specificity) picked = { name, specificity };
+  }
+  return picked?.name;
+};
+
+export const noMcpBundleMessage = (platform: string, arch: string) =>
+  `This server publishes no bundle for ${platform} ${arch}.`;
+
+/**
+ * Why `option` does not run on a machine, named as Node names its platform and architecture: T3
+ * cannot run it at all, or it is a bundle none of whose files is for that machine.
+ */
+export const mcpOptionProblem = (
+  option: McpInstallOption,
+  platform: string,
+  arch: string,
+): string | undefined =>
+  option.unsupported ??
+  (option.files !== undefined && pickMcpBundle(option.files, platform, arch) === undefined
+    ? noMcpBundleMessage(platform, arch)
+    : undefined);
+
 /**
  * Every way a listing's document can be installed from `artifact`, with the settings each asks for,
  * judged as a directory listing. Bundles published one per platform are one option, since each

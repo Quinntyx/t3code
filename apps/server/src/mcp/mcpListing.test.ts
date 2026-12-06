@@ -5,7 +5,7 @@ import {
   type RegisteredMcpServerMetadata,
 } from "@t3tools/contracts";
 
-import { optionsFor, updateOf } from "./mcpListing.ts";
+import { updateOf } from "./mcpListing.ts";
 
 const listing = {
   kind: "repository",
@@ -60,6 +60,18 @@ describe("updateOf", () => {
       expected: { version: "1.1.0", continues: npm("b", "1.1.0") },
     },
     {
+      label: "a later version that runs another package, which is only reported",
+      metadata: fromFile,
+      options: [{ ...npm("b", "1.1.0"), key: "package npm @me/other" }],
+      expected: { version: "1.1.0" },
+    },
+    {
+      label: "an older release bundle where the server.json dropped its package",
+      metadata: installed({ kind: "file", commit: "a" }, "2.0.0", "package npm @me/tool"),
+      options: [release("v1.0.0", ["tool-linux-x64.mcpb"])],
+      expected: undefined,
+    },
+    {
       label: "an install that recorded no key",
       metadata: installed({ kind: "file", commit: "a" }, "1.0.0", undefined),
       options: [npm("b", "2.0.0")],
@@ -72,13 +84,13 @@ describe("updateOf", () => {
         "v1.0.0",
         "bundle release",
       ),
-      options: optionsFor([release("v1.1.0", ["tool-darwin-arm64.mcpb"])], "linux", "x64"),
+      options: [release("v1.1.0", ["tool-darwin-arm64.mcpb"])],
       expected: undefined,
     },
   ])(
     "finds no update, or the one that continues, for $label",
     ({ metadata, options, expected }) => {
-      expect(updateOf(metadata, options)).toEqual(expected);
+      expect(updateOf(metadata, options, "linux", "x64")).toEqual(expected);
     },
   );
 });

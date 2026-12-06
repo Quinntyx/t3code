@@ -25,6 +25,8 @@ import {
   type McpConfigField,
   mcpBundleFileName,
   mcpBundleKey,
+  noMcpBundleMessage,
+  pickMcpBundle,
   parseMcpRegistration,
   parseSource,
   type McpConfigValue,
@@ -53,9 +55,6 @@ import {
   asString,
   isLater,
   listingKey,
-  noBundleMessage,
-  optionsFor,
-  pickBundle,
   registryItem,
   repositoryItem,
   same,
@@ -173,7 +172,8 @@ const make = Effect.gen(function* () {
   const servers = yield* ExternalMcpServers.ExternalMcpServers;
   const drivers = yield* SourceControlDrivers.SourceControlDrivers;
   const host = { platform: yield* HostProcess.Platform, arch: yield* HostProcess.Architecture };
-  const noBundleForHere = () => failure("unsupported", noBundleMessage(host.platform, host.arch));
+  const noBundleForHere = () =>
+    failure("unsupported", noMcpBundleMessage(host.platform, host.arch));
 
   const discoveryFor = (provider: string) =>
     drivers.find((entry) => entry.driver.kind === provider)?.instance.mcpDiscovery;
@@ -326,7 +326,7 @@ const make = Effect.gen(function* () {
           ? [{ pkg, identifier, file: mcpBundleFileName(identifier) }]
           : [];
       });
-      const pickedFile = pickBundle(
+      const pickedFile = pickMcpBundle(
         offered.map((bundle) => bundle.file),
         host.platform,
         host.arch,
@@ -383,7 +383,7 @@ const make = Effect.gen(function* () {
       case "archive":
         return unpack(yield* download({ kind: "archive", commit: artifact.commit }));
       case "release": {
-        const assetName = pickBundle(artifact.assetNames, host.platform, host.arch);
+        const assetName = pickMcpBundle(artifact.assetNames, host.platform, host.arch);
         if (assetName === undefined) return yield* noBundleForHere();
         return unpack(yield* download({ kind: "release-asset", tag: artifact.tag, assetName }));
       }
@@ -676,15 +676,9 @@ const make = Effect.gen(function* () {
           if (listing === undefined) return [];
           const key = listingKey(listing);
           asked.set(key, listing);
-          const options = optionsFor(
-            (yield* Cache.get(currentRows, key))?.options ?? [],
-            host.platform,
-            host.arch,
-          );
-          const found = updateOf(entry.metadata, options);
-          return found === undefined
-            ? []
-            : [{ id: entry.id, ...found, options } satisfies McpServerUpdate];
+          const options = (yield* Cache.get(currentRows, key))?.options ?? [];
+          const found = updateOf(entry.metadata, options, host.platform, host.arch);
+          return found === undefined ? [] : [{ id: entry.id, ...found } satisfies McpServerUpdate];
         }).pipe(Effect.orElseSucceed((): ReadonlyArray<McpServerUpdate> => [])),
       { concurrency: 4 },
     );
@@ -703,13 +697,17 @@ const make = Effect.gen(function* () {
     if (selects(current.metadata, input.artifact, input.variant)) return resultOf(current);
     const origin: Origin = { listing, artifact: input.artifact, variant: input.variant };
     const resolved = yield* resolve(listing, input.artifact, input.variant);
-    const {
-      result: { result, continues },
-    } = yield* withPrepared(origin, resolved, (prepared) =>
+    const { result } = yield* withPrepared(origin, resolved, (prepared) =>
       Effect.gen(function* () {
-        const continues = prepared.key !== undefined && prepared.key === current.metadata?.key;
-        // Moving to the same package or endpoint is only ever forward; another one the user chose.
-        if (continues && !isLater(input.artifact, prepared.version, current.metadata)) {
+        // An update runs the same package or endpoint, only ever forward. Moving to another one is
+        // removing the server and installing it again, with its own settings and sign-in.
+        if (prepared.key === undefined || prepared.key !== current.metadata?.key) {
+          return yield* failure(
+            "unsupported",
+            "That version runs another package or endpoint. Remove the server and install it again to switch.",
+          );
+        }
+        if (!isLater(input.artifact, prepared.version, current.metadata)) {
           return yield* failure(
             "invalid-input",
             "That version is not newer than the installed one.",
@@ -729,24 +727,12 @@ const make = Effect.gen(function* () {
               : Effect.fail(failure("conflict", "The server changed while it updated. Try again."));
           }
           replaced = stored;
-          // The switch and values come from the stored entry, so one changed meanwhile is kept. A
-          // value goes on only to the same package or endpoint; another gets numbers and switches.
-          const carried = carriedConfig(
+          // The switch and values come from the stored entry, so one changed meanwhile is kept.
+          const config = carriedConfig(
             stored.config,
             plain.find((entry) => entry.id === input.id)?.config ?? {},
             prepared.fields,
           );
-          // Values entered for this update always apply, over whatever was carried.
-          const config = {
-            ...(continues
-              ? carried
-              : Object.fromEntries(
-                  Object.entries(carried).filter(
-                    ([, value]) => typeof value === "number" || typeof value === "boolean",
-                  ),
-                )),
-            ...fitted(prepared.fields, input.config),
-          };
           return Effect.succeed(
             entries.map((entry) =>
               entry.id === input.id
@@ -769,12 +755,9 @@ const make = Effect.gen(function* () {
           yield* servers.restart(input.id);
           yield* releaseUnnamed(previousBundle, saved);
         }
-        return { result: { result: resultOf(kept), continues }, saved };
+        return { result: resultOf(kept), saved };
       }),
     );
-    // A sign-in belongs to the endpoint it was made for; another one starts signed out. Outside
-    // the write lock, since signing out waits for any renewal in flight.
-    if (!continues) yield* servers.signOut(input.id).pipe(Effect.ignore);
     return result;
   });
 

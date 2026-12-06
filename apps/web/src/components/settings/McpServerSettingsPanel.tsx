@@ -22,7 +22,6 @@ import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
 import { McpConfigFields } from "./McpConfigFields";
 import { McpServerSignInDialog } from "./McpServerSignInDialog";
-import { McpInstallDialog } from "./McpInstallDialog";
 import { useMcpServerUpdate, useMcpServerUpdates } from "./mcpServerUpdate";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
@@ -103,8 +102,6 @@ function ServerDetail({
   const canUpdate = useAtomValue(serverEnvironment.updateMcpServer.permissionAtom(environmentId));
   const available = useMcpServerUpdates(environmentId).get(entry.id);
   const updater = useMcpServerUpdate();
-  // A version that runs another package or endpoint is chosen and set up again in the dialog.
-  const [choosing, setChoosing] = useState(false);
   // The approval page, once the server hands one out.
   const [authorizationUrl, setAuthorizationUrl] = useState<string | null>(null);
   const runtime = AsyncResult.getOrElse(states, () => ({ servers: [] })).servers.find(
@@ -171,19 +168,23 @@ function ServerDetail({
             serverScoped
             settingKeys={["registeredMcpServers"]}
             title={gt("Version")}
-            description={entry.metadata.version}
+            description={
+              available !== undefined && available.continues === undefined
+                ? gt(
+                    "{installed}. Version {version} runs another package or endpoint: remove this server and install it again to switch.",
+                    { installed: entry.metadata.version, version: available.version },
+                  )
+                : entry.metadata.version
+            }
             control={
-              available === undefined ? null : (
+              available?.continues === undefined ? null : (
                 <Button
                   size="sm"
                   variant="secondary"
                   disabled={!canUpdate || updater.busy}
                   onClick={() => {
                     const continues = available.continues;
-                    if (continues === undefined) {
-                      setChoosing(true);
-                      return;
-                    }
+                    if (continues === undefined) return;
                     void updater.run([
                       {
                         environmentId,
@@ -265,21 +266,6 @@ function ServerDetail({
             onChange={(key, value) => onSave({ config: { [key]: value ?? null } })}
           />
         </SettingsSection>
-      )}
-
-      {!choosing || available === undefined || entry.metadata?.listing === undefined ? null : (
-        <McpInstallDialog
-          item={{
-            listing: entry.metadata.listing,
-            name: entry.name,
-            displayName: entry.name,
-            options: available.options,
-          }}
-          installedOn={() => false}
-          linkedEnvironmentIds={[]}
-          replacing={{ environmentId, id: entry.id }}
-          onClose={() => setChoosing(false)}
-        />
       )}
 
       {authorizationUrl === null ? null : (
