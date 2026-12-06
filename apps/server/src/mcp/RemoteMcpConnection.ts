@@ -12,6 +12,7 @@ import {
   credentialedFetch,
   RefusedRequest,
 } from "@t3tools/source-control-core/server/credentialedFetch";
+import { looksLikeMcpCredential } from "@t3tools/shared/mcpRegistration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import { McpSchema } from "effect/ai";
@@ -25,7 +26,7 @@ export class RemoteMcpError extends Schema.TaggedError<RemoteMcpError>()("Remote
 
 const decodeCallToolResult = Schema.decodeUnknownSync(McpSchema.CallToolResult);
 
-/** The server refused the key the user set as its Authorization header, which no sign-in replaces. */
+/** The server refused a key the user set as one of its headers, which no sign-in replaces. */
 class KeyRefused extends Schema.TaggedError<KeyRefused>()("KeyRefused", {}) {}
 const isKeyRefused = Schema.is(KeyRefused);
 
@@ -42,7 +43,7 @@ const remoteError = (cause: unknown, errorText: "own" | "fixed" = "fixed") => {
     message: unauthorized
       ? "The server needs you to sign in."
       : isKeyRefused(cause)
-        ? "The server refused the key in this server's Authorization setting."
+        ? "The server refused the key set for it. Check its settings."
         : cause instanceof StreamableHTTPError && cause.code !== undefined && cause.code > 0
           ? `The server answered HTTP ${cause.code}.`
           : cause instanceof McpError
@@ -115,7 +116,7 @@ export const connectRemote = Effect.fn("RemoteMcpConnection.connect")(function* 
   // Renewal and refusals are handled here, beneath the SDK, so every request it makes is covered,
   // the background notification stream included. Requests refused together share one renewal.
   let refreshing: Promise<void> | undefined;
-  const keyed = Object.keys(input.headers).some((name) => name.toLowerCase() === "authorization");
+  const keyed = Object.keys(input.headers).some(looksLikeMcpCredential);
   const fetch: typeof bound = async (url, init) => {
     const sent = signIn.accessToken();
     let response = await bound(url, init);

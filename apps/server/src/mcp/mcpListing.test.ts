@@ -22,6 +22,7 @@ const installed = (
   listing,
   artifact,
   version,
+  variant: { kind: "package", index: 0 },
   ...(key === undefined ? {} : { key }),
 });
 
@@ -70,6 +71,15 @@ describe("updateOf", () => {
       metadata: installed({ kind: "file", commit: "a" }, "2.0.0", "package npm @me/tool"),
       options: [release("v1.0.0", ["tool-linux-x64.mcpb"])],
       expected: undefined,
+    },
+    {
+      label: "two later options running the same package, of which the installed entry continues",
+      metadata: fromFile,
+      options: [
+        { ...npm("b", "1.1.0"), variant: { kind: "package", index: 1 } as const },
+        npm("b", "1.1.0"),
+      ],
+      expected: { version: "1.1.0", continues: npm("b", "1.1.0") },
     },
     {
       label: "an install that recorded no key",

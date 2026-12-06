@@ -123,6 +123,7 @@ describe("parseMcpRegistration", () => {
           type: "string",
           required: true,
           secret: true,
+          masked: true,
         },
         {
           key: "TEAM_NOTES_REGION",
@@ -130,6 +131,7 @@ describe("parseMcpRegistration", () => {
           type: "choice",
           required: false,
           secret: false,
+          masked: false,
           default: "us",
           choices: ["us", "eu"],
         },
@@ -140,6 +142,7 @@ describe("parseMcpRegistration", () => {
           type: "path",
           required: false,
           secret: false,
+          masked: false,
         },
       ],
     },
@@ -154,14 +157,23 @@ describe("parseMcpRegistration", () => {
           type: "string",
           required: true,
           secret: true,
+          masked: true,
         },
-        { key: "workspace", label: "Workspace", type: "string", required: true, secret: false },
+        {
+          key: "workspace",
+          label: "Workspace",
+          type: "string",
+          required: true,
+          secret: false,
+          masked: false,
+        },
         {
           key: "port",
           label: "Port",
           type: "number",
           required: false,
           secret: false,
+          masked: false,
           default: 8080,
         },
         {
@@ -170,6 +182,7 @@ describe("parseMcpRegistration", () => {
           type: "boolean",
           required: false,
           secret: false,
+          masked: false,
           default: true,
         },
         {
@@ -178,6 +191,7 @@ describe("parseMcpRegistration", () => {
           type: "string",
           required: false,
           secret: false,
+          masked: false,
           multiple: true,
         },
       ],
@@ -202,9 +216,17 @@ describe("parseMcpRegistration", () => {
           type: "string",
           required: false,
           secret: false,
+          masked: false,
         },
-        { key: "argument_1", label: "Argument 1", type: "string", required: false, secret: false },
-        { key: "key", label: "Key", type: "string", required: false, secret: true },
+        {
+          key: "argument_1",
+          label: "Argument 1",
+          type: "string",
+          required: false,
+          secret: false,
+          masked: false,
+        },
+        { key: "key", label: "Key", type: "string", required: false, secret: true, masked: true },
       ],
     },
     {
@@ -218,14 +240,23 @@ describe("parseMcpRegistration", () => {
           type: "path",
           required: true,
           secret: false,
+          masked: false,
         },
-        { key: "token", label: "API token", type: "string", required: true, secret: true },
+        {
+          key: "token",
+          label: "API token",
+          type: "string",
+          required: true,
+          secret: true,
+          masked: true,
+        },
         {
           key: "retries",
           label: "Retries",
           type: "number",
           required: false,
           secret: false,
+          masked: false,
           default: 3,
           min: 0,
           max: 10,
@@ -236,6 +267,7 @@ describe("parseMcpRegistration", () => {
           type: "boolean",
           required: false,
           secret: false,
+          masked: false,
         },
         {
           key: "dirs",
@@ -243,6 +275,7 @@ describe("parseMcpRegistration", () => {
           type: "path",
           required: false,
           secret: false,
+          masked: false,
           default: ["${HOME}/Desktop"],
           multiple: true,
         },
@@ -547,6 +580,30 @@ describe("resolveMcpConnection", () => {
     });
   });
 
+  it("expands a default whose name only reads as a credential, as main did", () => {
+    const manifest = {
+      ...mcpbManifest,
+      user_config: {
+        token_cache: { type: "string", title: "Token cache", default: "${HOME}/cache" },
+      },
+      server: {
+        mcp_config: { command: "node", args: ["--cache", "${user_config.token_cache}"] },
+      },
+    };
+    const parsed = parseMcpRegistration(manifest);
+    // Entered as a secret, since its name reads as one, but launched as declared.
+    expect(parsed.ok && parsed.registration.fields[0]).toMatchObject({
+      secret: false,
+      masked: true,
+    });
+    expect(
+      resolveMcpConnection(
+        { source: { kind: "mcpb", manifest, bundleDir: "/b" }, config: {} },
+        { home: "/home/me", platform: "linux" },
+      ),
+    ).toMatchObject({ ok: true, connection: { launch: { args: ["--cache", "/home/me/cache"] } } });
+  });
+
   it("fills the path separator a bundle names its files with", () => {
     const manifest = {
       ...mcpbManifest,
@@ -761,15 +818,32 @@ describe("mcpDocumentOptions", () => {
     expect(keys(image("localhost:5000/acme/notes@sha256:ab12"))).toEqual(
       keys(image("localhost:5000/acme/notes")),
     );
-    // Two endpoints on one host share a label, never a key, and the key shows neither path.
+    // A tag that names a flavour stays in the key, so flavours are never one another's update.
+    expect(keys(image("ghcr.io/acme/notes:1.2.0-readonly"))).toEqual(
+      keys(image("ghcr.io/acme/notes:1.3.0-readonly")),
+    );
+    expect(
+      new Set(
+        ["1.2.0", "1.2.0-readonly", "edge", "stable"].map(
+          (tag) => keys(image(`ghcr.io/acme/notes:${tag}`))[0],
+        ),
+      ).size,
+    ).toBe(4);
+    // Two endpoints on one host share a label, never a key, and the key shows neither path; one
+    // that takes a key is another way to run than the same address without one.
     const team = keys({
       name: "io.acme/notes",
       remotes: [
         { type: "streamable-http", url: "https://mcp.acme.dev/team/mcp" },
         { type: "streamable-http", url: "https://mcp.acme.dev/personal/mcp" },
+        {
+          type: "streamable-http",
+          url: "https://mcp.acme.dev/team/mcp",
+          headers: [{ name: "Authorization", isSecret: true }],
+        },
       ],
     });
-    expect(new Set(team).size).toBe(2);
+    expect(new Set(team).size).toBe(3);
     expect(team.join(" ")).not.toContain("team");
   });
 

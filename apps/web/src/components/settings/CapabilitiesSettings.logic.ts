@@ -128,6 +128,13 @@ export const readCustomServer = (text: string): CustomServerRead => {
 export const installable = (item: McpCatalogItem) =>
   item.options.some((option) => option.unsupported === undefined);
 
+/**
+ * An option exactly: the content it pins and the entry it runs. Two options can run the same
+ * package or endpoint, as an image's flavours or a keyed and an open remote do, and still differ.
+ */
+export const optionId = (option: McpInstallOption) =>
+  JSON.stringify([option.artifact, option.variant ?? null]);
+
 /** An environment's machine as Node names it, as the server judges bundles; unknown when unreported. */
 export const machineOf = (platform: ExecutionEnvironmentPlatform | undefined) =>
   platform === undefined || platform.os === "unknown"

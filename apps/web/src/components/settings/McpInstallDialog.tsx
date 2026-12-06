@@ -30,6 +30,7 @@ import {
   defaultToolName,
   missingSettings,
   newServerId,
+  optionId,
   optionProblemOn,
 } from "./CapabilitiesSettings.logic";
 import { McpConfigFields } from "./McpConfigFields";
@@ -52,10 +53,6 @@ const optionLabel = (option: McpInstallOption, gt: ReturnType<typeof useGT>) =>
       : option.kind === "bundle"
         ? gt("Install its bundle for each machine's platform")
         : gt("Run on this machine ({label})", { label: option.label });
-
-/** An option's identity in the form: its pinned content and the entry it runs. */
-const optionKey = (option: McpInstallOption) =>
-  JSON.stringify([option.artifact, option.variant ?? null]);
 
 /**
  * Installs one directory listing on the chosen environments. Each destination installs the chosen
@@ -85,15 +82,15 @@ export function McpInstallDialog({
   const writable = targets.filter((target) =>
     readEnvironmentScope(target.environmentId, AuthSettingsWriteScope),
   );
-  /** `option` as `environmentId` found it: its own listing's option running the same thing. */
+  /** `candidate` exactly, if `environmentId` found it too; one that read another revision did not. */
   const ownOption = (candidate: McpInstallOption, environmentId: EnvironmentId) =>
     (found?.get(environmentId) ?? item).options.find(
-      (own) => own.key === candidate.key && own.artifact.kind === candidate.artifact.kind,
+      (own) => optionId(own) === optionId(candidate),
     );
   const problemAt = (candidate: McpInstallOption, environmentId: EnvironmentId) => {
     const own = ownOption(candidate, environmentId);
     return own === undefined
-      ? gt("Not offered here.")
+      ? gt("Found another version here.")
       : optionProblemOn(own, machine(environmentId));
   };
   const options = item.options.filter((candidate) => candidate.unsupported === undefined);
@@ -172,7 +169,6 @@ export function McpInstallDialog({
     const results = await Promise.all(
       destinationIds.map(async (environmentId): Promise<DestinationRow> => {
         const label = byId.get(environmentId) ?? environmentId;
-        const own = ownOption(option, environmentId) ?? option;
         const result = await install({
           environmentId,
           input: {
@@ -181,8 +177,8 @@ export function McpInstallDialog({
             source: {
               kind: "listing",
               listing: item.listing,
-              artifact: own.artifact,
-              ...(own.variant === undefined ? {} : { variant: own.variant }),
+              artifact: option.artifact,
+              ...(option.variant === undefined ? {} : { variant: option.variant }),
             },
             config,
           },
@@ -263,16 +259,16 @@ export function McpInstallDialog({
                 <span className="text-sm font-medium">{gt("How it runs")}</span>
                 <RadioGroup
                   disabled={locked}
-                  value={option === null ? "" : optionKey(option)}
+                  value={option === null ? "" : optionId(option)}
                   onValueChange={(next) => {
-                    const picked = options.find((candidate) => optionKey(candidate) === next);
+                    const picked = options.find((candidate) => optionId(candidate) === next);
                     setOption(picked ?? null);
                     setValues({});
                   }}
                 >
                   {options.map((candidate) => (
-                    <label key={optionKey(candidate)} className="flex items-start gap-2 text-sm">
-                      <RadioGroupItem value={optionKey(candidate)} className="mt-0.5" />
+                    <label key={optionId(candidate)} className="flex items-start gap-2 text-sm">
+                      <RadioGroupItem value={optionId(candidate)} className="mt-0.5" />
                       <span>{optionLabel(candidate, gt)}</span>
                     </label>
                   ))}

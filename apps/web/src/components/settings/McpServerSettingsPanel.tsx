@@ -171,7 +171,7 @@ function ServerDetail({
             description={
               available !== undefined && available.continues === undefined
                 ? gt(
-                    "{installed}. Version {version} runs another package or endpoint: remove this server and install it again to switch.",
+                    "{installed}. Version {version} cannot replace it in place: remove this server and install it again to move to it.",
                     { installed: entry.metadata.version, version: available.version },
                   )
                 : entry.metadata.version

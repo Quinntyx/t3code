@@ -86,6 +86,20 @@ const bundled = {
   ),
 };
 
+/** A remote whose address is a template, and whose next version moves the default tenant. */
+const tenant = (version: string, team: string) => ({
+  name: "io.acme/tenant",
+  version,
+  remotes: [
+    {
+      type: "streamable-http",
+      url: "https://mcp.acme.dev/{tenant}/mcp",
+      variables: { tenant: { default: team } },
+      headers: [{ name: "X-Api-Key", isSecret: true, isRequired: true }],
+    },
+  ],
+});
+
 const requested: Array<string> = [];
 
 const layerHttp = Layer.succeed(
@@ -100,9 +114,13 @@ const layerHttp = Layer.succeed(
         ? {
             server: request.url.includes("native")
               ? bundled
-              : request.url.endsWith("/2.0.0") || request.url.endsWith("/latest")
-                ? notesNext
-                : notes,
+              : request.url.includes("tenant")
+                ? request.url.endsWith("/1.0.0")
+                  ? tenant("1.0.0", "team-a")
+                  : tenant("1.1.0", "team-b")
+                : request.url.endsWith("/2.0.0") || request.url.endsWith("/latest")
+                  ? notesNext
+                  : notes,
           }
         : { servers: [{ server: notes }], metadata: { nextCursor: "page-2" } };
       return HttpClientResponse.fromWeb(request, new Response(JSON.stringify(body)));
@@ -310,6 +328,35 @@ describe("McpCatalogService", () => {
       );
       expect(moved.reason).toBe("unsupported");
       expect((yield* saved("notes-remote"))?.config).toEqual({ "X-Api-Key": "key" });
+
+      // The same template, resolved with the new default, is another address: the key it was
+      // given for team-a does not move to team-b.
+      const tenantListing = {
+        kind: "registry",
+        registry: "official",
+        name: "io.acme/tenant",
+      } as const;
+      yield* catalog.install({
+        id: "tenant-a",
+        toolName: "tenant",
+        source: {
+          kind: "listing",
+          listing: tenantListing,
+          artifact: { kind: "registry", version: "1.0.0" },
+          variant: REMOTE,
+        },
+        config: { "X-Api-Key": "key-a" },
+      });
+      const tenantUpdate = (yield* catalog.updates).find((entry) => entry.id === "tenant-a");
+      expect(tenantUpdate?.continues).toBeDefined();
+      const tenantMoved = yield* Effect.flip(
+        catalog.update({
+          id: "tenant-a",
+          artifact: { kind: "registry", version: "1.1.0" },
+          variant: REMOTE,
+        }),
+      );
+      expect(tenantMoved.message).toContain("another address");
 
       // An install that recorded no key, as earlier builds saved, is not followed.
       yield* settings.updateRegisteredMcpServers((current) =>

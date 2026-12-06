@@ -23,7 +23,13 @@ export interface McpConfigField {
   readonly description?: string | undefined;
   readonly type: McpConfigValueType;
   readonly required: boolean;
+  /** Declared secret, so launched exactly as typed, as `main` launched it. */
   readonly secret: boolean;
+  /**
+   * Entered and shown as a secret: declared so, or single text whose name reads as a credential,
+   * as many listings send a key without declaring it. It never changes how a value launches.
+   */
+  readonly masked: boolean;
   readonly default?: McpConfigValue | undefined;
   readonly choices?: ReadonlyArray<string> | undefined;
   /** An MCPB list field, such as several allowed directories. */
@@ -131,14 +137,18 @@ const substitute = (
 // Whole words only: `MAX_TOKENS` is a count, not a token.
 const CREDENTIAL_NAME =
   /^(proxy-)?authorization$|(^|[^a-z])(token|secret|password|passwd|credentials?|api[-_]?key|access[-_]?key|private[-_]?key)($|[^a-z])/iu;
-const looksLikeCredential = (name: string | undefined) =>
+export const looksLikeMcpCredential = (name: string | undefined) =>
   name !== undefined && CREDENTIAL_NAME.test(name);
 
-/** One server.json input: an environment variable, a header, an argument, or a template variable. */
+/**
+ * One server.json input: an environment variable, a header, an argument, or a template variable.
+ * `credential` says it is built into a value whose name reads as a credential.
+ */
 const readInputField = (
   key: string,
   input: Readonly<Record<string, unknown>> | undefined,
   label: string,
+  credential = false,
 ): McpConfigField => {
   const format = asString(input?.format);
   const choices = asStrings(input?.choices);
@@ -153,10 +163,11 @@ const readInputField = (
           : format === "filepath"
             ? "path"
             : "string";
-  // A credential's name masks free text only: a declared switch named USE_TOKEN stays a switch,
-  // so it launches as it always did.
-  const secret =
-    asBoolean(input?.isSecret) === true || (type === "string" && looksLikeCredential(key));
+  const secret = asBoolean(input?.isSecret) === true;
+  const repeated = asBoolean(input?.isRepeated) === true;
+  // A credential's name masks single free text only: a switch named USE_TOKEN stays a switch.
+  const masked =
+    secret || (type === "string" && !repeated && (credential || looksLikeMcpCredential(key)));
   // server.json writes every default as text; the form edits numbers and booleans as such.
   const text = asString(input?.default);
   const defaultValue =
@@ -177,9 +188,10 @@ const readInputField = (
     type,
     required: asBoolean(input?.isRequired) ?? false,
     secret,
+    masked,
     ...(defaultValue === undefined ? {} : { default: defaultValue }),
     ...(choices.length === 0 ? {} : { choices }),
-    ...(asBoolean(input?.isRepeated) === true ? { multiple: true } : {}),
+    ...(repeated ? { multiple: true } : {}),
   };
 };
 
@@ -199,12 +211,12 @@ const valueFields = (value: ServerJsonValue, label: string): ReadonlyArray<McpCo
         // A template's own secret and required flags cover the variables it is built from.
         const either = (flag: string) =>
           asBoolean(variable?.[flag]) === true || asBoolean(value.input[flag]) === true;
-        // A credential's name, such as `Authorization`, covers the variables it is built from too.
-        const secret = either("isSecret") || looksLikeCredential(value.key);
+        // A credential's name, such as `Authorization`, masks the variables it is built from too.
         return readInputField(
           key,
-          { ...variable, isSecret: secret, isRequired: either("isRequired") },
+          { ...variable, isSecret: either("isSecret"), isRequired: either("isRequired") },
           labelOf(key),
+          looksLikeMcpCredential(value.key),
         );
       });
 
@@ -294,6 +306,7 @@ const dedupeFields = (fields: ReadonlyArray<McpConfigField>): ReadonlyArray<McpC
     byKey.set(field.key, {
       ...seen,
       secret: seen.secret || field.secret,
+      masked: seen.masked || field.masked,
       required: seen.required || field.required,
     });
   }
@@ -500,19 +513,39 @@ const fingerprint = (text: string) => {
 };
 
 /**
- * What a package runs whatever its version: its registry and identifier, an image without its
- * tag or digest. All bundles share one key, since each machine picks its own file.
+ * An image as it runs whatever its version: without a digest or a version tag, but with a tag
+ * that names a flavour, so `:edge` and `:stable`, or `:1.2-readonly` and `:1.2`, stay apart.
+ */
+const imageKey = (identifier: string) => {
+  const match = /^(.*?)(?::([^/:]+))?$/u.exec(identifier.replace(/@sha256:[0-9a-f]+$/iu, ""));
+  const image = match?.[1] ?? identifier;
+  const tag = match?.[2];
+  if (tag === undefined) return image;
+  const flavour = /^v?\d+(?:\.\d+)*(?:-(.*))?$/u.exec(tag);
+  if (flavour === null) return `${image}:${tag}`;
+  const named = flavour[1]?.replace(/[.\d-]+$/u, "");
+  return named ? `${image}:${named}` : image;
+};
+
+/**
+ * What a package runs whatever its version: its registry and identifier, an image as `imageKey`
+ * reads it. All bundles share one key, since each machine picks its own file.
  */
 const packageKey = (raw: unknown) => {
   const entry = asRecord(raw);
   const registryType = asString(entry?.registryType) ?? "";
   if (registryType === "mcpb") return "bundle";
   const identifier = asString(entry?.identifier)?.trim() ?? "";
-  const unversioned =
-    registryType === "oci"
-      ? identifier.replace(/@sha256:[0-9a-f]+$/iu, "").replace(/:[^/:]+$/u, "")
-      : identifier;
-  return `package ${registryType} ${unversioned}`;
+  return `package ${registryType} ${registryType === "oci" ? imageKey(identifier) : identifier}`;
+};
+
+/** An endpoint as it runs: its address and the headers it takes, so a keyed one stands apart. */
+const remoteKey = (raw: unknown) => {
+  const entry = asRecord(raw);
+  const headers = asArray(entry?.headers)
+    .flatMap((header) => asString(asRecord(header)?.name)?.toLowerCase() ?? [])
+    .sort();
+  return `remote ${fingerprint(`${asString(entry?.url)?.trim() ?? ""}\n${headers.join(",")}`)}`;
 };
 
 /**
@@ -538,7 +571,7 @@ export function listMcpVariants(document: unknown, judged = false): ReadonlyArra
   });
   const remotes = asArray(record.remotes).map((raw, index): McpVariant => {
     const parsed = readServerJsonRemote(raw);
-    const key = `remote ${fingerprint(asString(asRecord(raw)?.url)?.trim() ?? "")}`;
+    const key = remoteKey(raw);
     return parsed.ok
       ? { kind: "remote", index, label: parsed.value.origin, key }
       : { kind: "remote", index, label: "remote", key, unsupported: parsed.message };
@@ -627,10 +660,11 @@ const readMcpbFields = (raw: unknown): ReadonlyArray<McpConfigField> =>
       ...(defaultValue === undefined ? {} : { default: defaultValue }),
     };
     // A secret is stored as one string, so a sensitive field is always a single string field.
-    const text = declared === undefined || declared === "string";
-    if (asBoolean(config.sensitive) === true || (text && looksLikeCredential(key))) {
-      return [{ ...common, type: "string", secret: true }];
+    if (asBoolean(config.sensitive) === true) {
+      return [{ ...common, type: "string", secret: true, masked: true }];
     }
+    const text = declared === undefined || declared === "string";
+    const multiple = asBoolean(config.multiple) === true;
     const min = asNumber(config.min);
     const max = asNumber(config.max);
     return [
@@ -645,7 +679,8 @@ const readMcpbFields = (raw: unknown): ReadonlyArray<McpConfigField> =>
                 ? "path"
                 : "string",
         secret: false,
-        ...(asBoolean(config.multiple) === true ? { multiple: true } : {}),
+        masked: text && !multiple && looksLikeMcpCredential(key),
+        ...(multiple ? { multiple: true } : {}),
         ...(min === undefined ? {} : { min }),
         ...(max === undefined ? {} : { max }),
       },
@@ -709,7 +744,7 @@ export const parseSource = (source: ConnectionEntry["source"]): McpRegistrationR
 const VISIBLE_TYPES: ReadonlySet<McpConfigValueType> = new Set(["number", "boolean", "choice"]);
 // A list is checked item by item only against choices, so only a list of choices is shown.
 const isVisible = (field: McpConfigField) =>
-  !field.secret &&
+  !field.masked &&
   VISIBLE_TYPES.has(field.type) &&
   (field.multiple !== true || field.type === "choice");
 
@@ -720,7 +755,7 @@ const mcpFieldView = (field: McpConfigField): McpConfigFieldView => ({
   ...(field.description === undefined ? {} : { description: field.description }),
   type: field.type,
   required: field.required,
-  secret: field.secret,
+  secret: field.masked,
   ...(field.default !== undefined && isVisible(field) && mcpConfigValueFits(field.default, field)
     ? { default: field.default }
     : {}),
@@ -931,7 +966,7 @@ export function remoteMcpDocument(url: string, name: string) {
 /** Whether `value` is one the field accepts, by type, choices and bounds. */
 export const mcpConfigValueFits = (value: unknown, field: McpConfigField): boolean => {
   // The form enters every secret as text and the secret store keeps only strings.
-  if (field.secret) return typeof value === "string";
+  if (field.masked) return typeof value === "string";
   if (field.multiple === true) {
     return (
       Array.isArray(value) &&

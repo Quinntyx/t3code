@@ -223,8 +223,11 @@ export function CapabilitiesSettingsPanel() {
         // Checked against every environment it is added to, so no prefix or id repeats on any of them.
         existing={targets.flatMap((target) => target.settings.registeredMcpServers)}
         writable={writable.map((target) => target.label)}
-        onAdd={(input) => {
-          for (const { environmentId } of writable) void install({ environmentId, input });
+        onAdd={async (input) => {
+          const results = await Promise.all(
+            writable.map(({ environmentId }) => install({ environmentId, input })),
+          );
+          return results.every((result) => result._tag === "Success");
         }}
       />
     </SettingsPageContainer>
@@ -404,7 +407,8 @@ function AddServerForm({
 }: {
   readonly existing: ReadonlyArray<RegisteredMcpServerEntry>;
   readonly writable: ReadonlyArray<string>;
-  readonly onAdd: (input: McpCatalogInstallInput) => void;
+  /** Whether every environment added it; what was pasted stays until then. */
+  readonly onAdd: (input: McpCatalogInstallInput) => Promise<boolean>;
 }) {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
@@ -457,20 +461,23 @@ function AddServerForm({
       );
       return;
     }
-    onAdd({
-      ...candidate,
-      source: {
-        kind: "document",
-        document: draft.json,
-        ...(mcpb ? { bundleDir: bundleDir.trim() } : {}),
-      },
-      config: {},
-    });
-    setText("");
-    setBundleDir("");
-    setDraft(null);
-    setToolName("");
-    setError(null);
+    void (async () => {
+      const added = await onAdd({
+        ...candidate,
+        source: {
+          kind: "document",
+          document: draft.json,
+          ...(mcpb ? { bundleDir: bundleDir.trim() } : {}),
+        },
+        config: {},
+      });
+      if (!added) return;
+      setText("");
+      setBundleDir("");
+      setDraft(null);
+      setToolName("");
+      setError(null);
+    })();
   };
 
   return (

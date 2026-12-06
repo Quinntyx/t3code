@@ -291,14 +291,21 @@ export function McpDirectory() {
   const entriesByEnvironment = new Map(
     targets.map((target) => [target.environmentId, target.settings.registeredMcpServers]),
   );
-  // Both registries can list one server under one name, and the directory shows it once, so an
-  // install from either counts.
+  // A name both registries list identically shows once, so an install from either counts there;
+  // a name they offer differently shows twice, and each row counts its own registry's install.
+  const publicNames = publicItems.map((item) => item.name);
+  const shownTwice = new Set(
+    publicNames.filter((name, index) => publicNames.indexOf(name) !== index),
+  );
   const hasListing = (environmentId: EnvironmentId, item: McpCatalogItem) =>
     (entriesByEnvironment.get(environmentId) ?? []).some((entry) => {
       const installed = entry.metadata?.listing;
-      return item.listing.kind === "registry"
-        ? installed?.kind === "registry" && installed.name === item.listing.name
-        : JSON.stringify(installed) === JSON.stringify(item.listing);
+      const { listing } = item;
+      return listing.kind === "registry"
+        ? installed?.kind === "registry" &&
+            installed.name === listing.name &&
+            (installed.registry === listing.registry || !shownTwice.has(listing.name))
+        : JSON.stringify(installed) === JSON.stringify(listing);
     });
 
   /**

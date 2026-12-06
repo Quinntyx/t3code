@@ -123,7 +123,7 @@ it.live(
       const refused = yield* Effect.flip(
         connectRemote({
           url: endpoint.url,
-          headers: { Authorization: "Bearer wrong" },
+          headers: { "x-api-key": "wrong" },
           signIn: { accessToken: () => undefined, refresh: async () => {}, refused: () => {} },
           onNotification: () => Effect.void,
         }),

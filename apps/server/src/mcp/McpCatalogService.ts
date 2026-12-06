@@ -29,6 +29,7 @@ import {
   pickMcpBundle,
   parseMcpRegistration,
   parseSource,
+  resolveMcpConnection,
   type McpConfigValue,
 } from "@t3tools/shared/mcpRegistration";
 import type { SourceControlMcpArtifact } from "@t3tools/source-control-core/server/driver";
@@ -172,6 +173,28 @@ const make = Effect.gen(function* () {
   const servers = yield* ExternalMcpServers.ExternalMcpServers;
   const drivers = yield* SourceControlDrivers.SourceControlDrivers;
   const host = { platform: yield* HostProcess.Platform, arch: yield* HostProcess.Architecture };
+  const home = (yield* HostProcess.HomeDirectory) || HostProcess.HomeDirectory.defaultValue();
+  /** Whether `prepared`, with `entry`'s values, connects to another address than `entry` does. */
+  const movesEndpoint = (entry: RegisteredMcpServerEntry, prepared: Prepared) => {
+    const urlOf = (result: ReturnType<typeof resolveMcpConnection>) =>
+      result.ok && result.connection.kind === "http" ? result.connection.url : undefined;
+    const before = urlOf(
+      resolveMcpConnection(
+        { source: entry.source, config: entry.config as Readonly<Record<string, McpConfigValue>> },
+        { home, platform: host.platform },
+      ),
+    );
+    const after = urlOf(
+      resolveMcpConnection(
+        {
+          source: prepared.source,
+          config: carriedConfig(entry.config, entry.config, prepared.fields),
+        },
+        { home, platform: host.platform },
+      ),
+    );
+    return before !== undefined && after !== undefined && before !== after;
+  };
   const noBundleForHere = () =>
     failure("unsupported", noMcpBundleMessage(host.platform, host.arch));
 
@@ -582,8 +605,7 @@ const make = Effect.gen(function* () {
     // as when a retry follows a response that was lost.
     const sameInstall = (entry: RegisteredMcpServerEntry) =>
       origin !== undefined &&
-      same(entry.metadata?.listing, origin.listing) &&
-      selects(entry.metadata, origin.artifact, origin.variant);
+      selects(entry.metadata, origin.listing, origin.artifact, origin.variant);
     const existing = (yield* registered).find((entry) => entry.id === input.id);
     if (existing !== undefined && sameInstall(existing)) return resultOf(existing);
     const resolved =
@@ -694,7 +716,9 @@ const make = Effect.gen(function* () {
       return yield* failure("invalid-input", "This server was not installed from the directory.");
     }
     // Already there, as when a retry follows a response that was lost.
-    if (selects(current.metadata, input.artifact, input.variant)) return resultOf(current);
+    if (selects(current.metadata, listing, input.artifact, input.variant)) {
+      return resultOf(current);
+    }
     const origin: Origin = { listing, artifact: input.artifact, variant: input.variant };
     const resolved = yield* resolve(listing, input.artifact, input.variant);
     const { result } = yield* withPrepared(origin, resolved, (prepared) =>
@@ -720,19 +744,26 @@ const make = Effect.gen(function* () {
           const before = current.metadata;
           if (
             before?.artifact === undefined ||
-            !selects(stored.metadata, before.artifact, before.variant)
+            !selects(stored.metadata, listing, before.artifact, before.variant)
           ) {
-            return selects(stored.metadata, input.artifact, input.variant)
+            return selects(stored.metadata, listing, input.artifact, input.variant)
               ? Effect.succeed(entries)
               : Effect.fail(failure("conflict", "The server changed while it updated. Try again."));
           }
           replaced = stored;
+          const plainEntry = plain.find((entry) => entry.id === input.id);
           // The switch and values come from the stored entry, so one changed meanwhile is kept.
-          const config = carriedConfig(
-            stored.config,
-            plain.find((entry) => entry.id === input.id)?.config ?? {},
-            prepared.fields,
-          );
+          const config = carriedConfig(stored.config, plainEntry?.config ?? {}, prepared.fields);
+          // A template can keep its key while a default moves the address it resolves to; a key
+          // or sign-in goes on only to the address it was given for.
+          if (plainEntry !== undefined && movesEndpoint(plainEntry, prepared)) {
+            return Effect.fail(
+              failure(
+                "unsupported",
+                "That version connects to another address. Remove the server and install it again to switch.",
+              ),
+            );
+          }
           return Effect.succeed(
             entries.map((entry) =>
               entry.id === input.id

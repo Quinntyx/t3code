@@ -101,11 +101,16 @@ export const versionOf = (
   }
 };
 
+/** Whether a registration was installed from exactly this listing, content and entry. */
 export const selects = (
   metadata: RegisteredMcpServerMetadata | undefined,
+  listing: McpListingId,
   artifact: McpArtifact,
   variant: McpVariantRef | undefined,
-) => same(metadata?.artifact, artifact) && same(metadata?.variant, variant);
+) =>
+  same(metadata?.listing, listing) &&
+  same(metadata?.artifact, artifact) &&
+  same(metadata?.variant, variant);
 
 /**
  * Whether `artifact` is later content of the same kind than what `metadata` installed: a higher
@@ -134,6 +139,9 @@ export const isLater = (
   }
 };
 
+const sameVariant = (option: McpInstallOption, metadata: RegisteredMcpServerMetadata) =>
+  same(option.variant, metadata.variant);
+
 /**
  * The update a listing's current `options` hold for what `metadata` installed, on a machine named
  * as Node names it: later content of the kind installed that runs there. It continues the install
@@ -152,12 +160,15 @@ export const updateOf = (
       mcpOptionProblem(option, platform, arch) === undefined &&
       isLater(option.artifact, option.version, metadata),
   );
-  const continuing = later.filter((option) => option.key === metadata.key);
-  const target = continuing.length === 1 ? continuing[0] : later[0];
+  const same = later.filter((option) => option.key === metadata.key);
+  // Of several running the same thing, the entry installed continues; otherwise none can say.
+  const continues =
+    same.length === 1 ? same[0] : same.find((option) => sameVariant(option, metadata));
+  const target = continues ?? later[0];
   if (target?.version === undefined) return undefined;
-  return continuing.length === 1
-    ? { version: target.version, continues: target }
-    : { version: target.version };
+  return continues === undefined
+    ? { version: target.version }
+    : { version: target.version, continues };
 };
 
 /**
