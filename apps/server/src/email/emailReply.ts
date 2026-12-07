@@ -3,41 +3,11 @@ import type {
   OrchestrationV2EmailAccount,
   OrchestrationV2EmailReplyContext,
 } from "@t3tools/contracts";
-import { parseEmailAddressList } from "@t3tools/shared/emailText";
+import { extractEmailAddress, parseEmailAddressList } from "@t3tools/shared/emailText";
 
 import { findAercAccount } from "./aercAccounts.ts";
 
-/** Extracts the normalized addr-spec from an RFC 5322 mailbox string, ignoring angle brackets inside quotes. */
-export const extractEmailAddress = (raw: string): string => {
-  let inQuotes = false;
-  let lastAngle: string | null = null;
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]!;
-    if (inQuotes) {
-      if (ch === "\\" && i + 1 < raw.length) {
-        i += 1;
-        continue;
-      }
-      if (ch === '"') inQuotes = false;
-      continue;
-    }
-    if (ch === '"') {
-      inQuotes = true;
-      continue;
-    }
-    if (ch === "<") {
-      const close = raw.indexOf(">", i + 1);
-      if (close !== -1) {
-        const inside = raw.slice(i + 1, close).trim();
-        if (/^[^<>\s]+@[^<>\s]+$/.test(inside)) {
-          lastAngle = inside;
-        }
-        i = close;
-      }
-    }
-  }
-  return (lastAngle ?? raw).trim().toLowerCase();
-};
+export { extractEmailAddress };
 
 export interface DerivedReplyFields {
   readonly reply: EmailMessageSummary;

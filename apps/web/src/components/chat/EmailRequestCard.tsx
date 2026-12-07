@@ -431,7 +431,9 @@ export function EmailDraftComposer(props: {
     agentConflictRevision,
     agentConflictByAgent,
     externalBodyVersion,
+    operationError,
     pendingUploads,
+    pendingUploadFileCount,
     pendingReplyResolutions,
   } = snapshot;
 
@@ -456,7 +458,7 @@ export function EmailDraftComposer(props: {
 
   const showCc = showCcManual;
   const showBcc = showBccManual;
-  const visibleError = error ?? snapshot.syncError;
+  const visibleError = error ?? operationError ?? snapshot.syncError;
   const submitting = answering;
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -467,7 +469,7 @@ export function EmailDraftComposer(props: {
   );
   const locked = submitting || !canAnswer;
   const hasConflict = agentConflictRevision !== null;
-  const hasUploading = pendingUploads > 0 || uploading.length > 0;
+  const hasUploading = pendingUploads > 0 || pendingUploadFileCount > 0 || uploading.length > 0;
   const hasPendingReply = pendingReplyResolutions > 0;
   const canSend =
     !hasUploading &&
@@ -501,11 +503,16 @@ export function EmailDraftComposer(props: {
     void emailDraftController.keepUserVersion(props.environmentId, item);
   };
 
-  const uploadSingleFile = async (file: File, releaseSlot: () => void) => {
+  const recordDraftOperationError = (message: string) => {
+    setError(message);
+    emailDraftController.setOperationError(props.environmentId, item.threadId, item.id, message);
+  };
+
+  const uploadSingleFile = async (file: File, safeName: string, releaseSlot: () => void) => {
     const connection = readPreparedConnection(props.environmentId);
     if (!connection) {
       releaseSlot();
-      setError(gt("Not connected to this environment."));
+      recordDraftOperationError(gt("Not connected to this environment."));
       return;
     }
     const mimeType = file.type || "application/octet-stream";
@@ -513,7 +520,7 @@ export function EmailDraftComposer(props: {
       environmentId: props.environmentId,
       input: {
         type: "file",
-        name: file.name,
+        name: safeName,
         mimeType,
         sizeBytes: file.size,
       },
@@ -529,8 +536,8 @@ export function EmailDraftComposer(props: {
           typeof failure.message === "string" &&
           failure.message.trim().length > 0
             ? failure.message
-            : gt("Could not upload “{name}”.", { name: file.name });
-        setError(detail);
+            : gt("Could not upload “{name}”.", { name: safeName });
+        recordDraftOperationError(detail);
       }
       return;
     }
@@ -541,7 +548,9 @@ export function EmailDraftComposer(props: {
         environmentId: props.environmentId,
         input: { attachmentId: uploadMeta.value.attachmentId },
       });
-      setError(gt("Could not resolve upload URL for “{name}”.", { name: file.name }));
+      recordDraftOperationError(
+        gt("Could not resolve upload URL for “{name}”.", { name: safeName }),
+      );
       return;
     }
     let response: Response;
@@ -565,12 +574,12 @@ export function EmailDraftComposer(props: {
         environmentId: props.environmentId,
         input: { attachmentId: uploadMeta.value.attachmentId },
       });
-      setError(gt("Upload failed for “{name}”.", { name: file.name }));
+      recordDraftOperationError(gt("Upload failed for “{name}”.", { name: safeName }));
       return;
     }
     const nextAttachment: OrchestrationV2EmailAttachment = {
       id: randomUUID(),
-      filename: file.name,
+      filename: safeName,
       mimeType,
       sizeBytes: file.size,
       source: { kind: "uploaded", attachmentId: uploadMeta.value.attachmentId },
@@ -590,21 +599,27 @@ export function EmailDraftComposer(props: {
   const uploadFiles = async (fileList: ReadonlyArray<File>) => {
     if (locked || fileList.length === 0) return;
     setError(null);
+    emailDraftController.setOperationError(props.environmentId, item.threadId, item.id, null);
     const snap = emailDraftController.getSnapshot(props.environmentId, item);
     const validation = validateEmailAttachmentBatch(
       snap.fields.attachments,
-      fileList.map((file) => ({ name: file.name, sizeBytes: file.size, file })),
+      fileList.map((file) => ({
+        name: file.name.trim() || "attachment",
+        sizeBytes: file.size,
+        file,
+      })),
       m,
       { count: snap.pendingUploadFileCount, bytes: snap.pendingUploadBytes },
     );
     if (validation.error !== null) {
-      setError(validation.error);
+      recordDraftOperationError(validation.error);
     }
     if (validation.accepted.length === 0) return;
     // Scope upload ownership across the whole batch so Send stays disabled between files,
     // and reserve per-file count/byte budgets up front so overlapping batches enforce caps.
     const batchEntries = validation.accepted.map((candidate) => ({
       file: candidate.file,
+      safeName: candidate.name,
       tempId: randomUUID(),
       releaseSlot: emailDraftController.reserveUploadSlot(
         props.environmentId,
@@ -615,17 +630,17 @@ export function EmailDraftComposer(props: {
     emailDraftController.beginUpload(props.environmentId, item);
     setUploading((current) => [
       ...current,
-      ...batchEntries.map(({ tempId, file }) => ({
+      ...batchEntries.map(({ tempId, safeName, file }) => ({
         tempId,
-        filename: file.name,
+        filename: safeName,
         sizeBytes: file.size,
       })),
     ]);
     const runBatch = async () => {
-      for (const { file, tempId, releaseSlot } of batchEntries) {
-        await uploadSingleFile(file, releaseSlot)
+      for (const { file, safeName, tempId, releaseSlot } of batchEntries) {
+        await uploadSingleFile(file, safeName, releaseSlot)
           .catch(() => {
-            setError(gt("Could not upload “{name}”.", { name: file.name }));
+            recordDraftOperationError(gt("Could not upload “{name}”.", { name: safeName }));
           })
           .finally(() => {
             releaseSlot();
@@ -1062,7 +1077,7 @@ export function EmailDraftComposer(props: {
                 </span>
               </span>
             ))}
-            {pendingUploads > uploading.length ? (
+            {pendingUploadFileCount > uploading.length ? (
               <span className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-muted/30 px-2 py-1 text-xs text-muted-foreground">
                 <LoaderCircleIcon className="size-3 shrink-0 animate-spin" aria-hidden />
                 <T>Uploading…</T>

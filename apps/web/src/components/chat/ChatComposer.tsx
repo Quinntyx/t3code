@@ -3314,6 +3314,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         return;
       }
       if (
+        activeElement instanceof Element &&
+        activeElement.closest('[data-email-draft-panel="true"]')
+      ) {
+        setIsComposerFocused(false);
+        return;
+      }
+      if (
         activeElement instanceof Node &&
         ((composerSurface && composerSurface.contains(activeElement)) ||
           (composerForm && composerForm.contains(activeElement)))
@@ -3926,6 +3933,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }}
       onFocusCapture={(event) => {
         const activeElement = event.target;
+        if (
+          activeElement instanceof Element &&
+          activeElement.closest('[data-email-draft-panel="true"]')
+        ) {
+          return;
+        }
         if (
           activeElement instanceof Element &&
           activeElement.closest('[data-testid="composer-editor"]')

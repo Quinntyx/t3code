@@ -124,30 +124,49 @@ describe("renderEmailMarkdownToHtml", () => {
     expect(html).not.toContain("©");
   });
 
-  it("handles horizontal rules after paragraphs, trailing ATX #, escaped entities, indented code blocks, and parens in links", () => {
+  it("matches TipTap for rules after paragraphs, trailing ATX #, reference syntax, indented prose, loose nested lists, parens in bare URLs, and email autolinks", () => {
     const html = renderEmailMarkdownToHtml(
       [
         "one",
         "---",
         "## Issue #",
         "Escaped \\&copy; stays literal",
-        "See [Wiki](https://en.wikipedia.org/wiki/Foo_(bar)_baz.html)",
+        "See [Wiki](https://en.wikipedia.org/wiki/Foo_(bar)_baz.html) and https://example.com/a_(b)_c_d.html",
+        "Contact <alice@example.com> vs <my_name@example.com>.",
+        "",
+        "[ref]: https://example.com",
+        "",
+        "[ref]",
         "",
         '    const p = "/a_b/c.ts"; // &copy;',
+        "",
+        "1. one",
+        "2. two",
+        "",
+        "    - nested _a_/b.ts &copy;",
       ].join("\n"),
     );
 
     expect(html).toMatch(/<p[^>]*>one<\/p>\s*<hr/);
-    expect(html).not.toContain(
-      '<h2 style="margin:16px 0 8px 0;font-size:18px;font-weight:600;line-height:1.3;">one</h2>',
-    );
     expect(html).toContain(">Issue #</h2>");
-    expect(html).toContain("Escaped &amp;copy; stays literal");
     expect(html).not.toContain("©");
-    expect(html).not.toContain("\\&copy;");
     expect(html).toContain('href="https://en.wikipedia.org/wiki/Foo_(bar)_baz.html"');
+    expect(html).toContain('href="https://example.com/a_(b)_c_d.html"');
+    expect(html).toContain(">https://example.com/a_(b)_c_d.html</a>");
     expect(html).not.toContain("%5C_");
+    expect(html).toContain('href="mailto:alice@example.com"');
+    expect(html).toContain(">alice@example.com</a>");
+    expect(html).toContain('href="mailto:my_name@example.com"');
+    expect(html).toContain(">my_name@example.com</a>");
+    expect(html).not.toContain("&lt;<a");
+    // Reference definitions stay visible literal text just like TipTap.
+    expect(html).toContain("[ref]: ");
+    expect(html).toContain(">[ref]</p>");
+    // 4-space indented prose stays paragraph text just like TipTap (only fenced blocks become <pre>).
+    expect(html).not.toContain("<pre");
     expect(html).toContain('const p = "/a_b/c.ts"; // &amp;copy;');
-    expect(html).not.toContain("/a\\_b/c.ts");
+    // Loose nested list preserves literal underscore path and HTML entity.
+    expect(html).toContain("nested _a_/b.ts &amp;copy;");
+    expect(html).not.toContain("<em>a</em>");
   });
 });

@@ -1419,7 +1419,7 @@ it.effect(
               // Claim the uploaded file while keeping initialDraft's staged workspace file intact during pending state
               // (so "Keep mine" can restore initialDraft attachments if needed), then remove the user-added upload
               // and verify the unreferenced upload blob is immediately reclaimed!
-              const foreignThreadAttachmentId = createAttachmentId(threadId, "png");
+              const foreignThreadAttachmentId = createAttachmentId(threadId, "png")!;
               const foreignPath = resolveAttachmentPath({
                 attachmentsDir,
                 attachment: {
@@ -1603,9 +1603,9 @@ it.effect(
         {
           account: "unmatched-notmuch-name",
           messageId: "msg-rfc@example.com",
-          threadId: "thread-rfc",
           timestamp: 1_700_000_000,
           tags: ["inbox"],
+          headersTruncated: false,
           headers: {
             "Message-ID": "<msg-rfc@example.com>",
             "Reply-To":
@@ -1653,11 +1653,16 @@ it.effect(
         NodeCrypto.layer,
         Layer.succeed(Mailer.Mailer, {
           accounts: Effect.succeed(accounts),
+          report: Effect.succeed({
+            status: "ready",
+            accounts,
+            source: "aerc",
+          }),
           send: () =>
             Effect.sync(() => {
               sendCount += 1;
             }),
-        }),
+        } as never),
         Layer.succeed(ThreadManagementService.ThreadManagementService, {
           getThreadRecords: () =>
             Effect.sync(
@@ -1700,7 +1705,7 @@ it.effect(
                         ],
                 }) as never,
             ),
-          dispatch: (command) =>
+          dispatch: (command: OrchestrationV2ServerCommand) =>
             Effect.suspend(() => {
               if (command.type !== "email_request.record") return Effect.succeed({} as never);
               if (cancelOnNextDispatch) {
@@ -1741,13 +1746,14 @@ it.effect(
           },
         });
         assert.equal(created.status, "pending");
+        const createdTurnItemId = created.turnItemId!;
 
         // Guarded update/discard fails with already_answered if thread settle cancels between load and dispatch.
         cancelOnNextDispatch = true;
         const cancelErr = yield* service
           .updateDraft({
             threadId,
-            turnItemId: created.turnItemId,
+            turnItemId: createdTurnItemId,
             baseRevision: 1,
             draft: { ...cardState!.draft, body: "Lost edit" },
           })
@@ -1759,7 +1765,7 @@ it.effect(
         const sendFiber = yield* service
           .answer({
             threadId,
-            turnItemId: created.turnItemId,
+            turnItemId: createdTurnItemId,
             baseRevision: 1,
             answer: { type: "send", draft: cardState!.draft },
           })
@@ -1775,7 +1781,7 @@ it.effect(
         const editAfterSendErr = yield* service
           .updateDraft({
             threadId,
-            turnItemId: created.turnItemId,
+            turnItemId: createdTurnItemId,
             baseRevision: 1,
             draft: { ...cardState!.draft, body: "Too late" },
           })
@@ -1786,7 +1792,7 @@ it.effect(
         failSentRecord = false;
         yield* service.answer({
           threadId,
-          turnItemId: created.turnItemId,
+          turnItemId: createdTurnItemId,
           baseRevision: 1,
           answer: { type: "send", draft: cardState!.draft },
         });

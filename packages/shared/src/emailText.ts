@@ -1,9 +1,37 @@
+export type RichTextMark = "bold" | "italic" | "strike" | "code";
+
+export interface RichTextSpan {
+  text: string;
+  marks: RichTextMark[];
+}
+
+export const RICH_TEXT_DELIMITERS: Record<RichTextMark, string> = {
+  bold: "**",
+  italic: "*",
+  strike: "~~",
+  code: "`",
+};
+
+/** Marks text the composer shows as editable Markdown source while the caret is in it. */
+export const MARKDOWN_SOURCE_MARK = "markdownSource";
+
+interface SourcePiece {
+  start: number;
+  end: number;
+  marks: RichTextMark[];
+}
+
+function sameMarks(left: readonly RichTextMark[], right: readonly RichTextMark[]): boolean {
+  return left.length === right.length && left.every((mark, index) => mark === right[index]);
+}
+
 // Brackets, quotes, commas, and Markdown delimiters end a URL or path token; a lone `~` does not.
 const PATH_TOKEN = /(?:[\p{L}\p{N}_/.:@%+=&?#-]|(?<!~)~(?!~))+/gu;
 const FILE_EXTENSION = /^\.[a-z][a-z0-9]*(?::\d+){0,2}$/i;
 // `_yes_/_no_`: each side of a slash is its own emphasis span, so the word is not a path.
 const EMPHASIS_ALTERNATIVES = /^_[^/]+_(?:\/_[^/]+_)+$/;
 // Word characters in any script; callers pass two code units so a letter outside the BMP matches whole.
+const WORD_CHARACTER_BEFORE = /[\p{L}\p{M}\p{N}_]$/u;
 const WORD_CHARACTER_AFTER = /^[\p{L}\p{M}\p{N}_]/u;
 
 /**
@@ -11,7 +39,7 @@ const WORD_CHARACTER_AFTER = /^[\p{L}\p{M}\p{N}_]/u;
  * A run ending the token stays a delimiter so emphasis wrapped around the token still closes.
  * Shared between TipTap's rich-text parser and the HTML email Markdown renderer so they cannot drift.
  */
-export function literalUnderscoreRuns(text: string): Set<number> {
+function literalUnderscoreRuns(text: string): Set<number> {
   const literal = new Set<number>();
   if (!text.includes("_")) return literal;
   for (const match of text.matchAll(PATH_TOKEN)) {
@@ -41,6 +69,127 @@ export function literalUnderscoreRuns(text: string): Set<number> {
     if (closesInside && body[0] === "_") literal.add(match.index);
   }
   return literal;
+}
+
+function parseInlineMarkdownPieces(text: string): SourcePiece[] {
+  const literalRuns = literalUnderscoreRuns(text);
+  const root: SourcePiece[] = [];
+  const stack: { delimiter: string; mark: RichTextMark; start: number; pieces: SourcePiece[] }[] =
+    [];
+  const push = (start: number, end: number, marks: RichTextMark[] = []) => {
+    if (end <= start) return;
+    const pieces = stack.at(-1)?.pieces ?? root;
+    const last = pieces.at(-1);
+    if (last && last.end === start && sameMarks(last.marks, marks)) last.end = end;
+    else pieces.push({ start, end, marks });
+  };
+
+  let index = 0;
+  while (index < text.length) {
+    const char = text[index]!;
+    if (char === "\\") {
+      push(index, Math.min(index + 2, text.length));
+      index += 2;
+      continue;
+    }
+    if (char === "`") {
+      const run = text.slice(index).match(/^`+/)![0];
+      const close = text.indexOf(run, index + run.length);
+      if (
+        run.length === 1 &&
+        close > index + 1 &&
+        !text.slice(index, close).includes("\n") &&
+        text[close + 1] !== "`"
+      ) {
+        push(index + 1, close, ["code"]);
+        index = close + 1;
+      } else {
+        push(index, index + run.length);
+        index += run.length;
+      }
+      continue;
+    }
+    if (char !== "*" && char !== "_" && char !== "~") {
+      push(index, index + 1);
+      index += 1;
+      continue;
+    }
+    let end = index;
+    while (text[end] === char) end += 1;
+    if (literalRuns.has(index)) {
+      push(index, end);
+      index = end;
+      continue;
+    }
+    const before = text[index - 1] ?? "";
+    const after = text[end] ?? "";
+    const wordAfter = WORD_CHARACTER_AFTER.test(text.slice(end, end + 2));
+    const wordBefore = WORD_CHARACTER_BEFORE.test(text.slice(Math.max(0, index - 2), index));
+    const canClose = before !== "" && !/\s/.test(before) && (char !== "_" || !wordAfter);
+    const canOpen = after !== "" && !/\s/.test(after) && (char !== "_" || !wordBefore);
+    while (index < end) {
+      const top = stack.at(-1);
+      const opensNestedBold =
+        top?.mark === "italic" &&
+        end - index === 2 &&
+        canOpen &&
+        (char === "*" || char === "_") &&
+        !stack.some((frame) => frame.mark === "bold");
+      if (
+        !opensNestedBold &&
+        canClose &&
+        top &&
+        text.startsWith(top.delimiter, index) &&
+        index + top.delimiter.length <= end
+      ) {
+        stack.pop();
+        for (const piece of top.pieces) push(piece.start, piece.end, [top.mark, ...piece.marks]);
+        index += top.delimiter.length;
+      } else if (canOpen && (char !== "~" || end - index >= 2)) {
+        const length = char === "~" || end - index >= 2 ? 2 : 1;
+        const mark = char === "~" ? "strike" : length === 2 ? "bold" : "italic";
+        if (stack.some((frame) => frame.mark === mark)) {
+          push(index, end);
+          index = end;
+          continue;
+        }
+        stack.push({ delimiter: char.repeat(length), mark, start: index, pieces: [] });
+        index += length;
+      } else {
+        push(index, end);
+        index = end;
+      }
+    }
+  }
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    push(frame.start, frame.start + frame.delimiter.length);
+    for (const piece of frame.pieces) push(piece.start, piece.end, piece.marks);
+  }
+  return root;
+}
+
+/** Shared inline Markdown parser used by both TipTap's rich-text composer and HTML email rendering. */
+export function parseInlineMarkdown(text: string): RichTextSpan[] {
+  const spans: RichTextSpan[] = [];
+  for (const { start, end, marks } of parseInlineMarkdownPieces(text)) {
+    const last = spans.at(-1);
+    if (last && sameMarks(last.marks, marks)) {
+      last.text += text.slice(start, end);
+    } else {
+      spans.push({ text: text.slice(start, end), marks });
+    }
+  }
+  return spans;
+}
+
+/** Marks for each UTF-16 unit of `text`, or null for a delimiter that parsing drops. */
+export function inlineMarkdownUnitMarks(text: string): Array<RichTextMark[] | null> {
+  const result: Array<RichTextMark[] | null> = Array.from({ length: text.length }, () => null);
+  for (const { start, end, marks } of parseInlineMarkdownPieces(text)) {
+    result.fill(marks, start, end);
+  }
+  return result;
 }
 
 /**
@@ -110,7 +259,6 @@ export function parseEmailAddressList(raw: string | undefined): Array<string> {
 
     if (!inAngles) {
       if (ch === ":" && !inGroup && !current.includes("@") && !/^mailto$/i.test(current.trim())) {
-        // RFC 5322 group prefix (`Group Name: a@x.com, b@y.com;`): drop the group label and parse members.
         current = "";
         inGroup = true;
         continue;
@@ -132,4 +280,36 @@ export function parseEmailAddressList(raw: string | undefined): Array<string> {
   const trimmed = current.trim();
   if (trimmed) result.push(trimmed);
   return result;
+}
+
+/** Extracts the normalized addr-spec from an RFC 5322 mailbox string, ignoring angle brackets inside quotes. */
+export function extractEmailAddress(raw: string): string {
+  let inQuotes = false;
+  let lastAngle: string | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (inQuotes) {
+      if (ch === "\\" && i + 1 < raw.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inQuotes = false;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+      continue;
+    }
+    if (ch === "<") {
+      const close = raw.indexOf(">", i + 1);
+      if (close !== -1) {
+        const inside = raw.slice(i + 1, close).trim();
+        if (/^[^<>\s]+@[^<>\s]+$/.test(inside)) {
+          lastAngle = inside;
+        }
+        i = close;
+      }
+    }
+  }
+  return (lastAngle ?? raw).trim().toLowerCase();
 }

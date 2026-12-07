@@ -1159,8 +1159,11 @@ function ThreadDetailBody(
   );
   // A question pads itself clear of the bottom inset, below the card's own height limit.
   // When no question hides the composer, ComposerPanels sits above ThreadComposer and must
-  // bound strictly to available viewport space without a 160px floor overflowing short Android screens.
+  // bound strictly to available viewport space (deducting any visible floating status pill).
   const questionBottomInset = activeUserInputRequestId !== null ? composerBottomInset : 0;
+  const emailFloatingCoverage = showFloatingStatus ? FLOATING_WORKING_CONTROL_COVERAGE : 0;
+  const effectiveEmailComposerOverlap =
+    activeUserInputRequestId !== null ? 0 : composerOverlapHeight;
   const composerPanelsHeightStyle = useAnimatedStyle(() => ({
     maxHeight:
       activeUserInputRequestId !== null
@@ -1169,7 +1172,8 @@ function ThreadDetailBody(
             windowHeight: screenAreaHeight,
             keyboardHeight: keyboardStickyEnabled ? -keyboardTranslation.value : 0,
             navigationHeaderHeight: overlayHeaderInset,
-            composerOverlapHeight,
+            composerOverlapHeight: effectiveEmailComposerOverlap,
+            floatingControlHeight: emailFloatingCoverage,
           }),
     flexGrow: 0,
   }));
@@ -1180,7 +1184,8 @@ function ThreadDetailBody(
       windowHeight: screenAreaHeight,
       keyboardHeight: keyboardStickyEnabled ? -keyboardTranslation.value : 0,
       navigationHeaderHeight: overlayHeaderInset,
-      composerOverlapHeight,
+      composerOverlapHeight: effectiveEmailComposerOverlap,
+      floatingControlHeight: emailFloatingCoverage,
       outerPadding: 12,
     }),
     flexGrow: 0,

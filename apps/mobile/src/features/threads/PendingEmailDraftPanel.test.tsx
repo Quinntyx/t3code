@@ -426,7 +426,7 @@ describe("PendingEmailDraftPanel (mobile)", () => {
       });
       expect(container.querySelector('input[aria-label="Search inbox"]')).not.toBeNull();
 
-      // Viewport height helper stays below header on short portrait screens and non-zero in landscape.
+      // Viewport height helper strictly respects remaining space above the composer and floating status pill.
       expect(
         deriveEmailDraftPanelMaxHeight({
           windowHeight: 500,
@@ -438,13 +438,22 @@ describe("PendingEmailDraftPanel (mobile)", () => {
       ).toBe(108);
       expect(
         deriveEmailDraftPanelMaxHeight({
-          windowHeight: 360,
-          keyboardHeight: 250,
+          windowHeight: 320,
+          keyboardHeight: 220,
           navigationHeaderHeight: 0,
-          composerOverlapHeight: 120,
+          composerOverlapHeight: 64,
+        }),
+      ).toBe(24);
+      expect(
+        deriveEmailDraftPanelMaxHeight({
+          windowHeight: 600,
+          keyboardHeight: 250,
+          navigationHeaderHeight: 80,
+          composerOverlapHeight: 64,
+          floatingControlHeight: 40,
           outerPadding: 12,
         }),
-      ).toBe(86);
+      ).toBe(142);
     } finally {
       await act(async () => {
         root.unmount();

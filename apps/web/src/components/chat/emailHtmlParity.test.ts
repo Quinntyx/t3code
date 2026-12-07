@@ -57,15 +57,30 @@ describe("TipTap composer to HTML email parity", () => {
     expect(html).not.toContain("%5C_");
   });
 
-  it("keeps untouched agent drafts with paragraph+rule and trailing heading # aligned with TipTap", () => {
-    const body = ["one", "---", "## Issue #"].join("\n");
+  it("keeps untouched agent drafts with paragraph+rule, trailing heading #, reference lines, and indented prose aligned with TipTap", () => {
+    const body = [
+      "one",
+      "---",
+      "## Issue #",
+      "",
+      "[ref]: https://example.com",
+      "",
+      "[ref]",
+      "",
+      "    indented prose line",
+    ].join("\n");
     const tiptapNodes = buildTiptapContent(body, () => null, { inlineTokens: false });
     const html = renderEmailMarkdownToHtml(body);
 
     expect(tiptapNodes[0]?.type).toBe("paragraph");
     expect(tiptapNodes[1]?.type).toBe("horizontalRule");
     expect(tiptapNodes[2]?.type).toBe("heading");
+    expect(tiptapNodes.some((node) => node.type === "codeBlock")).toBe(false);
     expect(html).toMatch(/<p[^>]*>one<\/p>\s*<hr/);
     expect(html).toContain(">Issue #</h2>");
+    expect(html).toContain("[ref]: ");
+    expect(html).toContain(">[ref]</p>");
+    expect(html).not.toContain("<pre");
+    expect(html).toContain("indented prose line");
   });
 });

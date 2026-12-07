@@ -1494,13 +1494,15 @@ function ComposerPromptEditorTiptapInner(
             );
             return true;
           }
+          const collectActiveInlineTokens = (source: string) =>
+            parseInlineTokens ? collectComposerPromptInlineTokens(source) : [];
           // Shown Markdown source is parsed when the caret leaves, so paste one line into it as text.
           const sourceType = view.state.schema.marks[MARKDOWN_SOURCE_MARK];
           const { from: pasteFrom, to: pasteTo, $from: $pasteFrom } = view.state.selection;
           if (
             sourceType?.isInSet($pasteFrom.marks()) &&
             !pastedText.includes("\n") &&
-            collectComposerPromptInlineTokens(`${pastedText}\n`).length === 0
+            collectActiveInlineTokens(`${pastedText}\n`).length === 0
           ) {
             view.dispatch(
               markAsClipboardEdit(
@@ -1515,7 +1517,7 @@ function ComposerPromptEditorTiptapInner(
             parseInlineTokens && importFragment
               ? importPastedComposerText(clipboardData, importFragment)
               : pastedText;
-          const tokens = parseInlineTokens ? collectComposerPromptInlineTokens(`${text}\n`) : [];
+          const tokens = collectActiveInlineTokens(`${text}\n`);
           const isChip = (token: (typeof tokens)[number] | undefined) =>
             token?.type === "mention" ||
             (token?.type === "skill" && skillLabelFor(token.value) !== null) ||

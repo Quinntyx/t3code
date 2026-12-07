@@ -13,6 +13,7 @@ import {
   flushPendingEmailDraftEditsWithStatus,
   parseAddressList,
   validateEmailAttachmentBatch,
+  type EmailDraftSyncResult,
   type EmailDraftSyncTransport,
   type EmailRequestItem,
 } from "./emailRequest.ts";
@@ -822,32 +823,112 @@ describe("emailRequest client-runtime helpers", () => {
     expect(afterAncestorAck.baseRevision).toBe(3);
     expect(afterAncestorAck.fields.body).toBe("Agent rev 3 on top of user rev 2");
 
-    // 3. Clean server reconciliation invalidates an in-flight reply lookup so it cannot overwrite the adopted draft.
-    const opId = emailDraftController.beginReplyResolution(envId, itemRev3);
-    const itemRev4 = makeItem("ancestor-ack", 1, {
+    // 3. Unrelated agent body edit preserves an in-flight reply lookup, whereas a reply-header change invalidates it.
+    const bodyEditOpId = emailDraftController.beginReplyResolution(envId, itemRev3);
+    const itemRev4BodyOnly = makeItem("ancestor-ack", 1, {
       draftRevision: 4,
       lastEditedBy: "agent",
-      draft: { ...item.draft, subject: "Agent updated subject" },
+      draft: { ...item.draft, body: "Agent refined body" },
     });
-    emailDraftController.reconcile(envId, itemRev4);
-    expect(emailDraftController.getSnapshot(envId, itemRev4).pendingReplyResolutions).toBe(0);
+    emailDraftController.reconcile(envId, itemRev4BodyOnly);
+    expect(emailDraftController.getSnapshot(envId, itemRev4BodyOnly).pendingReplyResolutions).toBe(
+      1,
+    );
     expect(
       emailDraftController.applyReplyResolution(
         envId,
-        itemRev4,
-        opId,
+        itemRev4BodyOnly,
+        bodyEditOpId,
         {
-          replyTo: { account: "work", messageId: "m-1", subject: "Old", from: "x@y.com" },
+          replyTo: {
+            account: "work",
+            messageId: "m-1",
+            subject: "Old",
+            from: '"Alice <Ops>" <alice@example.com>',
+          },
+          suggestedTo: ['"Alice <Ops>" <alice@example.com>'],
+          suggestedCc: ['"Alice <Ops>" <alice@example.com>', "bob@example.com"],
+          suggestedSubject: "Re: Old",
+        },
+        true,
+      ),
+    ).toBe(true);
+    const afterReplyOnBodyEdit = emailDraftController.getSnapshot(envId, itemRev4BodyOnly);
+    expect(afterReplyOnBodyEdit.fields.body).toBe("Agent refined body");
+    expect(afterReplyOnBodyEdit.fields.cc).toBe("bob@example.com");
+
+    // Switching reply target to a message with NO usable sender clears previous `To` instead of retaining it.
+    const clearedTo = applyResolvedEmailReply(
+      afterReplyOnBodyEdit.fields,
+      itemRev4BodyOnly.accounts,
+      {
+        replyTo: { account: "work", messageId: "m-2", subject: "Imported" },
+        suggestedTo: [],
+        suggestedCc: [],
+        suggestedSubject: "Re: Imported",
+      },
+      false,
+    );
+    expect(clearedTo.to).toBe("");
+
+    // Server reply-header update invalidates an in-flight reply lookup.
+    const itemRev5Clean = makeItem("reply-invalidate", 1, {
+      draftRevision: 5,
+      lastEditedBy: "agent",
+      draft: { ...item.draft, subject: "Agent updated subject" },
+    });
+    emailDraftController.reconcile(envId, itemRev5Clean);
+    const supersededOpId = emailDraftController.beginReplyResolution(envId, itemRev5Clean);
+    const itemRev6ReplyChange = makeItem("reply-invalidate", 1, {
+      draftRevision: 6,
+      lastEditedBy: "agent",
+      draft: {
+        ...itemRev5Clean.draft,
+        replyTo: { account: "work", messageId: "m-agent" },
+        inReplyTo: "<m-agent>",
+      },
+    });
+    emailDraftController.reconcile(envId, itemRev6ReplyChange);
+    expect(
+      emailDraftController.getSnapshot(envId, itemRev6ReplyChange).pendingReplyResolutions,
+    ).toBe(0);
+    expect(
+      emailDraftController.applyReplyResolution(
+        envId,
+        itemRev6ReplyChange,
+        supersededOpId,
+        {
+          replyTo: { account: "work", messageId: "m-user" },
           suggestedTo: ["x@y.com"],
           suggestedCc: [],
-          suggestedSubject: "Re: Old",
+          suggestedSubject: "Re: User",
         },
         false,
       ),
     ).toBe(false);
-    expect(emailDraftController.getSnapshot(envId, itemRev4).fields.subject).toBe(
-      "Agent updated subject",
+
+    // Operation errors persist in session state across pagination remounts and survive sibling attachment appends.
+    emailDraftController.setOperationError(
+      envId,
+      threadId,
+      itemRev6ReplyChange.id,
+      "Upload failed for b.pdf",
     );
+    emailDraftController.appendAttachments(envId, itemRev6ReplyChange, [
+      {
+        id: "att-ok",
+        filename: "a.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: 128,
+        source: { kind: "uploaded", attachmentId: "pending-ok" },
+      },
+    ]);
+    expect(emailDraftController.getSnapshot(envId, itemRev6ReplyChange).operationError).toBe(
+      "Upload failed for b.pdf",
+    );
+    unregister();
+    const itemRev4 = makeItem("answer-lock", 1);
+    emailDraftController.reconcile(envId, itemRev4);
 
     // 4. Per-draft `answering` lock lives in controller snapshot across pagination remounts.
     let resolveAnswer!: () => void;
@@ -868,6 +949,9 @@ describe("emailRequest client-runtime helpers", () => {
     resolveAnswer();
     expect(await answerPromise).toEqual({ ok: true, error: null });
 
+    emailDraftController.clear(envId, threadId, item.id);
+    emailDraftController.clear(envId, threadId, itemRev6ReplyChange.id);
+
     // 5. Already-conflicted off-page draft does NOT block unrelated chat sends.
     const conflicted = makeItem("conflicted-a", 2);
     emailDraftController.reconcile(envId, conflicted);
@@ -886,6 +970,5 @@ describe("emailRequest client-runtime helpers", () => {
     expect(emailDraftController.getSnapshot(envId, conflicted).agentConflictRevision).toBe(2);
     const chatFlush = await flushPendingEmailDraftEditsWithStatus(envId, threadId);
     expect(chatFlush).toEqual({ ok: true, failureKey: "" });
-    unregister();
   });
 });

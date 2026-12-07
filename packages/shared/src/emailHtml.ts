@@ -1,282 +1,57 @@
-import { defaultSchema, type Schema } from "hast-util-sanitize";
-import rehypeSanitize from "rehype-sanitize";
-import remarkBreaks from "remark-breaks";
-import remarkGfm from "remark-gfm";
-import remarkParse from "remark-parse";
-import remarkRehype from "remark-rehype";
-import { unified } from "unified";
+import { parseInlineMarkdown, type RichTextMark } from "./emailText.ts";
 
-import { literalUnderscoreRuns } from "./emailText.ts";
+const SAFE_URL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 
-type HastNode = {
-  readonly type: string;
-  readonly value?: string;
-  readonly tagName?: string;
-  readonly properties?: Record<string, unknown>;
-  readonly children?: ReadonlyArray<HastNode>;
-};
+const BODY_STYLE =
+  "margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.55;color:#1f2328;";
 
-const EMAIL_SANITIZE_SCHEMA: Schema = {
-  ...defaultSchema,
-  tagNames: [
-    "a",
-    "blockquote",
-    "br",
-    "code",
-    "del",
-    "em",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "hr",
-    "input",
-    "li",
-    "ol",
-    "p",
-    "pre",
-    "s",
-    "strong",
-    "table",
-    "tbody",
-    "td",
-    "th",
-    "thead",
-    "tr",
-    "ul",
-  ],
-  attributes: {
-    a: ["href", "title"],
-    input: [["type", "checkbox"], "checked", "disabled"],
-    ol: ["start"],
-    td: ["align"],
-    th: ["align"],
-  },
-  protocols: {
-    href: ["http", "https", "mailto"],
-  },
-};
-
-type MdastNode = {
-  type: string;
-  value?: string;
-  alt?: string | null;
-  url?: string;
-  title?: string | null;
-  label?: string | null;
-  identifier?: string;
-  referenceType?: "shortcut" | "collapsed" | "full";
-  children?: MdastNode[];
-};
-
-/**
- * Converts raw HTML and Markdown images (inline and reference-style) into literal text so raw
- * `<tag>` text and image syntax seen in the editor are preserved verbatim instead of being
- * silently stripped by HTML sanitization.
- */
-function remarkNormalizeEmailNodes() {
-  return (tree: MdastNode) => {
-    const transform = (node: MdastNode, inBlockContainer: boolean): MdastNode => {
-      if (node.type === "html") {
-        const textNode: MdastNode = { type: "text", value: node.value ?? "" };
-        return inBlockContainer ? { type: "paragraph", children: [textNode] } : textNode;
-      }
-      if (node.type === "image") {
-        const alt = node.alt ?? "";
-        const url = node.url ?? "";
-        const title = node.title ? ` "${node.title}"` : "";
-        return { type: "text", value: `![${alt}](${url}${title})` };
-      }
-      if (node.type === "imageReference") {
-        const alt = node.alt ?? "";
-        const refLabel = node.label ?? node.identifier ?? "";
-        const literal =
-          node.referenceType === "shortcut"
-            ? `![${alt}]`
-            : node.referenceType === "collapsed"
-              ? `![${alt}][]`
-              : `![${alt}][${refLabel}]`;
-        return { type: "text", value: literal };
-      }
-      if (Array.isArray(node.children)) {
-        const childIsBlockContainer =
-          node.type === "root" || node.type === "blockquote" || node.type === "listItem";
-        node.children = node.children.map((child) => transform(child, childIsBlockContainer));
-      }
-      return node;
-    };
-    transform(tree, true);
-  };
-}
-
-const emailMarkdownProcessor = unified()
-  .use(remarkParse)
-  .use(remarkGfm, { singleTilde: false })
-  .use(remarkNormalizeEmailNodes)
-  .use(remarkBreaks)
-  .use(remarkRehype, { allowDangerousHtml: false })
-  .use(rehypeSanitize, EMAIL_SANITIZE_SCHEMA);
-
-const VOID_TAGS = new Set(["br", "hr"]);
-
-const TAG_INLINE_STYLES: Record<string, string> = {
+const TAG_INLINE_STYLES: Readonly<Record<string, string>> = {
   p: "margin:0 0 12px 0;",
   h1: "margin:18px 0 10px 0;font-size:20px;line-height:1.3;font-weight:600;",
   h2: "margin:16px 0 8px 0;font-size:17px;line-height:1.35;font-weight:600;",
   h3: "margin:14px 0 6px 0;font-size:15px;line-height:1.4;font-weight:600;",
   h4: "margin:12px 0 6px 0;font-size:14px;line-height:1.4;font-weight:600;",
-  h5: "margin:10px 0 4px 0;font-size:13px;line-height:1.4;font-weight:600;",
-  h6: "margin:10px 0 4px 0;font-size:12px;line-height:1.4;font-weight:600;color:#57606a;",
+  h5: "margin:12px 0 6px 0;font-size:13px;line-height:1.4;font-weight:600;",
+  h6: "margin:12px 0 6px 0;font-size:12px;line-height:1.4;font-weight:600;color:#57606a;",
+  ul: "margin:0 0 12px 0;padding-left:22px;",
+  ol: "margin:0 0 12px 0;padding-left:22px;",
+  li: "margin:0 0 4px 0;",
   blockquote:
     "margin:0 0 12px 0;padding:2px 0 2px 12px;border-left:3px solid #d0d7de;color:#57606a;",
-  ul: "margin:0 0 12px 0;padding-left:24px;",
-  ol: "margin:0 0 12px 0;padding-left:24px;",
-  li: "margin:0 0 4px 0;",
   pre: "margin:0 0 12px 0;padding:10px 12px;background:#f6f8fa;border-radius:6px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:13px;line-height:1.45;",
-  code: "padding:1px 4px;background:#f6f8fa;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:0.9em;",
+  code: "padding:1px 4px;background:#f6f8fa;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:13px;",
   hr: "border:0;border-top:1px solid #d0d7de;margin:16px 0;",
-  table: "border-collapse:collapse;margin:0 0 12px 0;width:auto;",
+  a: "color:#0969da;text-decoration:underline;",
+  table: "border-collapse:collapse;margin:0 0 12px 0;font-size:13px;",
   th: "border:1px solid #d0d7de;padding:6px 10px;background:#f6f8fa;font-weight:600;",
   td: "border:1px solid #d0d7de;padding:6px 10px;",
-  a: "color:#0969da;text-decoration:underline;",
 };
 
-const BODY_STYLE =
-  "margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.55;color:#1f2328;";
-
 function escapeHtmlText(text: string): string {
-  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-function escapeHtmlAttr(value: string): string {
-  return escapeHtmlText(value).replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+function escapeHtmlAttr(text: string): string {
+  return escapeHtmlText(text).replace(/"/g, "&quot;");
 }
 
-function isTaskList(node: HastNode): boolean {
-  for (const child of node.children ?? []) {
-    if (child.type !== "element" || child.tagName?.toLowerCase() !== "li") continue;
-    for (const grand of child.children ?? []) {
-      if (
-        grand.type === "element" &&
-        grand.tagName?.toLowerCase() === "input" &&
-        grand.properties?.type === "checkbox"
-      ) {
-        return true;
-      }
-      if (grand.type === "element" && grand.tagName?.toLowerCase() === "p") {
-        for (const inner of grand.children ?? []) {
-          if (
-            inner.type === "element" &&
-            inner.tagName?.toLowerCase() === "input" &&
-            inner.properties?.type === "checkbox"
-          ) {
-            return true;
-          }
-        }
-      }
-    }
+function safeHref(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return SAFE_URL_PROTOCOLS.has(parsed.protocol) ? trimmed : null;
+  } catch {
+    return null;
   }
-  return false;
 }
 
-function serializeNode(node: HastNode, inPre: boolean): string {
-  if (node.type === "text") {
-    return escapeHtmlText(node.value ?? "");
-  }
-  if (node.type === "root") {
-    return (node.children ?? []).map((child) => serializeNode(child, inPre)).join("");
-  }
-  if (node.type !== "element" || !node.tagName) {
-    return "";
-  }
-  const tag = node.tagName.toLowerCase();
-  const props = node.properties ?? {};
-
-  // Email clients frequently strip form inputs; render task checkboxes as Unicode marks and drop other inputs.
-  if (tag === "input") {
-    if (props.type === "checkbox") {
-      return props.checked === true ? "&#9745;&nbsp;" : "&#9744;&nbsp;";
-    }
-    return "";
-  }
-
-  // If sanitization stripped an unsafe href (e.g. javascript:), render plain text instead of a styled linkless <a>.
-  if (tag === "a" && (typeof props.href !== "string" || props.href.length === 0)) {
-    return (node.children ?? []).map((child) => serializeNode(child, inPre)).join("");
-  }
-
-  const attrs: string[] = [];
-  if (tag === "a" && typeof props.href === "string" && props.href.length > 0) {
-    attrs.push(`href="${escapeHtmlAttr(props.href)}"`);
-    if (typeof props.title === "string" && props.title.length > 0) {
-      attrs.push(`title="${escapeHtmlAttr(props.title)}"`);
-    }
-  } else if (tag === "ol" && (typeof props.start === "number" || typeof props.start === "string")) {
-    const start = String(props.start);
-    if (/^\d+$/.test(start) && start !== "1") {
-      attrs.push(`start="${start}"`);
-    }
-  }
-
-  let style =
-    tag === "code" && inPre
-      ? "font-family:inherit;font-size:inherit;"
-      : tag === "ul" && isTaskList(node)
-        ? "margin:0 0 12px 0;padding-left:4px;list-style-type:none;"
-        : TAG_INLINE_STYLES[tag];
-  if (tag === "td" || tag === "th") {
-    const rawAlign = typeof props.align === "string" ? props.align.toLowerCase() : "";
-    const align = rawAlign === "center" || rawAlign === "right" ? rawAlign : "left";
-    style = `${style ?? ""}text-align:${align};`;
-  }
-  if (style) {
-    attrs.push(`style="${escapeHtmlAttr(style)}"`);
-  }
-
-  const attrStr = attrs.length > 0 ? ` ${attrs.join(" ")}` : "";
-  if (VOID_TAGS.has(tag)) {
-    return `<${tag}${attrStr}>`;
-  }
-  const childInPre = inPre || tag === "pre";
-  const inner = (node.children ?? []).map((child) => serializeNode(child, childInPre)).join("");
-  return `<${tag}${attrStr}>${inner}</${tag}>`;
-}
-
-const HTML_ENTITY_IN_TEXT = /&(?=[a-zA-Z][a-zA-Z0-9]{1,31};|#[0-9]{1,7};|#[xX][0-9a-fA-F]{1,6};)/g;
-const HORIZONTAL_RULE_LINE = /^\s{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
-const ATX_HEADING_LINE = /^\s{0,3}#{1,6}[ \t]+/;
-
-function normalizePlainTextSegment(segment: string): string {
-  const literalRuns = literalUnderscoreRuns(segment);
-  let escaped = segment;
-  if (literalRuns.size > 0) {
-    let out = "";
-    let i = 0;
-    while (i < segment.length) {
-      if (literalRuns.has(i) && segment[i] === "_") {
-        while (i < segment.length && segment[i] === "_") {
-          out += "\\_";
-          i += 1;
-        }
-        continue;
-      }
-      out += segment[i]!;
-      i += 1;
-    }
-    escaped = out;
-  }
-  // TipTap displays character references like `&copy;` literally; escape `&` so remark-parse does not decode them.
-  return escaped.includes("&") ? escaped.replace(HTML_ENTITY_IN_TEXT, "\\&") : escaped;
-}
-
-function findMatchingBacktickClose(line: string, start: number, ticks: number): number {
+function findMatchingBacktickClose(text: string, start: number, ticks: number): number {
   let i = start;
-  while (i < line.length) {
-    if (line[i] === "`") {
+  while (i < text.length) {
+    if (text[i] === "`") {
       let run = 1;
-      while (line[i + run] === "`") run += 1;
+      while (text[i + run] === "`") run += 1;
       if (run === ticks) return i;
       i += run;
       continue;
@@ -286,206 +61,609 @@ function findMatchingBacktickClose(line: string, start: number, ticks: number): 
   return -1;
 }
 
-/** Finds the closing `)` of a Markdown link destination, respecting escapes, `<...>`, and balanced parens. */
-function findMarkdownLinkClose(line: string, start: number): number {
-  let depth = 1;
+function findMarkdownLinkEnd(
+  text: string,
+  openBracket: number,
+): { readonly label: string; readonly dest: string; readonly end: number } | null {
+  let bracketDepth = 1;
+  let i = openBracket + 1;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "`") {
+      let ticks = 1;
+      while (text[i + ticks] === "`") ticks += 1;
+      const close = findMatchingBacktickClose(text, i + ticks, ticks);
+      if (close !== -1) {
+        i = close + ticks;
+        continue;
+      }
+      i += ticks;
+      continue;
+    }
+    if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]") {
+      bracketDepth -= 1;
+      if (bracketDepth === 0) break;
+    }
+    i += 1;
+  }
+  if (bracketDepth !== 0 || text[i + 1] !== "(") return null;
+  const label = text.slice(openBracket + 1, i);
+  const destStart = i + 2;
+  let parenDepth = 1;
   let inAngles = false;
-  for (let i = start; i < line.length; i += 1) {
-    const ch = line[i]!;
-    if (ch === "\\" && i + 1 < line.length) {
-      i += 1;
+  let j = destStart;
+  while (j < text.length) {
+    const ch = text[j]!;
+    if (ch === "\\" && j + 1 < text.length) {
+      j += 2;
       continue;
     }
     if (inAngles) {
       if (ch === ">") inAngles = false;
+      j += 1;
       continue;
     }
     if (ch === "<") {
       inAngles = true;
+      j += 1;
       continue;
     }
     if (ch === "(") {
-      depth += 1;
+      parenDepth += 1;
     } else if (ch === ")") {
-      depth -= 1;
-      if (depth === 0) return i;
+      parenDepth -= 1;
+      if (parenDepth === 0) {
+        let rawDest = text.slice(destStart, j).trim();
+        if (rawDest.startsWith("<") && rawDest.endsWith(">")) {
+          rawDest = rawDest.slice(1, -1).trim();
+        } else {
+          // Strip optional link title after whitespace (`url "title"`).
+          const spaceIdx = rawDest.search(/[ \t]/);
+          if (spaceIdx > 0) {
+            rawDest = rawDest.slice(0, spaceIdx);
+          }
+        }
+        return { label, dest: rawDest, end: j + 1 };
+      }
     }
+    j += 1;
   }
-  return -1;
+  return null;
 }
 
-function normalizeInlineMarkdownLine(line: string): string {
-  if (!line.includes("_") && !line.includes("&")) return line;
+/** Scans a bare `https://`, `http://`, or `www.` URL while respecting balanced parentheses. */
+function scanBareUrl(text: string, start: number): string | null {
+  const prefix = /^(?:https?:\/\/|www\.)/i.exec(text.slice(start));
+  if (!prefix) return null;
+  let i = start + prefix[0].length;
+  let openParens = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (/\s|[<>"'`]/.test(ch)) break;
+    if (ch === "(") {
+      openParens += 1;
+    } else if (ch === ")") {
+      if (openParens === 0) break;
+      openParens -= 1;
+    }
+    i += 1;
+  }
+  let raw = text.slice(start, i);
+  while (raw.length > prefix[0].length && /[.,;:!?]$/.test(raw)) {
+    raw = raw.slice(0, -1);
+  }
+  return raw.length > prefix[0].length ? raw : null;
+}
+
+const ANGLE_EMAIL = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/;
+
+function wrapMarks(html: string, marks: ReadonlyArray<RichTextMark>): string {
+  let out = html;
+  for (let i = marks.length - 1; i >= 0; i -= 1) {
+    const mark = marks[i]!;
+    if (mark === "code") {
+      out = `<code style="${TAG_INLINE_STYLES.code}">${out}</code>`;
+    } else if (mark === "bold") {
+      out = `<strong>${out}</strong>`;
+    } else if (mark === "italic") {
+      out = `<em>${out}</em>`;
+    } else if (mark === "strike") {
+      out = `<del>${out}</del>`;
+    }
+  }
+  return out;
+}
+
+function renderStyledPlainText(segment: string): string {
+  if (!segment) return "";
+  return parseInlineMarkdown(segment)
+    .map((span) => wrapMarks(escapeHtmlText(span.text), span.marks))
+    .join("");
+}
+
+/**
+ * Renders inline Markdown using the exact same `parseInlineMarkdown` rules as TipTap,
+ * plus safe `[label](url)`, `<url>`, `<email>`, and bare URL links with balanced parentheses.
+ * Inline images (`![alt](url)`) remain literal text so emails never embed remote tracking pixels.
+ */
+function renderInlineHtml(text: string, allowLinks = true): string {
+  if (!text) return "";
   let out = "";
   let plainStart = 0;
   let i = 0;
   const flushPlain = (end: number) => {
     if (end > plainStart) {
-      out += normalizePlainTextSegment(line.slice(plainStart, end));
+      out += renderStyledPlainText(text.slice(plainStart, end));
     }
   };
-  while (i < line.length) {
-    const ch = line[i]!;
-    if (ch === "\\") {
-      flushPlain(i);
-      const end = Math.min(i + 2, line.length);
-      out += line.slice(i, end);
-      i = end;
-      plainStart = i;
-      continue;
-    }
+
+  while (i < text.length) {
+    const ch = text[i]!;
+
+    // Inline code spans keep all contents (including URLs, HTML, and delimiters) literal.
     if (ch === "`") {
       let ticks = 1;
-      while (line[i + ticks] === "`") ticks += 1;
-      const close = findMatchingBacktickClose(line, i + ticks, ticks);
+      while (text[i + ticks] === "`") ticks += 1;
+      const close = findMatchingBacktickClose(text, i + ticks, ticks);
       if (close !== -1) {
         flushPlain(i);
-        const spanEnd = close + ticks;
-        out += line.slice(i, spanEnd);
-        i = spanEnd;
+        let contentStart = i + ticks;
+        let contentEnd = close;
+        if (
+          contentEnd - contentStart >= 2 &&
+          text[contentStart] === " " &&
+          text[contentEnd - 1] === " " &&
+          text.slice(contentStart, contentEnd).trim().length > 0
+        ) {
+          contentStart += 1;
+          contentEnd -= 1;
+        }
+        out += `<code style="${TAG_INLINE_STYLES.code}">${escapeHtmlText(text.slice(contentStart, contentEnd))}</code>`;
+        i = close + ticks;
         plainStart = i;
         continue;
       }
       i += ticks;
       continue;
     }
-    if (ch === "<") {
-      const close = line.indexOf(">", i + 1);
-      if (close !== -1 && /^(?:https?:\/\/|mailto:)/i.test(line.slice(i + 1, close))) {
+
+    // Preserve Markdown image syntax `![alt](url)` verbatim instead of embedding remote <img> tags.
+    if (ch === "!" && text[i + 1] === "[") {
+      const img = findMarkdownLinkEnd(text, i + 1);
+      if (img !== null) {
         flushPlain(i);
-        out += line.slice(i, close + 1);
-        i = close + 1;
+        out += escapeHtmlText(text.slice(i, img.end));
+        i = img.end;
         plainStart = i;
         continue;
       }
     }
-    if (ch === "]" && line[i + 1] === "(") {
-      const close = findMarkdownLinkClose(line, i + 2);
+
+    if (allowLinks && ch === "[") {
+      const link = findMarkdownLinkEnd(text, i);
+      if (link !== null) {
+        flushPlain(i);
+        const href = safeHref(link.dest);
+        const labelHtml = renderInlineHtml(link.label, false);
+        if (href !== null) {
+          out += `<a href="${escapeHtmlAttr(href)}" style="${TAG_INLINE_STYLES.a}">${labelHtml}</a>`;
+        } else {
+          out += labelHtml;
+        }
+        i = link.end;
+        plainStart = i;
+        continue;
+      }
+    }
+
+    if (allowLinks && ch === "<") {
+      const close = text.indexOf(">", i + 1);
       if (close !== -1) {
-        flushPlain(i + 2);
-        out += line.slice(i + 2, close + 1);
-        i = close + 1;
-        plainStart = i;
-        continue;
+        const inside = text.slice(i + 1, close);
+        if (/^(?:https?:\/\/|mailto:)/i.test(inside) && !/\s/.test(inside)) {
+          const href = safeHref(inside);
+          if (href !== null) {
+            flushPlain(i);
+            const display = inside.replace(/^mailto:/i, "");
+            out += `<a href="${escapeHtmlAttr(href)}" style="${TAG_INLINE_STYLES.a}">${escapeHtmlText(display)}</a>`;
+            i = close + 1;
+            plainStart = i;
+            continue;
+          }
+        } else if (ANGLE_EMAIL.test(inside)) {
+          flushPlain(i);
+          out += `<a href="${escapeHtmlAttr(`mailto:${inside}`)}" style="${TAG_INLINE_STYLES.a}">${escapeHtmlText(inside)}</a>`;
+          i = close + 1;
+          plainStart = i;
+          continue;
+        }
       }
     }
-    // Skip bare GFM autolinks (`https://...`, `http://...`, `www....`) so underscores and `&` query params stay untouched.
-    const prevCh = i > 0 ? line[i - 1]! : " ";
-    if ((ch === "h" || ch === "H" || ch === "w" || ch === "W") && /[\s([{<"']/.test(prevCh)) {
-      const bareUrl = /^(?:https?:\/\/|www\.)[^\s<>()]+/i.exec(line.slice(i));
-      if (bareUrl) {
-        flushPlain(i);
-        out += bareUrl[0];
-        i += bareUrl[0].length;
-        plainStart = i;
-        continue;
+
+    if (allowLinks) {
+      const prevCh = i > 0 ? text[i - 1]! : " ";
+      if ((ch === "h" || ch === "H" || ch === "w" || ch === "W") && /[\s([{<"']/.test(prevCh)) {
+        const url = scanBareUrl(text, i);
+        if (url !== null) {
+          const href = safeHref(/^www\./i.test(url) ? `http://${url}` : url);
+          if (href !== null) {
+            flushPlain(i);
+            out += `<a href="${escapeHtmlAttr(href)}" style="${TAG_INLINE_STYLES.a}">${escapeHtmlText(url)}</a>`;
+            i += url.length;
+            plainStart = i;
+            continue;
+          }
+        }
       }
     }
+
     i += 1;
   }
-  flushPlain(line.length);
+
+  flushPlain(text.length);
   return out;
 }
 
-/**
- * Aligns non-1 lists, non-lazy blockquotes, horizontal rules directly after paragraphs,
- * literal trailing `#` on ATX headings, literal underscore paths, and HTML entities with TipTap.
- */
-function normalizeEmailMarkdown(markdown: string): string {
-  const lines = markdown.split("\n");
-  const out: Array<string> = [];
-  let fenceChar: "`" | "~" | null = null;
-  let fenceLength = 0;
-  let inIndentedCodeBlock = false;
-  let prevWasBlank = true;
+// Block grammar matches apps/web/src/composer-rich-text-doc.ts so TipTap and HTML never diverge.
+function parseOpeningFence(line: string): { readonly fence: string } | null {
+  const match = /^(`{3,}|~{3,})([^\n]*)$/.exec(line);
+  if (!match) return null;
+  const fence = match[1]!;
+  const language = match[2]!;
+  if (fence.startsWith("`") && language.includes("`")) return null;
+  return { fence };
+}
 
-  for (const line of lines) {
-    const isBlank = line.trim().length === 0;
-    const isIndented = /^(?: {4}|\t)/.test(line);
+function isClosingFence(line: string, fence: string): boolean {
+  const match = /^(`{3,}|~{3,})[ \t]*$/.exec(line);
+  if (!match) return false;
+  const run = match[1]!;
+  return run[0] === fence[0] && run.length >= fence.length;
+}
 
-    if (fenceChar === null && inIndentedCodeBlock) {
-      if (isIndented || isBlank) {
-        out.push(line);
-        prevWasBlank = isBlank;
-        continue;
-      }
-      inIndentedCodeBlock = false;
-    }
+type ListPrefix =
+  | { readonly kind: "task"; readonly indent: string; readonly checked: boolean }
+  | { readonly kind: "ordered"; readonly indent: string; readonly start: number }
+  | { readonly kind: "bullet"; readonly indent: string };
 
-    if (fenceChar === null && isIndented && prevWasBlank) {
-      inIndentedCodeBlock = true;
-      out.push(line);
-      prevWasBlank = false;
-      continue;
-    }
-
-    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
-    if (fenceMatch) {
-      const seq = fenceMatch[1]!;
-      if (fenceChar === null) {
-        fenceChar = seq[0] as "`" | "~";
-        fenceLength = seq.length;
-      } else if (
-        seq[0] === fenceChar &&
-        seq.length >= fenceLength &&
-        /^\s*$/.test(line.slice(fenceMatch[0].length))
-      ) {
-        fenceChar = null;
-        fenceLength = 0;
-      }
-      out.push(line);
-      prevWasBlank = false;
-      continue;
-    }
-
-    if (fenceChar === null && out.length > 0) {
-      const prev = out[out.length - 1]!;
-      const orderedNonOne = /^\s{0,3}(?!1\.)\d+\.\s+/.test(line);
-      const isHorizontalRule = HORIZONTAL_RULE_LINE.test(line);
-      const prevIsQuote = /^\s{0,3}>/.test(prev);
-      const currIsQuote = /^\s{0,3}>/.test(line);
-      const prevIsPlainLine =
-        prev.trim().length > 0 &&
-        !/^\s{0,3}(?:\d+\.|[-*+])\s+/.test(prev) &&
-        !prevIsQuote &&
-        !ATX_HEADING_LINE.test(prev) &&
-        !HORIZONTAL_RULE_LINE.test(prev);
-      if (
-        (orderedNonOne && prevIsPlainLine) ||
-        (isHorizontalRule && prevIsPlainLine) ||
-        (prevIsQuote && !currIsQuote && !isBlank)
-      ) {
-        out.push("");
-      }
-    }
-
-    if (fenceChar !== null) {
-      out.push(line);
-      prevWasBlank = false;
-      continue;
-    }
-
-    // Preserve literal trailing `#` on ATX headings (TipTap keeps them instead of stripping closing hashes).
-    const headingSafe = ATX_HEADING_LINE.test(line)
-      ? line.replace(
-          /([ \t]+)(#+)([ \t]*)$/,
-          (_, sp: string, hashes: string, trail: string) =>
-            `${sp}${hashes.replace(/#/g, "\\#")}${trail}`,
-        )
-      : line;
-    out.push(normalizeInlineMarkdownLine(headingSafe));
-    prevWasBlank = isBlank;
+function parseListPrefix(
+  line: string,
+): { readonly prefix: ListPrefix; readonly content: string } | null {
+  const task = /^([ \t]*)[-*+][ \t]+\[([ xX])\](?:[ \t]+|$)/.exec(line);
+  if (task) {
+    return {
+      prefix: { kind: "task", indent: task[1]!, checked: task[2]!.toLowerCase() === "x" },
+      content: line.slice(task[0].length),
+    };
   }
-  return out.join("\n");
+  const ordered = /^([ \t]*)(\d+)[.)](?:[ \t]+|$)/.exec(line);
+  if (ordered) {
+    return {
+      prefix: {
+        kind: "ordered",
+        indent: ordered[1]!,
+        start: Number.parseInt(ordered[2]!, 10) || 1,
+      },
+      content: line.slice(ordered[0].length),
+    };
+  }
+  const bullet = /^([ \t]*)[-*+](?:[ \t]+|$)/.exec(line);
+  if (bullet) {
+    return {
+      prefix: { kind: "bullet", indent: bullet[1]! },
+      content: line.slice(bullet[0].length),
+    };
+  }
+  return null;
+}
+
+type TableAlign = "left" | "center" | "right";
+
+function splitTableRow(line: string): Array<string> | null {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return null;
+  const stripped = trimmed.replace(/^\|/, "").replace(/\|$/, "");
+  const cells: Array<string> = [];
+  let current = "";
+  for (let i = 0; i < stripped.length; i += 1) {
+    const ch = stripped[i]!;
+    if (ch === "\\" && stripped[i + 1] === "|") {
+      current += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "|") {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells.length >= 2 || trimmed.startsWith("|") ? cells : null;
+}
+
+function parseTableDelimiter(line: string, expectedCols: number): Array<TableAlign> | null {
+  const cells = splitTableRow(line);
+  if (!cells || cells.length !== expectedCols) return null;
+  const aligns: Array<TableAlign> = [];
+  for (const cell of cells) {
+    if (!/^:?-{3,}:?$/.test(cell)) return null;
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    aligns.push(left && right ? "center" : right ? "right" : "left");
+  }
+  return aligns;
+}
+
+interface PendingListItem {
+  readonly prefix: ListPrefix;
+  readonly content: string;
+  readonly children: Array<PendingList>;
+}
+
+interface PendingList {
+  readonly kind: ListPrefix["kind"];
+  readonly start: number;
+  readonly items: Array<PendingListItem>;
+}
+
+function renderListHtml(list: PendingList): string {
+  const itemsHtml = list.items
+    .map((item) => {
+      const inner = renderInlineHtml(item.content);
+      const childrenHtml = item.children.map(renderListHtml).join("\n");
+      const prefix =
+        item.prefix.kind === "task"
+          ? item.prefix.checked
+            ? "&#9745;&nbsp;"
+            : "&#9744;&nbsp;"
+          : "";
+      return `<li style="${TAG_INLINE_STYLES.li}">${prefix}${inner}${childrenHtml ? `\n${childrenHtml}` : ""}</li>`;
+    })
+    .join("\n");
+  if (list.kind === "ordered") {
+    const startAttr = list.start !== 1 ? ` start="${list.start}"` : "";
+    return `<ol${startAttr} style="${TAG_INLINE_STYLES.ol}">\n${itemsHtml}\n</ol>`;
+  }
+  const style =
+    list.kind === "task"
+      ? "margin:0 0 12px 0;padding-left:4px;list-style-type:none;"
+      : TAG_INLINE_STYLES.ul;
+  return `<ul style="${style}">\n${itemsHtml}\n</ul>`;
 }
 
 /**
  * Renders an email composer's Markdown body into a sanitized, inline-styled HTML document
- * suitable for `multipart/alternative` HTML email delivery.
+ * suitable for `multipart/alternative` HTML email delivery. Uses the same block and inline
+ * Markdown grammar as TipTap (`composer-rich-text-doc.ts` + `emailText.ts`) so sent HTML
+ * matches what the user saw in the editor.
  */
 export function renderEmailMarkdownToHtml(markdown: string): string {
-  const normalized = normalizeEmailMarkdown(markdown.replace(/\r\n?/g, "\n"));
-  const tree = emailMarkdownProcessor.runSync(emailMarkdownProcessor.parse(normalized)) as HastNode;
-  const fragment = serializeNode(tree, false);
+  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
+  const blocks: Array<string> = [];
+  let paragraphLines: Array<string> = [];
+  let quoteLines: Array<string> = [];
+  let rootLists: Array<PendingList> = [];
+  let listStack: Array<{
+    indent: string;
+    list: PendingList;
+    container: Array<PendingList>;
+  }> = [];
+
+  const flushParagraph = () => {
+    if (paragraphLines.length === 0) return;
+    const inner = paragraphLines.map((line) => renderInlineHtml(line)).join("<br>\n");
+    blocks.push(`<p style="${TAG_INLINE_STYLES.p}">${inner}</p>`);
+    paragraphLines = [];
+  };
+
+  const flushQuote = () => {
+    if (quoteLines.length === 0) return;
+    const inner = quoteLines.map((line) => renderInlineHtml(line)).join("<br>\n");
+    blocks.push(
+      `<blockquote style="${TAG_INLINE_STYLES.blockquote}"><p style="${TAG_INLINE_STYLES.p}">${inner}</p></blockquote>`,
+    );
+    quoteLines = [];
+  };
+
+  const flushLists = () => {
+    for (const list of rootLists) {
+      blocks.push(renderListHtml(list));
+    }
+    rootLists = [];
+    listStack = [];
+  };
+
+  const openList = (
+    container: Array<PendingList>,
+    kind: ListPrefix["kind"],
+    start: number,
+  ): PendingList => {
+    const list: PendingList = { kind, start, items: [] };
+    container.push(list);
+    return list;
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+
+    // 1. Fenced code block
+    const opening = parseOpeningFence(line);
+    if (opening !== null) {
+      flushParagraph();
+      flushQuote();
+      flushLists();
+      const codeLines: Array<string> = [];
+      let cursor = i + 1;
+      while (cursor < lines.length) {
+        const candidate = lines[cursor]!;
+        if (isClosingFence(candidate, opening.fence)) {
+          break;
+        }
+        codeLines.push(candidate);
+        cursor += 1;
+      }
+      const codeText = codeLines.length > 0 ? `${codeLines.join("\n")}\n` : "";
+      blocks.push(
+        `<pre style="${TAG_INLINE_STYLES.pre}"><code style="font-family:inherit;font-size:inherit;">${escapeHtmlText(codeText)}</code></pre>`,
+      );
+      i = cursor;
+      continue;
+    }
+
+    // 2. Blank line separates blocks (preserving loose nested lists when the next non-blank line is an indented list item)
+    if (line.trim().length === 0) {
+      flushParagraph();
+      flushQuote();
+      if (rootLists.length > 0) {
+        let lookahead = i + 1;
+        while (lookahead < lines.length && lines[lookahead]!.trim().length === 0) {
+          lookahead += 1;
+        }
+        const nextParsed = lookahead < lines.length ? parseListPrefix(lines[lookahead]!) : null;
+        if (nextParsed === null) {
+          flushLists();
+        }
+      }
+      continue;
+    }
+
+    // 3. Horizontal rule (matches TipTap directly, even right after a paragraph line)
+    if (/^([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(line)) {
+      flushParagraph();
+      flushQuote();
+      flushLists();
+      blocks.push(`<hr style="${TAG_INLINE_STYLES.hr}">`);
+      continue;
+    }
+
+    // 4. ATX heading (matches TipTap directly, preserving literal trailing `#`)
+    const heading = /^(#{1,6})([ \t]+)([^\n]*)$/.exec(line);
+    if (heading) {
+      flushParagraph();
+      flushQuote();
+      flushLists();
+      const tag = `h${heading[1]!.length}`;
+      blocks.push(
+        `<${tag} style="${TAG_INLINE_STYLES[tag]}">${renderInlineHtml(heading[3]!)}</${tag}>`,
+      );
+      continue;
+    }
+
+    // 5. Blockquote (non-lazy, matching TipTap)
+    const quote = /^>[ \t]?([^\n]*)$/.exec(line);
+    if (quote) {
+      flushParagraph();
+      flushLists();
+      quoteLines.push(quote[1]!);
+      continue;
+    }
+
+    // 6. GFM table
+    if (i + 1 < lines.length) {
+      const headerCells = splitTableRow(line);
+      if (headerCells !== null) {
+        const aligns = parseTableDelimiter(lines[i + 1]!, headerCells.length);
+        if (aligns !== null) {
+          flushParagraph();
+          flushQuote();
+          flushLists();
+          const ths = headerCells
+            .map(
+              (cell, col) =>
+                `<th style="${TAG_INLINE_STYLES.th}text-align:${aligns[col] ?? "left"};">${renderInlineHtml(cell)}</th>`,
+            )
+            .join("");
+          const bodyRows: Array<string> = [];
+          let cursor = i + 2;
+          while (cursor < lines.length) {
+            const rowLine = lines[cursor]!;
+            if (rowLine.trim().length === 0) break;
+            const rowCells = splitTableRow(rowLine);
+            if (rowCells === null) break;
+            const tds = aligns
+              .map(
+                (align, col) =>
+                  `<td style="${TAG_INLINE_STYLES.td}text-align:${align};">${renderInlineHtml(rowCells[col] ?? "")}</td>`,
+              )
+              .join("");
+            bodyRows.push(`<tr>${tds}</tr>`);
+            cursor += 1;
+          }
+          const tbody = bodyRows.length > 0 ? `<tbody>${bodyRows.join("")}</tbody>` : "";
+          blocks.push(
+            `<table style="${TAG_INLINE_STYLES.table}"><thead><tr>${ths}</tr></thead>${tbody}</table>`,
+          );
+          i = cursor - 1;
+          continue;
+        }
+      }
+    }
+
+    // 7. Lists (bullet, ordered with arbitrary start, task)
+    const listMatch = parseListPrefix(line);
+    if (listMatch !== null) {
+      flushParagraph();
+      flushQuote();
+      const { prefix, content } = listMatch;
+      const item: PendingListItem = { prefix, content, children: [] };
+      const indent = prefix.indent;
+      const start = prefix.kind === "ordered" ? prefix.start : 1;
+      for (;;) {
+        const top = listStack.at(-1);
+        if (!top) {
+          listStack.push({
+            indent,
+            list: openList(rootLists, prefix.kind, start),
+            container: rootLists,
+          });
+          continue;
+        }
+        if (top.indent === indent) {
+          if (top.list.kind !== prefix.kind) {
+            top.list = openList(top.container, prefix.kind, start);
+          }
+          top.list.items.push(item);
+          break;
+        }
+        if (top.indent !== "" && !indent.startsWith(top.indent)) {
+          if (listStack.length > 1) {
+            listStack.pop();
+            continue;
+          }
+          top.indent = indent;
+          if (top.list.kind !== prefix.kind) {
+            top.list = openList(top.container, prefix.kind, start);
+          }
+          top.list.items.push(item);
+          break;
+        }
+        const parent = top.list.items.at(-1);
+        if (!parent) {
+          top.list.items.push(item);
+          break;
+        }
+        const childList = openList(parent.children, prefix.kind, start);
+        listStack.push({ indent, list: childList, container: parent.children });
+        childList.items.push(item);
+        break;
+      }
+      continue;
+    }
+
+    // 8. Plain paragraph line (never turns 4-space indented prose into a code block, matching TipTap)
+    flushQuote();
+    flushLists();
+    paragraphLines.push(line);
+  }
+
+  flushParagraph();
+  flushQuote();
+  flushLists();
+
+  const fragment = blocks.join("\n");
   return `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="${BODY_STYLE}">${fragment}</body></html>`;
 }

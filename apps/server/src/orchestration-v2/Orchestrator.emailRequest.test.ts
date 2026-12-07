@@ -336,7 +336,6 @@ it.effect(
         type: "thread.settle",
         commandId: CommandId.make("settle-for-guard"),
         threadId,
-        settled: true,
       });
       const statusMismatch = yield* orchestrator
         .dispatch({

@@ -145,6 +145,8 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
     }
   }
   const panelHasFocusRef = useRef(false);
+  const replyModalOpenRef = useRef(false);
+  const paginatingRef = useRef(false);
   const panelThreadId = pendingEmailRequests[0]?.threadId;
 
   useRegisterMobileEmailDraftTransport(props.environmentId, panelThreadId);
@@ -166,6 +168,17 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
     panelHasFocusRef.current = focused;
     setPanelHasFocus(focused);
     onInputFocusChange?.(focused);
+    if (!focused && stackedNow && !paginatingRef.current && !replyModalOpenRef.current) {
+      setAutoCollapsedForBlocking(true);
+    }
+  };
+
+  const handleReplyModalOpenChange = (open: boolean) => {
+    replyModalOpenRef.current = open;
+    setReplyModalOpen(open);
+    if (!open && stackedNow && !paginatingRef.current && !panelHasFocusRef.current) {
+      setAutoCollapsedForBlocking(true);
+    }
   };
 
   const matchedIndex =
@@ -197,8 +210,12 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
     const wrapped = (nextIndex + total) % total;
     const nextItem = pendingEmailRequests[wrapped];
     if (!nextItem || nextItem.id === activeItem.id) return;
+    paginatingRef.current = true;
     void emailDraftController.flushDraft(props.environmentId, activeItem.threadId, activeItem.id);
     setSelectedId(nextItem.id);
+    queueMicrotask(() => {
+      paginatingRef.current = false;
+    });
   };
 
   const collapsePanel = () => {
@@ -329,7 +346,7 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
         environmentId={props.environmentId}
         item={activeItem}
         onInputFocusChange={handlePanelFocusChange}
-        onReplyModalOpenChange={setReplyModalOpen}
+        onReplyModalOpenChange={handleReplyModalOpenChange}
       />
     </Animated.View>
   );
@@ -369,6 +386,7 @@ function PendingEmailDraftEditor(props: {
     answering,
     agentConflictRevision,
     agentConflictByAgent,
+    operationError,
     pendingUploads,
     pendingReplyResolutions,
   } = snapshot;
@@ -405,7 +423,7 @@ function PendingEmailDraftEditor(props: {
   const skipNextReplyAccountSearchRef = useRef<string | undefined>(undefined);
 
   const showCopies = showCopiesManual;
-  const visibleError = error ?? snapshot.syncError;
+  const visibleError = error ?? operationError ?? snapshot.syncError;
   const submitting = answering;
 
   // Track focused field keys in a Set so duplicate Android onFocus deliveries never drift,
@@ -569,9 +587,15 @@ function PendingEmailDraftEditor(props: {
     });
   };
 
+  const recordDraftOperationError = (message: string) => {
+    setError(message);
+    emailDraftController.setOperationError(props.environmentId, item.threadId, item.id, message);
+  };
+
   const attachPicked = async (kind: "files" | "media") => {
     if (locked) return;
     setError(null);
+    emailDraftController.setOperationError(props.environmentId, item.threadId, item.id, null);
     const snapBeforePick = emailDraftController.getSnapshot(props.environmentId, item);
     const existingCountBeforePick =
       snapBeforePick.fields.attachments.length + snapBeforePick.pendingUploadFileCount;
@@ -598,7 +622,7 @@ function PendingEmailDraftEditor(props: {
       pickerError = picked.error;
     }
     if (pickerError) {
-      setError(pickerError);
+      recordDraftOperationError(pickerError);
     }
     if (pickedList.length === 0) return;
     const latestSnap = emailDraftController.getSnapshot(props.environmentId, item);
@@ -607,7 +631,7 @@ function PendingEmailDraftEditor(props: {
       bytes: latestSnap.pendingUploadBytes,
     });
     if (validation.error !== null) {
-      setError(validation.error);
+      recordDraftOperationError(validation.error);
     }
     const eligible = validation.accepted;
     const eligibleSet = new Set(eligible);
@@ -630,7 +654,9 @@ function PendingEmailDraftEditor(props: {
           uploadComposerAttachment(props.environmentId, att),
         )
           .catch((err: unknown) => {
-            setError(err instanceof Error ? err.message : gt("Could not upload attachment."));
+            recordDraftOperationError(
+              err instanceof Error ? err.message : gt("Could not upload attachment."),
+            );
             return null;
           })
           .finally(() => {

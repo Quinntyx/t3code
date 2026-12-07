@@ -931,12 +931,14 @@ const make = Effect.gen(function* () {
             ) {
               nextAccount = derived.suggestedAccount;
             }
-            if (
-              request.to === undefined &&
-              (nextTo.length === 0 || switchingReplyTarget) &&
-              derived.suggestedTo.length > 0
-            ) {
-              nextTo = derived.suggestedTo;
+            if (request.to === undefined) {
+              if (switchingReplyTarget) {
+                // Always replace `To` when switching reply targets so a target with no usable sender
+                // never silently retains the previous draft's recipient.
+                nextTo = derived.suggestedTo;
+              } else if (nextTo.length === 0 && derived.suggestedTo.length > 0) {
+                nextTo = derived.suggestedTo;
+              }
             }
             if (
               request.cc === undefined &&
