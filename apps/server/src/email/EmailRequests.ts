@@ -21,7 +21,6 @@ import {
   type OrchestrationV2EmailAttachment,
   type OrchestrationV2EmailDraft,
   type OrchestrationV2EmailEditedField,
-  type OrchestrationV2EmailReplyContext,
   type OrchestrationV2Notification,
   type OrchestrationV2TurnItem,
   type OrchestratorMcpComposeEmailInput,
@@ -62,6 +61,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { findAercAccount } from "./aercAccounts.ts";
+import { deriveReplyFields, extractEmailAddress } from "./emailReply.ts";
 import * as Mailer from "./Mailer.ts";
 import * as MailInbox from "./MailInbox.ts";
 
@@ -111,34 +111,6 @@ const inferMimeType = (filename: string): string => {
   const dot = filename.lastIndexOf(".");
   if (dot < 0) return "application/octet-stream";
   return MIME_BY_EXT[filename.slice(dot).toLowerCase()] ?? "application/octet-stream";
-};
-
-const extractEmailAddress = (raw: string): string => {
-  const angle = /<([^<>\s]+@[^<>\s]+)>/.exec(raw)?.[1];
-  return (angle ?? raw).trim().toLowerCase();
-};
-
-const parseHeaderAddressList = (headerValue: string | undefined): Array<string> => {
-  if (!headerValue) return [];
-  const result: Array<string> = [];
-  let current = "";
-  let quoted = false;
-  let angled = false;
-  for (const ch of headerValue) {
-    if (ch === '"') quoted = !quoted;
-    else if (ch === "<") angled = true;
-    else if (ch === ">") angled = false;
-    if (!quoted && !angled && (ch === "," || ch === ";")) {
-      const trimmed = current.trim();
-      if (trimmed) result.push(trimmed);
-      current = "";
-      continue;
-    }
-    current += ch;
-  }
-  const trimmed = current.trim();
-  if (trimmed) result.push(trimmed);
-  return result;
 };
 
 const normalizeDraft = (draft: OrchestrationV2EmailDraft) => ({
@@ -515,17 +487,83 @@ const make = Effect.gen(function* () {
     );
   });
 
-  // Per-caller read receipts (`${turnItemId}\0${requestNamespace}` -> highest revision read/authored)
+  // Per-caller read receipts (`${turnItemId}\0${requestNamespace}` -> `{ threadId, revision }`)
   // so one MCP session's read cannot satisfy another session's read-before-edit guard.
-  const sessionSeenRevision = new Map<string, number>();
+  const sessionSeenRevision = new Map<
+    string,
+    { readonly threadId: ThreadId; readonly revision: number }
+  >();
   const sessionSeenKey = (turnItemId: string, requestNamespace: string) =>
     `${turnItemId}\u0000${requestNamespace}`;
+  const recordSessionSeen = (
+    threadId: ThreadId,
+    turnItemId: string,
+    requestNamespace: string,
+    revision: number,
+  ) => {
+    const key = sessionSeenKey(turnItemId, requestNamespace);
+    const prev = sessionSeenRevision.get(key);
+    if (prev === undefined || revision > prev.revision) {
+      sessionSeenRevision.set(key, { threadId, revision });
+    }
+  };
   const clearSessionSeenForCard = (turnItemId: string) => {
     const prefix = `${turnItemId}\u0000`;
     for (const key of sessionSeenRevision.keys()) {
       if (key.startsWith(prefix)) sessionSeenRevision.delete(key);
     }
   };
+  const pruneSessionSeenForThread = (threadId: ThreadId, pendingIds: ReadonlySet<string>) => {
+    for (const [key, entry] of sessionSeenRevision) {
+      if (entry.threadId !== threadId) continue;
+      const card = key.slice(0, key.indexOf("\u0000"));
+      if (!pendingIds.has(card)) {
+        sessionSeenRevision.delete(key);
+      }
+    }
+  };
+
+  const ownedDraftAttachmentId = (att: OrchestrationV2EmailAttachment): string | null => {
+    if (att.source.kind === "uploaded") {
+      return att.source.attachmentId.startsWith("pending-") ? null : att.source.attachmentId;
+    }
+    if (att.source.kind === "host_file") {
+      return att.source.stagedAttachmentId ?? null;
+    }
+    return null;
+  };
+
+  // Reclaims thread-storage blobs exclusively owned by a draft once removed from `nextAttachments`.
+  const reclaimRemovedDraftAttachments = Effect.fnUntraced(function* (
+    previousAttachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
+    nextAttachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
+  ) {
+    if (
+      previousAttachments.length === 0 ||
+      Option.isNone(serverConfig) ||
+      Option.isNone(fileSystem)
+    ) {
+      return;
+    }
+    const nextOwnedIds = new Set<string>();
+    for (const att of nextAttachments) {
+      const id = ownedDraftAttachmentId(att);
+      if (id !== null) nextOwnedIds.add(id);
+    }
+    const pathsToRemove: Array<string> = [];
+    for (const att of previousAttachments) {
+      const id = ownedDraftAttachmentId(att);
+      if (id === null || nextOwnedIds.has(id)) continue;
+      const filePath = resolveAttachmentPathById({
+        attachmentsDir: serverConfig.value.attachmentsDir,
+        attachmentId: id,
+      });
+      if (filePath !== null) {
+        pathsToRemove.push(filePath);
+      }
+    }
+    yield* cleanupStagedFiles(pathsToRemove);
+  });
 
   const loadEmailCards = (threadId: ThreadId) =>
     threadManagement
@@ -536,6 +574,7 @@ const make = Effect.gen(function* () {
       .pipe(
         Effect.map((records) => {
           if (records.thread.deletedAt !== null) {
+            pruneSessionSeenForThread(threadId, new Set());
             return { thread: records.thread, items: [] as Array<EmailRequestItem> };
           }
           const rolledBackRunIds = new Set(
@@ -546,6 +585,10 @@ const make = Effect.gen(function* () {
               candidate.type === "email_request" &&
               (candidate.runId === null || !rolledBackRunIds.has(candidate.runId)),
           );
+          const pendingIds = new Set(
+            items.filter((item) => item.emailStatus === "pending").map((item) => item.id),
+          );
+          pruneSessionSeenForThread(threadId, pendingIds);
           return { thread: records.thread, items };
         }),
       );
@@ -569,76 +612,7 @@ const make = Effect.gen(function* () {
     const reply = yield* inbox.value
       .replyContext(ref)
       .pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
-    const header = (name: string) =>
-      reply.headers[name] ??
-      Object.entries(reply.headers).find(([key]) => key.toLowerCase() === name)?.[1];
-    const originalId =
-      header("message-id")?.match(/<[^<>\s]+>/)?.[0] ??
-      (/^[^<>\s"]+$/.test(reply.messageId) ? `<${reply.messageId}>` : undefined);
-    const references =
-      originalId === undefined
-        ? undefined
-        : [
-            ...new Set([
-              ...(header("references")?.match(/<[^<>\s]+>/g) ?? []).slice(-20),
-              originalId,
-            ]),
-          ];
-    const matchedAccount = findAercAccount(accounts, reply.account);
-    const ownEmail = matchedAccount ? extractEmailAddress(matchedAccount.from) : null;
-    const replyToAddresses = parseHeaderAddressList(header("reply-to"));
-    const fromAddresses = parseHeaderAddressList(header("from"));
-    const toAddresses = parseHeaderAddressList(header("to"));
-    const ccAddresses = parseHeaderAddressList(header("cc"));
-    const isFromSelf =
-      ownEmail !== null &&
-      fromAddresses.length > 0 &&
-      fromAddresses.every((addr) => extractEmailAddress(addr) === ownEmail);
-    const nonSelfToAddresses =
-      ownEmail === null
-        ? toAddresses
-        : toAddresses.filter((addr) => extractEmailAddress(addr) !== ownEmail);
-    const suggestedTo =
-      replyToAddresses.length > 0
-        ? replyToAddresses
-        : isFromSelf && nonSelfToAddresses.length > 0
-          ? nonSelfToAddresses
-          : fromAddresses;
-    const seenAddresses = new Set<string>(suggestedTo.map(extractEmailAddress));
-    if (ownEmail) seenAddresses.add(ownEmail);
-    const suggestedCc: Array<string> = [];
-    if (replyAll) {
-      for (const candidate of [...toAddresses, ...ccAddresses]) {
-        const normalized = extractEmailAddress(candidate);
-        if (!normalized || seenAddresses.has(normalized)) continue;
-        seenAddresses.add(normalized);
-        suggestedCc.push(candidate);
-      }
-    }
-    const originalSubject = header("subject")?.trim();
-    const suggestedSubject =
-      originalSubject === undefined || originalSubject === ""
-        ? ""
-        : /^re:/i.test(originalSubject)
-          ? originalSubject
-          : `Re: ${originalSubject}`;
-    const replyTo: OrchestrationV2EmailReplyContext = {
-      account: reply.account,
-      messageId: reply.messageId,
-      ...(originalSubject ? { subject: originalSubject } : {}),
-      ...(header("from") ? { from: header("from") } : {}),
-      ...(header("date") ? { date: header("date") } : {}),
-    };
-    return {
-      reply,
-      replyTo,
-      inReplyTo: originalId,
-      references,
-      suggestedAccount: matchedAccount?.name,
-      suggestedTo,
-      suggestedCc,
-      suggestedSubject,
-    };
+    return deriveReplyFields(reply, accounts, replyAll);
   });
 
   const cleanupStagedFiles = (paths: ReadonlyArray<string>) =>
@@ -900,12 +874,20 @@ const make = Effect.gen(function* () {
       }
       const threadSegment = toSafeThreadAttachmentSegment(threadId);
       const normalized: Array<OrchestrationV2EmailAttachment> = [];
+      const seenAttachmentIds = new Set<string>();
       const pendingClaims: Array<{
         readonly filename: string;
         readonly currentPath: string;
         readonly finalPath: string;
       }> = [];
       for (const att of incoming) {
+        if (seenAttachmentIds.has(att.id)) {
+          return yield* new EmailRequestError({
+            reason: "invalid_attachment",
+            detail: `Duplicate attachment ID "${att.id}".`,
+          });
+        }
+        seenAttachmentIds.add(att.id);
         if (att.source.kind === "host_file") {
           const byId = existingById.get(att.id);
           const trusted =
@@ -1065,17 +1047,23 @@ const make = Effect.gen(function* () {
         const fs = fileSystem.value;
         yield* Effect.gen(function* () {
           for (const claim of pendingClaims) {
-            yield* fs.copyFile(claim.currentPath, claim.finalPath).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new EmailRequestError({
-                    reason: "invalid_attachment",
-                    detail: `Could not claim attachment "${claim.filename}".`,
-                    cause,
+            yield* Effect.uninterruptible(
+              fs.copyFile(claim.currentPath, claim.finalPath).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    copiedPaths.push(claim.finalPath);
                   }),
+                ),
+                Effect.mapError(
+                  (cause) =>
+                    new EmailRequestError({
+                      reason: "invalid_attachment",
+                      detail: `Could not claim attachment "${claim.filename}".`,
+                      cause,
+                    }),
+                ),
               ),
             );
-            copiedPaths.push(claim.finalPath);
           }
         }).pipe(Effect.tapError(() => cleanupStagedFiles(copiedPaths)));
       }
@@ -1306,7 +1294,12 @@ const make = Effect.gen(function* () {
           failure("orchestration_error", `Could not read the email: ${errorMessage(error)}`),
         ),
       );
-      if (existing !== undefined) return resultOf(existing);
+      if (existing !== undefined) {
+        if (existing.emailStatus === "pending") {
+          recordSessionSeen(threadId, existing.id, requestNamespace, existing.draftRevision ?? 1);
+        }
+        return resultOf(existing);
+      }
     }
     const derivedReply =
       request.replyTo === undefined
@@ -1404,7 +1397,7 @@ const make = Effect.gen(function* () {
           failure("orchestration_error", `Could not record the email: ${errorMessage(error)}`),
         ),
       );
-    sessionSeenRevision.set(sessionSeenKey(turnItemId, requestNamespace), 1);
+    recordSessionSeen(threadId, turnItemId, requestNamespace, 1);
     yield* Effect.annotateCurrentSpan({ "email_request.status": "pending" });
     return pendingResult(turnItemId, 1);
   });
@@ -1459,7 +1452,7 @@ const make = Effect.gen(function* () {
                 ),
               );
           }
-          sessionSeenRevision.set(sessionSeenKey(fresh.id, requestNamespace), currentRev);
+          recordSessionSeen(threadId, fresh.id, requestNamespace, currentRev);
           return fresh;
         }),
       );
@@ -1515,12 +1508,13 @@ const make = Effect.gen(function* () {
           const currentRev = item.draftRevision ?? 1;
           const seenRev = item.agentSeenRevision ?? currentRev;
           const callerSeenRev =
-            sessionSeenRevision.get(sessionSeenKey(item.id, requestNamespace)) ?? 0;
+            sessionSeenRevision.get(sessionSeenKey(item.id, requestNamespace))?.revision ?? 0;
           if (currentRev > seenRev || callerSeenRev < currentRev) {
-            return yield* failure(
-              "conflict",
-              "This email draft has unread changes for your session. Call read_email_draft first so you do not overwrite user or concurrent edits.",
-            );
+            const detail =
+              currentRev === seenRev && item.lastEditedBy === "agent"
+                ? "Call read_email_draft in this session before calling edit_email_draft so you have the latest draft contents."
+                : "This email draft has unread changes for your session. Call read_email_draft first so you do not overwrite user or concurrent edits.";
+            return yield* failure("conflict", detail);
           }
           if (request.expectedRevision !== currentRev) {
             return yield* failure(
@@ -1712,7 +1706,11 @@ const make = Effect.gen(function* () {
                 ),
               ),
             );
-          sessionSeenRevision.set(sessionSeenKey(item.id, requestNamespace), nextRev);
+          recordSessionSeen(threadId, item.id, requestNamespace, nextRev);
+          yield* reclaimRemovedDraftAttachments(
+            item.draft.attachments ?? [],
+            nextDraft.attachments ?? [],
+          );
           return {
             status: "updated" as const,
             turnItemId: item.id,
@@ -1802,6 +1800,10 @@ const make = Effect.gen(function* () {
             Effect.tapError(() => cleanupStagedFiles(claimedPaths)),
             Effect.mapError((cause) => new EmailRequestError({ reason: "record_failed", cause })),
           );
+        yield* reclaimRemovedDraftAttachments(
+          item.draft.attachments ?? [],
+          nextDraft.attachments ?? [],
+        );
         return {
           draft: nextDraft,
           revision: nextRev,
@@ -1930,6 +1932,10 @@ const make = Effect.gen(function* () {
         edited,
         nextRev,
       ).pipe(Effect.tapError(() => cleanupStagedFiles(discardClaimedPaths)));
+      yield* reclaimRemovedDraftAttachments(
+        item.draft.attachments ?? [],
+        discardedDraft.attachments ?? [],
+      );
       clearSessionSeenForCard(item.id);
       return;
     }
@@ -1982,6 +1988,7 @@ const make = Effect.gen(function* () {
       edited,
       nextRev,
     ).pipe(Effect.retry({ schedule: Schedule.exponential("200 millis"), times: 4 }));
+    yield* reclaimRemovedDraftAttachments(item.draft.attachments ?? [], sent.attachments ?? []);
     clearSessionSeenForCard(item.id);
   });
 

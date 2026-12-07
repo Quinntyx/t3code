@@ -7448,6 +7448,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           json_extract(attachment.value, '$.source.stagedAttachmentId')
         ) IS NOT NULL
         AND ${runOrdinalBetween("item.run_id", from, through)}
+      UNION
+      SELECT DISTINCT COALESCE(
+        json_extract(attachment.value, '$.source.attachmentId'),
+        json_extract(attachment.value, '$.source.stagedAttachmentId')
+      ) AS id
+      FROM orchestration_v2_projection_turn_items AS item,
+        json_each(item.payload_json, '$.lastAgentDraft.attachments') AS attachment
+      WHERE item.thread_id = ${threadId}
+        AND item.type = 'email_request'
+        AND COALESCE(
+          json_extract(attachment.value, '$.source.attachmentId'),
+          json_extract(attachment.value, '$.source.stagedAttachmentId')
+        ) IS NOT NULL
+        AND ${runOrdinalBetween("item.run_id", from, through)}
     `,
       ]);
       return [

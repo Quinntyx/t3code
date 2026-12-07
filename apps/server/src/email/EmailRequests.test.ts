@@ -18,7 +18,11 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
-import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
+import {
+  createPendingAttachmentId,
+  resolveAttachmentPath,
+  resolveAttachmentPathById,
+} from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { emailRecordReplaces } from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -1291,4 +1295,125 @@ it.effect("allows workspace files starting with '..' and hides drafts from rolle
       );
     }).pipe(Effect.provide(NodeServices.layer)),
   ),
+);
+
+it.effect(
+  "reclaims draft-owned blobs when attachments are removed and rejects duplicate attachment IDs",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-email-reclaim-" });
+        const workspaceRoot = path.join(tempRoot, "workspace");
+        const baseDir = path.join(tempRoot, "t3home");
+        const attachmentsDir = path.join(baseDir, "userdata", "attachments");
+        yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+        yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+
+        const reportPath = path.join(workspaceRoot, "report.txt");
+        yield* fs.writeFileString(reportPath, "staged-payload");
+        const pendingId = createPendingAttachmentId("pdf");
+        const pendingPath = resolveAttachmentPath({
+          attachmentsDir,
+          attachment: {
+            type: "file",
+            id: pendingId,
+            name: "doc.pdf",
+            mimeType: "application/pdf",
+            sizeBytes: 16,
+          },
+        });
+        assert.isNotNull(pendingPath);
+        yield* fs.writeFileString(pendingPath!, "uploaded-payload");
+
+        yield* withService(
+          ({ service }) =>
+            Effect.gen(function* () {
+              const created = yield* service.draft({
+                ...draftInput,
+                request: {
+                  ...draftInput.request,
+                  attachments: [{ path: "report.txt" }],
+                },
+              });
+              if (created.status !== "pending") assert.fail("expected pending");
+              const filesAfterStage = yield* fs.readDirectory(attachmentsDir);
+              // Pending upload + 1 staged workspace file.
+              assert.equal(filesAfterStage.length, 2);
+
+              // Reject duplicate attachment IDs cleanly before claiming.
+              const dupErr = yield* service
+                .updateDraft({
+                  threadId,
+                  turnItemId: created.turnItemId,
+                  baseRevision: 1,
+                  draft: {
+                    ...drafted,
+                    attachments: [
+                      {
+                        id: "dup-id",
+                        filename: "a.pdf",
+                        mimeType: "application/pdf",
+                        sizeBytes: 16,
+                        source: { kind: "uploaded", attachmentId: pendingId },
+                      },
+                      {
+                        id: "dup-id",
+                        filename: "b.pdf",
+                        mimeType: "application/pdf",
+                        sizeBytes: 16,
+                        source: { kind: "uploaded", attachmentId: pendingId },
+                      },
+                    ],
+                  },
+                })
+                .pipe(Effect.flip);
+              assert.equal(dupErr.reason, "invalid_attachment");
+
+              // Claim the uploaded file and remove the staged workspace file -> staged blob must be reclaimed!
+              const rev2 = yield* service.updateDraft({
+                threadId,
+                turnItemId: created.turnItemId,
+                baseRevision: 1,
+                draft: {
+                  ...drafted,
+                  attachments: [
+                    {
+                      id: "att-upload",
+                      filename: "doc.pdf",
+                      mimeType: "application/pdf",
+                      sizeBytes: 16,
+                      source: { kind: "uploaded", attachmentId: pendingId },
+                    },
+                  ],
+                },
+              });
+              const claimedId =
+                rev2.draft.attachments?.[0]?.source.kind === "uploaded"
+                  ? rev2.draft.attachments[0].source.attachmentId
+                  : "";
+              assert.isTrue(claimedId.length > 0 && !claimedId.startsWith("pending-"));
+              const claimedPath = resolveAttachmentPathById({
+                attachmentsDir,
+                attachmentId: claimedId,
+              });
+              assert.isNotNull(claimedPath);
+              assert.isTrue(yield* fs.exists(claimedPath!));
+              // Only the original pending upload and the newly claimed copy remain (staged workspace blob reclaimed).
+              assert.equal((yield* fs.readDirectory(attachmentsDir)).length, 2);
+
+              // Now remove the claimed upload -> claimed blob must be reclaimed too!
+              yield* service.updateDraft({
+                threadId,
+                turnItemId: created.turnItemId,
+                baseRevision: rev2.revision,
+                draft: { ...drafted, attachments: [] },
+              });
+              assert.isFalse(yield* fs.exists(claimedPath!));
+            }),
+          { workspaceRoot, baseDir, attachmentsDir },
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+    ),
 );

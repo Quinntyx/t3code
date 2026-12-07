@@ -1498,11 +1498,27 @@ export function useComposerSend(input: ComposerSendInput) {
     // Keep new-thread flows from reusing this draft while attachments and worktree setup settle.
     if (sentDraftThreadRef) markPromotedDraftThreadByRef(sentDraftThreadRef);
     if (scratchOverride === undefined) {
+      // Preserve any new prompt text typed while async pre-send awaits (such as email draft flush) were running.
+      const liveDraftBeforeClear =
+        detachedOverride === undefined
+          ? useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)
+          : undefined;
+      const preservedPrompt =
+        liveDraftBeforeClear && liveDraftBeforeClear.prompt !== promptAtSend
+          ? liveDraftBeforeClear.prompt.startsWith(promptAtSend)
+            ? liveDraftBeforeClear.prompt.slice(promptAtSend.length)
+            : liveDraftBeforeClear.prompt
+          : "";
       clearComposerDraftContent(composerDraftTarget);
+      if (preservedPrompt.length > 0) {
+        setComposerDraftPrompt(composerDraftTarget, preservedPrompt);
+      }
       // The prompt ref and cursor belong to the thread on screen, which may no longer be this one.
       if (currentRouteThreadKeyRef.current === routeThreadKey) {
-        promptRef.current = "";
-        composerRef.current?.resetCursorState();
+        promptRef.current = preservedPrompt;
+        if (preservedPrompt.length === 0) {
+          composerRef.current?.resetCursorState();
+        }
       }
     }
 

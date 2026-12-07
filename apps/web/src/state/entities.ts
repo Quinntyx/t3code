@@ -49,6 +49,9 @@ const EMPTY_VISIBLE_TURN_ITEMS: ReadonlyArray<OrchestrationV2ProjectedTurnItem> 
 const EMPTY_PENDING_EMAIL_REQUESTS_ATOM = Atom.make<ReadonlyArray<EmailRequestItem>>(
   Object.freeze([]),
 ).pipe(Atom.withLabel("web-pending-email-requests:empty"));
+const FALSE_BOOLEAN_ATOM = Atom.make(false).pipe(
+  Atom.withLabel("web-pending-email-requests-loaded:empty"),
+);
 
 const EMPTY_PROJECT_ATOM = Atom.make<EnvironmentProject | null>(null).pipe(
   Atom.withLabel("web-project:empty"),
@@ -292,6 +295,15 @@ export function usePendingEmailRequests(
     ref === null
       ? EMPTY_PENDING_EMAIL_REQUESTS_ATOM
       : environmentThreadDetails.pendingEmailRequestsAtom(ref),
+  );
+}
+
+/** True once the thread projection is loaded, so empty pending email lists can safely prune stale sessions. */
+export function usePendingEmailRequestsLoaded(ref: ScopedThreadRef | null): boolean {
+  return useAtomValue(
+    ref === null
+      ? FALSE_BOOLEAN_ATOM
+      : environmentThreadDetails.pendingEmailRequestsLoadedAtom(ref),
   );
 }
 

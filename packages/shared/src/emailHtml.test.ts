@@ -79,5 +79,22 @@ describe("renderEmailMarkdownToHtml", () => {
     expect(html).toContain('<ol start="2"');
     expect(html).toContain("Start here</li>");
     expect(html).toContain("Next</li>");
+
+    // 4-space indented line after a paragraph stays paragraph continuation, not a <pre> code block.
+    const indented = renderEmailMarkdownToHtml("Notes\n    2. indented continuation");
+    expect(indented).not.toContain("<pre");
+  });
+
+  it("preserves literal underscore paths like TipTap while keeping prose emphasis intact", () => {
+    const html = renderEmailMarkdownToHtml(
+      "Check _build_/file.ts and __init__.py, plus _yes_/_no_ and `_code_/_path_.ts` and <https://example.com/_a_/b>.",
+    );
+    expect(html).toContain("_build_/file.ts");
+    expect(html).not.toContain("<em>build</em>");
+    expect(html).toContain("__init__.py");
+    expect(html).not.toContain("<strong>init</strong>");
+    expect(html).toContain("<em>yes</em>/<em>no</em>");
+    expect(html).toContain(">_code_/_path_.ts</code>");
+    expect(html).toContain('href="https://example.com/_a_/b"');
   });
 });

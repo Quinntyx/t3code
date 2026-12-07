@@ -155,14 +155,7 @@ export function applyResolvedEmailReply(
         resolved.suggestedCc.filter((addr) => !nextToSet.has(extractNormalizedEmail(addr))),
       )
     : "";
-  const shouldReplaceSubject =
-    !current.subject.trim() ||
-    /^re:/i.test(current.subject.trim()) ||
-    current.replyTo !== undefined ||
-    current.inReplyTo !== undefined;
-  const nextSubject = shouldReplaceSubject
-    ? resolved.suggestedSubject || current.subject
-    : current.subject;
+  const nextSubject = resolved.suggestedSubject || current.subject;
   return {
     ...current,
     account: nextAccount,
@@ -292,6 +285,7 @@ export interface EmailDraftSnapshot {
   readonly seenServerRevision: number;
   readonly dirty: boolean;
   readonly agentConflictRevision: number | null;
+  readonly agentConflictByAgent: boolean;
   readonly syncError: string | null;
   readonly pendingUploads: number;
   readonly pendingUploadFileCount: number;
@@ -314,6 +308,9 @@ interface DraftSession {
   syncEpoch: number;
   /** Monotonic counter bumped on every local user edit so canonical server responses never trigger retry loops. */
   localEditVersion: number;
+  /** Monotonic sequence and active token for per-draft reply lookups so stale/cleared results never apply. */
+  replyOpSeq: number;
+  activeReplyOpId: number | null;
   transport: EmailDraftSyncTransport | null;
   syncTimer: ReturnType<typeof setTimeout> | null;
   syncLoop: Promise<boolean> | null;
@@ -358,6 +355,7 @@ function buildFallbackSnapshot(
     seenServerRevision: rev,
     dirty: false,
     agentConflictRevision: null,
+    agentConflictByAgent: false,
     syncError: null,
     pendingUploads: 0,
     pendingUploadFileCount: 0,
@@ -388,6 +386,7 @@ function createSession(
       seenServerRevision: rev,
       dirty: false,
       agentConflictRevision: null,
+      agentConflictByAgent: false,
       syncError: null,
       pendingUploads: 0,
       pendingUploadFileCount: 0,
@@ -399,6 +398,8 @@ function createSession(
     serverDraft: item.draft,
     syncEpoch: 0,
     localEditVersion: 0,
+    replyOpSeq: 0,
+    activeReplyOpId: null,
     transport: transport ?? null,
     syncTimer: null,
     syncLoop: null,
@@ -446,6 +447,7 @@ function reconcileSessionWithItem(
       seenServerRevision: incomingRev,
       dirty: false,
       agentConflictRevision: null,
+      agentConflictByAgent: false,
       syncError: null,
       externalBodyVersion: session.snapshot.externalBodyVersion + (bodyChanged ? 1 : 0),
     };
@@ -463,6 +465,10 @@ function reconcileSessionWithItem(
     ...session.snapshot,
     seenServerRevision: incomingRev,
     agentConflictRevision: nextConflict,
+    agentConflictByAgent:
+      nextConflict === null
+        ? false
+        : item.lastEditedBy === "agent" || session.snapshot.agentConflictByAgent,
   };
   return true;
 }
@@ -543,6 +549,7 @@ function runSerializedSync(session: DraftSession): Promise<boolean> {
             ...session.snapshot,
             seenServerRevision: session.serverRevision,
             agentConflictRevision: Math.max(session.serverRevision, sentBaseRevision + 1),
+            agentConflictByAgent: session.snapshot.agentConflictByAgent,
             syncError: null,
           };
           notifyKey(session.key);
@@ -613,6 +620,7 @@ function runSerializedSync(session: DraftSession): Promise<boolean> {
           seenServerRevision: res.result.revision,
           dirty: false,
           agentConflictRevision: null,
+          agentConflictByAgent: false,
           syncError: null,
           externalBodyVersion: session.snapshot.externalBodyVersion + (bodyNormalized ? 1 : 0),
         };
@@ -854,27 +862,142 @@ export const emailDraftController = {
   beginReplyResolution(
     environmentId: EnvironmentId,
     item: Pick<EmailRequestItem, "id" | "threadId" | "draft" | "draftRevision">,
-  ): void {
+  ): number {
     const key = sessionKey(environmentId, item.threadId, item.id);
     const session = sessions.get(key) ?? createSession(environmentId, item);
+    const opId = ++session.replyOpSeq;
+    session.activeReplyOpId = opId;
+    if (session.snapshot.pendingReplyResolutions !== 1) {
+      session.snapshot = {
+        ...session.snapshot,
+        pendingReplyResolutions: 1,
+      };
+      notifyKey(key);
+    }
+    return opId;
+  },
+
+  /** Applies a resolved reply target only if `opId` is still the latest active reply lookup for this draft. */
+  applyReplyResolution(
+    environmentId: EnvironmentId,
+    item: Pick<EmailRequestItem, "id" | "threadId" | "draft" | "draftRevision" | "accounts">,
+    opId: number,
+    resolved: EmailResolveReplyResult,
+    replyAll: boolean,
+  ): boolean {
+    const key = sessionKey(environmentId, item.threadId, item.id);
+    const session = sessions.get(key);
+    if (session === undefined || session.activeReplyOpId !== opId) {
+      return false;
+    }
+    session.activeReplyOpId = null;
     session.snapshot = {
       ...session.snapshot,
-      pendingReplyResolutions: session.snapshot.pendingReplyResolutions + 1,
+      pendingReplyResolutions: 0,
+    };
+    const nextFields = applyResolvedEmailReply(
+      session.snapshot.fields,
+      item.accounts,
+      resolved,
+      replyAll,
+    );
+    this.edit(environmentId, item, nextFields, { immediateSync: true });
+    return true;
+  },
+
+  /** Clears the draft's reply reference and invalidates any in-flight reply lookup. */
+  clearReplyTarget(
+    environmentId: EnvironmentId,
+    item: Pick<EmailRequestItem, "id" | "threadId" | "draft" | "draftRevision">,
+  ): EmailDraftSnapshot {
+    const key = sessionKey(environmentId, item.threadId, item.id);
+    const session = sessions.get(key) ?? createSession(environmentId, item);
+    session.replyOpSeq += 1;
+    session.activeReplyOpId = null;
+    if (session.snapshot.pendingReplyResolutions !== 0) {
+      session.snapshot = {
+        ...session.snapshot,
+        pendingReplyResolutions: 0,
+      };
+    }
+    return this.edit(
+      environmentId,
+      item,
+      {
+        ...session.snapshot.fields,
+        replyTo: undefined,
+        inReplyTo: undefined,
+        references: undefined,
+      },
+      { immediateSync: true },
+    );
+  },
+
+  endReplyResolution(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    turnItemId: string,
+    opId?: number,
+  ): void {
+    const key = sessionKey(environmentId, threadId, turnItemId);
+    const session = sessions.get(key);
+    if (session === undefined) return;
+    if (opId !== undefined && session.activeReplyOpId !== opId) return;
+    session.activeReplyOpId = null;
+    if (session.snapshot.pendingReplyResolutions === 0) return;
+    session.snapshot = {
+      ...session.snapshot,
+      pendingReplyResolutions: 0,
     };
     notifyKey(key);
   },
 
-  endReplyResolution(environmentId: EnvironmentId, threadId: ThreadId, turnItemId: string): void {
-    const key = sessionKey(environmentId, threadId, turnItemId);
-    const session = sessions.get(key);
-    if (session === undefined) return;
-    const nextCount = Math.max(0, session.snapshot.pendingReplyResolutions - 1);
-    if (nextCount === session.snapshot.pendingReplyResolutions) return;
-    session.snapshot = {
-      ...session.snapshot,
-      pendingReplyResolutions: nextCount,
-    };
-    notifyKey(key);
+  /** Shared Send/Discard orchestration: flushes edits, checks locks/conflicts, dispatches answer, and ingests conflicts. */
+  async answerDraft(
+    environmentId: EnvironmentId,
+    item: Pick<EmailRequestItem, "id" | "threadId" | "draft" | "draftRevision">,
+    type: "send" | "discard",
+    executeAnswer: (
+      input: EmailRequestAnswerInput,
+    ) => Promise<
+      | { readonly ok: true }
+      | { readonly ok: false; readonly interrupted: true }
+      | { readonly ok: false; readonly interrupted: false; readonly failure: unknown }
+    >,
+    resolve: MFunctionType = mFallback,
+  ): Promise<{ readonly ok: boolean; readonly error: string | null }> {
+    await this.flushDraft(environmentId, item.threadId, item.id);
+    const latestSnap = this.getSnapshot(environmentId, item);
+    if (
+      type === "send" &&
+      (latestSnap.pendingUploads > 0 || latestSnap.pendingReplyResolutions > 0)
+    ) {
+      return { ok: false, error: null };
+    }
+    if (latestSnap.agentConflictRevision !== null) {
+      return {
+        ok: false,
+        error: resolve(msg("The agent updated this draft. Review their changes first.")),
+      };
+    }
+    const input = emailRequestAnswerInput(item, {
+      type,
+      fields: latestSnap.fields,
+      baseRevision: latestSnap.baseRevision,
+    });
+    if (input === null) {
+      return { ok: false, error: null };
+    }
+    const result = await executeAnswer(input);
+    if (result.ok) {
+      this.clear(environmentId, item.threadId, item.id);
+      return { ok: true, error: null };
+    }
+    if (result.interrupted) {
+      return { ok: false, error: null };
+    }
+    const failureMessage = this.ingestAnswerFailure(environmentId, item, result.failure, resolve);
+    return { ok: false, error: failureMessage };
   },
 
   /**
@@ -975,6 +1098,7 @@ export const emailDraftController = {
       seenServerRevision: session.serverRevision,
       dirty: false,
       agentConflictRevision: null,
+      agentConflictByAgent: false,
       syncError: null,
       externalBodyVersion: session.snapshot.externalBodyVersion + 1,
     };
@@ -1004,6 +1128,7 @@ export const emailDraftController = {
       seenServerRevision: session.serverRevision,
       dirty: true,
       agentConflictRevision: null,
+      agentConflictByAgent: false,
       syncError: null,
     };
     notifyKey(key);

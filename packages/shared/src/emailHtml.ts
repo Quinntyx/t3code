@@ -242,12 +242,125 @@ function serializeNode(node: HastNode, inPre: boolean): string {
   return `<${tag}${attrStr}>${inner}</${tag}>`;
 }
 
+// Matches composer-rich-text.ts literal underscore-path protection so TipTap and HTML agree.
+const PATH_TOKEN = /(?:[\p{L}\p{N}_/.:@%+=&?#-]|(?<!~)~(?!~))+/gu;
+const FILE_EXTENSION = /^\.[a-z][a-z0-9]*(?::\d+){0,2}$/i;
+const EMPHASIS_ALTERNATIVES = /^_[^/]+_(?:\/_[^/]+_)+$/;
+const WORD_CHARACTER_AFTER = /^[\p{L}\p{M}\p{N}_]/u;
+
+function literalUnderscoreRuns(text: string): Set<number> {
+  const literal = new Set<number>();
+  if (!text.includes("_")) return literal;
+  for (const match of text.matchAll(PATH_TOKEN)) {
+    const token = match[0];
+    let bodyEnd = token.length;
+    while (bodyEnd > 0 && ".:?".includes(token[bodyEnd - 1]!)) bodyEnd -= 1;
+    if (EMPHASIS_ALTERNATIVES.test(token.slice(0, bodyEnd))) continue;
+    while (bodyEnd > 0 && token[bodyEnd - 1] === "_") bodyEnd -= 1;
+    const body = token.slice(0, bodyEnd);
+    const isPath = body.includes("/")
+      ? /^~?\/|[.:]/.test(body)
+      : FILE_EXTENSION.test(body.slice(body.lastIndexOf(".")));
+    if (!isPath) continue;
+    let closesInside = false;
+    let start = body.indexOf("_");
+    while (start !== -1) {
+      let end = start;
+      while (body[end] === "_") end += 1;
+      if (start > 0) {
+        literal.add(match.index + start);
+        closesInside ||= !WORD_CHARACTER_AFTER.test(body.slice(end, end + 2));
+      }
+      start = body.indexOf("_", end);
+    }
+    if (closesInside && body[0] === "_") literal.add(match.index);
+  }
+  return literal;
+}
+
+function escapeLiteralUnderscoresInPlainSegment(segment: string): string {
+  const literalRuns = literalUnderscoreRuns(segment);
+  if (literalRuns.size === 0) return segment;
+  let out = "";
+  let i = 0;
+  while (i < segment.length) {
+    if (literalRuns.has(i) && segment[i] === "_") {
+      while (i < segment.length && segment[i] === "_") {
+        out += "\\_";
+        i += 1;
+      }
+      continue;
+    }
+    out += segment[i]!;
+    i += 1;
+  }
+  return out;
+}
+
+function escapeLiteralUnderscoresInLine(line: string): string {
+  if (!line.includes("_")) return line;
+  let out = "";
+  let plainStart = 0;
+  let i = 0;
+  const flushPlain = (end: number) => {
+    if (end > plainStart) {
+      out += escapeLiteralUnderscoresInPlainSegment(line.slice(plainStart, end));
+    }
+  };
+  while (i < line.length) {
+    const ch = line[i]!;
+    if (ch === "\\") {
+      i += Math.min(2, line.length - i);
+      continue;
+    }
+    if (ch === "`") {
+      let ticks = 1;
+      while (line[i + ticks] === "`") ticks += 1;
+      const delim = "`".repeat(ticks);
+      const close = line.indexOf(delim, i + ticks);
+      if (close !== -1) {
+        flushPlain(i);
+        const spanEnd = close + ticks;
+        out += line.slice(i, spanEnd);
+        i = spanEnd;
+        plainStart = i;
+        continue;
+      }
+      i += ticks;
+      continue;
+    }
+    if (ch === "<") {
+      const close = line.indexOf(">", i + 1);
+      if (close !== -1 && /^(?:https?:\/\/|mailto:)/i.test(line.slice(i + 1, close))) {
+        flushPlain(i);
+        out += line.slice(i, close + 1);
+        i = close + 1;
+        plainStart = i;
+        continue;
+      }
+    }
+    if (ch === "]" && line[i + 1] === "(") {
+      const close = line.indexOf(")", i + 2);
+      if (close !== -1) {
+        flushPlain(i + 2);
+        out += line.slice(i + 2, close + 1);
+        i = close + 1;
+        plainStart = i;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  flushPlain(line.length);
+  return out;
+}
+
 /**
- * CommonMark only lets ordered lists starting at `1.` interrupt a paragraph without a blank line,
- * whereas TipTap's Markdown parser accepts ordered lists starting at any number on the next line.
- * Insert a blank line before a non-1 ordered list item directly following a plain line outside code fences.
+ * Aligns Markdown block and inline edge cases with TipTap's parser:
+ * - Inserts a blank line before non-1 ordered list items directly following a plain line outside code fences.
+ * - Escapes underscore runs belonging to paths/filenames (e.g. `_build_/file.ts`, `__init__.py`).
  */
-function normalizeMarkdownBlockSeparators(markdown: string): string {
+function normalizeEmailMarkdown(markdown: string): string {
   const lines = markdown.split("\n");
   const out: Array<string> = [];
   let fenceChar: "`" | "~" | null = null;
@@ -273,17 +386,17 @@ function normalizeMarkdownBlockSeparators(markdown: string): string {
     }
     if (fenceChar === null && out.length > 0) {
       const prev = out[out.length - 1]!;
-      const orderedNonOne = /^\s*(?!1\.)\d+\.\s+/.test(line);
+      const orderedNonOne = /^\s{0,3}(?!1\.)\d+\.\s+/.test(line);
       const prevIsPlainLine =
         prev.trim().length > 0 &&
-        !/^\s*(?:\d+\.|[-*+])\s+/.test(prev) &&
-        !/^\s*>/.test(prev) &&
-        !/^\s*#{1,6}\s+/.test(prev);
+        !/^\s{0,3}(?:\d+\.|[-*+])\s+/.test(prev) &&
+        !/^\s{0,3}>/.test(prev) &&
+        !/^\s{0,3}#{1,6}\s+/.test(prev);
       if (orderedNonOne && prevIsPlainLine) {
         out.push("");
       }
     }
-    out.push(line);
+    out.push(fenceChar === null ? escapeLiteralUnderscoresInLine(line) : line);
   }
   return out.join("\n");
 }
@@ -293,7 +406,7 @@ function normalizeMarkdownBlockSeparators(markdown: string): string {
  * suitable for `multipart/alternative` HTML email delivery.
  */
 export function renderEmailMarkdownToHtml(markdown: string): string {
-  const normalized = normalizeMarkdownBlockSeparators(markdown.replace(/\r\n?/g, "\n"));
+  const normalized = normalizeEmailMarkdown(markdown.replace(/\r\n?/g, "\n"));
   const tree = emailMarkdownProcessor.runSync(emailMarkdownProcessor.parse(normalized)) as HastNode;
   const fragment = serializeNode(tree, false);
   return `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="${BODY_STYLE}">${fragment}</body></html>`;

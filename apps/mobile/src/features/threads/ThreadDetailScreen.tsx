@@ -417,6 +417,9 @@ const NO_RUN_STOP_ATOM = Atom.make<RunStopPresentation | null>(null).pipe(
 const EMPTY_PENDING_EMAIL_REQUESTS_ATOM = Atom.make<ReadonlyArray<EmailRequestItem>>(
   Object.freeze([]),
 ).pipe(Atom.withLabel("mobile-thread-pending-email-requests:detail-empty"));
+const FALSE_PENDING_EMAIL_LOADED_ATOM = Atom.make(false).pipe(
+  Atom.withLabel("mobile-thread-pending-email-requests-loaded:detail-empty"),
+);
 
 // Anchors, the submitted message, follow state and pending scrolls belong to
 // one thread, so the body remounts when the thread changes.
@@ -615,13 +618,23 @@ function ThreadDetailBody(
       ? EMPTY_PENDING_EMAIL_REQUESTS_ATOM
       : environmentThreadDetails.pendingEmailRequestsAtom(props.selectedThreadDetailRef),
   );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- prunes closed email sessions and clears Android focus ownership when the last draft disappears
+  const pendingEmailRequestsLoaded = useAtomValue(
+    props.selectedThreadDetailRef === null
+      ? FALSE_PENDING_EMAIL_LOADED_ATOM
+      : environmentThreadDetails.pendingEmailRequestsLoadedAtom(props.selectedThreadDetailRef),
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- prunes closed email sessions and clears Android focus ownership once the loaded projection confirms zero pending drafts
   useEffect(() => {
-    if (pendingEmailRequests.length === 0) {
+    if (pendingEmailRequestsLoaded && pendingEmailRequests.length === 0) {
       emailDraftController.pruneThread(props.environmentId, props.selectedThread.id, new Set());
       ownedInputFocusedOwnersRef.current.delete("email-draft");
     }
-  }, [props.environmentId, props.selectedThread.id, pendingEmailRequests.length]);
+  }, [
+    props.environmentId,
+    props.selectedThread.id,
+    pendingEmailRequestsLoaded,
+    pendingEmailRequests.length,
+  ]);
   // A background Stop matters only while that work is still pending.
   const runStop =
     anyRunStop?.background && props.selectedThread.pendingBackgroundTasks.length === 0
@@ -1144,9 +1157,20 @@ function ThreadDetailBody(
     }),
   );
   // A question pads itself clear of the bottom inset, below the card's own height limit.
+  // When no question hides the composer, ComposerPanels sits above ThreadComposer and must
+  // subtract composerOverlapHeight so expanded panels (approvals, email drafts) never overflow
+  // under the navigation header on Android when the keyboard opens.
   const questionBottomInset = activeUserInputRequestId !== null ? composerBottomInset : 0;
   const composerPanelsHeightStyle = useAnimatedStyle(() => ({
-    maxHeight: pendingUserInputMaxHeight.value + questionBottomInset,
+    maxHeight:
+      activeUserInputRequestId !== null
+        ? pendingUserInputMaxHeight.value + questionBottomInset
+        : derivePendingUserInputMaxHeight({
+            windowHeight: screenAreaHeight,
+            keyboardHeight: keyboardStickyEnabled ? -keyboardTranslation.value : 0,
+            navigationHeaderHeight: overlayHeaderInset,
+            composerOverlapHeight,
+          }),
     flexGrow: 0,
   }));
   // Questions overlay the composer on iOS; an approval sits above it, so it gives up its height.
@@ -1349,7 +1373,10 @@ function ThreadDetailBody(
       : (appAtomRegistry.get(
           environmentThreadDetails.pendingRequestsAtom(props.selectedThreadDetailRef),
         )?.approvals ?? []);
-  const unsyncedEmailSendConfirmRef = useRef<string | null>(null);
+  const unsyncedEmailSendConfirmRef = useRef<{
+    readonly threadKey: string;
+    readonly prompt: string;
+  } | null>(null);
   const handleSendMessage = async (
     followUp?: ActiveTurnComposerAction,
     stillSendable?: () => boolean,
@@ -1407,8 +1434,18 @@ function ThreadDetailBody(
       return null;
     }
     if (!emailDraftsFlushed) {
-      if (unsyncedEmailSendConfirmRef.current !== targetThreadKey) {
-        unsyncedEmailSendConfirmRef.current = targetThreadKey;
+      const currentPromptText =
+        props.composerDraftKey === null
+          ? ""
+          : getComposerDraftSnapshot(props.composerDraftKey).text;
+      const confirmed =
+        unsyncedEmailSendConfirmRef.current?.threadKey === targetThreadKey &&
+        unsyncedEmailSendConfirmRef.current.prompt === currentPromptText;
+      if (!confirmed) {
+        unsyncedEmailSendConfirmRef.current = {
+          threadKey: targetThreadKey,
+          prompt: currentPromptText,
+        };
         setThreadComposerError(
           targetThreadKey,
           gt(

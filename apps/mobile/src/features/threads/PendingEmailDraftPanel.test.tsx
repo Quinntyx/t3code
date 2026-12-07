@@ -356,6 +356,19 @@ describe("PendingEmailDraftPanel (mobile)", () => {
       });
       expect(mockState.removePersistedFile).toHaveBeenCalledWith("file:///docs/empty.txt");
       expect(mockState.removePersistedFile).toHaveBeenCalledWith("file:///docs/report.pdf");
+
+      // A blocking approval/question arriving while the user is focused in Cc must NOT unmount the input.
+      await act(async () => {
+        root.render(
+          <PendingEmailDraftPanel
+            environmentId={envId}
+            pendingEmailRequests={[draftWithCc]}
+            stackedWithBlockingPanel
+            onInputFocusChange={(focused) => focusChanges.push(focused)}
+          />,
+        );
+      });
+      expect(container.querySelector('input[aria-label="Cc"]')).toBe(ccInput);
     } finally {
       await act(async () => {
         root.unmount();

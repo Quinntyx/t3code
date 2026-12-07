@@ -313,6 +313,7 @@ import {
   useThreadUpdatedAt,
   useThreadLastVisitedAt,
   usePendingEmailRequests,
+  usePendingEmailRequestsLoaded,
   useQuietThreadVisibleTurnItems,
   useThreadError,
   useThreadStatus,
@@ -2767,6 +2768,7 @@ export default function ChatView(props: ChatViewProps) {
     latestUserMessageAt: serverThread?.latestUserMessageAt ?? null,
   });
   const pendingEmailRequests = usePendingEmailRequests(routeThreadDetailRef);
+  const pendingEmailRequestsLoaded = usePendingEmailRequestsLoaded(routeThreadDetailRef);
   const pendingHandoffSelection =
     (composerModelSelectionApplies ? composerSelectedModelSelection : null) ??
     activeThread?.modelSelection;
@@ -4469,6 +4471,7 @@ export default function ChatView(props: ChatViewProps) {
                                 onHeldRequestIdsChange={onHeldRequestIdsChange}
                                 pendingUserInputs={pendingUserInputs}
                                 pendingEmailRequests={pendingEmailRequests}
+                                pendingEmailRequestsLoaded={pendingEmailRequestsLoaded}
                                 activePendingIsResponding={activePendingIsResponding}
                                 respondingRequestIds={respondingRequestIds}
                                 runtimeMode={runtimeMode}

@@ -636,6 +636,13 @@ export function createEnvironmentThreadDetailAtoms<E>(
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-pending-email-requests:${key}`));
   });
 
+  const pendingEmailRequestsLoadedAtomFamily = Atom.family((key: string) =>
+    Atom.make((get) => Option.isSome(get(threadStateValueAtomFamily(key)).data)).pipe(
+      Atom.setIdleTTL(0),
+      Atom.withLabel(`environment-thread-pending-email-requests-loaded:${key}`),
+    ),
+  );
+
   const statusAtomFamily = Atom.family((key: string) =>
     Atom.make((get) => get(threadStateValueAtomFamily(key)).status).pipe(
       Atom.setIdleTTL(0),
@@ -679,6 +686,8 @@ export function createEnvironmentThreadDetailAtoms<E>(
     pendingRequestsAtom: (ref: ScopedThreadRef) => pendingRequestsAtomFamily(threadKey(ref)),
     pendingEmailRequestsAtom: (ref: ScopedThreadRef) =>
       pendingEmailRequestsAtomFamily(threadKey(ref)),
+    pendingEmailRequestsLoadedAtom: (ref: ScopedThreadRef) =>
+      pendingEmailRequestsLoadedAtomFamily(threadKey(ref)),
     queueWorkflowAtom: (ref: ScopedThreadRef) => queueWorkflowAtomFamily(threadKey(ref)),
     queuedCountAtom: (ref: ScopedThreadRef) => queuedCountAtomFamily(threadKey(ref)),
     runStopAtom: (ref: ScopedThreadRef) => runStopAtomFamily(threadKey(ref)),

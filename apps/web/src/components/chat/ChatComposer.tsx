@@ -429,6 +429,7 @@ export interface ChatComposerProps {
   onHeldRequestIdsChange: (requestIds: ReadonlySet<string>) => void;
   pendingUserInputs: PendingUserInput[];
   pendingEmailRequests?: ReadonlyArray<EmailRequestItem>;
+  pendingEmailRequestsLoaded?: boolean;
   activePendingIsResponding: boolean;
   respondingRequestIds: RuntimeRequestId[];
 
@@ -573,6 +574,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     onHeldRequestIdsChange,
     pendingUserInputs: incomingPendingUserInputs,
     pendingEmailRequests = EMPTY_PENDING_EMAIL_REQUESTS,
+    pendingEmailRequestsLoaded = false,
     activePendingIsResponding: incomingPendingIsResponding,
     respondingRequestIds,
     runtimeMode,
@@ -628,16 +630,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     onRemoveEditingQueuedAttachment,
     onRestoreEditingQueuedAttachment,
   } = props;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- prunes closed email draft sessions when the last pending draft leaves this thread
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- prunes closed email draft sessions once the loaded projection confirms zero pending drafts
   useEffect(() => {
     if (
       activeThreadId !== null &&
       activeThreadId !== undefined &&
+      pendingEmailRequestsLoaded &&
       pendingEmailRequests.length === 0
     ) {
       emailDraftController.pruneThread(environmentId, activeThreadId, new Set());
     }
-  }, [environmentId, activeThreadId, pendingEmailRequests.length]);
+  }, [environmentId, activeThreadId, pendingEmailRequestsLoaded, pendingEmailRequests.length]);
   const {
     activePendingProgress: incomingPendingProgress,
     activePendingResolvedAnswers,

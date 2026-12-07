@@ -2,7 +2,6 @@ import { useAtomValue } from "@effect/atom-react";
 import { pipe } from "effect/Function";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
-  applyResolvedEmailReply,
   EMAIL_REQUEST_NO_PERMISSION_NOTE,
   EMAIL_REQUEST_PRIVACY_NOTE,
   emailDraftController,
@@ -429,6 +428,7 @@ export function EmailDraftComposer(props: {
   const {
     fields,
     agentConflictRevision,
+    agentConflictByAgent,
     externalBodyVersion,
     pendingUploads,
     pendingReplyResolutions,
@@ -647,22 +647,22 @@ export function EmailDraftComposer(props: {
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     const dropped = Array.from(event.dataTransfer.files ?? []);
     setDragActive(false);
-    if (dropped.length === 0) return;
+    if (dropped.length === 0 || hasConflict) return;
+    // Prevent default so workspaceFileDropHandlers clears its drag overlay without attaching to chat.
     event.preventDefault();
-    event.stopPropagation();
     void uploadFiles(dropped);
   };
 
   const handleBodyPaste = (event: ClipboardEvent<HTMLElement>) => {
     const pastedFiles = Array.from(event.clipboardData.files ?? []);
-    if (pastedFiles.length === 0) return;
+    if (pastedFiles.length === 0 || hasConflict) return;
     event.preventDefault();
     void uploadFiles(pastedFiles);
   };
 
   const handlePickReply = async (message: EmailMessageSummary, replyAll: boolean) => {
     setError(null);
-    emailDraftController.beginReplyResolution(props.environmentId, item);
+    const opId = emailDraftController.beginReplyResolution(props.environmentId, item);
     const runLookup = async () => {
       const result = await resolveReplyRpc({
         environmentId: props.environmentId,
@@ -677,28 +677,21 @@ export function EmailDraftComposer(props: {
         }
         return;
       }
-      const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
-      applyLocalChange(
-        applyResolvedEmailReply(latest, item.accounts, result.value, replyAll),
-        true,
+      emailDraftController.applyReplyResolution(
+        props.environmentId,
+        item,
+        opId,
+        result.value,
+        replyAll,
       );
     };
     await runLookup().finally(() => {
-      emailDraftController.endReplyResolution(props.environmentId, item.threadId, item.id);
+      emailDraftController.endReplyResolution(props.environmentId, item.threadId, item.id, opId);
     });
   };
 
   const clearReply = () => {
-    const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
-    applyLocalChange(
-      {
-        ...latest,
-        replyTo: undefined,
-        inReplyTo: undefined,
-        references: undefined,
-      },
-      true,
-    );
+    emailDraftController.clearReplyTarget(props.environmentId, item);
   };
 
   const removeAttachment = (attachmentId: string) => {
@@ -735,38 +728,26 @@ export function EmailDraftComposer(props: {
     setSubmitting(true);
     setError(null);
     const runAnswer = async () => {
-      await emailDraftController.flushDraft(props.environmentId, item.threadId, item.id);
-      const latestSnap = emailDraftController.getSnapshot(props.environmentId, item);
-      if (
-        type === "send" &&
-        (latestSnap.pendingUploads > 0 || latestSnap.pendingReplyResolutions > 0)
-      ) {
-        return;
-      }
-      if (latestSnap.agentConflictRevision !== null) {
-        setError(gt("The agent updated this draft. Review their changes first."));
-        return;
-      }
-      const input = emailRequestAnswerInput(item, {
-        type,
-        fields: latestSnap.fields,
-        baseRevision: latestSnap.baseRevision,
-      });
-      if (input === null) return;
-      const result = await answer({ environmentId: props.environmentId, input });
-      if (result._tag === "Success") {
-        emailDraftController.clear(props.environmentId, item.threadId, item.id);
-        return;
-      }
-      if (isAtomCommandInterrupted(result)) return;
-      const failureMessage = emailDraftController.ingestAnswerFailure(
+      const outcome = await emailDraftController.answerDraft(
         props.environmentId,
         item,
-        squashAtomCommandFailure(result),
+        type,
+        async (input) => {
+          const result = await answer({ environmentId: props.environmentId, input });
+          if (result._tag === "Success") return { ok: true as const };
+          if (isAtomCommandInterrupted(result)) {
+            return { ok: false as const, interrupted: true as const };
+          }
+          return {
+            ok: false as const,
+            interrupted: false as const,
+            failure: squashAtomCommandFailure(result),
+          };
+        },
         m,
       );
-      if (failureMessage !== null) {
-        setError(failureMessage);
+      if (outcome.error !== null) {
+        setError(outcome.error);
       }
     };
     await runAnswer().finally(() => {
@@ -874,11 +855,15 @@ export function EmailDraftComposer(props: {
         {agentConflictRevision !== null ? (
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-warning/40 bg-warning/10 px-3 py-1.5 text-xs">
             <span className="text-foreground">
-              <T>The agent updated this draft while you were editing.</T>
+              {agentConflictByAgent ? (
+                <T>The agent updated this draft while you were editing.</T>
+              ) : (
+                <T>This draft was updated elsewhere while you were editing.</T>
+              )}
             </span>
             <div className="flex items-center gap-1.5">
               <Button type="button" size="xs" variant="outline" onClick={applyAgentVersion}>
-                <T>Use agent version</T>
+                {agentConflictByAgent ? <T>Use agent version</T> : <T>Use latest version</T>}
               </Button>
               <Button type="button" size="xs" variant="ghost" onClick={keepMyEditsOverAgent}>
                 <T>Keep mine</T>
@@ -898,7 +883,7 @@ export function EmailDraftComposer(props: {
               type="button"
               size="icon-xs"
               variant="ghost-muted"
-              disabled={locked}
+              disabled={locked || hasConflict}
               aria-label={gt("Remove reply reference")}
               onClick={clearReply}
             >
@@ -1104,7 +1089,7 @@ export function EmailDraftComposer(props: {
             type="button"
             size="xs"
             variant="ghost-muted"
-            disabled={locked}
+            disabled={locked || hasConflict}
             onClick={() => fileInputRef.current?.click()}
           >
             <PaperclipIcon className="size-3.5" aria-hidden />
@@ -1114,7 +1099,7 @@ export function EmailDraftComposer(props: {
           </Button>
           <ReplyToPicker
             environmentId={props.environmentId}
-            disabled={locked}
+            disabled={locked || hasConflict}
             defaultAccount={fields.account}
             onPick={handlePickReply}
           />

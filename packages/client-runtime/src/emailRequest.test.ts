@@ -598,4 +598,72 @@ describe("emailRequest client-runtime helpers", () => {
     expect(emailDraftController.getSnapshot(envId, item).pendingUploadFileCount).toBe(0);
     expect(emailDraftController.getSnapshot(envId, item).pendingUploadBytes).toBe(0);
   });
+
+  it("discards stale out-of-order reply lookups and invalidates in-flight lookups on clearReplyTarget", () => {
+    const item = makeItem("reply-race", 1, { draftRevision: 1 });
+    emailDraftController.reconcile(envId, item);
+
+    // Pick A (op 1), then pick B (op 2).
+    const opA = emailDraftController.beginReplyResolution(envId, item);
+    const opB = emailDraftController.beginReplyResolution(envId, item);
+    expect(emailDraftController.getSnapshot(envId, item).pendingReplyResolutions).toBe(1);
+
+    // B resolves first -> applies B and unlocks Send immediately.
+    const appliedB = emailDraftController.applyReplyResolution(
+      envId,
+      item,
+      opB,
+      {
+        replyTo: { account: "gmail", messageId: "msg-b", subject: "Subject B" },
+        inReplyTo: "<msg-b>",
+        suggestedTo: ["b@example.com"],
+        suggestedCc: [],
+        suggestedSubject: "Re: Subject B",
+      },
+      false,
+    );
+    expect(appliedB).toBe(true);
+    expect(emailDraftController.getSnapshot(envId, item).fields.to).toBe("b@example.com");
+    expect(emailDraftController.getSnapshot(envId, item).fields.subject).toBe("Re: Subject B");
+    expect(emailDraftController.getSnapshot(envId, item).pendingReplyResolutions).toBe(0);
+
+    // Stale A resolves later -> MUST be discarded, leaving B's recipients and headers intact!
+    const appliedA = emailDraftController.applyReplyResolution(
+      envId,
+      item,
+      opA,
+      {
+        replyTo: { account: "gmail", messageId: "msg-a", subject: "Subject A" },
+        inReplyTo: "<msg-a>",
+        suggestedTo: ["a@example.com"],
+        suggestedCc: [],
+        suggestedSubject: "Re: Subject A",
+      },
+      false,
+    );
+    expect(appliedA).toBe(false);
+    expect(emailDraftController.getSnapshot(envId, item).fields.to).toBe("b@example.com");
+    expect(emailDraftController.getSnapshot(envId, item).fields.inReplyTo).toBe("<msg-b>");
+
+    // Start op C, then clear reply target before C returns -> C must be ignored!
+    const opC = emailDraftController.beginReplyResolution(envId, item);
+    emailDraftController.clearReplyTarget(envId, item);
+    expect(emailDraftController.getSnapshot(envId, item).pendingReplyResolutions).toBe(0);
+    expect(emailDraftController.getSnapshot(envId, item).fields.inReplyTo).toBeUndefined();
+    const appliedC = emailDraftController.applyReplyResolution(
+      envId,
+      item,
+      opC,
+      {
+        replyTo: { account: "gmail", messageId: "msg-c", subject: "Subject C" },
+        inReplyTo: "<msg-c>",
+        suggestedTo: ["c@example.com"],
+        suggestedCc: [],
+        suggestedSubject: "Re: Subject C",
+      },
+      false,
+    );
+    expect(appliedC).toBe(false);
+    expect(emailDraftController.getSnapshot(envId, item).fields.inReplyTo).toBeUndefined();
+  });
 });

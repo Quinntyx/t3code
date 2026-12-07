@@ -2,7 +2,6 @@ import { useAtomValue } from "@effect/atom-react";
 import * as Effect from "effect/Effect";
 import { pipe } from "effect/Function";
 import {
-  applyResolvedEmailReply,
   EMAIL_REQUEST_NO_PERMISSION_NOTE,
   EMAIL_REQUEST_PRIVACY_NOTE,
   emailDraftController,
@@ -32,7 +31,6 @@ import {
   ActivityIndicator,
   Keyboard,
   Modal,
-  Platform,
   Pressable,
   ScrollView,
   View,
@@ -129,6 +127,7 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
   const { pendingEmailRequests, onInputFocusChange } = props;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
+  const [panelHasFocus, setPanelHasFocus] = useState(false);
   const panelHasFocusRef = useRef(false);
   const panelThreadId = pendingEmailRequests[0]?.threadId;
 
@@ -149,6 +148,7 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
 
   const handlePanelFocusChange = (focused: boolean) => {
     panelHasFocusRef.current = focused;
+    setPanelHasFocus(focused);
     onInputFocusChange?.(focused);
   };
 
@@ -173,7 +173,10 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
   const total = pendingEmailRequests.length;
   const subjectPreview =
     (activeSnapshot?.fields.subject ?? activeItem.draft.subject).trim() || gt("(no subject)");
-  const effectiveCollapsed = collapsed || props.stackedWithBlockingPanel === true;
+  // Never unmount a focused native TextInput mid-edit when an approval/question arrives;
+  // auto-collapse for stacked blocking panels once the user blurs or manually collapses.
+  const effectiveCollapsed =
+    collapsed || (props.stackedWithBlockingPanel === true && !panelHasFocus);
 
   const goToIndex = (nextIndex: number) => {
     const wrapped = (nextIndex + total) % total;
@@ -233,7 +236,7 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
 
   return (
     <Animated.View
-      style={Platform.OS === "android" ? undefined : props.maxHeightStyle}
+      style={props.maxHeightStyle}
       className="overflow-hidden rounded-[20px] border border-border bg-card-alt"
     >
       <View className="flex-row items-center gap-2 border-b border-border/60 px-4 py-2.5">
@@ -316,7 +319,7 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
   );
 }
 
-type EmailFieldKey = "to" | "cc" | "bcc" | "subject" | "body" | "reply-search";
+type EmailFieldKey = "to" | "cc" | "bcc" | "subject" | "body";
 
 function PendingEmailDraftEditor(props: {
   readonly environmentId: EnvironmentId;
@@ -343,7 +346,13 @@ function PendingEmailDraftEditor(props: {
   const snapshot = useSyncExternalStore(subscribeToDraft, () =>
     emailDraftController.getSnapshot(props.environmentId, item),
   );
-  const { fields, agentConflictRevision, pendingUploads, pendingReplyResolutions } = snapshot;
+  const {
+    fields,
+    agentConflictRevision,
+    agentConflictByAgent,
+    pendingUploads,
+    pendingReplyResolutions,
+  } = snapshot;
 
   // Latch Cc/Bcc visibility once populated so clearing the last prefilled address never unmounts
   // a focused Android TextInput or strands keyboard ownership.
@@ -502,16 +511,14 @@ function PendingEmailDraftEditor(props: {
   }, [replyModalOpen, replyQuery, replyAccount]);
 
   const closeReplyModal = () => {
+    Keyboard.dismiss();
     setReplyModalOpen(false);
-    if (focusedFieldsRef.current.has("reply-search")) {
-      handleFieldBlur("reply-search")();
-    }
   };
 
   const handlePickReply = async (message: EmailMessageSummary, replyAll: boolean) => {
     setError(null);
     closeReplyModal();
-    emailDraftController.beginReplyResolution(props.environmentId, item);
+    const opId = emailDraftController.beginReplyResolution(props.environmentId, item);
     const runLookup = async () => {
       const result = await resolveReplyRpc({
         environmentId: props.environmentId,
@@ -526,14 +533,16 @@ function PendingEmailDraftEditor(props: {
         }
         return;
       }
-      const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
-      applyLocalChange(
-        applyResolvedEmailReply(latest, item.accounts, result.value, replyAll),
-        true,
+      emailDraftController.applyReplyResolution(
+        props.environmentId,
+        item,
+        opId,
+        result.value,
+        replyAll,
       );
     };
     await runLookup().finally(() => {
-      emailDraftController.endReplyResolution(props.environmentId, item.threadId, item.id);
+      emailDraftController.endReplyResolution(props.environmentId, item.threadId, item.id, opId);
     });
   };
 
@@ -588,7 +597,6 @@ function PendingEmailDraftEditor(props: {
     }));
     emailDraftController.beginUpload(props.environmentId, item);
     const uploadBatch = async () => {
-      const uploaded: Array<OrchestrationV2EmailAttachment> = [];
       for (const { att, releaseSlot } of batchEntries) {
         const mimeType = att.mimeType || "application/octet-stream";
         const attachmentId = await Effect.runPromise(
@@ -605,27 +613,18 @@ function PendingEmailDraftEditor(props: {
           });
         releaseSlot();
         if (attachmentId !== null) {
-          uploaded.push({
+          const uploadedAttachment: OrchestrationV2EmailAttachment = {
             id: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
             filename: att.name,
             mimeType,
             sizeBytes: att.sizeBytes,
             source: { kind: "uploaded", attachmentId },
-          });
-        }
-      }
-      if (uploaded.length > 0) {
-        const appended = emailDraftController.appendAttachments(
-          props.environmentId,
-          item,
-          uploaded,
-        );
-        if (appended === null) {
-          const orphanIds = uploaded
-            .map((att) => (att.source.kind === "uploaded" ? att.source.attachmentId : ""))
-            .filter((id) => id.length > 0);
-          if (orphanIds.length > 0) {
-            void releasePendingAttachmentUploads(props.environmentId, orphanIds);
+          };
+          const appended = emailDraftController.appendAttachments(props.environmentId, item, [
+            uploadedAttachment,
+          ]);
+          if (appended === null) {
+            void releasePendingAttachmentUploads(props.environmentId, [attachmentId]);
           }
         }
       }
@@ -660,38 +659,26 @@ function PendingEmailDraftEditor(props: {
     setSubmitting(true);
     setError(null);
     const runAnswer = async () => {
-      await emailDraftController.flushDraft(props.environmentId, item.threadId, item.id);
-      const latestSnap = emailDraftController.getSnapshot(props.environmentId, item);
-      if (
-        type === "send" &&
-        (latestSnap.pendingUploads > 0 || latestSnap.pendingReplyResolutions > 0)
-      ) {
-        return;
-      }
-      if (latestSnap.agentConflictRevision !== null) {
-        setError(gt("The agent updated this draft. Review their changes first."));
-        return;
-      }
-      const input = emailRequestAnswerInput(item, {
-        type,
-        fields: latestSnap.fields,
-        baseRevision: latestSnap.baseRevision,
-      });
-      if (input === null) return;
-      const result = await answer({ environmentId: props.environmentId, input });
-      if (result._tag === "Success") {
-        emailDraftController.clear(props.environmentId, item.threadId, item.id);
-        return;
-      }
-      if (isAtomCommandInterrupted(result)) return;
-      const failureMessage = emailDraftController.ingestAnswerFailure(
+      const outcome = await emailDraftController.answerDraft(
         props.environmentId,
         item,
-        squashAtomCommandFailure(result),
+        type,
+        async (input) => {
+          const result = await answer({ environmentId: props.environmentId, input });
+          if (result._tag === "Success") return { ok: true as const };
+          if (isAtomCommandInterrupted(result)) {
+            return { ok: false as const, interrupted: true as const };
+          }
+          return {
+            ok: false as const,
+            interrupted: false as const,
+            failure: squashAtomCommandFailure(result),
+          };
+        },
         m,
       );
-      if (failureMessage !== null) {
-        setError(failureMessage);
+      if (outcome.error !== null) {
+        setError(outcome.error);
       }
     };
     await runAnswer().finally(() => {
@@ -734,11 +721,15 @@ function PendingEmailDraftEditor(props: {
       {agentConflictRevision !== null ? (
         <View className="gap-2 rounded-xl border border-border bg-input p-3">
           <Text className="font-sans text-xs text-foreground">
-            <T>The agent updated this draft while you were editing.</T>
+            {agentConflictByAgent ? (
+              <T>The agent updated this draft while you were editing.</T>
+            ) : (
+              <T>This draft was updated elsewhere while you were editing.</T>
+            )}
           </Text>
           <View className="flex-row gap-2">
             <Button
-              label={gt("Use agent version")}
+              label={agentConflictByAgent ? gt("Use agent version") : gt("Use latest version")}
               tone="secondary"
               onPress={() => emailDraftController.acceptAgentVersion(props.environmentId, item)}
             />
@@ -759,19 +750,8 @@ function PendingEmailDraftEditor(props: {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={gt("Remove reply reference")}
-            disabled={locked}
-            onPress={() => {
-              const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
-              applyLocalChange(
-                {
-                  ...latest,
-                  replyTo: undefined,
-                  inReplyTo: undefined,
-                  references: undefined,
-                },
-                true,
-              );
-            }}
+            disabled={locked || hasConflict}
+            onPress={() => emailDraftController.clearReplyTarget(props.environmentId, item)}
             className="px-1.5 py-0.5 active:opacity-70"
           >
             <Text className="font-t3-bold text-xs text-foreground-muted">×</Text>
@@ -922,19 +902,19 @@ function PendingEmailDraftEditor(props: {
         <Button
           label={gt("Attach file")}
           tone="secondary"
-          disabled={locked}
+          disabled={locked || hasConflict}
           onPress={() => void attachPicked("files")}
         />
         <Button
           label={gt("Attach photo")}
           tone="secondary"
-          disabled={locked}
+          disabled={locked || hasConflict}
           onPress={() => void attachPicked("media")}
         />
         <Button
           label={gt("Reply to…")}
           tone="secondary"
-          disabled={locked}
+          disabled={locked || hasConflict}
           onPress={() => setReplyModalOpen(true)}
         />
       </View>
@@ -970,23 +950,17 @@ function PendingEmailDraftEditor(props: {
     </>
   );
 
-  // On Android, ComposerPanels is already an Animated.ScrollView capped above the keyboard;
-  // avoiding a nested vertical ScrollView prevents scroll contention with multiline TextInputs.
   return (
     <>
-      {Platform.OS === "android" ? (
-        <View className="gap-3 p-4">{fieldsContent}</View>
-      ) : (
-        <ScrollView
-          className="min-h-0"
-          style={{ flexShrink: 1 }}
-          keyboardShouldPersistTaps="handled"
-          nestedScrollEnabled
-          contentContainerClassName="gap-3 p-4"
-        >
-          {fieldsContent}
-        </ScrollView>
-      )}
+      <ScrollView
+        className="min-h-0"
+        style={{ flexShrink: 1 }}
+        keyboardShouldPersistTaps="handled"
+        nestedScrollEnabled
+        contentContainerClassName="gap-3 p-4"
+      >
+        {fieldsContent}
+      </ScrollView>
 
       <Modal
         visible={replyModalOpen}
@@ -994,7 +968,17 @@ function PendingEmailDraftEditor(props: {
         transparent
         onRequestClose={closeReplyModal}
       >
-        <KeyboardAvoidingView behavior="padding" className="flex-1 justify-end bg-black/50">
+        <KeyboardAvoidingView
+          automaticOffset
+          behavior="padding"
+          className="flex-1 justify-end bg-black/50"
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt("Close")}
+            onPress={closeReplyModal}
+            className="flex-1"
+          />
           <View className="max-h-[75%] gap-3 rounded-t-3xl border-t border-border bg-card-alt p-4">
             <View className="flex-row items-center justify-between">
               <Text className="font-t3-bold text-base text-foreground">
@@ -1007,8 +991,6 @@ function PendingEmailDraftEditor(props: {
               placeholder={gt("Search inbox (sender, subject…)")}
               value={replyQuery}
               onChangeText={setReplyQuery}
-              onFocus={handleFieldFocus("reply-search")}
-              onBlur={handleFieldBlur("reply-search")}
               autoCapitalize="none"
             />
             {replyAccounts.length > 1 ? (
