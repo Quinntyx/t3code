@@ -665,5 +665,102 @@ describe("emailRequest client-runtime helpers", () => {
     );
     expect(appliedC).toBe(false);
     expect(emailDraftController.getSnapshot(envId, item).fields.inReplyTo).toBeUndefined();
+
+    // User edits To and Subject while a slow reply lookup is in flight: those newer edits are preserved!
+    const opD = emailDraftController.beginReplyResolution(envId, item);
+    emailDraftController.edit(envId, item, {
+      ...emailDraftController.getSnapshot(envId, item).fields,
+      to: "manual@example.com",
+      subject: "My manual subject",
+    });
+    const appliedD = emailDraftController.applyReplyResolution(
+      envId,
+      item,
+      opD,
+      {
+        replyTo: { account: "gmail", messageId: "msg-d", subject: "Subject D" },
+        inReplyTo: "<msg-d>",
+        suggestedTo: ["d@example.com"],
+        suggestedCc: ["cc-d@example.com"],
+        suggestedSubject: "Re: Subject D",
+      },
+      true,
+    );
+    expect(appliedD).toBe(true);
+    const afterD = emailDraftController.getSnapshot(envId, item).fields;
+    expect(afterD.to).toBe("manual@example.com");
+    expect(afterD.subject).toBe("My manual subject");
+    expect(afterD.cc).toBe("cc-d@example.com");
+    expect(afterD.inReplyTo).toBe("<msg-d>");
+  });
+
+  it("flushes debounced edits on transport unmount, resumes stranded off-thread uploads on remount, and bounds stalled chat flushes", async () => {
+    const item = makeItem("nav-1", 1, { draftRevision: 1 });
+    const savedBodies: Array<string> = [];
+    const savedAttachmentCounts: Array<number> = [];
+    const transport: EmailDraftSyncTransport = {
+      updateDraft: async (input) => {
+        savedBodies.push(input.draft.body);
+        savedAttachmentCounts.push(input.draft.attachments?.length ?? 0);
+        return {
+          ok: true,
+          result: {
+            draft: input.draft,
+            revision: input.baseRevision + 1,
+            lastEditedBy: "user",
+          },
+        };
+      },
+    };
+
+    const unregister1 = emailDraftController.registerTransport(envId, threadId, transport);
+    emailDraftController.reconcile(envId, item);
+    emailDraftController.edit(envId, item, {
+      ...emailComposerFields(item.draft),
+      body: "Edited right before switching threads",
+    });
+    // Switching away within 400ms debounce unregisters transport -> flushes immediately!
+    unregister1();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(savedBodies).toEqual(["Edited right before switching threads"]);
+
+    // Upload finishes while no transport is mounted -> stays dirty until transport registers again.
+    emailDraftController.appendAttachments(envId, item, [
+      {
+        id: "att-late",
+        filename: "late.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: 512,
+        source: { kind: "uploaded", attachmentId: "pending-late" },
+      },
+    ]);
+    expect(emailDraftController.getSnapshot(envId, item).dirty).toBe(true);
+    expect(savedAttachmentCounts).toEqual([0]);
+
+    // Returning to the thread registers transport -> automatically resumes stranded dirty session!
+    const unregister2 = emailDraftController.registerTransport(envId, threadId, transport);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(savedAttachmentCounts).toEqual([0, 1]);
+    expect(emailDraftController.getSnapshot(envId, item).dirty).toBe(false);
+    unregister2();
+
+    // A stalled save RPC must NOT hang flushPendingEmailDraftEdits indefinitely.
+    const stalledTransport: EmailDraftSyncTransport = {
+      updateDraft: () => new Promise(() => {}),
+    };
+    const unregisterStalled = emailDraftController.registerTransport(
+      envId,
+      threadId,
+      stalledTransport,
+    );
+    emailDraftController.edit(envId, item, {
+      ...emailComposerFields(item.draft),
+      body: "Stalled edit",
+    });
+    const flushed = await flushPendingEmailDraftEdits(envId, threadId, { timeoutMs: 25 });
+    expect(flushed).toBe(false);
+    unregisterStalled();
   });
 });

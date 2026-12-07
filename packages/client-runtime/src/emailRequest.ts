@@ -27,6 +27,7 @@ export const EMAIL_REQUEST_PRIVACY_NOTE = msg(
 const MAX_EMAIL_ATTACHMENTS = 20;
 export const MAX_EMAIL_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const DRAFT_SYNC_DEBOUNCE_MS = 400;
+const CHAT_SEND_FLUSH_TIMEOUT_MS = 2_500;
 
 /** The editable fields, with address lists as the text the user types. */
 export interface EmailComposerFields {
@@ -308,9 +309,10 @@ interface DraftSession {
   syncEpoch: number;
   /** Monotonic counter bumped on every local user edit so canonical server responses never trigger retry loops. */
   localEditVersion: number;
-  /** Monotonic sequence and active token for per-draft reply lookups so stale/cleared results never apply. */
+  /** Monotonic sequence, active token, and field baseline for per-draft reply lookups so stale results or post-pick user edits are respected. */
   replyOpSeq: number;
   activeReplyOpId: number | null;
+  replyBaseline: Pick<EmailComposerFields, "account" | "to" | "cc" | "bcc" | "subject"> | null;
   transport: EmailDraftSyncTransport | null;
   syncTimer: ReturnType<typeof setTimeout> | null;
   syncLoop: Promise<boolean> | null;
@@ -400,6 +402,7 @@ function createSession(
     localEditVersion: 0,
     replyOpSeq: 0,
     activeReplyOpId: null,
+    replyBaseline: null,
     transport: transport ?? null,
     syncTimer: null,
     syncLoop: null,
@@ -482,174 +485,181 @@ function runSerializedSync(session: DraftSession): Promise<boolean> {
     session.resyncRequested = true;
     return session.syncLoop;
   }
-  const loop = (async () => {
+  let finished = false;
+  let loop: Promise<boolean> | null = null;
+  loop = (async () => {
     let allSucceeded = true;
-    do {
-      session.resyncRequested = false;
-      allSucceeded = true;
-      if (sessions.get(session.key) !== session) {
-        break;
-      }
-      if (session.snapshot.agentConflictRevision !== null) {
-        allSucceeded = false;
-        break;
-      }
-      const transport = resolveTransport(session);
-      if (transport === null) {
-        allSucceeded = !session.snapshot.dirty;
-        break;
-      }
-      const draftToSend = emailDraftFromFields(session.snapshot.fields);
-      if (emailDraftsEqual(draftToSend, session.serverDraft)) {
-        if (
-          session.snapshot.dirty ||
-          session.snapshot.syncError !== null ||
-          session.snapshot.baseRevision !== session.serverRevision
-        ) {
-          session.snapshot = {
-            ...session.snapshot,
-            baseRevision: session.serverRevision,
-            seenServerRevision: session.serverRevision,
-            dirty: false,
-            syncError: null,
-          };
-          notifyKey(session.key);
+    try {
+      do {
+        session.resyncRequested = false;
+        allSucceeded = true;
+        if (sessions.get(session.key) !== session) {
+          break;
         }
-        continue;
-      }
-      const epoch = session.syncEpoch;
-      const sentBaseRevision = session.snapshot.baseRevision;
-      const sentEditVersion = session.localEditVersion;
-      const res = await transport.updateDraft({
-        threadId: session.threadId,
-        turnItemId: session.turnItemId,
-        draft: draftToSend,
-        baseRevision: sentBaseRevision,
-      });
-      // Ignore completions if this session was cleared or superseded by accept/keep/reconcile.
-      if (sessions.get(session.key) !== session) {
-        break;
-      }
-      if (session.syncEpoch !== epoch) {
-        // If keepUserVersion requested a resync while this stale RPC was in flight, loop into it.
-        continue;
-      }
-      if (!res.ok) {
-        if (res.conflict) {
+        if (session.snapshot.agentConflictRevision !== null) {
           allSucceeded = false;
+          break;
+        }
+        const transport = resolveTransport(session);
+        if (transport === null) {
+          allSucceeded = !session.snapshot.dirty;
+          break;
+        }
+        const draftToSend = emailDraftFromFields(session.snapshot.fields);
+        if (emailDraftsEqual(draftToSend, session.serverDraft)) {
           if (
-            res.currentRevision !== undefined &&
-            res.currentDraft !== undefined &&
-            res.currentRevision >= session.serverRevision
+            session.snapshot.dirty ||
+            session.snapshot.syncError !== null ||
+            session.snapshot.baseRevision !== session.serverRevision
           ) {
-            session.serverRevision = res.currentRevision;
-            session.serverDraft = res.currentDraft;
+            session.snapshot = {
+              ...session.snapshot,
+              baseRevision: session.serverRevision,
+              seenServerRevision: session.serverRevision,
+              dirty: false,
+              syncError: null,
+            };
+            notifyKey(session.key);
           }
-          session.snapshot = {
-            ...session.snapshot,
-            seenServerRevision: session.serverRevision,
-            agentConflictRevision: Math.max(session.serverRevision, sentBaseRevision + 1),
-            agentConflictByAgent: session.snapshot.agentConflictByAgent,
-            syncError: null,
-          };
-          notifyKey(session.key);
-        } else if (res.closed) {
-          // Draft was answered or removed elsewhere; evict so future chat sends are not poisoned.
-          clearSession(session);
-        } else {
+          continue;
+        }
+        const epoch = session.syncEpoch;
+        const sentBaseRevision = session.snapshot.baseRevision;
+        const sentEditVersion = session.localEditVersion;
+        const res = await transport.updateDraft({
+          threadId: session.threadId,
+          turnItemId: session.turnItemId,
+          draft: draftToSend,
+          baseRevision: sentBaseRevision,
+        });
+        // Ignore completions if this session was cleared or superseded by accept/keep/reconcile.
+        if (sessions.get(session.key) !== session) {
+          break;
+        }
+        if (session.syncEpoch !== epoch) {
+          // If keepUserVersion requested a resync while this stale RPC was in flight, loop into it.
+          continue;
+        }
+        if (!res.ok) {
+          if (res.conflict) {
+            allSucceeded = false;
+            if (
+              res.currentRevision !== undefined &&
+              res.currentDraft !== undefined &&
+              res.currentRevision >= session.serverRevision
+            ) {
+              session.serverRevision = res.currentRevision;
+              session.serverDraft = res.currentDraft;
+            }
+            session.snapshot = {
+              ...session.snapshot,
+              seenServerRevision: session.serverRevision,
+              agentConflictRevision: Math.max(session.serverRevision, sentBaseRevision + 1),
+              agentConflictByAgent: session.snapshot.agentConflictByAgent,
+              syncError: null,
+            };
+            notifyKey(session.key);
+          } else if (res.closed) {
+            // Draft was answered or removed elsewhere; evict so future chat sends are not poisoned.
+            clearSession(session);
+          } else {
+            allSucceeded = false;
+            session.snapshot = {
+              ...session.snapshot,
+              syncError: res.error ?? "Could not save draft edits.",
+            };
+            notifyKey(session.key);
+          }
+          break;
+        }
+        // Always merge server-rewritten attachment metadata (claimed upload IDs, measured sizeBytes)
+        // even if the user kept typing while this sync was in flight.
+        const serverAttachmentsById = new Map(
+          (res.result.draft.attachments ?? []).map((att) => [att.id, att]),
+        );
+        const mergedAttachments = session.snapshot.fields.attachments.map(
+          (att) => serverAttachmentsById.get(att.id) ?? att,
+        );
+        const attachmentsChanged = mergedAttachments.some(
+          (att, index) => att !== session.snapshot.fields.attachments[index],
+        );
+        const nextFields = attachmentsChanged
+          ? { ...session.snapshot.fields, attachments: mergedAttachments }
+          : session.snapshot.fields;
+
+        // If a newer server revision (e.g. an agent edit) arrived while this save was in flight,
+        // never overwrite or hide that newer server snapshot—surface the conflict instead.
+        if (res.result.revision < session.serverRevision) {
           allSucceeded = false;
           session.snapshot = {
             ...session.snapshot,
-            syncError: res.error ?? "Could not save draft edits.",
+            fields: nextFields,
+            baseRevision: res.result.revision,
+            seenServerRevision: session.serverRevision,
+            dirty: true,
+            agentConflictRevision: session.serverRevision,
+            syncError: null,
           };
           notifyKey(session.key);
+          break;
         }
-        break;
-      }
-      // Always merge server-rewritten attachment metadata (claimed upload IDs, measured sizeBytes)
-      // even if the user kept typing while this sync was in flight.
-      const serverAttachmentsById = new Map(
-        (res.result.draft.attachments ?? []).map((att) => [att.id, att]),
-      );
-      const mergedAttachments = session.snapshot.fields.attachments.map(
-        (att) => serverAttachmentsById.get(att.id) ?? att,
-      );
-      const attachmentsChanged = mergedAttachments.some(
-        (att, index) => att !== session.snapshot.fields.attachments[index],
-      );
-      const nextFields = attachmentsChanged
-        ? { ...session.snapshot.fields, attachments: mergedAttachments }
-        : session.snapshot.fields;
 
-      // If a newer server revision (e.g. an agent edit) arrived while this save was in flight,
-      // never overwrite or hide that newer server snapshot—surface the conflict instead.
-      if (res.result.revision < session.serverRevision) {
-        allSucceeded = false;
-        session.snapshot = {
-          ...session.snapshot,
-          fields: nextFields,
-          baseRevision: res.result.revision,
-          seenServerRevision: session.serverRevision,
-          dirty: true,
-          agentConflictRevision: session.serverRevision,
-          syncError: null,
-        };
-        notifyKey(session.key);
-        break;
-      }
-
-      session.serverRevision = res.result.revision;
-      session.serverDraft = res.result.draft;
-      const userEditedDuringFlight = session.localEditVersion !== sentEditVersion;
-      if (!userEditedDuringFlight) {
-        // Keep raw typing strings intact (trailing commas, semicolons, spaces) whenever the
-        // normalized wire draft already matches the server response; adopt canonical fields only
-        // if the server materially transformed another field so autosave never enters a retry loop.
-        const canonicalMatchesLocal = emailDraftsEqual(
-          emailDraftFromFields(nextFields),
-          res.result.draft,
-        );
-        const resolvedFields = canonicalMatchesLocal
-          ? nextFields
-          : emailComposerFields(res.result.draft);
-        const bodyNormalized = !canonicalMatchesLocal && resolvedFields.body !== nextFields.body;
-        session.snapshot = {
-          ...session.snapshot,
-          fields: resolvedFields,
-          baseRevision: res.result.revision,
-          seenServerRevision: res.result.revision,
-          dirty: false,
-          agentConflictRevision: null,
-          agentConflictByAgent: false,
-          syncError: null,
-          externalBodyVersion: session.snapshot.externalBodyVersion + (bodyNormalized ? 1 : 0),
-        };
-        notifyKey(session.key);
-      } else {
-        const latestDraft = emailDraftFromFields(nextFields);
-        const stillMatches = emailDraftsEqual(latestDraft, res.result.draft);
-        session.snapshot = {
-          ...session.snapshot,
-          fields: nextFields,
-          baseRevision: res.result.revision,
-          seenServerRevision: res.result.revision,
-          dirty: !stillMatches,
-          agentConflictRevision: null,
-          syncError: null,
-        };
-        notifyKey(session.key);
-        if (!stillMatches) {
-          session.resyncRequested = true;
+        session.serverRevision = res.result.revision;
+        session.serverDraft = res.result.draft;
+        const userEditedDuringFlight = session.localEditVersion !== sentEditVersion;
+        if (!userEditedDuringFlight) {
+          // Keep raw typing strings intact (trailing commas, semicolons, spaces) whenever the
+          // normalized wire draft already matches the server response; adopt canonical fields only
+          // if the server materially transformed another field so autosave never enters a retry loop.
+          const canonicalMatchesLocal = emailDraftsEqual(
+            emailDraftFromFields(nextFields),
+            res.result.draft,
+          );
+          const resolvedFields = canonicalMatchesLocal
+            ? nextFields
+            : emailComposerFields(res.result.draft);
+          const bodyNormalized = !canonicalMatchesLocal && resolvedFields.body !== nextFields.body;
+          session.snapshot = {
+            ...session.snapshot,
+            fields: resolvedFields,
+            baseRevision: res.result.revision,
+            seenServerRevision: res.result.revision,
+            dirty: false,
+            agentConflictRevision: null,
+            agentConflictByAgent: false,
+            syncError: null,
+            externalBodyVersion: session.snapshot.externalBodyVersion + (bodyNormalized ? 1 : 0),
+          };
+          notifyKey(session.key);
+        } else {
+          const latestDraft = emailDraftFromFields(nextFields);
+          const stillMatches = emailDraftsEqual(latestDraft, res.result.draft);
+          session.snapshot = {
+            ...session.snapshot,
+            fields: nextFields,
+            baseRevision: res.result.revision,
+            seenServerRevision: res.result.revision,
+            dirty: !stillMatches,
+            agentConflictRevision: null,
+            syncError: null,
+          };
+          notifyKey(session.key);
+          if (!stillMatches) {
+            session.resyncRequested = true;
+          }
         }
+      } while (session.resyncRequested);
+      return allSucceeded;
+    } finally {
+      finished = true;
+      if (session.syncLoop === loop) {
+        session.syncLoop = null;
       }
-    } while (session.resyncRequested);
-    return allSucceeded;
-  })().finally(() => {
-    if (session.syncLoop === loop) {
-      session.syncLoop = null;
     }
-  });
-  session.syncLoop = loop;
+  })();
+  if (!finished) {
+    session.syncLoop = loop;
+  }
   return loop;
 }
 
@@ -720,9 +730,35 @@ export const emailDraftController = {
       threadTransports.set(prefix, stack);
     }
     stack.push(transport);
+    // Resume any dirty sessions that were stranded while no transport was mounted (e.g. upload finished off-thread).
+    // Calling `runSerializedSync` even when a loop is finishing sets `resyncRequested = true` so it never misses.
+    for (const [key, session] of sessions) {
+      if (
+        key.startsWith(prefix) &&
+        session.snapshot.dirty &&
+        session.snapshot.agentConflictRevision === null &&
+        session.syncTimer === null
+      ) {
+        void runSerializedSync(session);
+      }
+    }
     return () => {
       const current = threadTransports.get(prefix);
       if (current === undefined) return;
+      const isLastTransport = current.length === 1 && current[0] === transport;
+      if (isLastTransport) {
+        // Flush pending debounced edits using this transport before detaching it on navigation/unmount.
+        for (const [key, session] of sessions) {
+          if (
+            key.startsWith(prefix) &&
+            session.snapshot.dirty &&
+            session.snapshot.agentConflictRevision === null &&
+            session.syncTimer !== null
+          ) {
+            void runSerializedSync(session);
+          }
+        }
+      }
       const index = current.lastIndexOf(transport);
       if (index !== -1) {
         current.splice(index, 1);
@@ -867,6 +903,8 @@ export const emailDraftController = {
     const session = sessions.get(key) ?? createSession(environmentId, item);
     const opId = ++session.replyOpSeq;
     session.activeReplyOpId = opId;
+    const { account, to, cc, bcc, subject } = session.snapshot.fields;
+    session.replyBaseline = { account, to, cc, bcc, subject };
     if (session.snapshot.pendingReplyResolutions !== 1) {
       session.snapshot = {
         ...session.snapshot,
@@ -877,7 +915,10 @@ export const emailDraftController = {
     return opId;
   },
 
-  /** Applies a resolved reply target only if `opId` is still the latest active reply lookup for this draft. */
+  /**
+   * Applies a resolved reply target only if `opId` is still the latest active reply lookup for this draft.
+   * Any header field edited by the user after picking Reply is preserved instead of overwritten.
+   */
   applyReplyResolution(
     environmentId: EnvironmentId,
     item: Pick<EmailRequestItem, "id" | "threadId" | "draft" | "draftRevision" | "accounts">,
@@ -890,17 +931,32 @@ export const emailDraftController = {
     if (session === undefined || session.activeReplyOpId !== opId) {
       return false;
     }
+    const baseline = session.replyBaseline;
     session.activeReplyOpId = null;
+    session.replyBaseline = null;
     session.snapshot = {
       ...session.snapshot,
       pendingReplyResolutions: 0,
     };
-    const nextFields = applyResolvedEmailReply(
-      session.snapshot.fields,
-      item.accounts,
-      resolved,
-      replyAll,
-    );
+    const currentFields = session.snapshot.fields;
+    const suggested = applyResolvedEmailReply(currentFields, item.accounts, resolved, replyAll);
+    const nextFields: EmailComposerFields =
+      baseline === null
+        ? suggested
+        : {
+            ...suggested,
+            account:
+              currentFields.account !== baseline.account
+                ? currentFields.account
+                : suggested.account,
+            to: currentFields.to !== baseline.to ? currentFields.to : suggested.to,
+            cc: currentFields.cc !== baseline.cc ? currentFields.cc : suggested.cc,
+            bcc: currentFields.bcc !== baseline.bcc ? currentFields.bcc : suggested.bcc,
+            subject:
+              currentFields.subject !== baseline.subject
+                ? currentFields.subject
+                : suggested.subject,
+          };
     this.edit(environmentId, item, nextFields, { immediateSync: true });
     return true;
   },
@@ -914,6 +970,7 @@ export const emailDraftController = {
     const session = sessions.get(key) ?? createSession(environmentId, item);
     session.replyOpSeq += 1;
     session.activeReplyOpId = null;
+    session.replyBaseline = null;
     if (session.snapshot.pendingReplyResolutions !== 0) {
       session.snapshot = {
         ...session.snapshot,
@@ -944,6 +1001,7 @@ export const emailDraftController = {
     if (session === undefined) return;
     if (opId !== undefined && session.activeReplyOpId !== opId) return;
     session.activeReplyOpId = null;
+    session.replyBaseline = null;
     if (session.snapshot.pendingReplyResolutions === 0) return;
     session.snapshot = {
       ...session.snapshot,
@@ -1155,11 +1213,13 @@ export const emailDraftController = {
 
 /**
  * Flushes all unsaved local email draft edits in this thread (including collapsed or off-page drafts)
- * before the agent's next turn runs. Returns `true` when every draft saved cleanly.
+ * before the agent's next turn runs, bounded by `timeoutMs` so a stalled save RPC never hangs chat.
+ * Returns `true` when every draft saved cleanly within the budget.
  */
 export async function flushPendingEmailDraftEdits(
   environmentId: EnvironmentId,
   threadId: ThreadId,
+  options?: { readonly timeoutMs?: number },
 ): Promise<boolean> {
   const prefix = threadPrefix(environmentId, threadId);
   const pending: Array<Promise<boolean>> = [];
@@ -1169,8 +1229,17 @@ export async function flushPendingEmailDraftEdits(
     }
   }
   if (pending.length === 0) return true;
-  const results = await Promise.all(pending);
-  return results.every(Boolean);
+  const timeoutMs = options?.timeoutMs ?? CHAT_SEND_FLUSH_TIMEOUT_MS;
+  const allSaved = Promise.all(pending).then((results) => results.every(Boolean));
+  if (timeoutMs <= 0) return allSaved;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timedOut = new Promise<boolean>((resolve) => {
+    // @effect-diagnostics-next-line globalTimers:off -- bounded chat-send wait outside Effect
+    timer = setTimeout(() => resolve(false), timeoutMs);
+  });
+  return Promise.race([allSaved, timedOut]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
 }
 
 /**

@@ -1041,7 +1041,7 @@ export function EmailDraftComposer(props: {
                 <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
                   {formatBytes(att.sizeBytes)}
                 </span>
-                {locked ? null : (
+                {locked || hasConflict ? null : (
                   <button
                     type="button"
                     aria-label={gt("Remove attachment {name}", { name: att.filename })}

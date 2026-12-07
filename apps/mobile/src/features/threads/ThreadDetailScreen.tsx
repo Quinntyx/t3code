@@ -210,6 +210,7 @@ import {
 } from "./floating-working-status";
 import type { ThreadStatusLineModel } from "./thread-context-divider";
 import {
+  deriveEmailDraftPanelMaxHeight,
   derivePendingUserInputMaxHeight,
   ESTIMATED_KEYBOARD_HEIGHT,
   USER_INPUT_TOGGLE_DURATION_MS,
@@ -1158,19 +1159,30 @@ function ThreadDetailBody(
   );
   // A question pads itself clear of the bottom inset, below the card's own height limit.
   // When no question hides the composer, ComposerPanels sits above ThreadComposer and must
-  // subtract composerOverlapHeight so expanded panels (approvals, email drafts) never overflow
-  // under the navigation header on Android when the keyboard opens.
+  // bound strictly to available viewport space without a 160px floor overflowing short Android screens.
   const questionBottomInset = activeUserInputRequestId !== null ? composerBottomInset : 0;
   const composerPanelsHeightStyle = useAnimatedStyle(() => ({
     maxHeight:
       activeUserInputRequestId !== null
         ? pendingUserInputMaxHeight.value + questionBottomInset
-        : derivePendingUserInputMaxHeight({
+        : deriveEmailDraftPanelMaxHeight({
             windowHeight: screenAreaHeight,
             keyboardHeight: keyboardStickyEnabled ? -keyboardTranslation.value : 0,
             navigationHeaderHeight: overlayHeaderInset,
             composerOverlapHeight,
           }),
+    flexGrow: 0,
+  }));
+  // Deduct the `pb-3` (12dp) wrapper padding so PendingEmailDraftPanel fits strictly inside
+  // ComposerPanels without activating simultaneous outer/inner vertical scrolling.
+  const emailDraftPanelHeightStyle = useAnimatedStyle(() => ({
+    maxHeight: deriveEmailDraftPanelMaxHeight({
+      windowHeight: screenAreaHeight,
+      keyboardHeight: keyboardStickyEnabled ? -keyboardTranslation.value : 0,
+      navigationHeaderHeight: overlayHeaderInset,
+      composerOverlapHeight,
+      outerPadding: 12,
+    }),
     flexGrow: 0,
   }));
   // Questions overlay the composer on iOS; an approval sits above it, so it gives up its height.
@@ -1945,7 +1957,7 @@ function ThreadDetailBody(
                           key={props.selectedThread.id}
                           environmentId={props.environmentId}
                           pendingEmailRequests={pendingEmailRequests}
-                          maxHeightStyle={approvalHeightStyle}
+                          maxHeightStyle={emailDraftPanelHeightStyle}
                           stackedWithBlockingPanel={Boolean(
                             props.activePendingApproval || props.activePendingUserInput,
                           )}

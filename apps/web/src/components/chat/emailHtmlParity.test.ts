@@ -1,0 +1,59 @@
+import { renderEmailMarkdownToHtml } from "@t3tools/shared/emailHtml";
+import { describe, expect, it } from "vite-plus/test";
+
+import { buildTiptapContent } from "~/composer-rich-text-doc";
+
+describe("TipTap composer to HTML email parity", () => {
+  it("renders matching structure for non-1 lists, blockquotes, underscore paths, and literal entities", () => {
+    const body = [
+      "Agenda",
+      "2. Start here",
+      "3. Next",
+      "",
+      "> quoted line",
+      "not quoted",
+      "",
+      "Check _build_/file.ts and Literal &copy; and https://github.com/my_org/my_repo/blob/main/my_file.ts",
+    ].join("\n");
+
+    const tiptapNodes = buildTiptapContent(body, () => null, { inlineTokens: false });
+    const html = renderEmailMarkdownToHtml(body);
+
+    // 1. Ordered list starting at 2 directly after plain paragraph.
+    const ordered = tiptapNodes.find((node) => node.type === "orderedList") as
+      | { attrs?: { start?: number } }
+      | undefined;
+    expect(ordered?.attrs?.start).toBe(2);
+    expect(html).toContain('<ol start="2"');
+
+    // 2. Unprefixed line after blockquote is a separate paragraph outside blockquote in both.
+    const quoteIdx = tiptapNodes.findIndex((node) => node.type === "blockquote");
+    expect(quoteIdx).toBeGreaterThan(-1);
+    const afterQuote = tiptapNodes[quoteIdx + 1] as {
+      type?: string;
+      content?: Array<{ text?: string }>;
+    };
+    expect(afterQuote.type).toBe("paragraph");
+    expect(afterQuote.content?.[0]?.text).toBe("not quoted");
+    expect(html).toMatch(
+      /<blockquote[^>]*>[\s\S]*quoted line[\s\S]*<\/blockquote>\s*<p[^>]*>not quoted<\/p>/,
+    );
+
+    // 3. Underscore path and HTML entity stay literal in both TipTap and sent HTML, and bare URL stays intact.
+    const finalParagraph = tiptapNodes.at(-1) as {
+      content?: Array<{ text?: string; marks?: Array<{ type: string }> }>;
+    };
+    const finalText = (finalParagraph.content ?? []).map((n) => n.text ?? "").join("");
+    expect(finalText).toContain("_build_/file.ts");
+    expect(finalText).toContain("Literal &copy;");
+    expect(finalParagraph.content?.some((n) => n.marks?.some((m) => m.type === "italic"))).toBe(
+      false,
+    );
+    expect(html).toContain("_build_/file.ts");
+    expect(html).not.toContain("<em>build</em>");
+    expect(html).toContain("Literal &amp;copy;");
+    expect(html).not.toContain("©");
+    expect(html).toContain('href="https://github.com/my_org/my_repo/blob/main/my_file.ts"');
+    expect(html).not.toContain("%5C_");
+  });
+});

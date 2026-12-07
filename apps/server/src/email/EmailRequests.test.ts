@@ -19,6 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
 import {
+  createAttachmentId,
   createPendingAttachmentId,
   resolveAttachmentPath,
   resolveAttachmentPathById,
@@ -1086,6 +1087,7 @@ it.effect(
         const created = yield* service.draft({
           ...draftInput,
           requestNamespace: "session-a",
+          request: { ...draftInput.request, clientRequestId: "session-a-key" },
         });
         if (created.status !== "pending") assert.fail("expected pending");
 
@@ -1118,6 +1120,27 @@ it.effect(
           .pipe(Effect.flip);
         assert.equal(blockedForA.code, "conflict");
         assert.isFalse(blockedForA.message.includes("current revision 2"));
+
+        // Retrying compose_email with the same clientRequestId returns metadata only and MUST NOT
+        // grant session-a edit authority over unread revision 2!
+        const retriedCompose = yield* service.draft({
+          ...draftInput,
+          requestNamespace: "session-a",
+          request: { ...draftInput.request, clientRequestId: "session-a-key" },
+        });
+        assert.equal(retriedCompose.status, "pending");
+        const stillBlockedAfterRetry = yield* service
+          .editDraft({
+            threadId,
+            requestNamespace: "session-a",
+            request: {
+              turnItemId: created.turnItemId,
+              expectedRevision: 2,
+              body: "Retry bypass attempt",
+            },
+          })
+          .pipe(Effect.flip);
+        assert.equal(stillBlockedAfterRetry.code, "conflict");
 
         // Once session-a reads revision 2 itself, its edit succeeds and updates lastAgentDraft.
         yield* service.readDraft({
@@ -1371,14 +1394,76 @@ it.effect(
                 .pipe(Effect.flip);
               assert.equal(dupErr.reason, "invalid_attachment");
 
-              // Claim the uploaded file and remove the staged workspace file -> staged blob must be reclaimed!
-              const rev2 = yield* service.updateDraft({
+              // Claim the uploaded file while keeping initialDraft's staged workspace file intact during pending state
+              // (so "Keep mine" can restore initialDraft attachments if needed), then remove the user-added upload
+              // and verify the unreferenced upload blob is immediately reclaimed!
+              const foreignThreadAttachmentId = createAttachmentId(threadId, "png");
+              const foreignPath = resolveAttachmentPath({
+                attachmentsDir,
+                attachment: {
+                  type: "image",
+                  id: foreignThreadAttachmentId,
+                  name: "chat.png",
+                  mimeType: "image/png",
+                  sizeBytes: 10,
+                },
+              });
+              yield* fs.writeFileString(foreignPath!, "chat-image");
+              // Cross-item attachment from the same thread (not owned by this draft) MUST be rejected!
+              const hijackErr = yield* service
+                .updateDraft({
+                  threadId,
+                  turnItemId: created.turnItemId,
+                  baseRevision: 1,
+                  draft: {
+                    ...drafted,
+                    attachments: [
+                      {
+                        id: "att-hijack",
+                        filename: "chat.png",
+                        mimeType: "image/png",
+                        sizeBytes: 10,
+                        source: { kind: "uploaded", attachmentId: foreignThreadAttachmentId },
+                      },
+                    ],
+                  },
+                })
+                .pipe(Effect.flip);
+              assert.equal(hijackErr.reason, "invalid_attachment");
+              assert.isTrue(yield* fs.exists(foreignPath!));
+
+              // Agent removes rev-1 workspace file in rev 2, then user clicks "Keep mine" over rev 2 -> succeeds!
+              const rev1Read = yield* service.readDraft({
+                threadId,
+                requestNamespace: "test",
+                request: { turnItemId: created.turnItemId },
+              });
+              const initialAttId = rev1Read.draft.attachments[0]!.id;
+              const rev2Agent = yield* service.editDraft({
+                threadId,
+                requestNamespace: "test",
+                request: {
+                  turnItemId: created.turnItemId,
+                  expectedRevision: 1,
+                  removeAttachmentIds: [initialAttId],
+                },
+              });
+              assert.equal(rev2Agent.revision, 2);
+
+              const rev3User = yield* service.updateDraft({
                 threadId,
                 turnItemId: created.turnItemId,
-                baseRevision: 1,
+                baseRevision: 2,
                 draft: {
                   ...drafted,
                   attachments: [
+                    {
+                      id: initialAttId,
+                      filename: "report.txt",
+                      mimeType: "text/plain",
+                      sizeBytes: 14,
+                      source: { kind: "host_file", path: reportPath },
+                    },
                     {
                       id: "att-upload",
                       filename: "doc.pdf",
@@ -1390,8 +1475,8 @@ it.effect(
                 },
               });
               const claimedId =
-                rev2.draft.attachments?.[0]?.source.kind === "uploaded"
-                  ? rev2.draft.attachments[0].source.attachmentId
+                rev3User.draft.attachments?.[1]?.source.kind === "uploaded"
+                  ? rev3User.draft.attachments[1].source.attachmentId
                   : "";
               assert.isTrue(claimedId.length > 0 && !claimedId.startsWith("pending-"));
               const claimedPath = resolveAttachmentPathById({
@@ -1400,17 +1485,17 @@ it.effect(
               });
               assert.isNotNull(claimedPath);
               assert.isTrue(yield* fs.exists(claimedPath!));
-              // Only the original pending upload and the newly claimed copy remain (staged workspace blob reclaimed).
-              assert.equal((yield* fs.readDirectory(attachmentsDir)).length, 2);
 
-              // Now remove the claimed upload -> claimed blob must be reclaimed too!
+              // Removing the user-added upload (not in initialDraft/lastAgentDraft) reclaims its blob immediately!
               yield* service.updateDraft({
                 threadId,
                 turnItemId: created.turnItemId,
-                baseRevision: rev2.revision,
+                baseRevision: rev3User.revision,
                 draft: { ...drafted, attachments: [] },
               });
               assert.isFalse(yield* fs.exists(claimedPath!));
+              // Foreign thread file was never touched.
+              assert.isTrue(yield* fs.exists(foreignPath!));
             }),
           { workspaceRoot, baseDir, attachmentsDir },
         );

@@ -85,9 +85,18 @@ describe("renderEmailMarkdownToHtml", () => {
     expect(indented).not.toContain("<pre");
   });
 
-  it("preserves literal underscore paths like TipTap while keeping prose emphasis intact", () => {
+  it("preserves literal underscore paths like TipTap while keeping prose emphasis and bare URLs intact", () => {
     const html = renderEmailMarkdownToHtml(
-      "Check _build_/file.ts and __init__.py, plus _yes_/_no_ and `_code_/_path_.ts` and <https://example.com/_a_/b>.",
+      [
+        "Check _build_/file.ts and __init__.py, plus _yes_/_no_ and `_code_/_path_.ts` and <https://example.com/_a_/b>.",
+        "",
+        "Visit https://github.com/my_org/my_repo/blob/main/my_file.ts or www.example.com/foo_bar_baz or https://example.com/path?user_id=1&foo_bar=2.",
+        "",
+        "> quoted line",
+        "not quoted",
+        "",
+        "Literal &copy; and &#169;",
+      ].join("\n"),
     );
     expect(html).toContain("_build_/file.ts");
     expect(html).not.toContain("<em>build</em>");
@@ -96,5 +105,22 @@ describe("renderEmailMarkdownToHtml", () => {
     expect(html).toContain("<em>yes</em>/<em>no</em>");
     expect(html).toContain(">_code_/_path_.ts</code>");
     expect(html).toContain('href="https://example.com/_a_/b"');
+
+    // Bare URLs with underscores and query parameters must NEVER be corrupted with backslashes or %5C_.
+    expect(html).toContain('href="https://github.com/my_org/my_repo/blob/main/my_file.ts"');
+    expect(html).toContain(">https://github.com/my_org/my_repo/blob/main/my_file.ts</a>");
+    expect(html).toContain('href="http://www.example.com/foo_bar_baz"');
+    expect(html).toContain('href="https://example.com/path?user_id=1&amp;foo_bar=2"');
+    expect(html).not.toContain("%5C_");
+    expect(html).not.toContain("\\_");
+
+    // Unprefixed line after blockquote stays outside <blockquote> to match TipTap.
+    expect(html).toMatch(
+      /<blockquote[^>]*>[\s\S]*quoted line[\s\S]*<\/blockquote>\s*<p[^>]*>not quoted<\/p>/,
+    );
+
+    // Character references stay literal text to match TipTap.
+    expect(html).toContain("Literal &amp;copy; and &amp;#169;");
+    expect(html).not.toContain("©");
   });
 });

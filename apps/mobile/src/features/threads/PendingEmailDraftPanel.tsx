@@ -38,6 +38,7 @@ import {
 } from "react-native";
 import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import Animated, { type AnimatedStyle } from "react-native-reanimated";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
 import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/AppText";
@@ -328,6 +329,7 @@ function PendingEmailDraftEditor(props: {
 }) {
   const gt = useGT();
   const m = useMessages();
+  const insets = useSafeAreaInsets();
   const { item, onInputFocusChange } = props;
   const answer = useAtomCommand(serverEnvironment.answerEmailRequest, "answer email request");
   const searchInboxRpc = useAtomCommand(serverEnvironment.searchEmailInbox, "search email inbox");
@@ -566,6 +568,8 @@ function PendingEmailDraftEditor(props: {
       const picked = await pickComposerMedia({
         existingCount: existingCountBeforePick,
         maxVideoBytes: MAX_EMAIL_ATTACHMENT_BYTES,
+        maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
+        preserveOriginalImages: true,
       });
       pickedList = picked.attachments;
       pickerError = picked.error;
@@ -861,7 +865,7 @@ function PendingEmailDraftEditor(props: {
               <Text className="font-sans text-2xs text-foreground-muted">
                 {formatBytes(att.sizeBytes)}
               </Text>
-              {locked ? null : (
+              {locked || hasConflict ? null : (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={gt("Remove attachment {name}", { name: att.filename })}
@@ -966,6 +970,7 @@ function PendingEmailDraftEditor(props: {
         visible={replyModalOpen}
         animationType="slide"
         transparent
+        statusBarTranslucent
         onRequestClose={closeReplyModal}
       >
         <KeyboardAvoidingView
@@ -979,7 +984,10 @@ function PendingEmailDraftEditor(props: {
             onPress={closeReplyModal}
             className="flex-1"
           />
-          <View className="max-h-[75%] gap-3 rounded-t-3xl border-t border-border bg-card-alt p-4">
+          <View
+            className="max-h-[75%] gap-3 rounded-t-3xl border-t border-border bg-card-alt px-4 pt-4"
+            style={{ paddingBottom: Math.max(insets.bottom, 16) }}
+          >
             <View className="flex-row items-center justify-between">
               <Text className="font-t3-bold text-base text-foreground">
                 <T>Reply to an email</T>

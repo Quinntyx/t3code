@@ -248,11 +248,16 @@ const FILE_EXTENSION = /^\.[a-z][a-z0-9]*(?::\d+){0,2}$/i;
 const EMPHASIS_ALTERNATIVES = /^_[^/]+_(?:\/_[^/]+_)+$/;
 const WORD_CHARACTER_AFTER = /^[\p{L}\p{M}\p{N}_]/u;
 
+const BARE_URL_PREFIX = /^(?:https?:\/\/|www\.)/i;
+const HTML_ENTITY_IN_TEXT = /&(?=[a-zA-Z][a-zA-Z0-9]{1,31};|#[0-9]{1,7};|#[xX][0-9a-fA-F]{1,6};)/g;
+
 function literalUnderscoreRuns(text: string): Set<number> {
   const literal = new Set<number>();
   if (!text.includes("_")) return literal;
   for (const match of text.matchAll(PATH_TOKEN)) {
     const token = match[0];
+    // Never backslash-escape bare URLs; remark-gfm autolinks them verbatim without unescaping.
+    if (BARE_URL_PREFIX.test(token)) continue;
     let bodyEnd = token.length;
     while (bodyEnd > 0 && ".:?".includes(token[bodyEnd - 1]!)) bodyEnd -= 1;
     if (EMPHASIS_ALTERNATIVES.test(token.slice(0, bodyEnd))) continue;
@@ -278,33 +283,52 @@ function literalUnderscoreRuns(text: string): Set<number> {
   return literal;
 }
 
-function escapeLiteralUnderscoresInPlainSegment(segment: string): string {
+function normalizePlainTextSegment(segment: string): string {
   const literalRuns = literalUnderscoreRuns(segment);
-  if (literalRuns.size === 0) return segment;
-  let out = "";
-  let i = 0;
-  while (i < segment.length) {
-    if (literalRuns.has(i) && segment[i] === "_") {
-      while (i < segment.length && segment[i] === "_") {
-        out += "\\_";
-        i += 1;
+  let escaped = segment;
+  if (literalRuns.size > 0) {
+    let out = "";
+    let i = 0;
+    while (i < segment.length) {
+      if (literalRuns.has(i) && segment[i] === "_") {
+        while (i < segment.length && segment[i] === "_") {
+          out += "\\_";
+          i += 1;
+        }
+        continue;
       }
-      continue;
+      out += segment[i]!;
+      i += 1;
     }
-    out += segment[i]!;
-    i += 1;
+    escaped = out;
   }
-  return out;
+  // TipTap displays character references like `&copy;` literally; escape `&` so remark-parse does not decode them.
+  return escaped.includes("&") ? escaped.replace(HTML_ENTITY_IN_TEXT, "\\&") : escaped;
 }
 
-function escapeLiteralUnderscoresInLine(line: string): string {
-  if (!line.includes("_")) return line;
+function findMatchingBacktickClose(line: string, start: number, ticks: number): number {
+  let i = start;
+  while (i < line.length) {
+    if (line[i] === "`") {
+      let run = 1;
+      while (line[i + run] === "`") run += 1;
+      if (run === ticks) return i;
+      i += run;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function normalizeInlineMarkdownLine(line: string): string {
+  if (!line.includes("_") && !line.includes("&")) return line;
   let out = "";
   let plainStart = 0;
   let i = 0;
   const flushPlain = (end: number) => {
     if (end > plainStart) {
-      out += escapeLiteralUnderscoresInPlainSegment(line.slice(plainStart, end));
+      out += normalizePlainTextSegment(line.slice(plainStart, end));
     }
   };
   while (i < line.length) {
@@ -316,8 +340,7 @@ function escapeLiteralUnderscoresInLine(line: string): string {
     if (ch === "`") {
       let ticks = 1;
       while (line[i + ticks] === "`") ticks += 1;
-      const delim = "`".repeat(ticks);
-      const close = line.indexOf(delim, i + ticks);
+      const close = findMatchingBacktickClose(line, i + ticks, ticks);
       if (close !== -1) {
         flushPlain(i);
         const spanEnd = close + ticks;
@@ -349,17 +372,25 @@ function escapeLiteralUnderscoresInLine(line: string): string {
         continue;
       }
     }
+    // Skip bare GFM autolinks (`https://...`, `http://...`, `www....`) so underscores and `&` query params stay untouched.
+    const prevCh = i > 0 ? line[i - 1]! : " ";
+    if ((ch === "h" || ch === "H" || ch === "w" || ch === "W") && /[\s([{<"']/.test(prevCh)) {
+      const bareUrl = /^(?:https?:\/\/|www\.)[^\s<>()]+/i.exec(line.slice(i));
+      if (bareUrl) {
+        flushPlain(i);
+        out += bareUrl[0];
+        i += bareUrl[0].length;
+        plainStart = i;
+        continue;
+      }
+    }
     i += 1;
   }
   flushPlain(line.length);
   return out;
 }
 
-/**
- * Aligns Markdown block and inline edge cases with TipTap's parser:
- * - Inserts a blank line before non-1 ordered list items directly following a plain line outside code fences.
- * - Escapes underscore runs belonging to paths/filenames (e.g. `_build_/file.ts`, `__init__.py`).
- */
+/** Aligns non-1 lists, non-lazy blockquotes, literal underscore paths, and entities with TipTap. */
 function normalizeEmailMarkdown(markdown: string): string {
   const lines = markdown.split("\n");
   const out: Array<string> = [];
@@ -387,16 +418,21 @@ function normalizeEmailMarkdown(markdown: string): string {
     if (fenceChar === null && out.length > 0) {
       const prev = out[out.length - 1]!;
       const orderedNonOne = /^\s{0,3}(?!1\.)\d+\.\s+/.test(line);
+      const prevIsQuote = /^\s{0,3}>/.test(prev);
+      const currIsQuote = /^\s{0,3}>/.test(line);
       const prevIsPlainLine =
         prev.trim().length > 0 &&
         !/^\s{0,3}(?:\d+\.|[-*+])\s+/.test(prev) &&
-        !/^\s{0,3}>/.test(prev) &&
+        !prevIsQuote &&
         !/^\s{0,3}#{1,6}\s+/.test(prev);
-      if (orderedNonOne && prevIsPlainLine) {
+      if (
+        (orderedNonOne && prevIsPlainLine) ||
+        (prevIsQuote && !currIsQuote && line.trim().length > 0)
+      ) {
         out.push("");
       }
     }
-    out.push(fenceChar === null ? escapeLiteralUnderscoresInLine(line) : line);
+    out.push(fenceChar === null ? normalizeInlineMarkdownLine(line) : line);
   }
   return out.join("\n");
 }

@@ -436,6 +436,8 @@ export async function pickComposerImages(input: { readonly existingCount: number
 export async function pickComposerMedia(input: {
   readonly existingCount: number;
   readonly maxVideoBytes?: number;
+  readonly maxBytes?: number;
+  readonly preserveOriginalImages?: boolean;
   readonly acceptSelection?: () => boolean;
 }): Promise<{
   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
@@ -531,6 +533,30 @@ export async function pickComposerMedia(input: {
     }
     if (asset.type !== "image" && !mimeType?.startsWith("image/")) {
       error = m(msg("Unsupported file type for ''{name}''.", { name: asset.fileName ?? "image" }));
+      continue;
+    }
+
+    if (input.preserveOriginalImages === true) {
+      try {
+        const { File } = await import("expo-file-system");
+        const file = new File(asset.uri);
+        const maxBytes = clampFileAttachmentUploadBytes(
+          input.maxBytes ?? input.maxVideoBytes ?? PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+        );
+        attachments.push(
+          await createComposerFileAttachment({
+            uri: asset.uri,
+            name: asset.fileName?.trim() || file.name || "image",
+            mimeType: mimeType || file.type || "application/octet-stream",
+            sizeBytes: asset.fileSize ?? null,
+            maxBytes,
+          }),
+        );
+      } catch (cause) {
+        error =
+          errorDisplayMessage(cause, m) ??
+          m(msg("Could not read ''{name}''.", { name: asset.fileName ?? "image" }));
+      }
       continue;
     }
 
