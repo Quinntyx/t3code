@@ -646,9 +646,10 @@ const make = Effect.gen(function* () {
     const headers = { ...message.headers };
     const existingLower = new Set(Object.keys(headers).map((key) => key.toLowerCase()));
     for (const line of raw.value.replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/)) {
-      const match = /^(Reply-To|References|Message-ID|To|Cc|From|Subject|Date):\s*(.*)$/i.exec(
-        line,
-      );
+      const match =
+        /^(Reply-To|References|In-Reply-To|Message-ID|To|Cc|From|Subject|Date):\s*(.*)$/i.exec(
+          line,
+        );
       if (match?.[1] && match[2]) {
         const lower = match[1].toLowerCase();
         if (!existingLower.has(lower)) {

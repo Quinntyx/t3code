@@ -71,6 +71,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
@@ -232,6 +233,8 @@ import { ComposerEmailDraftPanel } from "./ComposerEmailDraftPanel";
 import { emailDraftController, type EmailRequestItem } from "@t3tools/client-runtime/email-request";
 
 const EMPTY_PENDING_EMAIL_REQUESTS: ReadonlyArray<EmailRequestItem> = [];
+const NOOP_EMAIL_SUBSCRIBE = () => () => {};
+const EMPTY_CLOSED_DIRTY_EMAIL_DRAFTS: ReadonlyArray<never> = [];
 import { resolveComposerMenuActiveItemId } from "./composerMenuHighlight";
 import { buildPullRequestReferenceContext } from "../pullRequest/pullRequestDetail.logic";
 import { getComposerPromptInjectionState, getComposerReasoningStep } from "./composerProviderState";
@@ -3332,6 +3335,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   };
   const scheduleComposerCollapseCheckStable = useStableCallback(scheduleComposerCollapseCheck);
 
+  const closedDirtyEmailSubscribe = activeThread
+    ? emailDraftController.getClosedDirtySubscriber(environmentId, activeThread.id)
+    : NOOP_EMAIL_SUBSCRIBE;
+  const closedDirtyEmailDrafts = useSyncExternalStore(closedDirtyEmailSubscribe, () =>
+    activeThread
+      ? emailDraftController.getClosedDirtyDrafts(environmentId, activeThread.id)
+      : EMPTY_CLOSED_DIRTY_EMAIL_DRAFTS,
+  );
+  // Prune any email draft sessions when the last pending draft disappears from this thread.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies the module-level email draft controller when all pending drafts close
+  useEffect(() => {
+    if (!activeThread || pendingEmailRequests.length > 0) return;
+    emailDraftController.pruneThread(environmentId, activeThread.id, new Set());
+  }, [activeThread, environmentId, pendingEmailRequests.length]);
+
   // Question dismissal unmounts focused controls without firing blur.
   const activePendingUserInputRequestId = activePendingUserInput?.requestId ?? null;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- schedules the collapse check after a dismissed question unmounts focused controls without a blur
@@ -4009,12 +4027,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       <ComposerBanner.Dock>
         <ComposerBanner.Column>
           <ComposerBannerStack items={shelfItems} />
-          {pendingEmailRequests.length > 0 ? (
+          {pendingEmailRequests.length > 0 || closedDirtyEmailDrafts.length > 0 ? (
             <ComposerBanner.Attachment>
               <ComposerBanner.Root data-chat-composer-email-drawer="true" variant="info">
                 <ComposerEmailDraftPanel
-                  key={pendingEmailRequests[0]!.threadId}
+                  key={activeThread?.id ?? pendingEmailRequests[0]?.threadId ?? "email-panel"}
                   environmentId={environmentId}
+                  {...(activeThread ? { threadId: activeThread.id } : {})}
                   pendingEmailRequests={pendingEmailRequests}
                 />
               </ComposerBanner.Root>

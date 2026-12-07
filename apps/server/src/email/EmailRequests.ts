@@ -955,12 +955,12 @@ const make = Effect.gen(function* () {
             if (request.bcc === undefined && switchingReplyTarget) {
               nextBcc = [];
             }
-            if (
-              request.subject === undefined &&
-              (!nextSubject.trim() || switchingReplyTarget) &&
-              derived.suggestedSubject
-            ) {
-              nextSubject = derived.suggestedSubject;
+            if (request.subject === undefined) {
+              if (switchingReplyTarget) {
+                nextSubject = derived.suggestedSubject;
+              } else if (!nextSubject.trim() && derived.suggestedSubject) {
+                nextSubject = derived.suggestedSubject;
+              }
             }
           }
 

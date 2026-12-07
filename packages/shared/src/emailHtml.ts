@@ -176,39 +176,49 @@ function wrapMarks(html: string, marks: ReadonlyArray<RichTextMark>): string {
   return out;
 }
 
-function renderStyledPlainText(segment: string): string {
-  if (!segment) return "";
-  return parseInlineMarkdown(segment)
-    .map((span) => wrapMarks(escapeHtmlText(span.text), span.marks))
-    .join("");
-}
-
 /**
  * Renders inline Markdown using the exact same `parseInlineMarkdown` rules as TipTap,
- * plus safe `[label](url)`, `<url>`, `<email>`, and bare URL links with balanced parentheses.
- * Inline images (`![alt](url)`) remain literal text so emails never embed remote tracking pixels.
+ * shielding multi-backtick code spans, literal images, Markdown links, and autolinks
+ * with sentinels *before* emphasis parsing so marks like `**See [guide](url) now**`
+ * and `**\`x\`**` wrap links and code cleanly.
  */
 function renderInlineHtml(text: string, allowLinks = true): string {
   if (!text) return "";
-  let out = "";
-  let plainStart = 0;
+  let sentinel = "\uFFFC";
+  for (let codePoint = 0xe000; text.includes(sentinel); codePoint += 1) {
+    sentinel = String.fromCodePoint(codePoint);
+  }
+  const placeholders: Array<string> = [];
+  let shielded = "";
   let i = 0;
-  const flushPlain = (end: number) => {
-    if (end > plainStart) {
-      out += renderStyledPlainText(text.slice(plainStart, end));
-    }
-  };
 
   while (i < text.length) {
     const ch = text[i]!;
 
-    // Inline code spans keep all contents (including URLs, HTML, and delimiters) literal.
+    // Respect backslash escapes identically to TipTap's `parseInlineMarkdown` before matching code/links.
+    if (ch === "\\" && i + 1 < text.length) {
+      shielded += text.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+
+    // Single-backtick spans are parsed natively by `parseInlineMarkdown` (so `**\`x\`**` matches TipTap);
+    // multi-backtick spans (```` ``a ` b`` ````) are shielded here as literal code spans.
     if (ch === "`") {
       let ticks = 1;
       while (text[i + ticks] === "`") ticks += 1;
       const close = findMatchingBacktickClose(text, i + ticks, ticks);
+      if (ticks === 1) {
+        if (close !== -1 && !text.slice(i, close).includes("\n") && text[close + 1] !== "`") {
+          shielded += text.slice(i, close + 1);
+          i = close + 1;
+          continue;
+        }
+        shielded += "`";
+        i += 1;
+        continue;
+      }
       if (close !== -1) {
-        flushPlain(i);
         let contentStart = i + ticks;
         let contentEnd = close;
         if (
@@ -220,11 +230,14 @@ function renderInlineHtml(text: string, allowLinks = true): string {
           contentStart += 1;
           contentEnd -= 1;
         }
-        out += `<code style="${TAG_INLINE_STYLES.code}">${escapeHtmlText(text.slice(contentStart, contentEnd))}</code>`;
+        placeholders.push(
+          `<code style="${TAG_INLINE_STYLES.code}">${escapeHtmlText(text.slice(contentStart, contentEnd))}</code>`,
+        );
+        shielded += sentinel;
         i = close + ticks;
-        plainStart = i;
         continue;
       }
+      shielded += text.slice(i, i + ticks);
       i += ticks;
       continue;
     }
@@ -233,10 +246,9 @@ function renderInlineHtml(text: string, allowLinks = true): string {
     if (ch === "!" && text[i + 1] === "[") {
       const img = findMarkdownLinkEnd(text, i + 1);
       if (img !== null) {
-        flushPlain(i);
-        out += escapeHtmlText(text.slice(i, img.end));
+        placeholders.push(escapeHtmlText(text.slice(i, img.end)));
+        shielded += sentinel;
         i = img.end;
-        plainStart = i;
         continue;
       }
     }
@@ -244,16 +256,15 @@ function renderInlineHtml(text: string, allowLinks = true): string {
     if (allowLinks && ch === "[") {
       const link = findMarkdownLinkEnd(text, i);
       if (link !== null) {
-        flushPlain(i);
         const href = safeHref(link.dest);
         const labelHtml = renderInlineHtml(link.label, false);
-        if (href !== null) {
-          out += `<a href="${escapeHtmlAttr(href)}" style="${TAG_INLINE_STYLES.a}">${labelHtml}</a>`;
-        } else {
-          out += labelHtml;
-        }
+        placeholders.push(
+          href !== null
+            ? `<a href="${escapeHtmlAttr(href)}" style="${TAG_INLINE_STYLES.a}">${labelHtml}</a>`
+            : labelHtml,
+        );
+        shielded += sentinel;
         i = link.end;
-        plainStart = i;
         continue;
       }
     }
@@ -265,18 +276,20 @@ function renderInlineHtml(text: string, allowLinks = true): string {
         if (/^(?:https?:\/\/|mailto:)/i.test(inside) && !/\s/.test(inside)) {
           const href = safeHref(inside);
           if (href !== null) {
-            flushPlain(i);
             const display = inside.replace(/^mailto:/i, "");
-            out += `<a href="${escapeHtmlAttr(href)}" style="${TAG_INLINE_STYLES.a}">${escapeHtmlText(display)}</a>`;
+            placeholders.push(
+              `<a href="${escapeHtmlAttr(href)}" style="${TAG_INLINE_STYLES.a}">${escapeHtmlText(display)}</a>`,
+            );
+            shielded += sentinel;
             i = close + 1;
-            plainStart = i;
             continue;
           }
         } else if (ANGLE_EMAIL.test(inside)) {
-          flushPlain(i);
-          out += `<a href="${escapeHtmlAttr(`mailto:${inside}`)}" style="${TAG_INLINE_STYLES.a}">${escapeHtmlText(inside)}</a>`;
+          placeholders.push(
+            `<a href="${escapeHtmlAttr(`mailto:${inside}`)}" style="${TAG_INLINE_STYLES.a}">${escapeHtmlText(inside)}</a>`,
+          );
+          shielded += sentinel;
           i = close + 1;
-          plainStart = i;
           continue;
         }
       }
@@ -284,26 +297,44 @@ function renderInlineHtml(text: string, allowLinks = true): string {
 
     if (allowLinks) {
       const prevCh = i > 0 ? text[i - 1]! : " ";
-      if ((ch === "h" || ch === "H" || ch === "w" || ch === "W") && /[\s([{<"']/.test(prevCh)) {
+      if ((ch === "h" || ch === "H" || ch === "w" || ch === "W") && /[\s([{<"'*_~]/.test(prevCh)) {
         const url = scanBareUrl(text, i);
         if (url !== null) {
           const href = safeHref(/^www\./i.test(url) ? `http://${url}` : url);
           if (href !== null) {
-            flushPlain(i);
-            out += `<a href="${escapeHtmlAttr(href)}" style="${TAG_INLINE_STYLES.a}">${escapeHtmlText(url)}</a>`;
+            placeholders.push(
+              `<a href="${escapeHtmlAttr(href)}" style="${TAG_INLINE_STYLES.a}">${escapeHtmlText(url)}</a>`,
+            );
+            shielded += sentinel;
             i += url.length;
-            plainStart = i;
             continue;
           }
         }
       }
     }
 
+    shielded += ch;
     i += 1;
   }
 
-  flushPlain(text.length);
-  return out;
+  let placeholderIndex = 0;
+  return parseInlineMarkdown(shielded)
+    .map((span) => {
+      if (!span.text.includes(sentinel)) {
+        return wrapMarks(escapeHtmlText(span.text), span.marks);
+      }
+      const parts = span.text.split(sentinel);
+      let inner = "";
+      for (let idx = 0; idx < parts.length; idx += 1) {
+        if (idx > 0) {
+          inner += placeholders[placeholderIndex++] ?? "";
+        }
+        const piece = parts[idx]!;
+        if (piece) inner += escapeHtmlText(piece);
+      }
+      return wrapMarks(inner, span.marks);
+    })
+    .join("");
 }
 
 // Block grammar matches apps/web/src/composer-rich-text-doc.ts so TipTap and HTML never diverge.

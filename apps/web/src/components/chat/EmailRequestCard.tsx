@@ -206,7 +206,10 @@ function ReplyToPicker(props: {
   }
   const [accounts, setAccounts] = useState<ReadonlyArray<string>>([]);
   const requestSeqRef = useRef(0);
-  const skipNextAccountSearchRef = useRef<string | undefined>(undefined);
+  const skipNextAccountSearchRef = useRef<{
+    readonly account: string;
+    readonly query: string;
+  } | null>(null);
 
   const executeSearch = async (nextQuery: string, accountOverride?: string) => {
     const seq = ++requestSeqRef.current;
@@ -228,8 +231,8 @@ function ReplyToPicker(props: {
       setMessages(result.value.messages);
       const resolvedAccount = result.value.account ?? result.value.accounts[0];
       if (resolvedAccount && resolvedAccount !== selectedAccount) {
-        // Server fell back to an inbox account name; update the selector without firing a duplicate search.
-        skipNextAccountSearchRef.current = resolvedAccount;
+        // Skip only if the user has not typed a newer query while this fallback search was running.
+        skipNextAccountSearchRef.current = { account: resolvedAccount, query: nextQuery };
         setSelectedAccount(resolvedAccount);
       }
       return;
@@ -244,14 +247,12 @@ function ReplyToPicker(props: {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads inbox results while the reply picker popover is open
   useEffect(() => {
     if (!open) return;
-    if (
-      skipNextAccountSearchRef.current !== undefined &&
-      skipNextAccountSearchRef.current === selectedAccount
-    ) {
-      skipNextAccountSearchRef.current = undefined;
+    const skip = skipNextAccountSearchRef.current;
+    if (skip !== null && skip.account === selectedAccount && skip.query === query) {
+      skipNextAccountSearchRef.current = null;
       return;
     }
-    skipNextAccountSearchRef.current = undefined;
+    skipNextAccountSearchRef.current = null;
     const timer = window.setTimeout(
       () => {
         void runSearchFromEffect(query, selectedAccount);
@@ -689,7 +690,11 @@ export function EmailDraftComposer(props: {
       });
       if (result._tag !== "Success") {
         if (!isAtomCommandInterrupted(result)) {
-          pipe(squashAtomCommandFailure(result), (f) => emailRequestFailureMessage(f, m), setError);
+          pipe(
+            squashAtomCommandFailure(result),
+            (f) => emailRequestFailureMessage(f, m),
+            recordDraftOperationError,
+          );
         }
         return;
       }

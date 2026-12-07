@@ -82,5 +82,29 @@ describe("TipTap composer to HTML email parity", () => {
     expect(html).toContain(">[ref]</p>");
     expect(html).not.toContain("<pre");
     expect(html).toContain("indented prose line");
+
+    // Combined inline formatting around links, bare URLs, inline code, and escaped backticks matches TipTap.
+    const combinedBody = [
+      "**See [the guide](https://example.com) before you deploy.**",
+      "_Check https://example.com please_",
+      "**`x`** and \\`not code\\`",
+    ].join("\n\n");
+    const combinedNodes = buildTiptapContent(combinedBody, () => null, { inlineTokens: false });
+    const combinedHtml = renderEmailMarkdownToHtml(combinedBody);
+    const boldLinkParagraph = combinedNodes[0] as {
+      content?: Array<{ text?: string; marks?: Array<{ type: string }> }>;
+    };
+    expect(
+      boldLinkParagraph.content?.every((node) => node.marks?.some((mark) => mark.type === "bold")),
+    ).toBe(true);
+    expect(combinedHtml).toContain(
+      '<strong>See <a href="https://example.com" style="color:#0969da;text-decoration:underline;">the guide</a> before you deploy.</strong>',
+    );
+    expect(combinedHtml).toContain(
+      '<em>Check <a href="https://example.com" style="color:#0969da;text-decoration:underline;">https://example.com</a> please</em>',
+    );
+    expect(combinedHtml).toMatch(/<strong><code[^>]*>x<\/code><\/strong>/);
+    expect(combinedHtml).toContain("\\`not code\\`");
+    expect(combinedHtml).not.toContain(">not code</code>");
   });
 });

@@ -12,6 +12,7 @@ import {
   MAX_EMAIL_ATTACHMENTS,
   MAX_EMAIL_ATTACHMENT_BYTES,
   validateEmailAttachmentBatch,
+  type ClosedDirtyEmailDraft,
   type EmailComposerFields,
   type EmailDraftSyncTransport,
   type EmailRequestItem,
@@ -26,6 +27,7 @@ import type {
   OrchestrationV2EmailAttachment,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Clipboard from "expo-clipboard";
 import { T, useGT, useMessages } from "gt-react-native";
 import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 import {
@@ -60,6 +62,11 @@ import { useAtomCommand } from "../../state/use-atom-command";
 
 const MAIL_SYMBOL: AppSymbolName = { ios: "envelope", android: "mail" };
 const NOOP_SUBSCRIBE = () => () => {};
+const EMPTY_CLOSED_DIRTY: ReadonlyArray<ClosedDirtyEmailDraft> = [];
+
+function formatRecoverableDraftText(draft: ClosedDirtyEmailDraft): string {
+  return draft.subject.trim() ? `${draft.subject.trim()}\n\n${draft.body}` : draft.body;
+}
 
 function headerValue(headers: Readonly<Record<string, string>>, name: string): string {
   const direct = headers[name];
@@ -117,6 +124,7 @@ function useRegisterMobileEmailDraftTransport(
 
 export interface PendingEmailDraftPanelProps {
   readonly environmentId: EnvironmentId;
+  readonly threadId?: ThreadId;
   readonly pendingEmailRequests: ReadonlyArray<EmailRequestItem>;
   readonly maxHeightStyle?: AnimatedStyle<ViewStyle>;
   /** True when an approval or questionnaire panel is also visible in the composer stack. */
@@ -129,6 +137,7 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
   const { pendingEmailRequests, onInputFocusChange } = props;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [panelHasFocus, setPanelHasFocus] = useState(false);
   const [replyModalOpen, setReplyModalOpen] = useState(false);
   const stackedNow = props.stackedWithBlockingPanel === true;
@@ -146,12 +155,11 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
   }
   const panelHasFocusRef = useRef(false);
   const replyModalOpenRef = useRef(false);
-  const paginatingRef = useRef(false);
-  const panelThreadId = pendingEmailRequests[0]?.threadId;
+  const panelThreadId = props.threadId ?? pendingEmailRequests[0]?.threadId;
 
   useRegisterMobileEmailDraftTransport(props.environmentId, panelThreadId);
 
-  // Reconcile every pending draft in this thread (including collapsed or off-page drafts)
+  // Reconcile every pending draft in this thread (including collapsed, off-page, or empty lists)
   // and prune sessions for drafts that were answered or cancelled elsewhere.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reconciles external server revisions into the module-level headless draft controller
   useEffect(() => {
@@ -164,22 +172,15 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
     emailDraftController.pruneThread(props.environmentId, panelThreadId, activeIds);
   }, [props.environmentId, panelThreadId, pendingEmailRequests]);
 
-  const handlePanelFocusChange = (focused: boolean) => {
-    panelHasFocusRef.current = focused;
-    setPanelHasFocus(focused);
-    onInputFocusChange?.(focused);
-    if (!focused && stackedNow && !paginatingRef.current && !replyModalOpenRef.current) {
-      setAutoCollapsedForBlocking(true);
-    }
-  };
-
-  const handleReplyModalOpenChange = (open: boolean) => {
-    replyModalOpenRef.current = open;
-    setReplyModalOpen(open);
-    if (!open && stackedNow && !paginatingRef.current && !panelHasFocusRef.current) {
-      setAutoCollapsedForBlocking(true);
-    }
-  };
+  const closedDirtySubscribe =
+    panelThreadId !== undefined
+      ? emailDraftController.getClosedDirtySubscriber(props.environmentId, panelThreadId)
+      : NOOP_SUBSCRIBE;
+  const closedDirtyDrafts = useSyncExternalStore(closedDirtySubscribe, () =>
+    panelThreadId !== undefined
+      ? emailDraftController.getClosedDirtyDrafts(props.environmentId, panelThreadId)
+      : EMPTY_CLOSED_DIRTY,
+  );
 
   const matchedIndex =
     selectedId === null
@@ -187,6 +188,40 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
       : pendingEmailRequests.findIndex((candidate) => candidate.id === selectedId);
   const activeIndex = matchedIndex >= 0 ? matchedIndex : 0;
   const activeItem = pendingEmailRequests[activeIndex];
+  const activeItemIdRef = useRef<string | null>(activeItem?.id ?? null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks current active draft ID synchronously across pagination so unmounting editors never auto-collapse the newly selected draft
+  useEffect(() => {
+    activeItemIdRef.current = activeItem?.id ?? null;
+  }, [activeItem?.id]);
+
+  const handlePanelFocusChange = (sourceItemId: string, focused: boolean) => {
+    panelHasFocusRef.current = focused;
+    setPanelHasFocus(focused);
+    onInputFocusChange?.(focused);
+    // Ignore blur/unmount cleanups from a previous draft after paginating to a new active draft.
+    if (
+      !focused &&
+      stackedNow &&
+      sourceItemId === activeItemIdRef.current &&
+      !replyModalOpenRef.current
+    ) {
+      setAutoCollapsedForBlocking(true);
+    }
+  };
+
+  const handleReplyModalOpenChange = (sourceItemId: string, open: boolean) => {
+    replyModalOpenRef.current = open;
+    setReplyModalOpen(open);
+    if (
+      !open &&
+      stackedNow &&
+      sourceItemId === activeItemIdRef.current &&
+      !panelHasFocusRef.current
+    ) {
+      setAutoCollapsedForBlocking(true);
+    }
+  };
+
   const activeSubscribe =
     activeItem !== undefined
       ? emailDraftController.getSubscriber(props.environmentId, activeItem.threadId, activeItem.id)
@@ -197,7 +232,48 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
       : null,
   );
 
-  if (activeItem === undefined) return null;
+  const latestClosedDirty = closedDirtyDrafts.at(-1);
+  if (activeItem === undefined && latestClosedDirty === undefined) return null;
+
+  const copyClosedDraft = (draft: ClosedDirtyEmailDraft) => {
+    void Clipboard.setStringAsync(formatRecoverableDraftText(draft)).catch(() => {});
+    setCopiedId(draft.turnItemId);
+  };
+
+  const dismissClosedDraft = (draft: ClosedDirtyEmailDraft) => {
+    if (panelThreadId === undefined) return;
+    if (copiedId === draft.turnItemId) setCopiedId(null);
+    emailDraftController.dismissClosedDirtyDraft(
+      props.environmentId,
+      panelThreadId,
+      draft.turnItemId,
+    );
+  };
+
+  const closedDirtyBanner =
+    latestClosedDirty !== undefined ? (
+      <View className="mb-2 flex-row items-center justify-between gap-2 rounded-2xl border border-border bg-card-alt px-3 py-2">
+        <Text className="flex-1 font-sans text-xs text-foreground" numberOfLines={2}>
+          <T>A draft closed elsewhere with unsaved edits.</T>
+        </Text>
+        <View className="flex-row items-center gap-1.5">
+          <Button
+            label={copiedId === latestClosedDirty.turnItemId ? gt("Copied") : gt("Copy")}
+            tone="secondary"
+            onPress={() => copyClosedDraft(latestClosedDirty)}
+          />
+          <Button
+            label={gt("Dismiss")}
+            tone="text"
+            onPress={() => dismissClosedDraft(latestClosedDirty)}
+          />
+        </View>
+      </View>
+    ) : null;
+
+  if (activeItem === undefined) {
+    return closedDirtyBanner;
+  }
 
   const total = pendingEmailRequests.length;
   const subjectPreview =
@@ -210,12 +286,9 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
     const wrapped = (nextIndex + total) % total;
     const nextItem = pendingEmailRequests[wrapped];
     if (!nextItem || nextItem.id === activeItem.id) return;
-    paginatingRef.current = true;
+    activeItemIdRef.current = nextItem.id;
     void emailDraftController.flushDraft(props.environmentId, activeItem.threadId, activeItem.id);
     setSelectedId(nextItem.id);
-    queueMicrotask(() => {
-      paginatingRef.current = false;
-    });
   };
 
   const collapsePanel = () => {
@@ -228,127 +301,133 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
 
   if (effectiveCollapsed) {
     return (
-      <View className="flex-row items-center gap-2 rounded-full border border-border bg-card-alt py-1.5 pl-4 pr-2">
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={gt("Expand email draft")}
-          disabled={props.stackedWithBlockingPanel === true}
-          onPress={() => setCollapsed(false)}
-          className="min-h-9 flex-1 flex-row items-center gap-2 active:opacity-70"
-        >
-          <SymbolView
-            name={MAIL_SYMBOL}
-            size={14}
-            tintColorClassName="accent-foreground-muted"
-            type="monochrome"
-          />
-          <Text className="font-t3-bold text-xs text-foreground">
-            <T>Email draft</T>
-          </Text>
-          <Text className="flex-1 font-sans text-xs text-foreground-muted" numberOfLines={1}>
-            {subjectPreview}
-          </Text>
-          {total > 1 ? (
-            <Text className="font-sans text-xs text-foreground-muted">
-              {activeIndex + 1}/{total}
-            </Text>
-          ) : null}
-          {props.stackedWithBlockingPanel === true ? null : (
+      <>
+        {closedDirtyBanner}
+        <View className="flex-row items-center gap-2 rounded-full border border-border bg-card-alt py-1.5 pl-4 pr-2">
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt("Expand email draft")}
+            disabled={props.stackedWithBlockingPanel === true}
+            onPress={() => setCollapsed(false)}
+            className="min-h-9 flex-1 flex-row items-center gap-2 active:opacity-70"
+          >
             <SymbolView
-              name="chevron.up"
-              size={12}
-              tintColorClassName="accent-icon-subtle"
+              name={MAIL_SYMBOL}
+              size={14}
+              tintColorClassName="accent-foreground-muted"
               type="monochrome"
             />
-          )}
-        </Pressable>
-      </View>
+            <Text className="font-t3-bold text-xs text-foreground">
+              <T>Email draft</T>
+            </Text>
+            <Text className="flex-1 font-sans text-xs text-foreground-muted" numberOfLines={1}>
+              {subjectPreview}
+            </Text>
+            {total > 1 ? (
+              <Text className="font-sans text-xs text-foreground-muted">
+                {activeIndex + 1}/{total}
+              </Text>
+            ) : null}
+            {props.stackedWithBlockingPanel === true ? null : (
+              <SymbolView
+                name="chevron.up"
+                size={12}
+                tintColorClassName="accent-icon-subtle"
+                type="monochrome"
+              />
+            )}
+          </Pressable>
+        </View>
+      </>
     );
   }
 
   return (
-    <Animated.View
-      style={props.maxHeightStyle}
-      className="overflow-hidden rounded-[20px] border border-border bg-card-alt"
-    >
-      <View className="flex-row items-center gap-2 border-b border-border/60 px-4 py-2.5">
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={gt("Collapse email draft")}
-          onPress={collapsePanel}
-          className="flex-1 flex-row items-center gap-2 active:opacity-70"
-        >
-          <SymbolView
-            name={MAIL_SYMBOL}
-            size={14}
-            tintColorClassName="accent-foreground-muted"
-            type="monochrome"
-          />
-          <Text className="font-t3-bold text-sm text-foreground">
-            <T>Email draft</T>
-          </Text>
-          <Text className="flex-1 font-sans text-xs text-foreground-muted" numberOfLines={1}>
-            {subjectPreview}
-          </Text>
-        </Pressable>
-        {total > 1 ? (
-          <View className="flex-row items-center gap-1">
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={gt("Previous email draft")}
-              onPress={() => goToIndex(activeIndex - 1)}
-              className="h-7 w-7 items-center justify-center rounded-full bg-subtle-strong active:opacity-70"
-            >
-              <SymbolView
-                name="chevron.left"
-                size={12}
-                tintColorClassName="accent-icon-subtle"
-                type="monochrome"
-              />
-            </Pressable>
-            <Text
-              testID="email-draft-pagination-count"
-              className="font-sans text-xs text-foreground-muted"
-            >
-              {activeIndex + 1}/{total}
+    <>
+      {closedDirtyBanner}
+      <Animated.View
+        style={props.maxHeightStyle}
+        className="overflow-hidden rounded-[20px] border border-border bg-card-alt"
+      >
+        <View className="flex-row items-center gap-2 border-b border-border/60 px-4 py-2.5">
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt("Collapse email draft")}
+            onPress={collapsePanel}
+            className="flex-1 flex-row items-center gap-2 active:opacity-70"
+          >
+            <SymbolView
+              name={MAIL_SYMBOL}
+              size={14}
+              tintColorClassName="accent-foreground-muted"
+              type="monochrome"
+            />
+            <Text className="font-t3-bold text-sm text-foreground">
+              <T>Email draft</T>
             </Text>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={gt("Next email draft")}
-              onPress={() => goToIndex(activeIndex + 1)}
-              className="h-7 w-7 items-center justify-center rounded-full bg-subtle-strong active:opacity-70"
-            >
-              <SymbolView
-                name="chevron.right"
-                size={12}
-                tintColorClassName="accent-icon-subtle"
-                type="monochrome"
-              />
-            </Pressable>
-          </View>
-        ) : null}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={gt("Collapse email draft")}
-          onPress={collapsePanel}
-          className="h-7 w-7 items-center justify-center rounded-full bg-subtle-strong active:opacity-70"
-        >
-          <SymbolView
-            name="chevron.down"
-            size={12}
-            tintColorClassName="accent-icon-subtle"
-            type="monochrome"
-          />
-        </Pressable>
-      </View>
-      <PendingEmailDraftEditor
-        key={activeItem.id}
-        environmentId={props.environmentId}
-        item={activeItem}
-        onInputFocusChange={handlePanelFocusChange}
-        onReplyModalOpenChange={handleReplyModalOpenChange}
-      />
-    </Animated.View>
+            <Text className="flex-1 font-sans text-xs text-foreground-muted" numberOfLines={1}>
+              {subjectPreview}
+            </Text>
+          </Pressable>
+          {total > 1 ? (
+            <View className="flex-row items-center gap-1">
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={gt("Previous email draft")}
+                onPress={() => goToIndex(activeIndex - 1)}
+                className="h-7 w-7 items-center justify-center rounded-full bg-subtle-strong active:opacity-70"
+              >
+                <SymbolView
+                  name="chevron.left"
+                  size={12}
+                  tintColorClassName="accent-icon-subtle"
+                  type="monochrome"
+                />
+              </Pressable>
+              <Text
+                testID="email-draft-pagination-count"
+                className="font-sans text-xs text-foreground-muted"
+              >
+                {activeIndex + 1}/{total}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={gt("Next email draft")}
+                onPress={() => goToIndex(activeIndex + 1)}
+                className="h-7 w-7 items-center justify-center rounded-full bg-subtle-strong active:opacity-70"
+              >
+                <SymbolView
+                  name="chevron.right"
+                  size={12}
+                  tintColorClassName="accent-icon-subtle"
+                  type="monochrome"
+                />
+              </Pressable>
+            </View>
+          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt("Collapse email draft")}
+            onPress={collapsePanel}
+            className="h-7 w-7 items-center justify-center rounded-full bg-subtle-strong active:opacity-70"
+          >
+            <SymbolView
+              name="chevron.down"
+              size={12}
+              tintColorClassName="accent-icon-subtle"
+              type="monochrome"
+            />
+          </Pressable>
+        </View>
+        <PendingEmailDraftEditor
+          key={activeItem.id}
+          environmentId={props.environmentId}
+          item={activeItem}
+          onInputFocusChange={handlePanelFocusChange}
+          onReplyModalOpenChange={handleReplyModalOpenChange}
+        />
+      </Animated.View>
+    </>
   );
 }
 
@@ -357,8 +436,8 @@ type EmailFieldKey = "to" | "cc" | "bcc" | "subject" | "body";
 function PendingEmailDraftEditor(props: {
   readonly environmentId: EnvironmentId;
   readonly item: EmailRequestItem;
-  readonly onInputFocusChange?: (focused: boolean) => void;
-  readonly onReplyModalOpenChange?: (open: boolean) => void;
+  readonly onInputFocusChange?: (sourceItemId: string, focused: boolean) => void;
+  readonly onReplyModalOpenChange?: (sourceItemId: string, open: boolean) => void;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -405,7 +484,7 @@ function PendingEmailDraftEditor(props: {
   const [replyModalOpen, setReplyModalOpenState] = useState(false);
   const setReplyModalOpen = (open: boolean) => {
     setReplyModalOpenState(open);
-    onReplyModalOpenChange?.(open);
+    onReplyModalOpenChange?.(itemId, open);
   };
   const [replyQuery, setReplyQuery] = useState("");
   const [replyAccount, setReplyAccount] = useState<string | undefined>(fields.account);
@@ -420,7 +499,10 @@ function PendingEmailDraftEditor(props: {
   const [replyUnavailableReason, setReplyUnavailableReason] = useState<string | null>(null);
   const [replyMessages, setReplyMessages] = useState<ReadonlyArray<EmailMessageSummary>>([]);
   const replySearchSeqRef = useRef(0);
-  const skipNextReplyAccountSearchRef = useRef<string | undefined>(undefined);
+  const skipNextReplyAccountSearchRef = useRef<{
+    readonly account: string;
+    readonly query: string;
+  } | null>(null);
 
   const showCopies = showCopiesManual;
   const visibleError = error ?? operationError ?? snapshot.syncError;
@@ -435,7 +517,7 @@ function PendingEmailDraftEditor(props: {
   const reportFocusOwned = (owned: boolean) => {
     if (focusOwnedRef.current === owned) return;
     focusOwnedRef.current = owned;
-    onInputFocusChange?.(owned);
+    onInputFocusChange?.(itemId, owned);
   };
 
   const handleFieldFocus = (fieldKey: EmailFieldKey) => () => {
@@ -468,9 +550,9 @@ function PendingEmailDraftEditor(props: {
     focusedFieldsRef.current.clear();
     if (focusOwnedRef.current) {
       focusOwnedRef.current = false;
-      onInputFocusChange?.(false);
+      onInputFocusChange?.(itemId, false);
     }
-    onReplyModalOpenChange?.(false);
+    onReplyModalOpenChange?.(itemId, false);
   });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases Android keyboard ownership on unmount since unmounted inputs never emit onBlur
@@ -524,8 +606,8 @@ function PendingEmailDraftEditor(props: {
     setReplyAccounts(result.value.accounts);
     const resolvedAccount = result.value.account ?? result.value.accounts[0];
     if (resolvedAccount && resolvedAccount !== replyAccount) {
-      // Server fell back to an inbox account name; update selection without firing a duplicate search.
-      skipNextReplyAccountSearchRef.current = resolvedAccount;
+      // Skip only if the user has not typed a newer query while this fallback search was running.
+      skipNextReplyAccountSearchRef.current = { account: resolvedAccount, query: queryText };
       setReplyAccount(resolvedAccount);
     }
     setReplyMessages(result.value.messages);
@@ -534,14 +616,12 @@ function PendingEmailDraftEditor(props: {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounces inbox search when the Reply-to modal is open
   useEffect(() => {
     if (!replyModalOpen) return;
-    if (
-      skipNextReplyAccountSearchRef.current !== undefined &&
-      skipNextReplyAccountSearchRef.current === replyAccount
-    ) {
-      skipNextReplyAccountSearchRef.current = undefined;
+    const skip = skipNextReplyAccountSearchRef.current;
+    if (skip !== null && skip.account === replyAccount && skip.query === replyQuery) {
+      skipNextReplyAccountSearchRef.current = null;
       return;
     }
-    skipNextReplyAccountSearchRef.current = undefined;
+    skipNextReplyAccountSearchRef.current = null;
     const timer = setTimeout(
       () => {
         void runReplySearch(replyQuery, replyAccount);
@@ -570,7 +650,11 @@ function PendingEmailDraftEditor(props: {
       });
       if (result._tag !== "Success") {
         if (!isAtomCommandInterrupted(result)) {
-          pipe(squashAtomCommandFailure(result), (f) => emailRequestFailureMessage(f, m), setError);
+          pipe(
+            squashAtomCommandFailure(result),
+            (f) => emailRequestFailureMessage(f, m),
+            recordDraftOperationError,
+          );
         }
         return;
       }

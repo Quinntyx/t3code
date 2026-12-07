@@ -35,15 +35,15 @@ export function deriveReplyFields(
   const originalId =
     header("message-id")?.match(/<[^<>\s]+>/)?.[0] ??
     (/^[^<>\s"]+$/.test(reply.messageId) ? `<${reply.messageId}>` : undefined);
+  const existingReferences = header("references")?.match(/<[^<>\s]+>/g) ?? [];
+  const inheritedAncestors =
+    existingReferences.length > 0
+      ? existingReferences
+      : (header("in-reply-to")?.match(/<[^<>\s]+>/g) ?? []);
   const references =
     originalId === undefined
       ? undefined
-      : [
-          ...new Set([
-            ...(header("references")?.match(/<[^<>\s]+>/g) ?? []).slice(-20),
-            originalId,
-          ]),
-        ];
+      : [...new Set([...inheritedAncestors.slice(-20), originalId])];
   const matchedAccount = findAercAccount(accounts, reply.account);
   const ownEmail = matchedAccount ? extractEmailAddress(matchedAccount.from) : null;
   const replyToAddresses = parseEmailAddressList(header("reply-to"));

@@ -1629,6 +1629,27 @@ it.effect(
         "carol@example.com",
       ]);
       assert.isUndefined(derived.suggestedAccount);
+
+      // RFC 5322 §3.6.4: inherit In-Reply-To into References when References is absent, and keep empty subject empty.
+      const inheritedRef = deriveReplyFields(
+        {
+          account: "work",
+          messageId: "child@example.com",
+          timestamp: 1_700_000_000,
+          tags: ["inbox"],
+          headersTruncated: false,
+          headers: {
+            "Message-ID": "<child@example.com>",
+            "In-Reply-To": "<parent@example.com>",
+            From: "sender@example.com",
+            Subject: "",
+          },
+        },
+        accounts,
+        false,
+      );
+      assert.deepEqual(inheritedRef.references, ["<parent@example.com>", "<child@example.com>"]);
+      assert.equal(inheritedRef.suggestedSubject, "");
     }),
 );
 

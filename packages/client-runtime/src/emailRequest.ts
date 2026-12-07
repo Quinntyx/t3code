@@ -135,7 +135,7 @@ export function applyResolvedEmailReply(
         resolved.suggestedCc.filter((addr) => !nextToSet.has(extractEmailAddress(addr))),
       )
     : "";
-  const nextSubject = resolved.suggestedSubject || current.subject;
+  const nextSubject = resolved.suggestedSubject;
   return {
     ...current,
     account: nextAccount,
@@ -301,9 +301,20 @@ interface DraftSession {
   resyncRequested: boolean;
 }
 
+export interface ClosedDirtyEmailDraft {
+  readonly turnItemId: string;
+  readonly subject: string;
+  readonly body: string;
+}
+
+const EMPTY_CLOSED_DIRTY_DRAFTS: ReadonlyArray<ClosedDirtyEmailDraft> = [];
+
 const sessions = new Map<string, DraftSession>();
 const sessionListeners = new Map<string, Set<() => void>>();
 const subscriberCache = new Map<string, (listener: () => void) => () => void>();
+const closedDirtyDrafts = new Map<string, ReadonlyArray<ClosedDirtyEmailDraft>>();
+const closedDirtyListeners = new Map<string, Set<() => void>>();
+const closedDirtySubscriberCache = new Map<string, (listener: () => void) => () => void>();
 const threadTransports = new Map<string, Array<EmailDraftSyncTransport>>();
 const fallbackSnapshots = new WeakMap<object, EmailDraftSnapshot>();
 
@@ -319,6 +330,34 @@ function notifyKey(key: string): void {
   for (const listener of listeners) {
     listener();
   }
+}
+
+function notifyClosedDirtyPrefix(prefix: string): void {
+  const listeners = closedDirtyListeners.get(prefix);
+  if (listeners === undefined) return;
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+/** Preserves unsaved local text when a draft closes on another device so edits are never silently lost. */
+function recordClosedDirtyDraft(session: DraftSession): void {
+  if (!session.snapshot.dirty) return;
+  const localDraft = emailDraftFromFields(session.snapshot.fields);
+  if (emailDraftsEqual(localDraft, session.serverDraft)) return;
+  const prefix = threadPrefix(session.environmentId, session.threadId);
+  const existing = closedDirtyDrafts.get(prefix) ?? EMPTY_CLOSED_DIRTY_DRAFTS;
+  const nextEntry: ClosedDirtyEmailDraft = {
+    turnItemId: session.turnItemId,
+    subject: session.snapshot.fields.subject,
+    body: session.snapshot.fields.body,
+  };
+  const next = [
+    ...existing.filter((entry) => entry.turnItemId !== session.turnItemId),
+    nextEntry,
+  ].slice(-5);
+  closedDirtyDrafts.set(prefix, next);
+  notifyClosedDirtyPrefix(prefix);
 }
 
 function resolveTransport(session: DraftSession): EmailDraftSyncTransport | null {
@@ -487,8 +526,19 @@ function reconcileSessionWithItem(
     return false;
   }
   if (incomingRev === session.serverRevision) {
-    // Keep serverDraft fresh if equal revision arrived with normalized fields, without triggering noise.
+    // Keep serverDraft fresh and upgrade agent attribution if `draft_conflict` beat the WS projection.
     session.serverDraft = item.draft;
+    if (
+      session.snapshot.agentConflictRevision !== null &&
+      item.lastEditedBy === "agent" &&
+      !session.snapshot.agentConflictByAgent
+    ) {
+      session.snapshot = {
+        ...session.snapshot,
+        agentConflictByAgent: true,
+      };
+      return true;
+    }
     return false;
   }
   if (!session.snapshot.dirty && session.syncLoop === null) {
@@ -602,7 +652,9 @@ function runSerializedSync(session: DraftSession): Promise<boolean> {
             };
             notifyKey(session.key);
           } else if (res.closed) {
-            // Draft was answered or removed elsewhere; evict so future chat sends are not poisoned.
+            // Draft was answered or removed elsewhere; preserve unsaved text for recovery, then evict
+            // so future chat sends are not poisoned.
+            recordClosedDirtyDraft(session);
             clearSession(session);
           } else {
             allSucceeded = false;
@@ -850,9 +902,64 @@ export const emailDraftController = {
     const prefix = threadPrefix(environmentId, threadId);
     for (const [key, session] of sessions) {
       if (key.startsWith(prefix) && !activeTurnItemIds.has(session.turnItemId)) {
+        recordClosedDirtyDraft(session);
         clearSession(session);
       }
     }
+  },
+
+  getClosedDirtyDrafts(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ): ReadonlyArray<ClosedDirtyEmailDraft> {
+    return (
+      closedDirtyDrafts.get(threadPrefix(environmentId, threadId)) ?? EMPTY_CLOSED_DIRTY_DRAFTS
+    );
+  },
+
+  getClosedDirtySubscriber(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ): (listener: () => void) => () => void {
+    const prefix = threadPrefix(environmentId, threadId);
+    const cached = closedDirtySubscriberCache.get(prefix);
+    if (cached !== undefined) return cached;
+    const subscriber = (listener: () => void) => {
+      let listeners = closedDirtyListeners.get(prefix);
+      if (listeners === undefined) {
+        listeners = new Set();
+        closedDirtyListeners.set(prefix, listeners);
+      }
+      listeners.add(listener);
+      return () => {
+        const current = closedDirtyListeners.get(prefix);
+        if (current === undefined) return;
+        current.delete(listener);
+        if (current.size === 0) {
+          closedDirtyListeners.delete(prefix);
+          closedDirtySubscriberCache.delete(prefix);
+        }
+      };
+    };
+    closedDirtySubscriberCache.set(prefix, subscriber);
+    return subscriber;
+  },
+
+  dismissClosedDirtyDraft(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    turnItemId: string,
+  ): void {
+    const prefix = threadPrefix(environmentId, threadId);
+    const existing = closedDirtyDrafts.get(prefix);
+    if (existing === undefined) return;
+    const next = existing.filter((entry) => entry.turnItemId !== turnItemId);
+    if (next.length === 0) {
+      closedDirtyDrafts.delete(prefix);
+    } else {
+      closedDirtyDrafts.set(prefix, next);
+    }
+    notifyClosedDirtyPrefix(prefix);
   },
 
   edit(
@@ -1106,6 +1213,11 @@ export const emailDraftController = {
     notifyKey(key);
     try {
       await this.flushDraft(environmentId, item.threadId, item.id);
+      // If flushing discovered the draft was already closed elsewhere and evicted the session,
+      // stop without issuing a redundant answer RPC.
+      if (sessions.get(key) !== session) {
+        return { ok: true, error: null };
+      }
       const latestSnap = this.getSnapshot(environmentId, item);
       if (
         type === "send" &&
@@ -1282,6 +1394,9 @@ export const emailDraftController = {
     sessions.clear();
     sessionListeners.clear();
     subscriberCache.clear();
+    closedDirtyDrafts.clear();
+    closedDirtyListeners.clear();
+    closedDirtySubscriberCache.clear();
     threadTransports.clear();
   },
 };

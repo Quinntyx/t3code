@@ -168,5 +168,25 @@ describe("renderEmailMarkdownToHtml", () => {
     // Loose nested list preserves literal underscore path and HTML entity.
     expect(html).toContain("nested _a_/b.ts &amp;copy;");
     expect(html).not.toContain("<em>a</em>");
+
+    // Combined marks wrapping links/bare URLs/inline code, plus backslash-escaped delimiters.
+    const combined = renderEmailMarkdownToHtml(
+      [
+        "**See [the guide](https://example.com) before you deploy.**",
+        "_Check https://example.com/run_book please_",
+        "**`x`** and \\`not code\\` and \\[not a link](https://example.com)",
+      ].join("\n\n"),
+    );
+    expect(combined).toContain(
+      '<strong>See <a href="https://example.com" style="color:#0969da;text-decoration:underline;">the guide</a> before you deploy.</strong>',
+    );
+    expect(combined).toContain(
+      '<em>Check <a href="https://example.com/run_book" style="color:#0969da;text-decoration:underline;">https://example.com/run_book</a> please</em>',
+    );
+    expect(combined).toMatch(/<strong><code[^>]*>x<\/code><\/strong>/);
+    expect(combined).toContain("\\`not code\\`");
+    expect(combined).not.toContain(">not code</code>");
+    expect(combined).toContain("\\[not a link](");
+    expect(combined).not.toContain(">not a link</a>");
   });
 });

@@ -970,5 +970,104 @@ describe("emailRequest client-runtime helpers", () => {
     expect(emailDraftController.getSnapshot(envId, conflicted).agentConflictRevision).toBe(2);
     const chatFlush = await flushPendingEmailDraftEditsWithStatus(envId, threadId);
     expect(chatFlush).toEqual({ ok: true, failureKey: "" });
+    emailDraftController.clear(envId, threadId, conflicted.id);
+
+    // 6. Switching to a subjectless reply target clears stale subject instead of preserving the old one.
+    const subjectCleared = applyResolvedEmailReply(
+      {
+        account: "work",
+        to: "alice@example.com",
+        cc: "",
+        bcc: "",
+        subject: "Stale Subject",
+        body: "Body",
+        attachments: [],
+      },
+      [{ name: "work", from: "Me <me@example.com>" }],
+      {
+        replyTo: { account: "work", messageId: "no-subj@example.com" },
+        inReplyTo: "<no-subj@example.com>",
+        references: ["<no-subj@example.com>"],
+        suggestedTo: ["bob@example.com"],
+        suggestedCc: [],
+        suggestedSubject: "",
+      },
+      false,
+    );
+    expect(subjectCleared.subject).toBe("");
+
+    // 7. Equal-revision reconciliation upgrades agentConflictByAgent after a draft_conflict RPC,
+    //    and remote closure preserves dirty edits in closedDirtyDrafts + skips duplicate answer RPC.
+    const remoteCloseItem = makeItem("remote-close", 1);
+    emailDraftController.reconcile(envId, remoteCloseItem);
+    const unregClose = emailDraftController.registerTransport(envId, threadId, {
+      updateDraft: async () => ({
+        ok: false as const,
+        conflict: true as const,
+        error: "Agent edited draft",
+        currentRevision: 2,
+      }),
+    });
+    emailDraftController.edit(envId, remoteCloseItem, {
+      ...emailComposerFields(remoteCloseItem.draft),
+      body: "Unsaved paragraph",
+    });
+    await emailDraftController.flushDraft(envId, threadId, remoteCloseItem.id);
+    expect(emailDraftController.getSnapshot(envId, remoteCloseItem).agentConflictByAgent).toBe(
+      false,
+    );
+    emailDraftController.reconcile(
+      envId,
+      makeItem("remote-close", 1, {
+        draftRevision: 2,
+        lastEditedBy: "agent",
+        draft: { ...remoteCloseItem.draft, body: "Agent rev 2" },
+      }),
+    );
+    expect(emailDraftController.getSnapshot(envId, remoteCloseItem).agentConflictByAgent).toBe(
+      true,
+    );
+    unregClose();
+
+    // Closing on another device via pruneThread preserves dirty edits for copy/recovery.
+    emailDraftController.pruneThread(envId, threadId, new Set());
+    const recovered = emailDraftController.getClosedDirtyDrafts(envId, threadId);
+    expect(recovered.length).toBe(1);
+    expect(recovered[0]?.body).toBe("Unsaved paragraph");
+    emailDraftController.dismissClosedDirtyDraft(envId, threadId, recovered[0]!.turnItemId);
+    expect(emailDraftController.getClosedDirtyDrafts(envId, threadId)).toEqual([]);
+
+    // Autosave returning `closed` records recovery and prevents answerDraft from firing executeAnswer.
+    const closedOnAnswer = makeItem("closed-on-answer", 1);
+    emailDraftController.reconcile(envId, closedOnAnswer);
+    const unregClosedRpc = emailDraftController.registerTransport(envId, threadId, {
+      updateDraft: async () => ({
+        ok: false as const,
+        conflict: false as const,
+        error: "Draft already closed",
+        closed: true,
+      }),
+    });
+    emailDraftController.edit(envId, closedOnAnswer, {
+      ...emailComposerFields(closedOnAnswer.draft),
+      body: "Typed before remote discard",
+    });
+    let answerCalled = false;
+    const closedAnswerRes = await emailDraftController.answerDraft(
+      envId,
+      closedOnAnswer,
+      "send",
+      async () => {
+        answerCalled = true;
+        return { ok: true as const };
+      },
+    );
+    expect(closedAnswerRes).toEqual({ ok: true, error: null });
+    expect(answerCalled).toBe(false);
+    const recoveredAfterRpc = emailDraftController.getClosedDirtyDrafts(envId, threadId);
+    expect(recoveredAfterRpc.length).toBe(1);
+    expect(recoveredAfterRpc[0]?.body).toBe("Typed before remote discard");
+    emailDraftController.dismissClosedDirtyDraft(envId, threadId, recoveredAfterRpc[0]!.turnItemId);
+    unregClosedRpc();
   });
 });

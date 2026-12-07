@@ -594,9 +594,7 @@ export function useComposerSend(input: ComposerSendInput) {
           stackedThreadToast({
             type: "warning",
             title: m(msg("Could not sync email draft edits")),
-            description: m(
-              msg("Resolve the draft conflict or press Send again to send your message anyway."),
-            ),
+            description: m(msg("Check the draft or press Send again to send your message anyway.")),
           }),
         );
         return;

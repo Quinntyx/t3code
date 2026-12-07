@@ -55,6 +55,9 @@ vi.mock("react-native-reanimated", () => ({
 vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
 }));
+vi.mock("expo-clipboard", () => ({
+  setStringAsync: vi.fn(async () => true),
+}));
 
 vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
 vi.mock("../../components/ui/AppText", () => ({
@@ -245,6 +248,8 @@ describe("PendingEmailDraftPanel (mobile)", () => {
       expect(
         container.querySelector('[data-testid="email-draft-pagination-count"]')?.textContent,
       ).toBe("2/2");
+      // The second draft must remain expanded (body editor still mounted), not collapsed by the first draft's unmount cleanup.
+      expect(container.querySelector('input[aria-label="Message"]')).not.toBeNull();
       const secondSubject = container.querySelector(
         'input[aria-label="Subject"]',
       ) as HTMLInputElement;
@@ -397,6 +402,8 @@ describe("PendingEmailDraftPanel (mobile)", () => {
       expect(
         container.querySelector('[data-testid="email-draft-pagination-count"]')?.textContent,
       ).toBe("2/2");
+      // The second draft must remain expanded (body editor still mounted), not collapsed by the first draft's unmount cleanup.
+      expect(container.querySelector('input[aria-label="Message"]')).not.toBeNull();
 
       // Opening Reply-to modal while unfocused and then receiving a blocking panel keeps the modal mounted.
       await act(async () => {
