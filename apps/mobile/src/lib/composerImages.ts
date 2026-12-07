@@ -311,6 +311,7 @@ export async function createComposerFileAttachment(input: {
 
 export async function pickComposerFiles(input: {
   readonly existingCount: number;
+  readonly maxAttachments?: number;
   readonly maxBytes?: number;
   readonly preserveOriginalImages?: boolean;
   readonly acceptSelection?: () => boolean;
@@ -318,13 +319,14 @@ export async function pickComposerFiles(input: {
   readonly files: ReadonlyArray<DraftComposerAttachment>;
   readonly error: string | null;
 }> {
-  const remainingSlots = PROVIDER_SEND_TURN_MAX_ATTACHMENTS - input.existingCount;
+  const maxAttachments = input.maxAttachments ?? PROVIDER_SEND_TURN_MAX_ATTACHMENTS;
+  const remainingSlots = maxAttachments - input.existingCount;
   if (remainingSlots <= 0) {
     return {
       files: [],
       error: m(
         msg("You can attach up to {max} files per message.", {
-          max: PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+          max: maxAttachments,
         }),
       ),
     };
@@ -407,7 +409,7 @@ export async function pickComposerFiles(input: {
   if (exceededAttachmentLimit) {
     error = m(
       msg("You can attach up to {max} files per message.", {
-        max: PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+        max: maxAttachments,
       }),
     );
   }
@@ -435,6 +437,7 @@ export async function pickComposerImages(input: { readonly existingCount: number
 
 export async function pickComposerMedia(input: {
   readonly existingCount: number;
+  readonly maxAttachments?: number;
   readonly maxVideoBytes?: number;
   readonly maxBytes?: number;
   readonly preserveOriginalImages?: boolean;
@@ -443,13 +446,14 @@ export async function pickComposerMedia(input: {
   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
   readonly error: string | null;
 }> {
-  const remainingSlots = PROVIDER_SEND_TURN_MAX_ATTACHMENTS - input.existingCount;
+  const maxAttachments = input.maxAttachments ?? PROVIDER_SEND_TURN_MAX_ATTACHMENTS;
+  const remainingSlots = maxAttachments - input.existingCount;
   if (remainingSlots <= 0) {
     return {
       attachments: [],
       error: m(
         msg("You can attach up to {max} attachments per message.", {
-          max: PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+          max: maxAttachments,
         }),
       ),
     };

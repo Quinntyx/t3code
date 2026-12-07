@@ -186,7 +186,7 @@ import type {
 } from "../../lib/threadActivity";
 import {
   emailDraftController,
-  flushPendingEmailDraftEdits,
+  flushPendingEmailDraftEditsWithStatus,
   type EmailRequestItem,
 } from "@t3tools/client-runtime/email-request";
 import { PendingApprovalCard } from "./PendingApprovalCard";
@@ -1388,6 +1388,7 @@ function ThreadDetailBody(
   const unsyncedEmailSendConfirmRef = useRef<{
     readonly threadKey: string;
     readonly prompt: string;
+    readonly failureKey: string;
   } | null>(null);
   const handleSendMessage = async (
     followUp?: ActiveTurnComposerAction,
@@ -1438,25 +1439,27 @@ function ThreadDetailBody(
     // Flush any unsaved local edits in open email drafts before the agent's next turn starts.
     // On failure, hold the first send so the agent never acts on a stale draft silently; pressing
     // Send again on the same thread confirms proceeding anyway.
-    const emailDraftsFlushed = await flushPendingEmailDraftEdits(
+    const emailFlush = await flushPendingEmailDraftEditsWithStatus(
       props.environmentId,
       props.selectedThread.id,
     );
     if (scope.aborted) {
       return null;
     }
-    if (!emailDraftsFlushed) {
+    if (!emailFlush.ok) {
       const currentPromptText =
         props.composerDraftKey === null
           ? ""
           : getComposerDraftSnapshot(props.composerDraftKey).text;
       const confirmed =
         unsyncedEmailSendConfirmRef.current?.threadKey === targetThreadKey &&
-        unsyncedEmailSendConfirmRef.current.prompt === currentPromptText;
+        unsyncedEmailSendConfirmRef.current.prompt === currentPromptText &&
+        unsyncedEmailSendConfirmRef.current.failureKey === emailFlush.failureKey;
       if (!confirmed) {
         unsyncedEmailSendConfirmRef.current = {
           threadKey: targetThreadKey,
           prompt: currentPromptText,
+          failureKey: emailFlush.failureKey,
         };
         setThreadComposerError(
           targetThreadKey,

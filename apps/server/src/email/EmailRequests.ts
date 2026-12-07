@@ -2,7 +2,6 @@
 // both the user and agent can read and edit it (with conflict protection so the agent
 // never overwrites unread user edits), and the server sends it as HTML when the user
 // presses Send. The agent never holds mail credentials.
-import * as NodeOS from "node:os";
 import {
   CommandId,
   EmailRequestError,
@@ -17,6 +16,7 @@ import {
   type EmailRequestUpdateDraftResult,
   type EmailResolveReplyInput,
   type EmailResolveReplyResult,
+  type NodeId,
   type OrchestrationV2EmailAccount,
   type OrchestrationV2EmailAttachment,
   type OrchestrationV2EmailDraft,
@@ -27,12 +27,12 @@ import {
   type OrchestratorMcpComposeEmailResult,
   type OrchestratorMcpEditEmailDraftInput,
   type OrchestratorMcpEditEmailDraftResult,
-  type OrchestratorMcpEmailAttachmentInput,
   type OrchestratorMcpEmailDraftView,
   type OrchestratorMcpReadEmailDraftInput,
   type OrchestratorMcpReadEmailDraftResult,
   type ProjectId,
   type ProviderInstanceId,
+  type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -45,22 +45,17 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 
-import {
-  attachmentFileExtension,
-  createAttachmentId,
-  parseThreadSegmentFromAttachmentId,
-  PENDING_ATTACHMENT_THREAD_SEGMENT,
-  planAttachmentClaim,
-  resolveAttachmentPath,
-  resolveAttachmentPathById,
-  SCRATCH_ATTACHMENT_THREAD_SEGMENT,
-  toSafeThreadAttachmentSegment,
-} from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { findAercAccount } from "./aercAccounts.ts";
+import {
+  cardOwnedAttachments,
+  makeEmailAttachmentOps,
+  ownedDraftAttachmentId,
+  validateAttachmentTotals,
+} from "./emailAttachments.ts";
 import { deriveReplyFields, extractEmailAddress } from "./emailReply.ts";
 import * as Mailer from "./Mailer.ts";
 import * as MailInbox from "./MailInbox.ts";
@@ -74,43 +69,18 @@ type EmailRequestWake = {
   readonly notification: OrchestrationV2Notification;
 };
 
-const MAX_EMAIL_ATTACHMENTS = 20;
-const MAX_EMAIL_ATTACHMENT_BYTES = 25 * 1024 * 1024;
-
-const MIME_BY_EXT: Record<string, string> = {
-  ".pdf": "application/pdf",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
-  ".svg": "image/svg+xml",
-  ".txt": "text/plain",
-  ".md": "text/markdown",
-  ".csv": "text/csv",
-  ".json": "application/json",
-  ".html": "text/html",
-  ".htm": "text/html",
-  ".xml": "application/xml",
-  ".zip": "application/zip",
-  ".gz": "application/gzip",
-  ".tar": "application/x-tar",
-  ".doc": "application/msword",
-  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  ".xls": "application/vnd.ms-excel",
-  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  ".ppt": "application/vnd.ms-powerpoint",
-  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  ".mp3": "audio/mpeg",
-  ".wav": "audio/wav",
-  ".mp4": "video/mp4",
-  ".webm": "video/webm",
-};
-
-const inferMimeType = (filename: string): string => {
-  const dot = filename.lastIndexOf(".");
-  if (dot < 0) return "application/octet-stream";
-  return MIME_BY_EXT[filename.slice(dot).toLowerCase()] ?? "application/octet-stream";
+type PendingSentFinalization = {
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly nodeId: NodeId;
+  readonly accounts: ReadonlyArray<OrchestrationV2EmailAccount>;
+  readonly initialDraft: OrchestrationV2EmailDraft;
+  readonly draft: OrchestrationV2EmailDraft;
+  readonly from: string;
+  readonly edited: ReadonlyArray<OrchestrationV2EmailEditedField>;
+  readonly nextRev: number;
+  readonly seenRev: number;
+  readonly lastEditedBy: "user" | "agent";
 };
 
 const normalizeDraft = (draft: OrchestrationV2EmailDraft) => ({
@@ -214,6 +184,33 @@ const failure = (code: OrchestratorMcpFailure["code"], message: string) =>
   new OrchestratorMcpFailure({ code, message });
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : "unknown error");
+
+const dispatchCauseText = (error: unknown): string => {
+  if (typeof error === "string") return error;
+  if (typeof error === "object" && error !== null && "cause" in error) {
+    const cause = (error as { readonly cause?: unknown }).cause;
+    if (typeof cause === "string") return cause;
+    if (cause instanceof Error) return cause.message;
+  }
+  return error instanceof Error ? error.message : "";
+};
+
+const parseOrchestratorGuardMismatch = (
+  error: unknown,
+):
+  | { readonly kind: "status"; readonly actual: string }
+  | { readonly kind: "revision"; readonly actual: number }
+  | null => {
+  const text = dispatchCauseText(error);
+  if (text.startsWith("email_request_status_mismatch:")) {
+    return { kind: "status", actual: text.slice("email_request_status_mismatch:".length) };
+  }
+  if (text.startsWith("email_request_revision_mismatch:")) {
+    const parsed = Number.parseInt(text.slice("email_request_revision_mismatch:".length), 10);
+    return { kind: "revision", actual: Number.isFinite(parsed) ? parsed : 0 };
+  }
+  return null;
+};
 
 /**
  * Turn item ids are global; scope the key to this thread and provider session,
@@ -334,6 +331,15 @@ const make = Effect.gen(function* () {
   const projectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
 
+  const attachmentOps = makeEmailAttachmentOps({
+    random,
+    inbox,
+    serverConfig,
+    fileSystem,
+    pathService,
+    serverSettings,
+  });
+
   const resolveWorkspaceCwd = Effect.fn("EmailRequests.resolveWorkspaceCwd")(function* (thread: {
     readonly worktreePath: string | null;
     readonly projectId: ProjectId;
@@ -345,124 +351,6 @@ const make = Effect.gen(function* () {
       .pipe(Effect.orElseSucceed(() => Option.none()));
     return Option.isSome(project) ? project.value.workspaceRoot : null;
   });
-
-  const isPathInside = (pathMod: Path.Path, candidate: string, parent: string): boolean => {
-    const rel = pathMod.relative(pathMod.resolve(parent), pathMod.resolve(candidate));
-    return (
-      rel === "" ||
-      (rel !== ".." && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel))
-    );
-  };
-
-  const expandHomePath = (pathMod: Path.Path, rawPath: string): string => {
-    const home = NodeOS.homedir();
-    if (rawPath === "~") return home;
-    if (rawPath.startsWith("~/")) return pathMod.join(home, rawPath.slice(2));
-    return rawPath;
-  };
-
-  const isBlockedCredentialPath = Effect.fn("EmailRequests.isBlockedCredentialPath")(function* (
-    realPath: string,
-    fs: FileSystem.FileSystem,
-    pathMod: Path.Path,
-  ) {
-    const home = NodeOS.homedir();
-    const blockedDirs = [
-      pathMod.join(home, ".config", "aerc"),
-      "/etc/aerc",
-      pathMod.join(home, ".ssh"),
-      pathMod.join(home, ".gnupg"),
-      pathMod.join(home, ".aws"),
-      ...(Option.isSome(serverConfig) ? [serverConfig.value.baseDir] : []),
-    ];
-    for (const dir of blockedDirs) {
-      const dirReal = yield* fs.realPath(dir).pipe(Effect.orElseSucceed(() => dir));
-      if (isPathInside(pathMod, realPath, dir) || isPathInside(pathMod, realPath, dirReal)) {
-        return true;
-      }
-    }
-    if (Option.isSome(serverSettings)) {
-      const settings = yield* serverSettings.value.getSettings.pipe(
-        Effect.orElseSucceed(() => null),
-      );
-      if (settings !== null) {
-        const configuredFiles = [settings.emailAccountsFile, settings.emailNotmuchConfigFile]
-          .filter((file): file is string => typeof file === "string" && file.trim().length > 0)
-          .map((file) => pathMod.resolve(expandHomePath(pathMod, file.trim())));
-        for (const configured of configuredFiles) {
-          const configuredReal = yield* fs
-            .realPath(configured)
-            .pipe(Effect.orElseSucceed(() => configured));
-          if (realPath === configured || realPath === configuredReal) return true;
-        }
-      }
-    }
-    const base = pathMod.basename(realPath).toLowerCase();
-    return (
-      base === "accounts.conf" ||
-      base === ".env" ||
-      base.startsWith(".env.") ||
-      base === ".netrc" ||
-      base === ".authinfo" ||
-      base === ".authinfo.gpg" ||
-      base === "id_rsa" ||
-      base === "id_ed25519" ||
-      base === "id_ecdsa" ||
-      base === "id_dsa"
-    );
-  });
-
-  const validateHostFileInWorkspace = Effect.fn("EmailRequests.validateHostFileInWorkspace")(
-    function* <E>(
-      inputPath: string,
-      workspaceCwd: string | null,
-      fs: FileSystem.FileSystem,
-      pathMod: Path.Path,
-      onDenied: (detail: string) => E,
-      onInvalid: (detail: string) => E,
-    ) {
-      if (workspaceCwd === null) {
-        return yield* Effect.fail(
-          onDenied(`Host file attachment "${inputPath}" requires an active thread workspace.`),
-        );
-      }
-      const workspaceRealRoot = yield* fs
-        .realPath(workspaceCwd)
-        .pipe(Effect.orElseSucceed(() => pathMod.resolve(workspaceCwd)));
-      const resolvedPath = pathMod.isAbsolute(inputPath)
-        ? pathMod.normalize(inputPath)
-        : pathMod.resolve(workspaceRealRoot, inputPath);
-      const realPath = yield* fs
-        .realPath(resolvedPath)
-        .pipe(Effect.mapError(() => onInvalid(`Attachment file not found: "${inputPath}".`)));
-      if (!isPathInside(pathMod, realPath, workspaceRealRoot)) {
-        return yield* Effect.fail(
-          onDenied(`Refusing to attach host file "${inputPath}" outside the thread workspace.`),
-        );
-      }
-      if (yield* isBlockedCredentialPath(realPath, fs, pathMod)) {
-        return yield* Effect.fail(
-          onDenied(`Refusing to attach sensitive host file "${inputPath}".`),
-        );
-      }
-      const stat = yield* fs
-        .stat(realPath)
-        .pipe(Effect.mapError(() => onInvalid(`Attachment file not found: "${inputPath}".`)));
-      if (stat.type !== "File") {
-        return yield* Effect.fail(onInvalid(`Attachment path is not a file: "${inputPath}".`));
-      }
-      const statBytes = Number(stat.size);
-      if (!Number.isFinite(statBytes) || statBytes < 1) {
-        return yield* Effect.fail(onInvalid(`Attachment "${inputPath}" is empty.`));
-      }
-      if (statBytes > MAX_EMAIL_ATTACHMENT_BYTES) {
-        return yield* Effect.fail(
-          onInvalid(`Attachment "${inputPath}" exceeds the 25 MiB email attachment limit.`),
-        );
-      }
-      return { realPath, statBytes };
-    },
-  );
 
   // One mutation/send/discard per card at a time; the next one rereads the card after it.
   const sending = new Map<string, Deferred.Deferred<void>>();
@@ -523,55 +411,52 @@ const make = Effect.gen(function* () {
     }
   };
 
-  const ownedDraftAttachmentId = (att: OrchestrationV2EmailAttachment): string | null => {
-    if (att.source.kind === "uploaded") {
-      return att.source.attachmentId.startsWith("pending-") ? null : att.source.attachmentId;
+  // Every blob staged or claimed during a pending card's lifetime stays card-owned until terminal
+  // close so "Keep mine" can always restore user uploads and intermediate agent blobs never leak.
+  const cardTrackedBlobs = new Map<
+    TurnItemId,
+    { readonly threadId: ThreadId; readonly blobs: Map<string, OrchestrationV2EmailAttachment> }
+  >();
+
+  const recordCardBlobs = (
+    threadId: ThreadId,
+    turnItemId: TurnItemId,
+    attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
+  ) => {
+    if (attachments.length === 0) return;
+    let entry = cardTrackedBlobs.get(turnItemId);
+    for (const att of attachments) {
+      const ownedId = ownedDraftAttachmentId(att);
+      if (ownedId === null) continue;
+      if (entry === undefined) {
+        entry = { threadId, blobs: new Map() };
+        cardTrackedBlobs.set(turnItemId, entry);
+      }
+      entry.blobs.set(ownedId, att);
     }
-    if (att.source.kind === "host_file") {
-      return att.source.stagedAttachmentId ?? null;
-    }
-    return null;
   };
 
-  const cardOwnedAttachments = (
+  const allCardOwnedAttachments = (
     item: EmailRequestItem,
-  ): ReadonlyArray<OrchestrationV2EmailAttachment> => [
-    ...(item.draft.attachments ?? []),
-    ...(item.initialDraft?.attachments ?? []),
-    ...(item.lastAgentDraft?.attachments ?? []),
-  ];
+  ): ReadonlyArray<OrchestrationV2EmailAttachment> => {
+    const persisted = cardOwnedAttachments(item);
+    const tracked = cardTrackedBlobs.get(item.id);
+    if (tracked === undefined || tracked.blobs.size === 0) return persisted;
+    return [...persisted, ...tracked.blobs.values()];
+  };
 
-  // Reclaims thread-storage blobs exclusively owned by a draft once no longer referenced by `retainedAttachments`.
-  const reclaimRemovedDraftAttachments = Effect.fnUntraced(function* (
-    previousAttachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
+  const reclaimCardTrackedBlobsOnClose = Effect.fnUntraced(function* (
+    item: EmailRequestItem,
     retainedAttachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
   ) {
-    if (
-      previousAttachments.length === 0 ||
-      Option.isNone(serverConfig) ||
-      Option.isNone(fileSystem)
-    ) {
-      return;
-    }
-    const retainedOwnedIds = new Set<string>();
-    for (const att of retainedAttachments) {
-      const id = ownedDraftAttachmentId(att);
-      if (id !== null) retainedOwnedIds.add(id);
-    }
-    const pathsToRemove: Array<string> = [];
-    for (const att of previousAttachments) {
-      const id = ownedDraftAttachmentId(att);
-      if (id === null || retainedOwnedIds.has(id)) continue;
-      const filePath = resolveAttachmentPathById({
-        attachmentsDir: serverConfig.value.attachmentsDir,
-        attachmentId: id,
-      });
-      if (filePath !== null) {
-        pathsToRemove.push(filePath);
-      }
-    }
-    yield* cleanupStagedFiles(pathsToRemove);
+    const allOwned = allCardOwnedAttachments(item);
+    cardTrackedBlobs.delete(item.id);
+    yield* attachmentOps.reclaimRemovedDraftAttachments(allOwned, retainedAttachments);
   });
+
+  // Records successful mail deliveries whose final orchestrator commit failed so a retry
+  // finalizes the card without ever calling `mailer.send` a second time.
+  const sentCardOutcomes = new Map<TurnItemId, PendingSentFinalization>();
 
   const loadEmailCards = (threadId: ThreadId) =>
     threadManagement
@@ -580,25 +465,39 @@ const make = Effect.gen(function* () {
         messageRoles: [],
       })
       .pipe(
-        Effect.map((records) => {
-          if (records.thread.deletedAt !== null) {
-            pruneSessionSeenForThread(threadId, new Set());
-            return { thread: records.thread, items: [] as Array<EmailRequestItem> };
-          }
-          const rolledBackRunIds = new Set(
-            records.runs.filter((run) => run.status === "rolled_back").map((run) => run.id),
-          );
-          const items = records.turnItems.filter(
-            (candidate): candidate is EmailRequestItem =>
-              candidate.type === "email_request" &&
-              (candidate.runId === null || !rolledBackRunIds.has(candidate.runId)),
-          );
-          const pendingIds = new Set(
-            items.filter((item) => item.emailStatus === "pending").map((item) => item.id),
-          );
-          pruneSessionSeenForThread(threadId, pendingIds);
-          return { thread: records.thread, items };
-        }),
+        Effect.flatMap((records) =>
+          Effect.gen(function* () {
+            if (records.thread.deletedAt !== null) {
+              pruneSessionSeenForThread(threadId, new Set());
+              for (const [cardKey, entry] of cardTrackedBlobs) {
+                if (entry.threadId === threadId) cardTrackedBlobs.delete(cardKey);
+              }
+              return { thread: records.thread, items: [] as Array<EmailRequestItem> };
+            }
+            const rolledBackRunIds = new Set(
+              records.runs.filter((run) => run.status === "rolled_back").map((run) => run.id),
+            );
+            const items = records.turnItems.filter(
+              (candidate): candidate is EmailRequestItem =>
+                candidate.type === "email_request" &&
+                (candidate.runId === null || !rolledBackRunIds.has(candidate.runId)),
+            );
+            const pendingIds = new Set(
+              items.filter((item) => item.emailStatus === "pending").map((item) => item.id),
+            );
+            pruneSessionSeenForThread(threadId, pendingIds);
+            for (const item of items) {
+              if (
+                item.emailStatus !== "pending" &&
+                !sentCardOutcomes.has(item.id) &&
+                cardTrackedBlobs.has(item.id)
+              ) {
+                yield* reclaimCardTrackedBlobsOnClose(item, cardOwnedAttachments(item));
+              }
+            }
+            return { thread: records.thread, items };
+          }),
+        ),
       );
 
   const loadCard = (threadId: ThreadId, turnItemId: string) =>
@@ -621,637 +520,6 @@ const make = Effect.gen(function* () {
       .replyContext(ref)
       .pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
     return deriveReplyFields(reply, accounts, replyAll);
-  });
-
-  const cleanupStagedFiles = (paths: ReadonlyArray<string>) =>
-    Option.isNone(fileSystem) || paths.length === 0
-      ? Effect.void
-      : Effect.forEach(paths, (targetPath) =>
-          fileSystem.value.remove(targetPath).pipe(Effect.ignore),
-        ).pipe(Effect.asVoid);
-
-  /**
-   * Validates all agent attachments and enforces count + aggregate size limits BEFORE writing any
-   * staged copies to thread storage, cleaning up any partial writes if staging fails.
-   */
-  const resolveAgentAttachments = Effect.fn("EmailRequests.resolveAgentAttachments")(function* (
-    threadId: ThreadId,
-    existingAttachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
-    inputs: ReadonlyArray<OrchestratorMcpEmailAttachmentInput>,
-    workspaceCwd: string | null,
-  ) {
-    if (inputs.length === 0) {
-      return {
-        attachments: [] as Array<OrchestrationV2EmailAttachment>,
-        stagedPaths: [] as Array<string>,
-      };
-    }
-    if (existingAttachments.length + inputs.length > MAX_EMAIL_ATTACHMENTS) {
-      return yield* failure(
-        "invalid_request",
-        `At most ${MAX_EMAIL_ATTACHMENTS} attachments are allowed.`,
-      );
-    }
-    let runningBytes = existingAttachments.reduce((sum, item) => sum + item.sizeBytes, 0);
-    type PreparedAttachment =
-      | {
-          readonly kind: "host_file";
-          readonly filename: string;
-          readonly mimeType: string;
-          readonly realPath: string;
-          readonly bytes: Uint8Array;
-        }
-      | {
-          readonly kind: "inbox_part";
-          readonly attachment: OrchestrationV2EmailAttachment;
-        };
-    const prepared: Array<PreparedAttachment> = [];
-
-    // Phase 1: Validate every file and enforce aggregate limits before any durable staging writes.
-    for (const input of inputs) {
-      if ("path" in input) {
-        if (Option.isNone(fileSystem) || Option.isNone(pathService)) {
-          return yield* failure("orchestration_error", "Host filesystem access is unavailable.");
-        }
-        const fs = fileSystem.value;
-        const pathMod = pathService.value;
-        const { realPath } = yield* validateHostFileInWorkspace(
-          input.path,
-          workspaceCwd,
-          fs,
-          pathMod,
-          (detail) => failure("capability_denied", detail),
-          (detail) => failure("invalid_request", detail),
-        );
-        const bytes = yield* fs
-          .readFile(realPath)
-          .pipe(
-            Effect.mapError(() =>
-              failure("invalid_request", `Could not read attachment "${input.path}".`),
-            ),
-          );
-        if (bytes.byteLength < 1 || bytes.byteLength > MAX_EMAIL_ATTACHMENT_BYTES) {
-          return yield* failure(
-            "invalid_request",
-            `Attachment "${input.path}" size is out of bounds (1 B to 25 MiB).`,
-          );
-        }
-        if (runningBytes + bytes.byteLength > MAX_EMAIL_ATTACHMENT_BYTES) {
-          return yield* failure("invalid_request", "Total attachment size exceeds 25 MiB.");
-        }
-        runningBytes += bytes.byteLength;
-        const filename = input.filename ?? pathMod.basename(realPath);
-        prepared.push({
-          kind: "host_file",
-          filename,
-          mimeType: inferMimeType(filename),
-          realPath,
-          bytes,
-        });
-      } else {
-        if (Option.isNone(inbox)) {
-          return yield* failure(
-            "capability_denied",
-            "Native inbox access is unavailable; cannot attach inbox MIME parts.",
-          );
-        }
-        const extracted = yield* inbox.value
-          .attachmentBytes({
-            account: input.inboxMessage.account,
-            messageId: input.inboxMessage.messageId,
-            part: input.part,
-            maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
-          })
-          .pipe(Effect.mapError((error) => failure("invalid_request", error.message)));
-        if (
-          extracted.bytes.byteLength < 1 ||
-          extracted.bytes.byteLength > MAX_EMAIL_ATTACHMENT_BYTES
-        ) {
-          return yield* failure(
-            "invalid_request",
-            `Inbox attachment part ${input.part} size is out of bounds (1 B to 25 MiB).`,
-          );
-        }
-        if (runningBytes + extracted.bytes.byteLength > MAX_EMAIL_ATTACHMENT_BYTES) {
-          return yield* failure("invalid_request", "Total attachment size exceeds 25 MiB.");
-        }
-        runningBytes += extracted.bytes.byteLength;
-        const filename = input.filename ?? extracted.filename ?? `attachment-${input.part}`;
-        prepared.push({
-          kind: "inbox_part",
-          attachment: {
-            id: yield* random.uuidV4(),
-            filename,
-            mimeType: extracted.contentType || inferMimeType(filename),
-            sizeBytes: extracted.bytes.byteLength,
-            source: {
-              kind: "inbox_part" as const,
-              account: input.inboxMessage.account,
-              messageId: input.inboxMessage.messageId,
-              part: input.part,
-            },
-          },
-        });
-      }
-    }
-
-    // Phase 2: Stage host files into thread storage; clean up any written files on failure.
-    const attachments: Array<OrchestrationV2EmailAttachment> = [];
-    const stagedPaths: Array<string> = [];
-    const stageAll = Effect.gen(function* () {
-      for (const item of prepared) {
-        if (item.kind === "inbox_part") {
-          attachments.push(item.attachment);
-          continue;
-        }
-        let stagedAttachmentId: string | undefined;
-        if (Option.isSome(serverConfig) && Option.isSome(fileSystem)) {
-          const candidateId = createAttachmentId(threadId, attachmentFileExtension(item.filename));
-          if (candidateId !== null) {
-            const targetPath = resolveAttachmentPath({
-              attachmentsDir: serverConfig.value.attachmentsDir,
-              attachment: {
-                type: "file",
-                id: candidateId,
-                name: item.filename,
-                mimeType: item.mimeType,
-                sizeBytes: item.bytes.byteLength,
-              },
-            });
-            if (targetPath !== null) {
-              yield* fileSystem.value
-                .makeDirectory(serverConfig.value.attachmentsDir, { recursive: true })
-                .pipe(
-                  Effect.mapError(() =>
-                    failure("orchestration_error", "Could not prepare attachment storage."),
-                  ),
-                );
-              yield* fileSystem.value
-                .writeFile(targetPath, item.bytes)
-                .pipe(
-                  Effect.mapError(() =>
-                    failure(
-                      "orchestration_error",
-                      `Could not stage attachment "${item.filename}".`,
-                    ),
-                  ),
-                );
-              stagedPaths.push(targetPath);
-              stagedAttachmentId = candidateId;
-            }
-          }
-        }
-        attachments.push({
-          id: yield* random.uuidV4(),
-          filename: item.filename,
-          mimeType: item.mimeType,
-          sizeBytes: item.bytes.byteLength,
-          source: {
-            kind: "host_file" as const,
-            path: item.realPath,
-            ...(stagedAttachmentId !== undefined ? { stagedAttachmentId } : {}),
-          },
-        });
-      }
-    }).pipe(Effect.tapError(() => cleanupStagedFiles(stagedPaths)));
-
-    yield* stageAll;
-    return { attachments, stagedPaths };
-  });
-
-  const validateAttachmentTotals = <E>(
-    attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
-    onError: (detail: string) => E,
-  ): Effect.Effect<void, E> => {
-    if (attachments.length > MAX_EMAIL_ATTACHMENTS) {
-      return Effect.fail(onError(`At most ${MAX_EMAIL_ATTACHMENTS} attachments are allowed.`));
-    }
-    let totalBytes = 0;
-    for (const item of attachments) {
-      if (!Number.isFinite(item.sizeBytes) || item.sizeBytes < 1) {
-        return Effect.fail(onError(`Attachment "${item.filename}" is empty.`));
-      }
-      if (item.sizeBytes > MAX_EMAIL_ATTACHMENT_BYTES) {
-        return Effect.fail(onError(`Attachment "${item.filename}" exceeds 25 MiB.`));
-      }
-      totalBytes += item.sizeBytes;
-    }
-    if (totalBytes > MAX_EMAIL_ATTACHMENT_BYTES) {
-      return Effect.fail(onError("Total attachment size exceeds 25 MiB."));
-    }
-    return Effect.void;
-  };
-
-  /**
-   * Validates and claims client-submitted attachments using server-measured file sizes:
-   * - `host_file` is permitted only if it already exists on the stored draft (preserving server metadata).
-   * - `uploaded` pending/scratch ids are claimed into this thread's segment; sizes are measured via `fs.stat`.
-   * - `inbox_part` is permitted if already stored or validated against `MailInbox`.
-   */
-  const normalizeClientAttachments = Effect.fn("EmailRequests.normalizeClientAttachments")(
-    function* (
-      threadId: ThreadId,
-      existing: ReadonlyArray<OrchestrationV2EmailAttachment>,
-      incoming: ReadonlyArray<OrchestrationV2EmailAttachment>,
-    ) {
-      if (incoming.length > MAX_EMAIL_ATTACHMENTS) {
-        return yield* new EmailRequestError({
-          reason: "invalid_attachment",
-          detail: `At most ${MAX_EMAIL_ATTACHMENTS} attachments are allowed.`,
-        });
-      }
-      if (incoming.length === 0) {
-        return {
-          attachments: [] as Array<OrchestrationV2EmailAttachment>,
-          claimedPaths: [] as Array<string>,
-        };
-      }
-      const existingById = new Map<string, OrchestrationV2EmailAttachment>();
-      const existingHostByPath = new Map<string, OrchestrationV2EmailAttachment>();
-      const existingInboxByKey = new Map<string, OrchestrationV2EmailAttachment>();
-      const existingUploadedByAttachmentId = new Map<string, OrchestrationV2EmailAttachment>();
-      for (const att of existing) {
-        if (!existingById.has(att.id)) {
-          existingById.set(att.id, att);
-        }
-        if (att.source.kind === "host_file") {
-          if (!existingHostByPath.has(att.source.path)) {
-            existingHostByPath.set(att.source.path, att);
-          }
-        } else if (att.source.kind === "inbox_part") {
-          const inboxKey = `${att.source.account}\0${att.source.messageId}\0${att.source.part}`;
-          if (!existingInboxByKey.has(inboxKey)) {
-            existingInboxByKey.set(inboxKey, att);
-          }
-        } else if (att.source.kind === "uploaded") {
-          if (!existingUploadedByAttachmentId.has(att.source.attachmentId)) {
-            existingUploadedByAttachmentId.set(att.source.attachmentId, att);
-          }
-        }
-      }
-      const threadSegment = toSafeThreadAttachmentSegment(threadId);
-      const normalized: Array<OrchestrationV2EmailAttachment> = [];
-      const seenAttachmentIds = new Set<string>();
-      const pushUnique = (resolved: OrchestrationV2EmailAttachment) => {
-        if (seenAttachmentIds.has(resolved.id)) {
-          return new EmailRequestError({
-            reason: "invalid_attachment",
-            detail: `Duplicate attachment ID "${resolved.id}".`,
-          });
-        }
-        seenAttachmentIds.add(resolved.id);
-        normalized.push(resolved);
-        return null;
-      };
-      const pendingClaims: Array<{
-        readonly filename: string;
-        readonly currentPath: string;
-        readonly finalPath: string;
-      }> = [];
-      for (const att of incoming) {
-        if (att.source.kind === "host_file") {
-          const byId = existingById.get(att.id);
-          const trusted =
-            byId !== undefined &&
-            byId.source.kind === "host_file" &&
-            byId.source.path === att.source.path
-              ? byId
-              : existingHostByPath.get(att.source.path);
-          if (trusted === undefined) {
-            return yield* new EmailRequestError({
-              reason: "invalid_attachment",
-              detail: `Unrecognized host attachment "${att.filename}".`,
-            });
-          }
-          const dupErr = pushUnique(trusted);
-          if (dupErr !== null) return yield* dupErr;
-          continue;
-        }
-        if (att.source.kind === "inbox_part") {
-          const key = `${att.source.account}\0${att.source.messageId}\0${att.source.part}`;
-          const byId = existingById.get(att.id);
-          const trusted =
-            byId !== undefined &&
-            byId.source.kind === "inbox_part" &&
-            `${byId.source.account}\0${byId.source.messageId}\0${byId.source.part}` === key
-              ? byId
-              : existingInboxByKey.get(key);
-          if (trusted !== undefined) {
-            const dupErr = pushUnique(trusted);
-            if (dupErr !== null) return yield* dupErr;
-            continue;
-          }
-          if (Option.isNone(inbox)) {
-            return yield* new EmailRequestError({
-              reason: "invalid_attachment",
-              detail: "Inbox access is unavailable for this attachment.",
-            });
-          }
-          const extracted = yield* inbox.value
-            .attachmentBytes({
-              account: att.source.account,
-              messageId: att.source.messageId,
-              part: att.source.part,
-              maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
-            })
-            .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new EmailRequestError({
-                    reason: "invalid_attachment",
-                    detail: cause.message,
-                    cause,
-                  }),
-              ),
-            );
-          const dupErr = pushUnique({
-            ...att,
-            sizeBytes: extracted.bytes.byteLength,
-          });
-          if (dupErr !== null) return yield* dupErr;
-          continue;
-        }
-        // uploaded attachment
-        if (Option.isNone(serverConfig) || Option.isSome(fileSystem) === false) {
-          return yield* new EmailRequestError({
-            reason: "invalid_attachment",
-            detail: "Attachment storage is unavailable on this server.",
-          });
-        }
-        const segment = parseThreadSegmentFromAttachmentId(att.source.attachmentId);
-        if (segment !== null && segment === threadSegment) {
-          // Only accept an already-claimed thread attachment if this email card actually owns it;
-          // prevents cross-item attachment hijacking or blob deletion from chat/sibling drafts.
-          const trustedUpload = existingUploadedByAttachmentId.get(att.source.attachmentId);
-          if (trustedUpload === undefined) {
-            return yield* new EmailRequestError({
-              reason: "invalid_attachment",
-              detail: `Uploaded attachment "${att.filename}" does not belong to this draft.`,
-            });
-          }
-          const existingPath = resolveAttachmentPathById({
-            attachmentsDir: serverConfig.value.attachmentsDir,
-            attachmentId: att.source.attachmentId,
-          });
-          if (!existingPath) {
-            return yield* new EmailRequestError({
-              reason: "invalid_attachment",
-              detail: `Uploaded attachment "${att.filename}" is no longer available.`,
-            });
-          }
-          const stat = yield* fileSystem.value.stat(existingPath).pipe(
-            Effect.mapError(
-              (cause) =>
-                new EmailRequestError({
-                  reason: "invalid_attachment",
-                  detail: `Uploaded attachment "${att.filename}" could not be read.`,
-                  cause,
-                }),
-            ),
-          );
-          const dupErr = pushUnique({
-            ...trustedUpload,
-            sizeBytes: Number(stat.size),
-          });
-          if (dupErr !== null) return yield* dupErr;
-          continue;
-        }
-        if (
-          segment === PENDING_ATTACHMENT_THREAD_SEGMENT ||
-          segment === SCRATCH_ATTACHMENT_THREAD_SEGMENT
-        ) {
-          const plan = planAttachmentClaim({
-            attachmentsDir: serverConfig.value.attachmentsDir,
-            threadId,
-            attachmentId: att.source.attachmentId,
-          });
-          if (!plan.ok) {
-            return yield* new EmailRequestError({
-              reason: "invalid_attachment",
-              detail: plan.reason,
-            });
-          }
-          const stat = yield* fileSystem.value.stat(plan.currentPath).pipe(
-            Effect.mapError(
-              (cause) =>
-                new EmailRequestError({
-                  reason: "invalid_attachment",
-                  detail: `Uploaded attachment "${att.filename}" could not be found.`,
-                  cause,
-                }),
-            ),
-          );
-          const measuredBytes = Number(stat.size);
-          if (!Number.isFinite(measuredBytes) || measuredBytes < 1) {
-            return yield* new EmailRequestError({
-              reason: "invalid_attachment",
-              detail: `Uploaded attachment "${att.filename}" is empty.`,
-            });
-          }
-          if (measuredBytes > MAX_EMAIL_ATTACHMENT_BYTES) {
-            return yield* new EmailRequestError({
-              reason: "invalid_attachment",
-              detail: `Uploaded attachment "${att.filename}" exceeds 25 MiB.`,
-            });
-          }
-          const dupErr = pushUnique({
-            ...att,
-            sizeBytes: measuredBytes,
-            source: { kind: "uploaded", attachmentId: plan.finalId },
-          });
-          if (dupErr !== null) return yield* dupErr;
-          pendingClaims.push({
-            filename: att.filename,
-            currentPath: plan.currentPath,
-            finalPath: plan.finalPath,
-          });
-          continue;
-        }
-        return yield* new EmailRequestError({
-          reason: "invalid_attachment",
-          detail: `Attachment "${att.filename}" does not belong to this thread.`,
-        });
-      }
-      // Enforce count and aggregate size limits BEFORE claiming any pending uploads to disk.
-      yield* validateAttachmentTotals(
-        normalized,
-        (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
-      );
-      const copiedPaths: Array<string> = [];
-      if (pendingClaims.length > 0 && Option.isSome(fileSystem)) {
-        const fs = fileSystem.value;
-        yield* Effect.gen(function* () {
-          for (const claim of pendingClaims) {
-            yield* Effect.uninterruptible(
-              fs.copyFile(claim.currentPath, claim.finalPath).pipe(
-                Effect.tap(() =>
-                  Effect.sync(() => {
-                    copiedPaths.push(claim.finalPath);
-                  }),
-                ),
-                Effect.mapError(
-                  (cause) =>
-                    new EmailRequestError({
-                      reason: "invalid_attachment",
-                      detail: `Could not claim attachment "${claim.filename}".`,
-                      cause,
-                    }),
-                ),
-              ),
-            );
-          }
-        }).pipe(Effect.tapError(() => cleanupStagedFiles(copiedPaths)));
-      }
-      return { attachments: normalized, claimedPaths: copiedPaths };
-    },
-  );
-
-  const resolveAttachmentsForSend = Effect.fn("EmailRequests.resolveAttachmentsForSend")(function* (
-    attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
-    workspaceCwd: string | null,
-  ) {
-    if (attachments.length === 0) return [];
-    if (attachments.length > MAX_EMAIL_ATTACHMENTS) {
-      return yield* new EmailRequestError({
-        reason: "invalid_attachment",
-        detail: `At most ${MAX_EMAIL_ATTACHMENTS} attachments are allowed.`,
-      });
-    }
-    const resolved: Array<Mailer.ResolvedEmailAttachment> = [];
-    let totalBytes = 0;
-    const recordResolved = Effect.fnUntraced(function* (
-      filename: string,
-      contentType: string,
-      content: Uint8Array,
-    ) {
-      if (content.byteLength < 1) {
-        return yield* new EmailRequestError({
-          reason: "invalid_attachment",
-          detail: `Attachment "${filename}" is empty.`,
-        });
-      }
-      if (content.byteLength > MAX_EMAIL_ATTACHMENT_BYTES) {
-        return yield* new EmailRequestError({
-          reason: "invalid_attachment",
-          detail: `Attachment "${filename}" exceeds 25 MiB.`,
-        });
-      }
-      totalBytes += content.byteLength;
-      if (totalBytes > MAX_EMAIL_ATTACHMENT_BYTES) {
-        return yield* new EmailRequestError({
-          reason: "invalid_attachment",
-          detail: "Total attachment size exceeds 25 MiB.",
-        });
-      }
-      resolved.push({ filename, contentType, content });
-    });
-
-    for (const att of attachments) {
-      if (att.source.kind === "uploaded") {
-        if (Option.isNone(serverConfig) || Option.isNone(fileSystem)) {
-          return yield* new EmailRequestError({
-            reason: "invalid_attachment",
-            detail: "Attachment storage is unavailable.",
-          });
-        }
-        const filePath = resolveAttachmentPathById({
-          attachmentsDir: serverConfig.value.attachmentsDir,
-          attachmentId: att.source.attachmentId,
-        });
-        if (!filePath) {
-          return yield* new EmailRequestError({
-            reason: "invalid_attachment",
-            detail: `Attachment "${att.filename}" could not be found.`,
-          });
-        }
-        const content = yield* fileSystem.value.readFile(filePath).pipe(
-          Effect.mapError(
-            (cause) =>
-              new EmailRequestError({
-                reason: "invalid_attachment",
-                detail: `Could not read attachment "${att.filename}".`,
-                cause,
-              }),
-          ),
-        );
-        yield* recordResolved(att.filename, att.mimeType, content);
-      } else if (att.source.kind === "host_file") {
-        if (Option.isNone(fileSystem)) {
-          return yield* new EmailRequestError({
-            reason: "invalid_attachment",
-            detail: "Host filesystem access is unavailable.",
-          });
-        }
-        // Prefer the immutable staged copy captured when the attachment was added.
-        let readPath: string;
-        if (att.source.stagedAttachmentId !== undefined && Option.isSome(serverConfig)) {
-          const stagedPath = resolveAttachmentPathById({
-            attachmentsDir: serverConfig.value.attachmentsDir,
-            attachmentId: att.source.stagedAttachmentId,
-          });
-          if (!stagedPath) {
-            return yield* new EmailRequestError({
-              reason: "invalid_attachment",
-              detail: `Staged attachment "${att.filename}" could not be found.`,
-            });
-          }
-          readPath = stagedPath;
-        } else {
-          if (Option.isNone(pathService)) {
-            return yield* new EmailRequestError({
-              reason: "invalid_attachment",
-              detail: "Host filesystem access is unavailable.",
-            });
-          }
-          const validated = yield* validateHostFileInWorkspace(
-            att.source.path,
-            workspaceCwd,
-            fileSystem.value,
-            pathService.value,
-            (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
-            (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
-          );
-          readPath = validated.realPath;
-        }
-        const content = yield* fileSystem.value.readFile(readPath).pipe(
-          Effect.mapError(
-            (cause) =>
-              new EmailRequestError({
-                reason: "invalid_attachment",
-                detail: `Could not read attachment "${att.filename}".`,
-                cause,
-              }),
-          ),
-        );
-        yield* recordResolved(att.filename, att.mimeType, content);
-      } else {
-        if (Option.isNone(inbox)) {
-          return yield* new EmailRequestError({
-            reason: "invalid_attachment",
-            detail: "Inbox access is unavailable for this attachment.",
-          });
-        }
-        const extracted = yield* inbox.value
-          .attachmentBytes({
-            account: att.source.account,
-            messageId: att.source.messageId,
-            part: att.source.part,
-            maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
-          })
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new EmailRequestError({
-                  reason: "invalid_attachment",
-                  detail: cause.message,
-                  cause,
-                }),
-            ),
-          );
-        yield* recordResolved(att.filename, att.mimeType || extracted.contentType, extracted.bytes);
-      }
-    }
-    return resolved;
   });
 
   const resolveTargetDraft = Effect.fn("EmailRequests.resolveTargetDraft")(function* (
@@ -1322,118 +590,131 @@ const make = Effect.gen(function* () {
     }
     const key = request.clientRequestId ?? (yield* random.uuidV4());
     const turnItemId = cardId(threadId, requestNamespace, key);
-    // A retry with the same clientRequestId finds this card and records nothing.
-    if (request.clientRequestId !== undefined) {
-      const existing = yield* loadCard(threadId, turnItemId).pipe(
-        Effect.mapError((error) =>
-          failure("orchestration_error", `Could not read the email: ${errorMessage(error)}`),
-        ),
-      );
-      // Never advance `sessionSeenRevision` on an idempotent retry: `resultOf` returns only
-      // metadata (`turnItemId`, `revision`), not the current edited contents.
-      if (existing !== undefined) {
-        return resultOf(existing);
-      }
-    }
-    const derivedReply =
-      request.replyTo === undefined
-        ? undefined
-        : yield* buildReplyDerived(request.replyTo, accounts, request.replyAll === true);
-    const sender = request.from ?? derivedReply?.reply.account;
-    const account = sender === undefined ? accounts[0] : findAercAccount(accounts, sender);
-    if (account === undefined) {
-      return yield* failure(
-        "invalid_request",
-        `No account matches from "${sender}". Accounts: ${accounts
-          .map((candidate) => `${candidate.name} (${candidate.from})`)
-          .join(", ")}.`,
-      );
-    }
-    const projection = yield* threadManagement
-      .getThreadRecords(threadId, ["runs"], { turnItemTypes: [], messageRoles: [] })
-      .pipe(
-        Effect.mapError((error) =>
-          failure("orchestration_error", `Could not read the thread: ${errorMessage(error)}`),
-        ),
-      );
-    const run = ThreadManagementService.latestActiveRun(projection);
-    if (
-      run === undefined ||
-      run.rootNodeId === null ||
-      run.providerInstanceId !== providerInstanceId
-    ) {
-      return yield* failure(
-        "parent_not_active",
-        "Drafting an email requires an active run owned by this MCP provider session.",
-      );
-    }
-    const workspaceCwd = yield* resolveWorkspaceCwd(projection.thread);
-    const { attachments, stagedPaths } = yield* resolveAgentAttachments(
-      threadId,
-      [],
-      request.attachments ?? [],
-      workspaceCwd,
-    );
-
-    const runId = run.id;
-    const nodeId = run.rootNodeId;
-    const initialTo =
-      request.to.length === 0 && (derivedReply?.suggestedTo.length ?? 0) > 0
-        ? derivedReply!.suggestedTo
-        : request.to;
-    const initialToAddresses = new Set(initialTo.map(extractEmailAddress));
-    const mergedCc = [
-      ...(request.cc ?? []),
-      ...(derivedReply?.suggestedCc ?? []).filter((addr) => {
-        const normalized = extractEmailAddress(addr);
-        return (
-          !initialToAddresses.has(normalized) &&
-          !(request.cc ?? []).some(
-            (existingAddr) => extractEmailAddress(existingAddr) === normalized,
-          )
+    return yield* exclusive(
+      turnItemId,
+      Effect.gen(function* () {
+        // A retry with the same clientRequestId finds this card and records nothing.
+        if (request.clientRequestId !== undefined) {
+          const existing = yield* loadCard(threadId, turnItemId).pipe(
+            Effect.mapError((error) =>
+              failure("orchestration_error", `Could not read the email: ${errorMessage(error)}`),
+            ),
+          );
+          // Never advance `sessionSeenRevision` on an idempotent retry: `resultOf` returns only
+          // metadata (`turnItemId`, `revision`), not the current edited contents.
+          if (existing !== undefined) {
+            return resultOf(existing);
+          }
+        }
+        const derivedReply =
+          request.replyTo === undefined
+            ? undefined
+            : yield* buildReplyDerived(request.replyTo, accounts, request.replyAll === true);
+        const explicitSender = request.from;
+        const account =
+          explicitSender !== undefined
+            ? findAercAccount(accounts, explicitSender)
+            : derivedReply?.suggestedAccount !== undefined
+              ? (findAercAccount(accounts, derivedReply.suggestedAccount) ?? accounts[0])
+              : accounts[0];
+        if (account === undefined) {
+          return yield* failure(
+            "invalid_request",
+            `No account matches from "${explicitSender}". Accounts: ${accounts
+              .map((candidate) => `${candidate.name} (${candidate.from})`)
+              .join(", ")}.`,
+          );
+        }
+        const projection = yield* threadManagement
+          .getThreadRecords(threadId, ["runs"], { turnItemTypes: [], messageRoles: [] })
+          .pipe(
+            Effect.mapError((error) =>
+              failure("orchestration_error", `Could not read the thread: ${errorMessage(error)}`),
+            ),
+          );
+        const run = ThreadManagementService.latestActiveRun(projection);
+        if (
+          run === undefined ||
+          run.rootNodeId === null ||
+          run.providerInstanceId !== providerInstanceId
+        ) {
+          return yield* failure(
+            "parent_not_active",
+            "Drafting an email requires an active run owned by this MCP provider session.",
+          );
+        }
+        const workspaceCwd = yield* resolveWorkspaceCwd(projection.thread);
+        const { attachments, stagedPaths } = yield* attachmentOps.resolveAgentAttachments(
+          threadId,
+          [],
+          request.attachments ?? [],
+          workspaceCwd,
         );
+
+        const runId = run.id;
+        const nodeId = run.rootNodeId;
+        const initialTo =
+          request.to.length === 0 && (derivedReply?.suggestedTo.length ?? 0) > 0
+            ? derivedReply!.suggestedTo
+            : request.to;
+        const initialToAddresses = new Set(initialTo.map(extractEmailAddress));
+        const mergedCc = [
+          ...(request.cc ?? []),
+          ...(derivedReply?.suggestedCc ?? []).filter((addr) => {
+            const normalized = extractEmailAddress(addr);
+            return (
+              !initialToAddresses.has(normalized) &&
+              !(request.cc ?? []).some(
+                (existingAddr) => extractEmailAddress(existingAddr) === normalized,
+              )
+            );
+          }),
+        ];
+        const initial: OrchestrationV2EmailDraft = {
+          account: account.name,
+          to: initialTo,
+          cc: mergedCc,
+          bcc: request.bcc ?? [],
+          subject: request.subject || derivedReply?.suggestedSubject || "",
+          body: request.body,
+          ...(derivedReply?.inReplyTo === undefined ? {} : { inReplyTo: derivedReply.inReplyTo }),
+          ...(derivedReply?.references === undefined
+            ? {}
+            : { references: derivedReply.references }),
+          ...(derivedReply?.replyTo === undefined ? {} : { replyTo: derivedReply.replyTo }),
+          ...(attachments.length > 0 ? { attachments } : {}),
+        };
+        yield* threadManagement
+          .dispatch({
+            type: "email_request.record",
+            commandId: CommandId.make(
+              `command:mcp:${encodeURIComponent(requestNamespace)}:email-pending:${encodeURIComponent(key)}`,
+            ),
+            threadId,
+            runId,
+            nodeId,
+            turnItemId,
+            accounts,
+            draft: initial,
+            initialDraft: initial,
+            lastAgentDraft: initial,
+            draftRevision: 1,
+            agentSeenRevision: 1,
+            lastEditedBy: "agent",
+            emailStatus: "pending",
+          })
+          .pipe(
+            Effect.tapError(() => attachmentOps.cleanupStagedFiles(stagedPaths)),
+            Effect.mapError((error) =>
+              failure("orchestration_error", `Could not record the email: ${errorMessage(error)}`),
+            ),
+          );
+        recordCardBlobs(threadId, turnItemId, attachments);
+        recordSessionSeen(threadId, turnItemId, requestNamespace, 1);
+        yield* Effect.annotateCurrentSpan({ "email_request.status": "pending" });
+        return pendingResult(turnItemId, 1);
       }),
-    ];
-    const initial: OrchestrationV2EmailDraft = {
-      account: account.name,
-      to: initialTo,
-      cc: mergedCc,
-      bcc: request.bcc ?? [],
-      subject: request.subject || derivedReply?.suggestedSubject || "",
-      body: request.body,
-      ...(derivedReply?.inReplyTo === undefined ? {} : { inReplyTo: derivedReply.inReplyTo }),
-      ...(derivedReply?.references === undefined ? {} : { references: derivedReply.references }),
-      ...(derivedReply?.replyTo === undefined ? {} : { replyTo: derivedReply.replyTo }),
-      ...(attachments.length > 0 ? { attachments } : {}),
-    };
-    yield* threadManagement
-      .dispatch({
-        type: "email_request.record",
-        commandId: CommandId.make(
-          `command:mcp:${encodeURIComponent(requestNamespace)}:email-pending:${encodeURIComponent(key)}`,
-        ),
-        threadId,
-        runId,
-        nodeId,
-        turnItemId,
-        accounts,
-        draft: initial,
-        initialDraft: initial,
-        lastAgentDraft: initial,
-        draftRevision: 1,
-        agentSeenRevision: 1,
-        lastEditedBy: "agent",
-        emailStatus: "pending",
-      })
-      .pipe(
-        Effect.tapError(() => cleanupStagedFiles(stagedPaths)),
-        Effect.mapError((error) =>
-          failure("orchestration_error", `Could not record the email: ${errorMessage(error)}`),
-        ),
-      );
-    recordSessionSeen(threadId, turnItemId, requestNamespace, 1);
-    yield* Effect.annotateCurrentSpan({ "email_request.status": "pending" });
-    return pendingResult(turnItemId, 1);
+    );
   });
 
   const readDraft: EmailRequests["Service"]["readDraft"] = Effect.fn("EmailRequests.readDraft")(
@@ -1454,6 +735,7 @@ const make = Effect.gen(function* () {
           const seenRev = fresh.agentSeenRevision ?? currentRev;
           if (
             fresh.emailStatus === "pending" &&
+            !sentCardOutcomes.has(fresh.id) &&
             seenRev < currentRev &&
             fresh.runId !== null &&
             fresh.nodeId !== null
@@ -1476,8 +758,14 @@ const make = Effect.gen(function* () {
                 agentSeenRevision: currentRev,
                 lastEditedBy: fresh.lastEditedBy ?? "user",
                 emailStatus: "pending",
+                expectedEmailStatus: "pending",
+                expectedDraftRevision: currentRev,
               })
               .pipe(
+                Effect.catchIf(
+                  (error) => parseOrchestratorGuardMismatch(error) !== null,
+                  () => Effect.void,
+                ),
                 Effect.mapError((error) =>
                   failure(
                     "orchestration_error",
@@ -1525,6 +813,12 @@ const make = Effect.gen(function* () {
       return yield* exclusive(
         target.item.id,
         Effect.gen(function* () {
+          if (sentCardOutcomes.has(target.item.id)) {
+            return yield* failure(
+              "invalid_request",
+              `Email draft "${target.item.id}" was already sent and cannot be edited.`,
+            );
+          }
           const item = yield* loadCard(threadId, target.item.id).pipe(
             Effect.mapError((error) =>
               failure("orchestration_error", `Could not read email draft: ${errorMessage(error)}`),
@@ -1674,7 +968,7 @@ const make = Effect.gen(function* () {
           ).filter((att) => !removeIds.has(att.id));
           const addedResult =
             request.addAttachments && request.addAttachments.length > 0
-              ? yield* resolveAgentAttachments(
+              ? yield* attachmentOps.resolveAgentAttachments(
                   threadId,
                   keptAttachments,
                   request.addAttachments,
@@ -1687,7 +981,7 @@ const make = Effect.gen(function* () {
           ];
           yield* validateAttachmentTotals(nextAttachments, (detail) =>
             failure("invalid_request", detail),
-          ).pipe(Effect.tapError(() => cleanupStagedFiles(addedResult.stagedPaths)));
+          ).pipe(Effect.tapError(() => attachmentOps.cleanupStagedFiles(addedResult.stagedPaths)));
 
           const nextDraft: OrchestrationV2EmailDraft = {
             account: nextAccount,
@@ -1702,7 +996,7 @@ const make = Effect.gen(function* () {
             ...(nextAttachments.length > 0 ? { attachments: nextAttachments } : {}),
           };
           if (draftsEqual(item.draft, nextDraft)) {
-            yield* cleanupStagedFiles(addedResult.stagedPaths);
+            yield* attachmentOps.cleanupStagedFiles(addedResult.stagedPaths);
             return {
               status: "updated" as const,
               turnItemId: item.id,
@@ -1730,23 +1024,38 @@ const make = Effect.gen(function* () {
               agentSeenRevision: nextRev,
               lastEditedBy: "agent",
               emailStatus: "pending",
+              expectedEmailStatus: "pending",
+              expectedDraftRevision: currentRev,
             })
             .pipe(
-              Effect.tapError(() => cleanupStagedFiles(addedResult.stagedPaths)),
-              Effect.mapError((error) =>
-                failure(
+              Effect.tapError(() => attachmentOps.cleanupStagedFiles(addedResult.stagedPaths)),
+              Effect.mapError((error) => {
+                const mismatch = parseOrchestratorGuardMismatch(error);
+                if (mismatch?.kind === "status") {
+                  return failure(
+                    "invalid_request",
+                    `Email draft "${item.id}" is already ${mismatch.actual} and cannot be edited.`,
+                  );
+                }
+                if (mismatch?.kind === "revision") {
+                  return failure(
+                    "conflict",
+                    `Draft revision mismatch (server is at revision ${mismatch.actual}). Call read_email_draft first and retry.`,
+                  );
+                }
+                return failure(
                   "orchestration_error",
                   `Could not save email draft edits: ${errorMessage(error)}`,
-                ),
-              ),
+                );
+              }),
             );
-          recordSessionSeen(threadId, item.id, requestNamespace, nextRev);
-          // Retain blobs referenced by initialDraft/lastAgentDraft while pending so "Keep mine" stays atomic.
-          yield* reclaimRemovedDraftAttachments(item.draft.attachments ?? [], [
-            ...(nextDraft.attachments ?? []),
-            ...(item.initialDraft?.attachments ?? []),
-            ...(item.lastAgentDraft?.attachments ?? []),
+          // Retain all pending-lifetime blobs until terminal close so "Keep mine" stays atomic
+          // and intermediate staged blobs are always reclaimed when the card closes.
+          recordCardBlobs(threadId, item.id, [
+            ...(item.draft.attachments ?? []),
+            ...addedResult.attachments,
           ]);
+          recordSessionSeen(threadId, item.id, requestNamespace, nextRev);
           return {
             status: "updated" as const,
             turnItemId: item.id,
@@ -1764,6 +1073,9 @@ const make = Effect.gen(function* () {
     return yield* exclusive(
       input.turnItemId,
       Effect.gen(function* () {
+        if (sentCardOutcomes.has(input.turnItemId)) {
+          return yield* new EmailRequestError({ reason: "already_answered" });
+        }
         const item = yield* loadCard(input.threadId, input.turnItemId).pipe(
           Effect.mapError((cause) => new EmailRequestError({ reason: "load_failed", cause })),
         );
@@ -1787,9 +1099,9 @@ const make = Effect.gen(function* () {
           return yield* new EmailRequestError({ reason: "unknown_account" });
         }
         const { attachments: normalizedAttachments, claimedPaths } =
-          yield* normalizeClientAttachments(
+          yield* attachmentOps.normalizeClientAttachments(
             input.threadId,
-            cardOwnedAttachments(item),
+            allCardOwnedAttachments(item),
             input.draft.attachments ?? [],
           );
         const nextDraft: OrchestrationV2EmailDraft = {
@@ -1807,7 +1119,7 @@ const make = Effect.gen(function* () {
           ...(normalizedAttachments.length > 0 ? { attachments: normalizedAttachments } : {}),
         };
         if (draftsEqual(item.draft, nextDraft)) {
-          yield* cleanupStagedFiles(claimedPaths);
+          yield* attachmentOps.cleanupStagedFiles(claimedPaths);
           return {
             draft: item.draft,
             revision: currentRev,
@@ -1816,7 +1128,7 @@ const make = Effect.gen(function* () {
         }
         const nextRev = currentRev + 1;
         const updateKey = yield* random.uuidV4();
-        yield* threadManagement
+        const dispatchError = yield* threadManagement
           .dispatch({
             type: "email_request.record",
             commandId: CommandId.make(`email-request:${item.id}:update:${nextRev}:${updateKey}`),
@@ -1831,16 +1143,36 @@ const make = Effect.gen(function* () {
             agentSeenRevision: seenRev,
             lastEditedBy: "user",
             emailStatus: "pending",
+            expectedEmailStatus: "pending",
+            expectedDraftRevision: currentRev,
           })
           .pipe(
-            Effect.tapError(() => cleanupStagedFiles(claimedPaths)),
-            Effect.mapError((cause) => new EmailRequestError({ reason: "record_failed", cause })),
+            Effect.as(null as unknown),
+            Effect.catch((cause) => Effect.succeed(cause)),
           );
-        // Retain blobs referenced by initialDraft/lastAgentDraft while pending; reclaim only unreferenced draft blobs.
-        yield* reclaimRemovedDraftAttachments(item.draft.attachments ?? [], [
-          ...(nextDraft.attachments ?? []),
-          ...(item.initialDraft?.attachments ?? []),
-          ...(item.lastAgentDraft?.attachments ?? []),
+        if (dispatchError !== null) {
+          yield* attachmentOps.cleanupStagedFiles(claimedPaths);
+          const mismatch = parseOrchestratorGuardMismatch(dispatchError);
+          if (mismatch?.kind === "status") {
+            return yield* new EmailRequestError({ reason: "already_answered" });
+          }
+          if (mismatch?.kind === "revision") {
+            const latest = yield* loadCard(input.threadId, item.id).pipe(
+              Effect.orElseSucceed(() => undefined),
+            );
+            return yield* new EmailRequestError({
+              reason: "draft_conflict",
+              detail: `Expected revision ${input.baseRevision}, server is at revision ${latest?.draftRevision ?? mismatch.actual}.`,
+              ...(latest !== undefined
+                ? { currentDraft: latest.draft, currentRevision: latest.draftRevision ?? 1 }
+                : {}),
+            });
+          }
+          return yield* new EmailRequestError({ reason: "record_failed", cause: dispatchError });
+        }
+        recordCardBlobs(input.threadId, item.id, [
+          ...(item.draft.attachments ?? []),
+          ...normalizedAttachments,
         ]);
         return {
           draft: nextDraft,
@@ -1861,6 +1193,52 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const finalizeSentRecord = Effect.fn("EmailRequests.finalizeSentRecord")(function* (
+    turnItemId: TurnItemId,
+    outcome: PendingSentFinalization,
+  ) {
+    yield* threadManagement
+      .dispatch({
+        type: "email_request.record",
+        commandId: CommandId.make(`email-request:${turnItemId}:sent`),
+        threadId: outcome.threadId,
+        runId: outcome.runId,
+        nodeId: outcome.nodeId,
+        turnItemId,
+        accounts: outcome.accounts,
+        draft: outcome.draft,
+        initialDraft: outcome.initialDraft,
+        draftRevision: outcome.nextRev,
+        agentSeenRevision: outcome.seenRev,
+        lastEditedBy: outcome.lastEditedBy,
+        emailStatus: "sent",
+        edited: outcome.edited,
+        wake: {
+          messageId: MessageId.make(`message:email-request:${turnItemId}`),
+          ...outcomeNotice({
+            status: "sent",
+            turnItemId,
+            from: outcome.from,
+            draft: outcome.draft,
+            edited: outcome.edited,
+          }),
+        },
+      })
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new EmailRequestError({
+              reason: "record_failed",
+              detail:
+                "The email was delivered, but saving the sent status failed. Retry to finalize without resending.",
+              cause,
+            }),
+        ),
+        Effect.retry({ schedule: Schedule.exponential("200 millis"), times: 4 }),
+      );
+    sentCardOutcomes.delete(turnItemId);
+  });
+
   const answerOnce = Effect.fn("EmailRequests.answerOnce")(function* (
     input: EmailRequestAnswerInput,
   ) {
@@ -1869,7 +1247,24 @@ const make = Effect.gen(function* () {
     );
     const item = loaded.items.find((candidate) => candidate.id === input.turnItemId);
     if (item === undefined || item.runId === null || item.nodeId === null) {
+      sentCardOutcomes.delete(input.turnItemId);
       return yield* new EmailRequestError({ reason: "not_found" });
+    }
+    // If an earlier Send delivered the mail but failed while persisting `sent`, retry only
+    // the orchestrator commit so `mailer.send` is never invoked twice.
+    const priorSent = sentCardOutcomes.get(item.id);
+    if (priorSent !== undefined) {
+      if (item.emailStatus === "sent") {
+        sentCardOutcomes.delete(item.id);
+        return yield* new EmailRequestError({ reason: "already_answered" });
+      }
+      if (input.answer.type === "discard") {
+        return yield* new EmailRequestError({ reason: "already_answered" });
+      }
+      yield* finalizeSentRecord(item.id, priorSent);
+      yield* reclaimCardTrackedBlobsOnClose(item, priorSent.draft.attachments ?? []);
+      clearSessionSeenForCard(item.id);
+      return;
     }
     if (item.emailStatus !== "pending") {
       return yield* new EmailRequestError({ reason: "already_answered" });
@@ -1888,52 +1283,23 @@ const make = Effect.gen(function* () {
       });
     }
 
-    const record = (
-      emailStatus: "sent" | "discarded",
-      finalDraft: OrchestrationV2EmailDraft,
-      wake: EmailRequestWake,
-      edited: ReadonlyArray<OrchestrationV2EmailEditedField>,
-      nextRev: number,
-    ) =>
-      threadManagement
-        .dispatch({
-          type: "email_request.record",
-          commandId: CommandId.make(`email-request:${item.id}:${emailStatus}`),
-          threadId: input.threadId,
-          runId,
-          nodeId,
-          turnItemId: item.id,
-          accounts: item.accounts,
-          draft: finalDraft,
-          initialDraft: item.initialDraft ?? item.draft,
-          draftRevision: nextRev,
-          agentSeenRevision: seenRev,
-          lastEditedBy: draftsEqual(item.draft, finalDraft)
-            ? (item.lastEditedBy ?? "agent")
-            : "user",
-          emailStatus,
-          edited,
-          wake,
-        })
-        .pipe(
-          Effect.mapError((cause) => new EmailRequestError({ reason: "record_failed", cause })),
-        );
-
     if (input.answer.type === "discard") {
       let discardedDraft = item.draft;
       let discardClaimedPaths: ReadonlyArray<string> = [];
       if (input.answer.draft !== undefined) {
         const incoming = input.answer.draft;
-        const normalized = yield* normalizeClientAttachments(
-          input.threadId,
-          cardOwnedAttachments(item),
-          incoming.attachments ?? [],
-        ).pipe(
-          Effect.orElseSucceed(() => ({
-            attachments: item.draft.attachments ?? [],
-            claimedPaths: [] as ReadonlyArray<string>,
-          })),
-        );
+        const normalized = yield* attachmentOps
+          .normalizeClientAttachments(
+            input.threadId,
+            allCardOwnedAttachments(item),
+            incoming.attachments ?? [],
+          )
+          .pipe(
+            Effect.orElseSucceed(() => ({
+              attachments: item.draft.attachments ?? [],
+              claimedPaths: [] as ReadonlyArray<string>,
+            })),
+          );
         discardClaimedPaths = normalized.claimedPaths;
         discardedDraft = {
           account:
@@ -1955,25 +1321,61 @@ const make = Effect.gen(function* () {
       }
       const edited = diffDraftFields(baseline, discardedDraft);
       const nextRev = draftsEqual(item.draft, discardedDraft) ? currentRev : currentRev + 1;
-      yield* record(
-        "discarded",
-        discardedDraft,
-        {
-          messageId: MessageId.make(`message:email-request:${item.id}`),
-          ...outcomeNotice({
-            status: "discarded",
-            turnItemId: item.id,
-            draft: discardedDraft,
-            edited,
-          }),
-        },
-        edited,
-        nextRev,
-      ).pipe(Effect.tapError(() => cleanupStagedFiles(discardClaimedPaths)));
-      yield* reclaimRemovedDraftAttachments(
-        cardOwnedAttachments(item),
-        discardedDraft.attachments ?? [],
-      );
+      const discardError = yield* threadManagement
+        .dispatch({
+          type: "email_request.record",
+          commandId: CommandId.make(`email-request:${item.id}:discarded`),
+          threadId: input.threadId,
+          runId,
+          nodeId,
+          turnItemId: item.id,
+          accounts: item.accounts,
+          draft: discardedDraft,
+          initialDraft: item.initialDraft ?? item.draft,
+          draftRevision: nextRev,
+          agentSeenRevision: seenRev,
+          lastEditedBy: draftsEqual(item.draft, discardedDraft)
+            ? (item.lastEditedBy ?? "agent")
+            : "user",
+          emailStatus: "discarded",
+          expectedEmailStatus: "pending",
+          expectedDraftRevision: currentRev,
+          edited,
+          wake: {
+            messageId: MessageId.make(`message:email-request:${item.id}`),
+            ...outcomeNotice({
+              status: "discarded",
+              turnItemId: item.id,
+              draft: discardedDraft,
+              edited,
+            }),
+          },
+        })
+        .pipe(
+          Effect.as(null as unknown),
+          Effect.catch((cause) => Effect.succeed(cause)),
+        );
+      if (discardError !== null) {
+        yield* attachmentOps.cleanupStagedFiles(discardClaimedPaths);
+        const mismatch = parseOrchestratorGuardMismatch(discardError);
+        if (mismatch?.kind === "status") {
+          return yield* new EmailRequestError({ reason: "already_answered" });
+        }
+        if (mismatch?.kind === "revision") {
+          const latest = yield* loadCard(input.threadId, item.id).pipe(
+            Effect.orElseSucceed(() => undefined),
+          );
+          return yield* new EmailRequestError({
+            reason: "draft_conflict",
+            detail: `Draft has newer edits (expected revision ${input.baseRevision}, server is at revision ${latest?.draftRevision ?? mismatch.actual}). Review the latest draft before continuing.`,
+            ...(latest !== undefined
+              ? { currentDraft: latest.draft, currentRevision: latest.draftRevision ?? 1 }
+              : {}),
+          });
+        }
+        return yield* new EmailRequestError({ reason: "record_failed", cause: discardError });
+      }
+      yield* reclaimCardTrackedBlobsOnClose(item, discardedDraft.attachments ?? []);
       clearSessionSeenForCard(item.id);
       return;
     }
@@ -1985,11 +1387,12 @@ const make = Effect.gen(function* () {
     if (findAercAccount(item.accounts, incoming.account) === undefined) {
       return yield* new EmailRequestError({ reason: "unknown_account" });
     }
-    const { attachments: normalizedAttachments, claimedPaths } = yield* normalizeClientAttachments(
-      input.threadId,
-      cardOwnedAttachments(item),
-      incoming.attachments ?? [],
-    );
+    const { attachments: normalizedAttachments, claimedPaths } =
+      yield* attachmentOps.normalizeClientAttachments(
+        input.threadId,
+        allCardOwnedAttachments(item),
+        incoming.attachments ?? [],
+      );
     const sent: OrchestrationV2EmailDraft = {
       account: incoming.account,
       to: incoming.to,
@@ -2005,28 +1408,31 @@ const make = Effect.gen(function* () {
       ...(normalizedAttachments.length > 0 ? { attachments: normalizedAttachments } : {}),
     };
     const workspaceCwd = yield* resolveWorkspaceCwd(loaded.thread);
-    const resolvedAttachments = yield* resolveAttachmentsForSend(
-      sent.attachments ?? [],
-      workspaceCwd,
-    ).pipe(Effect.tapError(() => cleanupStagedFiles(claimedPaths)));
+    const resolvedAttachments = yield* attachmentOps
+      .resolveAttachmentsForSend(sent.attachments ?? [], workspaceCwd)
+      .pipe(Effect.tapError(() => attachmentOps.cleanupStagedFiles(claimedPaths)));
     yield* mailer
       .send(sent, resolvedAttachments)
-      .pipe(Effect.tapError(() => cleanupStagedFiles(claimedPaths)));
+      .pipe(Effect.tapError(() => attachmentOps.cleanupStagedFiles(claimedPaths)));
     const from = findAercAccount(item.accounts, sent.account)?.from ?? sent.account;
     const edited = diffDraftFields(baseline, sent);
     const nextRev = draftsEqual(item.draft, sent) ? currentRev : currentRev + 1;
-    // The mail has left, so the card must say so; a retry here never sends twice.
-    yield* record(
-      "sent",
-      sent,
-      {
-        messageId: MessageId.make(`message:email-request:${item.id}`),
-        ...outcomeNotice({ status: "sent", turnItemId: item.id, from, draft: sent, edited }),
-      },
+    const outcome: PendingSentFinalization = {
+      threadId: input.threadId,
+      runId,
+      nodeId,
+      accounts: item.accounts,
+      initialDraft: item.initialDraft ?? item.draft,
+      draft: sent,
+      from,
       edited,
       nextRev,
-    ).pipe(Effect.retry({ schedule: Schedule.exponential("200 millis"), times: 4 }));
-    yield* reclaimRemovedDraftAttachments(cardOwnedAttachments(item), sent.attachments ?? []);
+      seenRev,
+      lastEditedBy: draftsEqual(item.draft, sent) ? (item.lastEditedBy ?? "agent") : "user",
+    };
+    sentCardOutcomes.set(item.id, outcome);
+    yield* finalizeSentRecord(item.id, outcome);
+    yield* reclaimCardTrackedBlobsOnClose(item, sent.attachments ?? []);
     clearSessionSeenForCard(item.id);
   });
 

@@ -11,6 +11,7 @@ import type {
   OrchestrationV2TurnItem,
   ThreadId,
 } from "@t3tools/contracts";
+import { parseEmailAddressList } from "@t3tools/shared/emailText";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
@@ -24,10 +25,10 @@ export const EMAIL_REQUEST_NO_PERMISSION_NOTE = msg(
 export const EMAIL_REQUEST_PRIVACY_NOTE = msg(
   "Sends from your own mail account, only when you press Send.",
 );
-const MAX_EMAIL_ATTACHMENTS = 20;
+export const MAX_EMAIL_ATTACHMENTS = 20;
 export const MAX_EMAIL_ATTACHMENT_BYTES = 25 * 1024 * 1024;
-const DRAFT_SYNC_DEBOUNCE_MS = 400;
-const CHAT_SEND_FLUSH_TIMEOUT_MS = 2_500;
+const DRAFT_SYNC_DEBOUNCE_MS = 250;
+const CHAT_SEND_FLUSH_TIMEOUT_MS = 1_200;
 
 /** The editable fields, with address lists as the text the user types. */
 export interface EmailComposerFields {
@@ -44,27 +45,11 @@ export interface EmailComposerFields {
 }
 
 /**
- * Splits a typed address list on commas, semicolons and new lines, keeping
- * commas inside a quoted name such as `"Lovelace, Ada" <ada@example.com>`.
+ * Splits a typed RFC 5322 address list on commas, semicolons and new lines, preserving
+ * quoted display names (with `\` escapes), comments, and `<...>` route-addrs.
  */
 export function parseAddressList(text: string): ReadonlyArray<string> {
-  const addresses: Array<string> = [];
-  let current = "";
-  let quoted = false;
-  let angled = false;
-  for (const character of text) {
-    if (character === '"') quoted = !quoted;
-    else if (character === "<") angled = true;
-    else if (character === ">") angled = false;
-    if (!quoted && !angled && (character === "," || character === ";" || character === "\n")) {
-      addresses.push(current);
-      current = "";
-      continue;
-    }
-    current += character;
-  }
-  addresses.push(current);
-  return addresses.map((address) => address.trim()).filter((address) => address !== "");
+  return parseEmailAddressList(text);
 }
 
 const formatAddressList = (addresses: ReadonlyArray<string>) => addresses.join(", ");
@@ -285,6 +270,7 @@ export interface EmailDraftSnapshot {
   readonly baseRevision: number;
   readonly seenServerRevision: number;
   readonly dirty: boolean;
+  readonly answering: boolean;
   readonly agentConflictRevision: number | null;
   readonly agentConflictByAgent: boolean;
   readonly syncError: string | null;
@@ -356,6 +342,7 @@ function buildFallbackSnapshot(
     baseRevision: rev,
     seenServerRevision: rev,
     dirty: false,
+    answering: false,
     agentConflictRevision: null,
     agentConflictByAgent: false,
     syncError: null,
@@ -387,6 +374,7 @@ function createSession(
       baseRevision: rev,
       seenServerRevision: rev,
       dirty: false,
+      answering: false,
       agentConflictRevision: null,
       agentConflictByAgent: false,
       syncError: null,
@@ -422,6 +410,47 @@ function clearSession(session: DraftSession): void {
   notifyKey(session.key);
 }
 
+/**
+ * Atomically adopts an authoritative server `(revision, draft)` pair into a session,
+ * invalidating any stale in-flight autosave or reply lookup so older completions cannot
+ * overwrite the adopted draft.
+ */
+function adoptServerSnapshot(
+  session: DraftSession,
+  rev: number,
+  draft: OrchestrationV2EmailDraft,
+  options?: { readonly forceExternalBody?: boolean },
+): void {
+  if (session.syncTimer !== null) {
+    clearTimeout(session.syncTimer);
+    session.syncTimer = null;
+  }
+  if (rev >= session.serverRevision) {
+    session.serverRevision = rev;
+    session.serverDraft = draft;
+  }
+  session.syncEpoch += 1;
+  session.resyncRequested = false;
+  session.replyOpSeq += 1;
+  session.activeReplyOpId = null;
+  session.replyBaseline = null;
+  const nextFields = emailComposerFields(session.serverDraft);
+  const bodyChanged =
+    options?.forceExternalBody === true || nextFields.body !== session.snapshot.fields.body;
+  session.snapshot = {
+    ...session.snapshot,
+    fields: nextFields,
+    baseRevision: session.serverRevision,
+    seenServerRevision: session.serverRevision,
+    dirty: false,
+    agentConflictRevision: null,
+    agentConflictByAgent: false,
+    syncError: null,
+    pendingReplyResolutions: 0,
+    externalBodyVersion: session.snapshot.externalBodyVersion + (bodyChanged ? 1 : 0),
+  };
+}
+
 function reconcileSessionWithItem(
   session: DraftSession,
   item: Pick<EmailRequestItem, "draft" | "draftRevision" | "lastEditedBy">,
@@ -440,20 +469,7 @@ function reconcileSessionWithItem(
   session.serverDraft = item.draft;
 
   if (!session.snapshot.dirty && session.syncLoop === null) {
-    const nextFields = emailComposerFields(item.draft);
-    const bodyChanged = nextFields.body !== session.snapshot.fields.body;
-    session.syncEpoch += 1;
-    session.snapshot = {
-      ...session.snapshot,
-      fields: nextFields,
-      baseRevision: incomingRev,
-      seenServerRevision: incomingRev,
-      dirty: false,
-      agentConflictRevision: null,
-      agentConflictByAgent: false,
-      syncError: null,
-      externalBodyVersion: session.snapshot.externalBodyVersion + (bodyChanged ? 1 : 0),
-    };
+    adoptServerSnapshot(session, incomingRev, item.draft);
     return true;
   }
 
@@ -587,9 +603,17 @@ function runSerializedSync(session: DraftSession): Promise<boolean> {
           ? { ...session.snapshot.fields, attachments: mergedAttachments }
           : session.snapshot.fields;
 
-        // If a newer server revision (e.g. an agent edit) arrived while this save was in flight,
-        // never overwrite or hide that newer server snapshot—surface the conflict instead.
+        const userEditedDuringFlight = session.localEditVersion !== sentEditVersion;
+        // If a newer server revision arrived while this save was in flight:
+        // - If the user made NO edits after this save, the newer server revision already built on
+        //   it (clean ancestor ACK) -> adopt the newer server snapshot without a false conflict.
+        // - If the user kept typing after this save, preserve their text and surface the conflict.
         if (res.result.revision < session.serverRevision) {
+          if (!userEditedDuringFlight) {
+            adoptServerSnapshot(session, session.serverRevision, session.serverDraft);
+            notifyKey(session.key);
+            break;
+          }
           allSucceeded = false;
           session.snapshot = {
             ...session.snapshot,
@@ -606,7 +630,6 @@ function runSerializedSync(session: DraftSession): Promise<boolean> {
 
         session.serverRevision = res.result.revision;
         session.serverDraft = res.result.draft;
-        const userEditedDuringFlight = session.localEditVersion !== sentEditVersion;
         if (!userEditedDuringFlight) {
           // Keep raw typing strings intact (trailing commas, semicolons, spaces) whenever the
           // normalized wire draft already matches the server response; adopt canonical fields only
@@ -1010,7 +1033,7 @@ export const emailDraftController = {
     notifyKey(key);
   },
 
-  /** Shared Send/Discard orchestration: flushes edits, checks locks/conflicts, dispatches answer, and ingests conflicts. */
+  /** Shared Send/Discard orchestration: locks the draft across remounts, flushes edits, dispatches answer, and ingests conflicts. */
   async answerDraft(
     environmentId: EnvironmentId,
     item: Pick<EmailRequestItem, "id" | "threadId" | "draft" | "draftRevision">,
@@ -1024,38 +1047,61 @@ export const emailDraftController = {
     >,
     resolve: MFunctionType = mFallback,
   ): Promise<{ readonly ok: boolean; readonly error: string | null }> {
-    await this.flushDraft(environmentId, item.threadId, item.id);
-    const latestSnap = this.getSnapshot(environmentId, item);
-    if (
-      type === "send" &&
-      (latestSnap.pendingUploads > 0 || latestSnap.pendingReplyResolutions > 0)
-    ) {
+    const key = sessionKey(environmentId, item.threadId, item.id);
+    const session = sessions.get(key) ?? createSession(environmentId, item);
+    if (session.snapshot.answering) {
       return { ok: false, error: null };
     }
-    if (latestSnap.agentConflictRevision !== null) {
-      return {
-        ok: false,
-        error: resolve(msg("The agent updated this draft. Review their changes first.")),
-      };
+    session.snapshot = {
+      ...session.snapshot,
+      answering: true,
+    };
+    notifyKey(key);
+    try {
+      await this.flushDraft(environmentId, item.threadId, item.id);
+      const latestSnap = this.getSnapshot(environmentId, item);
+      if (
+        type === "send" &&
+        (latestSnap.pendingUploads > 0 || latestSnap.pendingReplyResolutions > 0)
+      ) {
+        return { ok: false, error: null };
+      }
+      if (latestSnap.agentConflictRevision !== null) {
+        return {
+          ok: false,
+          error: latestSnap.agentConflictByAgent
+            ? resolve(msg("The agent updated this draft. Review their changes first."))
+            : resolve(msg("This draft was updated elsewhere. Review the changes first.")),
+        };
+      }
+      const input = emailRequestAnswerInput(item, {
+        type,
+        fields: latestSnap.fields,
+        baseRevision: latestSnap.baseRevision,
+      });
+      if (input === null) {
+        return { ok: false, error: null };
+      }
+      const result = await executeAnswer(input);
+      if (result.ok) {
+        this.clear(environmentId, item.threadId, item.id);
+        return { ok: true, error: null };
+      }
+      if (result.interrupted) {
+        return { ok: false, error: null };
+      }
+      const failureMessage = this.ingestAnswerFailure(environmentId, item, result.failure, resolve);
+      return { ok: false, error: failureMessage };
+    } finally {
+      const current = sessions.get(key);
+      if (current === session && current.snapshot.answering) {
+        current.snapshot = {
+          ...current.snapshot,
+          answering: false,
+        };
+        notifyKey(key);
+      }
     }
-    const input = emailRequestAnswerInput(item, {
-      type,
-      fields: latestSnap.fields,
-      baseRevision: latestSnap.baseRevision,
-    });
-    if (input === null) {
-      return { ok: false, error: null };
-    }
-    const result = await executeAnswer(input);
-    if (result.ok) {
-      this.clear(environmentId, item.threadId, item.id);
-      return { ok: true, error: null };
-    }
-    if (result.interrupted) {
-      return { ok: false, error: null };
-    }
-    const failureMessage = this.ingestAnswerFailure(environmentId, item, result.failure, resolve);
-    return { ok: false, error: failureMessage };
   },
 
   /**
@@ -1136,30 +1182,7 @@ export const emailDraftController = {
   ): EmailDraftSnapshot {
     const key = sessionKey(environmentId, item.threadId, item.id);
     const session = sessions.get(key) ?? createSession(environmentId, item);
-    if (session.syncTimer !== null) {
-      clearTimeout(session.syncTimer);
-      session.syncTimer = null;
-    }
-    // Only advance the authoritative server pair if the item is at least as new as our server snapshot.
-    const itemRev = item.draftRevision ?? 1;
-    if (itemRev >= session.serverRevision) {
-      session.serverRevision = itemRev;
-      session.serverDraft = item.draft;
-    }
-    session.syncEpoch += 1;
-    session.resyncRequested = false;
-    const nextFields = emailComposerFields(session.serverDraft);
-    session.snapshot = {
-      ...session.snapshot,
-      fields: nextFields,
-      baseRevision: session.serverRevision,
-      seenServerRevision: session.serverRevision,
-      dirty: false,
-      agentConflictRevision: null,
-      agentConflictByAgent: false,
-      syncError: null,
-      externalBodyVersion: session.snapshot.externalBodyVersion + 1,
-    };
+    adoptServerSnapshot(session, item.draftRevision ?? 1, item.draft, { forceExternalBody: true });
     notifyKey(key);
     return session.snapshot;
   },
@@ -1211,35 +1234,77 @@ export const emailDraftController = {
   },
 };
 
+export interface EmailDraftFlushStatus {
+  readonly ok: boolean;
+  /** Identifies which drafts and edit versions failed or timed out so retry confirmation stays scoped. */
+  readonly failureKey: string;
+}
+
 /**
- * Flushes all unsaved local email draft edits in this thread (including collapsed or off-page drafts)
- * before the agent's next turn runs, bounded by `timeoutMs` so a stalled save RPC never hangs chat.
- * Returns `true` when every draft saved cleanly within the budget.
+ * Flushes all unsaved, non-conflicted local email draft edits in this thread before the agent's
+ * next turn runs, bounded by `timeoutMs` so a stalled save RPC never hangs chat. Already-conflicted
+ * drafts (whose banner is already visible) are skipped so they do not block unrelated chat messages.
+ */
+export async function flushPendingEmailDraftEditsWithStatus(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  options?: { readonly timeoutMs?: number },
+): Promise<EmailDraftFlushStatus> {
+  const prefix = threadPrefix(environmentId, threadId);
+  const targets: Array<{
+    readonly session: DraftSession;
+    readonly promise: Promise<{ readonly id: string; readonly ok: boolean }>;
+  }> = [];
+  for (const [key, session] of sessions) {
+    if (!key.startsWith(prefix)) continue;
+    const hasUnsavedNonConflictedEdits =
+      (session.snapshot.dirty && session.snapshot.agentConflictRevision === null) ||
+      session.syncLoop !== null;
+    if (!hasUnsavedNonConflictedEdits) continue;
+    targets.push({
+      session,
+      promise: runSerializedSync(session)
+        .then((ok) => ({ id: session.turnItemId, ok }))
+        .catch(() => ({ id: session.turnItemId, ok: false })),
+    });
+  }
+  if (targets.length === 0) return { ok: true, failureKey: "" };
+  const timeoutMs = options?.timeoutMs ?? CHAT_SEND_FLUSH_TIMEOUT_MS;
+  const allSaved = Promise.all(targets.map((entry) => entry.promise)).then((results) => {
+    const failed = targets
+      .filter((entry, index) => !results[index]?.ok)
+      .map((entry) => `${entry.session.turnItemId}:${entry.session.localEditVersion}`)
+      .sort();
+    return { ok: failed.length === 0, failureKey: failed.join("|") };
+  });
+  if (timeoutMs <= 0) return allSaved;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timedOut = new Promise<EmailDraftFlushStatus>((resolve) => {
+    // @effect-diagnostics-next-line globalTimers:off -- bounded chat-send wait outside Effect
+    timer = setTimeout(() => {
+      const stillPending = targets
+        .filter((entry) => entry.session.snapshot.dirty || entry.session.syncLoop !== null)
+        .map((entry) => `${entry.session.turnItemId}:${entry.session.localEditVersion}`)
+        .sort();
+      resolve({ ok: false, failureKey: stillPending.join("|") || "timeout" });
+    }, timeoutMs);
+  });
+  return Promise.race([allSaved, timedOut]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
+/**
+ * Flushes all unsaved non-conflicted local email draft edits in this thread before the agent's next
+ * turn runs, returning `true` when every eligible draft saved cleanly within the budget.
  */
 export async function flushPendingEmailDraftEdits(
   environmentId: EnvironmentId,
   threadId: ThreadId,
   options?: { readonly timeoutMs?: number },
 ): Promise<boolean> {
-  const prefix = threadPrefix(environmentId, threadId);
-  const pending: Array<Promise<boolean>> = [];
-  for (const [key, session] of sessions) {
-    if (key.startsWith(prefix)) {
-      pending.push(runSerializedSync(session).catch(() => false));
-    }
-  }
-  if (pending.length === 0) return true;
-  const timeoutMs = options?.timeoutMs ?? CHAT_SEND_FLUSH_TIMEOUT_MS;
-  const allSaved = Promise.all(pending).then((results) => results.every(Boolean));
-  if (timeoutMs <= 0) return allSaved;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const timedOut = new Promise<boolean>((resolve) => {
-    // @effect-diagnostics-next-line globalTimers:off -- bounded chat-send wait outside Effect
-    timer = setTimeout(() => resolve(false), timeoutMs);
-  });
-  return Promise.race([allSaved, timedOut]).finally(() => {
-    if (timer !== null) clearTimeout(timer);
-  });
+  const status = await flushPendingEmailDraftEditsWithStatus(environmentId, threadId, options);
+  return status.ok;
 }
 
 /**

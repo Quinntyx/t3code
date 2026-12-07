@@ -8,6 +8,8 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { deriveEmailDraftPanelMaxHeight } from "./pendingUserInputLayout";
+
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
 const mockState = vi.hoisted(() => ({
@@ -372,6 +374,77 @@ describe("PendingEmailDraftPanel (mobile)", () => {
         );
       });
       expect(container.querySelector('input[aria-label="Cc"]')).toBe(ccInput);
+
+      // Paging to a second draft while stacked and expanded must keep the second draft expanded.
+      const draft2 = makeEmailItem("email-2", "Second draft", "Second body", 2);
+      await act(async () => {
+        root.render(
+          <PendingEmailDraftPanel
+            environmentId={envId}
+            pendingEmailRequests={[draftWithCc, draft2]}
+            stackedWithBlockingPanel
+            onInputFocusChange={(focused) => focusChanges.push(focused)}
+          />,
+        );
+      });
+      const nextBtn = container.querySelector(
+        'button[aria-label="Next email draft"]',
+      ) as HTMLButtonElement | null;
+      expect(nextBtn).not.toBeNull();
+      await act(async () => {
+        nextBtn?.click();
+      });
+      expect(
+        container.querySelector('[data-testid="email-draft-pagination-count"]')?.textContent,
+      ).toBe("2/2");
+
+      // Opening Reply-to modal while unfocused and then receiving a blocking panel keeps the modal mounted.
+      await act(async () => {
+        root.render(
+          <PendingEmailDraftPanel
+            environmentId={envId}
+            pendingEmailRequests={[draft2]}
+            stackedWithBlockingPanel={false}
+          />,
+        );
+      });
+      const replyBtn = Array.from(container.querySelectorAll("button")).find(
+        (btn) => btn.textContent?.trim() === "Reply to…",
+      );
+      expect(replyBtn).toBeDefined();
+      await act(async () => {
+        replyBtn?.click();
+      });
+      await act(async () => {
+        root.render(
+          <PendingEmailDraftPanel
+            environmentId={envId}
+            pendingEmailRequests={[draft2]}
+            stackedWithBlockingPanel
+          />,
+        );
+      });
+      expect(container.querySelector('input[aria-label="Search inbox"]')).not.toBeNull();
+
+      // Viewport height helper stays below header on short portrait screens and non-zero in landscape.
+      expect(
+        deriveEmailDraftPanelMaxHeight({
+          windowHeight: 500,
+          keyboardHeight: 300,
+          navigationHeaderHeight: 80,
+          composerOverlapHeight: 0,
+          outerPadding: 0,
+        }),
+      ).toBe(108);
+      expect(
+        deriveEmailDraftPanelMaxHeight({
+          windowHeight: 360,
+          keyboardHeight: 250,
+          navigationHeaderHeight: 0,
+          composerOverlapHeight: 120,
+          outerPadding: 12,
+        }),
+      ).toBe(86);
     } finally {
       await act(async () => {
         root.unmount();

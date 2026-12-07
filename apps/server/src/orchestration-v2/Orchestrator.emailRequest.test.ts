@@ -308,5 +308,55 @@ it.effect(
         assert.equal(afterStale.draftRevision, 2);
         assert.equal(afterStale.draft.body, "User edited body");
       }
+
+      // Guarded record with stale expectedDraftRevision fails instead of succeeding as a no-op.
+      const revMismatch = yield* orchestrator
+        .dispatch({
+          type: "email_request.record",
+          commandId: CommandId.make("record-email-rev-mismatch"),
+          threadId,
+          runId: run.id,
+          nodeId: run.rootNodeId!,
+          turnItemId,
+          accounts,
+          draft: { ...draft, body: "Conflicting body" },
+          draftRevision: 3,
+          agentSeenRevision: 2,
+          lastEditedBy: "user",
+          emailStatus: "pending",
+          expectedEmailStatus: "pending",
+          expectedDraftRevision: 1,
+        })
+        .pipe(Effect.flip);
+      assert.equal(revMismatch._tag, "OrchestratorDispatchError");
+      assert.include(String(revMismatch.cause), "email_request_revision_mismatch:2");
+
+      // After thread settle cancels the pending draft, a guarded pending/discard update fails.
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("settle-for-guard"),
+        threadId,
+        settled: true,
+      });
+      const statusMismatch = yield* orchestrator
+        .dispatch({
+          type: "email_request.record",
+          commandId: CommandId.make("record-email-after-cancel"),
+          threadId,
+          runId: run.id,
+          nodeId: run.rootNodeId!,
+          turnItemId,
+          accounts,
+          draft: userEdited,
+          draftRevision: 3,
+          agentSeenRevision: 2,
+          lastEditedBy: "user",
+          emailStatus: "discarded",
+          expectedEmailStatus: "pending",
+          expectedDraftRevision: 2,
+        })
+        .pipe(Effect.flip);
+      assert.equal(statusMismatch._tag, "OrchestratorDispatchError");
+      assert.include(String(statusMismatch.cause), "email_request_status_mismatch:cancelled");
     }).pipe(Effect.provide(layerTest)),
 );

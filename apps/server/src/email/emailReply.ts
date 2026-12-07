@@ -3,35 +3,40 @@ import type {
   OrchestrationV2EmailAccount,
   OrchestrationV2EmailReplyContext,
 } from "@t3tools/contracts";
+import { parseEmailAddressList } from "@t3tools/shared/emailText";
 
 import { findAercAccount } from "./aercAccounts.ts";
 
+/** Extracts the normalized addr-spec from an RFC 5322 mailbox string, ignoring angle brackets inside quotes. */
 export const extractEmailAddress = (raw: string): string => {
-  const angle = /<([^<>\s]+@[^<>\s]+)>/.exec(raw)?.[1];
-  return (angle ?? raw).trim().toLowerCase();
-};
-
-const parseHeaderAddressList = (headerValue: string | undefined): Array<string> => {
-  if (!headerValue) return [];
-  const result: Array<string> = [];
-  let current = "";
-  let quoted = false;
-  let angled = false;
-  for (const ch of headerValue) {
-    if (ch === '"') quoted = !quoted;
-    else if (ch === "<") angled = true;
-    else if (ch === ">") angled = false;
-    if (!quoted && !angled && (ch === "," || ch === ";")) {
-      const trimmed = current.trim();
-      if (trimmed) result.push(trimmed);
-      current = "";
+  let inQuotes = false;
+  let lastAngle: string | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (inQuotes) {
+      if (ch === "\\" && i + 1 < raw.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inQuotes = false;
       continue;
     }
-    current += ch;
+    if (ch === '"') {
+      inQuotes = true;
+      continue;
+    }
+    if (ch === "<") {
+      const close = raw.indexOf(">", i + 1);
+      if (close !== -1) {
+        const inside = raw.slice(i + 1, close).trim();
+        if (/^[^<>\s]+@[^<>\s]+$/.test(inside)) {
+          lastAngle = inside;
+        }
+        i = close;
+      }
+    }
   }
-  const trimmed = current.trim();
-  if (trimmed) result.push(trimmed);
-  return result;
+  return (lastAngle ?? raw).trim().toLowerCase();
 };
 
 export interface DerivedReplyFields {
@@ -71,10 +76,10 @@ export function deriveReplyFields(
         ];
   const matchedAccount = findAercAccount(accounts, reply.account);
   const ownEmail = matchedAccount ? extractEmailAddress(matchedAccount.from) : null;
-  const replyToAddresses = parseHeaderAddressList(header("reply-to"));
-  const fromAddresses = parseHeaderAddressList(header("from"));
-  const toAddresses = parseHeaderAddressList(header("to"));
-  const ccAddresses = parseHeaderAddressList(header("cc"));
+  const replyToAddresses = parseEmailAddressList(header("reply-to"));
+  const fromAddresses = parseEmailAddressList(header("from"));
+  const toAddresses = parseEmailAddressList(header("to"));
+  const ccAddresses = parseEmailAddressList(header("cc"));
   const isFromSelf =
     ownEmail !== null &&
     fromAddresses.length > 0 &&

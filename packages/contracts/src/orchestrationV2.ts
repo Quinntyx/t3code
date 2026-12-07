@@ -4336,6 +4336,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
     agentSeenRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
     lastEditedBy: Schema.optional(OrchestrationV2EmailDraftEditor),
     emailStatus: OrchestrationV2EmailRequestStatus,
+    expectedEmailStatus: Schema.optional(OrchestrationV2EmailRequestStatus),
+    expectedDraftRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
     edited: Schema.optional(Schema.Array(OrchestrationV2EmailEditedField)),
     /** Tells the agent how the card ended, in the same commit that closes it. */
     wake: Schema.optional(

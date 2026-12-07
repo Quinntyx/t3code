@@ -1,5 +1,5 @@
 import { msg } from "gt-react";
-import { flushPendingEmailDraftEdits } from "@t3tools/client-runtime/email-request";
+import { flushPendingEmailDraftEditsWithStatus } from "@t3tools/client-runtime/email-request";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
@@ -417,6 +417,7 @@ export function useComposerSend(input: ComposerSendInput) {
   const unsyncedEmailSendConfirmRef = useRef<{
     readonly threadKey: string;
     readonly prompt: string;
+    readonly failureKey: string;
   } | null>(null);
   // A send awaits uploads before it declines, so it reads the approvals pending by then.
   const pendingApprovalsRef = useRef(pendingApprovals);
@@ -572,19 +573,22 @@ export function useComposerSend(input: ComposerSendInput) {
     // On failure, stop the first send so the agent never starts on a stale draft silently; pressing Send
     // a second time with the same prompt explicitly confirms proceeding anyway.
     sendInFlightRef.current = true;
-    const emailSynced = await flushPendingEmailDraftEdits(environmentId, activeThread.id).finally(
-      () => {
-        sendInFlightRef.current = false;
-      },
-    );
-    if (!emailSynced) {
+    const emailFlush = await flushPendingEmailDraftEditsWithStatus(
+      environmentId,
+      activeThread.id,
+    ).finally(() => {
+      sendInFlightRef.current = false;
+    });
+    if (!emailFlush.ok) {
       const confirmed =
         unsyncedEmailSendConfirmRef.current?.threadKey === routeThreadKey &&
-        unsyncedEmailSendConfirmRef.current.prompt === promptAtSend;
+        unsyncedEmailSendConfirmRef.current.prompt === promptAtSend &&
+        unsyncedEmailSendConfirmRef.current.failureKey === emailFlush.failureKey;
       if (!confirmed) {
         unsyncedEmailSendConfirmRef.current = {
           threadKey: routeThreadKey,
           prompt: promptAtSend,
+          failureKey: emailFlush.failureKey,
         };
         toastManager.add(
           stackedThreadToast({

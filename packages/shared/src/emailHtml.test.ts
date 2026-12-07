@@ -123,4 +123,31 @@ describe("renderEmailMarkdownToHtml", () => {
     expect(html).toContain("Literal &amp;copy; and &amp;#169;");
     expect(html).not.toContain("©");
   });
+
+  it("handles horizontal rules after paragraphs, trailing ATX #, escaped entities, indented code blocks, and parens in links", () => {
+    const html = renderEmailMarkdownToHtml(
+      [
+        "one",
+        "---",
+        "## Issue #",
+        "Escaped \\&copy; stays literal",
+        "See [Wiki](https://en.wikipedia.org/wiki/Foo_(bar)_baz.html)",
+        "",
+        '    const p = "/a_b/c.ts"; // &copy;',
+      ].join("\n"),
+    );
+
+    expect(html).toMatch(/<p[^>]*>one<\/p>\s*<hr/);
+    expect(html).not.toContain(
+      '<h2 style="margin:16px 0 8px 0;font-size:18px;font-weight:600;line-height:1.3;">one</h2>',
+    );
+    expect(html).toContain(">Issue #</h2>");
+    expect(html).toContain("Escaped &amp;copy; stays literal");
+    expect(html).not.toContain("©");
+    expect(html).not.toContain("\\&copy;");
+    expect(html).toContain('href="https://en.wikipedia.org/wiki/Foo_(bar)_baz.html"');
+    expect(html).not.toContain("%5C_");
+    expect(html).toContain('const p = "/a_b/c.ts"; // &amp;copy;');
+    expect(html).not.toContain("/a\\_b/c.ts");
+  });
 });

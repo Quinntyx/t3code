@@ -427,6 +427,7 @@ export function EmailDraftComposer(props: {
   );
   const {
     fields,
+    answering,
     agentConflictRevision,
     agentConflictByAgent,
     externalBodyVersion,
@@ -451,14 +452,13 @@ export function EmailDraftComposer(props: {
   }
   const [uploading, setUploading] = useState<ReadonlyArray<UploadingAttachment>>([]);
   const [dragActive, setDragActive] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const showCc = showCcManual;
   const showBcc = showBccManual;
   const visibleError = error ?? snapshot.syncError;
+  const submitting = answering;
 
-  const inFlight = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const bodyEditorRef = useRef<ComposerPromptEditorHandle>(null);
 
@@ -476,7 +476,7 @@ export function EmailDraftComposer(props: {
     emailRequestAnswerInput(item, { type: "send", fields }) !== null;
 
   const syncNow = () => {
-    if (!canAnswer || inFlight.current) return Promise.resolve(true);
+    if (!canAnswer || snapshot.answering) return Promise.resolve(true);
     return emailDraftController.flushDraft(props.environmentId, item.threadId, item.id);
   };
 
@@ -647,9 +647,10 @@ export function EmailDraftComposer(props: {
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     const dropped = Array.from(event.dataTransfer.files ?? []);
     setDragActive(false);
-    if (dropped.length === 0 || hasConflict) return;
-    // Prevent default so workspaceFileDropHandlers clears its drag overlay without attaching to chat.
+    if (dropped.length === 0) return;
+    // Always prevent default so workspaceFileDropHandlers clears its drag overlay without attaching to chat.
     event.preventDefault();
+    if (hasConflict || locked) return;
     void uploadFiles(dropped);
   };
 
@@ -708,14 +709,18 @@ export function EmailDraftComposer(props: {
   const send = async (type: "send" | "discard") => {
     const preSnap = emailDraftController.getSnapshot(props.environmentId, item);
     if (
-      inFlight.current ||
+      preSnap.answering ||
       (type === "send" &&
         (hasUploading || preSnap.pendingUploads > 0 || preSnap.pendingReplyResolutions > 0))
     ) {
       return;
     }
     if (preSnap.agentConflictRevision !== null) {
-      setError(gt("Review the agent's update before sending or discarding."));
+      setError(
+        preSnap.agentConflictByAgent
+          ? gt("The agent updated this draft. Review their changes first.")
+          : gt("This draft was updated elsewhere. Review the changes first."),
+      );
       return;
     }
     if (
@@ -724,36 +729,28 @@ export function EmailDraftComposer(props: {
     ) {
       return;
     }
-    inFlight.current = true;
-    setSubmitting(true);
     setError(null);
-    const runAnswer = async () => {
-      const outcome = await emailDraftController.answerDraft(
-        props.environmentId,
-        item,
-        type,
-        async (input) => {
-          const result = await answer({ environmentId: props.environmentId, input });
-          if (result._tag === "Success") return { ok: true as const };
-          if (isAtomCommandInterrupted(result)) {
-            return { ok: false as const, interrupted: true as const };
-          }
-          return {
-            ok: false as const,
-            interrupted: false as const,
-            failure: squashAtomCommandFailure(result),
-          };
-        },
-        m,
-      );
-      if (outcome.error !== null) {
-        setError(outcome.error);
-      }
-    };
-    await runAnswer().finally(() => {
-      inFlight.current = false;
-      setSubmitting(false);
-    });
+    const outcome = await emailDraftController.answerDraft(
+      props.environmentId,
+      item,
+      type,
+      async (input) => {
+        const result = await answer({ environmentId: props.environmentId, input });
+        if (result._tag === "Success") return { ok: true as const };
+        if (isAtomCommandInterrupted(result)) {
+          return { ok: false as const, interrupted: true as const };
+        }
+        return {
+          ok: false as const,
+          interrupted: false as const,
+          failure: squashAtomCommandFailure(result),
+        };
+      },
+      m,
+    );
+    if (outcome.error !== null) {
+      setError(outcome.error);
+    }
   };
 
   const handleContainerKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {

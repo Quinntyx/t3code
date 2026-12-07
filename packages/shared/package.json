@@ -111,6 +111,10 @@
       "types": "./src/emailHtml.ts",
       "import": "./src/emailHtml.ts"
     },
+    "./emailText": {
+      "types": "./src/emailText.ts",
+      "import": "./src/emailText.ts"
+    },
     "./shell": {
       "types": "./src/shell.ts",
       "import": "./src/shell.ts"

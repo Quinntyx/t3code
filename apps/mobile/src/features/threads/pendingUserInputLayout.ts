@@ -27,10 +27,12 @@ export function derivePendingUserInputMaxHeight(input: {
   );
 }
 
+const EMAIL_DRAFT_MIN_VISIBLE_HEIGHT = 120;
+
 /**
  * Computes the available viewport height for composer-mounted email drafts (and the outer
- * `ComposerPanels` when `ThreadComposer` stays visible below it) without a 160px floor that
- * would overflow short Android viewports above the navigation header.
+ * `ComposerPanels` when `ThreadComposer` stays visible below it): never crosses the navigation
+ * header on short portrait screens and keeps a usable scroll region on landscape screens.
  */
 export function deriveEmailDraftPanelMaxHeight(input: {
   readonly windowHeight: number;
@@ -40,13 +42,16 @@ export function deriveEmailDraftPanelMaxHeight(input: {
   readonly outerPadding?: number;
 }): number {
   "worklet";
-  const availableHeight =
+  const totalAboveKeyboard = Math.max(
+    0,
     input.windowHeight -
-    Math.max(0, input.keyboardHeight) -
-    Math.max(0, input.navigationHeaderHeight) -
-    Math.max(0, input.composerOverlapHeight) -
-    PENDING_USER_INPUT_VERTICAL_GAP -
-    Math.max(0, input.outerPadding ?? 0);
+      Math.max(0, input.keyboardHeight) -
+      Math.max(0, input.navigationHeaderHeight) -
+      PENDING_USER_INPUT_VERTICAL_GAP -
+      Math.max(0, input.outerPadding ?? 0),
+  );
+  const availableHeight = totalAboveKeyboard - Math.max(0, input.composerOverlapHeight);
+  const minUsableHeight = Math.min(totalAboveKeyboard, EMAIL_DRAFT_MIN_VISIBLE_HEIGHT);
 
-  return Math.min(PENDING_USER_INPUT_MAX_HEIGHT, Math.max(0, availableHeight));
+  return Math.min(PENDING_USER_INPUT_MAX_HEIGHT, Math.max(minUsableHeight, availableHeight));
 }

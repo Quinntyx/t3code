@@ -6,6 +6,8 @@ import remarkParse from "remark-parse";
 import remarkRehype from "remark-rehype";
 import { unified } from "unified";
 
+import { literalUnderscoreRuns } from "./emailText.ts";
+
 type HastNode = {
   readonly type: string;
   readonly value?: string;
@@ -242,46 +244,9 @@ function serializeNode(node: HastNode, inPre: boolean): string {
   return `<${tag}${attrStr}>${inner}</${tag}>`;
 }
 
-// Matches composer-rich-text.ts literal underscore-path protection so TipTap and HTML agree.
-const PATH_TOKEN = /(?:[\p{L}\p{N}_/.:@%+=&?#-]|(?<!~)~(?!~))+/gu;
-const FILE_EXTENSION = /^\.[a-z][a-z0-9]*(?::\d+){0,2}$/i;
-const EMPHASIS_ALTERNATIVES = /^_[^/]+_(?:\/_[^/]+_)+$/;
-const WORD_CHARACTER_AFTER = /^[\p{L}\p{M}\p{N}_]/u;
-
-const BARE_URL_PREFIX = /^(?:https?:\/\/|www\.)/i;
 const HTML_ENTITY_IN_TEXT = /&(?=[a-zA-Z][a-zA-Z0-9]{1,31};|#[0-9]{1,7};|#[xX][0-9a-fA-F]{1,6};)/g;
-
-function literalUnderscoreRuns(text: string): Set<number> {
-  const literal = new Set<number>();
-  if (!text.includes("_")) return literal;
-  for (const match of text.matchAll(PATH_TOKEN)) {
-    const token = match[0];
-    // Never backslash-escape bare URLs; remark-gfm autolinks them verbatim without unescaping.
-    if (BARE_URL_PREFIX.test(token)) continue;
-    let bodyEnd = token.length;
-    while (bodyEnd > 0 && ".:?".includes(token[bodyEnd - 1]!)) bodyEnd -= 1;
-    if (EMPHASIS_ALTERNATIVES.test(token.slice(0, bodyEnd))) continue;
-    while (bodyEnd > 0 && token[bodyEnd - 1] === "_") bodyEnd -= 1;
-    const body = token.slice(0, bodyEnd);
-    const isPath = body.includes("/")
-      ? /^~?\/|[.:]/.test(body)
-      : FILE_EXTENSION.test(body.slice(body.lastIndexOf(".")));
-    if (!isPath) continue;
-    let closesInside = false;
-    let start = body.indexOf("_");
-    while (start !== -1) {
-      let end = start;
-      while (body[end] === "_") end += 1;
-      if (start > 0) {
-        literal.add(match.index + start);
-        closesInside ||= !WORD_CHARACTER_AFTER.test(body.slice(end, end + 2));
-      }
-      start = body.indexOf("_", end);
-    }
-    if (closesInside && body[0] === "_") literal.add(match.index);
-  }
-  return literal;
-}
+const HORIZONTAL_RULE_LINE = /^\s{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+const ATX_HEADING_LINE = /^\s{0,3}#{1,6}[ \t]+/;
 
 function normalizePlainTextSegment(segment: string): string {
   const literalRuns = literalUnderscoreRuns(segment);
@@ -321,6 +286,34 @@ function findMatchingBacktickClose(line: string, start: number, ticks: number): 
   return -1;
 }
 
+/** Finds the closing `)` of a Markdown link destination, respecting escapes, `<...>`, and balanced parens. */
+function findMarkdownLinkClose(line: string, start: number): number {
+  let depth = 1;
+  let inAngles = false;
+  for (let i = start; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (ch === "\\" && i + 1 < line.length) {
+      i += 1;
+      continue;
+    }
+    if (inAngles) {
+      if (ch === ">") inAngles = false;
+      continue;
+    }
+    if (ch === "<") {
+      inAngles = true;
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
 function normalizeInlineMarkdownLine(line: string): string {
   if (!line.includes("_") && !line.includes("&")) return line;
   let out = "";
@@ -334,7 +327,11 @@ function normalizeInlineMarkdownLine(line: string): string {
   while (i < line.length) {
     const ch = line[i]!;
     if (ch === "\\") {
-      i += Math.min(2, line.length - i);
+      flushPlain(i);
+      const end = Math.min(i + 2, line.length);
+      out += line.slice(i, end);
+      i = end;
+      plainStart = i;
       continue;
     }
     if (ch === "`") {
@@ -363,7 +360,7 @@ function normalizeInlineMarkdownLine(line: string): string {
       }
     }
     if (ch === "]" && line[i + 1] === "(") {
-      const close = line.indexOf(")", i + 2);
+      const close = findMarkdownLinkClose(line, i + 2);
       if (close !== -1) {
         flushPlain(i + 2);
         out += line.slice(i + 2, close + 1);
@@ -390,14 +387,38 @@ function normalizeInlineMarkdownLine(line: string): string {
   return out;
 }
 
-/** Aligns non-1 lists, non-lazy blockquotes, literal underscore paths, and entities with TipTap. */
+/**
+ * Aligns non-1 lists, non-lazy blockquotes, horizontal rules directly after paragraphs,
+ * literal trailing `#` on ATX headings, literal underscore paths, and HTML entities with TipTap.
+ */
 function normalizeEmailMarkdown(markdown: string): string {
   const lines = markdown.split("\n");
   const out: Array<string> = [];
   let fenceChar: "`" | "~" | null = null;
   let fenceLength = 0;
+  let inIndentedCodeBlock = false;
+  let prevWasBlank = true;
 
   for (const line of lines) {
+    const isBlank = line.trim().length === 0;
+    const isIndented = /^(?: {4}|\t)/.test(line);
+
+    if (fenceChar === null && inIndentedCodeBlock) {
+      if (isIndented || isBlank) {
+        out.push(line);
+        prevWasBlank = isBlank;
+        continue;
+      }
+      inIndentedCodeBlock = false;
+    }
+
+    if (fenceChar === null && isIndented && prevWasBlank) {
+      inIndentedCodeBlock = true;
+      out.push(line);
+      prevWasBlank = false;
+      continue;
+    }
+
     const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
     if (fenceMatch) {
       const seq = fenceMatch[1]!;
@@ -413,26 +434,47 @@ function normalizeEmailMarkdown(markdown: string): string {
         fenceLength = 0;
       }
       out.push(line);
+      prevWasBlank = false;
       continue;
     }
+
     if (fenceChar === null && out.length > 0) {
       const prev = out[out.length - 1]!;
       const orderedNonOne = /^\s{0,3}(?!1\.)\d+\.\s+/.test(line);
+      const isHorizontalRule = HORIZONTAL_RULE_LINE.test(line);
       const prevIsQuote = /^\s{0,3}>/.test(prev);
       const currIsQuote = /^\s{0,3}>/.test(line);
       const prevIsPlainLine =
         prev.trim().length > 0 &&
         !/^\s{0,3}(?:\d+\.|[-*+])\s+/.test(prev) &&
         !prevIsQuote &&
-        !/^\s{0,3}#{1,6}\s+/.test(prev);
+        !ATX_HEADING_LINE.test(prev) &&
+        !HORIZONTAL_RULE_LINE.test(prev);
       if (
         (orderedNonOne && prevIsPlainLine) ||
-        (prevIsQuote && !currIsQuote && line.trim().length > 0)
+        (isHorizontalRule && prevIsPlainLine) ||
+        (prevIsQuote && !currIsQuote && !isBlank)
       ) {
         out.push("");
       }
     }
-    out.push(fenceChar === null ? normalizeInlineMarkdownLine(line) : line);
+
+    if (fenceChar !== null) {
+      out.push(line);
+      prevWasBlank = false;
+      continue;
+    }
+
+    // Preserve literal trailing `#` on ATX headings (TipTap keeps them instead of stripping closing hashes).
+    const headingSafe = ATX_HEADING_LINE.test(line)
+      ? line.replace(
+          /([ \t]+)(#+)([ \t]*)$/,
+          (_, sp: string, hashes: string, trail: string) =>
+            `${sp}${hashes.replace(/#/g, "\\#")}${trail}`,
+        )
+      : line;
+    out.push(normalizeInlineMarkdownLine(headingSafe));
+    prevWasBlank = isBlank;
   }
   return out.join("\n");
 }

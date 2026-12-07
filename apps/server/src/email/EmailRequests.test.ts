@@ -14,9 +14,11 @@ import {
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
 
 import {
   createAttachmentId,
@@ -218,9 +220,29 @@ const withService = <A, E>(
               }) as never,
           ).pipe(Effect.tap(() => Effect.yieldNow)),
         dispatch: (command) =>
-          Effect.sync(() => {
+          Effect.suspend(() => {
             dispatched.push(command);
-            if (command.type !== "email_request.record") return {} as never;
+            if (command.type !== "email_request.record") return Effect.succeed({} as never);
+            if (
+              command.expectedEmailStatus !== undefined &&
+              emailStatus !== command.expectedEmailStatus
+            ) {
+              return Effect.fail({
+                _tag: "OrchestratorDispatchError",
+                cause: `email_request_status_mismatch:${emailStatus}`,
+                message: `email_request_status_mismatch:${emailStatus}`,
+              } as never);
+            }
+            if (
+              command.expectedDraftRevision !== undefined &&
+              cardRevision !== command.expectedDraftRevision
+            ) {
+              return Effect.fail({
+                _tag: "OrchestratorDispatchError",
+                cause: `email_request_revision_mismatch:${cardRevision}`,
+                message: `email_request_revision_mismatch:${cardRevision}`,
+              } as never);
+            }
             const pendingRevisionAdvances =
               emailStatus === "pending" &&
               command.emailStatus === "pending" &&
@@ -247,7 +269,7 @@ const withService = <A, E>(
               cardLastEditedBy = command.lastEditedBy ?? cardLastEditedBy;
               cardEdited = command.edited;
             }
-            return {} as never;
+            return Effect.succeed({} as never);
           }),
       }),
     );
@@ -1486,16 +1508,332 @@ it.effect(
               assert.isNotNull(claimedPath);
               assert.isTrue(yield* fs.exists(claimedPath!));
 
-              // Removing the user-added upload (not in initialDraft/lastAgentDraft) reclaims its blob immediately!
-              yield* service.updateDraft({
+              // Agent removes user's upload in rev 4; blob stays alive while pending so "Keep mine" succeeds.
+              yield* service.readDraft({
+                threadId,
+                requestNamespace: "test",
+                request: { turnItemId: created.turnItemId },
+              });
+              const rev4Agent = yield* service.editDraft({
+                threadId,
+                requestNamespace: "test",
+                request: {
+                  turnItemId: created.turnItemId,
+                  expectedRevision: rev3User.revision,
+                  removeAttachmentIds: ["att-upload"],
+                },
+              });
+              assert.isTrue(yield* fs.exists(claimedPath!));
+              // "Keep mine" restores user's upload cleanly over the agent edit.
+              const rev5KeepMine = yield* service.updateDraft({
                 threadId,
                 turnItemId: created.turnItemId,
-                baseRevision: rev3User.revision,
-                draft: { ...drafted, attachments: [] },
+                baseRevision: rev4Agent.revision,
+                draft: {
+                  ...drafted,
+                  attachments: [
+                    {
+                      id: "att-upload",
+                      filename: "doc.pdf",
+                      mimeType: "application/pdf",
+                      sizeBytes: 16,
+                      source: { kind: "uploaded", attachmentId: claimedId },
+                    },
+                  ],
+                },
+              });
+              assert.equal(rev5KeepMine.draft.attachments?.length, 1);
+
+              // Agent stages a second host file H2, then removes H2 before discard -> H2 is reclaimed on close.
+              const extraHostPath = path.join(workspaceRoot, "extra.txt");
+              yield* fs.writeFileString(extraHostPath, "extra-attachment-body");
+              yield* service.readDraft({
+                threadId,
+                requestNamespace: "test",
+                request: { turnItemId: created.turnItemId },
+              });
+              const rev6AddH2 = yield* service.editDraft({
+                threadId,
+                requestNamespace: "test",
+                request: {
+                  turnItemId: created.turnItemId,
+                  expectedRevision: rev5KeepMine.revision,
+                  addAttachments: [{ path: extraHostPath }],
+                },
+              });
+              const h2AttId = rev6AddH2.draft.attachments.find(
+                (att) => att.filename === "extra.txt",
+              )?.id;
+              assert.isDefined(h2AttId);
+              const beforeRemoveFiles = yield* fs.readDirectory(attachmentsDir);
+              const rev7RemoveH2 = yield* service.editDraft({
+                threadId,
+                requestNamespace: "test",
+                request: {
+                  turnItemId: created.turnItemId,
+                  expectedRevision: rev6AddH2.revision,
+                  removeAttachmentIds: [h2AttId!],
+                },
+              });
+              // Discard with empty attachments reclaims BOTH user upload and intermediate agent-staged H2.
+              yield* service.answer({
+                threadId,
+                turnItemId: created.turnItemId,
+                baseRevision: rev7RemoveH2.revision,
+                answer: { type: "discard", draft: { ...drafted, attachments: [] } },
               });
               assert.isFalse(yield* fs.exists(claimedPath!));
-              // Foreign thread file was never touched.
+              const afterCloseFiles = yield* fs.readDirectory(attachmentsDir);
+              // Only the foreign thread file and original pending upload remain; all card-owned blobs reclaimed.
+              assert.isBelow(afterCloseFiles.length, beforeRemoveFiles.length);
               assert.isTrue(yield* fs.exists(foreignPath!));
+            }),
+          { workspaceRoot, baseDir, attachmentsDir },
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+    ),
+);
+
+it.effect(
+  "parses RFC 5322 escaped quotes, comments, and quoted angle brackets in reply headers and falls back cleanly on unmatched inbox accounts",
+  () =>
+    Effect.gen(function* () {
+      const { deriveReplyFields } = yield* Effect.promise(() => import("./emailReply.ts"));
+      const derived = deriveReplyFields(
+        {
+          account: "unmatched-notmuch-name",
+          messageId: "msg-rfc@example.com",
+          threadId: "thread-rfc",
+          timestamp: 1_700_000_000,
+          tags: ["inbox"],
+          headers: {
+            "Message-ID": "<msg-rfc@example.com>",
+            "Reply-To":
+              '"O\\"Reilly, Tim" <tim@example.com>, Alice (Team, Lead) <alice@example.com>, "A < B" <ab@example.com>',
+            From: "sender@example.com",
+            To: "me@example.com, Team: bob@example.com, carol@example.com;",
+            Subject: "Quarterly sync",
+          },
+        },
+        accounts,
+        true,
+      );
+      assert.deepEqual(derived.suggestedTo, [
+        '"O\\"Reilly, Tim" <tim@example.com>',
+        "Alice (Team, Lead) <alice@example.com>",
+        '"A < B" <ab@example.com>',
+      ]);
+      assert.deepEqual(derived.suggestedCc, [
+        "me@example.com",
+        "bob@example.com",
+        "carol@example.com",
+      ]);
+      assert.isUndefined(derived.suggestedAccount);
+    }),
+);
+
+it.effect(
+  "prevents double-send when sent record commit fails and rejects edits/discards after cancellation",
+  () =>
+    Effect.gen(function* () {
+      const testProviderInstanceId = ProviderInstanceId.make("provider-1");
+      const testProjectId = ProjectId.make("project-1");
+      let sendCount = 0;
+      let failSentRecord = true;
+      let cancelOnNextDispatch = false;
+      let cardState: {
+        id: TurnItemId;
+        draft: OrchestrationV2EmailDraft;
+        rev: number;
+        seenRev: number;
+        status: OrchestrationV2EmailRequestStatus;
+      } | null = null;
+
+      const deps = Layer.mergeAll(
+        NodeCrypto.layer,
+        Layer.succeed(Mailer.Mailer, {
+          accounts: Effect.succeed(accounts),
+          send: () =>
+            Effect.sync(() => {
+              sendCount += 1;
+            }),
+        }),
+        Layer.succeed(ThreadManagementService.ThreadManagementService, {
+          getThreadRecords: () =>
+            Effect.sync(
+              () =>
+                ({
+                  thread: {
+                    id: threadId,
+                    projectId: testProjectId,
+                    worktreePath: null,
+                    deletedAt: null,
+                  },
+                  runs: [
+                    {
+                      id: "run-1",
+                      rootNodeId: "node-root",
+                      providerInstanceId: testProviderInstanceId,
+                      status: "running",
+                    },
+                  ],
+                  turnItems:
+                    cardState === null
+                      ? []
+                      : [
+                          {
+                            id: cardState.id,
+                            threadId,
+                            runId: "run-1",
+                            nodeId: "node-root",
+                            ordinal: 1,
+                            type: "email_request",
+                            accounts,
+                            draft: cardState.draft,
+                            initialDraft: cardState.draft,
+                            lastAgentDraft: cardState.draft,
+                            draftRevision: cardState.rev,
+                            agentSeenRevision: cardState.seenRev,
+                            lastEditedBy: "agent",
+                            emailStatus: cardState.status,
+                          },
+                        ],
+                }) as never,
+            ),
+          dispatch: (command) =>
+            Effect.suspend(() => {
+              if (command.type !== "email_request.record") return Effect.succeed({} as never);
+              if (cancelOnNextDispatch) {
+                cancelOnNextDispatch = false;
+                if (cardState !== null) cardState = { ...cardState, status: "cancelled" };
+                return Effect.fail({
+                  _tag: "OrchestratorDispatchError",
+                  cause: "email_request_status_mismatch:cancelled",
+                  message: "cancelled",
+                } as never);
+              }
+              if (command.emailStatus === "sent" && failSentRecord) {
+                return Effect.fail(new Error("transient db lock") as never);
+              }
+              cardState = {
+                id: command.turnItemId,
+                draft: command.draft,
+                rev: command.draftRevision ?? 1,
+                seenRev: command.agentSeenRevision ?? 1,
+                status: command.emailStatus,
+              };
+              return Effect.succeed({} as never);
+            }),
+        } as never),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* EmailRequests.EmailRequests;
+        const created = yield* service.draft({
+          threadId,
+          providerInstanceId: testProviderInstanceId,
+          requestNamespace: "test",
+          request: {
+            to: ["alice@example.com"],
+            subject: "Once only",
+            body: "Hello",
+            clientRequestId: "once-1",
+          },
+        });
+        assert.equal(created.status, "pending");
+
+        // Guarded update/discard fails with already_answered if thread settle cancels between load and dispatch.
+        cancelOnNextDispatch = true;
+        const cancelErr = yield* service
+          .updateDraft({
+            threadId,
+            turnItemId: created.turnItemId,
+            baseRevision: 1,
+            draft: { ...cardState!.draft, body: "Lost edit" },
+          })
+          .pipe(Effect.flip);
+        assert.equal(cancelErr.reason, "already_answered");
+
+        // Restore pending state to test double-send guard when `record("sent")` fails after `mailer.send`.
+        cardState = { ...cardState!, status: "pending" };
+        const sendFiber = yield* service
+          .answer({
+            threadId,
+            turnItemId: created.turnItemId,
+            baseRevision: 1,
+            answer: { type: "send", draft: cardState!.draft },
+          })
+          .pipe(Effect.flip, Effect.forkChild);
+        for (let i = 0; i < 6; i += 1) {
+          yield* TestClock.adjust("2 seconds");
+        }
+        const firstSendErr = yield* Fiber.join(sendFiber);
+        assert.equal(firstSendErr.reason, "record_failed");
+        assert.equal(sendCount, 1);
+
+        // Editing while sent finalization is pending is rejected.
+        const editAfterSendErr = yield* service
+          .updateDraft({
+            threadId,
+            turnItemId: created.turnItemId,
+            baseRevision: 1,
+            draft: { ...cardState!.draft, body: "Too late" },
+          })
+          .pipe(Effect.flip);
+        assert.equal(editAfterSendErr.reason, "already_answered");
+
+        // Retrying Send finalizes the record WITHOUT calling mailer.send again.
+        failSentRecord = false;
+        yield* service.answer({
+          threadId,
+          turnItemId: created.turnItemId,
+          baseRevision: 1,
+          answer: { type: "send", draft: cardState!.draft },
+        });
+        assert.equal(sendCount, 1);
+        assert.equal(cardState!.status, "sent");
+      }).pipe(Effect.provide(EmailRequests.layer.pipe(Layer.provide(deps))));
+    }),
+);
+
+it.live(
+  "serializes concurrent compose_email retries with the same clientRequestId so host attachments stage once",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-email-concurrent-" });
+        const workspaceRoot = path.join(tmpRoot, "repo");
+        const baseDir = path.join(tmpRoot, "t3");
+        const attachmentsDir = path.join(baseDir, "attachments");
+        yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+        yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+        const reportPath = path.join(workspaceRoot, "report.txt");
+        yield* fs.writeFileString(reportPath, "concurrent-retry-content");
+
+        yield* withService(
+          ({ service }) =>
+            Effect.gen(function* () {
+              const call = () =>
+                service.draft({
+                  threadId,
+                  providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                  requestNamespace: "test",
+                  request: {
+                    to: ["alice@example.com"],
+                    subject: "Concurrent",
+                    body: "Hi",
+                    attachments: [{ path: reportPath }],
+                    clientRequestId: "same-key",
+                  },
+                });
+              const [first, second] = yield* Effect.all([call(), call()], {
+                concurrency: "unbounded",
+              });
+              assert.equal(first.turnItemId, second.turnItemId);
+              const stagedFiles = yield* fs.readDirectory(attachmentsDir);
+              assert.equal(stagedFiles.length, 1);
             }),
           { workspaceRoot, baseDir, attachmentsDir },
         );

@@ -9,6 +9,7 @@ import {
   emailRequestFailureMessage,
   flushPendingEmailDraftEdits,
   interpretEmailDraftUpdateFailure,
+  MAX_EMAIL_ATTACHMENTS,
   MAX_EMAIL_ATTACHMENT_BYTES,
   validateEmailAttachmentBatch,
   type EmailComposerFields,
@@ -129,6 +130,20 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [panelHasFocus, setPanelHasFocus] = useState(false);
+  const [replyModalOpen, setReplyModalOpen] = useState(false);
+  const stackedNow = props.stackedWithBlockingPanel === true;
+  const [prevStacked, setPrevStacked] = useState(stackedNow);
+  const [autoCollapsedForBlocking, setAutoCollapsedForBlocking] = useState(stackedNow);
+  if (stackedNow !== prevStacked) {
+    setPrevStacked(stackedNow);
+    if (stackedNow) {
+      if (!panelHasFocus && !replyModalOpen) {
+        setAutoCollapsedForBlocking(true);
+      }
+    } else {
+      setAutoCollapsedForBlocking(false);
+    }
+  }
   const panelHasFocusRef = useRef(false);
   const panelThreadId = pendingEmailRequests[0]?.threadId;
 
@@ -174,10 +189,9 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
   const total = pendingEmailRequests.length;
   const subjectPreview =
     (activeSnapshot?.fields.subject ?? activeItem.draft.subject).trim() || gt("(no subject)");
-  // Never unmount a focused native TextInput mid-edit when an approval/question arrives;
-  // auto-collapse for stacked blocking panels once the user blurs or manually collapses.
-  const effectiveCollapsed =
-    collapsed || (props.stackedWithBlockingPanel === true && !panelHasFocus);
+  // Never unmount a focused native TextInput, open Reply-to modal, or actively paginated editor
+  // when an approval/question arrives; auto-collapse only when stacked while idle.
+  const effectiveCollapsed = collapsed || (stackedNow && autoCollapsedForBlocking);
 
   const goToIndex = (nextIndex: number) => {
     const wrapped = (nextIndex + total) % total;
@@ -315,6 +329,7 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
         environmentId={props.environmentId}
         item={activeItem}
         onInputFocusChange={handlePanelFocusChange}
+        onReplyModalOpenChange={setReplyModalOpen}
       />
     </Animated.View>
   );
@@ -326,11 +341,12 @@ function PendingEmailDraftEditor(props: {
   readonly environmentId: EnvironmentId;
   readonly item: EmailRequestItem;
   readonly onInputFocusChange?: (focused: boolean) => void;
+  readonly onReplyModalOpenChange?: (open: boolean) => void;
 }) {
   const gt = useGT();
   const m = useMessages();
   const insets = useSafeAreaInsets();
-  const { item, onInputFocusChange } = props;
+  const { item, onInputFocusChange, onReplyModalOpenChange } = props;
   const answer = useAtomCommand(serverEnvironment.answerEmailRequest, "answer email request");
   const searchInboxRpc = useAtomCommand(serverEnvironment.searchEmailInbox, "search email inbox");
   const resolveReplyRpc = useAtomCommand(
@@ -350,6 +366,7 @@ function PendingEmailDraftEditor(props: {
   );
   const {
     fields,
+    answering,
     agentConflictRevision,
     agentConflictByAgent,
     pendingUploads,
@@ -364,11 +381,14 @@ function PendingEmailDraftEditor(props: {
   if (!showCopiesManual && (fields.cc.trim().length > 0 || fields.bcc.trim().length > 0)) {
     setShowCopiesManual(true);
   }
-  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Reply picker modal state
-  const [replyModalOpen, setReplyModalOpen] = useState(false);
+  const [replyModalOpen, setReplyModalOpenState] = useState(false);
+  const setReplyModalOpen = (open: boolean) => {
+    setReplyModalOpenState(open);
+    onReplyModalOpenChange?.(open);
+  };
   const [replyQuery, setReplyQuery] = useState("");
   const [replyAccount, setReplyAccount] = useState<string | undefined>(fields.account);
   const [syncedDraftAccount, setSyncedDraftAccount] = useState(fields.account);
@@ -386,7 +406,7 @@ function PendingEmailDraftEditor(props: {
 
   const showCopies = showCopiesManual;
   const visibleError = error ?? snapshot.syncError;
-  const inFlight = useRef(false);
+  const submitting = answering;
 
   // Track focused field keys in a Set so duplicate Android onFocus deliveries never drift,
   // and track reported ownership so unmounting during the 60ms blur timer always releases focus.
@@ -432,6 +452,7 @@ function PendingEmailDraftEditor(props: {
       focusOwnedRef.current = false;
       onInputFocusChange?.(false);
     }
+    onReplyModalOpenChange?.(false);
   });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases Android keyboard ownership on unmount since unmounted inputs never emit onBlur
@@ -559,6 +580,7 @@ function PendingEmailDraftEditor(props: {
     if (kind === "files") {
       const picked = await pickComposerFiles({
         existingCount: existingCountBeforePick,
+        maxAttachments: MAX_EMAIL_ATTACHMENTS,
         maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
         preserveOriginalImages: true,
       });
@@ -567,6 +589,7 @@ function PendingEmailDraftEditor(props: {
     } else {
       const picked = await pickComposerMedia({
         existingCount: existingCountBeforePick,
+        maxAttachments: MAX_EMAIL_ATTACHMENTS,
         maxVideoBytes: MAX_EMAIL_ATTACHMENT_BYTES,
         maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
         preserveOriginalImages: true,
@@ -644,13 +667,17 @@ function PendingEmailDraftEditor(props: {
   const send = async (type: "send" | "discard") => {
     const preSnap = emailDraftController.getSnapshot(props.environmentId, item);
     if (
-      inFlight.current ||
+      preSnap.answering ||
       (type === "send" && (preSnap.pendingUploads > 0 || preSnap.pendingReplyResolutions > 0))
     ) {
       return;
     }
     if (preSnap.agentConflictRevision !== null) {
-      setError(gt("Review the agent's update before sending or discarding."));
+      setError(
+        preSnap.agentConflictByAgent
+          ? gt("The agent updated this draft. Review their changes first.")
+          : gt("This draft was updated elsewhere. Review the changes first."),
+      );
       return;
     }
     if (
@@ -659,36 +686,28 @@ function PendingEmailDraftEditor(props: {
     ) {
       return;
     }
-    inFlight.current = true;
-    setSubmitting(true);
     setError(null);
-    const runAnswer = async () => {
-      const outcome = await emailDraftController.answerDraft(
-        props.environmentId,
-        item,
-        type,
-        async (input) => {
-          const result = await answer({ environmentId: props.environmentId, input });
-          if (result._tag === "Success") return { ok: true as const };
-          if (isAtomCommandInterrupted(result)) {
-            return { ok: false as const, interrupted: true as const };
-          }
-          return {
-            ok: false as const,
-            interrupted: false as const,
-            failure: squashAtomCommandFailure(result),
-          };
-        },
-        m,
-      );
-      if (outcome.error !== null) {
-        setError(outcome.error);
-      }
-    };
-    await runAnswer().finally(() => {
-      inFlight.current = false;
-      setSubmitting(false);
-    });
+    const outcome = await emailDraftController.answerDraft(
+      props.environmentId,
+      item,
+      type,
+      async (input) => {
+        const result = await answer({ environmentId: props.environmentId, input });
+        if (result._tag === "Success") return { ok: true as const };
+        if (isAtomCommandInterrupted(result)) {
+          return { ok: false as const, interrupted: true as const };
+        }
+        return {
+          ok: false as const,
+          interrupted: false as const,
+          failure: squashAtomCommandFailure(result),
+        };
+      },
+      m,
+    );
+    if (outcome.error !== null) {
+      setError(outcome.error);
+    }
   };
 
   const account = item.accounts.find((candidate) => candidate.name === fields.account);

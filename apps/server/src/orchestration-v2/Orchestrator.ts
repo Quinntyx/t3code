@@ -11817,6 +11817,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const pending = command.emailStatus === "pending";
       const existingDraftRevision = existing?.draftRevision ?? 1;
       const existingAgentSeenRevision = existing?.agentSeenRevision ?? existingDraftRevision;
+      if (
+        command.expectedEmailStatus !== undefined &&
+        (existing === undefined || existing.emailStatus !== command.expectedEmailStatus)
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `email_request_status_mismatch:${existing?.emailStatus ?? "missing"}`,
+        });
+      }
+      if (
+        command.expectedDraftRevision !== undefined &&
+        (existing === undefined || existingDraftRevision !== command.expectedDraftRevision)
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `email_request_revision_mismatch:${existingDraftRevision}`,
+        });
+      }
       const candidateDraftRevision = command.draftRevision ?? existingDraftRevision;
       const candidateAgentSeenRevision = command.agentSeenRevision ?? existingAgentSeenRevision;
       const pendingRevisionAdvances =

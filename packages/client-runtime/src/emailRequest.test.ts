@@ -10,6 +10,7 @@ import {
   emailDraftsEqual,
   emailRequestAnswerInput,
   flushPendingEmailDraftEdits,
+  flushPendingEmailDraftEditsWithStatus,
   parseAddressList,
   validateEmailAttachmentBatch,
   type EmailDraftSyncTransport,
@@ -305,6 +306,13 @@ describe("emailRequest client-runtime helpers", () => {
       item1,
       { ...emailComposerFields(item1.draft), body: "User rev 2" },
       { immediateSync: true, transport },
+    );
+    // User keeps typing locally after rev 2 left, creating a real divergence against rev 3.
+    emailDraftController.edit(
+      envId,
+      item1,
+      { ...emailComposerFields(item1.draft), body: "User rev 2 + more typing" },
+      { transport },
     );
 
     // Agent rev 3 arrives via projection while rev 2 save is still in flight.
@@ -762,5 +770,122 @@ describe("emailRequest client-runtime helpers", () => {
     const flushed = await flushPendingEmailDraftEdits(envId, threadId, { timeoutMs: 25 });
     expect(flushed).toBe(false);
     unregisterStalled();
+  });
+
+  it("adopts clean ancestor ACKs without false conflict, invalidates in-flight reply lookups on snapshot adoption, tracks answering across remounts, and skips already-conflicted drafts on chat flush", async () => {
+    // 1. RFC 5322 address list parsing handles escaped quotes, comments, and quoted angle brackets.
+    expect(
+      parseAddressList(
+        '"O\\"Brien, Pat" <p@example.com>, "A < B" <ab@example.com>, Alice (Team, Lead) <a@example.com>',
+      ),
+    ).toEqual([
+      '"O\\"Brien, Pat" <p@example.com>',
+      '"A < B" <ab@example.com>',
+      "Alice (Team, Lead) <a@example.com>",
+    ]);
+
+    // 2. Clean ancestor ACK: rev 2 RPC returns AFTER rev 3 (agent edit building on rev 2) already arrived.
+    const item = makeItem("ancestor-ack", 1);
+    let resolveRev2!: (res: EmailDraftSyncResult) => void;
+    const transport: EmailDraftSyncTransport = {
+      updateDraft: () =>
+        new Promise<EmailDraftSyncResult>((resolve) => {
+          resolveRev2 = resolve;
+        }),
+    };
+    const unregister = emailDraftController.registerTransport(envId, threadId, transport);
+    emailDraftController.reconcile(envId, item);
+    emailDraftController.edit(envId, item, {
+      ...emailComposerFields(item.draft),
+      body: "User rev 2",
+    });
+    const flushPromise = emailDraftController.flushDraft(envId, threadId, item.id);
+    // Agent builds on rev 2 -> rev 3 arrives via WebSocket before rev 2 RPC ACK returns.
+    const itemRev3 = makeItem("ancestor-ack", 1, {
+      draftRevision: 3,
+      lastEditedBy: "agent",
+      draft: { ...item.draft, body: "Agent rev 3 on top of user rev 2" },
+    });
+    emailDraftController.reconcile(envId, itemRev3);
+    resolveRev2({
+      ok: true,
+      result: {
+        draft: { ...item.draft, body: "User rev 2" },
+        revision: 2,
+        lastEditedBy: "user",
+      },
+    });
+    expect(await flushPromise).toBe(true);
+    const afterAncestorAck = emailDraftController.getSnapshot(envId, itemRev3);
+    expect(afterAncestorAck.agentConflictRevision).toBeNull();
+    expect(afterAncestorAck.dirty).toBe(false);
+    expect(afterAncestorAck.baseRevision).toBe(3);
+    expect(afterAncestorAck.fields.body).toBe("Agent rev 3 on top of user rev 2");
+
+    // 3. Clean server reconciliation invalidates an in-flight reply lookup so it cannot overwrite the adopted draft.
+    const opId = emailDraftController.beginReplyResolution(envId, itemRev3);
+    const itemRev4 = makeItem("ancestor-ack", 1, {
+      draftRevision: 4,
+      lastEditedBy: "agent",
+      draft: { ...item.draft, subject: "Agent updated subject" },
+    });
+    emailDraftController.reconcile(envId, itemRev4);
+    expect(emailDraftController.getSnapshot(envId, itemRev4).pendingReplyResolutions).toBe(0);
+    expect(
+      emailDraftController.applyReplyResolution(
+        envId,
+        itemRev4,
+        opId,
+        {
+          replyTo: { account: "work", messageId: "m-1", subject: "Old", from: "x@y.com" },
+          suggestedTo: ["x@y.com"],
+          suggestedCc: [],
+          suggestedSubject: "Re: Old",
+        },
+        false,
+      ),
+    ).toBe(false);
+    expect(emailDraftController.getSnapshot(envId, itemRev4).fields.subject).toBe(
+      "Agent updated subject",
+    );
+
+    // 4. Per-draft `answering` lock lives in controller snapshot across pagination remounts.
+    let resolveAnswer!: () => void;
+    const answerPromise = emailDraftController.answerDraft(
+      envId,
+      itemRev4,
+      "send",
+      () =>
+        new Promise<{ readonly ok: true }>((resolve) => {
+          resolveAnswer = () => resolve({ ok: true });
+        }),
+    );
+    expect(emailDraftController.getSnapshot(envId, itemRev4).answering).toBe(true);
+    // Second concurrent answer is ignored while first is answering.
+    expect(
+      await emailDraftController.answerDraft(envId, itemRev4, "send", async () => ({ ok: true })),
+    ).toEqual({ ok: false, error: null });
+    resolveAnswer();
+    expect(await answerPromise).toEqual({ ok: true, error: null });
+
+    // 5. Already-conflicted off-page draft does NOT block unrelated chat sends.
+    const conflicted = makeItem("conflicted-a", 2);
+    emailDraftController.reconcile(envId, conflicted);
+    emailDraftController.edit(envId, conflicted, {
+      ...emailComposerFields(conflicted.draft),
+      body: "Local conflicted edit",
+    });
+    emailDraftController.reconcile(
+      envId,
+      makeItem("conflicted-a", 2, {
+        draftRevision: 2,
+        lastEditedBy: "agent",
+        draft: { ...conflicted.draft, body: "Agent edit" },
+      }),
+    );
+    expect(emailDraftController.getSnapshot(envId, conflicted).agentConflictRevision).toBe(2);
+    const chatFlush = await flushPendingEmailDraftEditsWithStatus(envId, threadId);
+    expect(chatFlush).toEqual({ ok: true, failureKey: "" });
+    unregister();
   });
 });

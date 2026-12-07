@@ -56,4 +56,16 @@ describe("TipTap composer to HTML email parity", () => {
     expect(html).toContain('href="https://github.com/my_org/my_repo/blob/main/my_file.ts"');
     expect(html).not.toContain("%5C_");
   });
+
+  it("keeps untouched agent drafts with paragraph+rule and trailing heading # aligned with TipTap", () => {
+    const body = ["one", "---", "## Issue #"].join("\n");
+    const tiptapNodes = buildTiptapContent(body, () => null, { inlineTokens: false });
+    const html = renderEmailMarkdownToHtml(body);
+
+    expect(tiptapNodes[0]?.type).toBe("paragraph");
+    expect(tiptapNodes[1]?.type).toBe("horizontalRule");
+    expect(tiptapNodes[2]?.type).toBe("heading");
+    expect(html).toMatch(/<p[^>]*>one<\/p>\s*<hr/);
+    expect(html).toContain(">Issue #</h2>");
+  });
 });
