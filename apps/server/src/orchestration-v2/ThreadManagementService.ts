@@ -48,8 +48,7 @@ import {
 } from "@t3tools/contracts";
 import { delegatedTaskProgress } from "@t3tools/provider-core/server/subagentProjection";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import { latestUnheldRun } from "@t3tools/shared/orchestrationV2ThreadError";
-import { stalledRun } from "@t3tools/shared/orchestrationV2ThreadError";
+import { latestUnheldRun, runRanAfter, stalledRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { createModelHiddenPredicate, readCustomModelEntries } from "@t3tools/shared/model";
@@ -1260,6 +1259,21 @@ const make = Effect.gen(function* () {
               messageRunIds: laterRuns.map((run) => run.id),
             })).messages;
       const dropped = new Set<RunId>();
+      // Work an earlier run left open is that run's, unless the selected run continues it.
+      if (input.runId !== undefined) {
+        const runsById = new Map(all.runs.map((run) => [run.id, run]));
+        const continued = new Set<RunId>();
+        for (
+          let ancestor = selectedRun.restartContinuationOfRunId;
+          ancestor !== undefined && !continued.has(ancestor);
+          ancestor = runsById.get(ancestor)?.restartContinuationOfRunId
+        ) {
+          continued.add(ancestor);
+        }
+        for (const run of all.runs) {
+          if (run.ordinal < selectedRun.ordinal && !continued.has(run.id)) dropped.add(run.id);
+        }
+      }
       for (const run of laterRuns) {
         if (run.restartContinuationOfRunId !== undefined) {
           if (dropped.has(run.restartContinuationOfRunId)) dropped.add(run.id);
@@ -1298,14 +1312,19 @@ const make = Effect.gen(function* () {
       }
       if (progress.state !== "result_available" || progress.resultRun === undefined)
         return undefined;
-      // The thread-wide check would count the runs left out above.
+      // The thread-wide check would count the runs left out above, so check the kept runs from
+      // the result on, as that check does.
+      const resultRun = progress.resultRun;
       const pending =
         dropped.size === 0
           ? yield* orchestrator
               .delegatedTaskResultPending(input.threadId)
               .pipe(Effect.mapError(loadError))
-          : yield* orchestrator.restartContinuationPending(progress.resultRun);
-      return pending ? undefined : progress.resultRun;
+          : (yield* Effect.forEach(
+              records.runs.filter((run) => run.id === resultRun.id || runRanAfter(run, resultRun)),
+              orchestrator.restartContinuationPending,
+            )).includes(true);
+      return pending ? undefined : resultRun;
     });
     const evaluate = Effect.fn("orchestrationV2.threadManagement.evaluate")(function* (
       records: ProjectionRecords<"runs" | "turnItems">,
