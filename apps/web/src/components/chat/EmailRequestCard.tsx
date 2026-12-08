@@ -516,12 +516,12 @@ export function EmailDraftComposer(props: {
       recordDraftOperationError(gt("Not connected to this environment."));
       return;
     }
-    const mimeType = file.type || "application/octet-stream";
+    const mimeType = (file.type || "application/octet-stream").slice(0, 100);
     const uploadMeta = await createUploadUrl({
       environmentId: props.environmentId,
       input: {
         type: "file",
-        name: safeName,
+        name: safeName.slice(0, 255),
         mimeType,
         sizeBytes: file.size,
       },

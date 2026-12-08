@@ -1069,5 +1069,65 @@ describe("emailRequest client-runtime helpers", () => {
     expect(recoveredAfterRpc[0]?.body).toBe("Typed before remote discard");
     emailDraftController.dismissClosedDirtyDraft(envId, threadId, recoveredAfterRpc[0]!.turnItemId);
     unregClosedRpc();
+
+    // 8. Send/Discard `already_answered` preserves unsaved dirty edits, while self-initiated
+    //    Send/Discard whose WS closure arrives mid-flight does NOT trigger a false recovery banner.
+    const raceCloseItem = makeItem("race-close", 1);
+    emailDraftController.reconcile(envId, raceCloseItem);
+    const unregFailFlush = emailDraftController.registerTransport(envId, threadId, {
+      updateDraft: async () => ({
+        ok: false as const,
+        conflict: false as const,
+        error: "transient",
+      }),
+    });
+    emailDraftController.edit(envId, raceCloseItem, {
+      ...emailComposerFields(raceCloseItem.draft),
+      body: "Local edit lost on remote discard",
+    });
+    const alreadyAnsweredRes = await emailDraftController.answerDraft(
+      envId,
+      raceCloseItem,
+      "discard",
+      async () => ({
+        ok: false as const,
+        interrupted: false as const,
+        failure: { reason: "already_answered" },
+      }),
+    );
+    expect(alreadyAnsweredRes).toEqual({ ok: false, error: null });
+    const raceRecovered = emailDraftController.getClosedDirtyDrafts(envId, threadId);
+    expect(raceRecovered.length).toBe(1);
+    expect(raceRecovered[0]?.body).toBe("Local edit lost on remote discard");
+    emailDraftController.dismissClosedDirtyDraft(envId, threadId, raceRecovered[0]!.turnItemId);
+
+    const selfCloseItem = makeItem("self-close", 1);
+    emailDraftController.reconcile(envId, selfCloseItem);
+    emailDraftController.edit(envId, selfCloseItem, {
+      ...emailComposerFields(selfCloseItem.draft),
+      body: "Self sent body",
+    });
+    let resolveSelfSend!: () => void;
+    let notifyEnteredExecute!: () => void;
+    const enteredExecute = new Promise<void>((resolve) => {
+      notifyEnteredExecute = resolve;
+    });
+    const selfSendPromise = emailDraftController.answerDraft(
+      envId,
+      selfCloseItem,
+      "send",
+      () =>
+        new Promise<{ readonly ok: true }>((resolve) => {
+          resolveSelfSend = () => resolve({ ok: true });
+          notifyEnteredExecute();
+        }),
+    );
+    // WS projection update removes the draft while executeAnswer is in flight.
+    await enteredExecute;
+    emailDraftController.pruneThread(envId, threadId, new Set());
+    expect(emailDraftController.getClosedDirtyDrafts(envId, threadId)).toEqual([]);
+    resolveSelfSend();
+    await selfSendPromise;
+    unregFailFlush();
   });
 });

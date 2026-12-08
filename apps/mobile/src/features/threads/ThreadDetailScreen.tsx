@@ -591,6 +591,8 @@ function ThreadDetailBody(
   // each frame would re-render the whole screen for the length of the animation.
   const composerHeightSettle = useRef<ReturnType<typeof setTimeout> | null>(null);
   const handleComposerHeightChange = (height: number) => {
+    // Ignore 0-height layout callbacks emitted while ThreadComposer is hidden.
+    if (height <= 0) return;
     setComposerHeight((current) => current ?? height);
     if (composerHeightSettle.current !== null) clearTimeout(composerHeightSettle.current);
     composerHeightSettle.current = setTimeout(() => {
@@ -1168,18 +1170,13 @@ function ThreadDetailBody(
   const closedDirtyEmailDrafts = useSyncExternalStore(closedDirtyEmailSubscribe, () =>
     emailDraftController.getClosedDirtyDrafts(props.environmentId, props.selectedThread.id),
   );
-  // Prune any email draft sessions when the last pending draft disappears from this thread.
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies the module-level email draft controller when all pending drafts close
-  useEffect(() => {
-    if (pendingEmailRequests.length > 0) return;
-    emailDraftController.pruneThread(props.environmentId, props.selectedThread.id, new Set());
-  }, [props.environmentId, props.selectedThread.id, pendingEmailRequests.length]);
   // A question pads itself clear of the bottom inset, below the card's own height limit.
   // Keep ComposerPanels on `pendingUserInputMaxHeight` when no email draft is open so non-email
   // banners keep their 160dp floor; on cramped/landscape viewports where the email panel holds
   // keyboard focus, temporarily hide ThreadComposer below so the active email input never collapses.
   const questionBottomInset = activeUserInputRequestId !== null ? composerBottomInset : 0;
   const emailFloatingCoverage = showFloatingStatus ? FLOATING_WORKING_CONTROL_COVERAGE : 0;
+  const closedDirtyBannerCoverage = closedDirtyEmailDrafts.length > 0 ? 64 : 0;
   const hideComposerForCompactEmailKeyboard =
     pendingEmailRequests.length > 0 &&
     activeUserInputRequestId === null &&
@@ -1191,7 +1188,7 @@ function ThreadDetailBody(
       navigationHeaderHeight: overlayHeaderInset,
       composerOverlapHeight,
       floatingControlHeight: emailFloatingCoverage,
-      outerPadding: 12,
+      outerPadding: 12 + closedDirtyBannerCoverage,
     }) < 120;
   const effectiveEmailComposerOverlap =
     activeUserInputRequestId !== null || hideComposerForCompactEmailKeyboard
@@ -1213,8 +1210,8 @@ function ThreadDetailBody(
           : pendingUserInputMaxHeight.value,
     flexGrow: 0,
   }));
-  // Deduct the `pb-3` (12dp) wrapper padding so PendingEmailDraftPanel fits strictly inside
-  // ComposerPanels without activating simultaneous outer/inner vertical scrolling.
+  // Deduct the `pb-3` (12dp) wrapper padding and any closed-dirty recovery banner so
+  // PendingEmailDraftPanel fits strictly inside ComposerPanels without nested vertical scrolling.
   const emailDraftPanelHeightStyle = useAnimatedStyle(() => ({
     maxHeight: deriveEmailDraftPanelMaxHeight({
       windowHeight: screenAreaHeight,
@@ -1222,7 +1219,7 @@ function ThreadDetailBody(
       navigationHeaderHeight: overlayHeaderInset,
       composerOverlapHeight: effectiveEmailComposerOverlap,
       floatingControlHeight: emailFloatingCoverage,
-      outerPadding: 12,
+      outerPadding: 12 + closedDirtyBannerCoverage,
     }),
     flexGrow: 0,
   }));
@@ -1232,7 +1229,7 @@ function ThreadDetailBody(
       windowHeight: screenAreaHeight,
       keyboardHeight: keyboardStickyEnabled ? -keyboardTranslation.value : 0,
       navigationHeaderHeight: overlayHeaderInset,
-      composerOverlapHeight,
+      composerOverlapHeight: composerOverlapHeight + (pendingEmailRequests.length > 0 ? 56 : 0),
     }),
     flexGrow: 0,
   }));
@@ -1587,6 +1584,9 @@ function ThreadDetailBody(
 
   const collapseComposer = () => {
     composerEditorRef.current?.blur();
+    if (ownedInputFocusedOwnersRef.current.has("email-draft")) {
+      Keyboard.dismiss();
+    }
   };
 
   const canCiteAssistantText =

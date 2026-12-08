@@ -207,9 +207,9 @@ function renderInlineHtml(text: string, allowLinks = true): string {
     if (ch === "`") {
       let ticks = 1;
       while (text[i + ticks] === "`") ticks += 1;
-      const close = findMatchingBacktickClose(text, i + ticks, ticks);
       if (ticks === 1) {
-        if (close !== -1 && !text.slice(i, close).includes("\n") && text[close + 1] !== "`") {
+        const close = text.indexOf("`", i + 1);
+        if (close > i + 1 && !text.slice(i + 1, close).includes("\n") && text[close + 1] !== "`") {
           shielded += text.slice(i, close + 1);
           i = close + 1;
           continue;
@@ -218,6 +218,7 @@ function renderInlineHtml(text: string, allowLinks = true): string {
         i += 1;
         continue;
       }
+      const close = findMatchingBacktickClose(text, i + ticks, ticks);
       if (close !== -1) {
         let contentStart = i + ticks;
         let contentEnd = close;
@@ -555,7 +556,7 @@ export function renderEmailMarkdownToHtml(markdown: string): string {
           lookahead += 1;
         }
         const nextParsed = lookahead < lines.length ? parseListPrefix(lines[lookahead]!) : null;
-        if (nextParsed === null) {
+        if (nextParsed === null || nextParsed.prefix.indent.length === 0) {
           flushLists();
         }
       }

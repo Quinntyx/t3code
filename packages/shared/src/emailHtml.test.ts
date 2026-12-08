@@ -188,5 +188,14 @@ describe("renderEmailMarkdownToHtml", () => {
     expect(combined).not.toContain(">not code</code>");
     expect(combined).toContain("\\[not a link](");
     expect(combined).not.toContain(">not a link</a>");
+
+    // Blank line separates two top-level ordered lists into two distinct <ol> elements.
+    const splitLists = renderEmailMarkdownToHtml(
+      ["1. First A", "2. First B", "", "1. Second A", "2. Second B"].join("\n"),
+    );
+    expect(splitLists.match(/<ol\b/g)?.length).toBe(2);
+    // Unclosed single backtick before a double-backtick sequence does not suppress links like TipTap.
+    const tickMismatch = renderEmailMarkdownToHtml("`a `` [link](https://example.com) `");
+    expect(tickMismatch).toContain('href="https://example.com"');
   });
 });

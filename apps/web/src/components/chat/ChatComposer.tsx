@@ -3343,12 +3343,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       ? emailDraftController.getClosedDirtyDrafts(environmentId, activeThread.id)
       : EMPTY_CLOSED_DIRTY_EMAIL_DRAFTS,
   );
-  // Prune any email draft sessions when the last pending draft disappears from this thread.
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies the module-level email draft controller when all pending drafts close
-  useEffect(() => {
-    if (!activeThread || pendingEmailRequests.length > 0) return;
-    emailDraftController.pruneThread(environmentId, activeThread.id, new Set());
-  }, [activeThread, environmentId, pendingEmailRequests.length]);
 
   // Question dismissal unmounts focused controls without firing blur.
   const activePendingUserInputRequestId = activePendingUserInput?.requestId ?? null;

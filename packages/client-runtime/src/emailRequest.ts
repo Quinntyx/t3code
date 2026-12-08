@@ -902,7 +902,9 @@ export const emailDraftController = {
     const prefix = threadPrefix(environmentId, threadId);
     for (const [key, session] of sessions) {
       if (key.startsWith(prefix) && !activeTurnItemIds.has(session.turnItemId)) {
-        recordClosedDirtyDraft(session);
+        if (!session.snapshot.answering) {
+          recordClosedDirtyDraft(session);
+        }
         clearSession(session);
       }
     }
@@ -1298,7 +1300,10 @@ export const emailDraftController = {
     }
     if (classified.closed) {
       const session = sessions.get(key);
-      if (session !== undefined) clearSession(session);
+      if (session !== undefined) {
+        recordClosedDirtyDraft(session);
+        clearSession(session);
+      }
       return null;
     }
     return classified.error ?? emailRequestFailureMessage(failure, resolve);

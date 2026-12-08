@@ -33,13 +33,13 @@ import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } fro
 import {
   ActivityIndicator,
   Keyboard,
+  KeyboardAvoidingView,
   Modal,
   Pressable,
   ScrollView,
   View,
   type ViewStyle,
 } from "react-native";
-import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import Animated, { type AnimatedStyle } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -1102,11 +1102,7 @@ function PendingEmailDraftEditor(props: {
         statusBarTranslucent
         onRequestClose={closeReplyModal}
       >
-        <KeyboardAvoidingView
-          automaticOffset
-          behavior="padding"
-          className="flex-1 justify-end bg-black/50"
-        >
+        <KeyboardAvoidingView behavior="padding" className="flex-1 justify-end bg-black/50">
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={gt("Close")}
