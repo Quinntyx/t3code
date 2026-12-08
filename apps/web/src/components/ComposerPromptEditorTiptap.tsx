@@ -184,6 +184,7 @@ export interface ComposerEmailImagesConfig {
     readonly previewUrl?: string | null;
     readonly filename: string;
   } | null;
+  readonly onRemove?: (attachmentId: string) => void;
   readonly readOnly?: boolean;
 }
 
@@ -280,9 +281,10 @@ function ComposerEmailImageNodeView({ node, deleteNode, selected }: NodeViewProp
   const resolved = config?.resolveAttachment(attachmentId) ?? null;
   const signedUrl = useScratchAttachmentUrl(
     config?.environmentId ?? ("unavailable" as EnvironmentId),
-    resolved?.storageAttachmentId ?? null,
+    resolved?.previewUrl ? null : (resolved?.storageAttachmentId ?? null),
+    "inline",
   );
-  const url = signedUrl ?? resolved?.previewUrl ?? null;
+  const url = resolved?.previewUrl ?? signedUrl ?? null;
   const label = alt || resolved?.filename || gt("Inline image");
 
   return (
@@ -313,7 +315,11 @@ function ComposerEmailImageNodeView({ node, deleteNode, selected }: NodeViewProp
           onMouseDown={(event) => event.stopPropagation()}
           onClick={(event) => {
             event.stopPropagation();
-            deleteNode();
+            if (config?.onRemove) {
+              config.onRemove(attachmentId);
+            } else {
+              deleteNode();
+            }
           }}
           aria-label={gt("Remove inline image {name}", { name: label })}
           className="absolute top-1.5 right-1.5 rounded-md bg-background/85 p-1 text-muted-foreground opacity-0 backdrop-blur transition-opacity group-hover/email-img:opacity-100 focus:opacity-100 hover:text-foreground"
@@ -1639,6 +1645,7 @@ function ComposerPromptEditorTiptapInner(
                 inlineTokens: parseInlineTokens,
                 literalLength,
                 isKnownModel,
+                enableEmailImages,
               },
               (content) => {
                 editorInstance
@@ -2140,6 +2147,7 @@ function insertMarkdownParagraphs(
     inlineTokens?: boolean;
     literalLength?: number;
     isKnownModel?: IsKnownModel;
+    enableEmailImages?: boolean;
   },
   insertContent: (content: JSONContent[] | JSONContent) => void,
 ): void {
@@ -2165,7 +2173,7 @@ function selectMarkdownOffset(editor: TiptapEditor, source: string, offset: numb
     const resolved = editor.state.doc.resolve(clampedPos);
     const { selection } = editor.state;
     if (!resolved.parent.inlineContent) {
-      const near = Selection.near(resolved, -1);
+      const near = Selection.near(resolved, 1);
       if (pass > 0 && selection.from === near.from && selection.to === near.to) return;
       editor.view.dispatch(editor.state.tr.setSelection(near));
       continue;

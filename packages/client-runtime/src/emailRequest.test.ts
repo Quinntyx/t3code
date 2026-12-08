@@ -13,7 +13,6 @@ import {
   flushPendingEmailDraftEditsWithStatus,
   insertEmailInlineImage,
   parseAddressList,
-  pruneUnreferencedInlineAttachments,
   removeEmailAttachment,
   toggleEmailAttachmentInline,
   validateEmailAttachmentBatch,
@@ -1135,7 +1134,7 @@ describe("emailRequest client-runtime helpers", () => {
     unregFailFlush();
   });
 
-  it("embeds, toggles, removes, and prunes inline image attachments", () => {
+  it("embeds, toggles, removes, and protects inline image attachments across edits and fences", () => {
     const imageAtt = {
       id: "img-1",
       source: { kind: "uploaded" as const, attachmentId: "att-img-1" },
@@ -1169,14 +1168,23 @@ describe("emailRequest client-runtime helpers", () => {
     expect(toggledBackInline.body).toContain("![chart.png](t3-email-image://img-1)");
     expect(toggledBackInline.attachments.find((a) => a.id === "img-1")?.disposition).toBe("inline");
 
-    const pruned = pruneUnreferencedInlineAttachments(
-      "Intro\n\nOutro",
-      toggledBackInline.attachments,
-    );
-    expect(pruned.map((a) => a.id)).toEqual(["pdf-1"]);
-
     const removed = removeEmailAttachment(toggledBackInline, "img-1");
     expect(removed.body).toBe("Intro\n\nOutro");
     expect(removed.attachments.map((a) => a.id)).toEqual(["pdf-1"]);
+
+    // Stale anchorBody during an async upload appends cleanly instead of splicing mid-word.
+    const uploadItem = makeItem("inline-anchor", 2);
+    emailDraftController.reconcile(envId, uploadItem);
+    emailDraftController.edit(envId, uploadItem, {
+      ...emailComposerFields(uploadItem.draft),
+      body: "Hello typing during upload",
+    });
+    const afterUpload = emailDraftController.appendAttachments(envId, uploadItem, [imageAtt], {
+      insertInlineAtCursor: 3,
+      anchorBody: "Hello",
+    });
+    expect(afterUpload?.fields.body).toBe(
+      "Hello typing during upload\n\n![chart.png](t3-email-image://img-1)",
+    );
   });
 });

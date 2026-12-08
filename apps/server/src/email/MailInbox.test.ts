@@ -375,7 +375,7 @@ it.effect(
       expect(
         extractHtmlImageUrls(
           '<img src="https://a.test/1.png?x=1&amp;y=2" alt="One"><img src="javascript:alert(1)"><img src="https://user:pass@a.test/2.png">',
-        ),
+        ).listed,
       ).toEqual([{ url: "https://a.test/1.png?x=1&y=2", alt: "One" }]);
 
       const fetchedUrls: Array<string> = [];
@@ -401,11 +401,13 @@ it.effect(
           ]);
           expect(initial.result.parts.find((p) => p.id === 5)?.contentId).toBe("inline1");
 
-          // Opt-in load fetches email-referenced images and rejects URLs not in the email HTML.
+          // Opt-in load fetches email-referenced images (deduplicating normalized URLs), exposes
+          // imageIndex matching returned blocks, and rejects URLs not in the email HTML.
           const loaded = yield* inbox.readWithMedia({
             account: "school",
             messageId: identity,
             remoteImageUrls: [
+              "https://CDN.EXAMPLE.COM/banner.png",
               "https://cdn.example.com/banner.png",
               "https://evil.example.com/not-in-email.png",
             ],
@@ -418,6 +420,7 @@ it.effect(
               url: "https://cdn.example.com/banner.png",
               alt: "Banner",
               loaded: true,
+              imageIndex: 0,
               contentType: "image/png",
               sizeBytes: VALID_PNG.byteLength,
             },

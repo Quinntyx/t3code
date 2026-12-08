@@ -29,6 +29,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ServerSettings from "../serverSettings.ts";
 import {
+  createSharedByteBudget,
   detectRasterImageMime,
   extractHtmlImageUrls,
   fetchSafeRemoteImage,
@@ -36,6 +37,7 @@ import {
   MAX_REMOTE_EMAIL_IMAGES_LOADED,
   MAX_REMOTE_EMAIL_IMAGES_TOTAL_BYTES,
   RemoteEmailImageFetcher,
+  type SharedByteBudget,
   type SupportedMcpImageMimeType,
 } from "./remoteEmailImages.ts";
 
@@ -153,10 +155,10 @@ const make = Effect.gen(function* () {
   const home = yield* HostProcess.HomeDirectory;
   const path = yield* Path.Path;
   const customImageFetcher = yield* Effect.serviceOption(RemoteEmailImageFetcher);
-  const fetchRemoteImage = (url: string) =>
+  const fetchRemoteImage = (url: string, budget: SharedByteBudget) =>
     Option.isSome(customImageFetcher)
-      ? customImageFetcher.value.fetchImage(url)
-      : fetchSafeRemoteImage(url);
+      ? customImageFetcher.value.fetchImage(url, { budget })
+      : fetchSafeRemoteImage(url, { budget });
   const refreshLock = yield* Semaphore.make(1);
   const expandHome = (value: string) =>
     value === "~" || value.startsWith("~/") ? path.join(home, value.slice(1)) : value;
@@ -405,16 +407,25 @@ const make = Effect.gen(function* () {
       )
       .map((part) => part.content as string)
       .join("\n");
-    const discoveredImages = htmlBody.length > 0 ? extractHtmlImageUrls(htmlBody) : [];
-    const discoveredByUrl = new Map(discoveredImages.map((img) => [img.url, img]));
+    const extracted =
+      htmlBody.length > 0
+        ? extractHtmlImageUrls(htmlBody)
+        : {
+            listed: [] as ReadonlyArray<{ readonly url: string; readonly alt?: string }>,
+            allByUrl: new Map<string, { readonly url: string; readonly alt?: string }>(),
+            truncated: false,
+          };
+    const listedImages = extracted.listed;
+    const listedUrlSet = new Set(listedImages.map((img) => img.url));
+    const discoveredByUrl = extracted.allByUrl;
 
     const wantsRemoteImages =
       request.loadRemoteImages === true ||
       (request.remoteImageUrls !== undefined && request.remoteImageUrls.length > 0);
     const fetchedImages: Array<McpEmailImageBlock> = [];
     let remoteImages: Array<EmailRemoteImage> | undefined =
-      discoveredImages.length > 0
-        ? discoveredImages.map((img) => ({
+      listedImages.length > 0
+        ? listedImages.map((img) => ({
             url: img.url,
             ...(img.alt === undefined ? {} : { alt: img.alt }),
           }))
@@ -423,22 +434,27 @@ const make = Effect.gen(function* () {
     if (wantsRemoteImages) {
       const requestedList =
         request.remoteImageUrls !== undefined && request.remoteImageUrls.length > 0
-          ? [...new Set(request.remoteImageUrls)]
-          : discoveredImages.map((img) => img.url);
+          ? request.remoteImageUrls
+          : listedImages.map((img) => img.url);
       const targetUrls: Array<string> = [];
+      const seenNormalized = new Set<string>();
       const outcomesByUrl = new Map<string, EmailRemoteImage>();
 
       for (const candidate of requestedList) {
         const parsed = URL.parse(candidate);
         if (parsed === null) {
-          outcomesByUrl.set(candidate, {
-            url: candidate,
-            loaded: false,
-            error: "Invalid image URL.",
-          });
+          if (!outcomesByUrl.has(candidate)) {
+            outcomesByUrl.set(candidate, {
+              url: candidate,
+              loaded: false,
+              error: "Invalid image URL.",
+            });
+          }
           continue;
         }
         const normalized = parsed.toString();
+        if (seenNormalized.has(normalized)) continue;
+        seenNormalized.add(normalized);
         const known = discoveredByUrl.get(normalized);
         if (known === undefined) {
           outcomesByUrl.set(normalized, {
@@ -460,16 +476,18 @@ const make = Effect.gen(function* () {
         targetUrls.push(normalized);
       }
 
+      const budget = createSharedByteBudget(MAX_REMOTE_EMAIL_IMAGES_TOTAL_BYTES);
       const fetchResults = yield* Effect.forEach(
         targetUrls,
         (url) =>
-          fetchRemoteImage(url).pipe(
+          fetchRemoteImage(url, budget).pipe(
             Effect.map((fetched) => ({ ok: true as const, url, fetched })),
             Effect.catch((error) => Effect.succeed({ ok: false as const, url, error })),
           ),
         { concurrency: 3 },
       );
 
+      // Guard aggregate budget even when a test fetcher ignores the streaming budget hook.
       let totalLoadedBytes = 0;
       for (const entry of fetchResults) {
         const known = discoveredByUrl.get(entry.url);
@@ -492,6 +510,7 @@ const make = Effect.gen(function* () {
           continue;
         }
         totalLoadedBytes += entry.fetched.sizeBytes;
+        const imageIndex = fetchedImages.length;
         fetchedImages.push({
           data: entry.fetched.data,
           mimeType: entry.fetched.mimeType,
@@ -500,12 +519,13 @@ const make = Effect.gen(function* () {
           url: entry.url,
           ...(known?.alt === undefined ? {} : { alt: known.alt }),
           loaded: true,
+          imageIndex,
           contentType: entry.fetched.mimeType,
           sizeBytes: entry.fetched.sizeBytes,
         });
       }
 
-      const merged: Array<EmailRemoteImage> = discoveredImages.map(
+      const merged: Array<EmailRemoteImage> = listedImages.map(
         (img) =>
           outcomesByUrl.get(img.url) ?? {
             url: img.url,
@@ -513,7 +533,7 @@ const make = Effect.gen(function* () {
           },
       );
       for (const [url, outcome] of outcomesByUrl) {
-        if (!discoveredByUrl.has(url)) {
+        if (!listedUrlSet.has(url)) {
           merged.push(outcome);
         }
       }
@@ -542,6 +562,7 @@ const make = Effect.gen(function* () {
           }
         : {}),
       ...(remoteImages !== undefined ? { remoteImages } : {}),
+      ...(extracted.truncated ? { remoteImagesTruncated: true } : {}),
       nextOffset: end < content.length ? end : null,
       untrusted: true as const,
     };

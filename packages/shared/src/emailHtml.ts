@@ -577,17 +577,21 @@ export function renderEmailMarkdownToHtml(
     if (options?.resolveInlineImage !== undefined) {
       const inlineImage = parseEmailImageLine(line);
       if (inlineImage !== null) {
+        flushParagraph();
+        flushQuote();
+        flushLists();
         const resolved = options.resolveInlineImage(inlineImage.attachmentId);
         if (resolved !== null) {
-          flushParagraph();
-          flushQuote();
-          flushLists();
           const alt = inlineImage.alt || resolved.alt || "";
           blocks.push(
             `<p style="${TAG_INLINE_STYLES.p}"><img src="cid:${escapeHtmlAttr(resolved.cid)}" alt="${escapeHtmlAttr(alt)}" style="max-width:100%;height:auto;display:block;border-radius:6px;" /></p>`,
           );
-          continue;
+        } else {
+          const fallbackAlt = inlineImage.alt.trim();
+          const label = fallbackAlt.length > 0 ? `[Image: ${fallbackAlt}]` : "[Image]";
+          blocks.push(`<p style="${TAG_INLINE_STYLES.p}">${escapeHtmlText(label)}</p>`);
         }
+        continue;
       }
     }
 

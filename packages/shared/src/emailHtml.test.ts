@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { renderEmailMarkdownToHtml } from "./emailHtml.ts";
-import { formatEmailImageMarkdown, renderEmailPlainText } from "./emailText.ts";
+import {
+  formatEmailImageMarkdown,
+  insertEmailImageInMarkdown,
+  removeEmailImageReferences,
+  renderEmailPlainText,
+} from "./emailText.ts";
 
 describe("renderEmailMarkdownToHtml", () => {
   it("renders rich markdown blocks, inline formatting, links, and task lists into inline-styled HTML", () => {
@@ -205,6 +210,8 @@ describe("renderEmailMarkdownToHtml", () => {
       "",
       formatEmailImageMarkdown("img-chart", "Q4 Chart"),
       "",
+      formatEmailImageMarkdown("img-missing", "Missing Chart"),
+      "",
       "Unresolved ![remote](https://example.com/pixel.png) stays literal.",
     ].join("\n");
     const inlineHtml = renderEmailMarkdownToHtml(inlineBody, {
@@ -214,10 +221,31 @@ describe("renderEmailMarkdownToHtml", () => {
     expect(inlineHtml).toContain(
       '<img src="cid:img-chart@t3code.inline" alt="Q4 Chart" style="max-width:100%;height:auto;display:block;border-radius:6px;" />',
     );
+    expect(inlineHtml).toContain("[Image: Missing Chart]");
+    expect(inlineHtml).not.toContain("t3-email-image://");
     expect(inlineHtml).not.toContain('src="https://example.com/pixel.png"');
     expect(inlineHtml).toContain("![remote](");
     const plainText = renderEmailPlainText(inlineBody);
     expect(plainText).toContain("[Image: Q4 Chart]");
     expect(plainText).not.toContain("t3-email-image://");
+
+    // Removing a non-matching ID leaves Markdown (including blank lines in fences) byte-for-byte unchanged.
+    const fencedDoc = "Intro\n\n```ts\nconst a = 1;\n\n\nconst b = 2;\n```\n\nOutro";
+    expect(removeEmailImageReferences(fencedDoc, "nonexistent")).toBe(fencedDoc);
+
+    // Inserting inside a closed or unclosed fenced code block snaps outside the fence.
+    const closedInsert = insertEmailImageInMarkdown(
+      "```ts\nconst x = 1;\n```\nAfter",
+      "img-1",
+      "shot.png",
+      10,
+    );
+    expect(closedInsert.body).toBe(
+      "```ts\nconst x = 1;\n```\n\n![shot.png](t3-email-image://img-1)\n\nAfter",
+    );
+    const unclosedInsert = insertEmailImageInMarkdown("```ts\nconst x = 1;", "img-2", "shot.png");
+    expect(unclosedInsert.body).toBe(
+      "```ts\nconst x = 1;\n```\n\n![shot.png](t3-email-image://img-2)",
+    );
   });
 });

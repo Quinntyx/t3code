@@ -11,7 +11,6 @@ import {
   interpretEmailDraftUpdateFailure,
   MAX_EMAIL_ATTACHMENTS,
   MAX_EMAIL_ATTACHMENT_BYTES,
-  pruneUnreferencedInlineAttachments,
   removeEmailAttachment,
   toggleEmailAttachmentInline,
   validateEmailAttachmentBatch,
@@ -582,14 +581,6 @@ function PendingEmailDraftEditor(props: {
   const update =
     (field: "account" | "to" | "cc" | "bcc" | "subject" | "body") => (value: string) => {
       const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
-      if (field === "body") {
-        const nextAttachments = pruneUnreferencedInlineAttachments(value, latest.attachments);
-        applyLocalChange(
-          { ...latest, body: value, attachments: nextAttachments },
-          nextAttachments !== latest.attachments,
-        );
-        return;
-      }
       applyLocalChange({ ...latest, [field]: value }, field === "account");
     };
 
@@ -712,7 +703,6 @@ function PendingEmailDraftEditor(props: {
         maxAttachments: MAX_EMAIL_ATTACHMENTS,
         maxVideoBytes: MAX_EMAIL_ATTACHMENT_BYTES,
         maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
-        preserveOriginalImages: true,
       });
       pickedList = picked.attachments;
       pickerError = picked.error;

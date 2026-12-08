@@ -14,7 +14,7 @@ import type {
 import {
   extractEmailAddress,
   extractEmailImageAttachmentIds,
-  formatEmailImageMarkdown,
+  insertEmailImageInMarkdown,
   isInlineImageMimeType,
   parseEmailAddressList,
   removeEmailImageReferences,
@@ -118,35 +118,19 @@ export function emailDraftsEqual(
   );
 }
 
-/** Inserts an inline email image Markdown token at `cursorOffset` (or at the end of `body`). */
+/** Inserts an inline email image Markdown token at `cursorOffset` (or EOF), snapping outside code fences. */
 export function insertEmailInlineImage(
   body: string,
   attachmentId: string,
   alt: string,
   cursorOffset?: number,
 ): { readonly body: string; readonly cursor: number } {
-  const token = formatEmailImageMarkdown(attachmentId, alt);
-  const clamped =
-    cursorOffset === undefined
-      ? body.length
-      : Math.max(0, Math.min(Math.trunc(cursorOffset), body.length));
-  const before = body.slice(0, clamped);
-  const after = body.slice(clamped);
-  const prefix =
-    before.length === 0 ? "" : before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
-  const suffix =
-    after.length === 0
-      ? ""
-      : after.startsWith("\n\n")
-        ? ""
-        : after.startsWith("\n")
-          ? "\n"
-          : "\n\n";
-  const nextBody = `${before}${prefix}${token}${suffix}${after}`;
-  return {
-    body: nextBody,
-    cursor: before.length + prefix.length + token.length,
-  };
+  return insertEmailImageInMarkdown(
+    body,
+    attachmentId,
+    alt,
+    cursorOffset === undefined ? undefined : Math.trunc(cursorOffset),
+  );
 }
 
 /** Removes an attachment and strips any matching inline image token from the Markdown body. */
@@ -205,19 +189,6 @@ export function toggleEmailAttachmentInline(
     body: nextBody,
     attachments: nextAttachments,
   };
-}
-
-/** Drops any `disposition: "inline"` attachment whose Markdown token was deleted from `body`. */
-export function pruneUnreferencedInlineAttachments(
-  body: string,
-  attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
-): ReadonlyArray<OrchestrationV2EmailAttachment> {
-  if (!attachments.some((att) => att.disposition === "inline")) return attachments;
-  const referenced = new Set(extractEmailImageAttachmentIds(body));
-  const filtered = attachments.filter(
-    (att) => att.disposition !== "inline" || referenced.has(att.id),
-  );
-  return filtered.length === attachments.length ? attachments : filtered;
 }
 
 /**
@@ -1426,6 +1397,7 @@ export const emailDraftController = {
     options?: {
       readonly transport?: EmailDraftSyncTransport;
       readonly insertInlineAtCursor?: number;
+      readonly anchorBody?: string;
     },
   ): EmailDraftSnapshot | null {
     if (attachments.length === 0) return null;
@@ -1433,7 +1405,11 @@ export const emailDraftController = {
     const session = sessions.get(key);
     if (session === undefined) return null;
     let nextBody = session.snapshot.fields.body;
-    let cursor = options?.insertInlineAtCursor;
+    let cursor =
+      options?.insertInlineAtCursor !== undefined &&
+      (options.anchorBody === undefined || options.anchorBody === nextBody)
+        ? options.insertInlineAtCursor
+        : undefined;
     for (const att of attachments) {
       if (att.disposition === "inline") {
         const inserted = insertEmailInlineImage(nextBody, att.id, att.filename, cursor);

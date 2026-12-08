@@ -249,6 +249,10 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   compose_email: tool(["Draft", "Drafting", "Drafted", "an email"], "email-request"),
   read_email_draft: tool(["Read", "Reading", "Read", "an email draft"], "email-request"),
   edit_email_draft: tool(["Edit", "Editing", "Edited", "an email draft"], "email-request"),
+  read_email_draft_attachment: tool(
+    ["Read", "Reading", "Read", "a draft attachment"],
+    "email-request",
+  ),
   email_accounts: tool(["List", "Listing", "Listed", "email accounts"], "connectors"),
   email_search: tool(["Search", "Searching", "Searched", "emails"], "connectors"),
   email_read: tool(["Read", "Reading", "Read", "an email"], "connectors"),

@@ -1,7 +1,9 @@
 import { expect, it } from "@effect/vitest";
 import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
 
 import { emailConnector } from "./handlers.ts";
+import { ConnectorsToolkit } from "./tools.ts";
 
 const thread = {
   threadId: ThreadId.make("thread-email-connector"),
@@ -25,4 +27,10 @@ it("offers compose_email, read_email_draft, edit_email_draft, and read_email_dra
     enabled: false,
     tools: [],
   });
+});
+
+it("maps every ConnectorsToolkit tool in t3McpToolPresentation", () => {
+  for (const name of Object.keys(ConnectorsToolkit.tools)) {
+    expect(T3_MCP_TOOL_NAMES.has(name), `missing presentation for ${name}`).toBe(true);
+  }
 });

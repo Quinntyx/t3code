@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Pinned-DNS SSRF-safe remote image fetching requires Node http/https custom lookup sockets.
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalTimersInEffect:off -- Pinned-DNS SSRF-safe remote image fetching requires Node http/https custom lookup sockets and an overall abort timer.
 import * as NodeDnsPromises from "node:dns/promises";
 import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
@@ -19,8 +19,49 @@ export interface ExtractedHtmlImage {
   readonly alt?: string;
 }
 
+export interface ExtractedHtmlImagesResult {
+  readonly listed: ReadonlyArray<ExtractedHtmlImage>;
+  readonly allByUrl: ReadonlyMap<string, ExtractedHtmlImage>;
+  readonly truncated: boolean;
+}
+
+export interface SharedByteBudget {
+  readonly reserve: (bytes: number) => boolean;
+  readonly release: (bytes: number) => void;
+}
+
+export function createSharedByteBudget(maxBytes: number): SharedByteBudget {
+  let used = 0;
+  return {
+    reserve: (bytes) => {
+      if (bytes < 0 || used + bytes > maxBytes) return false;
+      used += bytes;
+      return true;
+    },
+    release: (bytes) => {
+      if (bytes > 0) {
+        used = Math.max(0, used - bytes);
+      }
+    },
+  };
+}
+
+export interface FetchRemoteImageOptions {
+  readonly budget?: SharedByteBudget;
+  readonly timeoutMs?: number;
+  /** Test-only override for local loopback HTTP server tests. Never set in production. */
+  readonly allowUnsafeForTest?: boolean;
+  /** Test-only override for custom DNS lookup records. */
+  readonly lookupForTest?: (
+    hostname: string,
+  ) => Promise<ReadonlyArray<{ readonly address: string; readonly family: 4 | 6 }>>;
+  /** Test-only override for Node `autoSelectFamily` socket behavior. */
+  readonly autoSelectFamily?: boolean;
+}
+
 export const MAX_MCP_EMAIL_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_REMOTE_EMAIL_IMAGES_LISTED = 20;
+const MAX_REMOTE_EMAIL_IMAGES_SCANNED = 500;
 export const MAX_REMOTE_EMAIL_IMAGES_LOADED = 5;
 export const MAX_REMOTE_EMAIL_IMAGES_TOTAL_BYTES = 12 * 1024 * 1024;
 const REMOTE_IMAGE_TIMEOUT_MS = 10_000;
@@ -30,7 +71,10 @@ const MAX_REDIRECTS = 3;
 export class RemoteEmailImageFetcher extends Context.Service<
   RemoteEmailImageFetcher,
   {
-    readonly fetchImage: (url: string) => Effect.Effect<FetchedEmailImage, string>;
+    readonly fetchImage: (
+      url: string,
+      options?: Pick<FetchRemoteImageOptions, "budget">,
+    ) => Effect.Effect<FetchedEmailImage, string>;
   }
 >()("t3/email/remoteEmailImages/RemoteEmailImageFetcher") {}
 
@@ -54,7 +98,7 @@ export function detectRasterImageMime(bytes: Uint8Array): SupportedMcpImageMimeT
   if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
     return "image/jpeg";
   }
-  // GIF: GIF87a or GIF89a
+  // GIF87a / GIF89a
   if (
     bytes[0] === 0x47 &&
     bytes[1] === 0x49 &&
@@ -65,7 +109,7 @@ export function detectRasterImageMime(bytes: Uint8Array): SupportedMcpImageMimeT
   ) {
     return "image/gif";
   }
-  // WebP: RIFF....WEBP
+  // RIFF....WEBP
   if (
     bytes[0] === 0x52 &&
     bytes[1] === 0x49 &&
@@ -81,26 +125,37 @@ export function detectRasterImageMime(bytes: Uint8Array): SupportedMcpImageMimeT
   return null;
 }
 
-function decodeHtmlEntitiesBasic(input: string): string {
-  return input
-    .replaceAll("&amp;", "&")
-    .replaceAll("&quot;", '"')
-    .replaceAll("&#39;", "'")
-    .replaceAll("&apos;", "'")
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">")
-    .replace(/&#(\d+);/g, (_m, dec: string) => {
-      const code = Number.parseInt(dec, 10);
-      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : "";
-    })
-    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
-      const code = Number.parseInt(hex, 16);
-      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : "";
-    });
+const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
+  amp: "&",
+  quot: '"',
+  apos: "'",
+  lt: "<",
+  gt: ">",
+};
+
+/** Single-pass HTML entity decoder so `&amp;#65;` decodes once to `&#65;`, never double-decoding. */
+export function decodeHtmlEntitiesBasic(input: string): string {
+  return input.replace(
+    /&(?:(amp|quot|apos|lt|gt)|#(\d+)|#x([0-9a-fA-F]+));/gi,
+    (full, named, dec, hex) => {
+      if (typeof named === "string") {
+        return NAMED_HTML_ENTITIES[named.toLowerCase()] ?? full;
+      }
+      if (typeof dec === "string") {
+        const code = Number.parseInt(dec, 10);
+        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : "";
+      }
+      if (typeof hex === "string") {
+        const code = Number.parseInt(hex, 16);
+        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : "";
+      }
+      return full;
+    },
+  );
 }
 
 function parseImgAttribute(tag: string, name: string): string | undefined {
@@ -114,38 +169,46 @@ function parseImgAttribute(tag: string, name: string): string | undefined {
   return decodeHtmlEntitiesBasic(raw).trim();
 }
 
-/** Extracts unique remote `http(s)` image URLs from an HTML email part. */
+/**
+ * Extracts unique remote `http(s)` image URLs from an HTML email part.
+ * `listed` caps the metadata preview at `limit` (default 20), while `allByUrl` retains all
+ * discovered `<img>` URLs (up to 500) so explicit `remoteImageUrls` past the listing cap still work.
+ */
 export function extractHtmlImageUrls(
   html: string,
   limit = MAX_REMOTE_EMAIL_IMAGES_LISTED,
-): ReadonlyArray<ExtractedHtmlImage> {
-  const results: Array<ExtractedHtmlImage> = [];
-  const seen = new Set<string>();
+): ExtractedHtmlImagesResult {
+  const listed: Array<ExtractedHtmlImage> = [];
+  const allByUrl = new Map<string, ExtractedHtmlImage>();
+  let truncated = false;
   const imgTagRegex = /<img\b[^>]*>/gi;
   let match: RegExpExecArray | null;
   while ((match = imgTagRegex.exec(html)) !== null) {
     const tag = match[0];
     const rawSrc = parseImgAttribute(tag, "src");
     if (!rawSrc || rawSrc.length > 2048) continue;
-    let parsed: URL;
-    try {
-      parsed = new URL(rawSrc);
-    } catch {
-      continue;
-    }
+    const parsed = URL.parse(rawSrc);
+    if (parsed === null) continue;
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
     if (parsed.username !== "" || parsed.password !== "") continue;
     const normalized = parsed.toString();
-    if (seen.has(normalized)) continue;
-    seen.add(normalized);
+    if (allByUrl.has(normalized)) continue;
     const alt = parseImgAttribute(tag, "alt");
-    results.push({
+    const entry: ExtractedHtmlImage = {
       url: normalized,
       ...(alt ? { alt: alt.slice(0, 200) } : {}),
-    });
-    if (results.length >= limit) break;
+    };
+    if (allByUrl.size < MAX_REMOTE_EMAIL_IMAGES_SCANNED) {
+      allByUrl.set(normalized, entry);
+    }
+    if (listed.length < limit) {
+      listed.push(entry);
+    } else {
+      truncated = true;
+    }
+    if (allByUrl.size >= MAX_REMOTE_EMAIL_IMAGES_SCANNED) break;
   }
-  return results;
+  return { listed, allByUrl, truncated };
 }
 
 function isPublicIpv4Octets(a: number, b: number, c: number, _d: number): boolean {
@@ -191,7 +254,11 @@ function parseIpv6Groups(raw: string): Array<number> | null {
   return parsed;
 }
 
-/** Returns true strictly for publicly routable unicast IPv4/IPv6 addresses (SSRF guard). */
+/**
+ * Strict allowlist for publicly routable unicast IPv4/IPv6 addresses (SSRF guard).
+ * IPv6 allows only global unicast `2000::/3` (minus IANA special-purpose/documentation/Teredo/6to4
+ * ranges) and IPv4-mapped `::ffff:0:0/96` wrapping a public IPv4 address.
+ */
 export function isPublicUnicastIp(ip: string): boolean {
   const trimmed = ip.trim().replace(/^\[|\]$/g, "");
   if (NodeNet.isIPv4(trimmed)) {
@@ -204,10 +271,7 @@ export function isPublicUnicastIp(ip: string): boolean {
   if (NodeNet.isIPv6(trimmed)) {
     const groups = parseIpv6Groups(trimmed);
     if (groups === null) return false;
-    // Unspecified (::) and loopback (::1)
-    const allZeroPrefix = groups.slice(0, 7).every((g) => g === 0);
-    if (allZeroPrefix && (groups[7] === 0 || groups[7] === 1)) return false;
-    // IPv4-mapped (::ffff:0:0/96) or IPv4-translated / NAT64 (64:ff9b::/96)
+    // IPv4-mapped IPv6 (`::ffff:a.b.c.d`)
     const isIpv4Mapped =
       groups[0] === 0 &&
       groups[1] === 0 &&
@@ -215,14 +279,7 @@ export function isPublicUnicastIp(ip: string): boolean {
       groups[3] === 0 &&
       groups[4] === 0 &&
       groups[5] === 0xffff;
-    const isNat64 =
-      groups[0] === 0x0064 &&
-      groups[1] === 0xff9b &&
-      groups[2] === 0 &&
-      groups[3] === 0 &&
-      groups[4] === 0 &&
-      groups[5] === 0;
-    if (isIpv4Mapped || isNat64) {
+    if (isIpv4Mapped) {
       const a = (groups[6]! >> 8) & 0xff;
       const b = groups[6]! & 0xff;
       const c = (groups[7]! >> 8) & 0xff;
@@ -230,53 +287,143 @@ export function isPublicUnicastIp(ip: string): boolean {
       return isPublicIpv4Octets(a, b, c, d);
     }
     const first = groups[0]!;
-    if (first === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) return false; // Discard
-    if (first === 0x2001 && groups[1] === 0x0db8) return false; // Documentation
-    if (first >= 0xfc00 && first <= 0xfdff) return false; // Unique local (ULA)
-    if (first >= 0xfe80 && first <= 0xfebf) return false; // Link-local
-    if (first >= 0xff00) return false; // Multicast
+    // Only allow global unicast `2000::/3` (0x2000..0x3fff); rejects loopback, ULA, link-local,
+    // site-local (`fec0::/10`), NAT64 (`64:ff9b::`), IPv4-compatible (`::127.0.0.1`),
+    // IPv4-translated (`::ffff:0:127.0.0.1`), discard, multicast, etc.
+    if ((first & 0xe000) !== 0x2000) return false;
+    // IANA IETF Protocol Assignments `2001:0000::/23` (Teredo `2001::/32`, benchmarking, ORCHID, etc.)
+    if (first === 0x2001 && (groups[1]! & 0xfe00) === 0x0000) return false;
+    // Documentation `2001:db8::/32`
+    if (first === 0x2001 && groups[1] === 0x0db8) return false;
+    // 6to4 `2002::/16`
+    if (first === 0x2002) return false;
+    // Documentation RFC 9637 `3fff::/20`
+    if (first === 0x3fff && (groups[1]! & 0xf000) === 0x0000) return false;
     return true;
   }
   return false;
 }
 
+interface PinnedAddress {
+  readonly address: string;
+  readonly family: 4 | 6;
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new Error("Remote image fetch aborted."),
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(
+        signal.reason instanceof Error ? signal.reason : new Error("Remote image fetch aborted."),
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 async function resolveAndValidateHost(
   hostname: string,
-): Promise<{ readonly address: string; readonly family: 4 | 6 }> {
+  signal: AbortSignal,
+  options?: FetchRemoteImageOptions,
+): Promise<ReadonlyArray<PinnedAddress>> {
   const bare = hostname.replace(/^\[|\]$/g, "");
   if (NodeNet.isIP(bare) !== 0) {
-    if (!isPublicUnicastIp(bare)) {
+    if (options?.allowUnsafeForTest !== true && !isPublicUnicastIp(bare)) {
       throw new Error("Blocked non-public IP address.");
     }
-    return { address: bare, family: NodeNet.isIPv6(bare) ? 6 : 4 };
+    return [{ address: bare, family: NodeNet.isIPv6(bare) ? 6 : 4 }];
   }
   const lower = bare.toLowerCase();
-  if (lower === "localhost" || lower.endsWith(".localhost") || lower.endsWith(".local")) {
+  if (
+    options?.allowUnsafeForTest !== true &&
+    (lower === "localhost" || lower.endsWith(".localhost") || lower.endsWith(".local"))
+  ) {
     throw new Error("Blocked local hostname.");
   }
-  const records = await NodeDnsPromises.lookup(bare, { all: true, verbatim: true });
+  const lookupPromise = options?.lookupForTest
+    ? options.lookupForTest(bare)
+    : NodeDnsPromises.lookup(bare, { all: true, verbatim: true }).then((recs) =>
+        recs.map((rec) => ({ address: rec.address, family: (rec.family === 6 ? 6 : 4) as 4 | 6 })),
+      );
+  const records = await raceWithAbort(lookupPromise, signal);
   if (records.length === 0) {
     throw new Error("Could not resolve image host.");
   }
   for (const record of records) {
-    if (!isPublicUnicastIp(record.address)) {
+    if (options?.allowUnsafeForTest !== true && !isPublicUnicastIp(record.address)) {
       throw new Error("Blocked non-public resolved IP address.");
     }
   }
-  const first = records[0]!;
-  return { address: first.address, family: first.family === 6 ? 6 : 4 };
+  return records;
 }
 
 async function requestPinned(
   parsedUrl: URL,
-  pinned: { readonly address: string; readonly family: 4 | 6 },
+  pinned: ReadonlyArray<PinnedAddress>,
+  signal: AbortSignal,
+  options?: FetchRemoteImageOptions,
 ): Promise<
   | { readonly kind: "redirect"; readonly location: string }
   | { readonly kind: "body"; readonly bytes: Uint8Array }
 > {
+  if (signal.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error("Remote image fetch aborted.");
+  }
   return await new Promise((resolve, reject) => {
     const isHttps = parsedUrl.protocol === "https:";
     const transport = isHttps ? NodeHttps : NodeHttp;
+    const bareHost = parsedUrl.hostname.replace(/^\[|\]$/g, "");
+    const sendSni = isHttps && NodeNet.isIP(bareHost) === 0;
+    const budget = options?.budget;
+    let settled = false;
+    let reservedBytes = 0;
+    let activeRes: NodeHttp.IncomingMessage | null = null;
+
+    const cleanupSignal = () => {
+      signal.removeEventListener("abort", onAbort);
+    };
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanupSignal();
+      if (reservedBytes > 0) {
+        budget?.release(reservedBytes);
+        reservedBytes = 0;
+      }
+      activeRes?.destroy();
+      req.destroy();
+      reject(err);
+    };
+    const succeed = (
+      result:
+        | { readonly kind: "redirect"; readonly location: string }
+        | { readonly kind: "body"; readonly bytes: Uint8Array },
+    ) => {
+      if (settled) return;
+      settled = true;
+      cleanupSignal();
+      resolve(result);
+    };
+    const onAbort = () => {
+      fail(
+        signal.reason instanceof Error ? signal.reason : new Error("Remote image fetch aborted."),
+      );
+    };
+
     const req = transport.request(
       {
         protocol: parsedUrl.protocol,
@@ -284,72 +431,121 @@ async function requestPinned(
         port: parsedUrl.port ? Number.parseInt(parsedUrl.port, 10) : isHttps ? 443 : 80,
         path: `${parsedUrl.pathname}${parsedUrl.search}`,
         method: "GET",
-        timeout: REMOTE_IMAGE_TIMEOUT_MS,
         headers: {
           Accept: "image/png,image/jpeg,image/gif,image/webp;q=0.9,*/*;q=0.1",
           "User-Agent": "T3Code-EmailImageLoader/1.0",
         },
-        lookup: (_hostname, _options, callback) => {
-          callback(null, [{ address: pinned.address, family: pinned.family }]);
+        ...(options?.autoSelectFamily !== undefined
+          ? { autoSelectFamily: options.autoSelectFamily }
+          : {}),
+        lookup: (_hostname, lookupOptions, callback) => {
+          const wantsAll =
+            typeof lookupOptions === "object" &&
+            lookupOptions !== null &&
+            lookupOptions.all === true;
+          if (wantsAll) {
+            callback(
+              null,
+              pinned.map((entry) => ({ address: entry.address, family: entry.family })),
+            );
+          } else {
+            callback(null, pinned[0]!.address, pinned[0]!.family);
+          }
         },
-        ...(isHttps ? { servername: parsedUrl.hostname.replace(/^\[|\]$/g, "") } : {}),
+        ...(sendSni ? { servername: bareHost } : {}),
       },
       (res) => {
+        activeRes = res;
+        if (settled || signal.aborted) {
+          res.destroy();
+          return;
+        }
         const status = res.statusCode ?? 0;
         if (status >= 300 && status < 400 && typeof res.headers.location === "string") {
-          res.resume();
-          resolve({ kind: "redirect", location: res.headers.location });
+          const location = res.headers.location;
+          res.destroy();
+          succeed({ kind: "redirect", location });
           return;
         }
         if (status < 200 || status >= 300) {
-          res.resume();
-          reject(new Error(`Remote image returned HTTP ${status}.`));
+          res.destroy();
+          fail(new Error(`Remote image returned HTTP ${status}.`));
           return;
         }
         const declaredLength = Number.parseInt(String(res.headers["content-length"] ?? ""), 10);
         if (Number.isFinite(declaredLength) && declaredLength > MAX_MCP_EMAIL_IMAGE_BYTES) {
           res.destroy();
-          reject(new Error("Remote image exceeds 4 MiB limit."));
+          fail(new Error("Remote image exceeds 4 MiB limit."));
           return;
         }
         const chunks: Array<Buffer> = [];
         let total = 0;
         res.on("data", (chunk: Buffer) => {
+          if (settled) {
+            res.destroy();
+            return;
+          }
           total += chunk.byteLength;
           if (total > MAX_MCP_EMAIL_IMAGE_BYTES) {
-            res.destroy();
-            reject(new Error("Remote image exceeds 4 MiB limit."));
+            fail(new Error("Remote image exceeds 4 MiB limit."));
             return;
+          }
+          if (budget !== undefined) {
+            if (!budget.reserve(chunk.byteLength)) {
+              fail(new Error("Exceeded 12 MiB total remote image budget for this call."));
+              return;
+            }
+            reservedBytes += chunk.byteLength;
           }
           chunks.push(chunk);
         });
         res.on("end", () => {
-          resolve({ kind: "body", bytes: new Uint8Array(Buffer.concat(chunks, total)) });
+          if (settled) return;
+          if (res.destroyed && !res.complete) {
+            fail(new Error("Remote image stream interrupted."));
+            return;
+          }
+          succeed({ kind: "body", bytes: new Uint8Array(Buffer.concat(chunks, total)) });
         });
-        res.on("error", (err) => reject(err));
+        res.on("error", (err) => fail(err instanceof Error ? err : new Error(String(err))));
       },
     );
-    req.on("timeout", () => {
-      req.destroy(new Error("Remote image fetch timed out."));
-    });
-    req.on("error", (err) => reject(err));
+    signal.addEventListener("abort", onAbort, { once: true });
+    req.on("error", (err) => fail(err instanceof Error ? err : new Error(String(err))));
     req.end();
   });
 }
 
+function validatePort(parsed: URL, allowUnsafeForTest: boolean): void {
+  if (allowUnsafeForTest) return;
+  if (parsed.port === "") return;
+  const port = Number.parseInt(parsed.port, 10);
+  if (parsed.protocol === "https:" && port === 443) return;
+  if (parsed.protocol === "http:" && port === 80) return;
+  throw new Error("Remote image URLs must use standard HTTP (80) or HTTPS (443) ports.");
+}
+
 /**
- * Safely fetches a remote image over HTTP(S) with strict SSRF, DNS-rebinding, redirect,
- * size (4 MiB), timeout (10 s), and raster magic-byte enforcement.
+ * Safely fetches a remote image over HTTP(S) with strict SSRF, DNS-rebinding, standard-port,
+ * redirect (max 3), per-image size (4 MiB), streaming aggregate budget, end-to-end cancellable
+ * deadline (10 s), and raster magic-byte enforcement.
  */
-export function fetchSafeRemoteImage(rawUrl: string): Effect.Effect<FetchedEmailImage, string> {
-  return Effect.tryPromise({
-    try: async () => {
+export function fetchSafeRemoteImage(
+  rawUrl: string,
+  options?: FetchRemoteImageOptions,
+): Effect.Effect<FetchedEmailImage, string> {
+  return Effect.callback<FetchedEmailImage, string>((resume) => {
+    const controller = new AbortController();
+    const timeoutMs = options?.timeoutMs ?? REMOTE_IMAGE_TIMEOUT_MS;
+    const timer = setTimeout(() => {
+      controller.abort(new Error("Remote image fetch timed out."));
+    }, timeoutMs);
+
+    const run = async (): Promise<FetchedEmailImage> => {
       let currentUrl = rawUrl;
       for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-        let parsed: URL;
-        try {
-          parsed = new URL(currentUrl);
-        } catch {
+        const parsed = URL.parse(currentUrl);
+        if (parsed === null) {
           throw new Error("Invalid image URL.");
         }
         if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
@@ -358,17 +554,23 @@ export function fetchSafeRemoteImage(rawUrl: string): Effect.Effect<FetchedEmail
         if (parsed.username !== "" || parsed.password !== "") {
           throw new Error("Image URLs with embedded credentials are not allowed.");
         }
-        const pinned = await resolveAndValidateHost(parsed.hostname);
-        const outcome = await requestPinned(parsed, pinned);
+        validatePort(parsed, options?.allowUnsafeForTest === true);
+        const pinned = await resolveAndValidateHost(parsed.hostname, controller.signal, options);
+        const outcome = await requestPinned(parsed, pinned, controller.signal, options);
         if (outcome.kind === "redirect") {
           if (hop === MAX_REDIRECTS) {
             throw new Error("Too many redirects while fetching image.");
           }
-          currentUrl = new URL(outcome.location, parsed).toString();
+          const next = URL.parse(outcome.location, parsed.toString());
+          if (next === null) {
+            throw new Error("Invalid redirect URL while fetching image.");
+          }
+          currentUrl = next.toString();
           continue;
         }
         const mimeType = detectRasterImageMime(outcome.bytes);
         if (mimeType === null) {
+          options?.budget?.release(outcome.bytes.byteLength);
           throw new Error("Remote asset is not a supported raster image (PNG, JPEG, GIF, WebP).");
         }
         return {
@@ -378,7 +580,24 @@ export function fetchSafeRemoteImage(rawUrl: string): Effect.Effect<FetchedEmail
         };
       }
       throw new Error("Too many redirects while fetching image.");
-    },
-    catch: (cause) => (cause instanceof Error ? cause.message : "Could not fetch remote image."),
+    };
+
+    run().then(
+      (value) => {
+        clearTimeout(timer);
+        resume(Effect.succeed(value));
+      },
+      (cause) => {
+        clearTimeout(timer);
+        resume(
+          Effect.fail(cause instanceof Error ? cause.message : "Could not fetch remote image."),
+        );
+      },
+    );
+
+    return Effect.sync(() => {
+      clearTimeout(timer);
+      controller.abort(new Error("Remote image fetch cancelled."));
+    });
   });
 }

@@ -391,33 +391,155 @@ export function extractEmailImageAttachmentIds(markdown: string): ReadonlyArray<
   return ids;
 }
 
-/** Removes standalone inline email image lines matching `attachmentId` outside fenced code blocks. */
-export function removeEmailImageReferences(markdown: string, attachmentId: string): string {
-  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
-  const kept: Array<string> = [];
-  let fence: { marker: "`" | "~"; length: number } | null = null;
+/**
+ * Inserts a standalone inline email image Markdown token at `cursor` (or EOF), snapping outside
+ * any fenced code block so the rendered HTML always resolves the image instead of treating it as code.
+ */
+export function insertEmailImageInMarkdown(
+  markdown: string,
+  attachmentId: string,
+  alt: string,
+  cursor?: number,
+): { readonly body: string; readonly cursor: number } {
+  const token = formatEmailImageMarkdown(attachmentId, alt);
+  const lines = markdown.split("\n");
+  const lineStarts: Array<number> = [];
+  let offset = 0;
   for (const line of lines) {
+    lineStarts.push(offset);
+    offset += line.length + 1;
+  }
+
+  interface FenceBlock {
+    readonly startOffset: number;
+    readonly endOffset: number;
+    readonly closed: boolean;
+    readonly marker: "`" | "~";
+    readonly length: number;
+  }
+  const fences: Array<FenceBlock> = [];
+  let openFence: { startOffset: number; marker: "`" | "~"; length: number } | null = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const lineStart = lineStarts[i]!;
+    const lineEnd = lineStart + line.length;
+    if (openFence !== null) {
+      if (isEmailImageFenceClosing(line, openFence)) {
+        fences.push({
+          startOffset: openFence.startOffset,
+          endOffset: lineEnd,
+          closed: true,
+          marker: openFence.marker,
+          length: openFence.length,
+        });
+        openFence = null;
+      }
+      continue;
+    }
+    const opening = isEmailImageFenceOpening(line);
+    if (opening !== null) {
+      openFence = { startOffset: lineStart, marker: opening.marker, length: opening.length };
+    }
+  }
+  if (openFence !== null) {
+    fences.push({
+      startOffset: openFence.startOffset,
+      endOffset: markdown.length,
+      closed: false,
+      marker: openFence.marker,
+      length: openFence.length,
+    });
+  }
+
+  const requested =
+    cursor === undefined ? markdown.length : Math.max(0, Math.min(markdown.length, cursor));
+  let targetOffset = requested;
+  let closeFencePrefix = "";
+  for (const fence of fences) {
+    if (requested > fence.startOffset && requested <= fence.endOffset) {
+      targetOffset = fence.endOffset;
+      if (!fence.closed) {
+        closeFencePrefix = `\n${fence.marker.repeat(fence.length)}`;
+      }
+      break;
+    }
+  }
+
+  const rawBefore = markdown.slice(0, targetOffset) + closeFencePrefix;
+  const rawAfter = markdown.slice(targetOffset);
+  const before = rawBefore.replace(/[ \t]+$/g, "");
+  const after = rawAfter.replace(/^[ \t]+/g, "");
+
+  const leadingSep =
+    before.trim().length === 0
+      ? ""
+      : before.endsWith("\n\n")
+        ? ""
+        : before.endsWith("\n")
+          ? "\n"
+          : "\n\n";
+  const trailingSep =
+    after.trim().length === 0
+      ? ""
+      : after.startsWith("\n\n")
+        ? ""
+        : after.startsWith("\n")
+          ? "\n"
+          : "\n\n";
+  const prefix = before.trim().length === 0 ? "" : `${before}${leadingSep}`;
+  const suffix = after.trim().length === 0 ? "" : `${trailingSep}${after}`;
+  const nextBody = `${prefix}${token}${suffix}`;
+  return {
+    body: nextBody,
+    cursor: prefix.length + token.length,
+  };
+}
+
+/**
+ * Removes standalone inline email image lines matching `attachmentId` outside fenced code blocks.
+ * Returns `markdown` byte-for-byte unchanged when no token matches, and touches only the removed
+ * token's immediate separator lines when one does.
+ */
+export function removeEmailImageReferences(markdown: string, attachmentId: string): string {
+  const eol = markdown.includes("\r\n") ? "\r\n" : "\n";
+  const lines = markdown.split(/\r\n|\n|\r/);
+  const matchedIndices = new Set<number>();
+  let fence: { marker: "`" | "~"; length: number } | null = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
     if (fence !== null) {
       if (isEmailImageFenceClosing(line, fence)) fence = null;
-      kept.push(line);
       continue;
     }
     const opening = isEmailImageFenceOpening(line);
     if (opening !== null) {
       fence = opening;
-      kept.push(line);
       continue;
     }
     const parsed = parseEmailImageLine(line);
     if (parsed !== null && parsed.attachmentId === attachmentId) {
-      continue;
+      matchedIndices.add(i);
     }
-    kept.push(line);
   }
-  return kept
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  if (matchedIndices.size === 0) return markdown;
+
+  const dropIndices = new Set<number>(matchedIndices);
+  for (const idx of matchedIndices) {
+    const prevBlank = idx > 0 && !dropIndices.has(idx - 1) && lines[idx - 1]!.trim().length === 0;
+    const nextBlank =
+      idx + 1 < lines.length && !dropIndices.has(idx + 1) && lines[idx + 1]!.trim().length === 0;
+    if (prevBlank && nextBlank) {
+      // Collapse the pair of blank lines surrounding the removed block down to one separator line.
+      dropIndices.add(idx - 1);
+    } else if (prevBlank && (idx + 1 >= lines.length || dropIndices.has(idx + 1))) {
+      dropIndices.add(idx - 1);
+    } else if (nextBlank && (idx === 0 || dropIndices.has(idx - 1))) {
+      dropIndices.add(idx + 1);
+    }
+  }
+  // If removing tokens left leading/trailing blank lines adjacent to the first/last removal, trim only those.
+  const kept = lines.filter((_, i) => !dropIndices.has(i));
+  return kept.join(eol);
 }
 
 /** Converts internal `t3-email-image://` tokens to readable placeholders for the `text/plain` MIME part. */

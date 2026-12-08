@@ -83,6 +83,7 @@ export const EmailRemoteImage = Schema.Struct({
   url: Schema.String,
   alt: Schema.optional(Schema.String),
   loaded: Schema.optional(Schema.Boolean),
+  imageIndex: Schema.optional(Schema.Number),
   contentType: Schema.optional(Schema.String),
   sizeBytes: Schema.optional(Schema.Number),
   error: Schema.optional(Schema.String),
@@ -105,6 +106,7 @@ export const EmailReadResult = Schema.Struct({
   totalCharacters: Schema.Number,
   contentWarning: Schema.optional(Schema.String),
   remoteImages: Schema.optional(Schema.Array(EmailRemoteImage)),
+  remoteImagesTruncated: Schema.optional(Schema.Boolean),
   nextOffset: Schema.NullOr(Offset),
   untrusted: Schema.Literal(true),
 });

@@ -320,5 +320,14 @@ describe("ComposerEmailDraftPanel", () => {
     await expect
       .element(screen.getByRole("button", { name: "Remove inline image chart.png" }))
       .toBeVisible();
+
+    // A trailing inline image keeps an editable paragraph below it so typing adds text instead of deleting the image.
+    const editor = screen.getByTestId("email-draft-body-editor");
+    await userEvent.click(editor);
+    await userEvent.keyboard("Closing note");
+    await expect
+      .element(screen.getByRole("button", { name: "Remove inline image chart.png" }))
+      .toBeVisible();
+    await expect.element(editor.getByText(/Closing note/)).toBeVisible();
   });
 });

@@ -1051,7 +1051,13 @@ const registerEmailMediaTools = Effect.fn("McpHttpServer.registerEmailMediaTools
             fiber.context,
             McpInvocationContext.McpInvocationContext,
           );
+          const collectedImages: Array<MailInbox.McpEmailImageBlock> = [];
           return provide(handle(payload)).pipe(
+            Effect.provideService(ConnectorsHandlers.EmailMediaSink, {
+              push: (images) => {
+                collectedImages.push(...images);
+              },
+            }),
             Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
             Effect.matchCauseEffect({
               onFailure: imageToolFailure(tool.name, operation, (error) =>
@@ -1076,24 +1082,19 @@ const registerEmailMediaTools = Effect.fn("McpHttpServer.registerEmailMediaTools
                     }),
                   );
                 }
-                const raw = encodedResult as {
-                  readonly mcpImages?: ReadonlyArray<{
-                    readonly mimeType: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
-                    readonly data: string;
-                  }>;
-                  readonly [key: string]: unknown;
-                };
-                const { mcpImages, ...metadata } = raw;
-                const imageBlocks = (mcpImages ?? []).map((img) => ({
+                const imageBlocks = collectedImages.map((img) => ({
                   type: "image" as const,
-                  data: new Uint8Array(Buffer.from(img.data, "base64")),
+                  data: img.data,
                   mimeType: img.mimeType,
                 }));
                 return Effect.succeed(
                   new McpSchema.CallToolResult({
                     isError: false,
-                    structuredContent: metadata,
-                    content: [{ type: "text", text: JSON.stringify(metadata) }, ...imageBlocks],
+                    structuredContent: encodedResult,
+                    content: [
+                      { type: "text", text: JSON.stringify(encodedResult) },
+                      ...imageBlocks,
+                    ],
                   }),
                 );
               },

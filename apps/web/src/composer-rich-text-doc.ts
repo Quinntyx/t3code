@@ -562,14 +562,15 @@ const ComposerHorizontalRuleExtension = HorizontalRule.extend({
   },
 });
 
-function isTrailingLineAfterRule(doc: ProseMirrorNode, index: number): boolean {
+function isTrailingLineAfterBlockAtom(doc: ProseMirrorNode, index: number): boolean {
   const block = doc.child(index);
+  const prevType = index > 0 ? doc.child(index - 1).type.name : null;
   return (
     index === doc.childCount - 1 &&
     index > 0 &&
     block.type.name === "paragraph" &&
     block.content.size === 0 &&
-    doc.child(index - 1).type.name === "horizontalRule"
+    (prevType === "horizontalRule" || prevType === "emailImage")
   );
 }
 
@@ -626,6 +627,18 @@ export const ComposerEmailImageExtension = Node.create({
   },
   renderHTML({ HTMLAttributes }) {
     return ["div", mergeAttributes(HTMLAttributes, { "data-email-image": "" })];
+  },
+  addProseMirrorPlugins() {
+    return [
+      ...(this.parent?.() ?? []),
+      new Plugin({
+        appendTransaction: (transactions, _, state) => {
+          if (!transactions.some((tr) => tr.docChanged)) return null;
+          if (state.doc.lastChild?.type.name !== "emailImage") return null;
+          return state.tr.insert(state.doc.content.size, state.schema.nodes.paragraph!.create());
+        },
+      }),
+    ];
   },
 });
 
@@ -1263,7 +1276,10 @@ export function buildDocJson(
   },
 ) {
   const content = buildTiptapContent(value, skillLabelFor, options);
-  if (content.at(-1)?.type === "horizontalRule") content.push({ type: "paragraph" });
+  const lastType = content.at(-1)?.type;
+  if (lastType === "horizontalRule" || lastType === "emailImage") {
+    content.push({ type: "paragraph" });
+  }
   return { type: "doc", content };
 }
 
@@ -1829,7 +1845,9 @@ function serializeDoc(doc: ProseMirrorNode): RichDocMap {
       typeof (block.attrs as Record<string, unknown>).attachmentId === "string" &&
       ((block.attrs as Record<string, unknown>).attachmentId as string).length === 0;
     if (!isPendingScratchImage) {
-      if (emittedBlockCount > 0 && !isTrailingLineAfterRule(doc, blockIndex)) pushBreakRun(acc);
+      if (emittedBlockCount > 0 && !isTrailingLineAfterBlockAtom(doc, blockIndex)) {
+        pushBreakRun(acc);
+      }
       if (emittedBlockCount > 0 && needsBlankLineBetween(blocks, blockIndex)) {
         pushBlankLineRun(acc, pmBlockStart + 1);
       }

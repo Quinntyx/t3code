@@ -1613,10 +1613,19 @@ function emailImageDoc(value: string) {
 }
 
 describe("email inline image blocks", () => {
-  it("round-trips standalone email image lines with alt text", () => {
+  it("round-trips standalone email image lines with alt text and keeps a trailing editable paragraph", () => {
     const imgLine = formatEmailImageMarkdown("att-1", "hero [v2].png");
     const source = `Intro\n\n${imgLine}\n\nAfter`;
     expect(serializeEditorDoc(emailImageDoc(source)).value).toBe(source);
+
+    const trailingDoc = emailImageDoc(`Intro\n\n${imgLine}`);
+    expect(trailingDoc.lastChild?.type.name).toBe("paragraph");
+    expect(serializeEditorDoc(trailingDoc).value).toBe(`Intro\n\n${imgLine}`);
+
+    const soloDoc = emailImageDoc(imgLine);
+    expect(soloDoc.childCount).toBe(2);
+    expect(soloDoc.lastChild?.type.name).toBe("paragraph");
+    expect(serializeEditorDoc(soloDoc).value).toBe(imgLine);
   });
 
   it("leaves email image lines as literal text when disabled", () => {

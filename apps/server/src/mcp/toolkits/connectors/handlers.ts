@@ -1,4 +1,5 @@
 import { OrchestratorMcpFailure, type EmailInboxError } from "@t3tools/contracts";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
@@ -28,13 +29,25 @@ const inboxFailure = (error: EmailInboxError) =>
     message: error.message,
   });
 
-const encodeMediaImages = (images: ReadonlyArray<MailInbox.McpEmailImageBlock>) =>
+/**
+ * Per-invocation sink that receives raw vision image blocks produced by email media tools,
+ * avoiding redundant base64 encode/decode cycles and keeping tool result schemas pure.
+ */
+export class EmailMediaSink extends Context.Service<
+  EmailMediaSink,
+  {
+    readonly push: (images: ReadonlyArray<MailInbox.McpEmailImageBlock>) => void;
+  }
+>()("t3/mcp/toolkits/connectors/handlers/EmailMediaSink") {}
+
+const emitMediaImages = (images: ReadonlyArray<MailInbox.McpEmailImageBlock>) =>
   images.length === 0
-    ? undefined
-    : images.map((img) => ({
-        mimeType: img.mimeType,
-        data: Buffer.from(img.data).toString("base64"),
-      }));
+    ? Effect.void
+    : Effect.serviceOption(EmailMediaSink).pipe(
+        Effect.tap((sink) =>
+          Option.isSome(sink) ? Effect.sync(() => sink.value.push(images)) : Effect.void,
+        ),
+      );
 
 /**
  * The email connector's state. `compose_email` acts as the calling thread, so outside clients
@@ -190,20 +203,16 @@ export const layerMedia = McpToolAccess.toLayer(ConnectorsMediaToolkit, {
   email_read: McpToolAccess.readsAsCaller((input) =>
     MailInbox.MailInbox.pipe(
       Effect.flatMap((inbox) => inbox.readWithMedia(input)),
-      Effect.map(({ result, images }) => {
-        const mcpImages = encodeMediaImages(images);
-        return mcpImages === undefined ? result : { ...result, mcpImages };
-      }),
+      Effect.tap(({ images }) => emitMediaImages(images)),
+      Effect.map(({ result }) => result),
       Effect.mapError(inboxFailure),
     ),
   ),
   email_attachment: McpToolAccess.readsAsCaller((input) =>
     MailInbox.MailInbox.pipe(
       Effect.flatMap((inbox) => inbox.attachmentWithMedia(input)),
-      Effect.map(({ result, images }) => {
-        const mcpImages = encodeMediaImages(images);
-        return mcpImages === undefined ? result : { ...result, mcpImages };
-      }),
+      Effect.tap(({ images }) => emitMediaImages(images)),
+      Effect.map(({ result }) => result),
       Effect.mapError(inboxFailure),
     ),
   ),
@@ -229,8 +238,8 @@ export const layerMedia = McpToolAccess.toLayer(ConnectorsMediaToolkit, {
         threadId: thread.thread.threadId,
         request,
       });
-      const mcpImages = encodeMediaImages(images);
-      return mcpImages === undefined ? result : { ...result, mcpImages };
+      yield* emitMediaImages(images);
+      return result;
     }),
   ),
 });

@@ -68,6 +68,11 @@ const withService = <A, E>(
     readonly baseDir?: string;
     readonly attachmentsDir?: string;
     readonly replyHeaders?: Readonly<Record<string, string>>;
+    readonly inboxAttachmentBytes?: () => Effect.Effect<{
+      readonly contentType: string;
+      readonly filename?: string;
+      readonly bytes: Uint8Array;
+    }>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -134,12 +139,14 @@ const withService = <A, E>(
             nextOffset: null,
             freshness: "existing_index_remote_unverified" as const,
           }),
-        attachmentBytes: () =>
-          Effect.succeed({
-            contentType: "application/pdf",
-            filename: "agenda.pdf",
-            bytes: new Uint8Array([1, 2, 3, 4]),
-          }),
+        attachmentBytes:
+          options.inboxAttachmentBytes ??
+          (() =>
+            Effect.succeed({
+              contentType: "application/pdf",
+              filename: "agenda.pdf",
+              bytes: new Uint8Array([1, 2, 3, 4]),
+            })),
         replyContext: () =>
           Effect.succeed({
             account: "gmail",
@@ -2058,6 +2065,339 @@ it.live(
             }),
           { workspaceRoot, baseDir, attachmentsDir },
         );
+
+        // Client toggling a fake .png host file (non-image bytes) to inline is rejected,
+        // and a no-match removeAttachmentIds preserves body (including code fences) byte-for-byte.
+        const fakePngPath = path.join(workspaceRoot, "fake.png");
+        yield* fs.writeFileString(fakePngPath, "<svg>not-raster</svg>");
+        const fencedBody = "Before\n\n```ts\nconst a = 1;\n\n\nconst b = 2;\n```\n\nAfter";
+        yield* withService(
+          ({ service }) =>
+            Effect.gen(function* () {
+              const fakeDraft = yield* service.draft({
+                threadId,
+                providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                requestNamespace: "test",
+                request: {
+                  to: ["alice@example.com"],
+                  subject: "Fake PNG",
+                  body: fencedBody,
+                  attachments: [{ path: fakePngPath }],
+                },
+              });
+              if (fakeDraft.status !== "pending") assert.fail("expected pending");
+              const fakeRead = yield* service.readDraft({
+                threadId,
+                requestNamespace: "test",
+                request: { turnItemId: fakeDraft.turnItemId },
+              });
+              const fakeAtt = fakeRead.draft.attachments[0]!;
+              const toggleRejected = yield* service
+                .updateDraft({
+                  threadId,
+                  turnItemId: fakeDraft.turnItemId,
+                  baseRevision: fakeRead.revision,
+                  draft: {
+                    account: fakeRead.draft.account,
+                    to: fakeRead.draft.to,
+                    cc: fakeRead.draft.cc,
+                    bcc: fakeRead.draft.bcc,
+                    subject: fakeRead.draft.subject,
+                    body: fakeRead.draft.body,
+                    attachments: [
+                      {
+                        id: fakeAtt.id,
+                        filename: fakeAtt.filename,
+                        mimeType: "image/png",
+                        sizeBytes: fakeAtt.sizeBytes,
+                        disposition: "inline",
+                        source: { kind: "host_file", path: fakePngPath },
+                      },
+                    ],
+                  },
+                })
+                .pipe(Effect.flip);
+              assert.equal(toggleRejected.reason, "invalid_attachment");
+
+              // No-match removeAttachmentIds must not mutate unrelated body lines or code fences.
+              yield* service.editDraft({
+                threadId,
+                requestNamespace: "test",
+                request: {
+                  turnItemId: fakeDraft.turnItemId,
+                  expectedRevision: fakeRead.revision,
+                  removeAttachmentIds: ["does-not-exist"],
+                },
+              });
+              const afterNoopRemove = yield* service.readDraft({
+                threadId,
+                requestNamespace: "test",
+                request: { turnItemId: fakeDraft.turnItemId },
+              });
+              assert.equal(afterNoopRemove.draft.body, fencedBody);
+            }),
+          { workspaceRoot, baseDir, attachmentsDir },
+        );
+
+        // Extensionless inbox PNG stages with a verified "-png" ID suffix so AssetAccess serves inline.
+        yield* withService(
+          ({ service }) =>
+            Effect.gen(function* () {
+              const inboxInlineDraft = yield* service.draft({
+                threadId,
+                providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                requestNamespace: "test",
+                request: {
+                  to: ["alice@example.com"],
+                  subject: "Extensionless inbox image",
+                  body: "See image:",
+                  attachments: [
+                    {
+                      inboxMessage: { account: "school", messageId: "msg-img" },
+                      part: 2,
+                      inline: true,
+                    },
+                  ],
+                },
+              });
+              if (inboxInlineDraft.status !== "pending") assert.fail("expected pending");
+              const stagedItem = (yield* service.readDraft({
+                threadId,
+                requestNamespace: "test",
+                request: { turnItemId: inboxInlineDraft.turnItemId },
+              })).draft;
+              assert.equal(stagedItem.attachments[0]?.disposition, "inline");
+              assert.equal(stagedItem.attachments[0]?.mimeType, "image/png");
+              const stagedFiles = yield* fs.readDirectory(attachmentsDir);
+              assert.isTrue(
+                stagedFiles.some((name) => name.endsWith(".png")),
+                `expected verified .png staged file, got: ${stagedFiles.join(", ")}`,
+              );
+            }),
+          {
+            workspaceRoot,
+            baseDir,
+            attachmentsDir,
+            inboxAttachmentBytes: () =>
+              Effect.succeed({
+                contentType: "application/octet-stream",
+                bytes: pngBytes,
+              }),
+          },
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+    ),
+);
+
+it.effect(
+  "persists durable send-attempt state across service restarts to prevent duplicate sends",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-email-send-ledger-" });
+        const baseDir = path.join(tempRoot, "t3home");
+        const attachmentsDir = path.join(baseDir, "userdata", "attachments");
+        const ledgerDir = path.join(baseDir, "userdata", "email-send-ledger");
+        yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+        yield* fs.makeDirectory(ledgerDir, { recursive: true });
+
+        const testProjectId = ProjectId.make("proj-ledger");
+        const testProviderInstanceId = ProviderInstanceId.make("codex");
+        const makeLedgerLayer = (state: {
+          card: {
+            id: TurnItemId;
+            draft: OrchestrationV2EmailDraft;
+            rev: number;
+            seenRev: number;
+            status: OrchestrationV2EmailRequestStatus;
+          };
+          failSentCommit: boolean;
+          sentCount: number;
+          onSentCommitAttempt?: Deferred.Deferred<void>;
+        }) =>
+          EmailRequests.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                NodeCrypto.layer,
+                NodeServices.layer,
+                Layer.succeed(ServerConfig.ServerConfig, {
+                  baseDir,
+                  attachmentsDir,
+                } as never),
+                Layer.succeed(
+                  Mailer.Mailer,
+                  Mailer.Mailer.of({
+                    accounts: Effect.succeed(accounts),
+                    report: Effect.succeed({ file: "accounts.conf", accounts: [] }),
+                    send: () =>
+                      Effect.sync(() => {
+                        state.sentCount += 1;
+                      }),
+                  }),
+                ),
+                Layer.succeed(ThreadManagementService.ThreadManagementService, {
+                  getThreadRecords: () =>
+                    Effect.sync(
+                      () =>
+                        ({
+                          thread: {
+                            id: threadId,
+                            projectId: testProjectId,
+                            worktreePath: null,
+                            deletedAt: null,
+                          },
+                          runs: [
+                            {
+                              id: "run-1",
+                              rootNodeId: "node-root",
+                              providerInstanceId: testProviderInstanceId,
+                              status: "running",
+                            },
+                          ],
+                          turnItems: [
+                            {
+                              id: state.card.id,
+                              threadId,
+                              runId: "run-1",
+                              nodeId: "node-root",
+                              ordinal: 1,
+                              type: "email_request",
+                              accounts,
+                              draft: state.card.draft,
+                              initialDraft: state.card.draft,
+                              lastAgentDraft: state.card.draft,
+                              draftRevision: state.card.rev,
+                              agentSeenRevision: state.card.seenRev,
+                              lastEditedBy: "agent",
+                              emailStatus: state.card.status,
+                            },
+                          ],
+                        }) as never,
+                    ),
+                  dispatch: (command: OrchestrationV2ServerCommand) =>
+                    Effect.gen(function* () {
+                      if (command.type !== "email_request.record") {
+                        return {} as never;
+                      }
+                      if (command.emailStatus === "sent" && state.failSentCommit) {
+                        if (state.onSentCommitAttempt !== undefined) {
+                          yield* Deferred.succeed(state.onSentCommitAttempt, undefined);
+                        }
+                        return yield* Effect.fail(new Error("transient db lock") as never);
+                      }
+                      state.card = {
+                        id: command.turnItemId,
+                        draft: command.draft,
+                        rev: command.draftRevision ?? 1,
+                        seenRev: command.agentSeenRevision ?? 1,
+                        status: command.emailStatus,
+                      };
+                      return {} as never;
+                    }),
+                } as never),
+              ),
+            ),
+          );
+
+        // 1. Interrupted mid-SMTP crash (durable "sending" entry on disk) refuses silent duplicate send
+        //    for the same revision, and allows sending once a user edit advances the revision.
+        const stuckId = TurnItemId.make("turn-item:email-request:stuck");
+        yield* fs.writeFileString(
+          path.join(ledgerDir, `${encodeURIComponent(stuckId)}.json`),
+          JSON.stringify({ state: "sending", revision: 1 }),
+        );
+        const stuckState = {
+          card: {
+            id: stuckId,
+            draft: drafted,
+            rev: 1,
+            seenRev: 1,
+            status: "pending" as OrchestrationV2EmailRequestStatus,
+          },
+          failSentCommit: false,
+          sentCount: 0,
+        };
+        yield* Effect.gen(function* () {
+          const service = yield* EmailRequests.EmailRequests;
+          const blocked = yield* service
+            .answer({
+              threadId,
+              turnItemId: stuckId,
+              baseRevision: 1,
+              answer: { type: "send", draft: drafted },
+            })
+            .pipe(Effect.flip);
+          assert.equal(blocked.reason, "send_failed");
+          assert.include(blocked.detail ?? "", "interrupted before completion");
+          assert.equal(stuckState.sentCount, 0);
+
+          const editedDraft = { ...drafted, subject: "Confirmed resend" };
+          const updated = yield* service.updateDraft({
+            threadId,
+            turnItemId: stuckId,
+            baseRevision: 1,
+            draft: editedDraft,
+          });
+          yield* service.answer({
+            threadId,
+            turnItemId: stuckId,
+            baseRevision: updated.revision,
+            answer: { type: "send", draft: editedDraft },
+          });
+          assert.equal(stuckState.sentCount, 1);
+          assert.equal(stuckState.card.status, "sent");
+        }).pipe(Effect.provide(makeLedgerLayer(stuckState)));
+
+        // 2. Crash after SMTP succeeded but before orchestrator `sent` commit: a fresh EmailRequests
+        //    instance loads the durable "sent" ledger and finalizes without invoking mailer.send again.
+        const postSmtpId = TurnItemId.make("turn-item:email-request:post-smtp");
+        const firstAttemptReached = yield* Deferred.make<void>();
+        const postSmtpState = {
+          card: {
+            id: postSmtpId,
+            draft: drafted,
+            rev: 1,
+            seenRev: 1,
+            status: "pending" as OrchestrationV2EmailRequestStatus,
+          },
+          failSentCommit: true,
+          sentCount: 0,
+          onSentCommitAttempt: firstAttemptReached,
+        };
+        yield* Effect.gen(function* () {
+          const service = yield* EmailRequests.EmailRequests;
+          const fiber = yield* service
+            .answer({
+              threadId,
+              turnItemId: postSmtpId,
+              baseRevision: 1,
+              answer: { type: "send", draft: drafted },
+            })
+            .pipe(Effect.flip, Effect.forkChild);
+          yield* Deferred.await(firstAttemptReached);
+          for (let i = 0; i < 6; i += 1) {
+            yield* TestClock.adjust("2 seconds");
+          }
+          const failedCommit = yield* Fiber.join(fiber);
+          assert.equal(failedCommit.reason, "record_failed");
+          assert.equal(postSmtpState.sentCount, 1);
+        }).pipe(Effect.provide(makeLedgerLayer(postSmtpState)));
+
+        // Fresh EmailRequests instance (empty in-memory map, simulating process restart):
+        postSmtpState.failSentCommit = false;
+        yield* Effect.gen(function* () {
+          const service = yield* EmailRequests.EmailRequests;
+          yield* service.answer({
+            threadId,
+            turnItemId: postSmtpId,
+            baseRevision: 1,
+            answer: { type: "send", draft: drafted },
+          });
+          assert.equal(postSmtpState.sentCount, 1);
+          assert.equal(postSmtpState.card.status, "sent");
+        }).pipe(Effect.provide(makeLedgerLayer(postSmtpState)));
       }).pipe(Effect.provide(NodeServices.layer)),
     ),
 );

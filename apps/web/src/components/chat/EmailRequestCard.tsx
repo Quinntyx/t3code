@@ -9,7 +9,6 @@ import {
   emailRequestDisplay,
   emailRequestFailureMessage,
   interpretEmailDraftUpdateFailure,
-  pruneUnreferencedInlineAttachments,
   removeEmailAttachment,
   toggleEmailAttachmentInline,
   validateEmailAttachmentBatch,
@@ -527,26 +526,62 @@ export function EmailDraftComposer(props: {
     emailDraftController.setOperationError(props.environmentId, item.threadId, item.id, message);
   };
 
+  const inferImageMimeFromFilename = (name: string): string | null => {
+    const ext = name.toLowerCase().split(".").pop();
+    switch (ext) {
+      case "png":
+        return "image/png";
+      case "jpg":
+      case "jpeg":
+        return "image/jpeg";
+      case "gif":
+        return "image/gif";
+      case "webp":
+        return "image/webp";
+      default:
+        return null;
+    }
+  };
+
+  const ensureInlineImageUploadName = (name: string, mimeType: string): string => {
+    if (inferImageMimeFromFilename(name) !== null) return name;
+    const ext =
+      mimeType === "image/png"
+        ? "png"
+        : mimeType === "image/jpeg"
+          ? "jpg"
+          : mimeType === "image/gif"
+            ? "gif"
+            : mimeType === "image/webp"
+              ? "webp"
+              : null;
+    return ext === null ? name : `${name}.${ext}`;
+  };
+
   const uploadSingleFile = async (
     file: File,
     safeName: string,
     releaseSlot: () => void,
     inlineImage: boolean,
     insertCursor?: number,
-  ) => {
+    anchorBody?: string,
+  ): Promise<{ readonly nextCursor?: number; readonly nextBody?: string }> => {
     const connection = readPreparedConnection(props.environmentId);
     if (!connection) {
       releaseSlot();
       recordDraftOperationError(gt("Not connected to this environment."));
-      return;
+      return {};
     }
-    const mimeType = (file.type || "application/octet-stream").slice(0, 100);
+    const inferredMime =
+      file.type.trim() || inferImageMimeFromFilename(safeName) || "application/octet-stream";
+    const mimeType = inferredMime.slice(0, 100);
     const shouldInline = inlineImage && isInlineImageMimeType(mimeType);
+    const uploadName = shouldInline ? ensureInlineImageUploadName(safeName, mimeType) : safeName;
     const uploadMeta = await createUploadUrl({
       environmentId: props.environmentId,
       input: {
         type: "file",
-        name: safeName.slice(0, 255),
+        name: uploadName.slice(0, 255),
         mimeType,
         sizeBytes: file.size,
       },
@@ -565,7 +600,7 @@ export function EmailDraftComposer(props: {
             : gt("Could not upload “{name}”.", { name: safeName });
         recordDraftOperationError(detail);
       }
-      return;
+      return {};
     }
     const uploadUrl = resolveAssetUrl(connection.httpBaseUrl, uploadMeta.value.relativeUrl);
     if (!uploadUrl) {
@@ -577,7 +612,7 @@ export function EmailDraftComposer(props: {
       recordDraftOperationError(
         gt("Could not resolve upload URL for “{name}”.", { name: safeName }),
       );
-      return;
+      return {};
     }
     let response: Response;
     try {
@@ -601,7 +636,7 @@ export function EmailDraftComposer(props: {
         input: { attachmentId: uploadMeta.value.attachmentId },
       });
       recordDraftOperationError(gt("Upload failed for “{name}”.", { name: safeName }));
-      return;
+      return {};
     }
     const attId = randomUUID();
     const nextAttachment: OrchestrationV2EmailAttachment = {
@@ -625,7 +660,10 @@ export function EmailDraftComposer(props: {
       item,
       [nextAttachment],
       shouldInline && insertCursor !== undefined
-        ? { insertInlineAtCursor: insertCursor }
+        ? {
+            insertInlineAtCursor: insertCursor,
+            ...(anchorBody !== undefined ? { anchorBody } : {}),
+          }
         : undefined,
     );
     if (appended === null) {
@@ -638,7 +676,19 @@ export function EmailDraftComposer(props: {
         environmentId: props.environmentId,
         input: { attachmentId: uploadMeta.value.attachmentId },
       });
+      return {};
     }
+    if (shouldInline) {
+      const tokenNeedle = `t3-email-image://${attId})`;
+      const tokenPos = appended.fields.body.indexOf(tokenNeedle);
+      const afterToken =
+        tokenPos >= 0 ? tokenPos + tokenNeedle.length : appended.fields.body.length;
+      return { nextCursor: afterToken, nextBody: appended.fields.body };
+    }
+    return {
+      ...(insertCursor !== undefined ? { nextCursor: insertCursor } : {}),
+      ...(anchorBody !== undefined ? { nextBody: anchorBody } : {}),
+    };
   };
 
   const uploadFiles = async (
@@ -686,23 +736,26 @@ export function EmailDraftComposer(props: {
     ]);
     const runBatch = async () => {
       let nextCursor = options?.insertCursor;
+      let anchorBody: string | undefined = snap.fields.body;
       for (const { file, safeName, tempId, releaseSlot } of batchEntries) {
-        await uploadSingleFile(
+        const result = await uploadSingleFile(
           file,
           safeName,
           releaseSlot,
           options?.inlineImages === true,
           nextCursor,
+          anchorBody,
         )
           .catch(() => {
             recordDraftOperationError(gt("Could not upload “{name}”.", { name: safeName }));
+            return {} as { readonly nextCursor?: number; readonly nextBody?: string };
           })
           .finally(() => {
             releaseSlot();
             setUploading((current) => current.filter((entry) => entry.tempId !== tempId));
           });
-        // Subsequent inline images in the same batch append cleanly after the updated body.
-        nextCursor = undefined;
+        nextCursor = result.nextCursor;
+        anchorBody = result.nextBody;
       }
     };
     await runBatch().finally(() => {
@@ -806,6 +859,7 @@ export function EmailDraftComposer(props: {
         filename: att.filename,
       };
     },
+    onRemove: removeAttachment,
   };
 
   const send = async (type: "send" | "discard") => {
@@ -1120,14 +1174,7 @@ export function EmailDraftComposer(props: {
               setBodyCursor(nextCursor);
               if (textChanged) {
                 const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
-                const nextAttachments = pruneUnreferencedInlineAttachments(
-                  nextValue,
-                  latest.attachments,
-                );
-                applyLocalChange(
-                  { ...latest, body: nextValue, attachments: nextAttachments },
-                  nextAttachments !== latest.attachments,
-                );
+                applyLocalChange({ ...latest, body: nextValue });
               }
             }}
             onCommandKeyDown={(key, event) => {
