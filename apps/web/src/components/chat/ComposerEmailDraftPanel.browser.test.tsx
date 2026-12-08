@@ -269,4 +269,56 @@ describe("ComposerEmailDraftPanel", () => {
     });
     await expect.element(screen.getByLabelText("Cc")).toHaveValue("");
   });
+
+  it("renders inline email images in TipTap and toggles inline disposition", async () => {
+    setup();
+    const base = makeEmailItem(
+      "email-inline",
+      "Visual update",
+      "Intro\n\n![chart.png](t3-email-image://img-1)\n\nOutro",
+      1,
+    );
+    const draftWithInlineImage: EmailRequestItem = {
+      ...base,
+      draft: {
+        ...base.draft,
+        attachments: [
+          {
+            id: "img-1",
+            filename: "chart.png",
+            mimeType: "image/png",
+            sizeBytes: 2048,
+            disposition: "inline",
+            contentId: "img-1@t3code.inline",
+            source: { kind: "uploaded", attachmentId: "att-img-1" },
+          },
+        ],
+      },
+    };
+    await using screen = await render(
+      <ComposerEmailDraftPanel
+        environmentId={envId}
+        threadId={threadId}
+        pendingEmailRequests={[draftWithInlineImage]}
+      />,
+    );
+
+    await expect.element(screen.getByRole("button", { name: "Insert image" })).toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: "Remove inline image chart.png" }))
+      .toBeVisible();
+
+    // Toggling the chip from Inline to regular attachment removes the inline node and saves.
+    await userEvent.click(screen.getByRole("button", { name: "Inline" }));
+    await expect.element(screen.getByRole("button", { name: "Make inline" })).toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: "Remove inline image chart.png" }))
+      .not.toBeInTheDocument();
+
+    // Toggling back to inline restores the inline TipTap image node.
+    await userEvent.click(screen.getByRole("button", { name: "Make inline" }));
+    await expect
+      .element(screen.getByRole("button", { name: "Remove inline image chart.png" }))
+      .toBeVisible();
+  });
 });

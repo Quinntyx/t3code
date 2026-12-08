@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { renderEmailMarkdownToHtml } from "./emailHtml.ts";
+import { formatEmailImageMarkdown, renderEmailPlainText } from "./emailText.ts";
 
 describe("renderEmailMarkdownToHtml", () => {
   it("renders rich markdown blocks, inline formatting, links, and task lists into inline-styled HTML", () => {
@@ -197,5 +198,26 @@ describe("renderEmailMarkdownToHtml", () => {
     // Unclosed single backtick before a double-backtick sequence does not suppress links like TipTap.
     const tickMismatch = renderEmailMarkdownToHtml("`a `` [link](https://example.com) `");
     expect(tickMismatch).toContain('href="https://example.com"');
+
+    // Inline email image tokens resolve to CID <img> tags in HTML and readable placeholders in plain text.
+    const inlineBody = [
+      "Here is the chart:",
+      "",
+      formatEmailImageMarkdown("img-chart", "Q4 Chart"),
+      "",
+      "Unresolved ![remote](https://example.com/pixel.png) stays literal.",
+    ].join("\n");
+    const inlineHtml = renderEmailMarkdownToHtml(inlineBody, {
+      resolveInlineImage: (id) =>
+        id === "img-chart" ? { cid: "img-chart@t3code.inline", alt: "chart.png" } : null,
+    });
+    expect(inlineHtml).toContain(
+      '<img src="cid:img-chart@t3code.inline" alt="Q4 Chart" style="max-width:100%;height:auto;display:block;border-radius:6px;" />',
+    );
+    expect(inlineHtml).not.toContain('src="https://example.com/pixel.png"');
+    expect(inlineHtml).toContain("![remote](");
+    const plainText = renderEmailPlainText(inlineBody);
+    expect(plainText).toContain("[Image: Q4 Chart]");
+    expect(plainText).not.toContain("t3-email-image://");
   });
 });

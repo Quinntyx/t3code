@@ -753,7 +753,7 @@ it("lists enabled feature tools and sends chips as T3 projects them", () => {
     [undefined, []],
     [
       { drafts: true, inbox: false, tagging: true },
-      ["compose_email", "read_email_draft", "edit_email_draft"],
+      ["compose_email", "read_email_draft", "edit_email_draft", "read_email_draft_attachment"],
     ],
     [
       { drafts: false, inbox: true, tagging: false },
@@ -765,6 +765,7 @@ it("lists enabled feature tools and sends chips as T3 projects them", () => {
         "compose_email",
         "read_email_draft",
         "edit_email_draft",
+        "read_email_draft_attachment",
         "email_accounts",
         "email_search",
         "email_read",
@@ -785,7 +786,8 @@ it("lists enabled feature tools and sends chips as T3 projects them", () => {
           name.startsWith("email_") ||
           name === "compose_email" ||
           name === "read_email_draft" ||
-          name === "edit_email_draft",
+          name === "edit_email_draft" ||
+          name === "read_email_draft_attachment",
       );
     assert.deepEqual(enabled, [...expected]);
   }

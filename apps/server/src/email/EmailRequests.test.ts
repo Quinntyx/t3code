@@ -1867,3 +1867,197 @@ it.live(
       }).pipe(Effect.provide(NodeServices.layer)),
     ),
 );
+
+it.live(
+  "supports inline CID image attachments and lets the agent read user-uploaded image, text, and binary draft attachments",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmpRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-email-inline-read-" });
+        const workspaceRoot = path.join(tmpRoot, "repo");
+        const baseDir = path.join(tmpRoot, "t3");
+        const attachmentsDir = path.join(baseDir, "attachments");
+        yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+        yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+
+        const pngBytes = new Uint8Array([
+          0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        ]);
+        const wsPngPath = path.join(workspaceRoot, "chart.png");
+        const wsTxtPath = path.join(workspaceRoot, "notes.txt");
+        yield* fs.writeFile(wsPngPath, pngBytes);
+        yield* fs.writeFileString(wsTxtPath, "not-an-image");
+
+        const pendingPngId = createPendingAttachmentId("png")!;
+        const pendingTxtId = createPendingAttachmentId("txt")!;
+        const pendingPdfId = createPendingAttachmentId("pdf")!;
+        for (const [id, name, mimeType, data] of [
+          [pendingPngId, "user.png", "image/png", pngBytes],
+          [
+            pendingTxtId,
+            "notes.txt",
+            "text/plain",
+            new TextEncoder().encode("User uploaded notes"),
+          ],
+          [pendingPdfId, "doc.pdf", "application/pdf", new TextEncoder().encode("%PDF-1.7 binary")],
+        ] as const) {
+          const target = resolveAttachmentPath({
+            attachmentsDir,
+            attachment: {
+              type: "file",
+              id,
+              name,
+              mimeType,
+              sizeBytes: data.byteLength,
+            },
+          })!;
+          yield* fs.writeFile(target, data);
+        }
+
+        yield* withService(
+          ({ service }) =>
+            Effect.gen(function* () {
+              // Non-image inline attachment is rejected cleanly.
+              const badInline = yield* service
+                .draft({
+                  threadId,
+                  providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                  requestNamespace: "test",
+                  request: {
+                    to: ["alice@example.com"],
+                    subject: "Bad inline",
+                    body: "Hi",
+                    attachments: [{ path: wsTxtPath, inline: true }],
+                  },
+                })
+                .pipe(Effect.flip);
+              assert.equal(badInline.code, "invalid_request");
+
+              // Agent creates a draft with an inline workspace PNG -> auto-appends inline token.
+              const created = yield* service.draft({
+                threadId,
+                providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                requestNamespace: "test",
+                request: {
+                  to: ["alice@example.com"],
+                  subject: "Inline chart",
+                  body: "See chart:",
+                  attachments: [{ path: wsPngPath, inline: true, id: "chart-1" }],
+                },
+              });
+              if (created.status !== "pending") assert.fail("expected pending");
+              const readRev1 = yield* service.readDraft({
+                threadId,
+                requestNamespace: "test",
+                request: { turnItemId: created.turnItemId },
+              });
+              assert.include(readRev1.draft.body, "![chart.png](t3-email-image://chart-1)");
+              assert.equal(readRev1.draft.attachments[0]?.disposition, "inline");
+
+              // User uploads an inline PNG, a UTF-8 text file, and a PDF onto the draft.
+              const rev2 = yield* service.updateDraft({
+                threadId,
+                turnItemId: created.turnItemId,
+                baseRevision: 1,
+                draft: {
+                  account: "gmail",
+                  to: ["alice@example.com"],
+                  cc: [],
+                  bcc: [],
+                  subject: "Inline chart",
+                  body: `${readRev1.draft.body}\n\n![user.png](t3-email-image://u-img)`,
+                  attachments: [
+                    {
+                      id: "chart-1",
+                      filename: "chart.png",
+                      mimeType: "image/png",
+                      sizeBytes: pngBytes.byteLength,
+                      disposition: "inline",
+                      source: { kind: "host_file", path: wsPngPath },
+                    },
+                    {
+                      id: "u-img",
+                      filename: "user.png",
+                      mimeType: "image/png",
+                      sizeBytes: pngBytes.byteLength,
+                      disposition: "inline",
+                      source: { kind: "uploaded", attachmentId: pendingPngId },
+                    },
+                    {
+                      id: "u-txt",
+                      filename: "notes.txt",
+                      mimeType: "text/plain",
+                      sizeBytes: 19,
+                      source: { kind: "uploaded", attachmentId: pendingTxtId },
+                    },
+                    {
+                      id: "u-pdf",
+                      filename: "doc.pdf",
+                      mimeType: "application/pdf",
+                      sizeBytes: 15,
+                      source: { kind: "uploaded", attachmentId: pendingPdfId },
+                    },
+                  ],
+                },
+              });
+
+              // Agent reads user-uploaded PNG -> receives native vision image block.
+              const imgRead = yield* service.readDraftAttachment({
+                threadId,
+                request: { turnItemId: created.turnItemId, attachmentId: "u-img" },
+              });
+              assert.equal(imgRead.result.imageIncluded, true);
+              assert.equal(imgRead.result.disposition, "inline");
+              assert.equal(imgRead.images.length, 1);
+              assert.equal(imgRead.images[0]?.mimeType, "image/png");
+
+              // Agent can also request raw base64 for the image via includeImage: false.
+              const imgBase64 = yield* service.readDraftAttachment({
+                threadId,
+                request: {
+                  turnItemId: created.turnItemId,
+                  attachmentId: "u-img",
+                  includeImage: false,
+                },
+              });
+              assert.equal(imgBase64.images.length, 0);
+              assert.isTrue((imgBase64.result.base64 ?? "").length > 0);
+
+              // Agent reads user-uploaded UTF-8 text attachment directly as text.
+              const txtRead = yield* service.readDraftAttachment({
+                threadId,
+                request: { turnItemId: created.turnItemId, attachmentId: "u-txt" },
+              });
+              assert.equal(txtRead.result.text, "User uploaded notes");
+              assert.isNull(txtRead.result.nextOffset);
+
+              // Agent reads user-uploaded binary PDF as base64.
+              const pdfRead = yield* service.readDraftAttachment({
+                threadId,
+                request: { turnItemId: created.turnItemId, attachmentId: "u-pdf" },
+              });
+              assert.equal(
+                Buffer.from(pdfRead.result.base64 ?? "", "base64").toString("utf8"),
+                "%PDF-1.7 binary",
+              );
+
+              // After user sends the draft, sent attachments remain readable by the agent.
+              yield* service.answer({
+                threadId,
+                turnItemId: created.turnItemId,
+                baseRevision: rev2.revision,
+                answer: { type: "send", draft: rev2.draft },
+              });
+              const postSendTxt = yield* service.readDraftAttachment({
+                threadId,
+                request: { turnItemId: created.turnItemId, attachmentId: "u-txt" },
+              });
+              assert.equal(postSendTxt.result.text, "User uploaded notes");
+            }),
+          { workspaceRoot, baseDir, attachmentsDir },
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+    ),
+);

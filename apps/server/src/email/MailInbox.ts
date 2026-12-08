@@ -12,6 +12,7 @@ import {
   EmailTagInput,
   EmailTagResult,
   type EmailMessageSummary,
+  type EmailRemoteImage,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
@@ -27,6 +28,21 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  detectRasterImageMime,
+  extractHtmlImageUrls,
+  fetchSafeRemoteImage,
+  MAX_MCP_EMAIL_IMAGE_BYTES,
+  MAX_REMOTE_EMAIL_IMAGES_LOADED,
+  MAX_REMOTE_EMAIL_IMAGES_TOTAL_BYTES,
+  RemoteEmailImageFetcher,
+  type SupportedMcpImageMimeType,
+} from "./remoteEmailImages.ts";
+
+export interface McpEmailImageBlock {
+  readonly data: Uint8Array;
+  readonly mimeType: SupportedMcpImageMimeType;
+}
 
 const EXCLUDED = ["spam", "deleted", "trash", "junk"];
 const FLAG_TAGS = new Set(["unread", "flagged", "draft", "passed", "replied"]);
@@ -47,6 +63,7 @@ const RawPart = Schema.Struct({
   id: Schema.Number,
   "content-type": Schema.String,
   filename: Schema.optional(Schema.String),
+  "content-id": Schema.optional(Schema.String),
   content: Schema.optional(Schema.Unknown),
 });
 const decodeMessage = Schema.decodeUnknownOption(RawMessage);
@@ -63,10 +80,24 @@ export class MailInbox extends Context.Service<
       input: EmailSearchInput,
     ) => Effect.Effect<typeof EmailSearchResult.Type, EmailInboxError>;
     readonly read: (input: EmailReadInput) => Effect.Effect<EmailReadResult, EmailInboxError>;
+    readonly readWithMedia: (input: EmailReadInput) => Effect.Effect<
+      {
+        readonly result: EmailReadResult;
+        readonly images: ReadonlyArray<McpEmailImageBlock>;
+      },
+      EmailInboxError
+    >;
     readonly tag: (input: EmailTagInput) => Effect.Effect<EmailTagResult, EmailInboxError>;
     readonly attachment: (
       input: EmailAttachmentInput,
     ) => Effect.Effect<typeof EmailAttachmentResult.Type, EmailInboxError>;
+    readonly attachmentWithMedia: (input: EmailAttachmentInput) => Effect.Effect<
+      {
+        readonly result: typeof EmailAttachmentResult.Type;
+        readonly images: ReadonlyArray<McpEmailImageBlock>;
+      },
+      EmailInboxError
+    >;
     readonly attachmentBytes: (input: {
       readonly account: string;
       readonly messageId: string;
@@ -121,6 +152,11 @@ const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const home = yield* HostProcess.HomeDirectory;
   const path = yield* Path.Path;
+  const customImageFetcher = yield* Effect.serviceOption(RemoteEmailImageFetcher);
+  const fetchRemoteImage = (url: string) =>
+    Option.isSome(customImageFetcher)
+      ? customImageFetcher.value.fetchImage(url)
+      : fetchSafeRemoteImage(url);
   const refreshLock = yield* Semaphore.make(1);
   const expandHome = (value: string) =>
     value === "~" || value.startsWith("~/") ? path.join(home, value.slice(1)) : value;
@@ -328,7 +364,7 @@ const make = Effect.gen(function* () {
       freshness: "existing_index_remote_unverified" as const,
     };
   });
-  const read = Effect.fn("MailInbox.read")(function* (input: EmailReadInput) {
+  const readWithMedia = Effect.fn("MailInbox.readWithMedia")(function* (input: EmailReadInput) {
     const request = yield* decodeRead(input);
     const message = yield* loadMessage(request, true);
     const parts = partsOf(message);
@@ -359,13 +395,141 @@ const make = Effect.gen(function* () {
     const partsOffset = request.partsOffset ?? 0;
     if (partsOffset > parts.length)
       return yield* new EmailInboxError({ reason: "invalid_request" });
-    return {
+
+    // Extract remote http(s) <img src> URLs from any text/html MIME part in this message.
+    const htmlBody = parts
+      .filter(
+        (part) =>
+          typeof part.content === "string" &&
+          part["content-type"].toLowerCase().startsWith("text/html"),
+      )
+      .map((part) => part.content as string)
+      .join("\n");
+    const discoveredImages = htmlBody.length > 0 ? extractHtmlImageUrls(htmlBody) : [];
+    const discoveredByUrl = new Map(discoveredImages.map((img) => [img.url, img]));
+
+    const wantsRemoteImages =
+      request.loadRemoteImages === true ||
+      (request.remoteImageUrls !== undefined && request.remoteImageUrls.length > 0);
+    const fetchedImages: Array<McpEmailImageBlock> = [];
+    let remoteImages: Array<EmailRemoteImage> | undefined =
+      discoveredImages.length > 0
+        ? discoveredImages.map((img) => ({
+            url: img.url,
+            ...(img.alt === undefined ? {} : { alt: img.alt }),
+          }))
+        : undefined;
+
+    if (wantsRemoteImages) {
+      const requestedList =
+        request.remoteImageUrls !== undefined && request.remoteImageUrls.length > 0
+          ? [...new Set(request.remoteImageUrls)]
+          : discoveredImages.map((img) => img.url);
+      const targetUrls: Array<string> = [];
+      const outcomesByUrl = new Map<string, EmailRemoteImage>();
+
+      for (const candidate of requestedList) {
+        const parsed = URL.parse(candidate);
+        if (parsed === null) {
+          outcomesByUrl.set(candidate, {
+            url: candidate,
+            loaded: false,
+            error: "Invalid image URL.",
+          });
+          continue;
+        }
+        const normalized = parsed.toString();
+        const known = discoveredByUrl.get(normalized);
+        if (known === undefined) {
+          outcomesByUrl.set(normalized, {
+            url: normalized,
+            loaded: false,
+            error: "URL is not referenced by an <img> tag in this email.",
+          });
+          continue;
+        }
+        if (targetUrls.length >= MAX_REMOTE_EMAIL_IMAGES_LOADED) {
+          outcomesByUrl.set(normalized, {
+            url: normalized,
+            ...(known.alt === undefined ? {} : { alt: known.alt }),
+            loaded: false,
+            error: `At most ${MAX_REMOTE_EMAIL_IMAGES_LOADED} remote images can be loaded per call; pass remoteImageUrls for remaining images.`,
+          });
+          continue;
+        }
+        targetUrls.push(normalized);
+      }
+
+      const fetchResults = yield* Effect.forEach(
+        targetUrls,
+        (url) =>
+          fetchRemoteImage(url).pipe(
+            Effect.map((fetched) => ({ ok: true as const, url, fetched })),
+            Effect.catch((error) => Effect.succeed({ ok: false as const, url, error })),
+          ),
+        { concurrency: 3 },
+      );
+
+      let totalLoadedBytes = 0;
+      for (const entry of fetchResults) {
+        const known = discoveredByUrl.get(entry.url);
+        if (!entry.ok) {
+          outcomesByUrl.set(entry.url, {
+            url: entry.url,
+            ...(known?.alt === undefined ? {} : { alt: known.alt }),
+            loaded: false,
+            error: entry.error,
+          });
+          continue;
+        }
+        if (totalLoadedBytes + entry.fetched.sizeBytes > MAX_REMOTE_EMAIL_IMAGES_TOTAL_BYTES) {
+          outcomesByUrl.set(entry.url, {
+            url: entry.url,
+            ...(known?.alt === undefined ? {} : { alt: known.alt }),
+            loaded: false,
+            error: "Exceeded 12 MiB total remote image budget for this call.",
+          });
+          continue;
+        }
+        totalLoadedBytes += entry.fetched.sizeBytes;
+        fetchedImages.push({
+          data: entry.fetched.data,
+          mimeType: entry.fetched.mimeType,
+        });
+        outcomesByUrl.set(entry.url, {
+          url: entry.url,
+          ...(known?.alt === undefined ? {} : { alt: known.alt }),
+          loaded: true,
+          contentType: entry.fetched.mimeType,
+          sizeBytes: entry.fetched.sizeBytes,
+        });
+      }
+
+      const merged: Array<EmailRemoteImage> = discoveredImages.map(
+        (img) =>
+          outcomesByUrl.get(img.url) ?? {
+            url: img.url,
+            ...(img.alt === undefined ? {} : { alt: img.alt }),
+          },
+      );
+      for (const [url, outcome] of outcomesByUrl) {
+        if (!discoveredByUrl.has(url)) {
+          merged.push(outcome);
+        }
+      }
+      if (merged.length > 0) {
+        remoteImages = merged;
+      }
+    }
+
+    const result: EmailReadResult = {
       ...summary(request.account, message),
       nextPartsOffset: partsOffset + 100 < parts.length ? partsOffset + 100 : null,
       parts: parts.slice(partsOffset, partsOffset + 100).map((part) => ({
         id: part.id,
         contentType: part["content-type"],
         ...(part.filename === undefined ? {} : { filename: part.filename }),
+        ...(part["content-id"] === undefined ? {} : { contentId: part["content-id"] }),
         text: typeof part.content === "string" && part["content-type"].startsWith("text/"),
       })),
       part: selected?.id ?? null,
@@ -377,10 +541,14 @@ const make = Effect.gen(function* () {
               "No decodable text body is available. Inspect relevant attachments; encrypted or inaccessible content is not a completed review.",
           }
         : {}),
+      ...(remoteImages !== undefined ? { remoteImages } : {}),
       nextOffset: end < content.length ? end : null,
       untrusted: true as const,
     };
+    return { result, images: fetchedImages };
   });
+  const read = (input: EmailReadInput) =>
+    readWithMedia(input).pipe(Effect.map(({ result }) => result));
   const tag = Effect.fn("MailInbox.tag")(function* (input: EmailTagInput) {
     const request = yield* decodeTag(input);
     const { settings, query: accountQuery } = yield* configuration(request.account);
@@ -581,6 +749,46 @@ const make = Effect.gen(function* () {
       bytes: new Uint8Array(bytes),
     };
   });
+  const attachmentWithMedia = Effect.fn("MailInbox.attachmentWithMedia")(function* (
+    input: EmailAttachmentInput,
+  ) {
+    const request = yield* decodeAttachment(input);
+    if (request.includeImage === true && (request.offset ?? 0) === 0) {
+      const full = yield* attachmentBytes({
+        account: request.account,
+        messageId: request.messageId,
+        part: request.part,
+        maxBytes: MAX_MCP_EMAIL_IMAGE_BYTES,
+      }).pipe(
+        Effect.map((value) => ({ ok: true as const, value })),
+        Effect.catchIf(
+          (err) => err.reason === "output_limit",
+          () => Effect.succeed({ ok: false as const }),
+        ),
+      );
+      if (full.ok) {
+        const detected = detectRasterImageMime(full.value.bytes);
+        if (detected !== null) {
+          return {
+            result: {
+              contentType: detected,
+              ...(full.value.filename === undefined ? {} : { filename: full.value.filename }),
+              base64: "",
+              totalBytes: full.value.bytes.byteLength,
+              nextOffset: null,
+              imageIncluded: true as const,
+              untrusted: true as const,
+            },
+            images: [
+              { data: full.value.bytes, mimeType: detected },
+            ] as ReadonlyArray<McpEmailImageBlock>,
+          };
+        }
+      }
+    }
+    const result = yield* attachment(request);
+    return { result, images: [] as ReadonlyArray<McpEmailImageBlock> };
+  });
   const refresh = Effect.fn("MailInbox.refresh")(function* () {
     return yield* refreshLock.withPermit(
       Effect.gen(function* () {
@@ -664,8 +872,10 @@ const make = Effect.gen(function* () {
     accounts,
     search,
     read,
+    readWithMedia,
     tag,
     attachment,
+    attachmentWithMedia,
     attachmentBytes,
     refresh,
     replyContext,

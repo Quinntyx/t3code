@@ -11,7 +11,11 @@ import {
   emailRequestAnswerInput,
   flushPendingEmailDraftEdits,
   flushPendingEmailDraftEditsWithStatus,
+  insertEmailInlineImage,
   parseAddressList,
+  pruneUnreferencedInlineAttachments,
+  removeEmailAttachment,
+  toggleEmailAttachmentInline,
   validateEmailAttachmentBatch,
   type EmailDraftSyncResult,
   type EmailDraftSyncTransport,
@@ -1129,5 +1133,50 @@ describe("emailRequest client-runtime helpers", () => {
     resolveSelfSend();
     await selfSendPromise;
     unregFailFlush();
+  });
+
+  it("embeds, toggles, removes, and prunes inline image attachments", () => {
+    const imageAtt = {
+      id: "img-1",
+      source: { kind: "uploaded" as const, attachmentId: "att-img-1" },
+      filename: "chart.png",
+      mimeType: "image/png",
+      sizeBytes: 120,
+      disposition: "inline" as const,
+    };
+    const pdfAtt = {
+      id: "pdf-1",
+      source: { kind: "uploaded" as const, attachmentId: "att-pdf-1" },
+      filename: "spec.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 500,
+    };
+    const insertedBody = insertEmailInlineImage("Intro\nOutro", imageAtt.id, imageAtt.filename, 5);
+    expect(insertedBody.body).toBe("Intro\n\n![chart.png](t3-email-image://img-1)\n\nOutro");
+    const inserted = {
+      ...emailComposerFields(makeItem("inline-1", 1).draft),
+      body: insertedBody.body,
+      attachments: [pdfAtt, imageAtt],
+    };
+
+    const toggledToAttachment = toggleEmailAttachmentInline(inserted, "img-1");
+    expect(toggledToAttachment.body).toBe("Intro\n\nOutro");
+    expect(
+      toggledToAttachment.attachments.find((a) => a.id === "img-1")?.disposition,
+    ).toBeUndefined();
+
+    const toggledBackInline = toggleEmailAttachmentInline(toggledToAttachment, "img-1");
+    expect(toggledBackInline.body).toContain("![chart.png](t3-email-image://img-1)");
+    expect(toggledBackInline.attachments.find((a) => a.id === "img-1")?.disposition).toBe("inline");
+
+    const pruned = pruneUnreferencedInlineAttachments(
+      "Intro\n\nOutro",
+      toggledBackInline.attachments,
+    );
+    expect(pruned.map((a) => a.id)).toEqual(["pdf-1"]);
+
+    const removed = removeEmailAttachment(toggledBackInline, "img-1");
+    expect(removed.body).toBe("Intro\n\nOutro");
+    expect(removed.attachments.map((a) => a.id)).toEqual(["pdf-1"]);
   });
 });

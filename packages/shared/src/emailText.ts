@@ -313,3 +313,136 @@ export function extractEmailAddress(raw: string): string {
   }
   return (lastAngle ?? raw).trim().toLowerCase();
 }
+
+const EMAIL_IMAGE_SCHEME = "t3-email-image://";
+const EMAIL_IMAGE_LINE_PATTERN =
+  /^[ \t]*!\[((?:[^\]\\\n]|\\.)*)\]\(t3-email-image:\/\/([a-zA-Z0-9._-]+)\)[ \t]*$/;
+const INLINE_IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+
+function escapeEmailImageAlt(alt: string): string {
+  return alt
+    .replace(/\r\n?|\n/g, " ")
+    .replace(/[\\[\]]/g, (character) => `\\${character}`)
+    .trim();
+}
+
+function unescapeEmailImageAlt(alt: string): string {
+  return alt.replace(/\\([\\[\]])/g, "$1");
+}
+
+function isEmailImageFenceOpening(line: string): { marker: "`" | "~"; length: number } | null {
+  const match = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  if (match === null) return null;
+  const fence = match[1]!;
+  const marker = fence[0] as "`" | "~";
+  if (marker === "`" && match[2]!.includes("`")) return null;
+  return { marker, length: fence.length };
+}
+
+function isEmailImageFenceClosing(
+  line: string,
+  fence: { marker: "`" | "~"; length: number },
+): boolean {
+  const match = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+  return match !== null && match[1]![0] === fence.marker && match[1]!.length >= fence.length;
+}
+
+/** Whether a MIME type is a raster image format safe for inline email embedding and vision blocks. */
+export function isInlineImageMimeType(mimeType: string): boolean {
+  const base = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return INLINE_IMAGE_MIME_TYPES.has(base);
+}
+
+/** Formats a standalone Markdown token referencing a draft's inline image attachment. */
+export function formatEmailImageMarkdown(attachmentId: string, alt = ""): string {
+  return `![${escapeEmailImageAlt(alt)}](${EMAIL_IMAGE_SCHEME}${attachmentId})`;
+}
+
+/** Parses a standalone inline email image Markdown line (`![alt](t3-email-image://<id>)`). */
+export function parseEmailImageLine(
+  line: string,
+): { readonly attachmentId: string; readonly alt: string } | null {
+  const match = EMAIL_IMAGE_LINE_PATTERN.exec(line);
+  if (match === null) return null;
+  return { attachmentId: match[2]!, alt: unescapeEmailImageAlt(match[1]!) };
+}
+
+/** Returns unique inline image attachment IDs referenced outside fenced code blocks in Markdown. */
+export function extractEmailImageAttachmentIds(markdown: string): ReadonlyArray<string> {
+  const ids: Array<string> = [];
+  const seen = new Set<string>();
+  let fence: { marker: "`" | "~"; length: number } | null = null;
+  for (const line of markdown.replace(/\r\n?/g, "\n").split("\n")) {
+    if (fence !== null) {
+      if (isEmailImageFenceClosing(line, fence)) fence = null;
+      continue;
+    }
+    const opening = isEmailImageFenceOpening(line);
+    if (opening !== null) {
+      fence = opening;
+      continue;
+    }
+    const parsed = parseEmailImageLine(line);
+    if (parsed !== null && !seen.has(parsed.attachmentId)) {
+      seen.add(parsed.attachmentId);
+      ids.push(parsed.attachmentId);
+    }
+  }
+  return ids;
+}
+
+/** Removes standalone inline email image lines matching `attachmentId` outside fenced code blocks. */
+export function removeEmailImageReferences(markdown: string, attachmentId: string): string {
+  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
+  const kept: Array<string> = [];
+  let fence: { marker: "`" | "~"; length: number } | null = null;
+  for (const line of lines) {
+    if (fence !== null) {
+      if (isEmailImageFenceClosing(line, fence)) fence = null;
+      kept.push(line);
+      continue;
+    }
+    const opening = isEmailImageFenceOpening(line);
+    if (opening !== null) {
+      fence = opening;
+      kept.push(line);
+      continue;
+    }
+    const parsed = parseEmailImageLine(line);
+    if (parsed !== null && parsed.attachmentId === attachmentId) {
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/** Converts internal `t3-email-image://` tokens to readable placeholders for the `text/plain` MIME part. */
+export function renderEmailPlainText(
+  markdown: string,
+  resolveAlt?: (attachmentId: string) => string | null,
+): string {
+  let fence: { marker: "`" | "~"; length: number } | null = null;
+  return markdown
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => {
+      if (fence !== null) {
+        if (isEmailImageFenceClosing(line, fence)) fence = null;
+        return line;
+      }
+      const opening = isEmailImageFenceOpening(line);
+      if (opening !== null) {
+        fence = opening;
+        return line;
+      }
+      const parsed = parseEmailImageLine(line);
+      if (parsed === null) return line;
+      const alt = parsed.alt.trim() || resolveAlt?.(parsed.attachmentId)?.trim() || "";
+      return alt.length > 0 ? `[Image: ${alt}]` : "[Image]";
+    })
+    .join("\n");
+}

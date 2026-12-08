@@ -55,6 +55,7 @@ import {
 import { collectInlineContextIds } from "~/lib/composerContextReferences";
 import { composerMathRanges } from "@t3tools/shared/composerInlineTokens";
 import { markdownMathRanges } from "~/markdown/wordsHast";
+import { formatEmailImageMarkdown, parseEmailImageLine } from "@t3tools/shared/emailText";
 import { formatScratchImageMarkdown, parseScratchImageLine } from "@t3tools/shared/scratchDocument";
 
 export type SkillMeta = { label: string; description: string | null };
@@ -608,6 +609,26 @@ export const ComposerScratchImageExtension = Node.create({
   },
 });
 
+export const ComposerEmailImageExtension = Node.create({
+  name: "emailImage",
+  group: "block",
+  atom: true,
+  selectable: true,
+  isolating: true,
+  addAttributes() {
+    return {
+      attachmentId: { default: "" },
+      alt: { default: "" },
+    };
+  },
+  parseHTML() {
+    return [{ tag: "div[data-email-image]" }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ["div", mergeAttributes(HTMLAttributes, { "data-email-image": "" })];
+  },
+});
+
 function randomNodeKey(): string {
   return `tiptap-${Math.random().toString(36).slice(2)}`;
 }
@@ -945,6 +966,7 @@ export function buildTiptapContent(
     literalLength?: number;
     isKnownModel?: IsKnownModel;
     enableScratchImages?: boolean;
+    enableEmailImages?: boolean;
   },
 ): Record<string, unknown>[] {
   const chips = { skill: skillLabelFor, model: options?.isKnownModel ?? NO_MODELS };
@@ -1021,6 +1043,7 @@ export function buildTiptapContent(
     | { code: Record<string, unknown> }
     | { rule: string }
     | { image: { attachmentId: string; alt: string } }
+    | { emailImage: { attachmentId: string; alt: string } }
     | { heading: { level: number; space: string; inline: InlineJson[] } }
     | { quote: { prefix: string; inline: InlineJson[] } }
     | { line: DocLine }
@@ -1046,6 +1069,13 @@ export function buildTiptapContent(
         const image = parseScratchImageLine(line);
         if (image !== null) {
           entries.push({ image });
+          continue;
+        }
+      }
+      if (options?.enableEmailImages) {
+        const emailImage = parseEmailImageLine(line);
+        if (emailImage !== null) {
+          entries.push({ emailImage });
           continue;
         }
       }
@@ -1160,6 +1190,11 @@ export function buildTiptapContent(
       blocks.push({ type: "scratchImage", attrs: entry.image });
       continue;
     }
+    if ("emailImage" in entry) {
+      flushLists();
+      blocks.push({ type: "emailImage", attrs: entry.emailImage });
+      continue;
+    }
     if ("heading" in entry) {
       flushLists();
       blocks.push({
@@ -1224,6 +1259,7 @@ export function buildDocJson(
     inlineTokens?: boolean;
     isKnownModel?: IsKnownModel;
     enableScratchImages?: boolean;
+    enableEmailImages?: boolean;
   },
 ) {
   const content = buildTiptapContent(value, skillLabelFor, options);
@@ -1857,6 +1893,27 @@ function serializeDoc(doc: ProseMirrorNode): RichDocMap {
         pmPos: pmBlockStart,
         mdStart: acc.md,
         nodeName: "scratchImage",
+      });
+      acc.value += source;
+      acc.md += source.length;
+      acc.flat += 1;
+    } else if (block.type.name === "emailImage") {
+      const attrs = block.attrs as Record<string, unknown>;
+      const attachmentId = typeof attrs.attachmentId === "string" ? attrs.attachmentId : "";
+      const source =
+        attachmentId.length === 0
+          ? ""
+          : formatEmailImageMarkdown(attachmentId, typeof attrs.alt === "string" ? attrs.alt : "");
+      acc.runs.push({
+        kind: "token",
+        flatStart: acc.flat,
+        docLen: 1,
+        mdLen: source.length,
+        openLen: 0,
+        closeLen: 0,
+        pmPos: pmBlockStart,
+        mdStart: acc.md,
+        nodeName: "emailImage",
       });
       acc.value += source;
       acc.md += source.length;

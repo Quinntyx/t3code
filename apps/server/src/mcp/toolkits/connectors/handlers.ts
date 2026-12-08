@@ -7,7 +7,7 @@ import * as MailInbox from "../../../email/MailInbox.ts";
 import * as ExternalMcpServers from "../../ExternalMcpServers.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { ConnectorsToolkit } from "./tools.ts";
+import { ConnectorsMediaToolkit, ConnectorsStandardToolkit } from "./tools.ts";
 
 const EMAIL_OFF =
   "Email drafts are off. Turn them on in Settings → Email. Do not fall back to direct mail commands.";
@@ -28,6 +28,14 @@ const inboxFailure = (error: EmailInboxError) =>
     message: error.message,
   });
 
+const encodeMediaImages = (images: ReadonlyArray<MailInbox.McpEmailImageBlock>) =>
+  images.length === 0
+    ? undefined
+    : images.map((img) => ({
+        mimeType: img.mimeType,
+        data: Buffer.from(img.data).toString("base64"),
+      }));
+
 /**
  * The email connector's state. `compose_email` acts as the calling thread, so outside clients
  * (no thread scope) are never offered it even while drafts are on here.
@@ -41,7 +49,9 @@ export const emailConnector = (
   const drafts = scope.thread !== undefined && scope.email !== false;
   const inbox = scope.thread !== undefined && scope.emailInbox === true;
   const tools = [
-    ...(drafts ? ["compose_email", "read_email_draft", "edit_email_draft"] : []),
+    ...(drafts
+      ? ["compose_email", "read_email_draft", "edit_email_draft", "read_email_draft_attachment"]
+      : []),
     ...(inbox
       ? ["email_accounts", "email_search", "email_read", "email_attachment", "email_refresh"]
       : []),
@@ -63,7 +73,7 @@ export const emailConnector = (
   };
 };
 
-export const layer = McpToolAccess.toLayer(ConnectorsToolkit, {
+export const layerStandard = McpToolAccess.toLayer(ConnectorsStandardToolkit, {
   external_connectors: McpToolAccess.reads(() =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
@@ -92,18 +102,6 @@ export const layer = McpToolAccess.toLayer(ConnectorsToolkit, {
   email_search: McpToolAccess.readsAsCaller((input) =>
     MailInbox.MailInbox.pipe(
       Effect.flatMap((inbox) => inbox.search(input)),
-      Effect.mapError(inboxFailure),
-    ),
-  ),
-  email_read: McpToolAccess.readsAsCaller((input) =>
-    MailInbox.MailInbox.pipe(
-      Effect.flatMap((inbox) => inbox.read(input)),
-      Effect.mapError(inboxFailure),
-    ),
-  ),
-  email_attachment: McpToolAccess.readsAsCaller((input) =>
-    MailInbox.MailInbox.pipe(
-      Effect.flatMap((inbox) => inbox.attachment(input)),
       Effect.mapError(inboxFailure),
     ),
   ),
@@ -184,6 +182,55 @@ export const layer = McpToolAccess.toLayer(ConnectorsToolkit, {
         requestNamespace: scope.requestNamespace,
         request,
       });
+    }),
+  ),
+});
+
+export const layerMedia = McpToolAccess.toLayer(ConnectorsMediaToolkit, {
+  email_read: McpToolAccess.readsAsCaller((input) =>
+    MailInbox.MailInbox.pipe(
+      Effect.flatMap((inbox) => inbox.readWithMedia(input)),
+      Effect.map(({ result, images }) => {
+        const mcpImages = encodeMediaImages(images);
+        return mcpImages === undefined ? result : { ...result, mcpImages };
+      }),
+      Effect.mapError(inboxFailure),
+    ),
+  ),
+  email_attachment: McpToolAccess.readsAsCaller((input) =>
+    MailInbox.MailInbox.pipe(
+      Effect.flatMap((inbox) => inbox.attachmentWithMedia(input)),
+      Effect.map(({ result, images }) => {
+        const mcpImages = encodeMediaImages(images);
+        return mcpImages === undefined ? result : { ...result, mcpImages };
+      }),
+      Effect.mapError(inboxFailure),
+    ),
+  ),
+  read_email_draft_attachment: McpToolAccess.readsAsCaller((request) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      if (scope.email === false) {
+        return yield* new OrchestratorMcpFailure({ code: "capability_denied", message: EMAIL_OFF });
+      }
+      const thread = yield* McpInvocationContext.requireThreadScope(
+        scope,
+        "read_email_draft_attachment",
+      );
+      if (thread.thread.botSession === true) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message:
+            "Persistent bot sessions cannot access thread email drafts directly; delegate to a worker thread.",
+        });
+      }
+      const emailRequests = yield* EmailRequests.EmailRequests;
+      const { result, images } = yield* emailRequests.readDraftAttachment({
+        threadId: thread.thread.threadId,
+        request,
+      });
+      const mcpImages = encodeMediaImages(images);
+      return mcpImages === undefined ? result : { ...result, mcpImages };
     }),
   ),
 });

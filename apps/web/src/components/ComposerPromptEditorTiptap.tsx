@@ -24,6 +24,7 @@ import {
   NodeSelection,
   Plugin,
   PluginKey,
+  Selection,
   TextSelection,
   type Transaction,
 } from "@tiptap/pm/state";
@@ -31,9 +32,13 @@ import { Decoration, DecorationSet, type EditorView } from "@tiptap/pm/view";
 import type { NodeType, ResolvedPos } from "@tiptap/pm/model";
 import type {
   AssistantCitation,
+  ChatAttachmentId,
   ComposerContextClipboardFragment,
+  EnvironmentId,
   ServerProviderSkill,
 } from "@t3tools/contracts";
+import { ImageIcon, XIcon } from "lucide-react";
+import { useScratchAttachmentUrl } from "./scratch/useScratchAttachmentUrl";
 import {
   serializeAssistantCitation,
   withAssistantCitationComment,
@@ -84,6 +89,7 @@ import {
   convertBulletItemToTask,
   ComposerCodeExtension,
   ComposerBoldExtension,
+  ComposerEmailImageExtension,
   ComposerItalicExtension,
   ComposerStrikeExtension,
   ComposerTaskItemExtension,
@@ -171,6 +177,16 @@ export interface ComposerPromptEditorHandle {
   isCaretOnVisualEdge: (edge: "start" | "end") => boolean;
 }
 
+export interface ComposerEmailImagesConfig {
+  readonly environmentId: EnvironmentId;
+  readonly resolveAttachment: (attachmentId: string) => {
+    readonly storageAttachmentId: ChatAttachmentId | null;
+    readonly previewUrl?: string | null;
+    readonly filename: string;
+  } | null;
+  readonly readOnly?: boolean;
+}
+
 export interface ComposerPromptEditorProps {
   draftKey?: string;
   value: string;
@@ -179,6 +195,8 @@ export interface ComposerPromptEditorProps {
   literalText?: boolean;
   /** Disable @mention/$skill/model/context chip parsing while keeping full WYSIWYG Markdown. */
   inlineTokens?: boolean;
+  /** Enable inline `t3-email-image://<id>` TipTap block previews inside the email composer. */
+  emailImages?: ComposerEmailImagesConfig;
   testId?: string;
   contextRecords: ComposerDraftContextRecords;
   buildContextClipboardFragment?:
@@ -250,6 +268,67 @@ const ComposerCitationCommentContext = createContext<{
   onOpenChange: () => {},
   onDraftChange: () => {},
   onSubmitAndSend: () => false,
+});
+
+const ComposerEmailImagesContext = createContext<ComposerEmailImagesConfig | null>(null);
+
+function ComposerEmailImageNodeView({ node, deleteNode, selected }: NodeViewProps) {
+  const gt = useGT();
+  const config = use(ComposerEmailImagesContext);
+  const attachmentId = String(node.attrs.attachmentId ?? "");
+  const alt = String(node.attrs.alt ?? "");
+  const resolved = config?.resolveAttachment(attachmentId) ?? null;
+  const signedUrl = useScratchAttachmentUrl(
+    config?.environmentId ?? ("unavailable" as EnvironmentId),
+    resolved?.storageAttachmentId ?? null,
+  );
+  const url = signedUrl ?? resolved?.previewUrl ?? null;
+  const label = alt || resolved?.filename || gt("Inline image");
+
+  return (
+    <NodeViewWrapper
+      className={cn(
+        "group/email-img relative my-2 inline-block max-w-full overflow-hidden rounded-lg border border-border/70 bg-muted/20",
+        selected && "ring-2 ring-ring",
+      )}
+      contentEditable={false}
+    >
+      {url === null ? (
+        <div className="flex h-28 w-44 flex-col items-center justify-center gap-1 px-3 text-xs text-muted-foreground">
+          <ImageIcon className="size-4" aria-hidden />
+          <span className="max-w-full truncate">{label}</span>
+        </div>
+      ) : (
+        <img
+          src={url}
+          alt={label}
+          decoding="async"
+          loading="lazy"
+          className="block max-h-56 max-w-full object-contain"
+        />
+      )}
+      {config?.readOnly ? null : (
+        <button
+          type="button"
+          onMouseDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation();
+            deleteNode();
+          }}
+          aria-label={gt("Remove inline image {name}", { name: label })}
+          className="absolute top-1.5 right-1.5 rounded-md bg-background/85 p-1 text-muted-foreground opacity-0 backdrop-blur transition-opacity group-hover/email-img:opacity-100 focus:opacity-100 hover:text-foreground"
+        >
+          <XIcon className="size-3.5" />
+        </button>
+      )}
+    </NodeViewWrapper>
+  );
+}
+
+const ComposerEmailImageNodeViewExtension = ComposerEmailImageExtension.extend({
+  addNodeView() {
+    return ReactNodeViewRenderer(ComposerEmailImageNodeView);
+  },
 });
 
 const RichComposerSkillsContext = createContext<ReadonlyArray<ServerProviderSkill>>([]);
@@ -978,6 +1057,7 @@ function createComposerExtensions(richText: boolean) {
 }
 
 const RICH_TEXT_EXTENSIONS = createComposerExtensions(true);
+const RICH_TEXT_EMAIL_EXTENSIONS = [...RICH_TEXT_EXTENSIONS, ComposerEmailImageNodeViewExtension];
 const PLAIN_TEXT_EXTENSIONS = createComposerExtensions(false);
 
 function ComposerPromptEditorTiptapInner(
@@ -992,6 +1072,7 @@ function ComposerPromptEditorTiptapInner(
     richTextEnabled,
     literalText = false,
     inlineTokens = true,
+    emailImages,
     testId = "composer-editor",
     contextRecords,
     buildContextClipboardFragment,
@@ -1180,14 +1261,20 @@ function ComposerPromptEditorTiptapInner(
     "aria-placeholder": placeholder,
   };
 
+  const enableEmailImages = richText && emailImages !== undefined;
   const editor = useEditor(
     {
-      extensions: richText ? RICH_TEXT_EXTENSIONS : PLAIN_TEXT_EXTENSIONS,
+      extensions: enableEmailImages
+        ? RICH_TEXT_EMAIL_EXTENSIONS
+        : richText
+          ? RICH_TEXT_EXTENSIONS
+          : PLAIN_TEXT_EXTENSIONS,
       content: buildDocJson(value, (name) => composerSkillMeta(skills, name), {
         styling: richText,
         literalText,
         inlineTokens: parseInlineTokens,
         isKnownModel: (instanceId, model) => modelKeys.has(modelMentionKey(instanceId, model)),
+        enableEmailImages,
       }),
       editable: !disabled,
       editorProps: {
@@ -1741,6 +1828,7 @@ function ComposerPromptEditorTiptapInner(
           literalText,
           inlineTokens: parseInlineTokens,
           isKnownModel,
+          enableEmailImages,
         }),
         {
           emitUpdate: false,
@@ -1783,6 +1871,7 @@ function ComposerPromptEditorTiptapInner(
     clampEditorCursor,
     cursor,
     editor,
+    enableEmailImages,
     expandEditorCursor,
     initialExpandedCursor,
     literalText,
@@ -1970,68 +2059,70 @@ function ComposerPromptEditorTiptapInner(
     <RichComposerSkillsContext value={skills}>
       <ComposerContextRecordsContext value={contextRecords}>
         <ComposerCitationCommentContext value={citationCommentActions}>
-          <div
-            className={cn(
-              "relative grid grid-cols-[minmax(0,1fr)] font-(family-name:--font-composer,var(--font-sans)) text-(length:--font-size-prompt,var(--text-sm)) max-sm:pointer-coarse:text-(length:--font-size-prompt-touch)",
-              containerClassName,
-            )}
-          >
-            <EditorContent
-              editor={editor}
-              className="col-start-1 row-start-1"
-              onKeyDown={(event) => {
-                if (
-                  event.key === "Control" ||
-                  event.key === "Meta" ||
-                  event.key === "Alt" ||
-                  event.key === "Shift"
-                ) {
-                  onPageScrollRelease?.();
-                }
-                if (event.key !== "PageUp" && event.key !== "PageDown") return;
-                const target = event.currentTarget.querySelector(
-                  '[data-testid="composer-editor"]',
-                ) as HTMLElement | null;
-                if (!target) return;
-                const pageScrollKey = getTimelinePageScrollKey({
-                  altKey: event.altKey,
-                  clientHeight: target.clientHeight,
-                  ctrlKey: event.ctrlKey,
-                  defaultPrevented: event.defaultPrevented,
-                  isComposing: event.nativeEvent.isComposing,
-                  key: event.key,
-                  keyCode: event.keyCode,
-                  metaKey: event.metaKey,
-                  scrollHeight: target.scrollHeight,
-                  scrollTop: target.scrollTop,
-                  shiftKey: event.shiftKey,
-                });
-                if (!pageScrollKey) {
-                  onPageScrollRelease?.();
-                  return;
-                }
-                if (!onPageScrollKeyDown) return;
-                event.preventDefault();
-                onPageScrollKeyDown(pageScrollKey);
-              }}
-              onKeyUp={(event) => onPageScrollKeyUp?.(event.key)}
-              onBlur={onPageScrollRelease}
-              onPasteCapture={onPaste}
-              onCopyCapture={(event) => handleCopyCut(event, false)}
-              onCutCapture={(event) => handleCopyCut(event, true)}
-            />
-            {isEmpty && contextRecords.size === 0 && placeholder ? (
-              <div
-                className={cn(
-                  "pointer-events-none relative col-start-1 row-start-1 leading-relaxed text-placeholder",
-                  placeholderClassName,
-                )}
-              >
-                {placeholder}
-                {placeholderSuffix}
-              </div>
-            ) : null}
-          </div>
+          <ComposerEmailImagesContext value={emailImages ?? null}>
+            <div
+              className={cn(
+                "relative grid grid-cols-[minmax(0,1fr)] font-(family-name:--font-composer,var(--font-sans)) text-(length:--font-size-prompt,var(--text-sm)) max-sm:pointer-coarse:text-(length:--font-size-prompt-touch)",
+                containerClassName,
+              )}
+            >
+              <EditorContent
+                editor={editor}
+                className="col-start-1 row-start-1"
+                onKeyDown={(event) => {
+                  if (
+                    event.key === "Control" ||
+                    event.key === "Meta" ||
+                    event.key === "Alt" ||
+                    event.key === "Shift"
+                  ) {
+                    onPageScrollRelease?.();
+                  }
+                  if (event.key !== "PageUp" && event.key !== "PageDown") return;
+                  const target = event.currentTarget.querySelector(
+                    '[data-testid="composer-editor"]',
+                  ) as HTMLElement | null;
+                  if (!target) return;
+                  const pageScrollKey = getTimelinePageScrollKey({
+                    altKey: event.altKey,
+                    clientHeight: target.clientHeight,
+                    ctrlKey: event.ctrlKey,
+                    defaultPrevented: event.defaultPrevented,
+                    isComposing: event.nativeEvent.isComposing,
+                    key: event.key,
+                    keyCode: event.keyCode,
+                    metaKey: event.metaKey,
+                    scrollHeight: target.scrollHeight,
+                    scrollTop: target.scrollTop,
+                    shiftKey: event.shiftKey,
+                  });
+                  if (!pageScrollKey) {
+                    onPageScrollRelease?.();
+                    return;
+                  }
+                  if (!onPageScrollKeyDown) return;
+                  event.preventDefault();
+                  onPageScrollKeyDown(pageScrollKey);
+                }}
+                onKeyUp={(event) => onPageScrollKeyUp?.(event.key)}
+                onBlur={onPageScrollRelease}
+                onPasteCapture={onPaste}
+                onCopyCapture={(event) => handleCopyCut(event, false)}
+                onCutCapture={(event) => handleCopyCut(event, true)}
+              />
+              {isEmpty && contextRecords.size === 0 && placeholder ? (
+                <div
+                  className={cn(
+                    "pointer-events-none relative col-start-1 row-start-1 leading-relaxed text-placeholder",
+                    placeholderClassName,
+                  )}
+                >
+                  {placeholder}
+                  {placeholderSuffix}
+                </div>
+              ) : null}
+            </div>
+          </ComposerEmailImagesContext>
         </ComposerCitationCommentContext>
       </ComposerContextRecordsContext>
     </RichComposerSkillsContext>
@@ -2070,9 +2161,17 @@ function selectMarkdownOffset(editor: TiptapEditor, source: string, offset: numb
       map,
       markdownToFlat(map, serializedMarkdownOffset(source, map.value, offset)),
     );
+    const clampedPos = Math.max(0, Math.min(pos, editor.state.doc.content.size));
+    const resolved = editor.state.doc.resolve(clampedPos);
     const { selection } = editor.state;
-    if (pass > 0 && selection.empty && selection.from === pos) return;
-    editor.commands.setTextSelection(pos);
+    if (!resolved.parent.inlineContent) {
+      const near = Selection.near(resolved, -1);
+      if (pass > 0 && selection.from === near.from && selection.to === near.to) return;
+      editor.view.dispatch(editor.state.tr.setSelection(near));
+      continue;
+    }
+    if (pass > 0 && selection.empty && selection.from === clampedPos) return;
+    editor.commands.setTextSelection(clampedPos);
   }
 }
 

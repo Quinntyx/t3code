@@ -1,4 +1,4 @@
-import { parseInlineMarkdown, type RichTextMark } from "./emailText.ts";
+import { parseEmailImageLine, parseInlineMarkdown, type RichTextMark } from "./emailText.ts";
 
 const SAFE_URL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 
@@ -467,13 +467,23 @@ function renderListHtml(list: PendingList): string {
   return `<ul style="${style}">\n${itemsHtml}\n</ul>`;
 }
 
+export interface RenderEmailHtmlOptions {
+  readonly resolveInlineImage?: (attachmentId: string) => {
+    readonly cid: string;
+    readonly alt?: string;
+  } | null;
+}
+
 /**
  * Renders an email composer's Markdown body into a sanitized, inline-styled HTML document
  * suitable for `multipart/alternative` HTML email delivery. Uses the same block and inline
  * Markdown grammar as TipTap (`composer-rich-text-doc.ts` + `emailText.ts`) so sent HTML
  * matches what the user saw in the editor.
  */
-export function renderEmailMarkdownToHtml(markdown: string): string {
+export function renderEmailMarkdownToHtml(
+  markdown: string,
+  options?: RenderEmailHtmlOptions,
+): string {
   const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
   const blocks: Array<string> = [];
   let paragraphLines: Array<string> = [];
@@ -561,6 +571,24 @@ export function renderEmailMarkdownToHtml(markdown: string): string {
         }
       }
       continue;
+    }
+
+    // 2.5. Inline email image (`![alt](t3-email-image://<attachmentId>)`) resolved to CID
+    if (options?.resolveInlineImage !== undefined) {
+      const inlineImage = parseEmailImageLine(line);
+      if (inlineImage !== null) {
+        const resolved = options.resolveInlineImage(inlineImage.attachmentId);
+        if (resolved !== null) {
+          flushParagraph();
+          flushQuote();
+          flushLists();
+          const alt = inlineImage.alt || resolved.alt || "";
+          blocks.push(
+            `<p style="${TAG_INLINE_STYLES.p}"><img src="cid:${escapeHtmlAttr(resolved.cid)}" alt="${escapeHtmlAttr(alt)}" style="max-width:100%;height:auto;display:block;border-radius:6px;" /></p>`,
+          );
+          continue;
+        }
+      }
     }
 
     // 3. Horizontal rule (matches TipTap directly, even right after a paragraph line)

@@ -28,6 +28,8 @@ import {
   type OrchestratorMcpEditEmailDraftInput,
   type OrchestratorMcpEditEmailDraftResult,
   type OrchestratorMcpEmailDraftView,
+  type OrchestratorMcpReadEmailDraftAttachmentInput,
+  type OrchestratorMcpReadEmailDraftAttachmentResult,
   type OrchestratorMcpReadEmailDraftInput,
   type OrchestratorMcpReadEmailDraftResult,
   type ProjectId,
@@ -35,6 +37,11 @@ import {
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
+import {
+  extractEmailImageAttachmentIds,
+  formatEmailImageMarkdown,
+  removeEmailImageReferences,
+} from "@t3tools/shared/emailText";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
@@ -59,6 +66,63 @@ import {
 import { deriveReplyFields, extractEmailAddress } from "./emailReply.ts";
 import * as Mailer from "./Mailer.ts";
 import * as MailInbox from "./MailInbox.ts";
+import { detectRasterImageMime, MAX_MCP_EMAIL_IMAGE_BYTES } from "./remoteEmailImages.ts";
+
+const DRAFT_ATTACHMENT_CHUNK_BYTES = 48_000;
+const TEXT_MIME_EXACT = new Set([
+  "application/json",
+  "application/xml",
+  "application/javascript",
+  "application/typescript",
+  "application/x-yaml",
+  "application/yaml",
+  "application/toml",
+  "image/svg+xml",
+]);
+const TEXT_EXT_REGEX =
+  /\.(?:txt|md|markdown|csv|tsv|json|xml|ya?ml|toml|ini|cfg|conf|log|html?|css|scss|less|js|mjs|cjs|ts|tsx|jsx|py|rb|rs|go|java|c|cc|cpp|h|hpp|sh|bash|zsh|sql|diff|patch)$/i;
+
+const isTextLikeAttachment = (mimeType: string, filename: string): boolean => {
+  const base = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (base.startsWith("text/")) return true;
+  if (TEXT_MIME_EXACT.has(base)) return true;
+  if (base === "application/octet-stream" && TEXT_EXT_REGEX.test(filename)) return true;
+  return false;
+};
+
+/** Trims a UTF-8 slice end boundary back so it never splits a multi-byte sequence across chunks. */
+const utf8SafeEnd = (bytes: Uint8Array, start: number, requestedEnd: number): number => {
+  if (requestedEnd >= bytes.byteLength) return bytes.byteLength;
+  let end = requestedEnd;
+  while (end > start && (bytes[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  if (end <= start) return requestedEnd;
+  const lead = bytes[end]!;
+  let expectedLen = 1;
+  if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+  else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+  else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+  return end + expectedLen > requestedEnd ? end : requestedEnd;
+};
+
+const appendMissingInlineImageTokens = (
+  body: string,
+  attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
+): string => {
+  const referenced = new Set(extractEmailImageAttachmentIds(body));
+  const missingTokens: Array<string> = [];
+  for (const att of attachments) {
+    if (att.disposition === "inline" && !referenced.has(att.id)) {
+      missingTokens.push(formatEmailImageMarkdown(att.id, att.filename));
+    }
+  }
+  if (missingTokens.length === 0) return body;
+  const trimmed = body.trimEnd();
+  return trimmed.length === 0
+    ? missingTokens.join("\n\n")
+    : `${trimmed}\n\n${missingTokens.join("\n\n")}`;
+};
 
 type EmailRequestItem = Extract<OrchestrationV2TurnItem, { readonly type: "email_request" }>;
 
@@ -141,6 +205,7 @@ const toDraftView = (
     filename: att.filename,
     mimeType: att.mimeType,
     sizeBytes: att.sizeBytes,
+    ...(att.disposition === undefined ? {} : { disposition: att.disposition }),
   })),
 });
 
@@ -167,6 +232,16 @@ export class EmailRequests extends Context.Service<
       readonly requestNamespace: string;
       readonly request: OrchestratorMcpEditEmailDraftInput;
     }) => Effect.Effect<OrchestratorMcpEditEmailDraftResult, OrchestratorMcpFailure>;
+    readonly readDraftAttachment: (input: {
+      readonly threadId: ThreadId;
+      readonly request: OrchestratorMcpReadEmailDraftAttachmentInput;
+    }) => Effect.Effect<
+      {
+        readonly result: OrchestratorMcpReadEmailDraftAttachmentResult;
+        readonly images: ReadonlyArray<MailInbox.McpEmailImageBlock>;
+      },
+      OrchestratorMcpFailure
+    >;
     readonly updateDraft: (
       input: EmailRequestUpdateDraftInput,
     ) => Effect.Effect<EmailRequestUpdateDraftResult, EmailRequestError>;
@@ -670,13 +745,14 @@ const make = Effect.gen(function* () {
             );
           }),
         ];
+        const initialBody = appendMissingInlineImageTokens(request.body, attachments);
         const initial: OrchestrationV2EmailDraft = {
           account: account.name,
           to: initialTo,
           cc: mergedCc,
           bcc: request.bcc ?? [],
           subject: request.subject || derivedReply?.suggestedSubject || "",
-          body: request.body,
+          body: initialBody,
           ...(derivedReply?.inReplyTo === undefined ? {} : { inReplyTo: derivedReply.inReplyTo }),
           ...(derivedReply?.references === undefined
             ? {}
@@ -984,6 +1060,13 @@ const make = Effect.gen(function* () {
           yield* validateAttachmentTotals(nextAttachments, (detail) =>
             failure("invalid_request", detail),
           ).pipe(Effect.tapError(() => attachmentOps.cleanupStagedFiles(addedResult.stagedPaths)));
+
+          if (request.body === undefined && removeIds.size > 0) {
+            for (const removedId of removeIds) {
+              nextBody = removeEmailImageReferences(nextBody, removedId);
+            }
+          }
+          nextBody = appendMissingInlineImageTokens(nextBody, addedResult.attachments);
 
           const nextDraft: OrchestrationV2EmailDraft = {
             account: nextAccount,
@@ -1518,10 +1601,111 @@ const make = Effect.gen(function* () {
     };
   });
 
+  const readDraftAttachment: EmailRequests["Service"]["readDraftAttachment"] = Effect.fn(
+    "EmailRequests.readDraftAttachment",
+  )(function* ({ threadId, request }) {
+    const target = yield* resolveTargetDraft(threadId, request.turnItemId, false);
+    const item = target.item;
+    const attachment = (item.draft.attachments ?? []).find(
+      (candidate) => candidate.id === request.attachmentId,
+    );
+    if (attachment === undefined) {
+      return yield* failure(
+        "invalid_request",
+        `No attachment "${request.attachmentId}" exists on email draft "${item.id}". Call read_email_draft to list current attachment IDs.`,
+      );
+    }
+    const workspaceCwd = yield* resolveWorkspaceCwd(target.thread);
+    const { contentType, content } = yield* attachmentOps
+      .readAttachmentBytes(attachment, workspaceCwd)
+      .pipe(
+        Effect.mapError((error) =>
+          failure(
+            "invalid_request",
+            error.detail ??
+              `Attachment "${attachment.filename}" is no longer available on disk (it may have been removed or discarded).`,
+          ),
+        ),
+      );
+    const totalBytes = content.byteLength;
+    const offset = request.offset ?? 0;
+    if (offset < 0 || offset > totalBytes) {
+      return yield* failure(
+        "invalid_request",
+        `Offset ${offset} is out of bounds for "${attachment.filename}" (${totalBytes} bytes).`,
+      );
+    }
+    const disposition = attachment.disposition ?? "attachment";
+    const detectedImageMime = detectRasterImageMime(content);
+    if (
+      detectedImageMime !== null &&
+      request.includeImage !== false &&
+      offset === 0 &&
+      totalBytes <= MAX_MCP_EMAIL_IMAGE_BYTES
+    ) {
+      return {
+        result: {
+          turnItemId: item.id,
+          attachmentId: attachment.id,
+          filename: attachment.filename,
+          contentType: detectedImageMime,
+          disposition,
+          totalBytes,
+          imageIncluded: true as const,
+          nextOffset: null,
+          untrusted: true as const,
+        },
+        images: [{ data: content, mimeType: detectedImageMime }],
+      };
+    }
+    if (isTextLikeAttachment(contentType, attachment.filename)) {
+      const requestedEnd = Math.min(totalBytes, offset + DRAFT_ATTACHMENT_CHUNK_BYTES);
+      const end = utf8SafeEnd(content, offset, requestedEnd);
+      const slice = content.subarray(offset, end);
+      const decoded = yield* Effect.try({
+        try: () => new TextDecoder("utf-8", { fatal: true }).decode(slice),
+        catch: () => null,
+      }).pipe(Effect.orElseSucceed(() => null as string | null));
+      if (decoded !== null) {
+        return {
+          result: {
+            turnItemId: item.id,
+            attachmentId: attachment.id,
+            filename: attachment.filename,
+            contentType,
+            disposition,
+            totalBytes,
+            text: decoded,
+            nextOffset: end < totalBytes ? end : null,
+            untrusted: true as const,
+          },
+          images: [],
+        };
+      }
+    }
+    const end = Math.min(totalBytes, offset + DRAFT_ATTACHMENT_CHUNK_BYTES);
+    const slice = content.subarray(offset, end);
+    return {
+      result: {
+        turnItemId: item.id,
+        attachmentId: attachment.id,
+        filename: attachment.filename,
+        contentType,
+        disposition,
+        totalBytes,
+        base64: Buffer.from(slice).toString("base64"),
+        nextOffset: end < totalBytes ? end : null,
+        untrusted: true as const,
+      },
+      images: [],
+    };
+  });
+
   return EmailRequests.of({
     draft,
     readDraft,
     editDraft,
+    readDraftAttachment,
     updateDraft,
     answer,
     searchInbox,

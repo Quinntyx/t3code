@@ -9,16 +9,21 @@ import {
   emailRequestDisplay,
   emailRequestFailureMessage,
   interpretEmailDraftUpdateFailure,
+  pruneUnreferencedInlineAttachments,
+  removeEmailAttachment,
+  toggleEmailAttachmentInline,
   validateEmailAttachmentBatch,
   type EmailComposerFields,
   type EmailDraftSyncTransport,
   type EmailRequestItem,
 } from "@t3tools/client-runtime/email-request";
+import { isInlineImageMimeType } from "@t3tools/shared/emailText";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import type {
+  ChatAttachmentId,
   EmailMessageSummary,
   EnvironmentId,
   OrchestrationV2EmailAttachment,
@@ -30,6 +35,7 @@ import { T, useGT, useMessages } from "gt-react";
 import {
   CheckIcon,
   CornerUpLeftIcon,
+  ImageIcon,
   LoaderCircleIcon,
   MailIcon,
   MinusIcon,
@@ -463,7 +469,19 @@ export function EmailDraftComposer(props: {
   const submitting = answering;
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const inlineImageInputRef = useRef<HTMLInputElement>(null);
   const bodyEditorRef = useRef<ComposerPromptEditorHandle>(null);
+  const [inlinePreviewUrls, setInlinePreviewUrls] = useState<Readonly<Record<string, string>>>({});
+  const inlinePreviewUrlsRef = useRef<Record<string, string>>({});
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- revokes optimistic inline image blob URLs on unmount
+  useEffect(() => {
+    const map = inlinePreviewUrlsRef.current;
+    return () => {
+      for (const url of Object.values(map)) {
+        URL.revokeObjectURL(url);
+      }
+    };
+  }, []);
 
   const canAnswer = useAtomValue(
     serverEnvironment.answerEmailRequest.permissionAtom(props.environmentId),
@@ -509,7 +527,13 @@ export function EmailDraftComposer(props: {
     emailDraftController.setOperationError(props.environmentId, item.threadId, item.id, message);
   };
 
-  const uploadSingleFile = async (file: File, safeName: string, releaseSlot: () => void) => {
+  const uploadSingleFile = async (
+    file: File,
+    safeName: string,
+    releaseSlot: () => void,
+    inlineImage: boolean,
+    insertCursor?: number,
+  ) => {
     const connection = readPreparedConnection(props.environmentId);
     if (!connection) {
       releaseSlot();
@@ -517,6 +541,7 @@ export function EmailDraftComposer(props: {
       return;
     }
     const mimeType = (file.type || "application/octet-stream").slice(0, 100);
+    const shouldInline = inlineImage && isInlineImageMimeType(mimeType);
     const uploadMeta = await createUploadUrl({
       environmentId: props.environmentId,
       input: {
@@ -578,18 +603,37 @@ export function EmailDraftComposer(props: {
       recordDraftOperationError(gt("Upload failed for “{name}”.", { name: safeName }));
       return;
     }
+    const attId = randomUUID();
     const nextAttachment: OrchestrationV2EmailAttachment = {
-      id: randomUUID(),
+      id: attId,
       filename: safeName,
       mimeType,
       sizeBytes: file.size,
+      ...(shouldInline
+        ? { disposition: "inline" as const, contentId: `${attId}@t3code.inline` }
+        : {}),
       source: { kind: "uploaded", attachmentId: uploadMeta.value.attachmentId },
     };
+    if (shouldInline && typeof URL.createObjectURL === "function") {
+      const blobUrl = URL.createObjectURL(file);
+      inlinePreviewUrlsRef.current[attId] = blobUrl;
+      setInlinePreviewUrls((current) => ({ ...current, [attId]: blobUrl }));
+    }
     releaseSlot();
-    const appended = emailDraftController.appendAttachments(props.environmentId, item, [
-      nextAttachment,
-    ]);
+    const appended = emailDraftController.appendAttachments(
+      props.environmentId,
+      item,
+      [nextAttachment],
+      shouldInline && insertCursor !== undefined
+        ? { insertInlineAtCursor: insertCursor }
+        : undefined,
+    );
     if (appended === null) {
+      const staleBlob = inlinePreviewUrlsRef.current[attId];
+      if (staleBlob !== undefined) {
+        URL.revokeObjectURL(staleBlob);
+        delete inlinePreviewUrlsRef.current[attId];
+      }
       void deleteUpload({
         environmentId: props.environmentId,
         input: { attachmentId: uploadMeta.value.attachmentId },
@@ -597,7 +641,10 @@ export function EmailDraftComposer(props: {
     }
   };
 
-  const uploadFiles = async (fileList: ReadonlyArray<File>) => {
+  const uploadFiles = async (
+    fileList: ReadonlyArray<File>,
+    options?: { readonly inlineImages?: boolean; readonly insertCursor?: number },
+  ) => {
     if (locked || fileList.length === 0) return;
     setError(null);
     emailDraftController.setOperationError(props.environmentId, item.threadId, item.id, null);
@@ -638,8 +685,15 @@ export function EmailDraftComposer(props: {
       })),
     ]);
     const runBatch = async () => {
+      let nextCursor = options?.insertCursor;
       for (const { file, safeName, tempId, releaseSlot } of batchEntries) {
-        await uploadSingleFile(file, safeName, releaseSlot)
+        await uploadSingleFile(
+          file,
+          safeName,
+          releaseSlot,
+          options?.inlineImages === true,
+          nextCursor,
+        )
           .catch(() => {
             recordDraftOperationError(gt("Could not upload “{name}”.", { name: safeName }));
           })
@@ -647,6 +701,8 @@ export function EmailDraftComposer(props: {
             releaseSlot();
             setUploading((current) => current.filter((entry) => entry.tempId !== tempId));
           });
+        // Subsequent inline images in the same batch append cleanly after the updated body.
+        nextCursor = undefined;
       }
     };
     await runBatch().finally(() => {
@@ -660,6 +716,14 @@ export function EmailDraftComposer(props: {
     if (selected.length > 0) void uploadFiles(selected);
   };
 
+  const handleInlineImageInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const selected = Array.from(event.currentTarget.files ?? []);
+    event.currentTarget.value = "";
+    if (selected.length > 0) {
+      void uploadFiles(selected, { inlineImages: true, insertCursor: bodyCursor });
+    }
+  };
+
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     const dropped = Array.from(event.dataTransfer.files ?? []);
     setDragActive(false);
@@ -667,14 +731,15 @@ export function EmailDraftComposer(props: {
     // Always prevent default so workspaceFileDropHandlers clears its drag overlay without attaching to chat.
     event.preventDefault();
     if (hasConflict || locked) return;
-    void uploadFiles(dropped);
+    // Dropping raster images embeds them inline; other files attach normally.
+    void uploadFiles(dropped, { inlineImages: true, insertCursor: bodyCursor });
   };
 
   const handleBodyPaste = (event: ClipboardEvent<HTMLElement>) => {
     const pastedFiles = Array.from(event.clipboardData.files ?? []);
     if (pastedFiles.length === 0 || hasConflict) return;
     event.preventDefault();
-    void uploadFiles(pastedFiles);
+    void uploadFiles(pastedFiles, { inlineImages: true, insertCursor: bodyCursor });
   };
 
   const handlePickReply = async (message: EmailMessageSummary, replyAll: boolean) => {
@@ -717,13 +782,30 @@ export function EmailDraftComposer(props: {
 
   const removeAttachment = (attachmentId: string) => {
     const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
-    applyLocalChange(
-      {
-        ...latest,
-        attachments: latest.attachments.filter((att) => att.id !== attachmentId),
-      },
-      true,
-    );
+    applyLocalChange(removeEmailAttachment(latest, attachmentId), true);
+  };
+
+  const toggleAttachmentInline = (attachmentId: string) => {
+    const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
+    applyLocalChange(toggleEmailAttachmentInline(latest, attachmentId), true);
+  };
+
+  const emailImagesConfig = {
+    environmentId: props.environmentId,
+    readOnly: locked || hasConflict,
+    resolveAttachment: (attachmentId: string) => {
+      const att = fields.attachments.find((candidate) => candidate.id === attachmentId);
+      if (att === undefined) return null;
+      const storageId =
+        att.source.kind === "uploaded"
+          ? att.source.attachmentId
+          : (att.source.stagedAttachmentId ?? null);
+      return {
+        storageAttachmentId: storageId !== null ? (storageId as ChatAttachmentId) : null,
+        previewUrl: inlinePreviewUrls[att.id] ?? null,
+        filename: att.filename,
+      };
+    },
   };
 
   const send = async (type: "send" | "discard") => {
@@ -851,6 +933,14 @@ export function EmailDraftComposer(props: {
         multiple
         className="hidden"
         onChange={handleFileInputChange}
+      />
+      <input
+        ref={inlineImageInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/gif,image/webp"
+        multiple
+        className="hidden"
+        onChange={handleInlineImageInputChange}
       />
       {props.standalone ? (
         <div className="flex min-w-0 items-center gap-2 px-3 py-2.5">
@@ -1018,6 +1108,7 @@ export function EmailDraftComposer(props: {
             editorRef={bodyEditorRef}
             richTextEnabled
             inlineTokens={false}
+            emailImages={emailImagesConfig}
             value={fields.body}
             cursor={bodyCursor}
             contextRecords={EMPTY_CONTEXT_RECORDS}
@@ -1028,7 +1119,15 @@ export function EmailDraftComposer(props: {
             onChange={(nextValue, nextCursor, _expanded, _adj, _ctx, textChanged) => {
               setBodyCursor(nextCursor);
               if (textChanged) {
-                updateField("body")(nextValue);
+                const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
+                const nextAttachments = pruneUnreferencedInlineAttachments(
+                  nextValue,
+                  latest.attachments,
+                );
+                applyLocalChange(
+                  { ...latest, body: nextValue, attachments: nextAttachments },
+                  nextAttachments !== latest.attachments,
+                );
               }
             }}
             onCommandKeyDown={(key, event) => {
@@ -1043,33 +1142,54 @@ export function EmailDraftComposer(props: {
         </div>
         {fields.attachments.length > 0 || hasUploading ? (
           <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 px-3 py-2">
-            {fields.attachments.map((att) => (
-              <span
-                key={att.id}
-                className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/70 bg-muted/40 px-2 py-1 text-xs text-foreground"
-              >
-                <PaperclipIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden />
-                <span className="truncate">{att.filename}</span>
-                {att.source.kind === "host_file" ? (
-                  <span className="max-w-44 truncate text-2xs text-muted-foreground">
-                    ({att.source.path})
+            {fields.attachments.map((att) => {
+              const isInline = att.disposition === "inline";
+              const canInline = isInlineImageMimeType(att.mimeType);
+              return (
+                <span
+                  key={att.id}
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/70 bg-muted/40 px-2 py-1 text-xs text-foreground"
+                >
+                  {isInline ? (
+                    <ImageIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden />
+                  ) : (
+                    <PaperclipIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden />
+                  )}
+                  <span className="truncate">{att.filename}</span>
+                  {att.source.kind === "host_file" ? (
+                    <span className="max-w-44 truncate text-2xs text-muted-foreground">
+                      ({att.source.path})
+                    </span>
+                  ) : null}
+                  <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
+                    {formatBytes(att.sizeBytes)}
                   </span>
-                ) : null}
-                <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
-                  {formatBytes(att.sizeBytes)}
+                  {canInline && !locked && !hasConflict ? (
+                    <button
+                      type="button"
+                      className="rounded-xs bg-muted px-1 py-0.5 text-2xs text-muted-foreground hover:text-foreground"
+                      onClick={() => toggleAttachmentInline(att.id)}
+                    >
+                      {isInline ? <T>Inline</T> : <T>Make inline</T>}
+                    </button>
+                  ) : isInline ? (
+                    <span className="rounded-xs bg-muted px-1 py-0.5 text-2xs text-muted-foreground">
+                      <T>Inline</T>
+                    </span>
+                  ) : null}
+                  {locked || hasConflict ? null : (
+                    <button
+                      type="button"
+                      aria-label={gt("Remove attachment {name}", { name: att.filename })}
+                      className="rounded-xs p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                      onClick={() => removeAttachment(att.id)}
+                    >
+                      <XIcon className="size-3" />
+                    </button>
+                  )}
                 </span>
-                {locked || hasConflict ? null : (
-                  <button
-                    type="button"
-                    aria-label={gt("Remove attachment {name}", { name: att.filename })}
-                    className="rounded-xs p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
-                    onClick={() => removeAttachment(att.id)}
-                  >
-                    <XIcon className="size-3" />
-                  </button>
-                )}
-              </span>
-            ))}
+              );
+            })}
             {uploading.map((entry) => (
               <span
                 key={entry.tempId}
@@ -1112,6 +1232,18 @@ export function EmailDraftComposer(props: {
             <PaperclipIcon className="size-3.5" aria-hidden />
             <span>
               <T>Attach</T>
+            </span>
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost-muted"
+            disabled={locked || hasConflict}
+            onClick={() => inlineImageInputRef.current?.click()}
+          >
+            <ImageIcon className="size-3.5" aria-hidden />
+            <span>
+              <T>Insert image</T>
             </span>
           </Button>
           <ReplyToPicker

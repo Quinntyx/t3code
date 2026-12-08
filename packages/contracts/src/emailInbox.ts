@@ -66,13 +66,34 @@ export const EmailReadInput = Schema.Struct({
   offset: Schema.optional(Offset).annotate({
     description: "Character offset for continuing this text part.",
   }),
+  loadRemoteImages: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "When true, safely fetches remote http(s) images referenced in this message's HTML (up to 5 images, 4 MiB each) and attaches them as vision image blocks.",
+  }),
+  remoteImageUrls: Schema.optional(
+    Schema.Array(Schema.String.check(Schema.isMaxLength(2048))).check(Schema.isMaxLength(10)),
+  ).annotate({
+    description:
+      "Specific remote image URLs listed in this message's remoteImages to fetch and attach as vision image blocks.",
+  }),
 });
 export type EmailReadInput = typeof EmailReadInput.Type;
+
+export const EmailRemoteImage = Schema.Struct({
+  url: Schema.String,
+  alt: Schema.optional(Schema.String),
+  loaded: Schema.optional(Schema.Boolean),
+  contentType: Schema.optional(Schema.String),
+  sizeBytes: Schema.optional(Schema.Number),
+  error: Schema.optional(Schema.String),
+});
+export type EmailRemoteImage = typeof EmailRemoteImage.Type;
 
 export const EmailPart = Schema.Struct({
   id: Schema.Number,
   contentType: Schema.String,
   filename: Schema.optional(Schema.String),
+  contentId: Schema.optional(Schema.String),
   text: Schema.Boolean,
 });
 export const EmailReadResult = Schema.Struct({
@@ -83,6 +104,7 @@ export const EmailReadResult = Schema.Struct({
   text: Schema.String,
   totalCharacters: Schema.Number,
   contentWarning: Schema.optional(Schema.String),
+  remoteImages: Schema.optional(Schema.Array(EmailRemoteImage)),
   nextOffset: Schema.NullOr(Offset),
   untrusted: Schema.Literal(true),
 });
@@ -114,6 +136,10 @@ export const EmailAttachmentInput = Schema.Struct({
   offset: Schema.optional(Offset).annotate({
     description: "Byte offset for continuing this attachment.",
   }),
+  includeImage: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "When true for a raster image part (PNG, JPEG, GIF, WebP up to 4 MiB) at offset 0, returns the image directly as a vision image block instead of raw base64 text.",
+  }),
 });
 export type EmailAttachmentInput = typeof EmailAttachmentInput.Type;
 export const EmailAttachmentResult = Schema.Struct({
@@ -122,6 +148,7 @@ export const EmailAttachmentResult = Schema.Struct({
   base64: Schema.String,
   totalBytes: Schema.Number,
   nextOffset: Schema.NullOr(Offset),
+  imageIncluded: Schema.optional(Schema.Boolean),
   untrusted: Schema.Literal(true),
 });
 

@@ -11,12 +11,16 @@ import {
   interpretEmailDraftUpdateFailure,
   MAX_EMAIL_ATTACHMENTS,
   MAX_EMAIL_ATTACHMENT_BYTES,
+  pruneUnreferencedInlineAttachments,
+  removeEmailAttachment,
+  toggleEmailAttachmentInline,
   validateEmailAttachmentBatch,
   type ClosedDirtyEmailDraft,
   type EmailComposerFields,
   type EmailDraftSyncTransport,
   type EmailRequestItem,
 } from "@t3tools/client-runtime/email-request";
+import { isInlineImageMimeType } from "@t3tools/shared/emailText";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -578,6 +582,14 @@ function PendingEmailDraftEditor(props: {
   const update =
     (field: "account" | "to" | "cc" | "bcc" | "subject" | "body") => (value: string) => {
       const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
+      if (field === "body") {
+        const nextAttachments = pruneUnreferencedInlineAttachments(value, latest.attachments);
+        applyLocalChange(
+          { ...latest, body: value, attachments: nextAttachments },
+          nextAttachments !== latest.attachments,
+        );
+        return;
+      }
       applyLocalChange({ ...latest, [field]: value }, field === "account");
     };
 
@@ -750,11 +762,16 @@ function PendingEmailDraftEditor(props: {
           });
         releaseSlot();
         if (attachmentId !== null) {
+          const attId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+          const shouldInline = kind === "media" && isInlineImageMimeType(mimeType);
           const uploadedAttachment: OrchestrationV2EmailAttachment = {
-            id: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+            id: attId,
             filename: att.name,
             mimeType,
             sizeBytes: att.sizeBytes,
+            ...(shouldInline
+              ? { disposition: "inline" as const, contentId: `${attId}@t3code.inline` }
+              : {}),
             source: { kind: "uploaded", attachmentId },
           };
           const appended = emailDraftController.appendAttachments(props.environmentId, item, [
@@ -975,51 +992,73 @@ function PendingEmailDraftEditor(props: {
 
       {fields.attachments.length > 0 || pendingUploads > 0 ? (
         <View className="flex-row flex-wrap gap-2">
-          {fields.attachments.map((att) => (
-            <View
-              key={att.id}
-              className="flex-row items-center gap-1.5 rounded-full border border-border bg-input px-3 py-1"
-            >
-              <Text className="max-w-44 font-sans text-xs text-foreground" numberOfLines={1}>
-                {att.filename}
-              </Text>
-              {att.source.kind === "host_file" ? (
-                <Text
-                  className="max-w-36 font-sans text-2xs text-foreground-muted"
-                  numberOfLines={1}
-                >
-                  ({att.source.path})
+          {fields.attachments.map((att) => {
+            const isInline = att.disposition === "inline";
+            const canInline = isInlineImageMimeType(att.mimeType);
+            return (
+              <View
+                key={att.id}
+                className="flex-row items-center gap-1.5 rounded-full border border-border bg-input px-3 py-1"
+              >
+                <Text className="max-w-44 font-sans text-xs text-foreground" numberOfLines={1}>
+                  {att.filename}
                 </Text>
-              ) : null}
-              <Text className="font-sans text-2xs text-foreground-muted">
-                {formatBytes(att.sizeBytes)}
-              </Text>
-              {locked || hasConflict ? null : (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={gt("Remove attachment {name}", { name: att.filename })}
-                  onPress={() => {
-                    const latest = emailDraftController.getSnapshot(
-                      props.environmentId,
-                      item,
-                    ).fields;
-                    applyLocalChange(
-                      {
-                        ...latest,
-                        attachments: latest.attachments.filter(
-                          (candidate) => candidate.id !== att.id,
-                        ),
-                      },
-                      true,
-                    );
-                  }}
-                  className="pl-1 active:opacity-70"
-                >
-                  <Text className="font-t3-bold text-xs text-foreground-muted">×</Text>
-                </Pressable>
-              )}
-            </View>
-          ))}
+                {att.source.kind === "host_file" ? (
+                  <Text
+                    className="max-w-36 font-sans text-2xs text-foreground-muted"
+                    numberOfLines={1}
+                  >
+                    ({att.source.path})
+                  </Text>
+                ) : null}
+                <Text className="font-sans text-2xs text-foreground-muted">
+                  {formatBytes(att.sizeBytes)}
+                </Text>
+                {canInline && !locked && !hasConflict ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      isInline
+                        ? gt("Send {name} as attachment", { name: att.filename })
+                        : gt("Embed {name} inline", { name: att.filename })
+                    }
+                    onPress={() => {
+                      const latest = emailDraftController.getSnapshot(
+                        props.environmentId,
+                        item,
+                      ).fields;
+                      applyLocalChange(toggleEmailAttachmentInline(latest, att.id), true);
+                    }}
+                    className="rounded-full bg-surface px-1.5 py-0.5 active:opacity-70"
+                  >
+                    <Text className="font-t3-medium text-2xs text-foreground-muted">
+                      {isInline ? <T>Inline</T> : <T>Make inline</T>}
+                    </Text>
+                  </Pressable>
+                ) : isInline ? (
+                  <Text className="font-t3-medium text-2xs text-foreground-muted">
+                    <T>Inline</T>
+                  </Text>
+                ) : null}
+                {locked || hasConflict ? null : (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={gt("Remove attachment {name}", { name: att.filename })}
+                    onPress={() => {
+                      const latest = emailDraftController.getSnapshot(
+                        props.environmentId,
+                        item,
+                      ).fields;
+                      applyLocalChange(removeEmailAttachment(latest, att.id), true);
+                    }}
+                    className="pl-1 active:opacity-70"
+                  >
+                    <Text className="font-t3-bold text-xs text-foreground-muted">×</Text>
+                  </Pressable>
+                )}
+              </View>
+            );
+          })}
           {pendingUploads > 0 ? (
             <View className="flex-row items-center gap-1.5 rounded-full border border-border bg-input px-3 py-1">
               <ActivityIndicator size="small" />
@@ -1039,7 +1078,7 @@ function PendingEmailDraftEditor(props: {
           onPress={() => void attachPicked("files")}
         />
         <Button
-          label={gt("Attach photo")}
+          label={gt("Insert image")}
           tone="secondary"
           disabled={locked || hasConflict}
           onPress={() => void attachPicked("media")}

@@ -7,6 +7,7 @@ import { splitBlockKeepMarks } from "@tiptap/pm/commands";
 import { describe, expect, it, onTestFinished } from "vite-plus/test";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 import { formatScratchImageMarkdown } from "@t3tools/shared/scratchDocument";
+import { formatEmailImageMarkdown } from "@t3tools/shared/emailText";
 
 import {
   collapseExpandedComposerCursor,
@@ -19,6 +20,7 @@ import {
   buildTiptapContent,
   caretTakesMarksBefore,
   ComposerBlockExtensions,
+  ComposerEmailImageExtension,
   ComposerScratchImageExtension,
   ComposerCodeBlockExtension,
   ComposerListExtensions,
@@ -1577,6 +1579,49 @@ describe("scratch image blocks", () => {
   it("leaves image lines as text when disabled", () => {
     const source = "![first](t3-scratch-image://img1)";
     const doc = scratchSchema.nodeFromJSON(
+      buildDocJson(source, (name) => ({ label: name, description: null })),
+    );
+    expect(serializeEditorDoc(doc).value).toBe(source);
+  });
+});
+
+const emailImageSchema = getSchemaByResolvedExtensions(
+  resolveExtensions([
+    StarterKit.configure({
+      blockquote: false,
+      bulletList: false,
+      codeBlock: false,
+      heading: false,
+      horizontalRule: false,
+      listItem: false,
+      orderedList: false,
+      dropcursor: false,
+      gapcursor: false,
+      trailingNode: false,
+      code: false,
+    }),
+    ComposerEmailImageExtension,
+  ]),
+);
+
+function emailImageDoc(value: string) {
+  return emailImageSchema.nodeFromJSON(
+    buildDocJson(value, (name) => ({ label: name, description: null }), {
+      enableEmailImages: true,
+    }),
+  );
+}
+
+describe("email inline image blocks", () => {
+  it("round-trips standalone email image lines with alt text", () => {
+    const imgLine = formatEmailImageMarkdown("att-1", "hero [v2].png");
+    const source = `Intro\n\n${imgLine}\n\nAfter`;
+    expect(serializeEditorDoc(emailImageDoc(source)).value).toBe(source);
+  });
+
+  it("leaves email image lines as literal text when disabled", () => {
+    const source = "![hero](t3-email-image://att-1)";
+    const doc = emailImageSchema.nodeFromJSON(
       buildDocJson(source, (name) => ({ label: name, description: null })),
     );
     expect(serializeEditorDoc(doc).value).toBe(source);

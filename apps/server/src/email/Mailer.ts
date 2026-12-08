@@ -5,6 +5,11 @@ import {
   type OrchestrationV2EmailDraft,
 } from "@t3tools/contracts";
 import { renderEmailMarkdownToHtml } from "@t3tools/shared/emailHtml";
+import {
+  extractEmailImageAttachmentIds,
+  isInlineImageMimeType,
+  renderEmailPlainText,
+} from "@t3tools/shared/emailText";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -31,9 +36,12 @@ const CREDENTIAL_TIMEOUT = Duration.seconds(30);
 const SMTP_TIMEOUTS = { connectionTimeout: 30_000, greetingTimeout: 30_000, socketTimeout: 60_000 };
 
 export interface ResolvedEmailAttachment {
+  readonly id?: string;
   readonly filename: string;
   readonly contentType: string;
   readonly content: Uint8Array;
+  readonly disposition?: "attachment" | "inline";
+  readonly cid?: string;
 }
 
 /** Sends mail as the server host's aerc accounts. */
@@ -56,21 +64,52 @@ export function buildMailOptions(
   draft: OrchestrationV2EmailDraft,
   attachments: ReadonlyArray<ResolvedEmailAttachment> = [],
 ) {
+  const referencedInlineIds = new Set(extractEmailImageAttachmentIds(draft.body));
+  const inlineById = new Map<string, { readonly cid: string; readonly filename: string }>();
+  for (const att of attachments) {
+    if (
+      att.id !== undefined &&
+      att.disposition === "inline" &&
+      isInlineImageMimeType(att.contentType) &&
+      referencedInlineIds.has(att.id)
+    ) {
+      inlineById.set(att.id, {
+        cid: att.cid ?? `${att.id}@t3code.inline`,
+        filename: att.filename,
+      });
+    }
+  }
+  const plainText = renderEmailPlainText(
+    draft.body,
+    (attachmentId) => inlineById.get(attachmentId)?.filename ?? null,
+  );
+  const html = renderEmailMarkdownToHtml(draft.body, {
+    resolveInlineImage: (attachmentId) => {
+      const entry = inlineById.get(attachmentId);
+      return entry === undefined ? null : { cid: entry.cid, alt: entry.filename };
+    },
+  });
   return {
     from,
     to: [...draft.to],
     ...(draft.cc.length > 0 ? { cc: [...draft.cc] } : {}),
     ...(draft.bcc.length > 0 ? { bcc: [...draft.bcc] } : {}),
     subject: draft.subject,
-    text: draft.body,
-    html: renderEmailMarkdownToHtml(draft.body),
+    text: plainText,
+    html,
     ...(attachments.length > 0
       ? {
-          attachments: attachments.map((att) => ({
-            filename: att.filename,
-            content: Buffer.from(att.content),
-            contentType: att.contentType,
-          })),
+          attachments: attachments.map((att) => {
+            const inline = att.id !== undefined ? inlineById.get(att.id) : undefined;
+            return {
+              filename: att.filename,
+              content: Buffer.from(att.content),
+              contentType: att.contentType,
+              ...(inline !== undefined
+                ? { cid: inline.cid, contentDisposition: "inline" as const }
+                : {}),
+            };
+          }),
         }
       : {}),
     ...(draft.inReplyTo === undefined ? {} : { inReplyTo: draft.inReplyTo }),

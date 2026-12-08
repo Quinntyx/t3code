@@ -938,14 +938,28 @@ export type OrchestratorMcpRequestSecretResult = typeof OrchestratorMcpRequestSe
 
 const OrchestratorMcpEmailAddresses = Schema.Array(TrimmedNonEmptyString);
 
+const EmailInlineAttachmentId = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(64),
+  Schema.isPattern(/^[a-zA-Z0-9._-]+$/),
+);
+
 export const OrchestratorMcpEmailAttachmentInput = Schema.Union([
   Schema.Struct({
     path: TrimmedNonEmptyString.annotate({
       description:
-        "File path on the server host to attach (absolute, or relative to the thread workspace).",
+        "File path inside the active thread workspace to attach (absolute within workspace, or relative to workspace root). Paths outside the workspace are rejected.",
     }),
     filename: Schema.optional(TrimmedNonEmptyString).annotate({
       description: "Optional display filename for the attachment.",
+    }),
+    inline: Schema.optional(Schema.Boolean).annotate({
+      description:
+        "When true for an image (PNG, JPEG, GIF, WebP), embeds it inline in the HTML email via CID instead of as a file attachment. Reference `![alt](t3-email-image://<id>)` in body, or omit to append it.",
+    }),
+    id: Schema.optional(EmailInlineAttachmentId).annotate({
+      description:
+        "Optional stable ID for referencing an inline image in body as `![alt](t3-email-image://<id>)`.",
     }),
   }),
   Schema.Struct({
@@ -958,6 +972,14 @@ export const OrchestratorMcpEmailAttachmentInput = Schema.Union([
     filename: Schema.optional(TrimmedNonEmptyString).annotate({
       description: "Optional override filename for the attachment.",
     }),
+    inline: Schema.optional(Schema.Boolean).annotate({
+      description:
+        "When true for an image MIME part (PNG, JPEG, GIF, WebP), embeds it inline in the HTML email via CID instead of as a file attachment.",
+    }),
+    id: Schema.optional(EmailInlineAttachmentId).annotate({
+      description:
+        "Optional stable ID for referencing an inline image in body as `![alt](t3-email-image://<id>)`.",
+    }),
   }),
 ]);
 export type OrchestratorMcpEmailAttachmentInput = typeof OrchestratorMcpEmailAttachmentInput.Type;
@@ -967,6 +989,7 @@ export const OrchestratorMcpEmailAttachmentSummary = Schema.Struct({
   filename: TrimmedNonEmptyString,
   mimeType: TrimmedNonEmptyString,
   sizeBytes: Schema.Number,
+  disposition: Schema.optional(Schema.Literals(["attachment", "inline"])),
 });
 export type OrchestratorMcpEmailAttachmentSummary =
   typeof OrchestratorMcpEmailAttachmentSummary.Type;
@@ -1134,6 +1157,41 @@ export const OrchestratorMcpEditEmailDraftResult = Schema.Struct({
   draft: OrchestratorMcpEmailDraftView,
 });
 export type OrchestratorMcpEditEmailDraftResult = typeof OrchestratorMcpEditEmailDraftResult.Type;
+
+export const OrchestratorMcpReadEmailDraftAttachmentInput = Schema.Struct({
+  turnItemId: Schema.optional(TurnItemId).annotate({
+    description:
+      "Target email draft ID. Omit when there is a single pending draft (or to inspect the latest draft in this thread).",
+  }),
+  attachmentId: TrimmedNonEmptyString.annotate({
+    description: "Attachment ID from `read_email_draft`'s `draft.attachments` list.",
+  }),
+  offset: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))).annotate({
+    description: "Byte offset for continuing chunked text or base64 reads.",
+  }),
+  includeImage: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "For raster images (PNG, JPEG, GIF, WebP up to 4 MiB) at offset 0, return a vision image block (default true). Pass false to receive raw base64 chunks instead.",
+  }),
+});
+export type OrchestratorMcpReadEmailDraftAttachmentInput =
+  typeof OrchestratorMcpReadEmailDraftAttachmentInput.Type;
+
+export const OrchestratorMcpReadEmailDraftAttachmentResult = Schema.Struct({
+  turnItemId: TurnItemId,
+  attachmentId: TrimmedNonEmptyString,
+  filename: Schema.String,
+  contentType: Schema.String,
+  disposition: Schema.Literals(["attachment", "inline"]),
+  totalBytes: Schema.Number,
+  text: Schema.optional(Schema.String),
+  base64: Schema.optional(Schema.String),
+  imageIncluded: Schema.optional(Schema.Boolean),
+  nextOffset: Schema.NullOr(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  untrusted: Schema.Literal(true),
+});
+export type OrchestratorMcpReadEmailDraftAttachmentResult =
+  typeof OrchestratorMcpReadEmailDraftAttachmentResult.Type;
 
 export const OrchestratorMcpExternalConnectorsResult = Schema.Struct({
   connectors: Schema.Array(

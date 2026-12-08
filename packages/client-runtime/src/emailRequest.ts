@@ -11,7 +11,14 @@ import type {
   OrchestrationV2TurnItem,
   ThreadId,
 } from "@t3tools/contracts";
-import { extractEmailAddress, parseEmailAddressList } from "@t3tools/shared/emailText";
+import {
+  extractEmailAddress,
+  extractEmailImageAttachmentIds,
+  formatEmailImageMarkdown,
+  isInlineImageMimeType,
+  parseEmailAddressList,
+  removeEmailImageReferences,
+} from "@t3tools/shared/emailText";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
@@ -109,6 +116,108 @@ export function emailDraftsEqual(
     JSON.stringify(normalizeDraftForComparison(left)) ===
     JSON.stringify(normalizeDraftForComparison(right))
   );
+}
+
+/** Inserts an inline email image Markdown token at `cursorOffset` (or at the end of `body`). */
+export function insertEmailInlineImage(
+  body: string,
+  attachmentId: string,
+  alt: string,
+  cursorOffset?: number,
+): { readonly body: string; readonly cursor: number } {
+  const token = formatEmailImageMarkdown(attachmentId, alt);
+  const clamped =
+    cursorOffset === undefined
+      ? body.length
+      : Math.max(0, Math.min(Math.trunc(cursorOffset), body.length));
+  const before = body.slice(0, clamped);
+  const after = body.slice(clamped);
+  const prefix =
+    before.length === 0 ? "" : before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
+  const suffix =
+    after.length === 0
+      ? ""
+      : after.startsWith("\n\n")
+        ? ""
+        : after.startsWith("\n")
+          ? "\n"
+          : "\n\n";
+  const nextBody = `${before}${prefix}${token}${suffix}${after}`;
+  return {
+    body: nextBody,
+    cursor: before.length + prefix.length + token.length,
+  };
+}
+
+/** Removes an attachment and strips any matching inline image token from the Markdown body. */
+export function removeEmailAttachment(
+  fields: EmailComposerFields,
+  attachmentId: string,
+): EmailComposerFields {
+  const target = fields.attachments.find((att) => att.id === attachmentId);
+  const nextAttachments = fields.attachments.filter((att) => att.id !== attachmentId);
+  const nextBody =
+    target?.disposition === "inline"
+      ? removeEmailImageReferences(fields.body, attachmentId)
+      : fields.body;
+  return {
+    ...fields,
+    body: nextBody,
+    attachments: nextAttachments,
+  };
+}
+
+/** Toggles a raster image attachment between inline CID embedding and a regular file attachment. */
+export function toggleEmailAttachmentInline(
+  fields: EmailComposerFields,
+  attachmentId: string,
+): EmailComposerFields {
+  const target = fields.attachments.find((att) => att.id === attachmentId);
+  if (target === undefined || !isInlineImageMimeType(target.mimeType)) return fields;
+  const currentlyInline = target.disposition === "inline";
+  if (currentlyInline) {
+    const nextAttachments = fields.attachments.map((att) => {
+      if (att.id !== attachmentId) return att;
+      const { disposition: _disp, contentId: _cid, ...rest } = att;
+      return rest;
+    });
+    return {
+      ...fields,
+      body: removeEmailImageReferences(fields.body, attachmentId),
+      attachments: nextAttachments,
+    };
+  }
+  const nextAttachments: Array<OrchestrationV2EmailAttachment> = fields.attachments.map((att) =>
+    att.id !== attachmentId
+      ? att
+      : {
+          ...att,
+          disposition: "inline" as const,
+          contentId: att.contentId ?? `${att.id}@t3code.inline`,
+        },
+  );
+  const existingRefs = new Set(extractEmailImageAttachmentIds(fields.body));
+  const nextBody = existingRefs.has(attachmentId)
+    ? fields.body
+    : insertEmailInlineImage(fields.body, attachmentId, target.filename).body;
+  return {
+    ...fields,
+    body: nextBody,
+    attachments: nextAttachments,
+  };
+}
+
+/** Drops any `disposition: "inline"` attachment whose Markdown token was deleted from `body`. */
+export function pruneUnreferencedInlineAttachments(
+  body: string,
+  attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
+): ReadonlyArray<OrchestrationV2EmailAttachment> {
+  if (!attachments.some((att) => att.disposition === "inline")) return attachments;
+  const referenced = new Set(extractEmailImageAttachmentIds(body));
+  const filtered = attachments.filter(
+    (att) => att.disposition !== "inline" || referenced.has(att.id),
+  );
+  return filtered.length === attachments.length ? attachments : filtered;
 }
 
 /**
@@ -1314,14 +1423,27 @@ export const emailDraftController = {
     environmentId: EnvironmentId,
     item: Pick<EmailRequestItem, "id" | "threadId" | "draft" | "draftRevision">,
     attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
-    options?: { readonly transport?: EmailDraftSyncTransport },
+    options?: {
+      readonly transport?: EmailDraftSyncTransport;
+      readonly insertInlineAtCursor?: number;
+    },
   ): EmailDraftSnapshot | null {
     if (attachments.length === 0) return null;
     const key = sessionKey(environmentId, item.threadId, item.id);
     const session = sessions.get(key);
     if (session === undefined) return null;
+    let nextBody = session.snapshot.fields.body;
+    let cursor = options?.insertInlineAtCursor;
+    for (const att of attachments) {
+      if (att.disposition === "inline") {
+        const inserted = insertEmailInlineImage(nextBody, att.id, att.filename, cursor);
+        nextBody = inserted.body;
+        cursor = inserted.cursor;
+      }
+    }
     const nextFields: EmailComposerFields = {
       ...session.snapshot.fields,
+      body: nextBody,
       attachments: [...session.snapshot.fields.attachments, ...attachments],
     };
     return this.edit(environmentId, item, nextFields, {

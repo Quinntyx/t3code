@@ -1984,6 +1984,8 @@ export const OrchestrationV2EmailAttachmentSource = Schema.Union([
     account: TrimmedNonEmptyString,
     messageId: TrimmedNonEmptyString,
     part: Schema.Int.check(Schema.isGreaterThan(0)),
+    /** Immutable thread-scoped attachment copy staged when the part was attached. */
+    stagedAttachmentId: Schema.optional(TrimmedNonEmptyString),
   }),
 ]);
 export type OrchestrationV2EmailAttachmentSource = typeof OrchestrationV2EmailAttachmentSource.Type;
@@ -1994,6 +1996,8 @@ export const OrchestrationV2EmailAttachment = Schema.Struct({
   mimeType: TrimmedNonEmptyString,
   sizeBytes: Schema.Number,
   source: OrchestrationV2EmailAttachmentSource,
+  disposition: Schema.optional(Schema.Literals(["attachment", "inline"])),
+  contentId: Schema.optional(TrimmedNonEmptyString),
 });
 export type OrchestrationV2EmailAttachment = typeof OrchestrationV2EmailAttachment.Type;
 
