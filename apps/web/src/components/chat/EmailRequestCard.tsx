@@ -576,8 +576,11 @@ export function EmailDraftComposer(props: {
     const inferredMime =
       file.type.trim() || inferImageMimeFromFilename(safeName) || "application/octet-stream";
     const mimeType = inferredMime.slice(0, 100);
-    const shouldInline = inlineImage && isInlineImageMimeType(mimeType);
-    const uploadName = shouldInline ? ensureInlineImageUploadName(safeName, mimeType) : safeName;
+    const isInlineableImage = isInlineImageMimeType(mimeType);
+    const shouldInline = inlineImage && isInlineableImage;
+    const uploadName = isInlineableImage
+      ? ensureInlineImageUploadName(safeName, mimeType)
+      : safeName;
     const uploadMeta = await createUploadUrl({
       environmentId: props.environmentId,
       input: {

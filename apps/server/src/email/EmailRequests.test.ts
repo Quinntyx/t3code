@@ -2381,278 +2381,131 @@ it.live(
 );
 
 it.effect(
-  "persists durable send-attempt state across service restarts to prevent duplicate sends",
+  "stages .jpeg and extensionless images under symlinked attachmentsDir without leaking detached inline uploads",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const tempRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-email-send-ledger-" });
-        const baseDir = path.join(tempRoot, "t3home");
-        const attachmentsDir = path.join(baseDir, "userdata", "attachments");
-        const ledgerDir = path.join(baseDir, "userdata", "email-send-ledger");
-        yield* fs.makeDirectory(attachmentsDir, { recursive: true });
-        yield* fs.makeDirectory(ledgerDir, { recursive: true });
+        const tempRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-email-stage-ext-" });
+        const workspaceRoot = path.join(tempRoot, "workspace");
+        const realBaseDir = path.join(tempRoot, "real-t3home");
+        const linkBaseDir = path.join(tempRoot, "link-t3home");
+        const realAttachmentsDir = path.join(realBaseDir, "userdata", "attachments");
+        const linkAttachmentsDir = path.join(linkBaseDir, "userdata", "attachments");
+        yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+        yield* fs.makeDirectory(realAttachmentsDir, { recursive: true });
+        yield* fs.symlink(realBaseDir, linkBaseDir);
 
-        const testProjectId = ProjectId.make("proj-ledger");
-        const testProviderInstanceId = ProviderInstanceId.make("codex");
-        const makeLedgerLayer = (state: {
-          card: {
-            id: TurnItemId;
-            draft: OrchestrationV2EmailDraft;
-            rev: number;
-            seenRev: number;
-            status: OrchestrationV2EmailRequestStatus;
-          };
-          failSentCommit: boolean;
-          sentCount: number;
-          onSentCommitAttempt?: Deferred.Deferred<void>;
-        }) =>
-          EmailRequests.layer.pipe(
-            Layer.provide(
-              Layer.mergeAll(
-                NodeCrypto.layer,
-                NodeServices.layer,
-                Layer.succeed(ServerConfig.ServerConfig, {
-                  baseDir,
-                  attachmentsDir,
-                } as never),
-                Layer.succeed(
-                  Mailer.Mailer,
-                  Mailer.Mailer.of({
-                    accounts: Effect.succeed(accounts),
-                    report: Effect.succeed({ file: "accounts.conf", accounts: [] }),
-                    send: () =>
-                      Effect.sync(() => {
-                        state.sentCount += 1;
-                      }),
-                  }),
+        const validJpeg = new Uint8Array([
+          0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9,
+        ]);
+        const validPng = new Uint8Array(
+          Buffer.from(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+            "base64",
+          ),
+        );
+        const jpegFile = path.join(workspaceRoot, "photo.jpeg");
+        const noExtPngFile = path.join(workspaceRoot, "screenshot");
+        yield* fs.writeFile(jpegFile, validJpeg);
+        yield* fs.writeFile(noExtPngFile, validPng);
+
+        const pendingDetachedId = "pending-detached1234-png";
+        const pendingDetachedPath = resolveAttachmentPath({
+          attachmentsDir: linkAttachmentsDir,
+          attachment: {
+            type: "file",
+            id: pendingDetachedId,
+            name: "removed.png",
+            mimeType: "image/png",
+            sizeBytes: validPng.byteLength,
+          },
+        })!;
+        yield* fs.writeFile(pendingDetachedPath, validPng);
+
+        yield* withService(
+          ({ service, sent, sentAttachments, dispatched }) =>
+            Effect.gen(function* () {
+              const created = yield* service.draft({
+                threadId,
+                providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                requestNamespace: "test",
+                request: {
+                  to: ["alice@example.com"],
+                  subject: "Staged image extensions",
+                  body: "See ![Photo](t3-email-image://img-jpeg) and ![Shot](t3-email-image://img-noext).",
+                  attachments: [
+                    { path: jpegFile, id: "img-jpeg", inline: true },
+                    { path: noExtPngFile, id: "img-noext", inline: true },
+                  ],
+                },
+              });
+              if (created.status !== "pending") assert.fail("expected pending");
+
+              // Both .jpeg and extensionless PNG resolve cleanly via readDraftAttachment under symlinked attachmentsDir.
+              const readJpeg = yield* service.readDraftAttachment({
+                threadId,
+                request: { turnItemId: created.turnItemId, attachmentId: "img-jpeg" },
+              });
+              assert.equal(readJpeg.images[0]?.mimeType, "image/jpeg");
+              const readNoExt = yield* service.readDraftAttachment({
+                threadId,
+                request: { turnItemId: created.turnItemId, attachmentId: "img-noext" },
+              });
+              assert.equal(readNoExt.images[0]?.mimeType, "image/png");
+
+              const createdRecord = dispatched.find(
+                (
+                  cmd,
+                ): cmd is Extract<OrchestrationV2ServerCommand, { type: "email_request.record" }> =>
+                  cmd.type === "email_request.record" && cmd.turnItemId === created.turnItemId,
+              );
+              if (createdRecord === undefined) assert.fail("expected recorded draft");
+
+              // Sending with an extra unreferenced inline pending upload must NOT deliver or claim it.
+              yield* service.answer({
+                threadId,
+                turnItemId: created.turnItemId,
+                baseRevision: createdRecord.draftRevision ?? 1,
+                answer: {
+                  type: "send",
+                  draft: {
+                    ...createdRecord.draft,
+                    attachments: [
+                      ...(createdRecord.draft.attachments ?? []),
+                      {
+                        id: "detached-inline",
+                        filename: "removed.png",
+                        mimeType: "image/png",
+                        sizeBytes: validPng.byteLength,
+                        disposition: "inline",
+                        source: { kind: "uploaded", attachmentId: pendingDetachedId },
+                      },
+                    ],
+                  },
+                },
+              });
+
+              assert.equal(sent.length, 1);
+              assert.deepEqual(
+                sentAttachments[0]?.map((att) => att.id),
+                ["img-jpeg", "img-noext"],
+              );
+              // Claimed copy of the detached pending upload must not exist on disk.
+              const filesAfterSend = yield* fs.readDirectory(realAttachmentsDir);
+              assert.isFalse(
+                filesAfterSend.some(
+                  (name) => name.includes("detached1234") && !name.startsWith("pending-"),
                 ),
-                Layer.succeed(ThreadManagementService.ThreadManagementService, {
-                  getThreadRecords: () =>
-                    Effect.sync(
-                      () =>
-                        ({
-                          thread: {
-                            id: threadId,
-                            projectId: testProjectId,
-                            worktreePath: null,
-                            deletedAt: null,
-                          },
-                          runs: [
-                            {
-                              id: "run-1",
-                              rootNodeId: "node-root",
-                              providerInstanceId: testProviderInstanceId,
-                              status: "running",
-                            },
-                          ],
-                          turnItems: [
-                            {
-                              id: state.card.id,
-                              threadId,
-                              runId: "run-1",
-                              nodeId: "node-root",
-                              ordinal: 1,
-                              type: "email_request",
-                              accounts,
-                              draft: state.card.draft,
-                              initialDraft: state.card.draft,
-                              lastAgentDraft: state.card.draft,
-                              draftRevision: state.card.rev,
-                              agentSeenRevision: state.card.seenRev,
-                              lastEditedBy: "agent",
-                              emailStatus: state.card.status,
-                            },
-                          ],
-                        }) as never,
-                    ),
-                  dispatch: (command: OrchestrationV2ServerCommand) =>
-                    Effect.gen(function* () {
-                      if (command.type !== "email_request.record") {
-                        return {} as never;
-                      }
-                      if (command.emailStatus === "sent" && state.failSentCommit) {
-                        if (state.onSentCommitAttempt !== undefined) {
-                          yield* Deferred.succeed(state.onSentCommitAttempt, undefined);
-                        }
-                        return yield* Effect.fail(new Error("transient db lock") as never);
-                      }
-                      state.card = {
-                        id: command.turnItemId,
-                        draft: command.draft,
-                        rev: command.draftRevision ?? 1,
-                        seenRev: command.agentSeenRevision ?? 1,
-                        status: command.emailStatus,
-                      };
-                      return {} as never;
-                    }),
-                } as never),
-              ),
-            ),
-          );
-
-        // 1. Interrupted mid-SMTP crash (durable "sending" entry on disk) refuses silent duplicate send
-        //    for the same revision, and allows sending once a user edit advances the revision.
-        const stuckId = TurnItemId.make("turn-item:email-request:stuck");
-        yield* fs.writeFileString(
-          path.join(ledgerDir, `${encodeURIComponent(stuckId)}.json`),
-          JSON.stringify({ state: "sending", revision: 1 }),
+              );
+            }),
+          {
+            workspaceRoot,
+            baseDir: linkBaseDir,
+            attachmentsDir: linkAttachmentsDir,
+          },
         );
-        const stuckState = {
-          card: {
-            id: stuckId,
-            draft: drafted,
-            rev: 1,
-            seenRev: 1,
-            status: "pending" as OrchestrationV2EmailRequestStatus,
-          },
-          failSentCommit: false,
-          sentCount: 0,
-        };
-        yield* Effect.gen(function* () {
-          const service = yield* EmailRequests.EmailRequests;
-          const blocked = yield* service
-            .answer({
-              threadId,
-              turnItemId: stuckId,
-              baseRevision: 1,
-              answer: { type: "send", draft: drafted },
-            })
-            .pipe(Effect.flip);
-          assert.equal(blocked.reason, "send_failed");
-          assert.include(blocked.detail ?? "", "uncertain");
-          assert.equal(stuckState.sentCount, 0);
-
-          const editedDraft = { ...drafted, subject: "Confirmed resend" };
-          const updated = yield* service.updateDraft({
-            threadId,
-            turnItemId: stuckId,
-            baseRevision: 1,
-            draft: editedDraft,
-          });
-          yield* service.answer({
-            threadId,
-            turnItemId: stuckId,
-            baseRevision: updated.revision,
-            answer: { type: "send", draft: editedDraft },
-          });
-          assert.equal(stuckState.sentCount, 1);
-          assert.equal(stuckState.card.status, "sent");
-        }).pipe(Effect.provide(makeLedgerLayer(stuckState)));
-
-        // 2. Crash after SMTP succeeded but before orchestrator `sent` commit: a fresh EmailRequests
-        //    instance loads the durable "sent" ledger and finalizes without invoking mailer.send again.
-        const postSmtpId = TurnItemId.make("turn-item:email-request:post-smtp");
-        const firstAttemptReached = yield* Deferred.make<void>();
-        const postSmtpState = {
-          card: {
-            id: postSmtpId,
-            draft: drafted,
-            rev: 1,
-            seenRev: 1,
-            status: "pending" as OrchestrationV2EmailRequestStatus,
-          },
-          failSentCommit: true,
-          sentCount: 0,
-          onSentCommitAttempt: firstAttemptReached,
-        };
-        yield* Effect.gen(function* () {
-          const service = yield* EmailRequests.EmailRequests;
-          const fiber = yield* service
-            .answer({
-              threadId,
-              turnItemId: postSmtpId,
-              baseRevision: 1,
-              answer: { type: "send", draft: drafted },
-            })
-            .pipe(Effect.flip, Effect.forkChild);
-          yield* Deferred.await(firstAttemptReached);
-          for (let i = 0; i < 6; i += 1) {
-            yield* TestClock.adjust("2 seconds");
-          }
-          const failedCommit = yield* Fiber.join(fiber);
-          assert.equal(failedCommit.reason, "record_failed");
-          assert.equal(postSmtpState.sentCount, 1);
-        }).pipe(Effect.provide(makeLedgerLayer(postSmtpState)));
-
-        // Fresh EmailRequests instance (empty in-memory map, simulating process restart):
-        // Before finalization, both updateDraft and editDraft must reject post-restart edits
-        // (so recovery can never overwrite newer user/agent edits), and readDraft reports "sent".
-        postSmtpState.failSentCommit = false;
-        yield* Effect.gen(function* () {
-          const service = yield* EmailRequests.EmailRequests;
-          const postRestartUpdateErr = yield* service
-            .updateDraft({
-              threadId,
-              turnItemId: postSmtpId,
-              baseRevision: 1,
-              draft: { ...drafted, subject: "Stale post-restart edit" },
-            })
-            .pipe(Effect.flip);
-          assert.equal(postRestartUpdateErr.reason, "already_answered");
-
-          const postRestartRead = yield* service.readDraft({
-            threadId,
-            requestNamespace: "test",
-            request: { turnItemId: postSmtpId },
-          });
-          assert.equal(postRestartRead.status, "sent");
-
-          const postRestartEditErr = yield* service
-            .editDraft({
-              threadId,
-              requestNamespace: "test",
-              request: {
-                turnItemId: postSmtpId,
-                expectedRevision: 1,
-                subject: "Agent post-restart edit",
-              },
-            })
-            .pipe(Effect.flip);
-          assert.equal(postRestartEditErr.code, "invalid_request");
-
-          yield* service.answer({
-            threadId,
-            turnItemId: postSmtpId,
-            baseRevision: 1,
-            answer: { type: "send", draft: drafted },
-          });
-          assert.equal(postSmtpState.sentCount, 1);
-          assert.equal(postSmtpState.card.status, "sent");
-        }).pipe(Effect.provide(makeLedgerLayer(postSmtpState)));
-
-        // 3. Corrupted ledger file fails closed on send and updateDraft (never resends blindly).
-        const corruptId = TurnItemId.make("turn-item:email-request:corrupt");
-        yield* fs.writeFileString(
-          path.join(ledgerDir, `${encodeURIComponent(corruptId)}.json`),
-          "{not-valid-json",
-        );
-        const corruptState = {
-          card: {
-            id: corruptId,
-            draft: drafted,
-            rev: 1,
-            seenRev: 1,
-            status: "pending" as OrchestrationV2EmailRequestStatus,
-          },
-          failSentCommit: false,
-          sentCount: 0,
-        };
-        yield* Effect.gen(function* () {
-          const service = yield* EmailRequests.EmailRequests;
-          const corruptSendErr = yield* service
-            .answer({
-              threadId,
-              turnItemId: corruptId,
-              baseRevision: 1,
-              answer: { type: "send", draft: drafted },
-            })
-            .pipe(Effect.flip);
-          assert.equal(corruptSendErr.reason, "send_failed");
-          assert.include(corruptSendErr.detail ?? "", "corrupted");
-          assert.equal(corruptState.sentCount, 0);
-        }).pipe(Effect.provide(makeLedgerLayer(corruptState)));
       }).pipe(Effect.provide(NodeServices.layer)),
     ),
 );

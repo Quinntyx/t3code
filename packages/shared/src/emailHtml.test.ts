@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { renderEmailMarkdownToHtml } from "./emailHtml.ts";
 import {
+  extractEmailImageAttachmentIds,
   formatEmailImageMarkdown,
   insertEmailImageInMarkdown,
   removeEmailImageReferences,
@@ -269,5 +270,26 @@ describe("renderEmailMarkdownToHtml", () => {
     expect(mixedPlain).toContain("Look at [Image: Inline Shot] right here.");
     expect(mixedPlain).toContain("- Bullet with [Image: Missing]");
     expect(mixedPlain).toContain("  ![Not Parsed](t3-email-image://img-fenced)");
+
+    // CRLF fenced code blocks snap cleanly without injecting spurious closing fences.
+    const crlfInsert = insertEmailImageInMarkdown(
+      "```ts\r\nconst x = 1;\r\n```\r\nAfter",
+      "img-crlf",
+      "shot.png",
+      12,
+    );
+    expect(crlfInsert.body).toBe(
+      "```ts\r\nconst x = 1;\r\n```\r\n\r\n![shot.png](t3-email-image://img-crlf)\r\n\r\nAfter",
+    );
+
+    // Nested backtick runs require exact run-length closing so code spans agree between extract and HTML.
+    const nestedBackticks =
+      "``code ` ![Inside](t3-email-image://img-inside) `` ![Outside](t3-email-image://img-outside)";
+    expect(extractEmailImageAttachmentIds(nestedBackticks)).toEqual(["img-outside"]);
+    const nestedHtml = renderEmailMarkdownToHtml(nestedBackticks, {
+      resolveInlineImage: (id) => ({ cid: `${id}@t3code.inline`, alt: id }),
+    });
+    expect(nestedHtml).not.toContain('src="cid:img-inside@t3code.inline"');
+    expect(nestedHtml).toContain('src="cid:img-outside@t3code.inline"');
   });
 });

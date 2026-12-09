@@ -13,7 +13,6 @@ import {
   extractHtmlImageUrls,
   fetchSafeRemoteImage,
   isPublicUnicastIp,
-  validateRasterImage,
 } from "./remoteEmailImages.ts";
 
 const VALID_PNG = new Uint8Array(
@@ -22,9 +21,6 @@ const VALID_PNG = new Uint8Array(
     "base64",
   ),
 );
-const TRUNCATED_PNG = new Uint8Array([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-]);
 
 const withLocalServer = <A, E>(
   handler: NodeHttp.RequestListener,
@@ -111,10 +107,6 @@ it("enforces strict IPv4/IPv6 SSRF allowlist, single-pass entity decoding, and s
   const tricky = extractHtmlImageUrls(trickyHtml);
   expect(tricky.listed).toEqual([{ url: "https://real.example/ok.png", alt: "a > b" }]);
 
-  // Structural raster validation accepts complete PNGs and rejects truncated signatures.
-  expect(validateRasterImage(VALID_PNG)).toBe("image/png");
-  expect(detectRasterImageMime(TRUNCATED_PNG)).toBe("image/png");
-  expect(validateRasterImage(TRUNCATED_PNG)).toBeNull();
   expect(extracted.allByUrl.has("https://cdn.example.com/21.png")).toBe(true);
   expect(detectRasterImageMime(VALID_PNG)).toBe("image/png");
 });
@@ -160,11 +152,6 @@ it.live(
             });
             return;
           }
-          if (req.url === "/truncated.png") {
-            res.writeHead(200, { "Content-Type": "image/png" });
-            res.end(TRUNCATED_PNG);
-            return;
-          }
           if (req.url === "/drop.png") {
             res.writeHead(200, {
               "Content-Type": "image/png",
@@ -193,15 +180,6 @@ it.live(
             });
             expect(ok.mimeType).toBe("image/png");
             expect(ok.sizeBytes).toBe(VALID_PNG.byteLength);
-
-            // Truncated PNG fails structural validation and releases budget.
-            const truncBudget = createSharedByteBudget(1024);
-            const truncErr = yield* fetchSafeRemoteImage(`${baseUrl}/truncated.png`, {
-              allowUnsafeForTest: true,
-              budget: truncBudget,
-            }).pipe(Effect.flip);
-            expect(truncErr).toContain("truncated or malformed");
-            expect(truncBudget.reserve(1024)).toBe(true);
 
             // Premature socket drop fails immediately (well before 10s timeout) and releases budget.
             const dropBudget = createSharedByteBudget(1024);

@@ -1,4 +1,5 @@
 import {
+  findMatchingBacktickClose,
   isEmailMarkdownFenceClosing,
   isEmailMarkdownFenceOpening,
   parseEmailImageLine,
@@ -51,21 +52,6 @@ function safeHref(raw: string): string | null {
   } catch {
     return null;
   }
-}
-
-function findMatchingBacktickClose(text: string, start: number, ticks: number): number {
-  let i = start;
-  while (i < text.length) {
-    if (text[i] === "`") {
-      let run = 1;
-      while (text[i + run] === "`") run += 1;
-      if (run === ticks) return i;
-      i += run;
-      continue;
-    }
-    i += 1;
-  }
-  return -1;
 }
 
 function findMarkdownLinkEnd(

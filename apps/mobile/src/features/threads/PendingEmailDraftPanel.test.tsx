@@ -64,8 +64,10 @@ vi.mock("expo-image", () => ({
 vi.mock("../../lib/assetImageSource", () => ({
   assetImageSource: (_env: unknown, _res: unknown, uri: string) => ({ uri }),
 }));
+const useAssetUrlStateSpy = vi.fn(() => ({ _tag: "Idle" as const }));
 vi.mock("../../state/assets", () => ({
-  useAssetUrlState: () => ({ _tag: "Idle" as const }),
+  useAssetUrlState: (...args: ReadonlyArray<unknown>) =>
+    (useAssetUrlStateSpy as (...params: ReadonlyArray<unknown>) => unknown)(...args),
 }));
 
 vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
@@ -443,9 +445,11 @@ describe("PendingEmailDraftPanel (mobile)", () => {
       expect(container.querySelector('input[aria-label="Search inbox"]')).not.toBeNull();
 
       // Panel does not prune active sessions while pendingEmailRequestsLoaded is false.
-      emailDraftController.edit(envId, draft2, {
-        ...emailDraftController.getSnapshot(envId, draft2).fields,
-        subject: "Unsaved while loading",
+      await act(async () => {
+        emailDraftController.edit(envId, draft2, {
+          ...emailDraftController.getSnapshot(envId, draft2).fields,
+          subject: "Unsaved while loading",
+        });
       });
       await act(async () => {
         root.render(
@@ -460,6 +464,42 @@ describe("PendingEmailDraftPanel (mobile)", () => {
       expect(emailDraftController.getSnapshot(envId, draft2).fields.subject).toBe(
         "Unsaved while loading",
       );
+
+      // Mobile inline image thumbnails pass disposition: "inline" inside AssetResource.
+      useAssetUrlStateSpy.mockClear();
+      const baseImgDraft = makeEmailItem("email-img-thumb", "With Image", "Hi", 9);
+      const draftWithImage = {
+        ...baseImgDraft,
+        draft: {
+          ...baseImgDraft.draft,
+          attachments: [
+            {
+              id: "att-img-1",
+              filename: "photo.png",
+              mimeType: "image/png",
+              sizeBytes: 1200,
+              disposition: "inline" as const,
+              contentId: "img-att-img-1@t3code.inline",
+              source: { kind: "uploaded" as const, attachmentId: "thread-mobile-email-123-png" },
+            },
+          ],
+        },
+      };
+      await act(async () => {
+        root.render(
+          <PendingEmailDraftPanel
+            environmentId={envId}
+            threadId={threadId}
+            pendingEmailRequests={[draftWithImage]}
+          />,
+        );
+      });
+      expect(useAssetUrlStateSpy).toHaveBeenCalledWith(envId, {
+        _tag: "attachment",
+        attachmentId: "thread-mobile-email-123-png",
+        fileName: "photo.png",
+        disposition: "inline",
+      });
 
       // Viewport height helper strictly respects remaining space above the composer and floating status pill.
       expect(

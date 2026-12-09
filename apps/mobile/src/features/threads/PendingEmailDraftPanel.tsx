@@ -85,13 +85,9 @@ function MobileEmailImageThumb(props: {
           _tag: "attachment",
           attachmentId: previewAttachmentId,
           fileName: props.attachment.filename,
+          disposition: "inline",
         };
-  const asset = useAssetUrlState(
-    resource === null ? null : props.environmentId,
-    resource,
-    undefined,
-    "inline",
-  );
+  const asset = useAssetUrlState(resource === null ? null : props.environmentId, resource);
   if (resource === null || asset._tag !== "Success") return null;
   return (
     <Image

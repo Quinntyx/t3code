@@ -386,6 +386,21 @@ export function parseEmailImageTokenAt(
   };
 }
 
+export function findMatchingBacktickClose(text: string, start: number, ticks: number): number {
+  let i = start;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      let run = 1;
+      while (text[i + run] === "`") run += 1;
+      if (run === ticks) return i;
+      i += run;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
 /**
  * Scans a single non-fenced Markdown line, skipping inline backtick code spans, and invokes
  * `replacer` for every `![alt](t3-email-image://<id>)` token found.
@@ -411,7 +426,7 @@ function replaceEmailImageTokensInLine(
     if (ch === "`") {
       let ticks = 1;
       while (line[i + ticks] === "`") ticks += 1;
-      const close = line.indexOf("`".repeat(ticks), i + ticks);
+      const close = findMatchingBacktickClose(line, i + ticks, ticks);
       if (close !== -1) {
         out += line.slice(i, close + ticks);
         i = close + ticks;
@@ -476,6 +491,7 @@ export function insertEmailImageInMarkdown(
   cursor?: number,
 ): { readonly body: string; readonly cursor: number } {
   const token = formatEmailImageMarkdown(attachmentId, alt);
+  const eol = markdown.includes("\r\n") ? "\r\n" : "\n";
   const lines = markdown.split("\n");
   const lineStarts: Array<number> = [];
   let offset = 0;
@@ -494,7 +510,8 @@ export function insertEmailImageInMarkdown(
   const fences: Array<FenceBlock> = [];
   let openFence: { startOffset: number; marker: "`" | "~"; length: number } | null = null;
   for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!;
+    const rawLine = lines[i]!;
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
     const lineStart = lineStarts[i]!;
     const lineEnd = lineStart + line.length;
     if (openFence !== null) {
@@ -525,15 +542,18 @@ export function insertEmailImageInMarkdown(
     });
   }
 
-  const requested =
+  let requested =
     cursor === undefined ? markdown.length : Math.max(0, Math.min(markdown.length, cursor));
+  if (requested > 0 && markdown[requested - 1] === "\r" && markdown[requested] === "\n") {
+    requested -= 1;
+  }
   let targetOffset = requested;
   let closeFencePrefix = "";
   for (const fence of fences) {
     if (requested > fence.startOffset && requested <= fence.endOffset) {
       targetOffset = fence.endOffset;
       if (!fence.closed) {
-        closeFencePrefix = `\n${fence.marker.repeat(fence.length)}`;
+        closeFencePrefix = `${eol}${fence.marker.repeat(fence.length)}`;
       }
       break;
     }
@@ -547,19 +567,19 @@ export function insertEmailImageInMarkdown(
   const leadingSep =
     before.trim().length === 0
       ? ""
-      : before.endsWith("\n\n")
+      : /(?:\r?\n){2}$/.test(before)
         ? ""
-        : before.endsWith("\n")
-          ? "\n"
-          : "\n\n";
+        : /\r?\n$/.test(before)
+          ? eol
+          : `${eol}${eol}`;
   const trailingSep =
     after.trim().length === 0
       ? ""
-      : after.startsWith("\n\n")
+      : /^(?:\r?\n){2}/.test(after)
         ? ""
-        : after.startsWith("\n")
-          ? "\n"
-          : "\n\n";
+        : /^\r?\n/.test(after)
+          ? eol
+          : `${eol}${eol}`;
   const prefix = before.trim().length === 0 ? "" : `${before}${leadingSep}`;
   const suffix = after.trim().length === 0 ? "" : `${trailingSep}${after}`;
   const nextBody = `${prefix}${token}${suffix}`;

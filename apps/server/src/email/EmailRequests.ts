@@ -40,7 +40,6 @@ import {
   insertEmailImageInMarkdown,
   removeEmailImageReferences,
 } from "@t3tools/shared/emailText";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
@@ -63,7 +62,6 @@ import {
   trimIncompleteTrailingUtf8,
   validateAttachmentTotals,
 } from "./emailAttachments.ts";
-import { createEmailSendLedger, type PendingSentFinalization } from "./EmailSendLedger.ts";
 import { deriveReplyFields, extractEmailAddress } from "./emailReply.ts";
 import * as Mailer from "./Mailer.ts";
 import * as MailInbox from "./MailInbox.ts";
@@ -384,7 +382,6 @@ const make = Effect.gen(function* () {
   const pathService = yield* Effect.serviceOption(Path.Path);
   const projectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
-  const isLinux = (yield* HostProcess.Platform) === "linux";
 
   const attachmentOps = makeEmailAttachmentOps({
     random,
@@ -393,7 +390,6 @@ const make = Effect.gen(function* () {
     fileSystem,
     pathService,
     serverSettings,
-    isLinux,
   });
 
   const resolveWorkspaceCwd = Effect.fn("EmailRequests.resolveWorkspaceCwd")(function* (thread: {
@@ -514,22 +510,22 @@ const make = Effect.gen(function* () {
     );
   });
 
-  // Authoritative fail-closed send ledger (memory cache backed by durable atomic disk records)
-  // consulted across read/edit/autosave/send/discard so neither failed commits nor restarts can
-  // duplicate delivery or accept edits that recovery later overwrites.
-  const sendLedgerDir =
-    Option.isSome(serverConfig) && Option.isSome(pathService)
-      ? pathService.value.join(
-          pathService.value.dirname(serverConfig.value.attachmentsDir),
-          "email-send-ledger",
-        )
-      : null;
-  const sendLedger = createEmailSendLedger({
-    ledgerDir: sendLedgerDir,
-    fileSystem,
-    pathService,
-    random,
-  });
+  // In-process record of emails already delivered via SMTP whose `sent` event has not yet
+  // committed, so retrying finalization completes without re-sending or accepting stale edits.
+  interface PendingSentFinalization {
+    readonly threadId: ThreadId;
+    readonly runId: NonNullable<EmailRequestItem["runId"]>;
+    readonly nodeId: NonNullable<EmailRequestItem["nodeId"]>;
+    readonly accounts: ReadonlyArray<OrchestrationV2EmailAccount>;
+    readonly initialDraft: OrchestrationV2EmailDraft;
+    readonly draft: OrchestrationV2EmailDraft;
+    readonly from: string;
+    readonly edited: ReturnType<typeof diffDraftFields>;
+    readonly nextRev: number;
+    readonly seenRev: number;
+    readonly lastEditedBy: "agent" | "user";
+  }
+  const pendingSentFinalizations = new Map<TurnItemId, PendingSentFinalization>();
 
   const loadEmailCards = (threadId: ThreadId) =>
     threadManagement
@@ -560,13 +556,12 @@ const make = Effect.gen(function* () {
             );
             pruneSessionSeenForThread(threadId, pendingIds);
             for (const item of items) {
-              if (item.emailStatus !== "pending" && cardTrackedBlobs.has(item.id)) {
-                const ledgerState = yield* sendLedger
-                  .read(item.id)
-                  .pipe(Effect.orElseSucceed(() => ({ state: "corrupt" as const })));
-                if (ledgerState === null || ledgerState.state === "sending") {
-                  yield* reclaimCardTrackedBlobsOnClose(item, cardOwnedAttachments(item));
-                }
+              if (
+                item.emailStatus !== "pending" &&
+                cardTrackedBlobs.has(item.id) &&
+                !pendingSentFinalizations.has(item.id)
+              ) {
+                yield* reclaimCardTrackedBlobsOnClose(item, cardOwnedAttachments(item));
               }
             }
             return { thread: records.thread, items };
@@ -806,14 +801,12 @@ const make = Effect.gen(function* () {
           if (fresh === undefined) {
             return yield* failure("invalid_request", `Email draft "${target.item.id}" not found.`);
           }
-          const ledger = yield* sendLedger
-            .read(fresh.id)
-            .pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
-          if (ledger?.state === "sent") {
+          const pendingSent = pendingSentFinalizations.get(fresh.id);
+          if (pendingSent !== undefined) {
             return {
               item: fresh,
               effectiveStatus: "sent" as const,
-              effectiveDraft: ledger.outcome.draft,
+              effectiveDraft: pendingSent.draft,
             };
           }
           const currentRev = fresh.draftRevision ?? 1;
@@ -901,10 +894,7 @@ const make = Effect.gen(function* () {
       return yield* exclusive(
         target.item.id,
         Effect.gen(function* () {
-          const ledger = yield* sendLedger
-            .read(target.item.id)
-            .pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
-          if (ledger?.state === "sent") {
+          if (pendingSentFinalizations.has(target.item.id)) {
             return yield* failure(
               "invalid_request",
               `Email draft "${target.item.id}" was already sent and cannot be edited.`,
@@ -1186,8 +1176,7 @@ const make = Effect.gen(function* () {
     return yield* exclusive(
       input.turnItemId,
       Effect.gen(function* () {
-        const ledger = yield* sendLedger.read(input.turnItemId);
-        if (ledger?.state === "sent") {
+        if (pendingSentFinalizations.has(input.turnItemId)) {
           return yield* new EmailRequestError({ reason: "already_answered" });
         }
         const loaded = yield* loadEmailCards(input.threadId).pipe(
@@ -1353,7 +1342,7 @@ const make = Effect.gen(function* () {
         ),
         Effect.retry({ schedule: Schedule.exponential("200 millis"), times: 4 }),
       );
-    yield* sendLedger.clear(turnItemId);
+    pendingSentFinalizations.delete(turnItemId);
   });
 
   const answerOnce = Effect.fn("EmailRequests.answerOnce")(function* (
@@ -1364,40 +1353,24 @@ const make = Effect.gen(function* () {
     );
     const item = loaded.items.find((candidate) => candidate.id === input.turnItemId);
     if (item === undefined || item.runId === null || item.nodeId === null) {
-      yield* sendLedger.clear(input.turnItemId);
+      pendingSentFinalizations.delete(input.turnItemId);
       return yield* new EmailRequestError({ reason: "not_found" });
     }
-    // Consult the authoritative durable send ledger. For `send`, unreadable/corrupt records fail
-    // closed so a delivered or uncertain send can never be silently repeated; for `discard`, a
-    // confirmed `sent` record still rejects discard while a corrupt ledger does not brick closure.
-    const ledgerEntry =
-      input.answer.type === "discard"
-        ? yield* sendLedger.read(item.id).pipe(Effect.orElseSucceed(() => null))
-        : yield* sendLedger.read(item.id);
-    if (ledgerEntry?.state === "sent") {
+    const pendingSent = pendingSentFinalizations.get(item.id);
+    if (pendingSent !== undefined) {
       if (item.emailStatus === "sent") {
-        yield* sendLedger.clear(item.id);
+        pendingSentFinalizations.delete(item.id);
         return yield* new EmailRequestError({ reason: "already_answered" });
       }
       if (input.answer.type === "discard") {
         return yield* new EmailRequestError({ reason: "already_answered" });
       }
-      const currentRev = item.draftRevision ?? 1;
-      if (input.baseRevision !== ledgerEntry.revision || currentRev !== ledgerEntry.revision) {
-        return yield* new EmailRequestError({
-          reason: "draft_conflict",
-          detail: `Draft revision mismatch (expected revision ${input.baseRevision}, sent revision is ${ledgerEntry.revision}).`,
-          currentDraft: ledgerEntry.outcome.draft,
-          currentRevision: currentRev,
-        });
-      }
-      yield* finalizeSentRecord(item.id, ledgerEntry.outcome);
-      yield* reclaimCardTrackedBlobsOnClose(item, ledgerEntry.outcome.draft.attachments ?? []);
+      yield* finalizeSentRecord(item.id, pendingSent);
+      yield* reclaimCardTrackedBlobsOnClose(item, pendingSent.draft.attachments ?? []);
       clearSessionSeenForCard(item.id);
       return;
     }
     if (item.emailStatus !== "pending") {
-      yield* sendLedger.clear(item.id);
       return yield* new EmailRequestError({ reason: "already_answered" });
     }
     const runId = item.runId;
@@ -1412,15 +1385,6 @@ const make = Effect.gen(function* () {
         currentDraft: item.draft,
         currentRevision: currentRev,
       });
-    }
-    if (ledgerEntry?.state === "sending") {
-      if (input.answer.type === "send" && ledgerEntry.revision === currentRev) {
-        return yield* new EmailRequestError({
-          reason: "send_failed",
-          detail:
-            "Delivery outcome for this draft revision is uncertain after a previous send error or interruption. Check your Sent folder before resending, or edit the draft to confirm a new send.",
-        });
-      }
     }
 
     const workspaceCwd = yield* resolveWorkspaceCwd(loaded.thread);
@@ -1518,7 +1482,6 @@ const make = Effect.gen(function* () {
         }
         return yield* new EmailRequestError({ reason: "record_failed", cause: discardError });
       }
-      yield* sendLedger.clear(item.id);
       yield* reclaimCardTrackedBlobsOnClose(item, discardedDraft.attachments ?? []);
       clearSessionSeenForCard(item.id);
       return;
@@ -1531,11 +1494,15 @@ const make = Effect.gen(function* () {
     if (findAercAccount(item.accounts, incoming.account) === undefined) {
       return yield* new EmailRequestError({ reason: "unknown_account" });
     }
+    const activeIncomingAttachments = filterDeliveredAttachments(
+      incoming.body,
+      incoming.attachments ?? [],
+    );
     const { attachments: normalizedAttachments, claimedPaths } =
       yield* attachmentOps.normalizeClientAttachments(
         input.threadId,
         allCardOwnedAttachments(item),
-        incoming.attachments ?? [],
+        activeIncomingAttachments,
         workspaceCwd,
       );
     const deliveredAttachments = filterDeliveredAttachments(incoming.body, normalizedAttachments);
@@ -1556,21 +1523,9 @@ const make = Effect.gen(function* () {
     const resolvedAttachments = yield* attachmentOps
       .resolveAttachmentsForSend(input.threadId, sent.attachments ?? [], workspaceCwd)
       .pipe(Effect.tapError(() => attachmentOps.cleanupStagedFiles(claimedPaths)));
-    // Fail closed if the durable send-intent guard cannot be written before SMTP dispatch.
-    yield* sendLedger
-      .markSending(item.id, currentRev)
+    yield* mailer
+      .send(sent, resolvedAttachments)
       .pipe(Effect.tapError(() => attachmentOps.cleanupStagedFiles(claimedPaths)));
-    yield* mailer.send(sent, resolvedAttachments).pipe(
-      Effect.tapError((error) => {
-        const definitelyNotAttempted =
-          error.reason === "unknown_account" ||
-          error.reason === "unsupported_account" ||
-          error.reason === "credentials_failed";
-        return definitelyNotAttempted
-          ? Effect.all([sendLedger.clear(item.id), attachmentOps.cleanupStagedFiles(claimedPaths)])
-          : attachmentOps.cleanupStagedFiles(claimedPaths);
-      }),
-    );
     const from = findAercAccount(item.accounts, sent.account)?.from ?? sent.account;
     const edited = diffDraftFields(baseline, sent);
     const nextRev = draftsEqual(item.draft, sent) ? currentRev : currentRev + 1;
@@ -1587,9 +1542,7 @@ const make = Effect.gen(function* () {
       seenRev,
       lastEditedBy: draftsEqual(item.draft, sent) ? (item.lastEditedBy ?? "agent") : "user",
     };
-    // Keep going to finalizeSentRecord even if disk ledger update fails after SMTP succeeded:
-    // markSent already cached `outcome` in memory, and finalizing persists the sent event log.
-    yield* sendLedger.markSent(item.id, currentRev, outcome).pipe(Effect.ignore);
+    pendingSentFinalizations.set(item.id, outcome);
     yield* finalizeSentRecord(item.id, outcome);
     yield* reclaimCardTrackedBlobsOnClose(item, sent.attachments ?? []);
     clearSessionSeenForCard(item.id);
