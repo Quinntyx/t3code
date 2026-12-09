@@ -17,7 +17,11 @@ import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
 
 import type { EnvironmentThreadShell, PendingSubagentRequest } from "./models.ts";
-import { presentThreadShell, threadRuntimeIsActive } from "./models.ts";
+import {
+  presentThreadShell,
+  threadFollowsConnection,
+  threadRuntimeIsActive,
+} from "./models.ts";
 import { hiddenThreadKeys, NO_HIDDEN_THREADS } from "./threadTagFilter.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
@@ -299,13 +303,22 @@ export function createEnvironmentThreadShellAtoms(input: {
       scopedThreads.set(thread, byEnvironment);
     }
     const request = subagentRequests.get(thread.id) ?? null;
-    const key = `${environmentId}:${request ?? ""}:${connectionPhase ?? ""}`;
+    const key = `${environmentId}:${request ?? ""}`;
     let value = byEnvironment.get(key);
     if (value === undefined) {
-      value = { ...presentThreadShell(environmentId, thread, request), connectionPhase };
+      value = presentThreadShell(environmentId, thread, request);
       byEnvironment.set(key, value);
     }
-    return value;
+    // A reconnect flips the phase of every environment at once. Idle rows keep their
+    // identity, or each flip rebuilds every list holding them once per row.
+    if (connectionPhase === undefined || !threadFollowsConnection(value)) return value;
+    const phasedKey = `${key}:${connectionPhase}`;
+    let phased = byEnvironment.get(phasedKey);
+    if (phased === undefined) {
+      phased = { ...value, connectionPhase };
+      byEnvironment.set(phasedKey, phased);
+    }
+    return phased;
   };
 
   const environmentThreadsAtom = Atom.family((environmentId: EnvironmentId) =>

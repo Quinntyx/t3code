@@ -90,6 +90,7 @@ import {
   SettingsIcon,
 } from "lucide-react";
 import {
+  memo,
   useEffect,
   useLayoutEffect,
   useReducer,
@@ -371,6 +372,52 @@ const sidebarProviderEntriesAtom = Atom.make((get) => {
   }
   return !changed && previous !== null ? previous : next;
 }).pipe(Atom.withLabel("sidebar-provider-entries"));
+
+// Most sidebar renders, such as each environment's reconnect, leave a row's props unchanged.
+const MemoSortableThreadRow = memo(SortableThreadRow);
+
+// A new strategy changes SortableContext's value, which re-renders every row. React Compiler can't
+// memoize one built in the sidebar body from the derived drag order, but it memoizes one built here.
+function SidebarSortableContext({
+  children,
+  items,
+  enabled,
+  settledOrder,
+  activeOrder,
+  settledExpanded,
+  settledVisibleCount,
+  routeThreadKey,
+  snoozedThreadCount,
+  boundaryLabelHeight,
+}: {
+  children: ReactNode;
+  items: readonly SidebarListItem[];
+  enabled: boolean;
+  settledOrder: readonly string[];
+  activeOrder?: readonly string[] | undefined;
+  settledExpanded: boolean;
+  settledVisibleCount: number;
+  routeThreadKey: string | null | undefined;
+  snoozedThreadCount: number;
+  boundaryLabelHeight: number;
+}) {
+  const strategy = createSidebarSortingStrategy({
+    items,
+    enabled,
+    boundaryLabelHeight,
+    settledOrder,
+    ...(activeOrder === undefined ? {} : { activeOrder }),
+    settledExpanded,
+    settledVisibleCount,
+    routeThreadKey,
+    snoozedThreadCount,
+  });
+  return (
+    <SortableContext items={items.map(sidebarListItemId)} strategy={strategy}>
+      {children}
+    </SortableContext>
+  );
+}
 
 const EMPTY_PROVIDER_ENTRIES: ReadonlyMap<string, SidebarProviderEntry> = new Map();
 const EMPTY_THREADS: readonly EnvironmentThreadShell[] = [];
@@ -2389,17 +2436,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           activeThreads,
           workingShelfEnabled,
         });
-  const sidebarSortingStrategy = createSidebarSortingStrategy({
-    items: sidebarListItems,
-    enabled: !isContextDrag,
-    boundaryLabelHeight: SIDEBAR_DRAG_LABEL_HEIGHT,
-    settledOrder: draggedSettledOrder,
-    ...(draggedActiveOrder === undefined ? {} : { activeOrder: draggedActiveOrder }),
-    settledExpanded: settledShelfExpanded,
-    settledVisibleCount,
-    routeThreadKey: routeRowThreadKey,
-    snoozedThreadCount: snoozedThreads.length,
-  });
   const draggedThreadKey = dragState?.activeKey;
   const draggedFromSection = dragState?.activeSection;
   const dragActivationY = dragState?.activationY;
@@ -3726,8 +3762,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         };
   const renderThreadColumn = (
     listItems: readonly SidebarListItem[],
-    // Built where the list is, so the compiler keeps it stable for dnd-kit's identity check.
-    columnSortableIds: string[],
     options: {
       readonly drafts?: boolean;
       readonly search?: boolean;
@@ -3889,7 +3923,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               onDragOver={handleThreadDragOver}
               onDragEnd={handleThreadDragEnd}
             >
-              <SortableContext items={columnSortableIds} strategy={sidebarSortingStrategy}>
+              <SidebarSortableContext
+                items={listItems}
+                enabled={!isContextDrag}
+                settledOrder={draggedSettledOrder}
+                activeOrder={draggedActiveOrder}
+                settledExpanded={settledShelfExpanded}
+                settledVisibleCount={settledVisibleCount}
+                routeThreadKey={routeRowThreadKey}
+                snoozedThreadCount={snoozedThreads.length}
+                boundaryLabelHeight={SIDEBAR_DRAG_LABEL_HEIGHT}
+              >
                 <ul
                   ref={attachTreeRef}
                   // Presentation flattens VoiceOver's list interaction boundary while preserving descendant
@@ -4039,7 +4083,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         return renderThreadStack(node, section, folderRow);
                       }
                       return (
-                        <SortableThreadRow
+                        <MemoSortableThreadRow
                           key={threadKey}
                           sortableId={threadKey}
                           contextDrag={isContextDrag}
@@ -4319,7 +4363,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                     </li>
                   ) : null}
                 </ul>
-              </SortableContext>
+              </SidebarSortableContext>
             </SidebarListDnd>
           </TooltipProvider>
         ) : null}
@@ -4356,7 +4400,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         {sidebarSearchRegion.searchRow}
       </SidebarGroup>
     );
-  const sortableIds = sidebarListItems.map(sidebarListItemId);
   const tabbed = sidebarSectionsLayout === "tabs";
   const tabItemsIdle = tabbed
     ? sidebarListItems.filter((item) =>
@@ -4373,9 +4416,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const tabItemsSnoozed = tabbed
     ? sidebarListItems.filter((item) => item.kind === "thread" && item.section === "snoozed")
     : EMPTY_SIDEBAR_LIST_ITEMS;
-  const tabSortableIdsIdle = tabItemsIdle.map(sidebarListItemId);
-  const tabSortableIdsWorking = tabItemsWorking.map(sidebarListItemId);
-  const tabSortableIdsSnoozed = tabItemsSnoozed.map(sidebarListItemId);
   const sidebarTabs = workingShelfEnabled ? SIDEBAR_TABS : SIDEBAR_TABS_WITHOUT_WORKING;
   const chosenTab = followedRoute.tab ?? storedTab;
   // Search results replace the Idle column, so a query keeps that tab in front until it clears.
@@ -4426,13 +4466,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               active={activeTab}
               columns={{
                 // The tabs share the outer DndContext, so the tab and Settled drop targets see every row.
-                idle: renderThreadColumn(tabItemsIdle, tabSortableIdsIdle, { dnd: false }),
-                working: renderThreadColumn(tabItemsWorking, tabSortableIdsWorking, {
+                idle: renderThreadColumn(tabItemsIdle, { dnd: false }),
+                working: renderThreadColumn(tabItemsWorking, {
                   drafts: false,
                   search: false,
                   dnd: false,
                 }),
-                snoozed: renderThreadColumn(tabItemsSnoozed, tabSortableIdsSnoozed, {
+                snoozed: renderThreadColumn(tabItemsSnoozed, {
                   drafts: false,
                   search: false,
                   dnd: false,
@@ -4457,7 +4497,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             className="min-h-full"
             fixedHeader={sidebarFixedHeader}
           >
-            {renderThreadColumn(sidebarListItems, sortableIds)}
+            {renderThreadColumn(sidebarListItems)}
           </SidebarContent>
           <SidebarChromeFooter settled={settledButton} />
         </>
