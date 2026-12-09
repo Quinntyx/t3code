@@ -359,6 +359,42 @@ export function isInlineImageMimeType(mimeType: string): boolean {
   return INLINE_IMAGE_MIME_TYPES.has(base);
 }
 
+/** Infers a supported inline raster image MIME type from a filename extension. */
+export function inferImageMimeFromFilename(name: string): string | null {
+  const dot = name.lastIndexOf(".");
+  if (dot < 0) return null;
+  switch (name.slice(dot + 1).toLowerCase()) {
+    case "png":
+      return "image/png";
+    case "jpg":
+    case "jpeg":
+      return "image/jpeg";
+    case "gif":
+      return "image/gif";
+    case "webp":
+      return "image/webp";
+    default:
+      return null;
+  }
+}
+
+/** Appends a matching raster extension when an inlineable image filename lacks one. */
+export function ensureInlineImageUploadName(name: string, mimeType: string): string {
+  if (inferImageMimeFromFilename(name) !== null) return name;
+  const normalizedMime = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+  const ext =
+    normalizedMime === "image/png"
+      ? "png"
+      : normalizedMime === "image/jpeg"
+        ? "jpg"
+        : normalizedMime === "image/gif"
+          ? "gif"
+          : normalizedMime === "image/webp"
+            ? "webp"
+            : null;
+  return ext === null ? name : `${name}.${ext}`;
+}
+
 /** Formats a standalone Markdown token referencing a draft's inline image attachment. */
 export function formatEmailImageMarkdown(attachmentId: string, alt = ""): string {
   return `![${escapeEmailImageAlt(alt)}](${EMAIL_IMAGE_SCHEME}${attachmentId})`;

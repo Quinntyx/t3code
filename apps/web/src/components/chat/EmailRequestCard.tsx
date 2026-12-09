@@ -16,7 +16,12 @@ import {
   type EmailDraftSyncTransport,
   type EmailRequestItem,
 } from "@t3tools/client-runtime/email-request";
-import { extractEmailImageAttachmentIds, isInlineImageMimeType } from "@t3tools/shared/emailText";
+import {
+  ensureInlineImageUploadName,
+  extractEmailImageAttachmentIds,
+  inferImageMimeFromFilename,
+  isInlineImageMimeType,
+} from "@t3tools/shared/emailText";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -472,15 +477,37 @@ export function EmailDraftComposer(props: {
   const bodyEditorRef = useRef<ComposerPromptEditorHandle>(null);
   const [inlinePreviewUrls, setInlinePreviewUrls] = useState<Readonly<Record<string, string>>>({});
   const inlinePreviewUrlsRef = useRef<Record<string, string>>({});
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- revokes optimistic inline image blob URLs on unmount
+  const isMountedRef = useRef(true);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks mount lifecycle and revokes optimistic inline image blob URLs on unmount
   useEffect(() => {
+    isMountedRef.current = true;
     const map = inlinePreviewUrlsRef.current;
     return () => {
-      for (const url of Object.values(map)) {
+      isMountedRef.current = false;
+      for (const [id, url] of Object.entries(map)) {
         URL.revokeObjectURL(url);
+        delete map[id];
       }
     };
   }, []);
+
+  const activeAttachmentIdKey = fields.attachments.map((att) => att.id).join("\0");
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- revokes optimistic blob URLs once their attachment is removed from the draft
+  useEffect(() => {
+    const activeIds = new Set(activeAttachmentIdKey ? activeAttachmentIdKey.split("\0") : []);
+    const map = inlinePreviewUrlsRef.current;
+    let pruned = false;
+    for (const [id, url] of Object.entries(map)) {
+      if (!activeIds.has(id)) {
+        URL.revokeObjectURL(url);
+        delete map[id];
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      setInlinePreviewUrls({ ...map });
+    }
+  }, [activeAttachmentIdKey]);
 
   const canAnswer = useAtomValue(
     serverEnvironment.answerEmailRequest.permissionAtom(props.environmentId),
@@ -525,38 +552,6 @@ export function EmailDraftComposer(props: {
   const recordDraftOperationError = (message: string) => {
     setError(message);
     emailDraftController.setOperationError(props.environmentId, item.threadId, item.id, message);
-  };
-
-  const inferImageMimeFromFilename = (name: string): string | null => {
-    const ext = name.toLowerCase().split(".").pop();
-    switch (ext) {
-      case "png":
-        return "image/png";
-      case "jpg":
-      case "jpeg":
-        return "image/jpeg";
-      case "gif":
-        return "image/gif";
-      case "webp":
-        return "image/webp";
-      default:
-        return null;
-    }
-  };
-
-  const ensureInlineImageUploadName = (name: string, mimeType: string): string => {
-    if (inferImageMimeFromFilename(name) !== null) return name;
-    const ext =
-      mimeType === "image/png"
-        ? "png"
-        : mimeType === "image/jpeg"
-          ? "jpg"
-          : mimeType === "image/gif"
-            ? "gif"
-            : mimeType === "image/webp"
-              ? "webp"
-              : null;
-    return ext === null ? name : `${name}.${ext}`;
   };
 
   const uploadSingleFile = async (
@@ -653,11 +648,6 @@ export function EmailDraftComposer(props: {
         : {}),
       source: { kind: "uploaded", attachmentId: uploadMeta.value.attachmentId },
     };
-    if (shouldInline && typeof URL.createObjectURL === "function") {
-      const blobUrl = URL.createObjectURL(file);
-      inlinePreviewUrlsRef.current[attId] = blobUrl;
-      setInlinePreviewUrls((current) => ({ ...current, [attId]: blobUrl }));
-    }
     releaseSlot();
     const appended = emailDraftController.appendAttachments(
       props.environmentId,
@@ -671,16 +661,16 @@ export function EmailDraftComposer(props: {
         : undefined,
     );
     if (appended === null) {
-      const staleBlob = inlinePreviewUrlsRef.current[attId];
-      if (staleBlob !== undefined) {
-        URL.revokeObjectURL(staleBlob);
-        delete inlinePreviewUrlsRef.current[attId];
-      }
       void deleteUpload({
         environmentId: props.environmentId,
         input: { attachmentId: uploadMeta.value.attachmentId },
       });
       return {};
+    }
+    if (shouldInline && isMountedRef.current && typeof URL.createObjectURL === "function") {
+      const blobUrl = URL.createObjectURL(file);
+      inlinePreviewUrlsRef.current[attId] = blobUrl;
+      setInlinePreviewUrls((current) => ({ ...current, [attId]: blobUrl }));
     }
     if (shouldInline) {
       const tokenNeedle = `t3-email-image://${attId})`;

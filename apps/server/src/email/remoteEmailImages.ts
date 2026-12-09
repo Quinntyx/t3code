@@ -180,12 +180,16 @@ function isHtmlTagNameStart(ch: string | undefined): boolean {
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 }
 
-function findRawTextCloseEnd(html: string, from: number, tagName: string): number {
-  const lower = html.toLowerCase();
+function findRawTextCloseEnd(
+  html: string,
+  lowerHtml: string,
+  from: number,
+  tagName: string,
+): number {
   const needle = `</${tagName}`;
   let idx = from;
-  while (idx < lower.length) {
-    const hit = lower.indexOf(needle, idx);
+  while (idx < lowerHtml.length) {
+    const hit = lowerHtml.indexOf(needle, idx);
     if (hit === -1) return html.length;
     const afterName = hit + needle.length;
     const nextCh = html[afterName];
@@ -209,6 +213,7 @@ export function extractHtmlImageUrls(
   const listed: Array<ExtractedHtmlImage> = [];
   const allByUrl = new Map<string, ExtractedHtmlImage>();
   let truncated = false;
+  let lowerHtml: string | null = null;
   const len = html.length;
   let i = 0;
 
@@ -322,7 +327,8 @@ export function extractHtmlImageUrls(
     }
 
     if (!selfClosing && HTML_RAW_OR_RCDATA_TAGS.has(tagName)) {
-      i = findRawTextCloseEnd(html, i, tagName);
+      lowerHtml ??= html.toLowerCase();
+      i = findRawTextCloseEnd(html, lowerHtml, i, tagName);
       continue;
     }
 

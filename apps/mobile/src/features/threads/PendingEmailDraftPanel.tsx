@@ -19,7 +19,12 @@ import {
   type EmailDraftSyncTransport,
   type EmailRequestItem,
 } from "@t3tools/client-runtime/email-request";
-import { extractEmailImageAttachmentIds, isInlineImageMimeType } from "@t3tools/shared/emailText";
+import {
+  ensureInlineImageUploadName,
+  extractEmailImageAttachmentIds,
+  inferImageMimeFromFilename,
+  isInlineImageMimeType,
+} from "@t3tools/shared/emailText";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -778,9 +783,14 @@ function PendingEmailDraftEditor(props: {
       let nextCursor = kind === "media" ? bodyCursor : undefined;
       let anchorBody: string | undefined = latestSnap.fields.body;
       for (const { att, releaseSlot } of batchEntries) {
-        const mimeType = att.mimeType || "application/octet-stream";
+        const mimeType =
+          att.mimeType || inferImageMimeFromFilename(att.name) || "application/octet-stream";
+        const uploadName = isInlineImageMimeType(mimeType)
+          ? ensureInlineImageUploadName(att.name, mimeType)
+          : att.name;
+        const uploadTarget = uploadName === att.name ? att : { ...att, name: uploadName };
         const attachmentId = await Effect.runPromise(
-          uploadComposerAttachment(props.environmentId, att),
+          uploadComposerAttachment(props.environmentId, uploadTarget, undefined, { asFile: true }),
         )
           .catch((err: unknown) => {
             recordDraftOperationError(

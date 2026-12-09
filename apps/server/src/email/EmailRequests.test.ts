@@ -1805,8 +1805,10 @@ it.effect(
         assert.equal(firstSendErr.reason, "record_failed");
         assert.equal(sendCount, 1);
 
-        // Editing while sent finalization is pending is rejected.
-        const editAfterSendErr = yield* service
+        // While sent finalization is still failing, updateDraft surfaces record_failed (never
+        // evicting the client session with a bogus closed-elsewhere banner) and readDraft reports
+        // the delivered revision/editor.
+        const editWhileFailingErr = yield* service
           .updateDraft({
             threadId,
             turnItemId: createdTurnItemId,
@@ -1814,16 +1816,26 @@ it.effect(
             draft: { ...cardState!.draft, body: "Too late" },
           })
           .pipe(Effect.flip);
-        assert.equal(editAfterSendErr.reason, "already_answered");
-
-        // Retrying Send finalizes the record WITHOUT calling mailer.send again.
-        failSentRecord = false;
-        yield* service.answer({
+        assert.equal(editWhileFailingErr.reason, "record_failed");
+        const readPendingSent = yield* service.readDraft({
           threadId,
-          turnItemId: createdTurnItemId,
-          baseRevision: 1,
-          answer: { type: "send", draft: cardState!.draft },
+          requestNamespace: "test",
+          request: { turnItemId: createdTurnItemId },
         });
+        assert.equal(readPendingSent.status, "sent");
+
+        // Once the DB recovers, even a dirty-draft flush (updateDraft) commits the delivered send
+        // WITHOUT calling mailer.send again, then rejects the stale edit as already_answered.
+        failSentRecord = false;
+        const editAfterRecoveryErr = yield* service
+          .updateDraft({
+            threadId,
+            turnItemId: createdTurnItemId,
+            baseRevision: 1,
+            draft: { ...cardState!.draft, body: "Too late" },
+          })
+          .pipe(Effect.flip);
+        assert.equal(editAfterRecoveryErr.reason, "already_answered");
         assert.equal(sendCount, 1);
         assert.equal(cardState!.status, "sent");
       }).pipe(Effect.provide(EmailRequests.layer.pipe(Layer.provide(deps))));
@@ -2499,6 +2511,40 @@ it.effect(
                   (name) => name.includes("detached1234") && !name.startsWith("pending-"),
                 ),
               );
+            }),
+          {
+            workspaceRoot,
+            baseDir: linkBaseDir,
+            attachmentsDir: linkAttachmentsDir,
+          },
+        );
+
+        // Agent full-body replacement removing an inline image prunes its orphaned inline metadata.
+        yield* withService(
+          ({ service }) =>
+            Effect.gen(function* () {
+              const pruneDraft = yield* service.draft({
+                threadId,
+                providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                requestNamespace: "test",
+                request: {
+                  to: ["alice@example.com"],
+                  subject: "Prune inline",
+                  body: "Look: ![Shot](t3-email-image://img-drop)",
+                  attachments: [{ path: noExtPngFile, id: "img-drop", inline: true }],
+                },
+              });
+              if (pruneDraft.status !== "pending") assert.fail("expected pending");
+              const prunedEdit = yield* service.editDraft({
+                threadId,
+                requestNamespace: "test",
+                request: {
+                  turnItemId: pruneDraft.turnItemId,
+                  expectedRevision: 1,
+                  body: "Plain text without image.",
+                },
+              });
+              assert.deepEqual(prunedEdit.draft.attachments, []);
             }),
           {
             workspaceRoot,

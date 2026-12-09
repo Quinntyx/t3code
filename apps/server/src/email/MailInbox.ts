@@ -74,6 +74,51 @@ const decodeJson = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeIds = Schema.decodeUnknownEffect(Schema.Array(EmailMessageRef.fields.messageId));
 const isInboxError = Schema.is(EmailInboxError);
 
+/** Decodes RFC 2047 encoded-words (`=?charset?B|Q?text?=`) in raw MIME header values. */
+export function decodeRfc2047Header(raw: string): string {
+  if (!raw.includes("=?")) return raw;
+  // RFC 2047 §6.2: linear whitespace between adjacent encoded-words is ignored.
+  const collapsed = raw.replace(/(\?=)[ \t]+(=\?)/g, "$1$2");
+  return collapsed.replace(
+    /=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=/g,
+    (full, charsetRaw: string, encodingRaw: string, payload: string) => {
+      const encoding = encodingRaw.toUpperCase();
+      let bytes: Uint8Array;
+      if (encoding === "B") {
+        try {
+          bytes = new Uint8Array(Buffer.from(payload, "base64"));
+        } catch {
+          return full;
+        }
+      } else {
+        const out: Array<number> = [];
+        for (let i = 0; i < payload.length; i += 1) {
+          const ch = payload[i]!;
+          if (ch === "_") {
+            out.push(0x20);
+          } else if (
+            ch === "=" &&
+            i + 2 < payload.length &&
+            /^[0-9a-fA-F]{2}$/.test(payload.slice(i + 1, i + 3))
+          ) {
+            out.push(Number.parseInt(payload.slice(i + 1, i + 3), 16));
+            i += 2;
+          } else {
+            out.push(ch.charCodeAt(0) & 0xff);
+          }
+        }
+        bytes = new Uint8Array(out);
+      }
+      const charset = charsetRaw.split("*")[0]?.trim().toLowerCase() ?? "utf-8";
+      try {
+        return new TextDecoder(charset).decode(bytes);
+      } catch {
+        return new TextDecoder("utf-8").decode(bytes);
+      }
+    },
+  );
+}
+
 export class MailInbox extends Context.Service<
   MailInbox,
   {
@@ -858,6 +903,9 @@ const make = Effect.gen(function* () {
         }),
         Stream.runDrain,
       );
+      if (prefix.length > 128_000) {
+        return yield* new EmailInboxError({ reason: "output_limit" });
+      }
       if (!/\r?\n\r?\n/.test(prefix)) {
         const code = yield* handle.exitCode;
         return yield* new EmailInboxError({
@@ -868,7 +916,9 @@ const make = Effect.gen(function* () {
     }).pipe(
       Effect.scoped,
       Effect.timeoutOption(30_000),
-      Effect.mapError((cause) => new EmailInboxError({ reason: "backend_failed", cause })),
+      Effect.mapError((cause) =>
+        isInboxError(cause) ? cause : new EmailInboxError({ reason: "backend_failed", cause }),
+      ),
     );
     if (Option.isNone(raw)) return yield* new EmailInboxError({ reason: "timeout" });
     if (raw.value.length > 128_000) return yield* new EmailInboxError({ reason: "output_limit" });
@@ -882,7 +932,7 @@ const make = Effect.gen(function* () {
       if (match?.[1] && match[2]) {
         const lower = match[1].toLowerCase();
         if (!existingLower.has(lower)) {
-          headers[lower] = match[2];
+          headers[lower] = decodeRfc2047Header(match[2]);
           existingLower.add(lower);
         }
       }

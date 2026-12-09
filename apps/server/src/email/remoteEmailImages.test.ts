@@ -107,6 +107,12 @@ it("enforces strict IPv4/IPv6 SSRF allowlist, single-pass entity decoding, and s
   const tricky = extractHtmlImageUrls(trickyHtml);
   expect(tricky.listed).toEqual([{ url: "https://real.example/ok.png", alt: "a > b" }]);
 
+  // Linear scanning over many repeated raw-text elements (no O(N^2) full-document lowercasing).
+  const manyScripts = `${"<script></script>".repeat(5_000)}<img src="https://linear.example/ok.png">`;
+  expect(extractHtmlImageUrls(manyScripts).listed).toEqual([
+    { url: "https://linear.example/ok.png" },
+  ]);
+
   expect(extracted.allByUrl.has("https://cdn.example.com/21.png")).toBe(true);
   expect(detectRasterImageMime(VALID_PNG)).toBe("image/png");
 });

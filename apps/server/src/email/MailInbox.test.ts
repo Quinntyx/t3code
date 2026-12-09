@@ -338,6 +338,12 @@ it.effect("extracts only a selected attachment and refreshes only when explicitl
       // Decoded UTF-8 notmuch headers must not be overwritten by raw RFC 2047 headers.
       expect(reply.headers.Subject).toBe("Meeting");
       expect(reply.headers.subject).toBeUndefined();
+      // RFC 2047 encoded-word header decoding (B + Q encodings and adjacent-word whitespace folding).
+      expect(
+        MailInbox.decodeRfc2047Header(
+          "=?UTF-8?B?Sm9zw6k=?= =?UTF-8?Q?_Garc=C3=ADa?= <jose@example.invalid>",
+        ),
+      ).toBe("José García <jose@example.invalid>");
       expect(attachment.filename).toBe("notice.pdf");
       expect(calls.some((call) => call[0] === "/fixture/refresh")).toBe(false);
       expect(yield* inbox.refresh()).toEqual({ status: "completed", remoteAcknowledged: false });
