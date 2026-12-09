@@ -30,13 +30,13 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   createSharedByteBudget,
-  detectRasterImageMime,
   extractHtmlImageUrls,
   fetchSafeRemoteImage,
   MAX_MCP_EMAIL_IMAGE_BYTES,
   MAX_REMOTE_EMAIL_IMAGES_LOADED,
   MAX_REMOTE_EMAIL_IMAGES_TOTAL_BYTES,
   RemoteEmailImageFetcher,
+  validateRasterImage,
   type SharedByteBudget,
   type SupportedMcpImageMimeType,
 } from "./remoteEmailImages.ts";
@@ -788,7 +788,7 @@ const make = Effect.gen(function* () {
         ),
       );
       if (full.ok) {
-        const detected = detectRasterImageMime(full.value.bytes);
+        const detected = validateRasterImage(full.value.bytes);
         if (detected !== null) {
           return {
             result: {

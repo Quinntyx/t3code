@@ -16,7 +16,7 @@ import {
   type EmailDraftSyncTransport,
   type EmailRequestItem,
 } from "@t3tools/client-runtime/email-request";
-import { isInlineImageMimeType } from "@t3tools/shared/emailText";
+import { extractEmailImageAttachmentIds, isInlineImageMimeType } from "@t3tools/shared/emailText";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -487,6 +487,7 @@ export function EmailDraftComposer(props: {
   );
   const locked = submitting || !canAnswer;
   const hasConflict = agentConflictRevision !== null;
+  const referencedInlineIds = new Set(extractEmailImageAttachmentIds(fields.body));
   const hasUploading = pendingUploads > 0 || pendingUploadFileCount > 0 || uploading.length > 0;
   const hasPendingReply = pendingReplyResolutions > 0;
   const canSend =
@@ -756,6 +757,9 @@ export function EmailDraftComposer(props: {
           });
         nextCursor = result.nextCursor;
         anchorBody = result.nextBody;
+        if (result.nextCursor !== undefined) {
+          setBodyCursor(result.nextCursor);
+        }
       }
     };
     await runBatch().finally(() => {
@@ -838,9 +842,15 @@ export function EmailDraftComposer(props: {
     applyLocalChange(removeEmailAttachment(latest, attachmentId), true);
   };
 
-  const toggleAttachmentInline = (attachmentId: string) => {
+  const setAttachmentDisposition = (
+    attachmentId: string,
+    action: "toggle" | "inline" | "attachment" = "toggle",
+  ) => {
     const latest = emailDraftController.getSnapshot(props.environmentId, item).fields;
-    applyLocalChange(toggleEmailAttachmentInline(latest, attachmentId), true);
+    applyLocalChange(
+      toggleEmailAttachmentInline(latest, attachmentId, { cursorOffset: bodyCursor, action }),
+      true,
+    );
   };
 
   const emailImagesConfig = {
@@ -1191,18 +1201,27 @@ export function EmailDraftComposer(props: {
           <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 px-3 py-2">
             {fields.attachments.map((att) => {
               const isInline = att.disposition === "inline";
+              const isInBody = isInline && referencedInlineIds.has(att.id);
+              const isDetachedInline = isInline && !isInBody;
               const canInline = isInlineImageMimeType(att.mimeType);
               return (
                 <span
                   key={att.id}
-                  className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/70 bg-muted/40 px-2 py-1 text-xs text-foreground"
+                  className={cn(
+                    "inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-1 text-xs",
+                    isDetachedInline
+                      ? "border-dashed border-border/70 bg-muted/20 text-muted-foreground"
+                      : "border-border/70 bg-muted/40 text-foreground",
+                  )}
                 >
                   {isInline ? (
                     <ImageIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden />
                   ) : (
                     <PaperclipIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden />
                   )}
-                  <span className="truncate">{att.filename}</span>
+                  <span className={cn("truncate", isDetachedInline && "line-through")}>
+                    {att.filename}
+                  </span>
                   {att.source.kind === "host_file" ? (
                     <span className="max-w-44 truncate text-2xs text-muted-foreground">
                       ({att.source.path})
@@ -1211,15 +1230,39 @@ export function EmailDraftComposer(props: {
                   <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
                     {formatBytes(att.sizeBytes)}
                   </span>
-                  {canInline && !locked && !hasConflict ? (
+                  {isDetachedInline ? (
+                    <>
+                      <span className="rounded-xs bg-muted/80 px-1 py-0.5 text-2xs text-muted-foreground">
+                        <T>Not in body</T>
+                      </span>
+                      {!locked && !hasConflict ? (
+                        <>
+                          <button
+                            type="button"
+                            className="rounded-xs bg-muted px-1 py-0.5 text-2xs text-foreground hover:bg-muted/80"
+                            onClick={() => setAttachmentDisposition(att.id, "inline")}
+                          >
+                            <T>Re-insert</T>
+                          </button>
+                          <button
+                            type="button"
+                            className="rounded-xs bg-muted px-1 py-0.5 text-2xs text-muted-foreground hover:text-foreground"
+                            onClick={() => setAttachmentDisposition(att.id, "attachment")}
+                          >
+                            <T>Attach</T>
+                          </button>
+                        </>
+                      ) : null}
+                    </>
+                  ) : canInline && !locked && !hasConflict ? (
                     <button
                       type="button"
                       className="rounded-xs bg-muted px-1 py-0.5 text-2xs text-muted-foreground hover:text-foreground"
-                      onClick={() => toggleAttachmentInline(att.id)}
+                      onClick={() => setAttachmentDisposition(att.id)}
                     >
-                      {isInline ? <T>Inline</T> : <T>Make inline</T>}
+                      {isInBody ? <T>Inline</T> : <T>Make inline</T>}
                     </button>
-                  ) : isInline ? (
+                  ) : isInBody ? (
                     <span className="rounded-xs bg-muted px-1 py-0.5 text-2xs text-muted-foreground">
                       <T>Inline</T>
                     </span>

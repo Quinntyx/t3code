@@ -17,9 +17,12 @@ import {
   RemoteEmailImageFetcher,
 } from "./remoteEmailImages.ts";
 
-const VALID_PNG = new Uint8Array([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-]);
+const VALID_PNG = new Uint8Array(
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+    "base64",
+  ),
+);
 
 const identity = 'id:literal" OR *@example.invalid';
 const attachmentContents = "%PDF-" + "synthetic".repeat(8_000);

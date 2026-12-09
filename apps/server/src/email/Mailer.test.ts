@@ -44,10 +44,13 @@ describe("Mailer MIME compilation", () => {
     expect(raw).toContain("Content-Disposition: attachment; filename=plan.pdf");
   });
 
-  it("embeds inline CID images in multipart/related HTML and replaces tokens in text/plain", async () => {
-    const pngBytes = new Uint8Array([
-      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-    ]);
+  it("embeds inline CID images in multipart/related HTML, replaces tokens in text/plain, and omits unreferenced inline images", async () => {
+    const pngBytes = new Uint8Array(
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+        "base64",
+      ),
+    );
     const options = buildMailOptions(
       "Ada <ada@example.com>",
       {
@@ -67,8 +70,19 @@ describe("Mailer MIME compilation", () => {
           disposition: "inline",
           cid: "img-1@t3code.inline",
         },
+        {
+          id: "img-deleted",
+          filename: "deleted-screenshot.png",
+          contentType: "image/png",
+          content: pngBytes,
+          disposition: "inline",
+          cid: "img-deleted@t3code.inline",
+        },
       ],
     );
+
+    expect(options.attachments).toHaveLength(1);
+    expect(options.attachments?.[0]?.filename).toBe("chart.png");
 
     const transport = nodemailer.createTransport({
       streamTransport: true,

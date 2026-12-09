@@ -1,4 +1,11 @@
-import { parseEmailImageLine, parseInlineMarkdown, type RichTextMark } from "./emailText.ts";
+import {
+  isEmailMarkdownFenceClosing,
+  isEmailMarkdownFenceOpening,
+  parseEmailImageLine,
+  parseEmailImageTokenAt,
+  parseInlineMarkdown,
+  type RichTextMark,
+} from "./emailText.ts";
 
 const SAFE_URL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 
@@ -182,7 +189,13 @@ function wrapMarks(html: string, marks: ReadonlyArray<RichTextMark>): string {
  * with sentinels *before* emphasis parsing so marks like `**See [guide](url) now**`
  * and `**\`x\`**` wrap links and code cleanly.
  */
-function renderInlineHtml(text: string, allowLinks = true): string {
+type InlineImageResolver = RenderEmailHtmlOptions["resolveInlineImage"];
+
+function renderInlineHtml(
+  text: string,
+  allowLinks = true,
+  resolveInlineImage?: InlineImageResolver,
+): string {
   if (!text) return "";
   let sentinel = "\uFFFC";
   for (let codePoint = 0xe000; text.includes(sentinel); codePoint += 1) {
@@ -243,8 +256,27 @@ function renderInlineHtml(text: string, allowLinks = true): string {
       continue;
     }
 
-    // Preserve Markdown image syntax `![alt](url)` verbatim instead of embedding remote <img> tags.
+    // Resolve internal `t3-email-image://<id>` tokens to CID <img> tags (or readable fallback,
+    // never leaking the internal URI scheme). Preserve external `![alt](url)` syntax verbatim so
+    // sending never embeds remote <img> tracking pixels.
     if (ch === "!" && text[i + 1] === "[") {
+      const emailImg = parseEmailImageTokenAt(text.slice(i));
+      if (emailImg !== null) {
+        const resolved = resolveInlineImage?.(emailImg.attachmentId) ?? null;
+        if (resolved !== null) {
+          const alt = emailImg.alt || resolved.alt || "";
+          placeholders.push(
+            `<img src="cid:${escapeHtmlAttr(resolved.cid)}" alt="${escapeHtmlAttr(alt)}" style="max-width:100%;height:auto;vertical-align:middle;border-radius:6px;" />`,
+          );
+        } else {
+          const fallbackAlt = emailImg.alt.trim();
+          const label = fallbackAlt.length > 0 ? `[Image: ${fallbackAlt}]` : "[Image]";
+          placeholders.push(escapeHtmlText(label));
+        }
+        shielded += sentinel;
+        i += emailImg.length;
+        continue;
+      }
       const img = findMarkdownLinkEnd(text, i + 1);
       if (img !== null) {
         placeholders.push(escapeHtmlText(text.slice(i, img.end)));
@@ -258,7 +290,7 @@ function renderInlineHtml(text: string, allowLinks = true): string {
       const link = findMarkdownLinkEnd(text, i);
       if (link !== null) {
         const href = safeHref(link.dest);
-        const labelHtml = renderInlineHtml(link.label, false);
+        const labelHtml = renderInlineHtml(link.label, false, resolveInlineImage);
         placeholders.push(
           href !== null
             ? `<a href="${escapeHtmlAttr(href)}" style="${TAG_INLINE_STYLES.a}">${labelHtml}</a>`
@@ -336,23 +368,6 @@ function renderInlineHtml(text: string, allowLinks = true): string {
       return wrapMarks(inner, span.marks);
     })
     .join("");
-}
-
-// Block grammar matches apps/web/src/composer-rich-text-doc.ts so TipTap and HTML never diverge.
-function parseOpeningFence(line: string): { readonly fence: string } | null {
-  const match = /^(`{3,}|~{3,})([^\n]*)$/.exec(line);
-  if (!match) return null;
-  const fence = match[1]!;
-  const language = match[2]!;
-  if (fence.startsWith("`") && language.includes("`")) return null;
-  return { fence };
-}
-
-function isClosingFence(line: string, fence: string): boolean {
-  const match = /^(`{3,}|~{3,})[ \t]*$/.exec(line);
-  if (!match) return false;
-  const run = match[1]!;
-  return run[0] === fence[0] && run.length >= fence.length;
 }
 
 type ListPrefix =
@@ -442,11 +457,13 @@ interface PendingList {
   readonly items: Array<PendingListItem>;
 }
 
-function renderListHtml(list: PendingList): string {
+function renderListHtml(list: PendingList, resolveInlineImage?: InlineImageResolver): string {
   const itemsHtml = list.items
     .map((item) => {
-      const inner = renderInlineHtml(item.content);
-      const childrenHtml = item.children.map(renderListHtml).join("\n");
+      const inner = renderInlineHtml(item.content, true, resolveInlineImage);
+      const childrenHtml = item.children
+        .map((child) => renderListHtml(child, resolveInlineImage))
+        .join("\n");
       const prefix =
         item.prefix.kind === "task"
           ? item.prefix.checked
@@ -495,16 +512,22 @@ export function renderEmailMarkdownToHtml(
     container: Array<PendingList>;
   }> = [];
 
+  const resolveInlineImage = options?.resolveInlineImage;
+
   const flushParagraph = () => {
     if (paragraphLines.length === 0) return;
-    const inner = paragraphLines.map((line) => renderInlineHtml(line)).join("<br>\n");
+    const inner = paragraphLines
+      .map((line) => renderInlineHtml(line, true, resolveInlineImage))
+      .join("<br>\n");
     blocks.push(`<p style="${TAG_INLINE_STYLES.p}">${inner}</p>`);
     paragraphLines = [];
   };
 
   const flushQuote = () => {
     if (quoteLines.length === 0) return;
-    const inner = quoteLines.map((line) => renderInlineHtml(line)).join("<br>\n");
+    const inner = quoteLines
+      .map((line) => renderInlineHtml(line, true, resolveInlineImage))
+      .join("<br>\n");
     blocks.push(
       `<blockquote style="${TAG_INLINE_STYLES.blockquote}"><p style="${TAG_INLINE_STYLES.p}">${inner}</p></blockquote>`,
     );
@@ -513,7 +536,7 @@ export function renderEmailMarkdownToHtml(
 
   const flushLists = () => {
     for (const list of rootLists) {
-      blocks.push(renderListHtml(list));
+      blocks.push(renderListHtml(list, resolveInlineImage));
     }
     rootLists = [];
     listStack = [];
@@ -532,8 +555,8 @@ export function renderEmailMarkdownToHtml(
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
 
-    // 1. Fenced code block
-    const opening = parseOpeningFence(line);
+    // 1. Fenced code block (shared 0–3 leading space matcher with emailText.ts)
+    const opening = isEmailMarkdownFenceOpening(line);
     if (opening !== null) {
       flushParagraph();
       flushQuote();
@@ -542,7 +565,7 @@ export function renderEmailMarkdownToHtml(
       let cursor = i + 1;
       while (cursor < lines.length) {
         const candidate = lines[cursor]!;
-        if (isClosingFence(candidate, opening.fence)) {
+        if (isEmailMarkdownFenceClosing(candidate, opening)) {
           break;
         }
         codeLines.push(candidate);
@@ -573,26 +596,24 @@ export function renderEmailMarkdownToHtml(
       continue;
     }
 
-    // 2.5. Inline email image (`![alt](t3-email-image://<attachmentId>)`) resolved to CID
-    if (options?.resolveInlineImage !== undefined) {
-      const inlineImage = parseEmailImageLine(line);
-      if (inlineImage !== null) {
-        flushParagraph();
-        flushQuote();
-        flushLists();
-        const resolved = options.resolveInlineImage(inlineImage.attachmentId);
-        if (resolved !== null) {
-          const alt = inlineImage.alt || resolved.alt || "";
-          blocks.push(
-            `<p style="${TAG_INLINE_STYLES.p}"><img src="cid:${escapeHtmlAttr(resolved.cid)}" alt="${escapeHtmlAttr(alt)}" style="max-width:100%;height:auto;display:block;border-radius:6px;" /></p>`,
-          );
-        } else {
-          const fallbackAlt = inlineImage.alt.trim();
-          const label = fallbackAlt.length > 0 ? `[Image: ${fallbackAlt}]` : "[Image]";
-          blocks.push(`<p style="${TAG_INLINE_STYLES.p}">${escapeHtmlText(label)}</p>`);
-        }
-        continue;
+    // 2.5. Standalone inline email image (`![alt](t3-email-image://<attachmentId>)`) resolved to CID
+    const inlineImage = parseEmailImageLine(line);
+    if (inlineImage !== null) {
+      flushParagraph();
+      flushQuote();
+      flushLists();
+      const resolved = resolveInlineImage?.(inlineImage.attachmentId) ?? null;
+      if (resolved !== null) {
+        const alt = inlineImage.alt || resolved.alt || "";
+        blocks.push(
+          `<p style="${TAG_INLINE_STYLES.p}"><img src="cid:${escapeHtmlAttr(resolved.cid)}" alt="${escapeHtmlAttr(alt)}" style="max-width:100%;height:auto;display:block;border-radius:6px;" /></p>`,
+        );
+      } else {
+        const fallbackAlt = inlineImage.alt.trim();
+        const label = fallbackAlt.length > 0 ? `[Image: ${fallbackAlt}]` : "[Image]";
+        blocks.push(`<p style="${TAG_INLINE_STYLES.p}">${escapeHtmlText(label)}</p>`);
       }
+      continue;
     }
 
     // 3. Horizontal rule (matches TipTap directly, even right after a paragraph line)
@@ -612,7 +633,7 @@ export function renderEmailMarkdownToHtml(
       flushLists();
       const tag = `h${heading[1]!.length}`;
       blocks.push(
-        `<${tag} style="${TAG_INLINE_STYLES[tag]}">${renderInlineHtml(heading[3]!)}</${tag}>`,
+        `<${tag} style="${TAG_INLINE_STYLES[tag]}">${renderInlineHtml(heading[3]!, true, resolveInlineImage)}</${tag}>`,
       );
       continue;
     }
@@ -638,7 +659,7 @@ export function renderEmailMarkdownToHtml(
           const ths = headerCells
             .map(
               (cell, col) =>
-                `<th style="${TAG_INLINE_STYLES.th}text-align:${aligns[col] ?? "left"};">${renderInlineHtml(cell)}</th>`,
+                `<th style="${TAG_INLINE_STYLES.th}text-align:${aligns[col] ?? "left"};">${renderInlineHtml(cell, true, resolveInlineImage)}</th>`,
             )
             .join("");
           const bodyRows: Array<string> = [];
@@ -651,7 +672,7 @@ export function renderEmailMarkdownToHtml(
             const tds = aligns
               .map(
                 (align, col) =>
-                  `<td style="${TAG_INLINE_STYLES.td}text-align:${align};">${renderInlineHtml(rowCells[col] ?? "")}</td>`,
+                  `<td style="${TAG_INLINE_STYLES.td}text-align:${align};">${renderInlineHtml(rowCells[col] ?? "", true, resolveInlineImage)}</td>`,
               )
               .join("");
             bodyRows.push(`<tr>${tds}</tr>`);

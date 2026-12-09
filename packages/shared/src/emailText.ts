@@ -317,6 +317,8 @@ export function extractEmailAddress(raw: string): string {
 const EMAIL_IMAGE_SCHEME = "t3-email-image://";
 const EMAIL_IMAGE_LINE_PATTERN =
   /^[ \t]*!\[((?:[^\]\\\n]|\\.)*)\]\(t3-email-image:\/\/([a-zA-Z0-9._-]+)\)[ \t]*$/;
+const EMAIL_IMAGE_INLINE_AT_PATTERN =
+  /^!\[((?:[^\]\\\n]|\\.)*)\]\(t3-email-image:\/\/([a-zA-Z0-9._-]+)\)/;
 const INLINE_IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
 function escapeEmailImageAlt(alt: string): string {
@@ -330,7 +332,10 @@ function unescapeEmailImageAlt(alt: string): string {
   return alt.replace(/\\([\\[\]])/g, "$1");
 }
 
-function isEmailImageFenceOpening(line: string): { marker: "`" | "~"; length: number } | null {
+/** Shared CommonMark fenced code block opener (0–3 leading spaces) used by text and HTML layers. */
+export function isEmailMarkdownFenceOpening(
+  line: string,
+): { readonly marker: "`" | "~"; readonly length: number } | null {
   const match = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
   if (match === null) return null;
   const fence = match[1]!;
@@ -339,9 +344,10 @@ function isEmailImageFenceOpening(line: string): { marker: "`" | "~"; length: nu
   return { marker, length: fence.length };
 }
 
-function isEmailImageFenceClosing(
+/** Shared CommonMark fenced code block closer (0–3 leading spaces) used by text and HTML layers. */
+export function isEmailMarkdownFenceClosing(
   line: string,
-  fence: { marker: "`" | "~"; length: number },
+  fence: { readonly marker: "`" | "~"; readonly length: number },
 ): boolean {
   const match = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
   return match !== null && match[1]![0] === fence.marker && match[1]!.length >= fence.length;
@@ -367,26 +373,94 @@ export function parseEmailImageLine(
   return { attachmentId: match[2]!, alt: unescapeEmailImageAlt(match[1]!) };
 }
 
-/** Returns unique inline image attachment IDs referenced outside fenced code blocks in Markdown. */
+/** Parses a `![alt](t3-email-image://<id>)` token starting at index 0 of `slice`. */
+export function parseEmailImageTokenAt(
+  slice: string,
+): { readonly attachmentId: string; readonly alt: string; readonly length: number } | null {
+  const match = EMAIL_IMAGE_INLINE_AT_PATTERN.exec(slice);
+  if (match === null) return null;
+  return {
+    attachmentId: match[2]!,
+    alt: unescapeEmailImageAlt(match[1]!),
+    length: match[0].length,
+  };
+}
+
+/**
+ * Scans a single non-fenced Markdown line, skipping inline backtick code spans, and invokes
+ * `replacer` for every `![alt](t3-email-image://<id>)` token found.
+ */
+function replaceEmailImageTokensInLine(
+  line: string,
+  replacer: (token: {
+    readonly attachmentId: string;
+    readonly alt: string;
+    readonly raw: string;
+  }) => string,
+): string {
+  if (!line.includes(EMAIL_IMAGE_SCHEME)) return line;
+  let out = "";
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i]!;
+    if (ch === "\\") {
+      out += i + 1 < line.length ? line.slice(i, i + 2) : ch;
+      i += i + 1 < line.length ? 2 : 1;
+      continue;
+    }
+    if (ch === "`") {
+      let ticks = 1;
+      while (line[i + ticks] === "`") ticks += 1;
+      const close = line.indexOf("`".repeat(ticks), i + ticks);
+      if (close !== -1) {
+        out += line.slice(i, close + ticks);
+        i = close + ticks;
+        continue;
+      }
+      out += line.slice(i, i + ticks);
+      i += ticks;
+      continue;
+    }
+    if (ch === "!" && line[i + 1] === "[") {
+      const parsed = parseEmailImageTokenAt(line.slice(i));
+      if (parsed !== null) {
+        const raw = line.slice(i, i + parsed.length);
+        out += replacer({ attachmentId: parsed.attachmentId, alt: parsed.alt, raw });
+        i += parsed.length;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * Returns unique inline image attachment IDs referenced outside fenced code blocks and inline
+ * code spans in Markdown (both standalone lines and inline occurrences).
+ */
 export function extractEmailImageAttachmentIds(markdown: string): ReadonlyArray<string> {
   const ids: Array<string> = [];
   const seen = new Set<string>();
-  let fence: { marker: "`" | "~"; length: number } | null = null;
+  let fence: { readonly marker: "`" | "~"; readonly length: number } | null = null;
   for (const line of markdown.replace(/\r\n?/g, "\n").split("\n")) {
     if (fence !== null) {
-      if (isEmailImageFenceClosing(line, fence)) fence = null;
+      if (isEmailMarkdownFenceClosing(line, fence)) fence = null;
       continue;
     }
-    const opening = isEmailImageFenceOpening(line);
+    const opening = isEmailMarkdownFenceOpening(line);
     if (opening !== null) {
       fence = opening;
       continue;
     }
-    const parsed = parseEmailImageLine(line);
-    if (parsed !== null && !seen.has(parsed.attachmentId)) {
-      seen.add(parsed.attachmentId);
-      ids.push(parsed.attachmentId);
-    }
+    replaceEmailImageTokensInLine(line, ({ attachmentId, raw }) => {
+      if (!seen.has(attachmentId)) {
+        seen.add(attachmentId);
+        ids.push(attachmentId);
+      }
+      return raw;
+    });
   }
   return ids;
 }
@@ -424,7 +498,7 @@ export function insertEmailImageInMarkdown(
     const lineStart = lineStarts[i]!;
     const lineEnd = lineStart + line.length;
     if (openFence !== null) {
-      if (isEmailImageFenceClosing(line, openFence)) {
+      if (isEmailMarkdownFenceClosing(line, openFence)) {
         fences.push({
           startOffset: openFence.startOffset,
           endOffset: lineEnd,
@@ -436,7 +510,7 @@ export function insertEmailImageInMarkdown(
       }
       continue;
     }
-    const opening = isEmailImageFenceOpening(line);
+    const opening = isEmailMarkdownFenceOpening(line);
     if (opening !== null) {
       openFence = { startOffset: lineStart, marker: opening.marker, length: opening.length };
     }
@@ -503,28 +577,39 @@ export function insertEmailImageInMarkdown(
 export function removeEmailImageReferences(markdown: string, attachmentId: string): string {
   const eol = markdown.includes("\r\n") ? "\r\n" : "\n";
   const lines = markdown.split(/\r\n|\n|\r/);
-  const matchedIndices = new Set<number>();
-  let fence: { marker: "`" | "~"; length: number } | null = null;
+  const matchedLineIndices = new Set<number>();
+  let inlineModified = false;
+  let fence: { readonly marker: "`" | "~"; readonly length: number } | null = null;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
     if (fence !== null) {
-      if (isEmailImageFenceClosing(line, fence)) fence = null;
+      if (isEmailMarkdownFenceClosing(line, fence)) fence = null;
       continue;
     }
-    const opening = isEmailImageFenceOpening(line);
+    const opening = isEmailMarkdownFenceOpening(line);
     if (opening !== null) {
       fence = opening;
       continue;
     }
     const parsed = parseEmailImageLine(line);
     if (parsed !== null && parsed.attachmentId === attachmentId) {
-      matchedIndices.add(i);
+      matchedLineIndices.add(i);
+      continue;
+    }
+    if (line.includes(EMAIL_IMAGE_SCHEME)) {
+      const stripped = replaceEmailImageTokensInLine(line, (token) =>
+        token.attachmentId === attachmentId ? "" : token.raw,
+      );
+      if (stripped !== line) {
+        inlineModified = true;
+        lines[i] = stripped.replace(/[ \t]{2,}/g, " ").trimEnd();
+      }
     }
   }
-  if (matchedIndices.size === 0) return markdown;
+  if (matchedLineIndices.size === 0 && !inlineModified) return markdown;
 
-  const dropIndices = new Set<number>(matchedIndices);
-  for (const idx of matchedIndices) {
+  const dropIndices = new Set<number>(matchedLineIndices);
+  for (const idx of matchedLineIndices) {
     const prevBlank = idx > 0 && !dropIndices.has(idx - 1) && lines[idx - 1]!.trim().length === 0;
     const nextBlank =
       idx + 1 < lines.length && !dropIndices.has(idx + 1) && lines[idx + 1]!.trim().length === 0;
@@ -537,7 +622,6 @@ export function removeEmailImageReferences(markdown: string, attachmentId: strin
       dropIndices.add(idx + 1);
     }
   }
-  // If removing tokens left leading/trailing blank lines adjacent to the first/last removal, trim only those.
   const kept = lines.filter((_, i) => !dropIndices.has(i));
   return kept.join(eol);
 }
@@ -547,24 +631,29 @@ export function renderEmailPlainText(
   markdown: string,
   resolveAlt?: (attachmentId: string) => string | null,
 ): string {
-  let fence: { marker: "`" | "~"; length: number } | null = null;
+  let fence: { readonly marker: "`" | "~"; readonly length: number } | null = null;
   return markdown
     .replace(/\r\n?/g, "\n")
     .split("\n")
     .map((line) => {
       if (fence !== null) {
-        if (isEmailImageFenceClosing(line, fence)) fence = null;
+        if (isEmailMarkdownFenceClosing(line, fence)) fence = null;
         return line;
       }
-      const opening = isEmailImageFenceOpening(line);
+      const opening = isEmailMarkdownFenceOpening(line);
       if (opening !== null) {
         fence = opening;
         return line;
       }
       const parsed = parseEmailImageLine(line);
-      if (parsed === null) return line;
-      const alt = parsed.alt.trim() || resolveAlt?.(parsed.attachmentId)?.trim() || "";
-      return alt.length > 0 ? `[Image: ${alt}]` : "[Image]";
+      if (parsed !== null) {
+        const alt = parsed.alt.trim() || resolveAlt?.(parsed.attachmentId)?.trim() || "";
+        return alt.length > 0 ? `[Image: ${alt}]` : "[Image]";
+      }
+      return replaceEmailImageTokensInLine(line, (token) => {
+        const alt = token.alt.trim() || resolveAlt?.(token.attachmentId)?.trim() || "";
+        return alt.length > 0 ? `[Image: ${alt}]` : "[Image]";
+      });
     })
     .join("\n");
 }

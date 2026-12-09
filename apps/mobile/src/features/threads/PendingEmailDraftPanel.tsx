@@ -19,18 +19,20 @@ import {
   type EmailDraftSyncTransport,
   type EmailRequestItem,
 } from "@t3tools/client-runtime/email-request";
-import { isInlineImageMimeType } from "@t3tools/shared/emailText";
+import { extractEmailImageAttachmentIds, isInlineImageMimeType } from "@t3tools/shared/emailText";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import type {
+  AssetResource,
   EmailMessageSummary,
   EnvironmentId,
   OrchestrationV2EmailAttachment,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Clipboard from "expo-clipboard";
+import { Image } from "expo-image";
 import { T, useGT, useMessages } from "gt-react-native";
 import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 import {
@@ -53,6 +55,7 @@ import {
   releasePendingAttachmentUploads,
   uploadComposerAttachment,
 } from "../../lib/attachmentUpload";
+import { assetImageSource } from "../../lib/assetImageSource";
 import { cn } from "../../lib/cn";
 import {
   pickComposerFiles,
@@ -60,8 +63,45 @@ import {
   removePersistedComposerAttachmentFile,
 } from "../../lib/composerImages";
 import { formatBytes } from "../../lib/formatBytes";
+import { useAssetUrlState } from "../../state/assets";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
+
+function resolveAttachmentPreviewId(att: OrchestrationV2EmailAttachment): string | null {
+  if (!isInlineImageMimeType(att.mimeType)) return null;
+  if (att.source.kind === "uploaded") return att.source.attachmentId;
+  return att.source.stagedAttachmentId ?? null;
+}
+
+function MobileEmailImageThumb(props: {
+  readonly environmentId: EnvironmentId;
+  readonly attachment: OrchestrationV2EmailAttachment;
+}) {
+  const previewAttachmentId = resolveAttachmentPreviewId(props.attachment);
+  const resource: AssetResource | null =
+    previewAttachmentId === null
+      ? null
+      : {
+          _tag: "attachment",
+          attachmentId: previewAttachmentId,
+          fileName: props.attachment.filename,
+        };
+  const asset = useAssetUrlState(
+    resource === null ? null : props.environmentId,
+    resource,
+    undefined,
+    "inline",
+  );
+  if (resource === null || asset._tag !== "Success") return null;
+  return (
+    <Image
+      source={assetImageSource(props.environmentId, resource, asset.url)}
+      style={{ width: 22, height: 22, borderRadius: 4 }}
+      contentFit="cover"
+      accessibilityLabel={props.attachment.filename}
+    />
+  );
+}
 
 const MAIL_SYMBOL: AppSymbolName = { ios: "envelope", android: "mail" };
 const NOOP_SUBSCRIBE = () => () => {};
@@ -129,6 +169,7 @@ export interface PendingEmailDraftPanelProps {
   readonly environmentId: EnvironmentId;
   readonly threadId?: ThreadId;
   readonly pendingEmailRequests: ReadonlyArray<EmailRequestItem>;
+  readonly pendingEmailRequestsLoaded?: boolean;
   readonly maxHeightStyle?: AnimatedStyle<ViewStyle>;
   /** True when an approval or questionnaire panel is also visible in the composer stack. */
   readonly stackedWithBlockingPanel?: boolean;
@@ -172,8 +213,10 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
       activeIds.add(item.id);
       emailDraftController.reconcile(props.environmentId, item);
     }
-    emailDraftController.pruneThread(props.environmentId, panelThreadId, activeIds);
-  }, [props.environmentId, panelThreadId, pendingEmailRequests]);
+    if (props.pendingEmailRequestsLoaded !== false) {
+      emailDraftController.pruneThread(props.environmentId, panelThreadId, activeIds);
+    }
+  }, [props.environmentId, panelThreadId, pendingEmailRequests, props.pendingEmailRequestsLoaded]);
 
   const closedDirtySubscribe =
     panelThreadId !== undefined
@@ -482,6 +525,7 @@ function PendingEmailDraftEditor(props: {
     setShowCopiesManual(true);
   }
   const [error, setError] = useState<string | null>(null);
+  const [bodyCursor, setBodyCursor] = useState<number | undefined>(undefined);
 
   // Reply picker modal state
   const [replyModalOpen, setReplyModalOpenState] = useState(false);
@@ -566,6 +610,7 @@ function PendingEmailDraftEditor(props: {
   );
   const locked = submitting || !canAnswer;
   const hasConflict = agentConflictRevision !== null;
+  const referencedInlineIds = new Set(extractEmailImageAttachmentIds(fields.body));
   const canSend =
     pendingUploads === 0 &&
     pendingReplyResolutions === 0 &&
@@ -734,6 +779,8 @@ function PendingEmailDraftEditor(props: {
     }));
     emailDraftController.beginUpload(props.environmentId, item);
     const uploadBatch = async () => {
+      let nextCursor = kind === "media" ? bodyCursor : undefined;
+      let anchorBody: string | undefined = latestSnap.fields.body;
       for (const { att, releaseSlot } of batchEntries) {
         const mimeType = att.mimeType || "application/octet-stream";
         const attachmentId = await Effect.runPromise(
@@ -764,11 +811,27 @@ function PendingEmailDraftEditor(props: {
               : {}),
             source: { kind: "uploaded", attachmentId },
           };
-          const appended = emailDraftController.appendAttachments(props.environmentId, item, [
-            uploadedAttachment,
-          ]);
+          const appended = emailDraftController.appendAttachments(
+            props.environmentId,
+            item,
+            [uploadedAttachment],
+            shouldInline
+              ? {
+                  ...(nextCursor !== undefined ? { insertInlineAtCursor: nextCursor } : {}),
+                  ...(anchorBody !== undefined ? { anchorBody } : {}),
+                }
+              : undefined,
+          );
           if (appended === null) {
             void releasePendingAttachmentUploads(props.environmentId, [attachmentId]);
+          } else if (shouldInline) {
+            const tokenNeedle = `t3-email-image://${attId})`;
+            const tokenPos = appended.fields.body.indexOf(tokenNeedle);
+            const afterToken =
+              tokenPos >= 0 ? tokenPos + tokenNeedle.length : appended.fields.body.length;
+            nextCursor = afterToken;
+            anchorBody = appended.fields.body;
+            setBodyCursor(afterToken);
           }
         }
       }
@@ -973,6 +1036,7 @@ function PendingEmailDraftEditor(props: {
           textAlignVertical="top"
           value={fields.body}
           onChangeText={update("body")}
+          onSelectionChange={(event) => setBodyCursor(event.nativeEvent.selection.start)}
           onFocus={handleFieldFocus("body")}
           onBlur={handleFieldBlur("body")}
           editable={!locked}
@@ -984,13 +1048,27 @@ function PendingEmailDraftEditor(props: {
         <View className="flex-row flex-wrap gap-2">
           {fields.attachments.map((att) => {
             const isInline = att.disposition === "inline";
+            const isInBody = isInline && referencedInlineIds.has(att.id);
+            const isDetachedInline = isInline && !isInBody;
             const canInline = isInlineImageMimeType(att.mimeType);
             return (
               <View
                 key={att.id}
-                className="flex-row items-center gap-1.5 rounded-full border border-border bg-input px-3 py-1"
+                className={cn(
+                  "flex-row items-center gap-1.5 rounded-full border px-3 py-1",
+                  isDetachedInline
+                    ? "border-border/60 bg-input/50 opacity-80"
+                    : "border-border bg-input",
+                )}
               >
-                <Text className="max-w-44 font-sans text-xs text-foreground" numberOfLines={1}>
+                <MobileEmailImageThumb environmentId={props.environmentId} attachment={att} />
+                <Text
+                  className={cn(
+                    "max-w-44 font-sans text-xs",
+                    isDetachedInline ? "text-foreground-muted line-through" : "text-foreground",
+                  )}
+                  numberOfLines={1}
+                >
                   {att.filename}
                 </Text>
                 {att.source.kind === "host_file" ? (
@@ -1004,11 +1082,68 @@ function PendingEmailDraftEditor(props: {
                 <Text className="font-sans text-2xs text-foreground-muted">
                   {formatBytes(att.sizeBytes)}
                 </Text>
-                {canInline && !locked && !hasConflict ? (
+                {isDetachedInline ? (
+                  <>
+                    <Text className="font-t3-medium text-2xs text-foreground-muted">
+                      <T>Not in body</T>
+                    </Text>
+                    {!locked && !hasConflict ? (
+                      <>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={gt("Re-insert {name} inline", {
+                            name: att.filename,
+                          })}
+                          onPress={() => {
+                            const latest = emailDraftController.getSnapshot(
+                              props.environmentId,
+                              item,
+                            ).fields;
+                            applyLocalChange(
+                              toggleEmailAttachmentInline(latest, att.id, {
+                                ...(bodyCursor !== undefined ? { cursorOffset: bodyCursor } : {}),
+                                action: "inline",
+                              }),
+                              true,
+                            );
+                          }}
+                          className="rounded-full bg-surface px-1.5 py-0.5 active:opacity-70"
+                        >
+                          <Text className="font-t3-medium text-2xs text-foreground">
+                            <T>Re-insert</T>
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={gt("Send {name} as attachment", {
+                            name: att.filename,
+                          })}
+                          onPress={() => {
+                            const latest = emailDraftController.getSnapshot(
+                              props.environmentId,
+                              item,
+                            ).fields;
+                            applyLocalChange(
+                              toggleEmailAttachmentInline(latest, att.id, {
+                                action: "attachment",
+                              }),
+                              true,
+                            );
+                          }}
+                          className="rounded-full bg-surface px-1.5 py-0.5 active:opacity-70"
+                        >
+                          <Text className="font-t3-medium text-2xs text-foreground-muted">
+                            <T>Attach</T>
+                          </Text>
+                        </Pressable>
+                      </>
+                    ) : null}
+                  </>
+                ) : canInline && !locked && !hasConflict ? (
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={
-                      isInline
+                      isInBody
                         ? gt("Send {name} as attachment", { name: att.filename })
                         : gt("Embed {name} inline", { name: att.filename })
                     }
@@ -1017,15 +1152,22 @@ function PendingEmailDraftEditor(props: {
                         props.environmentId,
                         item,
                       ).fields;
-                      applyLocalChange(toggleEmailAttachmentInline(latest, att.id), true);
+                      applyLocalChange(
+                        toggleEmailAttachmentInline(
+                          latest,
+                          att.id,
+                          bodyCursor !== undefined ? { cursorOffset: bodyCursor } : undefined,
+                        ),
+                        true,
+                      );
                     }}
                     className="rounded-full bg-surface px-1.5 py-0.5 active:opacity-70"
                   >
                     <Text className="font-t3-medium text-2xs text-foreground-muted">
-                      {isInline ? <T>Inline</T> : <T>Make inline</T>}
+                      {isInBody ? <T>Inline</T> : <T>Make inline</T>}
                     </Text>
                   </Pressable>
-                ) : isInline ? (
+                ) : isInBody ? (
                   <Text className="font-t3-medium text-2xs text-foreground-muted">
                     <T>Inline</T>
                   </Text>

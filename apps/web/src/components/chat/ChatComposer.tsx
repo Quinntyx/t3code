@@ -4029,6 +4029,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   environmentId={environmentId}
                   {...(activeThread ? { threadId: activeThread.id } : {})}
                   pendingEmailRequests={pendingEmailRequests}
+                  pendingEmailRequestsLoaded={pendingEmailRequestsLoaded}
                 />
               </ComposerBanner.Root>
             </ComposerBanner.Attachment>

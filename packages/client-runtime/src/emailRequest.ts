@@ -151,15 +151,27 @@ export function removeEmailAttachment(
   };
 }
 
-/** Toggles a raster image attachment between inline CID embedding and a regular file attachment. */
+/** Toggles or explicitly sets a raster image attachment's inline CID state and Markdown token. */
 export function toggleEmailAttachmentInline(
   fields: EmailComposerFields,
   attachmentId: string,
+  options?: {
+    readonly cursorOffset?: number;
+    readonly action?: "toggle" | "inline" | "attachment";
+  },
 ): EmailComposerFields {
   const target = fields.attachments.find((att) => att.id === attachmentId);
   if (target === undefined || !isInlineImageMimeType(target.mimeType)) return fields;
   const currentlyInline = target.disposition === "inline";
-  if (currentlyInline) {
+  const existingRefs = new Set(extractEmailImageAttachmentIds(fields.body));
+  const referencedInBody = existingRefs.has(attachmentId);
+  const mode =
+    options?.action === "inline" || options?.action === "attachment"
+      ? options.action
+      : currentlyInline && referencedInBody
+        ? "attachment"
+        : "inline";
+  if (mode === "attachment") {
     const nextAttachments = fields.attachments.map((att) => {
       if (att.id !== attachmentId) return att;
       const { disposition: _disp, contentId: _cid, ...rest } = att;
@@ -180,10 +192,10 @@ export function toggleEmailAttachmentInline(
           contentId: att.contentId ?? `${att.id}@t3code.inline`,
         },
   );
-  const existingRefs = new Set(extractEmailImageAttachmentIds(fields.body));
-  const nextBody = existingRefs.has(attachmentId)
+  const nextBody = referencedInBody
     ? fields.body
-    : insertEmailInlineImage(fields.body, attachmentId, target.filename).body;
+    : insertEmailInlineImage(fields.body, attachmentId, target.filename, options?.cursorOffset)
+        .body;
   return {
     ...fields,
     body: nextBody,
@@ -746,14 +758,33 @@ function runSerializedSync(session: DraftSession): Promise<boolean> {
           }
           break;
         }
-        // Always merge server-rewritten attachment metadata (claimed upload IDs, measured sizeBytes)
-        // even if the user kept typing while this sync was in flight.
+        // Merge server-owned attachment metadata (claimed upload IDs, measured sizeBytes, sniffed
+        // mimeType) while preserving any user disposition toggle made after this save began.
+        const sentAttachmentsById = new Map(
+          (draftToSend.attachments ?? []).map((att) => [att.id, att]),
+        );
         const serverAttachmentsById = new Map(
           (res.result.draft.attachments ?? []).map((att) => [att.id, att]),
         );
-        const mergedAttachments = session.snapshot.fields.attachments.map(
-          (att) => serverAttachmentsById.get(att.id) ?? att,
-        );
+        const mergedAttachments = session.snapshot.fields.attachments.map((current) => {
+          const serverAtt = serverAttachmentsById.get(current.id);
+          if (serverAtt === undefined) return current;
+          const sentAtt = sentAttachmentsById.get(current.id);
+          const localDispositionChanged =
+            sentAtt !== undefined && current.disposition !== sentAtt.disposition;
+          if (!localDispositionChanged) {
+            return serverAtt;
+          }
+          if (current.disposition === "inline") {
+            return {
+              ...serverAtt,
+              disposition: "inline" as const,
+              ...(current.contentId !== undefined ? { contentId: current.contentId } : {}),
+            };
+          }
+          const { disposition: _disp, contentId: _cid, ...withoutInline } = serverAtt;
+          return withoutInline;
+        });
         const attachmentsChanged = mergedAttachments.some(
           (att, index) => att !== session.snapshot.fields.attachments[index],
         );

@@ -1889,9 +1889,12 @@ it.live(
         yield* fs.makeDirectory(workspaceRoot, { recursive: true });
         yield* fs.makeDirectory(attachmentsDir, { recursive: true });
 
-        const pngBytes = new Uint8Array([
-          0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-        ]);
+        const pngBytes = new Uint8Array(
+          Buffer.from(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+            "base64",
+          ),
+        );
         const wsPngPath = path.join(workspaceRoot, "chart.png");
         const wsTxtPath = path.join(workspaceRoot, "notes.txt");
         yield* fs.writeFile(wsPngPath, pngBytes);
@@ -2173,6 +2176,74 @@ it.live(
                 stagedFiles.some((name) => name.endsWith(".png")),
                 `expected verified .png staged file, got: ${stagedFiles.join(", ")}`,
               );
+
+              // Replacing an inline image with the same ID preserves its in-body position instead of moving it to EOF.
+              const placed = yield* service.editDraft({
+                threadId,
+                requestNamespace: "test",
+                request: {
+                  turnItemId: inboxInlineDraft.turnItemId,
+                  expectedRevision: 1,
+                  body: `Top\n\n![chart](t3-email-image://${stagedItem.attachments[0]!.id})\n\nBottom`,
+                },
+              });
+              const replaced = yield* service.editDraft({
+                threadId,
+                requestNamespace: "test",
+                request: {
+                  turnItemId: inboxInlineDraft.turnItemId,
+                  expectedRevision: placed.revision,
+                  removeAttachmentIds: [stagedItem.attachments[0]!.id],
+                  addAttachments: [
+                    {
+                      id: stagedItem.attachments[0]!.id,
+                      inboxMessage: { account: "school", messageId: "msg-img" },
+                      part: 2,
+                      inline: true,
+                    },
+                  ],
+                },
+              });
+              assert.equal(
+                replaced.draft.body,
+                `Top\n\n![chart](t3-email-image://${stagedItem.attachments[0]!.id})\n\nBottom`,
+              );
+
+              // Deleting the inline token from body without removing the attachment omits it on Send.
+              const removedToken = yield* service.updateDraft({
+                threadId,
+                turnItemId: inboxInlineDraft.turnItemId,
+                baseRevision: replaced.revision,
+                draft: {
+                  account: "school",
+                  to: ["alice@example.com"],
+                  cc: [],
+                  bcc: [],
+                  subject: "Extensionless inbox image",
+                  body: "Top\n\nBottom",
+                  attachments: [
+                    {
+                      id: stagedItem.attachments[0]!.id,
+                      filename: stagedItem.attachments[0]!.filename,
+                      mimeType: "image/png",
+                      sizeBytes: pngBytes.byteLength,
+                      disposition: "inline",
+                      source: {
+                        kind: "inbox_part",
+                        account: "school",
+                        messageId: "msg-img",
+                        part: 2,
+                      },
+                    },
+                  ],
+                },
+              });
+              yield* service.answer({
+                threadId,
+                turnItemId: inboxInlineDraft.turnItemId,
+                baseRevision: removedToken.revision,
+                answer: { type: "send", draft: removedToken.draft },
+              });
             }),
           {
             workspaceRoot,
@@ -2182,6 +2253,126 @@ it.live(
               Effect.succeed({
                 contentType: "application/octet-stream",
                 bytes: pngBytes,
+              }),
+          },
+        );
+
+        // Security + UTF-8 chunking: client-forged inbox_part.stagedAttachmentId is stripped (never
+        // reads or deletes another thread's blob), and multi-byte UTF-8 straddling byte 48,000
+        // decodes cleanly as text across both chunks.
+        const otherThreadId = ThreadId.make("thread-victim-other");
+        const victimAttachmentId = createAttachmentId(otherThreadId, "txt")!;
+        const victimPath = resolveAttachmentPath({
+          attachmentsDir,
+          attachment: {
+            type: "file",
+            id: victimAttachmentId,
+            name: "secret.txt",
+            mimeType: "text/plain",
+            sizeBytes: 12,
+          },
+        })!;
+        yield* fs.writeFileString(victimPath, "OTHER_SECRET");
+
+        const multiBytePrefix = "a".repeat(47_998);
+        const emoji = "🚀"; // 4 UTF-8 bytes straddling 48,000 boundary (bytes 47,998..48,001)
+        const multiByteFull = `${multiBytePrefix}${emoji}tail-ok`;
+        const utf8Path = path.join(workspaceRoot, "utf8-boundary.txt");
+        yield* fs.writeFileString(utf8Path, multiByteFull);
+
+        yield* withService(
+          ({ service }) =>
+            Effect.gen(function* () {
+              const secDraft = yield* service.draft({
+                threadId,
+                providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                requestNamespace: "test",
+                request: {
+                  to: ["alice@example.com"],
+                  subject: "Security & UTF-8",
+                  body: "Body",
+                  attachments: [{ path: utf8Path, id: "utf8-1" }],
+                },
+              });
+              if (secDraft.status !== "pending") assert.fail("expected pending");
+
+              // Chunked UTF-8 read across 48,000-byte boundary stays text in both chunks.
+              const chunk1 = yield* service.readDraftAttachment({
+                threadId,
+                request: { turnItemId: secDraft.turnItemId, attachmentId: "utf8-1", offset: 0 },
+              });
+              assert.equal(typeof chunk1.result.text, "string");
+              assert.isUndefined(chunk1.result.base64);
+              assert.equal(chunk1.result.nextOffset, 47_998);
+              const chunk2 = yield* service.readDraftAttachment({
+                threadId,
+                request: {
+                  turnItemId: secDraft.turnItemId,
+                  attachmentId: "utf8-1",
+                  offset: chunk1.result.nextOffset!,
+                },
+              });
+              assert.equal(typeof chunk2.result.text, "string");
+              assert.isNull(chunk2.result.nextOffset);
+              assert.equal(`${chunk1.result.text}${chunk2.result.text}`, multiByteFull);
+
+              // Client supplies a forged inbox_part.stagedAttachmentId pointing at another thread's blob.
+              const forgedUpdated = yield* service.updateDraft({
+                threadId,
+                turnItemId: secDraft.turnItemId,
+                baseRevision: 1,
+                draft: {
+                  account: "school",
+                  to: ["alice@example.com"],
+                  cc: [],
+                  bcc: [],
+                  subject: "Security & UTF-8",
+                  body: "Body",
+                  attachments: [
+                    {
+                      id: "forged-inbox",
+                      filename: "safe.txt",
+                      mimeType: "text/plain",
+                      sizeBytes: 10,
+                      source: {
+                        kind: "inbox_part",
+                        account: "school",
+                        messageId: "msg-safe",
+                        part: 2,
+                        stagedAttachmentId: victimAttachmentId,
+                      },
+                    },
+                  ],
+                },
+              });
+              const normalizedForged = forgedUpdated.draft.attachments?.[0];
+              assert.equal(normalizedForged?.source.kind, "inbox_part");
+              if (normalizedForged?.source.kind === "inbox_part") {
+                assert.isUndefined(normalizedForged.source.stagedAttachmentId);
+              }
+              const readBackForged = yield* service.readDraftAttachment({
+                threadId,
+                request: { turnItemId: secDraft.turnItemId, attachmentId: "forged-inbox" },
+              });
+              assert.equal(readBackForged.result.text, "REAL_INBOX_PART");
+
+              // Discarding the card must NEVER delete the other thread's blob.
+              yield* service.answer({
+                threadId,
+                turnItemId: secDraft.turnItemId,
+                baseRevision: forgedUpdated.revision,
+                answer: { type: "discard" },
+              });
+              assert.equal(yield* fs.readFileString(victimPath), "OTHER_SECRET");
+            }),
+          {
+            workspaceRoot,
+            baseDir,
+            attachmentsDir,
+            inboxAttachmentBytes: () =>
+              Effect.succeed({
+                contentType: "text/plain",
+                bytes: new TextEncoder().encode("REAL_INBOX_PART"),
               }),
           },
         );
@@ -2330,7 +2521,7 @@ it.effect(
             })
             .pipe(Effect.flip);
           assert.equal(blocked.reason, "send_failed");
-          assert.include(blocked.detail ?? "", "interrupted before completion");
+          assert.include(blocked.detail ?? "", "uncertain");
           assert.equal(stuckState.sentCount, 0);
 
           const editedDraft = { ...drafted, subject: "Confirmed resend" };
@@ -2386,9 +2577,41 @@ it.effect(
         }).pipe(Effect.provide(makeLedgerLayer(postSmtpState)));
 
         // Fresh EmailRequests instance (empty in-memory map, simulating process restart):
+        // Before finalization, both updateDraft and editDraft must reject post-restart edits
+        // (so recovery can never overwrite newer user/agent edits), and readDraft reports "sent".
         postSmtpState.failSentCommit = false;
         yield* Effect.gen(function* () {
           const service = yield* EmailRequests.EmailRequests;
+          const postRestartUpdateErr = yield* service
+            .updateDraft({
+              threadId,
+              turnItemId: postSmtpId,
+              baseRevision: 1,
+              draft: { ...drafted, subject: "Stale post-restart edit" },
+            })
+            .pipe(Effect.flip);
+          assert.equal(postRestartUpdateErr.reason, "already_answered");
+
+          const postRestartRead = yield* service.readDraft({
+            threadId,
+            requestNamespace: "test",
+            request: { turnItemId: postSmtpId },
+          });
+          assert.equal(postRestartRead.status, "sent");
+
+          const postRestartEditErr = yield* service
+            .editDraft({
+              threadId,
+              requestNamespace: "test",
+              request: {
+                turnItemId: postSmtpId,
+                expectedRevision: 1,
+                subject: "Agent post-restart edit",
+              },
+            })
+            .pipe(Effect.flip);
+          assert.equal(postRestartEditErr.code, "invalid_request");
+
           yield* service.answer({
             threadId,
             turnItemId: postSmtpId,
@@ -2398,6 +2621,38 @@ it.effect(
           assert.equal(postSmtpState.sentCount, 1);
           assert.equal(postSmtpState.card.status, "sent");
         }).pipe(Effect.provide(makeLedgerLayer(postSmtpState)));
+
+        // 3. Corrupted ledger file fails closed on send and updateDraft (never resends blindly).
+        const corruptId = TurnItemId.make("turn-item:email-request:corrupt");
+        yield* fs.writeFileString(
+          path.join(ledgerDir, `${encodeURIComponent(corruptId)}.json`),
+          "{not-valid-json",
+        );
+        const corruptState = {
+          card: {
+            id: corruptId,
+            draft: drafted,
+            rev: 1,
+            seenRev: 1,
+            status: "pending" as OrchestrationV2EmailRequestStatus,
+          },
+          failSentCommit: false,
+          sentCount: 0,
+        };
+        yield* Effect.gen(function* () {
+          const service = yield* EmailRequests.EmailRequests;
+          const corruptSendErr = yield* service
+            .answer({
+              threadId,
+              turnItemId: corruptId,
+              baseRevision: 1,
+              answer: { type: "send", draft: drafted },
+            })
+            .pipe(Effect.flip);
+          assert.equal(corruptSendErr.reason, "send_failed");
+          assert.include(corruptSendErr.detail ?? "", "corrupted");
+          assert.equal(corruptState.sentCount, 0);
+        }).pipe(Effect.provide(makeLedgerLayer(corruptState)));
       }).pipe(Effect.provide(NodeServices.layer)),
     ),
 );

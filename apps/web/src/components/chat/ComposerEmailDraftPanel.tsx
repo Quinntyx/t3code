@@ -33,6 +33,7 @@ export const ComposerEmailDraftPanel = memo(function ComposerEmailDraftPanel(pro
   readonly environmentId: EnvironmentId;
   readonly threadId?: ThreadId;
   readonly pendingEmailRequests: ReadonlyArray<EmailRequestItem>;
+  readonly pendingEmailRequestsLoaded?: boolean;
 }) {
   const gt = useGT();
   const { pendingEmailRequests } = props;
@@ -53,8 +54,10 @@ export const ComposerEmailDraftPanel = memo(function ComposerEmailDraftPanel(pro
       activeIds.add(item.id);
       emailDraftController.reconcile(props.environmentId, item);
     }
-    emailDraftController.pruneThread(props.environmentId, panelThreadId, activeIds);
-  }, [props.environmentId, panelThreadId, pendingEmailRequests]);
+    if (props.pendingEmailRequestsLoaded !== false) {
+      emailDraftController.pruneThread(props.environmentId, panelThreadId, activeIds);
+    }
+  }, [props.environmentId, panelThreadId, pendingEmailRequests, props.pendingEmailRequestsLoaded]);
 
   const closedDirtySubscribe =
     panelThreadId !== undefined

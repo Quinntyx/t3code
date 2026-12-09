@@ -1,7 +1,9 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Confined handle-bound reads require O_NOFOLLOW file descriptors and bounded range I/O.
+// @effect-diagnostics nodeBuiltinImport:off -- Confined handle-bound reads require O_NOFOLLOW file descriptors, kernel fd verification, and bounded range I/O.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import {
   EmailRequestError,
   OrchestratorMcpFailure,
@@ -35,8 +37,45 @@ import type * as MailInbox from "./MailInbox.ts";
 import {
   detectRasterImageMime,
   MAX_MCP_EMAIL_IMAGE_BYTES,
+  validateRasterImage,
   type SupportedMcpImageMimeType,
 } from "./remoteEmailImages.ts";
+
+/** Generates a deterministic, collision-free, ASCII-safe Content-ID for an inline attachment ID. */
+function formatInlineCid(id: string): string {
+  const digest = NodeCrypto.createHash("sha256").update(id).digest("hex").slice(0, 24);
+  return `img-${digest}@t3code.inline`;
+}
+
+/**
+ * Trims an incomplete trailing multi-byte UTF-8 sequence when reading a non-final byte slice
+ * so chunked text reads never split characters across boundaries and degrade to base64.
+ */
+export function trimIncompleteTrailingUtf8(bytes: Uint8Array): number {
+  const len = bytes.byteLength;
+  if (len === 0) return 0;
+  let leadIndex = len - 1;
+  let continuations = 0;
+  while (leadIndex > 0 && continuations < 3 && (bytes[leadIndex]! & 0xc0) === 0x80) {
+    leadIndex -= 1;
+    continuations += 1;
+  }
+  const lead = bytes[leadIndex]!;
+  let expectedLen = 0;
+  if (lead <= 0x7f) {
+    return len;
+  }
+  if (lead >= 0xc2 && lead <= 0xdf) {
+    expectedLen = 2;
+  } else if (lead >= 0xe0 && lead <= 0xef) {
+    expectedLen = 3;
+  } else if (lead >= 0xf0 && lead <= 0xf4) {
+    expectedLen = 4;
+  } else {
+    return len;
+  }
+  return leadIndex + expectedLen > len ? leadIndex : len;
+}
 
 function rasterExtensionForMime(mimeType: string): string | null {
   switch (mimeType.split(";")[0]?.trim().toLowerCase()) {
@@ -55,30 +94,134 @@ function rasterExtensionForMime(mimeType: string): string | null {
 
 const CONFINED_OPEN_FLAGS =
   NodeFS.constants.O_RDONLY |
-  (typeof NodeFS.constants.O_NOFOLLOW === "number" ? NodeFS.constants.O_NOFOLLOW : 0);
+  (typeof NodeFS.constants.O_NOFOLLOW === "number" ? NodeFS.constants.O_NOFOLLOW : 0) |
+  (typeof NodeFS.constants.O_NONBLOCK === "number" ? NodeFS.constants.O_NONBLOCK : 0);
+
+function isNodePathInside(candidate: string, root: string): boolean {
+  const rel = NodePath.relative(root, candidate);
+  return (
+    rel !== "" && rel !== ".." && !rel.startsWith(`..${NodePath.sep}`) && !NodePath.isAbsolute(rel)
+  );
+}
 
 /**
- * Opens a validated path with `O_NOFOLLOW`, checks `fstat().isFile()` and size bounds on the
- * open handle, and reads the full bounded file contents from that exact descriptor.
+ * Opens `targetPath` confined within `allowedRoot`, verifying every ancestor component is a real
+ * directory (no symlink traversal), opening with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, checking
+ * `fstat().isFile()` and `(dev, ino)` identity, and on Linux confirming `/proc/self/fd/<fd>` still
+ * resolves inside the canonical `allowedRoot`.
  */
-async function readConfinedFileBytes(filePath: string, maxBytes: number): Promise<Uint8Array> {
-  const handle = await NodeFSP.open(filePath, CONFINED_OPEN_FLAGS);
+async function openConfinedFileHandle(
+  allowedRoot: string,
+  targetPath: string,
+  isLinux: boolean,
+): Promise<NodeFSP.FileHandle> {
+  const canonicalRoot = await NodeFSP.realpath(allowedRoot);
+  const resolvedTarget = NodePath.resolve(targetPath);
+  if (!isNodePathInside(resolvedTarget, canonicalRoot)) {
+    throw new Error("Target path escapes the allowed directory.");
+  }
+  const relParts = NodePath.relative(canonicalRoot, resolvedTarget).split(NodePath.sep);
+  let cursor = canonicalRoot;
+  for (let idx = 0; idx < relParts.length - 1; idx += 1) {
+    cursor = NodePath.join(cursor, relParts[idx]!);
+    const dirStat = await NodeFSP.lstat(cursor);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error("Refusing to traverse symbolic link or non-directory ancestor.");
+    }
+  }
+  const preStat = await NodeFSP.lstat(resolvedTarget);
+  if (preStat.isSymbolicLink() || !preStat.isFile()) {
+    throw new Error("Target is not a regular file.");
+  }
+  const handle = await NodeFSP.open(resolvedTarget, CONFINED_OPEN_FLAGS);
   try {
     const stat = await handle.stat();
     if (!stat.isFile()) {
       throw new Error("Target is not a regular file.");
     }
+    if (stat.dev !== preStat.dev || stat.ino !== preStat.ino) {
+      throw new Error("Target file changed during confined open.");
+    }
+    if (isLinux) {
+      const openedPath = await NodeFSP.readlink(`/proc/self/fd/${handle.fd}`);
+      if (openedPath.endsWith(" (deleted)") || !isNodePathInside(openedPath, canonicalRoot)) {
+        throw new Error("Opened file descriptor resolved outside the allowed directory.");
+      }
+    } else {
+      const postReal = await NodeFSP.realpath(resolvedTarget);
+      const postStat = await NodeFSP.lstat(postReal);
+      if (
+        !isNodePathInside(postReal, canonicalRoot) ||
+        postStat.dev !== stat.dev ||
+        postStat.ino !== stat.ino
+      ) {
+        throw new Error("Opened file descriptor failed post-open confinement verification.");
+      }
+    }
+    return handle;
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+async function readFromHandle(
+  handle: NodeFSP.FileHandle,
+  start: number,
+  length: number,
+): Promise<Uint8Array> {
+  if (length <= 0) return new Uint8Array(0);
+  const buf = Buffer.allocUnsafe(length);
+  let readTotal = 0;
+  while (readTotal < length) {
+    const { bytesRead } = await handle.read(buf, readTotal, length - readTotal, start + readTotal);
+    if (bytesRead <= 0) break;
+    readTotal += bytesRead;
+  }
+  return new Uint8Array(buf.buffer, buf.byteOffset, readTotal);
+}
+
+/**
+ * Reads up to 12 magic bytes from a confined file handle to sniff supported raster image types
+ * without loading large files into memory or following symlinks.
+ */
+async function sniffConfinedRasterMime(
+  allowedRoot: string,
+  filePath: string,
+  maxBytes: number,
+  isLinux: boolean,
+): Promise<SupportedMcpImageMimeType | null> {
+  const handle = await openConfinedFileHandle(allowedRoot, filePath, isLinux);
+  try {
+    const stat = await handle.stat();
     if (stat.size < 1 || stat.size > maxBytes) {
       throw new Error(`File size (${stat.size} bytes) is out of bounds.`);
     }
-    const buf = Buffer.allocUnsafe(stat.size);
-    let offset = 0;
-    while (offset < stat.size) {
-      const { bytesRead } = await handle.read(buf, offset, stat.size - offset, offset);
-      if (bytesRead <= 0) break;
-      offset += bytesRead;
+    if (stat.size < 12) return null;
+    const head = await readFromHandle(handle, 0, 12);
+    return detectRasterImageMime(head);
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Opens a validated path confined inside `allowedRoot`, checks size bounds on the open handle,
+ * and reads the full bounded file contents from that exact descriptor.
+ */
+async function readConfinedFileBytes(
+  allowedRoot: string,
+  filePath: string,
+  maxBytes: number,
+  isLinux: boolean,
+): Promise<Uint8Array> {
+  const handle = await openConfinedFileHandle(allowedRoot, filePath, isLinux);
+  try {
+    const stat = await handle.stat();
+    if (stat.size < 1 || stat.size > maxBytes) {
+      throw new Error(`File size (${stat.size} bytes) is out of bounds.`);
     }
-    return new Uint8Array(buf.buffer, buf.byteOffset, offset);
+    return await readFromHandle(handle, 0, stat.size);
   } finally {
     await handle.close();
   }
@@ -91,24 +234,23 @@ interface ConfinedRangeReadResult {
 }
 
 /**
- * Opens a validated file handle once, checks `offset` against `fstat().size`, and reads only the
- * requested byte range (or the full ≤4 MiB image at offset 0 when `includeImage` is enabled and
- * the leading magic bytes identify a supported raster image).
+ * Opens a confined file handle once, checks `offset` against `fstat().size`, and reads only the
+ * requested byte range (or the full structurally valid ≤4 MiB raster image at offset 0 when
+ * `includeImage` is enabled).
  */
 async function readConfinedFileRange(
+  allowedRoot: string,
   filePath: string,
   options: {
     readonly offset: number;
     readonly maxBytes: number;
     readonly includeImage: boolean;
   },
+  isLinux: boolean,
 ): Promise<ConfinedRangeReadResult | { readonly outOfBounds: true; readonly totalBytes: number }> {
-  const handle = await NodeFSP.open(filePath, CONFINED_OPEN_FLAGS);
+  const handle = await openConfinedFileHandle(allowedRoot, filePath, isLinux);
   try {
     const stat = await handle.stat();
-    if (!stat.isFile()) {
-      throw new Error("Target is not a regular file.");
-    }
     const totalBytes = stat.size;
     if (options.offset < 0 || options.offset > totalBytes) {
       return { outOfBounds: true, totalBytes };
@@ -116,44 +258,34 @@ async function readConfinedFileRange(
     if (totalBytes === 0 || options.offset === totalBytes) {
       return { totalBytes, slice: new Uint8Array(0), fullImageMime: null };
     }
-    const readExact = async (start: number, length: number): Promise<Uint8Array> => {
-      const buf = Buffer.allocUnsafe(length);
-      let readTotal = 0;
-      while (readTotal < length) {
-        const { bytesRead } = await handle.read(
-          buf,
-          readTotal,
-          length - readTotal,
-          start + readTotal,
-        );
-        if (bytesRead <= 0) break;
-        readTotal += bytesRead;
-      }
-      return new Uint8Array(buf.buffer, buf.byteOffset, readTotal);
-    };
 
     if (
       options.includeImage &&
       options.offset === 0 &&
-      totalBytes >= 12 &&
+      totalBytes >= 14 &&
       totalBytes <= MAX_MCP_EMAIL_IMAGE_BYTES
     ) {
-      const head = await readExact(0, 12);
-      const detected = detectRasterImageMime(head);
-      if (detected !== null) {
-        if (totalBytes === 12) {
-          return { totalBytes, slice: head, fullImageMime: detected };
-        }
-        const rest = await readExact(12, totalBytes - 12);
+      const head = await readFromHandle(handle, 0, 12);
+      if (detectRasterImageMime(head) !== null) {
+        const rest = await readFromHandle(handle, 12, totalBytes - 12);
         const full = new Uint8Array(head.byteLength + rest.byteLength);
         full.set(head, 0);
         full.set(rest, head.byteLength);
-        return { totalBytes, slice: full, fullImageMime: detected };
+        const validated = validateRasterImage(full);
+        if (validated !== null) {
+          return { totalBytes, slice: full, fullImageMime: validated };
+        }
+        // Truncated/malformed raster file: fall back to a bounded chunk instead of a broken vision block.
+        return {
+          totalBytes,
+          slice: full.subarray(0, Math.min(full.byteLength, options.maxBytes)),
+          fullImageMime: null,
+        };
       }
     }
 
     const toRead = Math.min(totalBytes - options.offset, options.maxBytes);
-    const slice = await readExact(options.offset, toRead);
+    const slice = await readFromHandle(handle, options.offset, toRead);
     return { totalBytes, slice, fullImageMime: null };
   } finally {
     await handle.close();
@@ -266,6 +398,7 @@ export interface EmailAttachmentOpsDeps {
   readonly fileSystem: Option.Option<FileSystem.FileSystem>;
   readonly pathService: Option.Option<Path.Path>;
   readonly serverSettings: Option.Option<ServerSettings.ServerSettingsService["Service"]>;
+  readonly isLinux: boolean;
 }
 
 /**
@@ -273,7 +406,7 @@ export interface EmailAttachmentOpsDeps {
  * send-time attachment resolution, and terminal blob reclamation for email drafts.
  */
 export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
-  const { random, inbox, serverConfig, fileSystem, pathService, serverSettings } = deps;
+  const { random, inbox, serverConfig, fileSystem, pathService, serverSettings, isLinux } = deps;
 
   const isBlockedCredentialPath = Effect.fn("EmailAttachments.isBlockedCredentialPath")(function* (
     realPath: string,
@@ -374,9 +507,14 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
           onInvalid(`Attachment "${inputPath}" exceeds the 25 MiB email attachment limit.`),
         );
       }
-      return { realPath, statBytes };
+      return { workspaceRealRoot, realPath, statBytes };
     },
   );
+
+  const isAttachmentOwnedByThread = (threadId: ThreadId, attachmentId: string): boolean => {
+    const segment = parseThreadSegmentFromAttachmentId(attachmentId);
+    return segment !== null && segment === toSafeThreadAttachmentSegment(threadId);
+  };
 
   const cleanupStagedFiles = (paths: ReadonlyArray<string>) =>
     Option.isNone(fileSystem) || paths.length === 0
@@ -386,6 +524,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
         ).pipe(Effect.asVoid);
 
   const reclaimRemovedDraftAttachments = Effect.fnUntraced(function* (
+    threadId: ThreadId,
     previousAttachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
     retainedAttachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
   ) {
@@ -399,13 +538,20 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
     const retainedOwnedIds = new Set<string>();
     for (const att of retainedAttachments) {
       const id = ownedDraftAttachmentId(att);
-      if (id !== null) retainedOwnedIds.add(id);
+      if (id !== null && isAttachmentOwnedByThread(threadId, id)) retainedOwnedIds.add(id);
     }
     const seenReclaimIds = new Set<string>();
     const pathsToRemove: Array<string> = [];
     for (const att of previousAttachments) {
       const id = ownedDraftAttachmentId(att);
-      if (id === null || retainedOwnedIds.has(id) || seenReclaimIds.has(id)) continue;
+      if (
+        id === null ||
+        !isAttachmentOwnedByThread(threadId, id) ||
+        retainedOwnedIds.has(id) ||
+        seenReclaimIds.has(id)
+      ) {
+        continue;
+      }
       seenReclaimIds.add(id);
       const filePath = resolveAttachmentPathById({
         attachmentsDir: serverConfig.value.attachmentsDir,
@@ -480,7 +626,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
         }
         const fs = fileSystem.value;
         const pathMod = pathService.value;
-        const { realPath } = yield* validateHostFileInWorkspace(
+        const { workspaceRealRoot, realPath } = yield* validateHostFileInWorkspace(
           input.path,
           workspaceCwd,
           fs,
@@ -489,7 +635,8 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
           (detail) => mcpFailure("invalid_request", detail),
         );
         const bytes = yield* Effect.tryPromise({
-          try: () => readConfinedFileBytes(realPath, MAX_EMAIL_ATTACHMENT_BYTES),
+          try: () =>
+            readConfinedFileBytes(workspaceRealRoot, realPath, MAX_EMAIL_ATTACHMENT_BYTES, isLinux),
           catch: () => mcpFailure("invalid_request", `Could not read attachment "${input.path}".`),
         });
         if (bytes.byteLength < 1 || bytes.byteLength > MAX_EMAIL_ATTACHMENT_BYTES) {
@@ -503,7 +650,9 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
         }
         runningBytes += bytes.byteLength;
         const filename = input.filename ?? pathMod.basename(realPath);
-        const detectedImageMime = detectRasterImageMime(bytes);
+        const detectedImageMime = inline
+          ? validateRasterImage(bytes)
+          : detectRasterImageMime(bytes);
         if (inline && detectedImageMime === null) {
           return yield* mcpFailure(
             "invalid_request",
@@ -548,7 +697,9 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
         }
         runningBytes += extracted.bytes.byteLength;
         const filename = input.filename ?? extracted.filename ?? `attachment-${input.part}`;
-        const detectedImageMime = detectRasterImageMime(extracted.bytes);
+        const detectedImageMime = inline
+          ? validateRasterImage(extracted.bytes)
+          : detectRasterImageMime(extracted.bytes);
         if (inline && detectedImageMime === null) {
           return yield* mcpFailure(
             "invalid_request",
@@ -618,7 +769,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
       for (const item of prepared) {
         const stagedAttachmentId = yield* stageBytes(item.filename, item.mimeType, item.bytes);
         const inlineMeta = item.inline
-          ? { disposition: "inline" as const, contentId: `${item.id}@t3code.inline` }
+          ? { disposition: "inline" as const, contentId: formatInlineCid(item.id) }
           : {};
         if (item.kind === "inbox_part") {
           attachments.push({
@@ -661,6 +812,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
       threadId: ThreadId,
       existing: ReadonlyArray<OrchestrationV2EmailAttachment>,
       incoming: ReadonlyArray<OrchestrationV2EmailAttachment>,
+      workspaceCwd: string | null = null,
     ) {
       if (incoming.length > MAX_EMAIL_ATTACHMENTS) {
         return yield* new EmailRequestError({
@@ -700,6 +852,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
       const threadSegment = toSafeThreadAttachmentSegment(threadId);
       const normalized: Array<OrchestrationV2EmailAttachment> = [];
       const seenAttachmentIds = new Set<string>();
+      const seenContentIds = new Set<string>();
       const pushUnique = (resolved: OrchestrationV2EmailAttachment) => {
         if (seenAttachmentIds.has(resolved.id)) {
           return new EmailRequestError({
@@ -707,7 +860,14 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
             detail: `Duplicate attachment ID "${resolved.id}".`,
           });
         }
+        if (resolved.contentId !== undefined && seenContentIds.has(resolved.contentId)) {
+          return new EmailRequestError({
+            reason: "invalid_attachment",
+            detail: `Duplicate inline content ID "${resolved.contentId}".`,
+          });
+        }
         seenAttachmentIds.add(resolved.id);
+        if (resolved.contentId !== undefined) seenContentIds.add(resolved.contentId);
         normalized.push(resolved);
         return null;
       };
@@ -716,33 +876,37 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
         readonly currentPath: string;
         readonly finalPath: string;
       }> = [];
-      const formatInlineCid = (id: string) => {
-        const safe = id.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64);
-        return `${safe.length > 0 ? safe : "inline"}@t3code.inline`;
-      };
-      const sniffInlineRasterMime = (filePath: string, filename: string) =>
-        Option.isNone(fileSystem)
-          ? Effect.succeed(null)
-          : fileSystem.value.readFile(filePath).pipe(
-              Effect.map((bytes) => detectRasterImageMime(bytes)),
-              Effect.mapError(
-                (cause) =>
-                  new EmailRequestError({
-                    reason: "invalid_attachment",
-                    detail: `Uploaded attachment "${filename}" could not be read.`,
-                    cause,
-                  }),
-              ),
-            );
+      const sniffInlineRasterMime = (
+        target: { readonly allowedRoot: string; readonly filePath: string },
+        filename: string,
+      ) =>
+        Effect.tryPromise({
+          try: () =>
+            sniffConfinedRasterMime(
+              target.allowedRoot,
+              target.filePath,
+              MAX_EMAIL_ATTACHMENT_BYTES,
+              isLinux,
+            ),
+          catch: (cause) =>
+            new EmailRequestError({
+              reason: "invalid_attachment",
+              detail: `Uploaded attachment "${filename}" could not be read.`,
+              cause,
+            }),
+        });
       const withClientDisposition = Effect.fn("emailAttachments.withClientDisposition")(function* (
         base: OrchestrationV2EmailAttachment,
         requested: OrchestrationV2EmailAttachment,
-        verify?: { readonly path?: string; readonly bytes?: Uint8Array },
+        verify?: {
+          readonly confined?: { readonly allowedRoot: string; readonly filePath: string };
+          readonly bytes?: Uint8Array;
+        },
       ) {
         if (requested.disposition === "inline") {
           let effectiveMime = base.mimeType;
           if (verify?.bytes !== undefined) {
-            const detected = detectRasterImageMime(verify.bytes);
+            const detected = validateRasterImage(verify.bytes);
             if (detected === null) {
               return yield* new EmailRequestError({
                 reason: "invalid_attachment",
@@ -750,8 +914,8 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
               });
             }
             effectiveMime = detected;
-          } else if (verify?.path !== undefined && base.disposition !== "inline") {
-            const detected = yield* sniffInlineRasterMime(verify.path, base.filename);
+          } else if (verify?.confined !== undefined && base.disposition !== "inline") {
+            const detected = yield* sniffInlineRasterMime(verify.confined, base.filename);
             if (detected === null) {
               return yield* new EmailRequestError({
                 reason: "invalid_attachment",
@@ -794,22 +958,52 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
               detail: `Unrecognized host attachment "${att.filename}".`,
             });
           }
-          const verifyHostPath =
-            trusted.source.kind === "host_file"
-              ? ((trusted.source.stagedAttachmentId !== undefined && Option.isSome(serverConfig)
-                  ? resolveAttachmentPathById({
-                      attachmentsDir: serverConfig.value.attachmentsDir,
-                      attachmentId: trusted.source.stagedAttachmentId,
-                    })
-                  : null) ?? trusted.source.path)
-              : undefined;
-          const dupErr = pushUnique(
-            yield* withClientDisposition(
-              trusted,
-              att,
-              verifyHostPath !== undefined ? { path: verifyHostPath } : undefined,
-            ),
-          );
+          let verifyHost:
+            | { readonly confined?: { readonly allowedRoot: string; readonly filePath: string } }
+            | undefined;
+          if (att.disposition === "inline" && trusted.disposition !== "inline") {
+            if (
+              trusted.source.kind === "host_file" &&
+              trusted.source.stagedAttachmentId !== undefined &&
+              isAttachmentOwnedByThread(threadId, trusted.source.stagedAttachmentId) &&
+              Option.isSome(serverConfig)
+            ) {
+              const stagedPath = resolveAttachmentPathById({
+                attachmentsDir: serverConfig.value.attachmentsDir,
+                attachmentId: trusted.source.stagedAttachmentId,
+              });
+              if (stagedPath !== null) {
+                verifyHost = {
+                  confined: {
+                    allowedRoot: serverConfig.value.attachmentsDir,
+                    filePath: stagedPath,
+                  },
+                };
+              }
+            }
+            if (
+              verifyHost === undefined &&
+              trusted.source.kind === "host_file" &&
+              Option.isSome(fileSystem) &&
+              Option.isSome(pathService)
+            ) {
+              const validated = yield* validateHostFileInWorkspace(
+                trusted.source.path,
+                workspaceCwd,
+                fileSystem.value,
+                pathService.value,
+                (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
+                (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
+              );
+              verifyHost = {
+                confined: {
+                  allowedRoot: validated.workspaceRealRoot,
+                  filePath: validated.realPath,
+                },
+              };
+            }
+          }
+          const dupErr = pushUnique(yield* withClientDisposition(trusted, att, verifyHost));
           if (dupErr !== null) return yield* dupErr;
           continue;
         }
@@ -826,14 +1020,27 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
             const stagedPath =
               trusted.source.kind === "inbox_part" &&
               trusted.source.stagedAttachmentId !== undefined &&
+              isAttachmentOwnedByThread(threadId, trusted.source.stagedAttachmentId) &&
               Option.isSome(serverConfig)
                 ? resolveAttachmentPathById({
                     attachmentsDir: serverConfig.value.attachmentsDir,
                     attachmentId: trusted.source.stagedAttachmentId,
                   })
                 : null;
-            let verifyInbox: { readonly path?: string; readonly bytes?: Uint8Array } | undefined =
-              stagedPath !== null ? { path: stagedPath } : undefined;
+            let verifyInbox:
+              | {
+                  readonly confined?: { readonly allowedRoot: string; readonly filePath: string };
+                  readonly bytes?: Uint8Array;
+                }
+              | undefined =
+              stagedPath !== null && Option.isSome(serverConfig)
+                ? {
+                    confined: {
+                      allowedRoot: serverConfig.value.attachmentsDir,
+                      filePath: stagedPath,
+                    },
+                  }
+                : undefined;
             if (
               verifyInbox === undefined &&
               att.disposition === "inline" &&
@@ -886,16 +1093,22 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
                   }),
               ),
             );
+          // Construct an explicit allowlisted source object (never spreading untrusted client
+          // payload fields such as `stagedAttachmentId`).
+          const cleanInboxBase: OrchestrationV2EmailAttachment = {
+            id: att.id,
+            filename: att.filename || extracted.filename || `attachment-${att.source.part}`,
+            mimeType: extracted.contentType || att.mimeType,
+            sizeBytes: extracted.bytes.byteLength,
+            source: {
+              kind: "inbox_part",
+              account: att.source.account,
+              messageId: att.source.messageId,
+              part: att.source.part,
+            },
+          };
           const dupErr = pushUnique(
-            yield* withClientDisposition(
-              {
-                ...att,
-                mimeType: extracted.contentType || att.mimeType,
-                sizeBytes: extracted.bytes.byteLength,
-              },
-              att,
-              { bytes: extracted.bytes },
-            ),
+            yield* withClientDisposition(cleanInboxBase, att, { bytes: extracted.bytes }),
           );
           if (dupErr !== null) return yield* dupErr;
           continue;
@@ -942,7 +1155,12 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
                 sizeBytes: Number(stat.size),
               },
               att,
-              { path: existingPath },
+              {
+                confined: {
+                  allowedRoot: serverConfig.value.attachmentsDir,
+                  filePath: existingPath,
+                },
+              },
             ),
           );
           if (dupErr !== null) return yield* dupErr;
@@ -986,14 +1204,20 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
               detail: `Uploaded attachment "${att.filename}" exceeds 25 MiB.`,
             });
           }
-          const { disposition: _reqDisp, contentId: _reqCid, ...attMeta } = att;
           const claimedBase: OrchestrationV2EmailAttachment = {
-            ...attMeta,
+            id: att.id,
+            filename: att.filename,
+            mimeType: att.mimeType,
             sizeBytes: measuredBytes,
             source: { kind: "uploaded", attachmentId: plan.finalId },
           };
           const dupErr = pushUnique(
-            yield* withClientDisposition(claimedBase, att, { path: plan.currentPath }),
+            yield* withClientDisposition(claimedBase, att, {
+              confined: {
+                allowedRoot: serverConfig.value.attachmentsDir,
+                filePath: plan.currentPath,
+              },
+            }),
           );
           if (dupErr !== null) return yield* dupErr;
           pendingClaims.push({
@@ -1041,13 +1265,26 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
     },
   );
 
-  const resolveAttachmentDiskPath = Effect.fn("EmailAttachments.resolveAttachmentDiskPath")(
-    function* (att: OrchestrationV2EmailAttachment, workspaceCwd: string | null) {
+  const resolveAttachmentDiskTarget = Effect.fn("EmailAttachments.resolveAttachmentDiskTarget")(
+    function* (
+      threadId: ThreadId,
+      att: OrchestrationV2EmailAttachment,
+      workspaceCwd: string | null,
+    ): Effect.fn.Return<
+      { readonly allowedRoot: string; readonly filePath: string } | null,
+      EmailRequestError
+    > {
       if (att.source.kind === "uploaded") {
         if (Option.isNone(serverConfig) || Option.isNone(fileSystem)) {
           return yield* new EmailRequestError({
             reason: "invalid_attachment",
             detail: "Attachment storage is unavailable.",
+          });
+        }
+        if (!isAttachmentOwnedByThread(threadId, att.source.attachmentId)) {
+          return yield* new EmailRequestError({
+            reason: "invalid_attachment",
+            detail: `Attachment "${att.filename}" does not belong to this thread.`,
           });
         }
         const filePath = resolveAttachmentPathById({
@@ -1060,7 +1297,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
             detail: `Attachment "${att.filename}" could not be found.`,
           });
         }
-        return filePath;
+        return { allowedRoot: serverConfig.value.attachmentsDir, filePath };
       }
       if (att.source.kind === "host_file") {
         if (Option.isNone(fileSystem)) {
@@ -1070,6 +1307,12 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
           });
         }
         if (att.source.stagedAttachmentId !== undefined && Option.isSome(serverConfig)) {
+          if (!isAttachmentOwnedByThread(threadId, att.source.stagedAttachmentId)) {
+            return yield* new EmailRequestError({
+              reason: "invalid_attachment",
+              detail: `Staged attachment "${att.filename}" does not belong to this thread.`,
+            });
+          }
           const stagedPath = resolveAttachmentPathById({
             attachmentsDir: serverConfig.value.attachmentsDir,
             attachmentId: att.source.stagedAttachmentId,
@@ -1080,7 +1323,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
               detail: `Staged attachment "${att.filename}" could not be found.`,
             });
           }
-          return stagedPath;
+          return { allowedRoot: serverConfig.value.attachmentsDir, filePath: stagedPath };
         }
         if (Option.isNone(pathService)) {
           return yield* new EmailRequestError({
@@ -1096,13 +1339,19 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
           (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
           (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
         );
-        return validated.realPath;
+        return { allowedRoot: validated.workspaceRealRoot, filePath: validated.realPath };
       }
       if (
         att.source.stagedAttachmentId !== undefined &&
         Option.isSome(serverConfig) &&
         Option.isSome(fileSystem)
       ) {
+        if (!isAttachmentOwnedByThread(threadId, att.source.stagedAttachmentId)) {
+          return yield* new EmailRequestError({
+            reason: "invalid_attachment",
+            detail: `Staged attachment "${att.filename}" does not belong to this thread.`,
+          });
+        }
         const stagedPath = resolveAttachmentPathById({
           attachmentsDir: serverConfig.value.attachmentsDir,
           attachmentId: att.source.stagedAttachmentId,
@@ -1111,7 +1360,9 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
           const exists = yield* fileSystem.value
             .exists(stagedPath)
             .pipe(Effect.orElseSucceed(() => false));
-          if (exists) return stagedPath;
+          if (exists) {
+            return { allowedRoot: serverConfig.value.attachmentsDir, filePath: stagedPath };
+          }
         }
       }
       return null;
@@ -1119,13 +1370,20 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
   );
 
   const readAttachmentBytes = Effect.fn("EmailAttachments.readAttachmentBytes")(function* (
+    threadId: ThreadId,
     att: OrchestrationV2EmailAttachment,
     workspaceCwd: string | null,
   ) {
-    const diskPath = yield* resolveAttachmentDiskPath(att, workspaceCwd);
-    if (diskPath !== null) {
+    const diskTarget = yield* resolveAttachmentDiskTarget(threadId, att, workspaceCwd);
+    if (diskTarget !== null) {
       const content = yield* Effect.tryPromise({
-        try: () => readConfinedFileBytes(diskPath, MAX_EMAIL_ATTACHMENT_BYTES),
+        try: () =>
+          readConfinedFileBytes(
+            diskTarget.allowedRoot,
+            diskTarget.filePath,
+            MAX_EMAIL_ATTACHMENT_BYTES,
+            isLinux,
+          ),
         catch: (cause) =>
           new EmailRequestError({
             reason: "invalid_attachment",
@@ -1165,6 +1423,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
   });
 
   const readAttachmentRange = Effect.fn("EmailAttachments.readAttachmentRange")(function* (
+    threadId: ThreadId,
     att: OrchestrationV2EmailAttachment,
     workspaceCwd: string | null,
     options: {
@@ -1173,10 +1432,11 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
       readonly includeImage: boolean;
     },
   ) {
-    const diskPath = yield* resolveAttachmentDiskPath(att, workspaceCwd);
-    if (diskPath !== null) {
+    const diskTarget = yield* resolveAttachmentDiskTarget(threadId, att, workspaceCwd);
+    if (diskTarget !== null) {
       const range = yield* Effect.tryPromise({
-        try: () => readConfinedFileRange(diskPath, options),
+        try: () =>
+          readConfinedFileRange(diskTarget.allowedRoot, diskTarget.filePath, options, isLinux),
         catch: (cause) =>
           new EmailRequestError({
             reason: "invalid_attachment",
@@ -1199,14 +1459,14 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
         fullImageMime: range.fullImageMime,
       };
     }
-    const { contentType, content } = yield* readAttachmentBytes(att, workspaceCwd);
+    const { contentType, content } = yield* readAttachmentBytes(threadId, att, workspaceCwd);
     const totalBytes = content.byteLength;
     if (options.offset < 0 || options.offset > totalBytes) {
       return { outOfBounds: true as const, totalBytes, contentType };
     }
     const detected =
       options.includeImage && options.offset === 0 && totalBytes <= MAX_MCP_EMAIL_IMAGE_BYTES
-        ? detectRasterImageMime(content)
+        ? validateRasterImage(content)
         : null;
     if (detected !== null) {
       return {
@@ -1231,6 +1491,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
 
   const resolveAttachmentsForSend = Effect.fn("EmailAttachments.resolveAttachmentsForSend")(
     function* (
+      threadId: ThreadId,
       attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
       workspaceCwd: string | null,
     ) {
@@ -1244,7 +1505,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
       const resolved: Array<Mailer.ResolvedEmailAttachment> = [];
       let totalBytes = 0;
       for (const att of attachments) {
-        const { contentType, content } = yield* readAttachmentBytes(att, workspaceCwd);
+        const { contentType, content } = yield* readAttachmentBytes(threadId, att, workspaceCwd);
         if (content.byteLength < 1) {
           return yield* new EmailRequestError({
             reason: "invalid_attachment",
@@ -1270,7 +1531,9 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
           contentType,
           content,
           ...(att.disposition === undefined ? {} : { disposition: att.disposition }),
-          ...(att.contentId === undefined ? {} : { cid: att.contentId }),
+          ...(att.disposition === "inline"
+            ? { cid: att.contentId ?? formatInlineCid(att.id) }
+            : {}),
         });
       }
       return resolved;

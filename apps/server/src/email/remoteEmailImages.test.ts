@@ -13,10 +13,17 @@ import {
   extractHtmlImageUrls,
   fetchSafeRemoteImage,
   isPublicUnicastIp,
+  validateRasterImage,
 } from "./remoteEmailImages.ts";
 
-const VALID_PNG = new Uint8Array([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+const VALID_PNG = new Uint8Array(
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+    "base64",
+  ),
+);
+const TRUNCATED_PNG = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
 ]);
 
 const withLocalServer = <A, E>(
@@ -89,7 +96,25 @@ it("enforces strict IPv4/IPv6 SSRF allowlist, single-pass entity decoding, and s
   ).join("");
   const extracted = extractHtmlImageUrls(manyImgs);
   expect(extracted.listed).toHaveLength(20);
+  expect(extracted.allByUrl.size).toBe(22);
   expect(extracted.truncated).toBe(true);
+
+  // HTML5 tokenizer skips comments, raw-text/RCDATA blocks, and src= inside other attributes,
+  // while parsing real <img> tags with > inside quoted attribute values.
+  const trickyHtml = [
+    '<!-- <img src="https://comment.example/secret.png"> -->',
+    '<script>const x = "<img src=\\"https://script.example/a.png\\">";</script>',
+    '<style>/* <img src="https://style.example/b.png"> */</style>',
+    '<textarea><img src="https://textarea.example/c.png"></textarea>',
+    '<img data-note=\'src="https://fake.example/attr.png"\' alt="a > b" src="https://real.example/ok.png">',
+  ].join("\n");
+  const tricky = extractHtmlImageUrls(trickyHtml);
+  expect(tricky.listed).toEqual([{ url: "https://real.example/ok.png", alt: "a > b" }]);
+
+  // Structural raster validation accepts complete PNGs and rejects truncated signatures.
+  expect(validateRasterImage(VALID_PNG)).toBe("image/png");
+  expect(detectRasterImageMime(TRUNCATED_PNG)).toBe("image/png");
+  expect(validateRasterImage(TRUNCATED_PNG)).toBeNull();
   expect(extracted.allByUrl.has("https://cdn.example.com/21.png")).toBe(true);
   expect(detectRasterImageMime(VALID_PNG)).toBe("image/png");
 });
@@ -135,6 +160,20 @@ it.live(
             });
             return;
           }
+          if (req.url === "/truncated.png") {
+            res.writeHead(200, { "Content-Type": "image/png" });
+            res.end(TRUNCATED_PNG);
+            return;
+          }
+          if (req.url === "/drop.png") {
+            res.writeHead(200, {
+              "Content-Type": "image/png",
+              "Content-Length": String(VALID_PNG.byteLength),
+            });
+            res.write(VALID_PNG.subarray(0, 12));
+            res.socket?.destroy();
+            return;
+          }
           res.writeHead(404);
           res.end("not found");
         },
@@ -154,6 +193,25 @@ it.live(
             });
             expect(ok.mimeType).toBe("image/png");
             expect(ok.sizeBytes).toBe(VALID_PNG.byteLength);
+
+            // Truncated PNG fails structural validation and releases budget.
+            const truncBudget = createSharedByteBudget(1024);
+            const truncErr = yield* fetchSafeRemoteImage(`${baseUrl}/truncated.png`, {
+              allowUnsafeForTest: true,
+              budget: truncBudget,
+            }).pipe(Effect.flip);
+            expect(truncErr).toContain("truncated or malformed");
+            expect(truncBudget.reserve(1024)).toBe(true);
+
+            // Premature socket drop fails immediately (well before 10s timeout) and releases budget.
+            const dropBudget = createSharedByteBudget(1024);
+            const dropErr = yield* fetchSafeRemoteImage(`${baseUrl}/drop.png`, {
+              allowUnsafeForTest: true,
+              budget: dropBudget,
+              timeoutMs: 10_000,
+            }).pipe(Effect.flip);
+            expect(dropErr.toLowerCase()).toMatch(/closed|aborted|reset|socket|premature/);
+            expect(dropBudget.reserve(1024)).toBe(true);
 
             // Streaming aggregate byte budget aborts mid-read when remaining budget is too small.
             const tinyBudget = createSharedByteBudget(8);

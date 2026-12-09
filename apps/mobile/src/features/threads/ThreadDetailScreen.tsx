@@ -2010,6 +2010,7 @@ function ThreadDetailBody(
                           environmentId={props.environmentId}
                           threadId={props.selectedThread.id}
                           pendingEmailRequests={pendingEmailRequests}
+                          pendingEmailRequestsLoaded={pendingEmailRequestsLoaded}
                           maxHeightStyle={emailDraftPanelHeightStyle}
                           stackedWithBlockingPanel={Boolean(
                             props.activePendingApproval || props.activePendingUserInput,

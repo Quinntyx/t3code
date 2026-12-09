@@ -58,6 +58,15 @@ vi.mock("react-native-safe-area-context", () => ({
 vi.mock("expo-clipboard", () => ({
   setStringAsync: vi.fn(async () => true),
 }));
+vi.mock("expo-image", () => ({
+  Image: (props: { accessibilityLabel?: string }) => <img alt={props.accessibilityLabel ?? ""} />,
+}));
+vi.mock("../../lib/assetImageSource", () => ({
+  assetImageSource: (_env: unknown, _res: unknown, uri: string) => ({ uri }),
+}));
+vi.mock("../../state/assets", () => ({
+  useAssetUrlState: () => ({ _tag: "Idle" as const }),
+}));
 
 vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
 vi.mock("../../components/ui/AppText", () => ({
@@ -432,6 +441,25 @@ describe("PendingEmailDraftPanel (mobile)", () => {
         );
       });
       expect(container.querySelector('input[aria-label="Search inbox"]')).not.toBeNull();
+
+      // Panel does not prune active sessions while pendingEmailRequestsLoaded is false.
+      emailDraftController.edit(envId, draft2, {
+        ...emailDraftController.getSnapshot(envId, draft2).fields,
+        subject: "Unsaved while loading",
+      });
+      await act(async () => {
+        root.render(
+          <PendingEmailDraftPanel
+            environmentId={envId}
+            threadId={threadId}
+            pendingEmailRequests={[]}
+            pendingEmailRequestsLoaded={false}
+          />,
+        );
+      });
+      expect(emailDraftController.getSnapshot(envId, draft2).fields.subject).toBe(
+        "Unsaved while loading",
+      );
 
       // Viewport height helper strictly respects remaining space above the composer and floating status pill.
       expect(

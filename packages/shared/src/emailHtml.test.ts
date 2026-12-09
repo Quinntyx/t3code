@@ -247,5 +247,27 @@ describe("renderEmailMarkdownToHtml", () => {
     expect(unclosedInsert.body).toBe(
       "```ts\nconst x = 1;\n```\n\n![shot.png](t3-email-image://img-2)",
     );
+
+    // Inline (non-standalone) image tokens inside paragraphs/lists resolve without leaking scheme,
+    // and 1-3 space indented code fences agree between HTML and text extractors.
+    const mixedInline = [
+      "Look at ![Inline Shot](t3-email-image://img-inline) right here.",
+      "- Bullet with ![Missing](t3-email-image://img-absent)",
+      "  ```",
+      "  ![Not Parsed](t3-email-image://img-fenced)",
+      "  ```",
+    ].join("\n");
+    const mixedHtml = renderEmailMarkdownToHtml(mixedInline, {
+      resolveInlineImage: (id) =>
+        id === "img-inline" ? { cid: "img-inline@t3code.inline", alt: "shot.png" } : null,
+    });
+    expect(mixedHtml).toContain('src="cid:img-inline@t3code.inline"');
+    expect(mixedHtml).toContain("[Image: Missing]");
+    expect(mixedHtml).not.toContain('src="cid:img-fenced');
+    expect(mixedHtml).toContain("![Not Parsed](t3-email-image://img-fenced)");
+    const mixedPlain = renderEmailPlainText(mixedInline);
+    expect(mixedPlain).toContain("Look at [Image: Inline Shot] right here.");
+    expect(mixedPlain).toContain("- Bullet with [Image: Missing]");
+    expect(mixedPlain).toContain("  ![Not Parsed](t3-email-image://img-fenced)");
   });
 });

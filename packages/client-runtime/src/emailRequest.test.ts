@@ -1186,5 +1186,89 @@ describe("emailRequest client-runtime helpers", () => {
     expect(afterUpload?.fields.body).toBe(
       "Hello typing during upload\n\n![chart.png](t3-email-image://img-1)",
     );
+    emailDraftController.clear(envId, threadId, uploadItem.id);
+
+    // Slow autosave response must not clobber a newer inline disposition toggle made during flight.
+    let resolveFirstSave!: (res: {
+      ok: true;
+      result: {
+        draft: EmailRequestItem["draft"];
+        revision: number;
+        lastEditedBy: "user";
+      };
+    }) => void;
+    const savedPayloads: Array<EmailRequestItem["draft"]> = [];
+    const raceItem = makeItem("inline-autosave-race", 1);
+    const unregRace = emailDraftController.registerTransport(envId, threadId, {
+      updateDraft: async (input) => {
+        savedPayloads.push(input.draft);
+        if (savedPayloads.length === 1) {
+          return await new Promise((resolve) => {
+            resolveFirstSave = resolve;
+          });
+        }
+        return {
+          ok: true as const,
+          result: {
+            draft: input.draft,
+            revision: input.baseRevision + 1,
+            lastEditedBy: "user" as const,
+          },
+        };
+      },
+    });
+    emailDraftController.reconcile(envId, raceItem);
+    const pendingUploadAtt = {
+      id: "img-race",
+      source: { kind: "uploaded" as const, attachmentId: "pending-img-race" },
+      filename: "shot.png",
+      mimeType: "image/png",
+      sizeBytes: 256,
+    };
+    emailDraftController.edit(
+      envId,
+      raceItem,
+      {
+        ...emailComposerFields(raceItem.draft),
+        attachments: [pendingUploadAtt],
+      },
+      { immediateSync: true },
+    );
+    // While save #1 (disposition: undefined) is in flight, user toggles the image inline.
+    const currentBeforeToggle = emailDraftController.getSnapshot(envId, raceItem).fields;
+    emailDraftController.edit(
+      envId,
+      raceItem,
+      toggleEmailAttachmentInline(currentBeforeToggle, "img-race"),
+    );
+    // Server responds to save #1 with claimed thread attachmentId and old (non-inline) disposition.
+    resolveFirstSave({
+      ok: true,
+      result: {
+        draft: {
+          ...raceItem.draft,
+          attachments: [
+            {
+              ...pendingUploadAtt,
+              source: { kind: "uploaded", attachmentId: "thread-claimed-img-race" },
+            },
+          ],
+        },
+        revision: 2,
+        lastEditedBy: "user",
+      },
+    });
+    return flushPendingEmailDraftEdits(envId, threadId).then(() => {
+      const finalSnap = emailDraftController.getSnapshot(envId, raceItem);
+      const finalAtt = finalSnap.fields.attachments.find((a) => a.id === "img-race");
+      expect(finalAtt?.disposition).toBe("inline");
+      expect(finalAtt?.source).toEqual({
+        kind: "uploaded",
+        attachmentId: "thread-claimed-img-race",
+      });
+      expect(savedPayloads).toHaveLength(2);
+      expect(savedPayloads[1]?.attachments?.[0]?.disposition).toBe("inline");
+      unregRace();
+    });
   });
 });

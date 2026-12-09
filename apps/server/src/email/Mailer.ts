@@ -89,6 +89,9 @@ export function buildMailOptions(
       return entry === undefined ? null : { cid: entry.cid, alt: entry.filename };
     },
   });
+  const deliveredAttachments = attachments.filter(
+    (att) => att.disposition !== "inline" || (att.id !== undefined && inlineById.has(att.id)),
+  );
   return {
     from,
     to: [...draft.to],
@@ -97,9 +100,9 @@ export function buildMailOptions(
     subject: draft.subject,
     text: plainText,
     html,
-    ...(attachments.length > 0
+    ...(deliveredAttachments.length > 0
       ? {
-          attachments: attachments.map((att) => {
+          attachments: deliveredAttachments.map((att) => {
             const inline = att.id !== undefined ? inlineById.get(att.id) : undefined;
             return {
               filename: att.filename,

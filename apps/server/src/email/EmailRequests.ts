@@ -6,13 +6,7 @@ import {
   CommandId,
   EmailRequestError,
   MessageId,
-  NodeId,
-  OrchestrationV2EmailAccount,
-  OrchestrationV2EmailDraft,
-  OrchestrationV2EmailEditedField,
   OrchestratorMcpFailure,
-  RunId,
-  ThreadId,
   TurnItemId,
   type EmailInboxSearchRpcInput,
   type EmailInboxSearchRpcResult,
@@ -22,7 +16,10 @@ import {
   type EmailRequestUpdateDraftResult,
   type EmailResolveReplyInput,
   type EmailResolveReplyResult,
+  type OrchestrationV2EmailAccount,
   type OrchestrationV2EmailAttachment,
+  type OrchestrationV2EmailDraft,
+  type OrchestrationV2EmailEditedField,
   type OrchestrationV2Notification,
   type OrchestrationV2TurnItem,
   type OrchestratorMcpComposeEmailInput,
@@ -36,12 +33,14 @@ import {
   type OrchestratorMcpReadEmailDraftResult,
   type ProjectId,
   type ProviderInstanceId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import {
   extractEmailImageAttachmentIds,
   insertEmailImageInMarkdown,
   removeEmailImageReferences,
 } from "@t3tools/shared/emailText";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
@@ -51,7 +50,6 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
-import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -62,8 +60,10 @@ import {
   cardOwnedAttachments,
   makeEmailAttachmentOps,
   ownedDraftAttachmentId,
+  trimIncompleteTrailingUtf8,
   validateAttachmentTotals,
 } from "./emailAttachments.ts";
+import { createEmailSendLedger, type PendingSentFinalization } from "./EmailSendLedger.ts";
 import { deriveReplyFields, extractEmailAddress } from "./emailReply.ts";
 import * as Mailer from "./Mailer.ts";
 import * as MailInbox from "./MailInbox.ts";
@@ -90,22 +90,6 @@ const isTextLikeAttachment = (mimeType: string, filename: string): boolean => {
   return false;
 };
 
-/** Trims a UTF-8 slice end boundary back so it never splits a multi-byte sequence across chunks. */
-const utf8SafeEnd = (bytes: Uint8Array, start: number, requestedEnd: number): number => {
-  if (requestedEnd >= bytes.byteLength) return bytes.byteLength;
-  let end = requestedEnd;
-  while (end > start && (bytes[end]! & 0xc0) === 0x80) {
-    end -= 1;
-  }
-  if (end <= start) return requestedEnd;
-  const lead = bytes[end]!;
-  let expectedLen = 1;
-  if ((lead & 0xe0) === 0xc0) expectedLen = 2;
-  else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
-  else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
-  return end + expectedLen > requestedEnd ? end : requestedEnd;
-};
-
 const appendMissingInlineImageTokens = (
   body: string,
   attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
@@ -121,6 +105,18 @@ const appendMissingInlineImageTokens = (
   return nextBody;
 };
 
+/**
+ * Strips inline attachments whose tokens are no longer referenced in `body` so an image removed
+ * from the editor is never silently emailed as a regular file attachment.
+ */
+const filterDeliveredAttachments = (
+  body: string,
+  attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
+): ReadonlyArray<OrchestrationV2EmailAttachment> => {
+  const referenced = new Set(extractEmailImageAttachmentIds(body));
+  return attachments.filter((att) => att.disposition !== "inline" || referenced.has(att.id));
+};
+
 type EmailRequestItem = Extract<OrchestrationV2TurnItem, { readonly type: "email_request" }>;
 
 /** The notification that tells the agent how its draft ended. */
@@ -129,36 +125,6 @@ type EmailRequestWake = {
   readonly text: string;
   readonly notification: OrchestrationV2Notification;
 };
-
-const PendingSentFinalizationSchema = Schema.Struct({
-  threadId: ThreadId,
-  runId: RunId,
-  nodeId: NodeId,
-  accounts: Schema.Array(OrchestrationV2EmailAccount),
-  initialDraft: OrchestrationV2EmailDraft,
-  draft: OrchestrationV2EmailDraft,
-  from: Schema.String,
-  edited: Schema.Array(OrchestrationV2EmailEditedField),
-  nextRev: Schema.Number,
-  seenRev: Schema.Number,
-  lastEditedBy: Schema.Literals(["user", "agent"]),
-});
-type PendingSentFinalization = typeof PendingSentFinalizationSchema.Type;
-
-const SendLedgerEntrySchema = Schema.Union([
-  Schema.Struct({
-    state: Schema.Literal("sending"),
-    revision: Schema.Number,
-  }),
-  Schema.Struct({
-    state: Schema.Literal("sent"),
-    outcome: PendingSentFinalizationSchema,
-  }),
-]);
-type SendLedgerEntry = typeof SendLedgerEntrySchema.Type;
-const SendLedgerJson = Schema.fromJsonString(SendLedgerEntrySchema);
-const decodeSendLedgerJson = Schema.decodeEffect(SendLedgerJson);
-const encodeSendLedgerJson = Schema.encodeEffect(SendLedgerJson);
 
 const normalizeDraft = (draft: OrchestrationV2EmailDraft) => ({
   account: draft.account,
@@ -418,6 +384,7 @@ const make = Effect.gen(function* () {
   const pathService = yield* Effect.serviceOption(Path.Path);
   const projectStore = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const isLinux = (yield* HostProcess.Platform) === "linux";
 
   const attachmentOps = makeEmailAttachmentOps({
     random,
@@ -426,6 +393,7 @@ const make = Effect.gen(function* () {
     fileSystem,
     pathService,
     serverSettings,
+    isLinux,
   });
 
   const resolveWorkspaceCwd = Effect.fn("EmailRequests.resolveWorkspaceCwd")(function* (thread: {
@@ -539,12 +507,16 @@ const make = Effect.gen(function* () {
   ) {
     const allOwned = allCardOwnedAttachments(item);
     cardTrackedBlobs.delete(item.id);
-    yield* attachmentOps.reclaimRemovedDraftAttachments(allOwned, retainedAttachments);
+    yield* attachmentOps.reclaimRemovedDraftAttachments(
+      item.threadId,
+      allOwned,
+      retainedAttachments,
+    );
   });
 
-  // Records in-flight and delivered sends durably on disk (with in-memory fallback when FS is absent)
-  // so neither a failed orchestrator commit nor a server restart can silently duplicate an email.
-  const sentCardOutcomes = new Map<TurnItemId, PendingSentFinalization>();
+  // Authoritative fail-closed send ledger (memory cache backed by durable atomic disk records)
+  // consulted across read/edit/autosave/send/discard so neither failed commits nor restarts can
+  // duplicate delivery or accept edits that recovery later overwrites.
   const sendLedgerDir =
     Option.isSome(serverConfig) && Option.isSome(pathService)
       ? pathService.value.join(
@@ -552,49 +524,11 @@ const make = Effect.gen(function* () {
           "email-send-ledger",
         )
       : null;
-
-  const sendLedgerPath = (turnItemId: TurnItemId): string | null =>
-    sendLedgerDir !== null && Option.isSome(pathService)
-      ? pathService.value.join(sendLedgerDir, `${encodeURIComponent(turnItemId)}.json`)
-      : null;
-
-  const readSendLedger = Effect.fn("EmailRequests.readSendLedger")(function* (
-    turnItemId: TurnItemId,
-  ): Effect.fn.Return<SendLedgerEntry | null> {
-    const filePath = sendLedgerPath(turnItemId);
-    if (filePath === null || Option.isNone(fileSystem)) return null;
-    const raw = yield* fileSystem.value
-      .readFileString(filePath)
-      .pipe(Effect.orElseSucceed(() => null as string | null));
-    if (raw === null) return null;
-    return yield* decodeSendLedgerJson(raw).pipe(
-      Effect.orElseSucceed(() => null as SendLedgerEntry | null),
-    );
-  });
-
-  const writeSendLedger = Effect.fn("EmailRequests.writeSendLedger")(function* (
-    turnItemId: TurnItemId,
-    entry: SendLedgerEntry,
-  ) {
-    const filePath = sendLedgerPath(turnItemId);
-    if (filePath === null || sendLedgerDir === null || Option.isNone(fileSystem)) return;
-    const fs = fileSystem.value;
-    const encoded = yield* encodeSendLedgerJson(entry).pipe(Effect.orDie);
-    const tmpPath = `${filePath}.${yield* random.uuidV4()}.tmp`;
-    yield* fs.makeDirectory(sendLedgerDir, { recursive: true }).pipe(Effect.ignore);
-    yield* fs.writeFileString(tmpPath, encoded).pipe(
-      Effect.flatMap(() => fs.rename(tmpPath, filePath)),
-      Effect.tapError(() => fs.remove(tmpPath).pipe(Effect.ignore)),
-      Effect.ignore,
-    );
-  });
-
-  const deleteSendLedger = Effect.fn("EmailRequests.deleteSendLedger")(function* (
-    turnItemId: TurnItemId,
-  ) {
-    const filePath = sendLedgerPath(turnItemId);
-    if (filePath === null || Option.isNone(fileSystem)) return;
-    yield* fileSystem.value.remove(filePath).pipe(Effect.ignore);
+  const sendLedger = createEmailSendLedger({
+    ledgerDir: sendLedgerDir,
+    fileSystem,
+    pathService,
+    random,
   });
 
   const loadEmailCards = (threadId: ThreadId) =>
@@ -626,12 +560,13 @@ const make = Effect.gen(function* () {
             );
             pruneSessionSeenForThread(threadId, pendingIds);
             for (const item of items) {
-              if (
-                item.emailStatus !== "pending" &&
-                !sentCardOutcomes.has(item.id) &&
-                cardTrackedBlobs.has(item.id)
-              ) {
-                yield* reclaimCardTrackedBlobsOnClose(item, cardOwnedAttachments(item));
+              if (item.emailStatus !== "pending" && cardTrackedBlobs.has(item.id)) {
+                const ledgerState = yield* sendLedger
+                  .read(item.id)
+                  .pipe(Effect.orElseSucceed(() => ({ state: "corrupt" as const })));
+                if (ledgerState === null || ledgerState.state === "sending") {
+                  yield* reclaimCardTrackedBlobsOnClose(item, cardOwnedAttachments(item));
+                }
               }
             }
             return { thread: records.thread, items };
@@ -860,7 +795,7 @@ const make = Effect.gen(function* () {
   const readDraft: EmailRequests["Service"]["readDraft"] = Effect.fn("EmailRequests.readDraft")(
     function* ({ threadId, requestNamespace, request }) {
       const target = yield* resolveTargetDraft(threadId, request.turnItemId, false);
-      const item = yield* exclusive(
+      const { item, effectiveStatus, effectiveDraft } = yield* exclusive(
         target.item.id,
         Effect.gen(function* () {
           const fresh = yield* loadCard(threadId, target.item.id).pipe(
@@ -871,11 +806,20 @@ const make = Effect.gen(function* () {
           if (fresh === undefined) {
             return yield* failure("invalid_request", `Email draft "${target.item.id}" not found.`);
           }
+          const ledger = yield* sendLedger
+            .read(fresh.id)
+            .pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
+          if (ledger?.state === "sent") {
+            return {
+              item: fresh,
+              effectiveStatus: "sent" as const,
+              effectiveDraft: ledger.outcome.draft,
+            };
+          }
           const currentRev = fresh.draftRevision ?? 1;
           const seenRev = fresh.agentSeenRevision ?? currentRev;
           if (
             fresh.emailStatus === "pending" &&
-            !sentCardOutcomes.has(fresh.id) &&
             seenRev < currentRev &&
             fresh.runId !== null &&
             fresh.nodeId !== null
@@ -915,11 +859,15 @@ const make = Effect.gen(function* () {
               );
           }
           recordSessionSeen(threadId, fresh.id, requestNamespace, currentRev);
-          return fresh;
+          return {
+            item: fresh,
+            effectiveStatus: fresh.emailStatus,
+            effectiveDraft: fresh.draft,
+          };
         }),
       );
       const baseline = item.lastAgentDraft ?? item.initialDraft ?? item.draft;
-      const editedFields = diffDraftFields(baseline, item.draft);
+      const editedFields = diffDraftFields(baseline, effectiveDraft);
       const otherPending = target.pendingItems
         .filter((candidate) => candidate.id !== item.id)
         .map((candidate) => ({
@@ -929,10 +877,10 @@ const make = Effect.gen(function* () {
         }));
       return {
         turnItemId: item.id,
-        status: item.emailStatus,
+        status: effectiveStatus,
         revision: item.draftRevision ?? 1,
         lastEditedBy: item.lastEditedBy ?? "agent",
-        draft: toDraftView(item.draft, item.accounts),
+        draft: toDraftView(effectiveDraft, item.accounts),
         ...(editedFields.length > 0 ? { initialDraft: toDraftView(baseline, item.accounts) } : {}),
         editedFields,
         availableAccounts: item.accounts.map(({ name, from }) => ({ name, from })),
@@ -953,7 +901,10 @@ const make = Effect.gen(function* () {
       return yield* exclusive(
         target.item.id,
         Effect.gen(function* () {
-          if (sentCardOutcomes.has(target.item.id)) {
+          const ledger = yield* sendLedger
+            .read(target.item.id)
+            .pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
+          if (ledger?.state === "sent") {
             return yield* failure(
               "invalid_request",
               `Email draft "${target.item.id}" was already sent and cannot be edited.`,
@@ -1126,8 +1077,18 @@ const make = Effect.gen(function* () {
           ).pipe(Effect.tapError(() => attachmentOps.cleanupStagedFiles(addedResult.stagedPaths)));
 
           if (request.body === undefined && removeIds.size > 0) {
+            const readdedInlineIds = new Set(
+              addedResult.attachments
+                .filter((att) => att.disposition === "inline")
+                .map((att) => att.id),
+            );
             const removedInlineIds = (item.draft.attachments ?? [])
-              .filter((att) => att.disposition === "inline" && removeIds.has(att.id))
+              .filter(
+                (att) =>
+                  att.disposition === "inline" &&
+                  removeIds.has(att.id) &&
+                  !readdedInlineIds.has(att.id),
+              )
               .map((att) => att.id);
             for (const removedId of removedInlineIds) {
               nextBody = removeEmailImageReferences(nextBody, removedId);
@@ -1225,12 +1186,14 @@ const make = Effect.gen(function* () {
     return yield* exclusive(
       input.turnItemId,
       Effect.gen(function* () {
-        if (sentCardOutcomes.has(input.turnItemId)) {
+        const ledger = yield* sendLedger.read(input.turnItemId);
+        if (ledger?.state === "sent") {
           return yield* new EmailRequestError({ reason: "already_answered" });
         }
-        const item = yield* loadCard(input.threadId, input.turnItemId).pipe(
+        const loaded = yield* loadEmailCards(input.threadId).pipe(
           Effect.mapError((cause) => new EmailRequestError({ reason: "load_failed", cause })),
         );
+        const item = loaded.items.find((candidate) => candidate.id === input.turnItemId);
         if (item === undefined || item.runId === null || item.nodeId === null) {
           return yield* new EmailRequestError({ reason: "not_found" });
         }
@@ -1250,11 +1213,13 @@ const make = Effect.gen(function* () {
         if (findAercAccount(item.accounts, input.draft.account) === undefined) {
           return yield* new EmailRequestError({ reason: "unknown_account" });
         }
+        const workspaceCwd = yield* resolveWorkspaceCwd(loaded.thread);
         const { attachments: normalizedAttachments, claimedPaths } =
           yield* attachmentOps.normalizeClientAttachments(
             input.threadId,
             allCardOwnedAttachments(item),
             input.draft.attachments ?? [],
+            workspaceCwd,
           );
         const nextDraft: OrchestrationV2EmailDraft = {
           account: input.draft.account,
@@ -1388,8 +1353,7 @@ const make = Effect.gen(function* () {
         ),
         Effect.retry({ schedule: Schedule.exponential("200 millis"), times: 4 }),
       );
-    sentCardOutcomes.delete(turnItemId);
-    yield* deleteSendLedger(turnItemId);
+    yield* sendLedger.clear(turnItemId);
   });
 
   const answerOnce = Effect.fn("EmailRequests.answerOnce")(function* (
@@ -1400,33 +1364,40 @@ const make = Effect.gen(function* () {
     );
     const item = loaded.items.find((candidate) => candidate.id === input.turnItemId);
     if (item === undefined || item.runId === null || item.nodeId === null) {
-      sentCardOutcomes.delete(input.turnItemId);
-      yield* deleteSendLedger(input.turnItemId);
+      yield* sendLedger.clear(input.turnItemId);
       return yield* new EmailRequestError({ reason: "not_found" });
     }
-    // If an earlier Send delivered the mail (in this process or before a server restart)
-    // but failed while persisting `sent`, retry only the orchestrator commit so `mailer.send`
-    // is never invoked twice.
-    const inMemorySent = sentCardOutcomes.get(item.id);
-    const ledgerEntry = inMemorySent !== undefined ? null : yield* readSendLedger(item.id);
-    const priorSent =
-      inMemorySent ?? (ledgerEntry?.state === "sent" ? ledgerEntry.outcome : undefined);
-    if (priorSent !== undefined) {
+    // Consult the authoritative durable send ledger. For `send`, unreadable/corrupt records fail
+    // closed so a delivered or uncertain send can never be silently repeated; for `discard`, a
+    // confirmed `sent` record still rejects discard while a corrupt ledger does not brick closure.
+    const ledgerEntry =
+      input.answer.type === "discard"
+        ? yield* sendLedger.read(item.id).pipe(Effect.orElseSucceed(() => null))
+        : yield* sendLedger.read(item.id);
+    if (ledgerEntry?.state === "sent") {
       if (item.emailStatus === "sent") {
-        sentCardOutcomes.delete(item.id);
-        yield* deleteSendLedger(item.id);
+        yield* sendLedger.clear(item.id);
         return yield* new EmailRequestError({ reason: "already_answered" });
       }
       if (input.answer.type === "discard") {
         return yield* new EmailRequestError({ reason: "already_answered" });
       }
-      yield* finalizeSentRecord(item.id, priorSent);
-      yield* reclaimCardTrackedBlobsOnClose(item, priorSent.draft.attachments ?? []);
+      const currentRev = item.draftRevision ?? 1;
+      if (input.baseRevision !== ledgerEntry.revision || currentRev !== ledgerEntry.revision) {
+        return yield* new EmailRequestError({
+          reason: "draft_conflict",
+          detail: `Draft revision mismatch (expected revision ${input.baseRevision}, sent revision is ${ledgerEntry.revision}).`,
+          currentDraft: ledgerEntry.outcome.draft,
+          currentRevision: currentRev,
+        });
+      }
+      yield* finalizeSentRecord(item.id, ledgerEntry.outcome);
+      yield* reclaimCardTrackedBlobsOnClose(item, ledgerEntry.outcome.draft.attachments ?? []);
       clearSessionSeenForCard(item.id);
       return;
     }
     if (item.emailStatus !== "pending") {
-      yield* deleteSendLedger(item.id);
+      yield* sendLedger.clear(item.id);
       return yield* new EmailRequestError({ reason: "already_answered" });
     }
     const runId = item.runId;
@@ -1447,11 +1418,12 @@ const make = Effect.gen(function* () {
         return yield* new EmailRequestError({
           reason: "send_failed",
           detail:
-            "A previous send attempt for this draft was interrupted before completion. Check your Sent folder before resending, or edit the draft to confirm a new send.",
+            "Delivery outcome for this draft revision is uncertain after a previous send error or interruption. Check your Sent folder before resending, or edit the draft to confirm a new send.",
         });
       }
-      yield* deleteSendLedger(item.id);
     }
+
+    const workspaceCwd = yield* resolveWorkspaceCwd(loaded.thread);
 
     if (input.answer.type === "discard") {
       let discardedDraft = item.draft;
@@ -1463,6 +1435,7 @@ const make = Effect.gen(function* () {
             input.threadId,
             allCardOwnedAttachments(item),
             incoming.attachments ?? [],
+            workspaceCwd,
           )
           .pipe(
             Effect.orElseSucceed(() => ({
@@ -1545,6 +1518,7 @@ const make = Effect.gen(function* () {
         }
         return yield* new EmailRequestError({ reason: "record_failed", cause: discardError });
       }
+      yield* sendLedger.clear(item.id);
       yield* reclaimCardTrackedBlobsOnClose(item, discardedDraft.attachments ?? []);
       clearSessionSeenForCard(item.id);
       return;
@@ -1562,7 +1536,9 @@ const make = Effect.gen(function* () {
         input.threadId,
         allCardOwnedAttachments(item),
         incoming.attachments ?? [],
+        workspaceCwd,
       );
+    const deliveredAttachments = filterDeliveredAttachments(incoming.body, normalizedAttachments);
     const sent: OrchestrationV2EmailDraft = {
       account: incoming.account,
       to: incoming.to,
@@ -1575,20 +1551,26 @@ const make = Effect.gen(function* () {
         ? {}
         : { references: incoming.references }),
       ...(incoming.replyTo === undefined ? {} : { replyTo: incoming.replyTo }),
-      ...(normalizedAttachments.length > 0 ? { attachments: normalizedAttachments } : {}),
+      ...(deliveredAttachments.length > 0 ? { attachments: deliveredAttachments } : {}),
     };
-    const workspaceCwd = yield* resolveWorkspaceCwd(loaded.thread);
     const resolvedAttachments = yield* attachmentOps
-      .resolveAttachmentsForSend(sent.attachments ?? [], workspaceCwd)
+      .resolveAttachmentsForSend(input.threadId, sent.attachments ?? [], workspaceCwd)
       .pipe(Effect.tapError(() => attachmentOps.cleanupStagedFiles(claimedPaths)));
-    yield* writeSendLedger(item.id, { state: "sending", revision: currentRev });
-    yield* mailer
-      .send(sent, resolvedAttachments)
-      .pipe(
-        Effect.tapError(() =>
-          Effect.all([deleteSendLedger(item.id), attachmentOps.cleanupStagedFiles(claimedPaths)]),
-        ),
-      );
+    // Fail closed if the durable send-intent guard cannot be written before SMTP dispatch.
+    yield* sendLedger
+      .markSending(item.id, currentRev)
+      .pipe(Effect.tapError(() => attachmentOps.cleanupStagedFiles(claimedPaths)));
+    yield* mailer.send(sent, resolvedAttachments).pipe(
+      Effect.tapError((error) => {
+        const definitelyNotAttempted =
+          error.reason === "unknown_account" ||
+          error.reason === "unsupported_account" ||
+          error.reason === "credentials_failed";
+        return definitelyNotAttempted
+          ? Effect.all([sendLedger.clear(item.id), attachmentOps.cleanupStagedFiles(claimedPaths)])
+          : attachmentOps.cleanupStagedFiles(claimedPaths);
+      }),
+    );
     const from = findAercAccount(item.accounts, sent.account)?.from ?? sent.account;
     const edited = diffDraftFields(baseline, sent);
     const nextRev = draftsEqual(item.draft, sent) ? currentRev : currentRev + 1;
@@ -1605,8 +1587,9 @@ const make = Effect.gen(function* () {
       seenRev,
       lastEditedBy: draftsEqual(item.draft, sent) ? (item.lastEditedBy ?? "agent") : "user",
     };
-    sentCardOutcomes.set(item.id, outcome);
-    yield* writeSendLedger(item.id, { state: "sent", outcome });
+    // Keep going to finalizeSentRecord even if disk ledger update fails after SMTP succeeded:
+    // markSent already cached `outcome` in memory, and finalizing persists the sent event log.
+    yield* sendLedger.markSent(item.id, currentRev, outcome).pipe(Effect.ignore);
     yield* finalizeSentRecord(item.id, outcome);
     yield* reclaimCardTrackedBlobsOnClose(item, sent.attachments ?? []);
     clearSessionSeenForCard(item.id);
@@ -1709,7 +1692,7 @@ const make = Effect.gen(function* () {
     const offset = request.offset ?? 0;
     const workspaceCwd = yield* resolveWorkspaceCwd(target.thread);
     const range = yield* attachmentOps
-      .readAttachmentRange(attachment, workspaceCwd, {
+      .readAttachmentRange(threadId, attachment, workspaceCwd, {
         offset,
         maxBytes: DRAFT_ATTACHMENT_CHUNK_BYTES,
         includeImage: request.includeImage !== false,
@@ -1750,7 +1733,7 @@ const make = Effect.gen(function* () {
     if (isTextLikeAttachment(contentType, attachment.filename)) {
       const safeRelEnd =
         offset + slice.byteLength < totalBytes
-          ? utf8SafeEnd(slice, 0, slice.byteLength)
+          ? trimIncompleteTrailingUtf8(slice)
           : slice.byteLength;
       const textSlice = slice.subarray(0, safeRelEnd);
       const decoded = yield* Effect.try({

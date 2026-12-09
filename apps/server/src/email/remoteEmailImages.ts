@@ -125,6 +125,182 @@ export function detectRasterImageMime(bytes: Uint8Array): SupportedMcpImageMimeT
   return null;
 }
 
+function readUint32BE(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset]! << 24) |
+      (bytes[offset + 1]! << 16) |
+      (bytes[offset + 2]! << 8) |
+      bytes[offset + 3]!) >>>
+    0
+  );
+}
+
+function readUint32LE(bytes: Uint8Array, offset: number): number {
+  return (
+    (bytes[offset]! |
+      (bytes[offset + 1]! << 8) |
+      (bytes[offset + 2]! << 16) |
+      (bytes[offset + 3]! << 24)) >>>
+    0
+  );
+}
+
+function readUint16BE(bytes: Uint8Array, offset: number): number {
+  return (bytes[offset]! << 8) | bytes[offset + 1]!;
+}
+
+function readUint16LE(bytes: Uint8Array, offset: number): number {
+  return bytes[offset]! | (bytes[offset + 1]! << 8);
+}
+
+function isValidPngStructure(bytes: Uint8Array): boolean {
+  // Minimum valid PNG: 8-byte sig + 25-byte IHDR + 12-byte IEND = 45 bytes.
+  if (bytes.byteLength < 45) return false;
+  let pos = 8;
+  let sawIhdr = false;
+  while (pos + 12 <= bytes.byteLength) {
+    const length = readUint32BE(bytes, pos);
+    const t0 = bytes[pos + 4]!;
+    const t1 = bytes[pos + 5]!;
+    const t2 = bytes[pos + 6]!;
+    const t3 = bytes[pos + 7]!;
+    const dataStart = pos + 8;
+    const chunkEnd = dataStart + length + 4;
+    if (chunkEnd > bytes.byteLength) return false;
+    if (!sawIhdr) {
+      // First chunk must be IHDR (0x49 0x48 0x44 0x52) with 13-byte body and non-zero dimensions.
+      if (t0 !== 0x49 || t1 !== 0x48 || t2 !== 0x44 || t3 !== 0x52 || length !== 13) {
+        return false;
+      }
+      const width = readUint32BE(bytes, dataStart);
+      const height = readUint32BE(bytes, dataStart + 4);
+      if (width === 0 || height === 0) return false;
+      sawIhdr = true;
+    }
+    // IEND (0x49 0x45 0x4E 0x44)
+    if (t0 === 0x49 && t1 === 0x45 && t2 === 0x4e && t3 === 0x44) {
+      return sawIhdr && length === 0;
+    }
+    pos = chunkEnd;
+  }
+  return false;
+}
+
+function isValidJpegStructure(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 16 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return false;
+  let pos = 2;
+  let sawSof = false;
+  while (pos < bytes.byteLength) {
+    if (bytes[pos] !== 0xff) return false;
+    while (pos < bytes.byteLength && bytes[pos] === 0xff) pos += 1;
+    if (pos >= bytes.byteLength) return false;
+    const marker = bytes[pos]!;
+    pos += 1;
+    if (marker === 0xd9) return sawSof;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0xd8) {
+      continue;
+    }
+    if (pos + 2 > bytes.byteLength) return false;
+    const segLen = readUint16BE(bytes, pos);
+    if (segLen < 2 || pos + segLen > bytes.byteLength) return false;
+    const isSof =
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf);
+    if (isSof) {
+      if (segLen < 8) return false;
+      const height = readUint16BE(bytes, pos + 3);
+      const width = readUint16BE(bytes, pos + 5);
+      if (width === 0 || height === 0) return false;
+      sawSof = true;
+    }
+    pos += segLen;
+    if (marker === 0xda) {
+      // Entropy-coded scan data runs until a non-stuffed, non-restart marker (typically EOI 0xD9).
+      while (pos + 1 < bytes.byteLength) {
+        if (bytes[pos] === 0xff) {
+          let nextIdx = pos + 1;
+          while (nextIdx < bytes.byteLength && bytes[nextIdx] === 0xff) nextIdx += 1;
+          if (nextIdx >= bytes.byteLength) return false;
+          const scanMarker = bytes[nextIdx]!;
+          if (scanMarker === 0x00 || (scanMarker >= 0xd0 && scanMarker <= 0xd7)) {
+            pos = nextIdx + 1;
+            continue;
+          }
+          if (scanMarker === 0xd9) return sawSof;
+          pos = nextIdx - 1;
+          break;
+        }
+        pos += 1;
+      }
+      if (pos + 1 >= bytes.byteLength) return false;
+    }
+  }
+  return false;
+}
+
+function isValidGifStructure(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 14) return false;
+  const width = readUint16LE(bytes, 6);
+  const height = readUint16LE(bytes, 8);
+  if (width === 0 || height === 0) return false;
+  // Ignore trailing zero/whitespace padding some encoders append after the 0x3B trailer.
+  let end = bytes.byteLength - 1;
+  while (end > 12 && (bytes[end] === 0x00 || bytes[end] === 0x20 || bytes[end] === 0x0a)) {
+    end -= 1;
+  }
+  return bytes[end] === 0x3b;
+}
+
+function isValidWebpStructure(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 20) return false;
+  const riffSize = readUint32LE(bytes, 4);
+  if (riffSize < 12 || 8 + riffSize > bytes.byteLength) return false;
+  const c0 = bytes[12]!;
+  const c1 = bytes[13]!;
+  const c2 = bytes[14]!;
+  const c3 = bytes[15]!;
+  // Must start with VP8 , VP8L, or VP8X chunk whose declared size fits within the file.
+  const isVp8 =
+    c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && (c3 === 0x20 || c3 === 0x4c || c3 === 0x58);
+  if (!isVp8) return false;
+  const chunkSize = readUint32LE(bytes, 16);
+  if (20 + chunkSize > bytes.byteLength) return false;
+  if (c3 === 0x58) {
+    // VP8X: 10-byte payload, 24-bit (width-1) at +4..+6 and (height-1) at +7..+9.
+    if (chunkSize < 10 || bytes.byteLength < 30) return false;
+  } else if (c3 === 0x4c) {
+    // VP8L: signature byte 0x2f at offset 20.
+    if (chunkSize < 5 || bytes[20] !== 0x2f) return false;
+  } else if (c3 === 0x20) {
+    // Lossy VP8 keyframe header is at least 10 bytes with start code 9D 01 2A at +3..+5.
+    if (chunkSize < 10 || bytes[23] !== 0x9d || bytes[24] !== 0x01 || bytes[25] !== 0x2a) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Verifies both magic bytes AND container framing/dimensions so truncated or malformed files
+ * are rejected before being packaged as native MCP vision blocks.
+ */
+export function validateRasterImage(bytes: Uint8Array): SupportedMcpImageMimeType | null {
+  const mime = detectRasterImageMime(bytes);
+  if (mime === null) return null;
+  switch (mime) {
+    case "image/png":
+      return isValidPngStructure(bytes) ? mime : null;
+    case "image/jpeg":
+      return isValidJpegStructure(bytes) ? mime : null;
+    case "image/gif":
+      return isValidGifStructure(bytes) ? mime : null;
+    case "image/webp":
+      return isValidWebpStructure(bytes) ? mime : null;
+  }
+}
+
 const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
   amp: "&",
   quot: '"',
@@ -158,21 +334,49 @@ export function decodeHtmlEntitiesBasic(input: string): string {
   );
 }
 
-function parseImgAttribute(tag: string, name: string): string | undefined {
-  const regex = new RegExp(
-    `(?:^|[\\s/])${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`,
-    "i",
-  );
-  const match = regex.exec(tag);
-  if (match === null) return undefined;
-  const raw = match[1] ?? match[2] ?? match[3] ?? "";
-  return decodeHtmlEntitiesBasic(raw).trim();
+const HTML_RAW_OR_RCDATA_TAGS = new Set([
+  "script",
+  "style",
+  "textarea",
+  "title",
+  "xmp",
+  "iframe",
+  "noembed",
+  "noframes",
+  "noscript",
+]);
+
+function isHtmlSpace(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+}
+
+function isHtmlTagNameStart(ch: string | undefined): boolean {
+  if (ch === undefined) return false;
+  const code = ch.charCodeAt(0);
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function findRawTextCloseEnd(html: string, from: number, tagName: string): number {
+  const lower = html.toLowerCase();
+  const needle = `</${tagName}`;
+  let idx = from;
+  while (idx < lower.length) {
+    const hit = lower.indexOf(needle, idx);
+    if (hit === -1) return html.length;
+    const afterName = hit + needle.length;
+    const nextCh = html[afterName];
+    if (nextCh === ">" || nextCh === "/" || isHtmlSpace(nextCh)) {
+      const closeGt = html.indexOf(">", afterName);
+      return closeGt === -1 ? html.length : closeGt + 1;
+    }
+    idx = afterName;
+  }
+  return html.length;
 }
 
 /**
- * Extracts unique remote `http(s)` image URLs from an HTML email part.
- * `listed` caps the metadata preview at `limit` (default 20), while `allByUrl` retains all
- * discovered `<img>` URLs (up to 500) so explicit `remoteImageUrls` past the listing cap still work.
+ * Extracts unique remote `http(s)` `<img src>` URLs via a non-fetching HTML5 tokenizer.
+ * `listed` caps preview metadata at `limit` (20) while `allByUrl` retains up to 500 discovered URLs.
  */
 export function extractHtmlImageUrls(
   html: string,
@@ -181,22 +385,133 @@ export function extractHtmlImageUrls(
   const listed: Array<ExtractedHtmlImage> = [];
   const allByUrl = new Map<string, ExtractedHtmlImage>();
   let truncated = false;
-  const imgTagRegex = /<img\b[^>]*>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = imgTagRegex.exec(html)) !== null) {
-    const tag = match[0];
-    const rawSrc = parseImgAttribute(tag, "src");
-    if (!rawSrc || rawSrc.length > 2048) continue;
+  const len = html.length;
+  let i = 0;
+
+  while (i < len) {
+    const lt = html.indexOf("<", i);
+    if (lt === -1) break;
+    i = lt + 1;
+    if (i >= len) break;
+
+    const first = html[i];
+    // HTML comment `<!-- ... -->` (including HTML5 abrupt-closing forms) or declaration `<!...>`
+    if (first === "!") {
+      if (html.startsWith("<!--", lt)) {
+        if (html.startsWith("<!-->", lt)) {
+          i = lt + 5;
+        } else if (html.startsWith("<!--->", lt)) {
+          i = lt + 6;
+        } else {
+          const end = html.indexOf("-->", lt + 4);
+          i = end === -1 ? len : end + 3;
+        }
+      } else {
+        const end = html.indexOf(">", i + 1);
+        i = end === -1 ? len : end + 1;
+      }
+      continue;
+    }
+    // Processing instruction / bogus comment `<?...>`
+    if (first === "?") {
+      const end = html.indexOf(">", i + 1);
+      i = end === -1 ? len : end + 1;
+      continue;
+    }
+    // Closing tag `</...>`
+    if (first === "/") {
+      const end = html.indexOf(">", i + 1);
+      i = end === -1 ? len : end + 1;
+      continue;
+    }
+    if (!isHtmlTagNameStart(first)) {
+      continue;
+    }
+
+    const nameStart = i;
+    while (i < len && !isHtmlSpace(html[i]) && html[i] !== "/" && html[i] !== ">") {
+      i += 1;
+    }
+    const tagName = html.slice(nameStart, i).toLowerCase();
+    const isImg = tagName === "img";
+    let rawSrc: string | undefined;
+    let rawAlt: string | undefined;
+    let selfClosing = false;
+
+    // Parse attributes up to the real unquoted `>` closing this start tag.
+    while (i < len) {
+      while (i < len && (isHtmlSpace(html[i]) || html[i] === "/")) {
+        if (html[i] === "/" && html[i + 1] === ">") {
+          selfClosing = true;
+        }
+        i += 1;
+      }
+      if (i >= len) break;
+      if (html[i] === ">") {
+        i += 1;
+        break;
+      }
+      const attrStart = i;
+      while (
+        i < len &&
+        !isHtmlSpace(html[i]) &&
+        html[i] !== "=" &&
+        html[i] !== ">" &&
+        html[i] !== "/"
+      ) {
+        i += 1;
+      }
+      const attrName = html.slice(attrStart, i).toLowerCase();
+      while (i < len && isHtmlSpace(html[i])) i += 1;
+      let attrValue: string | undefined;
+      if (html[i] === "=") {
+        i += 1;
+        while (i < len && isHtmlSpace(html[i])) i += 1;
+        const quote = html[i];
+        if (quote === '"' || quote === "'") {
+          i += 1;
+          const valStart = i;
+          const closeQuote = html.indexOf(quote, i);
+          if (closeQuote === -1) {
+            attrValue = html.slice(valStart);
+            i = len;
+          } else {
+            attrValue = html.slice(valStart, closeQuote);
+            i = closeQuote + 1;
+          }
+        } else {
+          const valStart = i;
+          while (i < len && !isHtmlSpace(html[i]) && html[i] !== ">") {
+            i += 1;
+          }
+          attrValue = html.slice(valStart, i);
+        }
+      }
+      if (isImg && attrValue !== undefined) {
+        // HTML5 ignores duplicate attributes after the first occurrence.
+        if (attrName === "src" && rawSrc === undefined) {
+          rawSrc = decodeHtmlEntitiesBasic(attrValue).trim();
+        } else if (attrName === "alt" && rawAlt === undefined) {
+          rawAlt = decodeHtmlEntitiesBasic(attrValue).trim();
+        }
+      }
+    }
+
+    if (!selfClosing && HTML_RAW_OR_RCDATA_TAGS.has(tagName)) {
+      i = findRawTextCloseEnd(html, i, tagName);
+      continue;
+    }
+
+    if (!isImg || !rawSrc || rawSrc.length > 2048) continue;
     const parsed = URL.parse(rawSrc);
     if (parsed === null) continue;
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
     if (parsed.username !== "" || parsed.password !== "") continue;
     const normalized = parsed.toString();
     if (allByUrl.has(normalized)) continue;
-    const alt = parseImgAttribute(tag, "alt");
     const entry: ExtractedHtmlImage = {
       url: normalized,
-      ...(alt ? { alt: alt.slice(0, 200) } : {}),
+      ...(rawAlt ? { alt: rawAlt.slice(0, 200) } : {}),
     };
     if (allByUrl.size < MAX_REMOTE_EMAIL_IMAGES_SCANNED) {
       allByUrl.set(normalized, entry);
@@ -208,6 +523,7 @@ export function extractHtmlImageUrls(
     }
     if (allByUrl.size >= MAX_REMOTE_EMAIL_IMAGES_SCANNED) break;
   }
+
   return { listed, allByUrl, truncated };
 }
 
@@ -431,6 +747,7 @@ async function requestPinned(
         port: parsedUrl.port ? Number.parseInt(parsedUrl.port, 10) : isHttps ? 443 : 80,
         path: `${parsedUrl.pathname}${parsedUrl.search}`,
         method: "GET",
+        agent: false,
         headers: {
           Accept: "image/png,image/jpeg,image/gif,image/webp;q=0.9,*/*;q=0.1",
           "User-Agent": "T3Code-EmailImageLoader/1.0",
@@ -507,6 +824,11 @@ async function requestPinned(
           }
           succeed({ kind: "body", bytes: new Uint8Array(Buffer.concat(chunks, total)) });
         });
+        res.on("close", () => {
+          if (!settled && !res.complete) {
+            fail(new Error("Remote image stream closed prematurely."));
+          }
+        });
         res.on("error", (err) => fail(err instanceof Error ? err : new Error(String(err))));
       },
     );
@@ -568,10 +890,15 @@ export function fetchSafeRemoteImage(
           currentUrl = next.toString();
           continue;
         }
-        const mimeType = detectRasterImageMime(outcome.bytes);
-        if (mimeType === null) {
+        const sniffed = detectRasterImageMime(outcome.bytes);
+        if (sniffed === null) {
           options?.budget?.release(outcome.bytes.byteLength);
           throw new Error("Remote asset is not a supported raster image (PNG, JPEG, GIF, WebP).");
+        }
+        const mimeType = validateRasterImage(outcome.bytes);
+        if (mimeType === null) {
+          options?.budget?.release(outcome.bytes.byteLength);
+          throw new Error("Downloaded remote image is truncated or malformed.");
         }
         return {
           data: outcome.bytes,
