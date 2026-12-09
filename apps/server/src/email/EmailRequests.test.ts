@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   EmailRequestError,
+  type OrchestrationV2EmailAttachment,
   type OrchestrationV2EmailDraft,
   type OrchestrationV2EmailEditedField,
   type OrchestrationV2EmailRequestStatus,
@@ -55,6 +56,9 @@ const withService = <A, E>(
     readonly sent: Array<OrchestrationV2EmailDraft>;
     readonly sentAttachments: Array<ReadonlyArray<Mailer.ResolvedEmailAttachment>>;
     readonly dispatched: Array<OrchestrationV2ServerCommand>;
+    readonly withRestartedService: <B, E2>(
+      fn: (restarted: EmailRequests.EmailRequests["Service"]) => Effect.Effect<B, E2>,
+    ) => Effect.Effect<B, E2>;
   }) => Effect.Effect<A, E>,
   options: {
     readonly runStatus?: string;
@@ -84,6 +88,7 @@ const withService = <A, E>(
     let cardDraft = drafted;
     let cardInitialDraft: OrchestrationV2EmailDraft | undefined = drafted;
     let cardLastAgentDraft: OrchestrationV2EmailDraft | undefined = drafted;
+    let cardRetainedAttachments: ReadonlyArray<OrchestrationV2EmailAttachment> = [];
     let cardRevision = 1;
     let cardSeenRevision = 1;
     let cardLastEditedBy: "agent" | "user" = "agent";
@@ -217,6 +222,9 @@ const withService = <A, E>(
                     ...(cardLastAgentDraft === undefined
                       ? {}
                       : { lastAgentDraft: cardLastAgentDraft }),
+                    ...(cardRetainedAttachments.length > 0
+                      ? { retainedAttachments: cardRetainedAttachments }
+                      : {}),
                     draftRevision: cardRevision,
                     agentSeenRevision: cardSeenRevision,
                     lastEditedBy: cardLastEditedBy,
@@ -270,6 +278,27 @@ const withService = <A, E>(
               }
               recorded = true;
               emailStatus = command.emailStatus;
+              if (command.emailStatus === "pending") {
+                const byStorage = new Map<string, OrchestrationV2EmailAttachment>();
+                for (const list of [
+                  cardRetainedAttachments,
+                  cardDraft.attachments,
+                  command.draft.attachments,
+                ]) {
+                  if (!list) continue;
+                  for (const att of list) {
+                    const storageId =
+                      att.source.kind === "uploaded"
+                        ? att.source.attachmentId
+                        : att.source.stagedAttachmentId;
+                    if (storageId === undefined || storageId.startsWith("pending-")) continue;
+                    byStorage.set(storageId, att);
+                  }
+                }
+                cardRetainedAttachments = Array.from(byStorage.values());
+              } else if (command.emailStatus !== "cancelled") {
+                cardRetainedAttachments = [];
+              }
               cardDraft = command.draft;
               cardRevision = command.draftRevision ?? cardRevision;
               cardSeenRevision = command.agentSeenRevision ?? cardSeenRevision;
@@ -282,7 +311,14 @@ const withService = <A, E>(
     );
     return yield* Effect.gen(function* () {
       const service = yield* EmailRequests.EmailRequests;
-      return yield* body({ service, sent, sentAttachments, dispatched });
+      const withRestartedService = <B, E2>(
+        fn: (restarted: EmailRequests.EmailRequests["Service"]) => Effect.Effect<B, E2>,
+      ) =>
+        Effect.gen(function* () {
+          const restarted = yield* EmailRequests.EmailRequests;
+          return yield* fn(restarted);
+        }).pipe(Effect.provide(EmailRequests.layer.pipe(Layer.provide(layerDependencies))));
+      return yield* body({ service, sent, sentAttachments, dispatched, withRestartedService });
     }).pipe(Effect.provide(EmailRequests.layer.pipe(Layer.provide(layerDependencies))));
   });
 
@@ -2519,7 +2555,8 @@ it.effect(
           },
         );
 
-        // Agent full-body replacement removing an inline image prunes its orphaned inline metadata.
+        // Agent full-body replacement removing an inline image prunes its orphaned inline metadata,
+        // and passing body + removeAttachmentIds strips dangling inline tokens from the supplied body.
         yield* withService(
           ({ service }) =>
             Effect.gen(function* () {
@@ -2545,6 +2582,169 @@ it.effect(
                 },
               });
               assert.deepEqual(prunedEdit.draft.attachments, []);
+            }),
+          {
+            workspaceRoot,
+            baseDir: linkBaseDir,
+            attachmentsDir: linkAttachmentsDir,
+          },
+        );
+
+        yield* withService(
+          ({ service }) =>
+            Effect.gen(function* () {
+              const bothDraft = yield* service.draft({
+                threadId,
+                providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                requestNamespace: "test",
+                request: {
+                  to: ["alice@example.com"],
+                  subject: "Remove with body",
+                  body: "Before\n\n![Shot](t3-email-image://img-rm)\n\nAfter",
+                  attachments: [{ path: noExtPngFile, id: "img-rm", inline: true }],
+                },
+              });
+              if (bothDraft.status !== "pending") assert.fail("expected pending");
+              const edited = yield* service.editDraft({
+                threadId,
+                requestNamespace: "test",
+                request: {
+                  turnItemId: bothDraft.turnItemId,
+                  expectedRevision: 1,
+                  body: "Updated\n\n![Shot](t3-email-image://img-rm)\n\nEnd",
+                  removeAttachmentIds: ["img-rm"],
+                },
+              });
+              assert.deepEqual(edited.draft.attachments, []);
+              assert.notInclude(edited.draft.body, "t3-email-image://img-rm");
+            }),
+          {
+            workspaceRoot,
+            baseDir: linkBaseDir,
+            attachmentsDir: linkAttachmentsDir,
+          },
+        );
+
+        // Durable retainedAttachments: user uploads A, agent removes A, server restarts,
+        // user chooses "Keep mine" -> succeeds; later discard after another restart reclaims A.
+        const restartPendingId = createPendingAttachmentId("txt");
+        const restartPendingPath = resolveAttachmentPath({
+          attachmentsDir: linkAttachmentsDir,
+          attachment: {
+            type: "file",
+            id: restartPendingId,
+            name: "keep-me.txt",
+            mimeType: "text/plain",
+            sizeBytes: 9,
+          },
+        })!;
+        yield* fs.writeFileString(restartPendingPath, "KEEP_DATA");
+
+        yield* withService(
+          ({ service, withRestartedService }) =>
+            Effect.gen(function* () {
+              const created = yield* service.draft({
+                threadId,
+                providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                requestNamespace: "test",
+                request: {
+                  to: ["alice@example.com"],
+                  subject: "Restart ownership",
+                  body: "Initial",
+                },
+              });
+              if (created.status !== "pending") assert.fail("expected pending");
+
+              // User uploads attachment A and saves (rev 2).
+              const userSaved = yield* service.updateDraft({
+                threadId,
+                turnItemId: created.turnItemId,
+                baseRevision: 1,
+                draft: {
+                  account: "school",
+                  to: ["alice@example.com"],
+                  cc: [],
+                  bcc: [],
+                  subject: "Restart ownership",
+                  body: "With upload",
+                  attachments: [
+                    {
+                      id: "att-keep",
+                      filename: "keep-me.txt",
+                      mimeType: "text/plain",
+                      sizeBytes: 9,
+                      source: { kind: "uploaded", attachmentId: restartPendingId },
+                    },
+                  ],
+                },
+              });
+              const claimedAtt = userSaved.draft.attachments?.[0];
+              if (claimedAtt === undefined || claimedAtt.source.kind !== "uploaded") {
+                assert.fail("expected claimed upload");
+              }
+              const claimedPath = resolveAttachmentPathById({
+                attachmentsDir: linkAttachmentsDir,
+                attachmentId: claimedAtt.source.attachmentId,
+              })!;
+              assert.isTrue(yield* fs.exists(claimedPath));
+
+              // Agent reads rev 2 and removes attachment A (rev 3).
+              yield* service.readDraft({
+                threadId,
+                requestNamespace: "test",
+                request: { turnItemId: created.turnItemId },
+              });
+              yield* service.editDraft({
+                threadId,
+                requestNamespace: "test",
+                request: {
+                  turnItemId: created.turnItemId,
+                  expectedRevision: 2,
+                  removeAttachmentIds: ["att-keep"],
+                },
+              });
+
+              // Simulate server restart: fresh EmailRequests service has no in-memory state.
+              yield* withRestartedService((restarted) =>
+                Effect.gen(function* () {
+                  // "Keep mine": user restores attachment A on top of rev 3 -> must succeed!
+                  const kept = yield* restarted.updateDraft({
+                    threadId,
+                    turnItemId: created.turnItemId,
+                    baseRevision: 3,
+                    draft: {
+                      ...userSaved.draft,
+                      body: "Kept after restart",
+                    },
+                  });
+                  assert.equal(kept.draft.attachments?.length, 1);
+
+                  // Remove attachment A again and discard after another restart -> blob reclaimed!
+                  yield* restarted.updateDraft({
+                    threadId,
+                    turnItemId: created.turnItemId,
+                    baseRevision: kept.revision,
+                    draft: {
+                      account: "school",
+                      to: ["alice@example.com"],
+                      cc: [],
+                      bcc: [],
+                      subject: "Restart ownership",
+                      body: "Dropped",
+                    },
+                  });
+                }),
+              );
+
+              yield* withRestartedService((restartedAgain) =>
+                restartedAgain.answer({
+                  threadId,
+                  turnItemId: created.turnItemId,
+                  baseRevision: 5,
+                  answer: { type: "discard" },
+                }),
+              );
+              assert.isFalse(yield* fs.exists(claimedPath));
             }),
           {
             workspaceRoot,

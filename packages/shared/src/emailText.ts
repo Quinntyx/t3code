@@ -316,7 +316,7 @@ export function extractEmailAddress(raw: string): string {
 
 const EMAIL_IMAGE_SCHEME = "t3-email-image://";
 const EMAIL_IMAGE_LINE_PATTERN =
-  /^[ \t]*!\[((?:[^\]\\\n]|\\.)*)\]\(t3-email-image:\/\/([a-zA-Z0-9._-]+)\)[ \t]*$/;
+  /^[ \t]*!\[((?:[^\]\\\n]|\\.)*)\]\(t3-email-image:\/\/([a-zA-Z0-9._-]+)\)[ \t]*\r?$/;
 const EMAIL_IMAGE_INLINE_AT_PATTERN =
   /^!\[((?:[^\]\\\n]|\\.)*)\]\(t3-email-image:\/\/([a-zA-Z0-9._-]+)\)/;
 const INLINE_IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);

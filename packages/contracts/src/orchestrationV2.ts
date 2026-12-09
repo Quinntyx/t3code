@@ -2051,6 +2051,8 @@ const OrchestrationV2EmailRequestFields = {
   initialDraft: Schema.optional(OrchestrationV2EmailDraft),
   /** Snapshot of the agent's latest draft (`compose_email` or `edit_email_draft`), used to diff user edits. */
   lastAgentDraft: Schema.optional(OrchestrationV2EmailDraft),
+  /** Thread-owned uploaded/staged attachments retained across revisions until terminal close. */
+  retainedAttachments: Schema.optional(Schema.Array(OrchestrationV2EmailAttachment)),
   draftRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
   agentSeenRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
   lastEditedBy: Schema.optional(OrchestrationV2EmailDraftEditor),

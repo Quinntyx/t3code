@@ -273,7 +273,7 @@ const expandHomePath = (pathMod: Path.Path, rawPath: string): string => {
   return rawPath;
 };
 
-export const ownedDraftAttachmentId = (att: OrchestrationV2EmailAttachment): string | null => {
+const ownedDraftAttachmentId = (att: OrchestrationV2EmailAttachment): string | null => {
   if (att.source.kind === "uploaded") {
     return att.source.attachmentId.startsWith("pending-") ? null : att.source.attachmentId;
   }
@@ -289,6 +289,7 @@ export const cardOwnedAttachments = (
   ...(item.draft.attachments ?? []),
   ...(item.initialDraft?.attachments ?? []),
   ...(item.lastAgentDraft?.attachments ?? []),
+  ...(item.retainedAttachments ?? []),
 ];
 
 export const validateAttachmentTotals = <E>(

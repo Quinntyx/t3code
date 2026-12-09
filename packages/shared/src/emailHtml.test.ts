@@ -5,6 +5,7 @@ import {
   extractEmailImageAttachmentIds,
   formatEmailImageMarkdown,
   insertEmailImageInMarkdown,
+  parseEmailImageLine,
   removeEmailImageReferences,
   renderEmailPlainText,
 } from "./emailText.ts";
@@ -281,6 +282,10 @@ describe("renderEmailMarkdownToHtml", () => {
     expect(crlfInsert.body).toBe(
       "```ts\r\nconst x = 1;\r\n```\r\n\r\n![shot.png](t3-email-image://img-crlf)\r\n\r\nAfter",
     );
+    expect(parseEmailImageLine("![shot.png](t3-email-image://img-crlf)\r")).toEqual({
+      attachmentId: "img-crlf",
+      alt: "shot.png",
+    });
 
     // Nested backtick runs require exact run-length closing so code spans agree between extract and HTML.
     const nestedBackticks =

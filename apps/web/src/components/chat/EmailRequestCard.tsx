@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { pipe } from "effect/Function";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
+  deriveEmailAttachmentChipState,
   EMAIL_REQUEST_NO_PERMISSION_NOTE,
   EMAIL_REQUEST_PRIVACY_NOTE,
   emailDraftController,
@@ -557,16 +558,17 @@ export function EmailDraftComposer(props: {
   const uploadSingleFile = async (
     file: File,
     safeName: string,
-    releaseSlot: () => void,
     inlineImage: boolean,
-    insertCursor?: number,
-    anchorBody?: string,
-  ): Promise<{ readonly nextCursor?: number; readonly nextBody?: string }> => {
+  ): Promise<{
+    readonly attachment: OrchestrationV2EmailAttachment;
+    readonly inline: boolean;
+    readonly onAppended?: () => void;
+    readonly onClosed?: () => void;
+  } | null> => {
     const connection = readPreparedConnection(props.environmentId);
     if (!connection) {
-      releaseSlot();
       recordDraftOperationError(gt("Not connected to this environment."));
-      return {};
+      return null;
     }
     const inferredMime =
       file.type.trim() || inferImageMimeFromFilename(safeName) || "application/octet-stream";
@@ -586,7 +588,6 @@ export function EmailDraftComposer(props: {
       },
     });
     if (uploadMeta._tag !== "Success") {
-      releaseSlot();
       if (!isAtomCommandInterrupted(uploadMeta)) {
         const failure = squashAtomCommandFailure(uploadMeta);
         const detail =
@@ -599,11 +600,10 @@ export function EmailDraftComposer(props: {
             : gt("Could not upload “{name}”.", { name: safeName });
         recordDraftOperationError(detail);
       }
-      return {};
+      return null;
     }
     const uploadUrl = resolveAssetUrl(connection.httpBaseUrl, uploadMeta.value.relativeUrl);
     if (!uploadUrl) {
-      releaseSlot();
       void deleteUpload({
         environmentId: props.environmentId,
         input: { attachmentId: uploadMeta.value.attachmentId },
@@ -611,7 +611,7 @@ export function EmailDraftComposer(props: {
       recordDraftOperationError(
         gt("Could not resolve upload URL for “{name}”.", { name: safeName }),
       );
-      return {};
+      return null;
     }
     let response: Response;
     try {
@@ -621,7 +621,6 @@ export function EmailDraftComposer(props: {
         body: file,
       });
     } catch (cause) {
-      releaseSlot();
       void deleteUpload({
         environmentId: props.environmentId,
         input: { attachmentId: uploadMeta.value.attachmentId },
@@ -629,59 +628,39 @@ export function EmailDraftComposer(props: {
       throw cause;
     }
     if (!response.ok) {
-      releaseSlot();
       void deleteUpload({
         environmentId: props.environmentId,
         input: { attachmentId: uploadMeta.value.attachmentId },
       });
       recordDraftOperationError(gt("Upload failed for “{name}”.", { name: safeName }));
-      return {};
+      return null;
     }
     const attId = randomUUID();
-    const nextAttachment: OrchestrationV2EmailAttachment = {
-      id: attId,
-      filename: safeName,
-      mimeType,
-      sizeBytes: file.size,
-      ...(shouldInline
-        ? { disposition: "inline" as const, contentId: `${attId}@t3code.inline` }
-        : {}),
-      source: { kind: "uploaded", attachmentId: uploadMeta.value.attachmentId },
-    };
-    releaseSlot();
-    const appended = emailDraftController.appendAttachments(
-      props.environmentId,
-      item,
-      [nextAttachment],
-      shouldInline && insertCursor !== undefined
-        ? {
-            insertInlineAtCursor: insertCursor,
-            ...(anchorBody !== undefined ? { anchorBody } : {}),
-          }
-        : undefined,
-    );
-    if (appended === null) {
-      void deleteUpload({
-        environmentId: props.environmentId,
-        input: { attachmentId: uploadMeta.value.attachmentId },
-      });
-      return {};
-    }
-    if (shouldInline && isMountedRef.current && typeof URL.createObjectURL === "function") {
-      const blobUrl = URL.createObjectURL(file);
-      inlinePreviewUrlsRef.current[attId] = blobUrl;
-      setInlinePreviewUrls((current) => ({ ...current, [attId]: blobUrl }));
-    }
-    if (shouldInline) {
-      const tokenNeedle = `t3-email-image://${attId})`;
-      const tokenPos = appended.fields.body.indexOf(tokenNeedle);
-      const afterToken =
-        tokenPos >= 0 ? tokenPos + tokenNeedle.length : appended.fields.body.length;
-      return { nextCursor: afterToken, nextBody: appended.fields.body };
-    }
     return {
-      ...(insertCursor !== undefined ? { nextCursor: insertCursor } : {}),
-      ...(anchorBody !== undefined ? { nextBody: anchorBody } : {}),
+      attachment: {
+        id: attId,
+        filename: safeName,
+        mimeType,
+        sizeBytes: file.size,
+        ...(shouldInline
+          ? { disposition: "inline" as const, contentId: `${attId}@t3code.inline` }
+          : {}),
+        source: { kind: "uploaded", attachmentId: uploadMeta.value.attachmentId },
+      },
+      inline: shouldInline,
+      onAppended: () => {
+        if (shouldInline && isMountedRef.current && typeof URL.createObjectURL === "function") {
+          const blobUrl = URL.createObjectURL(file);
+          inlinePreviewUrlsRef.current[attId] = blobUrl;
+          setInlinePreviewUrls((current) => ({ ...current, [attId]: blobUrl }));
+        }
+      },
+      onClosed: () => {
+        void deleteUpload({
+          environmentId: props.environmentId,
+          input: { attachmentId: uploadMeta.value.attachmentId },
+        });
+      },
     };
   };
 
@@ -707,56 +686,31 @@ export function EmailDraftComposer(props: {
       recordDraftOperationError(validation.error);
     }
     if (validation.accepted.length === 0) return;
-    // Scope upload ownership across the whole batch so Send stays disabled between files,
-    // and reserve per-file count/byte budgets up front so overlapping batches enforce caps.
     const batchEntries = validation.accepted.map((candidate) => ({
+      name: candidate.name,
+      sizeBytes: candidate.file.size,
       file: candidate.file,
-      safeName: candidate.name,
       tempId: randomUUID(),
-      releaseSlot: emailDraftController.reserveUploadSlot(
-        props.environmentId,
-        item,
-        candidate.file.size,
-      ),
     }));
-    emailDraftController.beginUpload(props.environmentId, item);
     setUploading((current) => [
       ...current,
-      ...batchEntries.map(({ tempId, safeName, file }) => ({
+      ...batchEntries.map(({ tempId, name, sizeBytes }) => ({
         tempId,
-        filename: safeName,
-        sizeBytes: file.size,
+        filename: name,
+        sizeBytes,
       })),
     ]);
-    const runBatch = async () => {
-      let nextCursor = options?.insertCursor;
-      let anchorBody: string | undefined = snap.fields.body;
-      for (const { file, safeName, tempId, releaseSlot } of batchEntries) {
-        const result = await uploadSingleFile(
-          file,
-          safeName,
-          releaseSlot,
-          options?.inlineImages === true,
-          nextCursor,
-          anchorBody,
-        )
-          .catch(() => {
-            recordDraftOperationError(gt("Could not upload “{name}”.", { name: safeName }));
-            return {} as { readonly nextCursor?: number; readonly nextBody?: string };
-          })
-          .finally(() => {
-            releaseSlot();
-            setUploading((current) => current.filter((entry) => entry.tempId !== tempId));
-          });
-        nextCursor = result.nextCursor;
-        anchorBody = result.nextBody;
-        if (result.nextCursor !== undefined) {
-          setBodyCursor(result.nextCursor);
-        }
-      }
-    };
-    await runBatch().finally(() => {
-      emailDraftController.endUpload(props.environmentId, item.threadId, item.id);
+    await emailDraftController.runAttachmentUploadBatch(props.environmentId, item, batchEntries, {
+      initialCursor: options?.insertCursor,
+      upload: ({ file, name }) =>
+        uploadSingleFile(file, name, options?.inlineImages === true).catch(() => {
+          recordDraftOperationError(gt("Could not upload “{name}”.", { name }));
+          return null;
+        }),
+      onItemFinished: ({ tempId }) => {
+        setUploading((current) => current.filter((entry) => entry.tempId !== tempId));
+      },
+      onCursorAdvance: (cursor) => setBodyCursor(cursor),
     });
   };
 
@@ -1193,10 +1147,8 @@ export function EmailDraftComposer(props: {
         {fields.attachments.length > 0 || hasUploading ? (
           <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 px-3 py-2">
             {fields.attachments.map((att) => {
-              const isInline = att.disposition === "inline";
-              const isInBody = isInline && referencedInlineIds.has(att.id);
-              const isDetachedInline = isInline && !isInBody;
-              const canInline = isInlineImageMimeType(att.mimeType);
+              const { isInline, isInBody, isDetachedInline, canInline } =
+                deriveEmailAttachmentChipState(att, referencedInlineIds);
               return (
                 <span
                   key={att.id}

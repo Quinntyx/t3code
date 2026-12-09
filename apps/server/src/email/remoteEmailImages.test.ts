@@ -51,6 +51,7 @@ it("enforces strict IPv4/IPv6 SSRF allowlist, single-pass entity decoding, and s
     "100.64.0.1",
     "169.254.169.254",
     "172.16.0.1",
+    "192.88.99.1",
     "192.168.1.10",
     "::",
     "::1",

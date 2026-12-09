@@ -11865,6 +11865,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         pendingRevisionAdvances && candidateDraftRevision === existingDraftRevision
           ? existing.draft
           : command.draft;
+      const retainByStorageId = new Map<
+        string,
+        NonNullable<(typeof nextDraft)["attachments"]>[number]
+      >();
+      if (pending) {
+        for (const list of [
+          existing?.retainedAttachments,
+          existing?.draft.attachments,
+          nextDraft.attachments,
+        ]) {
+          if (!list) continue;
+          for (const att of list) {
+            const storageId =
+              att.source.kind === "uploaded"
+                ? att.source.attachmentId
+                : att.source.stagedAttachmentId;
+            if (storageId === undefined || storageId.startsWith("pending-")) continue;
+            retainByStorageId.set(storageId, att);
+          }
+        }
+      }
+      const nextRetainedAttachments = pending
+        ? Array.from(retainByStorageId.values())
+        : command.emailStatus === "cancelled"
+          ? (existing?.retainedAttachments ?? [])
+          : [];
       const turnItem: OrchestrationV2TurnItem = unchanged
         ? existing
         : {
@@ -11899,6 +11925,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             draft: nextDraft,
             ...(nextInitialDraft === undefined ? {} : { initialDraft: nextInitialDraft }),
             ...(nextLastAgentDraft === undefined ? {} : { lastAgentDraft: nextLastAgentDraft }),
+            ...(nextRetainedAttachments.length > 0
+              ? { retainedAttachments: nextRetainedAttachments }
+              : {}),
             draftRevision: nextDraftRevision,
             agentSeenRevision: nextAgentSeenRevision,
             ...(nextLastEditedBy === undefined ? {} : { lastEditedBy: nextLastEditedBy }),

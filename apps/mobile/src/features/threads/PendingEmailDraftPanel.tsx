@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import * as Effect from "effect/Effect";
 import { pipe } from "effect/Function";
 import {
+  deriveEmailAttachmentChipState,
   EMAIL_REQUEST_NO_PERMISSION_NOTE,
   EMAIL_REQUEST_PRIVACY_NOTE,
   emailDraftController,
@@ -72,23 +73,17 @@ import { useAssetUrlState } from "../../state/assets";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 
-function resolveAttachmentPreviewId(att: OrchestrationV2EmailAttachment): string | null {
-  if (!isInlineImageMimeType(att.mimeType)) return null;
-  if (att.source.kind === "uploaded") return att.source.attachmentId;
-  return att.source.stagedAttachmentId ?? null;
-}
-
 function MobileEmailImageThumb(props: {
   readonly environmentId: EnvironmentId;
   readonly attachment: OrchestrationV2EmailAttachment;
 }) {
-  const previewAttachmentId = resolveAttachmentPreviewId(props.attachment);
+  const { previewStorageId } = deriveEmailAttachmentChipState(props.attachment, new Set());
   const resource: AssetResource | null =
-    previewAttachmentId === null
+    previewStorageId === null
       ? null
       : {
           _tag: "attachment",
-          attachmentId: previewAttachmentId,
+          attachmentId: previewStorageId,
           fileName: props.attachment.filename,
           disposition: "inline",
         };
@@ -774,15 +769,9 @@ function PendingEmailDraftEditor(props: {
       }
     }
     if (eligible.length === 0) return;
-    const batchEntries = eligible.map((att) => ({
-      att,
-      releaseSlot: emailDraftController.reserveUploadSlot(props.environmentId, item, att.sizeBytes),
-    }));
-    emailDraftController.beginUpload(props.environmentId, item);
-    const uploadBatch = async () => {
-      let nextCursor = kind === "media" ? bodyCursor : undefined;
-      let anchorBody: string | undefined = latestSnap.fields.body;
-      for (const { att, releaseSlot } of batchEntries) {
+    await emailDraftController.runAttachmentUploadBatch(props.environmentId, item, eligible, {
+      initialCursor: kind === "media" ? bodyCursor : undefined,
+      upload: async (att) => {
         const mimeType =
           att.mimeType || inferImageMimeFromFilename(att.name) || "application/octet-stream";
         const uploadName = isInlineImageMimeType(mimeType)
@@ -803,11 +792,11 @@ function PendingEmailDraftEditor(props: {
               void removePersistedComposerAttachmentFile(att.fileUri);
             }
           });
-        releaseSlot();
-        if (attachmentId !== null) {
-          const attId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-          const shouldInline = kind === "media" && isInlineImageMimeType(mimeType);
-          const uploadedAttachment: OrchestrationV2EmailAttachment = {
+        if (attachmentId === null) return null;
+        const attId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        const shouldInline = kind === "media" && isInlineImageMimeType(mimeType);
+        return {
+          attachment: {
             id: attId,
             filename: att.name,
             mimeType,
@@ -816,37 +805,14 @@ function PendingEmailDraftEditor(props: {
               ? { disposition: "inline" as const, contentId: `${attId}@t3code.inline` }
               : {}),
             source: { kind: "uploaded", attachmentId },
-          };
-          const appended = emailDraftController.appendAttachments(
-            props.environmentId,
-            item,
-            [uploadedAttachment],
-            shouldInline
-              ? {
-                  ...(nextCursor !== undefined ? { insertInlineAtCursor: nextCursor } : {}),
-                  ...(anchorBody !== undefined ? { anchorBody } : {}),
-                }
-              : undefined,
-          );
-          if (appended === null) {
+          },
+          inline: shouldInline,
+          onClosed: () => {
             void releasePendingAttachmentUploads(props.environmentId, [attachmentId]);
-          } else if (shouldInline) {
-            const tokenNeedle = `t3-email-image://${attId})`;
-            const tokenPos = appended.fields.body.indexOf(tokenNeedle);
-            const afterToken =
-              tokenPos >= 0 ? tokenPos + tokenNeedle.length : appended.fields.body.length;
-            nextCursor = afterToken;
-            anchorBody = appended.fields.body;
-            setBodyCursor(afterToken);
-          }
-        }
-      }
-    };
-    await uploadBatch().finally(() => {
-      for (const { releaseSlot } of batchEntries) {
-        releaseSlot();
-      }
-      emailDraftController.endUpload(props.environmentId, item.threadId, item.id);
+          },
+        };
+      },
+      onCursorAdvance: (cursor) => setBodyCursor(cursor),
     });
   };
 
@@ -1053,10 +1019,10 @@ function PendingEmailDraftEditor(props: {
       {fields.attachments.length > 0 || pendingUploads > 0 ? (
         <View className="flex-row flex-wrap gap-2">
           {fields.attachments.map((att) => {
-            const isInline = att.disposition === "inline";
-            const isInBody = isInline && referencedInlineIds.has(att.id);
-            const isDetachedInline = isInline && !isInBody;
-            const canInline = isInlineImageMimeType(att.mimeType);
+            const { isInBody, isDetachedInline, canInline } = deriveEmailAttachmentChipState(
+              att,
+              referencedInlineIds,
+            );
             return (
               <View
                 key={att.id}

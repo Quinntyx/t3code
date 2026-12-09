@@ -363,6 +363,7 @@ function isPublicIpv4Octets(a: number, b: number, c: number, _d: number): boolea
   if (a === 169 && b === 254) return false; // Link-local / cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return false; // Private RFC 1918
   if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;
+  if (a === 192 && b === 88 && c === 99) return false; // Deprecated 6to4 relay anycast (RFC 7526)
   if (a === 192 && b === 168) return false; // Private RFC 1918
   if (a === 198 && (b === 18 || b === 19)) return false; // Benchmarking
   if (a === 198 && b === 51 && c === 100) return false;
@@ -493,7 +494,7 @@ async function resolveAndValidateHost(
     }
     return [{ address: bare, family: NodeNet.isIPv6(bare) ? 6 : 4 }];
   }
-  const lower = bare.toLowerCase();
+  const lower = bare.toLowerCase().replace(/\.+$/, "");
   if (
     options?.allowUnsafeForTest !== true &&
     (lower === "localhost" || lower.endsWith(".localhost") || lower.endsWith(".local"))
@@ -596,7 +597,15 @@ async function requestPinned(
               pinned.map((entry) => ({ address: entry.address, family: entry.family })),
             );
           } else {
-            callback(null, pinned[0]!.address, pinned[0]!.family);
+            const requestedFamily =
+              typeof lookupOptions === "object" && lookupOptions !== null
+                ? lookupOptions.family
+                : undefined;
+            const chosen =
+              (requestedFamily === 4 || requestedFamily === 6
+                ? pinned.find((entry) => entry.family === requestedFamily)
+                : undefined) ?? pinned[0]!;
+            callback(null, chosen.address, chosen.family);
           }
         },
         ...(sendSni ? { servername: bareHost } : {}),

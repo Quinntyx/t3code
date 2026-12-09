@@ -58,7 +58,6 @@ import { findAercAccount } from "./aercAccounts.ts";
 import {
   cardOwnedAttachments,
   makeEmailAttachmentOps,
-  ownedDraftAttachmentId,
   trimIncompleteTrailingUtf8,
   validateAttachmentTotals,
 } from "./emailAttachments.ts";
@@ -463,49 +462,13 @@ const make = Effect.gen(function* () {
     }
   };
 
-  // Every blob staged or claimed during a pending card's lifetime stays card-owned until terminal
-  // close so "Keep mine" can always restore user uploads and intermediate agent blobs never leak.
-  const cardTrackedBlobs = new Map<
-    TurnItemId,
-    { readonly threadId: ThreadId; readonly blobs: Map<string, OrchestrationV2EmailAttachment> }
-  >();
-
-  const recordCardBlobs = (
-    threadId: ThreadId,
-    turnItemId: TurnItemId,
-    attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
-  ) => {
-    if (attachments.length === 0) return;
-    let entry = cardTrackedBlobs.get(turnItemId);
-    for (const att of attachments) {
-      const ownedId = ownedDraftAttachmentId(att);
-      if (ownedId === null) continue;
-      if (entry === undefined) {
-        entry = { threadId, blobs: new Map() };
-        cardTrackedBlobs.set(turnItemId, entry);
-      }
-      entry.blobs.set(ownedId, att);
-    }
-  };
-
-  const allCardOwnedAttachments = (
-    item: EmailRequestItem,
-  ): ReadonlyArray<OrchestrationV2EmailAttachment> => {
-    const persisted = cardOwnedAttachments(item);
-    const tracked = cardTrackedBlobs.get(item.id);
-    if (tracked === undefined || tracked.blobs.size === 0) return persisted;
-    return [...persisted, ...tracked.blobs.values()];
-  };
-
-  const reclaimCardTrackedBlobsOnClose = Effect.fnUntraced(function* (
+  const reclaimCardOwnedBlobsOnClose = Effect.fnUntraced(function* (
     item: EmailRequestItem,
     retainedAttachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
   ) {
-    const allOwned = allCardOwnedAttachments(item);
-    cardTrackedBlobs.delete(item.id);
     yield* attachmentOps.reclaimRemovedDraftAttachments(
       item.threadId,
-      allOwned,
+      cardOwnedAttachments(item),
       retainedAttachments,
     );
   });
@@ -538,9 +501,6 @@ const make = Effect.gen(function* () {
           Effect.gen(function* () {
             if (records.thread.deletedAt !== null) {
               pruneSessionSeenForThread(threadId, new Set());
-              for (const [cardKey, entry] of cardTrackedBlobs) {
-                if (entry.threadId === threadId) cardTrackedBlobs.delete(cardKey);
-              }
               return { thread: records.thread, items: [] as Array<EmailRequestItem> };
             }
             const rolledBackRunIds = new Set(
@@ -557,11 +517,11 @@ const make = Effect.gen(function* () {
             pruneSessionSeenForThread(threadId, pendingIds);
             for (const item of items) {
               if (
-                item.emailStatus !== "pending" &&
-                cardTrackedBlobs.has(item.id) &&
+                item.emailStatus === "cancelled" &&
+                (item.retainedAttachments?.length ?? 0) > 0 &&
                 !pendingSentFinalizations.has(item.id)
               ) {
-                yield* reclaimCardTrackedBlobsOnClose(item, cardOwnedAttachments(item));
+                yield* reclaimCardOwnedBlobsOnClose(item, item.draft.attachments ?? []);
               }
             }
             return { thread: records.thread, items };
@@ -779,7 +739,6 @@ const make = Effect.gen(function* () {
               failure("orchestration_error", `Could not record the email: ${errorMessage(error)}`),
             ),
           );
-        recordCardBlobs(threadId, turnItemId, attachments);
         recordSessionSeen(threadId, turnItemId, requestNamespace, 1);
         yield* Effect.annotateCurrentSpan({ "email_request.status": "pending" });
         return pendingResult(turnItemId, 1);
@@ -1077,7 +1036,7 @@ const make = Effect.gen(function* () {
             failure("invalid_request", detail),
           ).pipe(Effect.tapError(() => attachmentOps.cleanupStagedFiles(addedResult.stagedPaths)));
 
-          if (request.body === undefined && removeIds.size > 0) {
+          if (removeIds.size > 0) {
             const readdedInlineIds = new Set(
               addedResult.attachments
                 .filter((att) => att.disposition === "inline")
@@ -1176,12 +1135,6 @@ const make = Effect.gen(function* () {
                 );
               }),
             );
-          // Retain all pending-lifetime blobs until terminal close so "Keep mine" stays atomic
-          // and intermediate staged blobs are always reclaimed when the card closes.
-          recordCardBlobs(threadId, item.id, [
-            ...(item.draft.attachments ?? []),
-            ...addedResult.attachments,
-          ]);
           recordSessionSeen(threadId, item.id, requestNamespace, nextRev);
           return {
             status: "updated" as const,
@@ -1214,7 +1167,7 @@ const make = Effect.gen(function* () {
           // committing still fails, surface `record_failed` so the client keeps the card retryable.
           yield* finalizeSentRecord(input.turnItemId, pendingSent, 0);
           if (item !== undefined) {
-            yield* reclaimCardTrackedBlobsOnClose(item, pendingSent.draft.attachments ?? []);
+            yield* reclaimCardOwnedBlobsOnClose(item, pendingSent.draft.attachments ?? []);
           }
           clearSessionSeenForCard(input.turnItemId);
           return yield* new EmailRequestError({ reason: "already_answered" });
@@ -1242,7 +1195,7 @@ const make = Effect.gen(function* () {
         const { attachments: normalizedAttachments, claimedPaths } =
           yield* attachmentOps.normalizeClientAttachments(
             input.threadId,
-            allCardOwnedAttachments(item),
+            cardOwnedAttachments(item),
             input.draft.attachments ?? [],
             workspaceCwd,
           );
@@ -1312,10 +1265,6 @@ const make = Effect.gen(function* () {
           }
           return yield* new EmailRequestError({ reason: "record_failed", cause: dispatchError });
         }
-        recordCardBlobs(input.threadId, item.id, [
-          ...(item.draft.attachments ?? []),
-          ...normalizedAttachments,
-        ]);
         return {
           draft: nextDraft,
           revision: nextRev,
@@ -1407,7 +1356,7 @@ const make = Effect.gen(function* () {
         return yield* new EmailRequestError({ reason: "already_answered" });
       }
       yield* finalizeSentRecord(item.id, pendingSent);
-      yield* reclaimCardTrackedBlobsOnClose(item, pendingSent.draft.attachments ?? []);
+      yield* reclaimCardOwnedBlobsOnClose(item, pendingSent.draft.attachments ?? []);
       clearSessionSeenForCard(item.id);
       return;
     }
@@ -1438,7 +1387,7 @@ const make = Effect.gen(function* () {
         const normalized = yield* attachmentOps
           .normalizeClientAttachments(
             input.threadId,
-            allCardOwnedAttachments(item),
+            cardOwnedAttachments(item),
             incoming.attachments ?? [],
             workspaceCwd,
           )
@@ -1523,7 +1472,7 @@ const make = Effect.gen(function* () {
         }
         return yield* new EmailRequestError({ reason: "record_failed", cause: discardError });
       }
-      yield* reclaimCardTrackedBlobsOnClose(item, discardedDraft.attachments ?? []);
+      yield* reclaimCardOwnedBlobsOnClose(item, discardedDraft.attachments ?? []);
       clearSessionSeenForCard(item.id);
       return;
     }
@@ -1542,7 +1491,7 @@ const make = Effect.gen(function* () {
     const { attachments: normalizedAttachments, claimedPaths } =
       yield* attachmentOps.normalizeClientAttachments(
         input.threadId,
-        allCardOwnedAttachments(item),
+        cardOwnedAttachments(item),
         activeIncomingAttachments,
         workspaceCwd,
       );
@@ -1585,7 +1534,7 @@ const make = Effect.gen(function* () {
     };
     pendingSentFinalizations.set(item.id, outcome);
     yield* finalizeSentRecord(item.id, outcome);
-    yield* reclaimCardTrackedBlobsOnClose(item, sent.attachments ?? []);
+    yield* reclaimCardOwnedBlobsOnClose(item, sent.attachments ?? []);
     clearSessionSeenForCard(item.id);
   });
 
@@ -1673,8 +1622,25 @@ const make = Effect.gen(function* () {
     "EmailRequests.readDraftAttachment",
   )(function* ({ threadId, request }) {
     const target = yield* resolveTargetDraft(threadId, request.turnItemId, false);
-    const item = target.item;
-    const attachment = (item.draft.attachments ?? []).find(
+    const { item, effectiveDraft } = yield* exclusive(
+      target.item.id,
+      Effect.gen(function* () {
+        const fresh = yield* loadCard(threadId, target.item.id).pipe(
+          Effect.mapError((error) =>
+            failure("orchestration_error", `Could not read email draft: ${errorMessage(error)}`),
+          ),
+        );
+        if (fresh === undefined) {
+          return yield* failure("invalid_request", `Email draft "${target.item.id}" not found.`);
+        }
+        const pendingSent = pendingSentFinalizations.get(fresh.id);
+        return {
+          item: fresh,
+          effectiveDraft: pendingSent !== undefined ? pendingSent.draft : fresh.draft,
+        };
+      }),
+    );
+    const attachment = (effectiveDraft.attachments ?? []).find(
       (candidate) => candidate.id === request.attachmentId,
     );
     if (attachment === undefined) {

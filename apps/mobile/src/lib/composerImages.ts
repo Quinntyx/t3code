@@ -504,7 +504,7 @@ export async function pickComposerMedia(input: {
     if (attachments.length >= remainingSlots) {
       error = m(
         msg("You can attach up to {max} attachments per message.", {
-          max: PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+          max: maxAttachments,
         }),
       );
       break;

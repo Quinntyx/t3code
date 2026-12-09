@@ -850,6 +850,20 @@ const make = Effect.gen(function* () {
             ] as ReadonlyArray<McpEmailImageBlock>,
           };
         }
+        // Non-raster part already extracted in full: slice directly instead of re-spawning notmuch.
+        const totalBytes = full.value.bytes.byteLength;
+        const end = Math.min(totalBytes, ATTACHMENT_CHUNK);
+        return {
+          result: {
+            contentType: full.value.contentType,
+            ...(full.value.filename === undefined ? {} : { filename: full.value.filename }),
+            base64: Buffer.from(full.value.bytes.subarray(0, end)).toString("base64"),
+            totalBytes,
+            nextOffset: end < totalBytes ? end : null,
+            untrusted: true as const,
+          },
+          images: [] as ReadonlyArray<McpEmailImageBlock>,
+        };
       }
     }
     const result = yield* attachment(request);
