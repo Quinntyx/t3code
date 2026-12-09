@@ -974,11 +974,11 @@ export const OrchestratorMcpEmailAttachmentInput = Schema.Union([
     }),
     inline: Schema.optional(Schema.Boolean).annotate({
       description:
-        "When true for an image MIME part (PNG, JPEG, GIF, WebP), embeds it inline in the HTML email via CID instead of as a file attachment.",
+        "When true for an image MIME part (PNG, JPEG, GIF, WebP), embeds inline in the HTML email via CID instead of as a file attachment.",
     }),
     id: Schema.optional(EmailInlineAttachmentId).annotate({
       description:
-        "Optional stable ID for referencing an inline image in body as `![alt](t3-email-image://<id>)`.",
+        "Optional stable ID for placing an inline image on its own line: `![alt](t3-email-image://<id>)`.",
     }),
   }),
 ]);

@@ -102,6 +102,7 @@ it("enforces strict IPv4/IPv6 SSRF allowlist, single-pass entity decoding, and s
     '<!-- <img src="https://comment.example/secret.png"> -->',
     '<script>const x = "<img src=\\"https://script.example/a.png\\">";</script>',
     '<style>/* <img src="https://style.example/b.png"> */</style>',
+    '<style/><img src="https://selfclose-style.example/d.png"></style>',
     '<textarea><img src="https://textarea.example/c.png"></textarea>',
     '<img data-note=\'src="https://fake.example/attr.png"\' alt="a > b" src="https://real.example/ok.png">',
   ].join("\n");

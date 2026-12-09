@@ -10,6 +10,15 @@ import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
 import {
+  adoptServerSnapshotCore,
+  applySyncConflictCore,
+  applySyncSuccessCore,
+  createInitialDraftSessionCore,
+  reconcileCoreWithItem,
+  type DraftSessionCore,
+  type EmailDraftSnapshot,
+} from "./emailDraftSession.ts";
+import {
   applyResolvedEmailReply,
   emailComposerFields,
   emailDraftFromFields,
@@ -24,6 +33,14 @@ import {
   type EmailDraftSyncTransport,
   type EmailRequestItem,
 } from "./emailRequestTransforms.ts";
+
+export type { EmailDraftSnapshot } from "./emailDraftSession.ts";
+export {
+  createEmailReplySearchController,
+  type EmailReplySearchController,
+  type EmailReplySearchOutcome,
+  type EmailReplySearchSnapshot,
+} from "./emailReplySearch.ts";
 
 export {
   applyResolvedEmailReply,
@@ -58,39 +75,16 @@ export {
 const DRAFT_SYNC_DEBOUNCE_MS = 250;
 const CHAT_SEND_FLUSH_TIMEOUT_MS = 1_200;
 
-export interface EmailDraftSnapshot {
-  readonly fields: EmailComposerFields;
-  readonly baseRevision: number;
-  readonly seenServerRevision: number;
-  readonly dirty: boolean;
-  readonly answering: boolean;
-  readonly agentConflictRevision: number | null;
-  readonly agentConflictByAgent: boolean;
-  readonly syncError: string | null;
-  /** Per-draft error from async operations (uploads, reply lookups) that survives pagination remounts. */
-  readonly operationError: string | null;
-  readonly pendingUploads: number;
-  readonly pendingUploadFileCount: number;
-  readonly pendingUploadBytes: number;
-  readonly pendingReplyResolutions: number;
-  /** Monotonic counter incremented when the body is replaced from outside user typing (e.g. agent edit). */
-  readonly externalBodyVersion: number;
-}
-
-interface DraftSession {
+interface DraftSession extends DraftSessionCore {
   readonly key: string;
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly turnItemId: EmailRequestItem["id"];
   snapshot: EmailDraftSnapshot;
-  /** Authoritative server snapshot; always advances atomically as a `(serverRevision, serverDraft)` pair. */
   serverRevision: number;
   serverDraft: OrchestrationV2EmailDraft;
-  /** Monotonic epoch bumped on accept/keep/clear/clean-reconcile to discard stale in-flight RPC replies. */
   syncEpoch: number;
-  /** Monotonic counter bumped on every local user edit so canonical server responses never trigger retry loops. */
   localEditVersion: number;
-  /** Monotonic sequence, active token, and field baseline for per-draft reply lookups so stale results or post-pick user edits are respected. */
   replyOpSeq: number;
   activeReplyOpId: number | null;
   replyBaseline: Pick<EmailComposerFields, "account" | "to" | "cc" | "bcc" | "subject"> | null;
@@ -98,6 +92,17 @@ interface DraftSession {
   syncTimer: ReturnType<typeof setTimeout> | null;
   syncLoop: Promise<boolean> | null;
   resyncRequested: boolean;
+}
+
+function applyCoreToSession(session: DraftSession, core: DraftSessionCore): void {
+  session.snapshot = core.snapshot;
+  session.serverRevision = core.serverRevision;
+  session.serverDraft = core.serverDraft;
+  session.syncEpoch = core.syncEpoch;
+  session.localEditVersion = core.localEditVersion;
+  session.replyOpSeq = core.replyOpSeq;
+  session.activeReplyOpId = core.activeReplyOpId;
+  session.replyBaseline = core.replyBaseline;
 }
 
 export interface ClosedDirtyEmailDraft {
@@ -196,37 +201,14 @@ function createSession(
   item: Pick<EmailRequestItem, "id" | "threadId" | "draft" | "draftRevision">,
   transport?: EmailDraftSyncTransport,
 ): DraftSession {
-  const rev = item.draftRevision ?? 1;
-  const fields = emailComposerFields(item.draft);
   const key = sessionKey(environmentId, item.threadId, item.id);
+  const initialCore = createInitialDraftSessionCore(item);
   const session: DraftSession = {
+    ...initialCore,
     key,
     environmentId,
     threadId: item.threadId,
     turnItemId: item.id,
-    snapshot: {
-      fields,
-      baseRevision: rev,
-      seenServerRevision: rev,
-      dirty: false,
-      answering: false,
-      agentConflictRevision: null,
-      agentConflictByAgent: false,
-      syncError: null,
-      operationError: null,
-      pendingUploads: 0,
-      pendingUploadFileCount: 0,
-      pendingUploadBytes: 0,
-      pendingReplyResolutions: 0,
-      externalBodyVersion: 0,
-    },
-    serverRevision: rev,
-    serverDraft: item.draft,
-    syncEpoch: 0,
-    localEditVersion: 0,
-    replyOpSeq: 0,
-    activeReplyOpId: null,
-    replyBaseline: null,
     transport: transport ?? null,
     syncTimer: null,
     syncLoop: null,
@@ -246,20 +228,8 @@ function clearSession(session: DraftSession): void {
   notifyKey(session.key);
 }
 
-function replyHeadersChanged(
-  left: OrchestrationV2EmailDraft,
-  right: OrchestrationV2EmailDraft,
-): boolean {
-  return (
-    JSON.stringify([left.replyTo ?? null, left.inReplyTo ?? null, left.references ?? []]) !==
-    JSON.stringify([right.replyTo ?? null, right.inReplyTo ?? null, right.references ?? []])
-  );
-}
-
 /**
  * Atomically adopts an authoritative server `(revision, draft)` pair into a session.
- * Invalidates an in-flight reply lookup only when explicitly requested (e.g. `acceptAgentVersion`)
- * or when the adopted server draft changed reply headers; unrelated body edits preserve the lookup.
  */
 function adoptServerSnapshot(
   session: DraftSession,
@@ -274,97 +244,24 @@ function adoptServerSnapshot(
     clearTimeout(session.syncTimer);
     session.syncTimer = null;
   }
-  const previousServerDraft = session.serverDraft;
-  if (rev >= session.serverRevision) {
-    session.serverRevision = rev;
-    session.serverDraft = draft;
-  }
-  session.syncEpoch += 1;
   session.resyncRequested = false;
-  const nextFields = emailComposerFields(session.serverDraft);
-  const shouldInvalidateReply =
-    options?.invalidateReplyLookup === true ||
-    replyHeadersChanged(previousServerDraft, session.serverDraft);
-  if (shouldInvalidateReply) {
-    session.replyOpSeq += 1;
-    session.activeReplyOpId = null;
-    session.replyBaseline = null;
-  } else if (session.activeReplyOpId !== null) {
-    // Keep the user's pending reply lookup alive across unrelated server edits (e.g. body tweaks)
-    // and advance the header baseline to the adopted server headers.
-    session.replyBaseline = {
-      account: nextFields.account,
-      to: nextFields.to,
-      cc: nextFields.cc,
-      bcc: nextFields.bcc,
-      subject: nextFields.subject,
-    };
-  }
-  const bodyChanged =
-    options?.forceExternalBody === true || nextFields.body !== session.snapshot.fields.body;
-  session.snapshot = {
-    ...session.snapshot,
-    fields: nextFields,
-    baseRevision: session.serverRevision,
-    seenServerRevision: session.serverRevision,
-    dirty: false,
-    agentConflictRevision: null,
-    agentConflictByAgent: false,
-    syncError: null,
-    ...(shouldInvalidateReply ? { pendingReplyResolutions: 0 } : {}),
-    externalBodyVersion: session.snapshot.externalBodyVersion + (bodyChanged ? 1 : 0),
-  };
+  applyCoreToSession(session, adoptServerSnapshotCore(session, rev, draft, options));
 }
 
 function reconcileSessionWithItem(
   session: DraftSession,
   item: Pick<EmailRequestItem, "draft" | "draftRevision" | "lastEditedBy">,
 ): boolean {
-  const incomingRev = item.draftRevision ?? 1;
-  if (incomingRev < session.serverRevision) {
-    return false;
-  }
-  if (incomingRev === session.serverRevision) {
-    // Keep serverDraft fresh and upgrade agent attribution if `draft_conflict` beat the WS projection.
-    session.serverDraft = item.draft;
-    if (
-      session.snapshot.agentConflictRevision !== null &&
-      item.lastEditedBy === "agent" &&
-      !session.snapshot.agentConflictByAgent
-    ) {
-      session.snapshot = {
-        ...session.snapshot,
-        agentConflictByAgent: true,
-      };
-      return true;
+  const next = reconcileCoreWithItem(session, item, session.syncLoop !== null);
+  if (next.adoptedClean) {
+    if (session.syncTimer !== null) {
+      clearTimeout(session.syncTimer);
+      session.syncTimer = null;
     }
-    return false;
+    session.resyncRequested = false;
   }
-  if (!session.snapshot.dirty && session.syncLoop === null) {
-    adoptServerSnapshot(session, incomingRev, item.draft);
-    return true;
-  }
-  // Advance the authoritative `(serverRevision, serverDraft)` pair atomically.
-  session.serverRevision = incomingRev;
-  session.serverDraft = item.draft;
-
-  const localDraft = emailDraftFromFields(session.snapshot.fields);
-  const matchesServer = emailDraftsEqual(localDraft, item.draft);
-  const nextConflict = matchesServer
-    ? null
-    : item.lastEditedBy === "agent" || session.snapshot.agentConflictRevision !== null
-      ? incomingRev
-      : session.snapshot.agentConflictRevision;
-  session.snapshot = {
-    ...session.snapshot,
-    seenServerRevision: incomingRev,
-    agentConflictRevision: nextConflict,
-    agentConflictByAgent:
-      nextConflict === null
-        ? false
-        : item.lastEditedBy === "agent" || session.snapshot.agentConflictByAgent,
-  };
-  return true;
+  applyCoreToSession(session, next.core);
+  return next.changed;
 }
 
 function runSerializedSync(session: DraftSession): Promise<boolean> {
@@ -434,21 +331,15 @@ function runSerializedSync(session: DraftSession): Promise<boolean> {
         if (!res.ok) {
           if (res.conflict) {
             allSucceeded = false;
-            if (
-              res.currentRevision !== undefined &&
-              res.currentDraft !== undefined &&
-              res.currentRevision >= session.serverRevision
-            ) {
-              session.serverRevision = res.currentRevision;
-              session.serverDraft = res.currentDraft;
-            }
-            session.snapshot = {
-              ...session.snapshot,
-              seenServerRevision: session.serverRevision,
-              agentConflictRevision: Math.max(session.serverRevision, sentBaseRevision + 1),
-              agentConflictByAgent: session.snapshot.agentConflictByAgent,
-              syncError: null,
-            };
+            applyCoreToSession(
+              session,
+              applySyncConflictCore(
+                session,
+                sentBaseRevision,
+                res.currentDraft,
+                res.currentRevision,
+              ),
+            );
             notifyKey(session.key);
           } else if (res.closed) {
             // Draft was answered or removed elsewhere; preserve unsaved text for recovery, then evict
@@ -465,109 +356,19 @@ function runSerializedSync(session: DraftSession): Promise<boolean> {
           }
           break;
         }
-        // Merge server-owned attachment metadata (claimed upload IDs, measured sizeBytes, sniffed
-        // mimeType) while preserving any user disposition toggle made after this save began.
-        const sentAttachmentsById = new Map(
-          (draftToSend.attachments ?? []).map((att) => [att.id, att]),
-        );
-        const serverAttachmentsById = new Map(
-          (res.result.draft.attachments ?? []).map((att) => [att.id, att]),
-        );
-        const mergedAttachments = session.snapshot.fields.attachments.map((current) => {
-          const serverAtt = serverAttachmentsById.get(current.id);
-          if (serverAtt === undefined) return current;
-          const sentAtt = sentAttachmentsById.get(current.id);
-          const localDispositionChanged =
-            sentAtt !== undefined && current.disposition !== sentAtt.disposition;
-          if (!localDispositionChanged) {
-            return serverAtt;
-          }
-          if (current.disposition === "inline") {
-            return {
-              ...serverAtt,
-              disposition: "inline" as const,
-              ...(current.contentId !== undefined ? { contentId: current.contentId } : {}),
-            };
-          }
-          const { disposition: _disp, contentId: _cid, ...withoutInline } = serverAtt;
-          return withoutInline;
-        });
-        const attachmentsChanged = mergedAttachments.some(
-          (att, index) => att !== session.snapshot.fields.attachments[index],
-        );
-        const nextFields = attachmentsChanged
-          ? { ...session.snapshot.fields, attachments: mergedAttachments }
-          : session.snapshot.fields;
-
-        const userEditedDuringFlight = session.localEditVersion !== sentEditVersion;
-        // If a newer server revision arrived while this save was in flight:
-        // - If the user made NO edits after this save, the newer server revision already built on
-        //   it (clean ancestor ACK) -> adopt the newer server snapshot without a false conflict.
-        // - If the user kept typing after this save, preserve their text and surface the conflict.
-        if (res.result.revision < session.serverRevision) {
-          if (!userEditedDuringFlight) {
-            adoptServerSnapshot(session, session.serverRevision, session.serverDraft, {
-              invalidateReplyLookup: replyHeadersChanged(res.result.draft, session.serverDraft),
-            });
-            notifyKey(session.key);
-            break;
-          }
-          allSucceeded = false;
-          session.snapshot = {
-            ...session.snapshot,
-            fields: nextFields,
-            baseRevision: res.result.revision,
-            seenServerRevision: session.serverRevision,
-            dirty: true,
-            agentConflictRevision: session.serverRevision,
-            syncError: null,
-          };
-          notifyKey(session.key);
+        const applied = applySyncSuccessCore(session, draftToSend, sentEditVersion, res.result);
+        if (applied.clearTimer && session.syncTimer !== null) {
+          clearTimeout(session.syncTimer);
+          session.syncTimer = null;
+        }
+        applyCoreToSession(session, applied.core);
+        allSucceeded = applied.allSucceeded;
+        notifyKey(session.key);
+        if (!applied.allSucceeded || applied.clearTimer) {
           break;
         }
-
-        session.serverRevision = res.result.revision;
-        session.serverDraft = res.result.draft;
-        if (!userEditedDuringFlight) {
-          // Keep raw typing strings intact (trailing commas, semicolons, spaces) whenever the
-          // normalized wire draft already matches the server response; adopt canonical fields only
-          // if the server materially transformed another field so autosave never enters a retry loop.
-          const canonicalMatchesLocal = emailDraftsEqual(
-            emailDraftFromFields(nextFields),
-            res.result.draft,
-          );
-          const resolvedFields = canonicalMatchesLocal
-            ? nextFields
-            : emailComposerFields(res.result.draft);
-          const bodyNormalized = !canonicalMatchesLocal && resolvedFields.body !== nextFields.body;
-          session.snapshot = {
-            ...session.snapshot,
-            fields: resolvedFields,
-            baseRevision: res.result.revision,
-            seenServerRevision: res.result.revision,
-            dirty: false,
-            agentConflictRevision: null,
-            agentConflictByAgent: false,
-            syncError: null,
-            externalBodyVersion: session.snapshot.externalBodyVersion + (bodyNormalized ? 1 : 0),
-          };
-          notifyKey(session.key);
-        } else {
-          const latestDraft = emailDraftFromFields(nextFields);
-          const stillMatches = emailDraftsEqual(latestDraft, res.result.draft);
-          session.snapshot = {
-            ...session.snapshot,
-            fields: nextFields,
-            baseRevision: res.result.revision,
-            seenServerRevision: res.result.revision,
-            dirty: !stillMatches,
-            agentConflictRevision: null,
-            syncError: null,
-          };
-          notifyKey(session.key);
-          if (!stillMatches) {
-            session.resyncRequested = true;
-          }
+        if (applied.resyncRequested) {
+          session.resyncRequested = true;
         }
       } while (session.resyncRequested);
       return allSucceeded;
@@ -1005,6 +806,25 @@ export const emailDraftController = {
       pendingReplyResolutions: 0,
     };
     notifyKey(key);
+  },
+
+  /** Shared reply-target lookup lifecycle used by both web and mobile pickers. */
+  async resolveReplyTarget(
+    environmentId: EnvironmentId,
+    item: Pick<EmailRequestItem, "id" | "threadId" | "accounts" | "draft" | "draftRevision">,
+    options: {
+      readonly replyAll: boolean;
+      readonly resolve: () => Promise<EmailResolveReplyResult | null>;
+    },
+  ): Promise<boolean> {
+    const opId = this.beginReplyResolution(environmentId, item);
+    try {
+      const resolved = await options.resolve();
+      if (resolved === null) return false;
+      return this.applyReplyResolution(environmentId, item, opId, resolved, options.replyAll);
+    } finally {
+      this.endReplyResolution(environmentId, item.threadId, item.id, opId);
+    }
   },
 
   /** Shared Send/Discard orchestration: locks the draft across remounts, flushes edits, dispatches answer, and ingests conflicts. */

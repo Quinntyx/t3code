@@ -1990,14 +1990,18 @@ export const OrchestrationV2EmailAttachmentSource = Schema.Union([
 ]);
 export type OrchestrationV2EmailAttachmentSource = typeof OrchestrationV2EmailAttachmentSource.Type;
 
+const EmailHeaderSafeString = TrimmedNonEmptyString.check(
+  Schema.isPattern(/^[^\r\n\0\x01-\x1f\x7f]+$/),
+);
+
 export const OrchestrationV2EmailAttachment = Schema.Struct({
   id: TrimmedNonEmptyString,
-  filename: TrimmedNonEmptyString,
-  mimeType: TrimmedNonEmptyString,
+  filename: EmailHeaderSafeString,
+  mimeType: EmailHeaderSafeString,
   sizeBytes: Schema.Number,
   source: OrchestrationV2EmailAttachmentSource,
   disposition: Schema.optional(Schema.Literals(["attachment", "inline"])),
-  contentId: Schema.optional(TrimmedNonEmptyString),
+  contentId: Schema.optional(EmailHeaderSafeString),
 });
 export type OrchestrationV2EmailAttachment = typeof OrchestrationV2EmailAttachment.Type;
 

@@ -14,6 +14,7 @@ import {
   type EmailMessageSummary,
   type EmailRemoteImage,
 } from "@t3tools/contracts";
+import { parseEmailAddressList } from "@t3tools/shared/emailText";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -117,6 +118,39 @@ export function decodeRfc2047Header(raw: string): string {
       }
     },
   );
+}
+
+const ADDRESS_LIST_HEADERS = new Set(["reply-to", "from", "to", "cc"]);
+
+function quoteRfc5322DisplayName(name: string): string {
+  const trimmed = name.trim();
+  if (trimmed.length === 0) return "";
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) return trimmed;
+  if (/[,;<>@()[\]\\:."]/.test(trimmed)) {
+    return `"${trimmed.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  }
+  return trimmed;
+}
+
+/**
+ * Splits an RFC 5322 address-list header BEFORE decoding RFC 2047 encoded-words, quoting decoded
+ * display names that contain commas or other RFC 5322 specials so recipients are never split.
+ */
+export function decodeRfc2047AddressHeader(raw: string): string {
+  if (!raw.includes("=?")) return raw;
+  const parts = parseEmailAddressList(raw);
+  if (parts.length === 0) return decodeRfc2047Header(raw);
+  return parts
+    .map((entry) => {
+      const angleMatch = /^(.*?)<([^<>]+)>(.*)$/.exec(entry);
+      if (angleMatch === null) return decodeRfc2047Header(entry);
+      const decodedName = decodeRfc2047Header(angleMatch[1] ?? "").trim();
+      const addr = angleMatch[2]!.trim();
+      const tail = decodeRfc2047Header(angleMatch[3] ?? "").trim();
+      const quoted = quoteRfc5322DisplayName(decodedName);
+      return `${quoted ? `${quoted} ` : ""}<${addr}>${tail ? ` ${tail}` : ""}`;
+    })
+    .join(", ");
 }
 
 export class MailInbox extends Context.Service<
@@ -946,7 +980,9 @@ const make = Effect.gen(function* () {
       if (match?.[1] && match[2]) {
         const lower = match[1].toLowerCase();
         if (!existingLower.has(lower)) {
-          headers[lower] = decodeRfc2047Header(match[2]);
+          headers[lower] = ADDRESS_LIST_HEADERS.has(lower)
+            ? decodeRfc2047AddressHeader(match[2])
+            : decodeRfc2047Header(match[2]);
           existingLower.add(lower);
         }
       }

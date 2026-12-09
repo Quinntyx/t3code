@@ -1841,9 +1841,9 @@ it.effect(
         assert.equal(firstSendErr.reason, "record_failed");
         assert.equal(sendCount, 1);
 
-        // While sent finalization is still failing, updateDraft surfaces record_failed (never
-        // evicting the client session with a bogus closed-elsewhere banner) and readDraft reports
-        // the delivered revision/editor.
+        // While sent finalization is still failing, updateDraft and discard both surface
+        // record_failed (never evicting the client session with a bogus closed-elsewhere banner)
+        // and readDraft reports the delivered revision/editor.
         const editWhileFailingErr = yield* service
           .updateDraft({
             threadId,
@@ -1853,6 +1853,15 @@ it.effect(
           })
           .pipe(Effect.flip);
         assert.equal(editWhileFailingErr.reason, "record_failed");
+        const discardWhileFailingErr = yield* service
+          .answer({
+            threadId,
+            turnItemId: createdTurnItemId,
+            baseRevision: 1,
+            answer: { type: "discard", draft: cardState!.draft },
+          })
+          .pipe(Effect.flip);
+        assert.equal(discardWhileFailingErr.reason, "record_failed");
         const readPendingSent = yield* service.readDraft({
           threadId,
           requestNamespace: "test",
@@ -1860,18 +1869,18 @@ it.effect(
         });
         assert.equal(readPendingSent.status, "sent");
 
-        // Once the DB recovers, even a dirty-draft flush (updateDraft) commits the delivered send
-        // WITHOUT calling mailer.send again, then rejects the stale edit as already_answered.
+        // Once the DB recovers, even a discard attempt commits the delivered send WITHOUT calling
+        // mailer.send again, then rejects the stale discard as already_answered.
         failSentRecord = false;
-        const editAfterRecoveryErr = yield* service
-          .updateDraft({
+        const discardAfterRecoveryErr = yield* service
+          .answer({
             threadId,
             turnItemId: createdTurnItemId,
             baseRevision: 1,
-            draft: { ...cardState!.draft, body: "Too late" },
+            answer: { type: "discard", draft: cardState!.draft },
           })
           .pipe(Effect.flip);
-        assert.equal(editAfterRecoveryErr.reason, "already_answered");
+        assert.equal(discardAfterRecoveryErr.reason, "already_answered");
         assert.equal(sendCount, 1);
         assert.equal(cardState!.status, "sent");
       }).pipe(Effect.provide(EmailRequests.layer.pipe(Layer.provide(deps))));

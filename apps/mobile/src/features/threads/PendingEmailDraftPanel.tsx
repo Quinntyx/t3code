@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import * as Effect from "effect/Effect";
 import { pipe } from "effect/Function";
 import {
+  createEmailReplySearchController,
   deriveEmailAttachmentChipState,
   EMAIL_REQUEST_NO_PERMISSION_NOTE,
   EMAIL_REQUEST_PRIVACY_NOTE,
@@ -523,29 +524,42 @@ function PendingEmailDraftEditor(props: {
   const [error, setError] = useState<string | null>(null);
   const [bodyCursor, setBodyCursor] = useState<number | undefined>(undefined);
 
-  // Reply picker modal state
-  const [replyModalOpen, setReplyModalOpenState] = useState(false);
+  // Reply picker modal state backed by shared client-runtime search controller
+  const [replySearch] = useState(() =>
+    createEmailReplySearchController({ defaultAccount: fields.account }),
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- binds the headless reply search controller to the current environment RPC and locale handles
+  useEffect(() => {
+    replySearch.setSearch(async (input) => {
+      const result = await searchInboxRpc({
+        environmentId: props.environmentId,
+        input,
+      });
+      if (result._tag === "Success") {
+        return { kind: "success", value: result.value };
+      }
+      if (isAtomCommandInterrupted(result)) {
+        return { kind: "interrupted" };
+      }
+      return { kind: "error", message: gt("Could not search inbox right now.") };
+    });
+  }, [replySearch, props.environmentId, searchInboxRpc, gt]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels pending reply-search timers and in-flight updates when the panel unmounts
+  useEffect(() => () => replySearch.dispose(), [replySearch]);
+  const {
+    open: replyModalOpen,
+    query: replyQuery,
+    selectedAccount: replyAccount,
+    accounts: replyAccounts,
+    loading: replyLoading,
+    available: replyAvailable,
+    unavailableReason: replyUnavailableReason,
+    messages: replyMessages,
+  } = useSyncExternalStore(replySearch.subscribe, replySearch.getSnapshot, replySearch.getSnapshot);
   const setReplyModalOpen = (open: boolean) => {
-    setReplyModalOpenState(open);
+    replySearch.setOpen(open, fields.account);
     onReplyModalOpenChange?.(itemId, open);
   };
-  const [replyQuery, setReplyQuery] = useState("");
-  const [replyAccount, setReplyAccount] = useState<string | undefined>(fields.account);
-  const [syncedDraftAccount, setSyncedDraftAccount] = useState(fields.account);
-  if (fields.account !== syncedDraftAccount) {
-    setSyncedDraftAccount(fields.account);
-    setReplyAccount(fields.account);
-  }
-  const [replyAccounts, setReplyAccounts] = useState<ReadonlyArray<string>>([]);
-  const [replyLoading, setReplyLoading] = useState(false);
-  const [replyAvailable, setReplyAvailable] = useState<boolean | null>(null);
-  const [replyUnavailableReason, setReplyUnavailableReason] = useState<string | null>(null);
-  const [replyMessages, setReplyMessages] = useState<ReadonlyArray<EmailMessageSummary>>([]);
-  const replySearchSeqRef = useRef(0);
-  const skipNextReplyAccountSearchRef = useRef<{
-    readonly account: string;
-    readonly query: string;
-  } | null>(null);
 
   const showCopies = showCopiesManual;
   const visibleError = error ?? operationError ?? snapshot.syncError;
@@ -625,56 +639,6 @@ function PendingEmailDraftEditor(props: {
       applyLocalChange({ ...latest, [field]: value }, field === "account");
     };
 
-  const runReplySearch = useEffectEvent(async (queryText: string, accountFilter?: string) => {
-    const seq = ++replySearchSeqRef.current;
-    setReplyLoading(true);
-    const result = await searchInboxRpc({
-      environmentId: props.environmentId,
-      input: {
-        ...(accountFilter ? { account: accountFilter } : {}),
-        query: queryText.trim(),
-        limit: 15,
-      },
-    });
-    if (seq !== replySearchSeqRef.current) return;
-    setReplyLoading(false);
-    if (result._tag !== "Success") {
-      if (!isAtomCommandInterrupted(result)) {
-        setReplyAvailable(false);
-        setReplyUnavailableReason(gt("Could not search inbox right now."));
-      }
-      return;
-    }
-    setReplyAvailable(result.value.available);
-    setReplyUnavailableReason(result.value.unavailableReason ?? null);
-    setReplyAccounts(result.value.accounts);
-    const resolvedAccount = result.value.account ?? result.value.accounts[0];
-    if (resolvedAccount && resolvedAccount !== replyAccount) {
-      // Skip only if the user has not typed a newer query while this fallback search was running.
-      skipNextReplyAccountSearchRef.current = { account: resolvedAccount, query: queryText };
-      setReplyAccount(resolvedAccount);
-    }
-    setReplyMessages(result.value.messages);
-  });
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- debounces inbox search when the Reply-to modal is open
-  useEffect(() => {
-    if (!replyModalOpen) return;
-    const skip = skipNextReplyAccountSearchRef.current;
-    if (skip !== null && skip.account === replyAccount && skip.query === replyQuery) {
-      skipNextReplyAccountSearchRef.current = null;
-      return;
-    }
-    skipNextReplyAccountSearchRef.current = null;
-    const timer = setTimeout(
-      () => {
-        void runReplySearch(replyQuery, replyAccount);
-      },
-      replyQuery ? 220 : 0,
-    );
-    return () => clearTimeout(timer);
-  }, [replyModalOpen, replyQuery, replyAccount]);
-
   const closeReplyModal = () => {
     Keyboard.dismiss();
     setReplyModalOpen(false);
@@ -683,35 +647,28 @@ function PendingEmailDraftEditor(props: {
   const handlePickReply = async (message: EmailMessageSummary, replyAll: boolean) => {
     setError(null);
     closeReplyModal();
-    const opId = emailDraftController.beginReplyResolution(props.environmentId, item);
-    const runLookup = async () => {
-      const result = await resolveReplyRpc({
-        environmentId: props.environmentId,
-        input: {
-          ref: { account: message.account, messageId: message.messageId },
-          replyAll,
-        },
-      });
-      if (result._tag !== "Success") {
-        if (!isAtomCommandInterrupted(result)) {
-          pipe(
-            squashAtomCommandFailure(result),
-            (f) => emailRequestFailureMessage(f, m),
-            recordDraftOperationError,
-          );
+    await emailDraftController.resolveReplyTarget(props.environmentId, item, {
+      replyAll,
+      resolve: async () => {
+        const result = await resolveReplyRpc({
+          environmentId: props.environmentId,
+          input: {
+            ref: { account: message.account, messageId: message.messageId },
+            replyAll,
+          },
+        });
+        if (result._tag !== "Success") {
+          if (!isAtomCommandInterrupted(result)) {
+            pipe(
+              squashAtomCommandFailure(result),
+              (f) => emailRequestFailureMessage(f, m),
+              recordDraftOperationError,
+            );
+          }
+          return null;
         }
-        return;
-      }
-      emailDraftController.applyReplyResolution(
-        props.environmentId,
-        item,
-        opId,
-        result.value,
-        replyAll,
-      );
-    };
-    await runLookup().finally(() => {
-      emailDraftController.endReplyResolution(props.environmentId, item.threadId, item.id, opId);
+        return result.value;
+      },
     });
   };
 
@@ -1266,7 +1223,7 @@ function PendingEmailDraftEditor(props: {
               accessibilityLabel={gt("Search inbox")}
               placeholder={gt("Search inbox (sender, subject…)")}
               value={replyQuery}
-              onChangeText={setReplyQuery}
+              onChangeText={(next) => replySearch.setQuery(next)}
               autoCapitalize="none"
             />
             {replyAccounts.length > 1 ? (
@@ -1278,7 +1235,7 @@ function PendingEmailDraftEditor(props: {
                       key={acc}
                       accessibilityRole="radio"
                       accessibilityState={{ selected }}
-                      onPress={() => setReplyAccount(acc)}
+                      onPress={() => replySearch.setSelectedAccount(acc)}
                       className={cn(
                         "rounded-full border px-3 py-1 active:opacity-80",
                         selected ? "border-primary bg-primary" : "border-border bg-input",

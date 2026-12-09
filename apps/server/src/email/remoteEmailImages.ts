@@ -265,14 +265,10 @@ export function extractHtmlImageUrls(
     const isImg = tagName === "img";
     let rawSrc: string | undefined;
     let rawAlt: string | undefined;
-    let selfClosing = false;
 
     // Parse attributes up to the real unquoted `>` closing this start tag.
     while (i < len) {
       while (i < len && (isHtmlSpace(html[i]) || html[i] === "/")) {
-        if (html[i] === "/" && html[i + 1] === ">") {
-          selfClosing = true;
-        }
         i += 1;
       }
       if (i >= len) break;
@@ -326,7 +322,8 @@ export function extractHtmlImageUrls(
       }
     }
 
-    if (!selfClosing && HTML_RAW_OR_RCDATA_TAGS.has(tagName)) {
+    // HTML5 rawtext/RCDATA elements are never self-closing in HTML documents.
+    if (HTML_RAW_OR_RCDATA_TAGS.has(tagName)) {
       lowerHtml ??= html.toLowerCase();
       i = findRawTextCloseEnd(html, lowerHtml, i, tagName);
       continue;

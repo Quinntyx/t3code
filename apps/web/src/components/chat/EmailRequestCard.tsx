@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { pipe } from "effect/Function";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
+  createEmailReplySearchController,
   deriveEmailAttachmentChipState,
   EMAIL_REQUEST_NO_PERMISSION_NOTE,
   EMAIL_REQUEST_PRIVACY_NOTE,
@@ -51,7 +52,6 @@ import {
 } from "lucide-react";
 import {
   useEffect,
-  useEffectEvent,
   useId,
   useRef,
   useState,
@@ -83,6 +83,11 @@ import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Textarea } from "../ui/textarea";
 import { WorkLogRow } from "./WorkLog";
+import {
+  clipboardHtmlImageContent,
+  shouldHandleComposerAttachmentPaste,
+} from "./composerAttachmentFiles";
+import { splitTransferredFiles } from "./workspaceFileDrop";
 
 const EMPTY_SKILLS: ReadonlyArray<ServerProviderSkill> = [];
 const EMPTY_CONTEXT_RECORDS: ComposerDraftContextRecords = EMPTY_COMPOSER_CONTEXT_RECORDS;
@@ -202,79 +207,44 @@ function ReplyToPicker(props: {
   const searchInbox = useAtomCommand(serverEnvironment.searchEmailInbox, {
     label: "search email inbox",
   });
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const [loading, setLoading] = useState(false);
   const [pickingId, setPickingId] = useState<string | null>(null);
-  const [available, setAvailable] = useState<boolean | null>(null);
-  const [unavailableReason, setUnavailableReason] = useState<string | null>(null);
-  const [messages, setMessages] = useState<ReadonlyArray<EmailMessageSummary>>([]);
-  const [selectedAccount, setSelectedAccount] = useState<string | undefined>(props.defaultAccount);
-  const [syncedDefaultAccount, setSyncedDefaultAccount] = useState(props.defaultAccount);
-  if (props.defaultAccount !== syncedDefaultAccount) {
-    setSyncedDefaultAccount(props.defaultAccount);
-    setSelectedAccount(props.defaultAccount);
-  }
-  const [accounts, setAccounts] = useState<ReadonlyArray<string>>([]);
-  const requestSeqRef = useRef(0);
-  const skipNextAccountSearchRef = useRef<{
-    readonly account: string;
-    readonly query: string;
-  } | null>(null);
-
-  const executeSearch = async (nextQuery: string, accountOverride?: string) => {
-    const seq = ++requestSeqRef.current;
-    setLoading(true);
-    const result = await searchInbox({
-      environmentId: props.environmentId,
-      input: {
-        ...(accountOverride ? { account: accountOverride } : {}),
-        query: nextQuery,
-        limit: 15,
-      },
-    });
-    if (seq !== requestSeqRef.current) return;
-    setLoading(false);
-    if (result._tag === "Success") {
-      setAvailable(result.value.available);
-      setUnavailableReason(result.value.unavailableReason ?? null);
-      setAccounts(result.value.accounts);
-      setMessages(result.value.messages);
-      const resolvedAccount = result.value.account ?? result.value.accounts[0];
-      if (resolvedAccount && resolvedAccount !== selectedAccount) {
-        // Skip only if the user has not typed a newer query while this fallback search was running.
-        skipNextAccountSearchRef.current = { account: resolvedAccount, query: nextQuery };
-        setSelectedAccount(resolvedAccount);
-      }
-      return;
-    }
-    if (isAtomCommandInterrupted(result)) return;
-    setAvailable(false);
-    setUnavailableReason(gt("Could not search inbox right now."));
-  };
-
-  const runSearchFromEffect = useEffectEvent(executeSearch);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads inbox results while the reply picker popover is open
+  const [replySearch] = useState(() =>
+    createEmailReplySearchController({ defaultAccount: props.defaultAccount }),
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- binds the headless reply search controller to the current environment RPC and locale handles
   useEffect(() => {
-    if (!open) return;
-    const skip = skipNextAccountSearchRef.current;
-    if (skip !== null && skip.account === selectedAccount && skip.query === query) {
-      skipNextAccountSearchRef.current = null;
-      return;
-    }
-    skipNextAccountSearchRef.current = null;
-    const timer = window.setTimeout(
-      () => {
-        void runSearchFromEffect(query, selectedAccount);
-      },
-      query ? 220 : 0,
-    );
-    return () => window.clearTimeout(timer);
-  }, [open, query, selectedAccount]);
+    replySearch.setSearch(async (input) => {
+      const result = await searchInbox({
+        environmentId: props.environmentId,
+        input,
+      });
+      if (result._tag === "Success") {
+        return { kind: "success", value: result.value };
+      }
+      if (isAtomCommandInterrupted(result)) {
+        return { kind: "interrupted" };
+      }
+      return { kind: "error", message: gt("Could not search inbox right now.") };
+    });
+  }, [replySearch, props.environmentId, searchInbox, gt]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels pending reply-search timers and in-flight updates when the picker unmounts
+  useEffect(() => () => replySearch.dispose(), [replySearch]);
+  const {
+    open,
+    query,
+    loading,
+    available,
+    unavailableReason,
+    messages,
+    selectedAccount,
+    accounts,
+  } = useSyncExternalStore(replySearch.subscribe, replySearch.getSnapshot, replySearch.getSnapshot);
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover
+      open={open}
+      onOpenChange={(nextOpen) => replySearch.setOpen(nextOpen, props.defaultAccount)}
+    >
       <PopoverTrigger
         render={<Button type="button" size="xs" variant="ghost-muted" disabled={props.disabled} />}
       >
@@ -292,12 +262,12 @@ function ReplyToPicker(props: {
                 size="sm"
                 value={query}
                 placeholder={gt("Search inbox (sender, subject…)")}
-                onChange={(event) => setQuery(event.currentTarget.value)}
+                onChange={(event) => replySearch.setQuery(event.currentTarget.value)}
                 onKeyDown={(event) => {
                   if (event.key === "Enter") {
                     event.preventDefault();
                     event.stopPropagation();
-                    void executeSearch(query, selectedAccount);
+                    replySearch.runNow();
                   }
                 }}
               />
@@ -306,7 +276,7 @@ function ReplyToPicker(props: {
               <Select
                 value={selectedAccount ?? accounts[0] ?? ""}
                 onValueChange={(next) => {
-                  if (typeof next === "string") setSelectedAccount(next);
+                  if (typeof next === "string") replySearch.setSelectedAccount(next);
                 }}
               >
                 <SelectTrigger size="sm" className="w-24 shrink-0">
@@ -360,7 +330,7 @@ function ReplyToPicker(props: {
                           setPickingId(message.messageId);
                           await props.onPick(message, false);
                           setPickingId(null);
-                          setOpen(false);
+                          replySearch.setOpen(false);
                         }}
                       >
                         <T>Reply</T>
@@ -374,7 +344,7 @@ function ReplyToPicker(props: {
                           setPickingId(message.messageId);
                           await props.onPick(message, true);
                           setPickingId(null);
-                          setOpen(false);
+                          replySearch.setOpen(false);
                         }}
                       >
                         <T>All</T>
@@ -729,7 +699,7 @@ export function EmailDraftComposer(props: {
   };
 
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
-    const dropped = Array.from(event.dataTransfer.files ?? []);
+    const { files: dropped } = splitTransferredFiles(event.dataTransfer);
     setDragActive(false);
     if (dropped.length === 0) return;
     // Always prevent default so workspaceFileDropHandlers clears its drag overlay without attaching to chat.
@@ -740,24 +710,37 @@ export function EmailDraftComposer(props: {
   };
 
   const handleBodyPaste = (event: ClipboardEvent<HTMLElement>) => {
-    const pastedFiles = Array.from(event.clipboardData.files ?? []);
-    if (pastedFiles.length === 0 || hasConflict) return;
+    const { files: pastedFiles } = splitTransferredFiles(event.clipboardData);
+    if (pastedFiles.length === 0) return;
+    const plainText = event.clipboardData.getData("text/plain");
+    const htmlImageContent = clipboardHtmlImageContent(event.clipboardData.getData("text/html"));
+    if (
+      !shouldHandleComposerAttachmentPaste({
+        files: pastedFiles,
+        plainText,
+        htmlIsOnlyImage: htmlImageContent === "only-image",
+      })
+    ) {
+      return;
+    }
     event.preventDefault();
+    if (hasConflict || locked) return;
     void uploadFiles(pastedFiles, { inlineImages: true, insertCursor: bodyCursor });
   };
 
   const handlePickReply = async (message: EmailMessageSummary, replyAll: boolean) => {
     setError(null);
-    const opId = emailDraftController.beginReplyResolution(props.environmentId, item);
-    const runLookup = async () => {
-      const result = await resolveReplyRpc({
-        environmentId: props.environmentId,
-        input: {
-          ref: { account: message.account, messageId: message.messageId },
-          replyAll,
-        },
-      });
-      if (result._tag !== "Success") {
+    await emailDraftController.resolveReplyTarget(props.environmentId, item, {
+      replyAll,
+      resolve: async () => {
+        const result = await resolveReplyRpc({
+          environmentId: props.environmentId,
+          input: {
+            ref: { account: message.account, messageId: message.messageId },
+            replyAll,
+          },
+        });
+        if (result._tag === "Success") return result.value;
         if (!isAtomCommandInterrupted(result)) {
           pipe(
             squashAtomCommandFailure(result),
@@ -765,18 +748,8 @@ export function EmailDraftComposer(props: {
             recordDraftOperationError,
           );
         }
-        return;
-      }
-      emailDraftController.applyReplyResolution(
-        props.environmentId,
-        item,
-        opId,
-        result.value,
-        replyAll,
-      );
-    };
-    await runLookup().finally(() => {
-      emailDraftController.endReplyResolution(props.environmentId, item.threadId, item.id, opId);
+        return null;
+      },
     });
   };
 

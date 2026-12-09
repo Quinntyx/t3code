@@ -490,6 +490,8 @@ const make = Effect.gen(function* () {
   }
   const pendingSentFinalizations = new Map<TurnItemId, PendingSentFinalization>();
 
+  const reclaimedCancelledCards = new Set<TurnItemId>();
+
   const loadEmailCards = (threadId: ThreadId) =>
     threadManagement
       .getThreadRecords(threadId, ["turnItems", "runs"], {
@@ -501,6 +503,9 @@ const make = Effect.gen(function* () {
           Effect.gen(function* () {
             if (records.thread.deletedAt !== null) {
               pruneSessionSeenForThread(threadId, new Set());
+              for (const item of records.turnItems) {
+                reclaimedCancelledCards.delete(item.id);
+              }
               return { thread: records.thread, items: [] as Array<EmailRequestItem> };
             }
             const rolledBackRunIds = new Set(
@@ -519,9 +524,11 @@ const make = Effect.gen(function* () {
               if (
                 item.emailStatus === "cancelled" &&
                 (item.retainedAttachments?.length ?? 0) > 0 &&
+                !reclaimedCancelledCards.has(item.id) &&
                 !pendingSentFinalizations.has(item.id)
               ) {
                 yield* reclaimCardOwnedBlobsOnClose(item, item.draft.attachments ?? []);
+                reclaimedCancelledCards.add(item.id);
               }
             }
             return { thread: records.thread, items };
@@ -1353,6 +1360,11 @@ const make = Effect.gen(function* () {
         return yield* new EmailRequestError({ reason: "already_answered" });
       }
       if (input.answer.type === "discard") {
+        // Commit the already-delivered send before rejecting discard; if committing still fails,
+        // surface `record_failed` so the client keeps the card retryable instead of silently closing.
+        yield* finalizeSentRecord(item.id, pendingSent, 0);
+        yield* reclaimCardOwnedBlobsOnClose(item, pendingSent.draft.attachments ?? []);
+        clearSessionSeenForCard(item.id);
         return yield* new EmailRequestError({ reason: "already_answered" });
       }
       yield* finalizeSentRecord(item.id, pendingSent);

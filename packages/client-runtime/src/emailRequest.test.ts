@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   applyResolvedEmailReply,
+  createEmailReplySearchController,
   derivePendingEmailRequests,
   emailComposerFields,
   emailDraftController,
@@ -1270,5 +1271,111 @@ describe("emailRequest client-runtime helpers", () => {
       expect(savedPayloads[1]?.attachments?.[0]?.disposition).toBe("inline");
       unregRace();
     });
+  });
+
+  it("coordinates debounced reply search, fallback account adoption, and stale response drops", async () => {
+    vi.useFakeTimers();
+    try {
+      const calls: Array<{ readonly account?: string | undefined; readonly query: string }> = [];
+      const resolvers: Array<
+        (value: {
+          readonly kind: "success";
+          readonly value: {
+            readonly available: boolean;
+            readonly account?: string;
+            readonly accounts: ReadonlyArray<string>;
+            readonly messages: ReadonlyArray<{
+              readonly account: string;
+              readonly messageId: string;
+              readonly timestamp: number;
+              readonly tags: ReadonlyArray<string>;
+              readonly headersTruncated: boolean;
+              readonly headers: Readonly<Record<string, string>>;
+            }>;
+          };
+        }) => void
+      > = [];
+
+      const controller = createEmailReplySearchController({
+        defaultAccount: "work",
+        search: (input) => {
+          calls.push({ account: input.account, query: input.query });
+          return new Promise((resolve) => {
+            resolvers.push(resolve);
+          });
+        },
+      });
+
+      // Opening triggers an immediate search; resolving with a fallback account must NOT re-search.
+      controller.setOpen(true, "work");
+      expect(calls).toEqual([{ account: "work", query: "" }]);
+      resolvers[0]!({
+        kind: "success",
+        value: {
+          available: true,
+          account: "personal",
+          accounts: ["personal", "other"],
+          messages: [],
+        },
+      });
+      await Promise.resolve();
+      expect(controller.getSnapshot().selectedAccount).toBe("personal");
+      expect(calls).toHaveLength(1);
+
+      // Debounced query fires once, and an older in-flight search resolving later is ignored.
+      controller.setQuery("invoice");
+      vi.advanceTimersByTime(220);
+      controller.setQuery("invoice 2026");
+      vi.advanceTimersByTime(220);
+      expect(calls).toEqual([
+        { account: "work", query: "" },
+        { account: "personal", query: "invoice" },
+        { account: "personal", query: "invoice 2026" },
+      ]);
+      resolvers[2]!({
+        kind: "success",
+        value: {
+          available: true,
+          account: "personal",
+          accounts: ["personal", "other"],
+          messages: [
+            {
+              account: "personal",
+              messageId: "newer@example.com",
+              timestamp: 2,
+              tags: [],
+              headersTruncated: false,
+              headers: { Subject: "Newer" },
+            },
+          ],
+        },
+      });
+      resolvers[1]!({
+        kind: "success",
+        value: {
+          available: true,
+          account: "personal",
+          accounts: ["personal", "other"],
+          messages: [
+            {
+              account: "personal",
+              messageId: "stale@example.com",
+              timestamp: 1,
+              tags: [],
+              headersTruncated: false,
+              headers: { Subject: "Stale" },
+            },
+          ],
+        },
+      });
+      await Promise.resolve();
+      expect(controller.getSnapshot().messages.map((m) => m.messageId)).toEqual([
+        "newer@example.com",
+      ]);
+
+      controller.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
