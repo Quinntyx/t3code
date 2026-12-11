@@ -103,46 +103,53 @@ const matchingPageIndex = (kept: ReadonlyArray<KeptHtmlRender>, input: PageInput
   return matches.length === 1 ? matches[0]! : -1;
 };
 
+interface ThreadStoreState {
+  readonly sessions: ReadonlyMap<ThreadId, McpProviderSessionConfig>;
+  readonly htmlRenders: ReadonlyMap<ThreadId, ReadonlyArray<KeptHtmlRender>>;
+}
+
 const make = Effect.gen(function* () {
-  const sessions = yield* Ref.make(new Map<ThreadId, McpProviderSessionConfig>());
-  const htmlRenders = yield* Ref.make(new Map<ThreadId, ReadonlyArray<KeptHtmlRender>>());
+  const store = yield* Ref.make<ThreadStoreState>({
+    sessions: new Map(),
+    htmlRenders: new Map(),
+  });
+  const withoutThread = <A>(kept: ReadonlyMap<ThreadId, A>, threadId: ThreadId) => {
+    const next = new Map(kept);
+    next.delete(threadId);
+    return next;
+  };
   return McpProviderSessions.of({
-    set: Effect.fn("McpProviderSessions.set")(function* (config) {
-      const current = yield* Ref.get(sessions);
-      if (current.get(config.threadId)?.providerSessionId !== config.providerSessionId) {
-        yield* Ref.update(htmlRenders, (kept) => {
-          const next = new Map(kept);
-          next.delete(config.threadId);
-          return next;
-        });
-      }
-      yield* Ref.update(sessions, (current) => new Map(current).set(config.threadId, config));
+    set: Effect.fn("McpProviderSessions.set")(function (config) {
+      return Ref.update(store, (current) => {
+        const replaced =
+          current.sessions.get(config.threadId)?.providerSessionId !== config.providerSessionId;
+        const sessions = new Map(current.sessions).set(config.threadId, config);
+        if (!replaced) {
+          return { ...current, sessions };
+        }
+        return {
+          sessions,
+          htmlRenders: withoutThread(current.htmlRenders, config.threadId),
+        };
+      });
     }),
     read: Effect.fn("McpProviderSessions.read")(function (threadId) {
-      return Ref.get(sessions).pipe(Effect.map((current) => current.get(threadId)));
+      return Ref.get(store).pipe(Effect.map((current) => current.sessions.get(threadId)));
     }),
     clear: Effect.fn("McpProviderSessions.clear")(function (threadId) {
-      return Ref.update(sessions, (current) => {
-        const next = new Map(current);
-        next.delete(threadId);
-        return next;
-      }).pipe(
-        Effect.andThen(
-          Ref.update(htmlRenders, (current) => {
-            const next = new Map(current);
-            next.delete(threadId);
-            return next;
-          }),
-        ),
-      );
+      return Ref.update(store, (current) => ({
+        sessions: withoutThread(current.sessions, threadId),
+        htmlRenders: withoutThread(current.htmlRenders, threadId),
+      }));
     }),
     recordHtmlRender: Effect.fn("McpProviderSessions.recordHtmlRender")(
       function (threadId, input, reference) {
-        return Ref.update(htmlRenders, (current) =>
-          new Map(current).set(
+        return Ref.update(store, (current) => ({
+          ...current,
+          htmlRenders: new Map(current.htmlRenders).set(
             threadId,
             [
-              ...(current.get(threadId) ?? []),
+              ...(current.htmlRenders.get(threadId) ?? []),
               {
                 path: input.path,
                 title: input.title,
@@ -157,13 +164,13 @@ const make = Effect.gen(function* () {
               },
             ].slice(-MAX_KEPT_HTML_RENDERS),
           ),
-        );
+        }));
       },
     ),
     takeHtmlRender: Effect.fn("McpProviderSessions.takeHtmlRender")(
       function (threadId, input, reported) {
-        return Ref.modify(htmlRenders, (current) => {
-          const kept = current.get(threadId) ?? [];
+        return Ref.modify(store, (current) => {
+          const kept = current.htmlRenders.get(threadId) ?? [];
           const index =
             reported === undefined
               ? matchingPageIndex(kept, input)
@@ -172,13 +179,11 @@ const make = Effect.gen(function* () {
             return [undefined, current];
           }
           const rest = kept.filter((_, keptIndex) => keptIndex !== index);
-          const next = new Map(current);
-          if (rest.length === 0) {
-            next.delete(threadId);
-          } else {
-            next.set(threadId, rest);
-          }
-          return [kept[index]!.reference, next];
+          const htmlRenders =
+            rest.length === 0
+              ? withoutThread(current.htmlRenders, threadId)
+              : new Map(current.htmlRenders).set(threadId, rest);
+          return [kept[index]!.reference, { ...current, htmlRenders }];
         });
       },
     ),

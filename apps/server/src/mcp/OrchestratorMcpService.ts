@@ -130,7 +130,6 @@ import {
   threadLinkFor,
 } from "./McpInvocationContext.ts";
 import {
-import {
   agentVisibleThreadStatus,
   listedThreadStatus,
   threadBackgroundWork,
