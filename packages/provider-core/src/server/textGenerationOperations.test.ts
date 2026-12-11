@@ -1,8 +1,13 @@
+import { ProviderInstanceId } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { decodeJsonReply, decodeJsonReplyDetailed } from "./textGenerationOperations.ts";
+import {
+  decodeJsonReply,
+  decodeJsonReplyDetailed,
+  fromRunner,
+} from "./textGenerationOperations.ts";
 
 const request = {
   operation: "generateThreadTitle" as const,
@@ -66,4 +71,42 @@ describe("decodeJsonReply", () => {
       );
     }),
   );
+});
+
+const cleanupPromptSentBy = (options?: { readonly enforcesOutputSchema?: boolean }) => {
+  let prompt = "";
+  const textGeneration = fromRunner(
+    "test",
+    (request) => {
+      prompt = request.prompt;
+      return decodeJsonReply(request, "test", '{"transcription":"Hello world."}');
+    },
+    options,
+  );
+  return textGeneration
+    .generateTranscriptionPostProcessing({
+      cwd: "/",
+      prompt: "Clean up the transcript.",
+      modelSelection: { instanceId: ProviderInstanceId.make("test"), model: "test" },
+    })
+    .pipe(
+      Effect.map(() => prompt),
+      Effect.runPromise,
+    );
+};
+
+describe("generateTranscriptionPostProcessing", () => {
+  it("asks prompt-only runners for the JSON reply they decode", async () => {
+    assert.include(
+      await cleanupPromptSentBy(),
+      'Return only a JSON object with a single "transcription"',
+    );
+  });
+
+  it("does not ask for JSON when the runner enforces the output schema", async () => {
+    assert.equal(
+      await cleanupPromptSentBy({ enforcesOutputSchema: true }),
+      "Clean up the transcript.",
+    );
+  });
 });
