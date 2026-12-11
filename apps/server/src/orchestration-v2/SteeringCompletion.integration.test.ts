@@ -4416,7 +4416,33 @@ it.effect("replays an accepted steer after its target turn completes", () =>
       } as const;
       const accepted = yield* threadManagement.sendToThread(input);
       assert.equal(accepted.delivery, "steered");
+      assert.equal(accepted.read, false);
       yield* worker.drain();
+
+      const read = yield* orchestrator.streamDomainEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "turn-item.updated" &&
+            event.payload.type === "user_message" &&
+            event.payload.messageId === input.messageId &&
+            event.payload.status === "completed",
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("1 second");
+      for (const status of ["pending", "completed"] as const) {
+        yield* Queue.offer(events, {
+          type: "steer.updated",
+          driver,
+          threadId,
+          runId: started[0]!.runId,
+          messageId: input.messageId,
+          status,
+        });
+      }
+      yield* Fiber.join(read);
 
       const waiting = yield* orchestrator.streamDomainEvents.pipe(
         Stream.filter(
@@ -4451,6 +4477,8 @@ it.effect("replays an accepted steer after its target turn completes", () =>
       const replayed = yield* threadManagement.sendToThread(input);
       assert.equal(replayed.dispatch.replayed, true);
       assert.equal(replayed.delivery, accepted.delivery);
+      assert.equal(replayed.read, true);
+      assert.equal(replayed.read, true);
       assert.equal(replayed.message.id, accepted.message.id);
       assert.equal(replayed.run.id, accepted.run.id);
       assert.equal(replayed.run.status, "completed");
