@@ -1872,7 +1872,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
               <span className="flex min-w-0 flex-1 items-center gap-1.5">
                 {!props.hideProject && props.projectDisplayName ? (
                   <span
-                    className="min-w-0 truncate-fade"
+                    className="min-w-0 truncate"
                     onContextMenu={(event) => handleContextMenu(event, "project")}
                   >
                     {props.projectDisplayName}
