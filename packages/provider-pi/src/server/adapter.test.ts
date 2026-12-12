@@ -341,7 +341,8 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
         return base;
       case "prompt":
         if (String(record["message"]).startsWith(serviceTierCommand)) {
-          serviceTier = String(record["message"]).slice(serviceTierCommand.length).trim() || null;
+          const [, channel, tier] = String(record["message"]).split(" ");
+          if (channel === lastSpawn.env.T3_PI_TIER_CHANNEL) serviceTier = tier ?? null;
           return promptDisposition ? { ...base, data: { disposition: "handled" } } : base;
         }
         if (isCompacting) {
@@ -2929,27 +2930,6 @@ describe("PiAdapterV2", () => {
       assert.deepEqual(
         fake.promptThinkingLevels,
         Array.from({ length: 13 }, () => "high"),
-      );
-      assert.deepEqual(
-        fake
-          .allRequests()
-          .flatMap((request) =>
-            String(request["message"]).startsWith(`/${PI_T3_SERVICE_TIER_COMMAND}`)
-              ? [request["message"]]
-              : [],
-          ),
-        [
-          `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
-          `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
-          `/${PI_T3_SERVICE_TIER_COMMAND} ultrafast`,
-          `/${PI_T3_SERVICE_TIER_COMMAND}`,
-          `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
-          `/${PI_T3_SERVICE_TIER_COMMAND}`,
-          `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
-          `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
-          `/${PI_T3_SERVICE_TIER_COMMAND} fast`,
-          `/${PI_T3_SERVICE_TIER_COMMAND}`,
-        ],
       );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );

@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import {
   SecretProviderId,
+  ServerSettingsError,
   SecretReferencePath,
   UsageLimitSourceId,
   type SettingsSecretValue,
@@ -94,8 +95,28 @@ it.effect(
   () => {
     const hub = setup({ hub: hubConfig(HUB) }, [[HUB, { models: ["cliproxyapi/first"] }]]);
     return Effect.gen(function* () {
-      const { read: catalogs, cached } = yield* makeHubModelCatalogs;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      let unavailable = false;
+      const { read: catalogs, cached } = yield* makeHubModelCatalogs.pipe(
+        Effect.provideService(ServerSettings.ServerSettingsService, {
+          ...settings,
+          getSettings: Effect.suspend(() =>
+            unavailable
+              ? Effect.fail(
+                  new ServerSettingsError({
+                    settingsPath: "<memory>",
+                    operation: "normalize",
+                    cause: new Error("unavailable"),
+                  }),
+                )
+              : settings.getSettings,
+          ),
+        }),
+      );
       assert.deepEqual(yield* catalogs, [{ url: HUB, models: [{ id: "cliproxyapi/first" }] }]);
+      unavailable = true;
+      assert.deepEqual(yield* cached, yield* catalogs);
+      unavailable = false;
       assert.equal(hub.reads.length, 1);
       // The cached read answers from the last read without asking the hub.
       assert.deepEqual(yield* cached, [{ url: HUB, models: [{ id: "cliproxyapi/first" }] }]);

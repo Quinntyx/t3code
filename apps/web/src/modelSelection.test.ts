@@ -1106,6 +1106,54 @@ describe("instance-scoped model selection", () => {
     );
   });
 
+  it("omits interactive Pi tiers from background selections without changing chat", () => {
+    const pi = provider({
+      provider: ProviderDriverKind.make("pi"),
+      instanceId: "pi",
+      models: ["hub/x"],
+    });
+    const models = pi.models.map((model) => ({
+      ...model,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "serviceTier",
+            label: "Service Tier",
+            type: "select" as const,
+            options: [
+              { id: "default", label: "Standard" },
+              { id: "priority", label: "Fast" },
+            ],
+          },
+          {
+            id: "thinking",
+            label: "Thinking",
+            type: "select" as const,
+            options: [{ id: "high", label: "High" }],
+          },
+        ],
+      },
+    }));
+    const selection = createModelSelection(pi.instanceId, "hub/x", [
+      { id: "serviceTier", value: "priority" },
+      { id: "thinking", value: "high" },
+    ]);
+    expect(
+      resolveAppModelSelectionState(
+        { ...DEFAULT_UNIFIED_SETTINGS, textGenerationModelSelection: selection },
+        [{ ...pi, models }],
+      ),
+    ).toEqual(createModelSelection(pi.instanceId, "hub/x", [{ id: "thinking", value: "high" }]));
+    expect(
+      getComposerProviderState({
+        provider: pi.driver,
+        models,
+        model: "hub/x",
+        modelOptions: selection.options,
+      }).modelOptionsForDispatch,
+    ).toEqual(selection.options);
+  });
+
   it("excludes customized extension models while preserving unknown custom and thread models", () => {
     const pi = provider({
       provider: ProviderDriverKind.make("pi"),

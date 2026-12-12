@@ -1,6 +1,8 @@
 import { assert, describe, it } from "@effect/vitest";
 
-import { piSpeedTiers } from "./modelCapabilities.ts";
+import { ProviderInstanceId } from "@t3tools/contracts";
+import { createModelSelection } from "@t3tools/shared/model";
+import { piDispatchModel, piModelCapabilities, piSpeedTiers } from "./modelCapabilities.ts";
 
 const fast = [{ id: "priority", name: "Fast" }];
 const hubModels = [
@@ -11,7 +13,35 @@ const hubModels = [
   { url: "http://hub.test:8317/", models: [{ id: "x", serviceTiers: fast }, { id: "y" }] },
 ];
 
+describe("piDispatchModel", () => {
+  const base = { provider: "hub", id: "x", baseUrl: "https://example.org/v1" };
+  const sibling = { ...base, id: "x:fast" };
+  const selection = createModelSelection(ProviderInstanceId.make("pi"), "hub/x", [
+    { id: "fastMode", value: true },
+  ]);
+  it.each([
+    { label: "no inventory", models: null },
+    { label: "missing base", models: [sibling] },
+    { label: "missing endpoint", models: [base, { ...sibling, baseUrl: undefined }] },
+    { label: "tiered sibling", models: [base, { ...sibling, serviceTiers: fast }] },
+  ])("keeps the base for a saved Fast choice with $label", ({ models }) => {
+    assert.equal(piDispatchModel(selection, models), "hub/x");
+  });
+});
+
 describe("piSpeedTiers", () => {
+  it("distinguishes priority from fast when a provider offers both", () => {
+    const speed = piModelCapabilities(
+      { serviceTiers: [{ id: "fast" }, { id: "priority" }] },
+      undefined,
+    ).optionDescriptors?.[0];
+    assert.equal(speed?.type, "select");
+    if (speed?.type === "select")
+      assert.deepEqual(
+        speed.options.map(({ label }) => label),
+        ["Standard", "Fast (fast)", "Fast (priority)"],
+      );
+  });
   it.each([
     {
       label: "the hub behind the matching path prefix",

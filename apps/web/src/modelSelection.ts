@@ -370,6 +370,22 @@ export function getCustomModelOptionsByInstance(
   return out;
 }
 
+// Pi runs background generation without the extension that applies service tiers.
+export function textGenerationModels(entry: ProviderInstanceEntry) {
+  if (entry.driverKind !== "pi") return entry.models;
+  return entry.models.map((model) => {
+    const descriptors = model.capabilities?.optionDescriptors;
+    if (!descriptors?.some(({ id }) => id === "serviceTier")) return model;
+    return {
+      ...model,
+      capabilities: {
+        ...model.capabilities,
+        optionDescriptors: descriptors.filter(({ id }) => id !== "serviceTier"),
+      },
+    };
+  });
+}
+
 function getTextGenerationModelOptionsForInstance(
   settings: UnifiedSettings,
   entry: ProviderInstanceEntry,
@@ -448,7 +464,7 @@ export function resolveAppModelSelectionState(
     const { modelOptionsForDispatch } = getComposerProviderState({
       provider,
       model,
-      models: entry.models,
+      models: textGenerationModels(entry),
       modelOptions: selectedEntry ? selection.options : undefined,
       includePlanAgent: selectsPlanAgent(selection.options),
     });

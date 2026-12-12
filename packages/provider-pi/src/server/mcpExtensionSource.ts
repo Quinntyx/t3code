@@ -302,9 +302,9 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     };
   });
 
-  // Pi has no service tier setting, so T3 sets one through this command before each turn, after
-  // choosing the model. T3 checks the tier against the model, including tiers its hub lists that
-  // Pi never sees; requests for any other model, such as another extension's, carry none.
+  // Pi routes ordinary prompts through the same slash commands as adapter messages. Only the
+  // adapter supplies the session marker and checks tiers Pi cannot see against the hub catalog.
+  const tierChannel = env("T3_PI_TIER_CHANNEL");
   let serviceTier: { readonly id: string; readonly model: string | undefined } | undefined;
   // The endpoint is part of the key: one slug can move to another endpoint when Pi reloads it.
   const modelKey = (model: { provider?: string; id?: string; baseUrl?: string } | undefined) =>
@@ -312,7 +312,8 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   pi.registerCommand(SERVICE_TIER_COMMAND, {
     description: "Set the service tier T3 Code sends with provider requests",
     handler: async (args, ctx) => {
-      const id = args.trim();
+      if (!tierChannel || (args !== tierChannel && !args.startsWith(tierChannel + " "))) return;
+      const id = args.slice(tierChannel.length).trim();
       serviceTier = id && ctx.model ? { id, model: modelKey(ctx.model) } : undefined;
     },
   });

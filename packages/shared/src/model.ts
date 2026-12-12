@@ -85,6 +85,7 @@ export function pairFastModelVariants<
       baseModel === undefined ||
       fastVariantBase(baseModel.slug) !== null ||
       hasSpeedDescriptor(baseModel.capabilities) ||
+      hasSpeedDescriptor(model.capabilities) ||
       canPair?.(baseModel.slug, model.slug) === false ||
       (baseModel.subProvider !== undefined &&
         model.subProvider !== undefined &&
@@ -352,12 +353,12 @@ function withLegacyOptions<
   Selections extends ReadonlyArray<ProviderOptionSelection> | null | undefined,
 >(descriptors: ReadonlyArray<ProviderOptionDescriptor> | null | undefined, selections: Selections) {
   const options = withLegacyUltracodeEffort(descriptors, selections);
-  if (
-    !options ||
-    getRawSelectionValueById(options, "fastMode") !== true ||
-    getRawSelectionValueById(options, "serviceTier") !== undefined
-  )
-    return options;
+  if (!options || getRawSelectionValueById(options, "fastMode") !== true) return options;
+  if (getRawSelectionValueById(options, "serviceTier") !== undefined) {
+    return options.map((option) =>
+      option.id === "fastMode" ? { ...option, value: false } : option,
+    );
+  }
   const speed = descriptors?.find(({ id }) => id === "serviceTier");
   if (speed?.type !== "select") return options;
   const tier = selectedServiceTier(options, speed.options);

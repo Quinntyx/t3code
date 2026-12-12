@@ -43,13 +43,8 @@ export const EMPTY_PI_MODEL_CAPABILITIES: ModelCapabilities = createModelCapabil
 });
 
 export function canPairPiModels(baseUrl: unknown, siblingUrl: unknown) {
-  return (
-    !baseUrl ||
-    !siblingUrl ||
-    baseUrl === siblingUrl ||
-    (hubMount(baseUrl, "api") !== undefined &&
-      hubMount(baseUrl, "api") === hubMount(siblingUrl, "api"))
-  );
+  const mount = hubMount(baseUrl, "api");
+  return mount !== undefined && mount === hubMount(siblingUrl, "api");
 }
 
 export const piModelSlug = (model: unknown) =>
@@ -60,24 +55,26 @@ export function piDispatchModel(
   models: ReadonlyArray<unknown> | null,
   session?: {
     readonly runningModel: unknown;
-    readonly availableModels: ReadonlySet<string> | null;
     readonly hubModels: ReadonlyArray<HubModelCatalog>;
   },
 ) {
   if (getModelSelectionStringOptionValue(selection, "serviceTier") !== undefined)
     return selection.model;
-  const modelRecord = (slug: string) =>
-    session?.runningModel && piModelSlug(session.runningModel) === slug
-      ? session.runningModel
-      : models?.find((entry) => piModelSlug(entry) === slug);
   return fastVariantDispatchModel(selection, (slug) => {
-    const base = modelRecord(selection.model);
-    const sibling = modelRecord(slug);
+    const base = models?.find((entry) => piModelSlug(entry) === selection.model);
+    const sibling = models?.find((entry) => piModelSlug(entry) === slug);
+    if (!base || !sibling || recordField(base, "provider") !== recordField(sibling, "provider"))
+      return false;
+    const eligible = (model: unknown) =>
+      canPairPiModels(recordField(base, "baseUrl"), recordField(model, "baseUrl")) &&
+      piSpeedTiers(model, session?.hubModels).length === 0;
+    const running = session?.runningModel;
     return (
-      (session?.availableModels?.has(slug) ?? (models === null || sibling !== undefined)) &&
-      piSpeedTiers(base, session?.hubModels).length === 0 &&
-      (!base || !sibling || recordField(base, "provider") === recordField(sibling, "provider")) &&
-      canPairPiModels(recordField(base, "baseUrl"), recordField(sibling, "baseUrl"))
+      eligible(base) &&
+      eligible(sibling) &&
+      (!running ||
+        (piModelSlug(running) !== selection.model && piModelSlug(running) !== slug) ||
+        eligible(running))
     );
   });
 }
@@ -136,9 +133,15 @@ export function piSpeedTiers(
 function serviceTierDescriptor(
   tiers: ReadonlyArray<HubServiceTier>,
 ): ProviderOptionDescriptor | undefined {
+  const labels = new Set(["Standard"]);
+  const duplicates = new Set<string>();
+  for (const { name } of tiers) {
+    if (labels.has(name)) duplicates.add(name);
+    labels.add(name);
+  }
   const options = tiers.map(({ id, name, description }): ProviderOptionChoice => ({
     id,
-    label: name,
+    label: duplicates.has(name) ? `${name} (${id})` : name,
     ...(description === undefined ? {} : { description }),
   }));
   if (options.length === 0) return undefined;

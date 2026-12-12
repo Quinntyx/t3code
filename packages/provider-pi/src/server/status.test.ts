@@ -358,8 +358,27 @@ describe("PiProvider", () => {
     Effect.gen(function* () {
       const spawner = yield* piDiscoverySpawner({
         models: [
-          { provider: "cliproxy", id: "my-custom-model", reasoning: true },
-          { provider: "cliproxy", id: "my-custom-model:fast", reasoning: true },
+          {
+            provider: "cliproxy",
+            id: "my-custom-model",
+            reasoning: true,
+            baseUrl: "https://example.org/v1",
+          },
+          {
+            provider: "cliproxy",
+            id: "my-custom-model:fast",
+            reasoning: true,
+            baseUrl: "https://example.org/v1",
+          },
+          { provider: "hub", id: "y", baseUrl: "https://example.org/v1" },
+          {
+            provider: "hub",
+            id: "y:fast",
+            baseUrl: "https://example.org/v1",
+            serviceTiers: [{ id: "ultrafast" }],
+          },
+          { provider: "hub", id: "z" },
+          { provider: "hub", id: "z:fast" },
           { provider: "cliproxy-b", id: "glm-5.3-flash" },
           { provider: "inco", id: "glm-5.3-flash:fast" },
           {
@@ -388,6 +407,10 @@ describe("PiProvider", () => {
         [
           "default",
           "cliproxy/my-custom-model",
+          "hub/y",
+          "hub/y:fast",
+          "hub/z",
+          "hub/z:fast",
           "cliproxy-b/glm-5.3-flash",
           "inco/glm-5.3-flash:fast",
           "columbia-codex/gpt-6.1-sol",
@@ -404,6 +427,7 @@ describe("PiProvider", () => {
           .find((model) => model.slug === slug)
           ?.capabilities?.optionDescriptors?.map((descriptor) => descriptor.id);
       assert.deepEqual(speeds("hub/gpt-6.2-sol"), ["serviceTier"]);
+      assert.deepEqual(speeds("hub/y:fast"), ["serviceTier"]);
       const paired = snapshot.models.find((model) => model.slug === "cliproxy/my-custom-model");
       assert.deepEqual(
         paired?.capabilities?.optionDescriptors?.map((descriptor) => descriptor.id),

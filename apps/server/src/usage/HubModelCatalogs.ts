@@ -172,11 +172,10 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
 
   const cached = Effect.fn("HubModelCatalogs.cached")(function* () {
     const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => null));
-    if (settings === null) return [];
-    return catalogsFor(
-      yield* Ref.get(cache),
-      uniqueEnabledSources(settings).map(([key]) => key),
-    );
+    const entries = yield* Ref.get(cache);
+    const keys =
+      settings === null ? [...entries.keys()] : uniqueEnabledSources(settings).map(([key]) => key);
+    return catalogsFor(entries, keys);
   });
 
   return {

@@ -5,7 +5,6 @@ import { AgentScope } from "@t3tools/shared/AgentScope";
 import {
   getModelSelectionBooleanOptionValue,
   getModelSelectionStringOptionValue,
-  readCustomModelEntries,
   selectedServiceTier,
 } from "@t3tools/shared/model";
 import { readToolOutputImage } from "@t3tools/shared/toolOutput";
@@ -36,6 +35,7 @@ import {
 } from "@t3tools/contracts";
 import { PiSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Option from "effect/Option";
@@ -778,6 +778,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         (yield* sessionHeaderNamesCwd(input.initialNativeThreadId))
           ? input.initialNativeThreadId
           : undefined;
+      const tierChannel = yield* SecureRandom.SecureRandom.pipe(
+        Effect.flatMap((random) => random.uuidV4()),
+        Effect.provide(SecureRandom.layerWebCrypto),
+      );
       const startConnection = Effect.fnUntraced(function* (sessionPath?: string) {
         const connectionScope = yield* Scope.fork(scope, "sequential");
         return yield* Effect.gen(function* () {
@@ -785,7 +789,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             launchArgs: resolvedLaunchArgs.args,
             // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
             environment: withHubModelsEnvironment(
-              { ...options.environment, T3CODE_THREAD_ID: input.threadId, ...notebookEnvironment },
+              {
+                ...options.environment,
+                T3CODE_THREAD_ID: input.threadId,
+                ...notebookEnvironment,
+                T3_PI_TIER_CHANNEL: tierChannel,
+              },
               hubModels,
             ),
             mcpSession,
@@ -948,8 +957,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       let contextWindow: number | null = null;
       const modelContextWindows = new Map<string, number>();
       let discoveredModels: ReadonlyArray<unknown> | null = null;
-      // Pi's own inventory plus T3 custom models; null trusts a Fast choice before discovery.
-      let availableModels: Set<string> | null = null;
       // Updated from the cached catalog each turn, which the picker reads too; never waits on a hub.
       let currentHubModels = hubModels;
       // Pi's current record of the model it runs, which can change under one slug when Pi reloads.
@@ -957,7 +964,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const dispatchModel = (selection: ModelSelection) =>
         piDispatchModel(selection, discoveredModels, {
           runningModel,
-          availableModels,
           hubModels: currentHubModels,
         });
       let nextPromptId = 0;
@@ -3244,20 +3250,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           Effect.orElseSucceed(() => undefined),
         );
         const models = recordField(modelsData, "models");
-        if (Array.isArray(models)) {
-          availableModels = new Set(
-            readCustomModelEntries(options.settings.customModels).map((entry) => entry.slug),
-          );
-          for (const model of models) {
-            rememberModelContextWindow(model);
-            const provider = recordString(model, "provider");
-            const id = recordString(model, "id");
-            if (provider !== undefined && id !== undefined) {
-              availableModels.add(`${provider}/${id}`);
-            }
-          }
-          discoveredModels = models;
-        }
+        discoveredModels = Array.isArray(models) ? models : null;
+        for (const model of discoveredModels ?? []) rememberModelContextWindow(model);
       });
 
       // CLI --fork uses Pi's own session format and sets the destination cwd. RPC
@@ -3677,7 +3671,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           serviceTierMayBeSet = true;
           const result = yield* request({
             type: "prompt",
-            message: `/${PI_T3_SERVICE_TIER_COMMAND} ${serviceTier ?? ""}`.trimEnd(),
+            message: `/${PI_T3_SERVICE_TIER_COMMAND} ${tierChannel} ${serviceTier ?? ""}`.trimEnd(),
           });
           // Pi before 0.99 acknowledges a handled extension command without a disposition.
           const disposition = recordString(result, "disposition");

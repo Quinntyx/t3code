@@ -555,7 +555,7 @@ async function loadRequestHook() {
     ),
   );
   await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
-    process: { env: {} },
+    process: { env: { T3_PI_TIER_CHANNEL: "channel" } },
     pi: {
       on: (name: string, handler: RequestHook) => handlers.set(name, handler),
       registerCommand: (name: string, options: { handler: CommandHandler }) =>
@@ -567,7 +567,7 @@ async function loadRequestHook() {
   assert.isDefined(hook);
   assert.isDefined(setServiceTier);
   return Object.assign(hook!, {
-    setServiceTier: (tier: string, model: PiModelRef) => setServiceTier!(tier, { model }),
+    command: (args: string, model: PiModelRef) => setServiceTier!(args, { model }),
   });
 }
 
@@ -578,14 +578,18 @@ describe("Pi service tier", () => {
     const payload = { model: "gpt-6.1-sol", reasoning: { effort: "high" } };
     assert.isUndefined(hook({ payload }, { model: sol }));
 
-    await hook.setServiceTier("priority", sol);
+    await hook.command("unadvertised", sol);
+    assert.isUndefined(hook({ payload }, { model: sol }));
+    await hook.command("channel priority", sol);
+    await hook.command("unadvertised", sol);
     assert.deepEqual(hook({ payload }, { model: sol }), { ...payload, service_tier: "priority" });
     assert.isUndefined(hook({ payload: { ...payload, model: "redirected" } }, { model: sol }));
     assert.isUndefined(hook({ payload }, { model: { provider: "cliproxyapi", id: "other" } }));
     assert.isUndefined(hook({ payload }, { model: { ...sol, baseUrl: "http://elsewhere/v1" } }));
     assert.isUndefined(hook({ payload }, { model: { provider: "anthropic", id: "gpt-6.1-sol" } }));
 
-    await hook.setServiceTier("", sol);
+    await hook.command("channel", sol);
+    await hook.command("unadvertised", sol);
     assert.isUndefined(hook({ payload }, { model: sol }));
   });
 });

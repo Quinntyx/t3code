@@ -89,6 +89,22 @@ describe("descriptor helpers", () => {
     },
   );
 
+  it("keeps Standard over a stale Fast flag after switching back to a boolean picker", () => {
+    const selections = [
+      { id: "fastMode", value: true },
+      { id: "serviceTier", value: "default" },
+    ];
+    const descriptors = getProviderOptionDescriptors({
+      caps: createModelCapabilities({
+        optionDescriptors: [{ id: "fastMode", label: "Fast", type: "boolean" }],
+      }),
+      selections,
+    });
+    expect(buildExplicitProviderOptionSelectionsFromDescriptors(descriptors, selections)).toEqual([
+      { id: "fastMode", value: false },
+    ]);
+  });
+
   it("dispatches an old Ultracode effort as Extra High with the Ultracode toggle", () => {
     const legacy = [{ id: "effort", value: "ultracode" }];
     const descriptors = getProviderOptionDescriptors({
