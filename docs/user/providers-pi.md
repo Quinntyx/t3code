@@ -36,10 +36,12 @@ update it through that manager instead. For example, a Nix profile installation 
 ## Models from a CLIProxyAPI hub
 
 When a [connected hub](usage.md#connect-a-cliproxyapi-hub) supports provider discovery, every Pi
-provider whose `baseUrl` is on the same host and port as the hub's URL also gets every model the hub
-exposes. Keep the provider and its key in Pi's `models.json` with at least one model, which the
+provider pointed at that hub also gets the models it exposes. The scheme, host, port and path
+prefix must match. For example, a hub at `https://example.org/team/management.html` matches
+`https://example.org/team` with or without `/v1`, `/v1beta` or `/backend-api`.
+Keep the provider and its key in Pi's `models.json` with at least one model, which the
 added models copy for reasoning, input types, and limits. A model you list yourself keeps its own
-settings. When the hub lists a model with `service_tiers`, that model on the hub's host gets the
+settings. When the hub lists a model with `service_tiers`, that model on the hub gets the
 speed picker described below, whether you listed it or the hub added it. T3 Code rereads the hub
 when it checks Pi or opens a session, at most once a minute (every 15 seconds while the hub does
 not answer), and each turn uses the latest list. Models the hub adds reach a Pi session when that

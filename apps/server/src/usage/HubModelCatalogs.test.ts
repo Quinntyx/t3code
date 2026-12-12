@@ -135,7 +135,7 @@ it.effect(
     );
     return Effect.gen(function* () {
       const settings = yield* ServerSettings.ServerSettingsService;
-      const { read: catalogs } = yield* makeHubModelCatalogs;
+      const { read: catalogs, cached } = yield* makeHubModelCatalogs;
 
       // Two identical sources at HUB read once; OTHER_HUB reads once.
       assert.deepEqual(modelsOnly(yield* catalogs), [
@@ -146,6 +146,7 @@ it.effect(
 
       // Removal drops cached catalog without re-reading.
       yield* settings.updateSettings({ usageLimitSources: { [sourceId("other")]: null } });
+      assert.deepEqual(modelsOnly(yield* cached), [["cliproxyapi/gpt-6.2-sol"]]);
       assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/gpt-6.2-sol"]]);
       assert.equal(hub.reads.length, 2);
 
@@ -175,6 +176,7 @@ it.effect(
       yield* settings.updateSettings({
         usageLimitSources: { [sourceId("primary")]: hubConfig(HUB, true, "key-b") },
       });
+      assert.deepEqual(yield* cached, []);
       assert.deepEqual(yield* catalogs, []);
 
       // Rekeying or disabling mid-refresh discards stale in-flight response.

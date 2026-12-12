@@ -95,7 +95,7 @@ describe("Pi hub model catalogs", () => {
   });
 
   it("clones hub models from a model on the hub's host and never writes virtual models", async () => {
-    const elsewhere = { ...sol, id: "local-model", baseUrl: "http://other.test:9000/v1" };
+    const elsewhere = { ...sol, id: "local-model", baseUrl: "http://hub.test:8317/other/v1" };
     const env = withHubModelsEnvironment({}, [
       { url: "http://hub.test:8317", models: [{ id: "gpt-6.1-sol" }, { id: "hub-only" }] },
     ]);
@@ -114,8 +114,10 @@ describe("Pi hub model catalogs", () => {
 
   it("leaves providers alone without a catalog or with nothing new in it", async () => {
     assert.deepEqual(await startSession({}, [sol, direct]), []);
-    const known = JSON.stringify([{ url: "http://hub.test:8317", models: ["gpt-6.1-sol"] }]);
-    assert.deepEqual(await startSession({ T3_HUB_MODELS: known }, [sol, direct]), []);
+    const known = withHubModelsEnvironment({}, [
+      { url: "http://hub.test:8317", models: [{ id: sol.id }] },
+    ]);
+    assert.deepEqual(await startSession(known, [sol, direct]), []);
     assert.deepEqual(await startSession({ T3_HUB_MODELS: "not json" }, [sol, direct]), []);
   });
 });

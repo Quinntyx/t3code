@@ -21,7 +21,6 @@ const READ_TIMEOUT = Duration.seconds(4);
 interface CachedCatalog {
   readonly url: string;
   readonly models: ReadonlyArray<HubCatalogModel>;
-  readonly credentialFingerprint: string;
   readonly expiresAtMs: number;
 }
 
@@ -101,7 +100,6 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
       sources,
       ([key, config]) =>
         Effect.gen(function* () {
-          const fingerprint = credentialFingerprint(config);
           const entry = previous.get(key);
           if (entry !== undefined && startedAt < entry.expiresAtMs) {
             return [key, entry] as const;
@@ -117,7 +115,6 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
                 {
                   url: config.url,
                   models: result.models,
-                  credentialFingerprint: fingerprint,
                   expiresAtMs: finishedAt + CATALOG_TTL_MS,
                 },
               ] as const;
@@ -127,7 +124,6 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
                 {
                   models: entry !== undefined ? entry.models : [],
                   url: config.url,
-                  credentialFingerprint: fingerprint,
                   expiresAtMs: finishedAt + RETRY_TTL_MS,
                 },
               ] as const;
@@ -152,8 +148,17 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
     return catalogsFor(next, latestKeys);
   });
 
+  const cached = Effect.fn("HubModelCatalogs.cached")(function* () {
+    const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => null));
+    if (settings === null) return [];
+    return catalogsFor(
+      yield* Ref.get(cache),
+      uniqueEnabledSources(settings).map(([key]) => key),
+    );
+  });
+
   return {
     read: permit.withPermits(1)(read()),
-    cached: Ref.get(cache).pipe(Effect.map((entries) => catalogsFor(entries, [...entries.keys()]))),
+    cached: cached(),
   };
 });

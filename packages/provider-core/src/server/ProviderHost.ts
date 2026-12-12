@@ -7,6 +7,7 @@ import type {
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 
@@ -35,6 +36,29 @@ export interface HubServiceTier {
   readonly id: string;
   readonly name: string;
   readonly description?: string;
+}
+
+export const STANDARD_SERVICE_TIER = "default";
+
+const nonEmptyString = (value: unknown) =>
+  typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
+
+// Both hub catalogs and Pi extensions supply external tier records. Standard is implicit.
+export function normalizeServiceTiers(value: unknown): ReadonlyArray<HubServiceTier> {
+  if (!Array.isArray(value)) return [];
+  const tiers = new Map<string, HubServiceTier>();
+  for (const tier of value) {
+    if (!Predicate.isObject(tier)) continue;
+    const id = nonEmptyString(tier["id"]);
+    if (id === undefined || id === STANDARD_SERVICE_TIER || tiers.has(id)) continue;
+    const description = nonEmptyString(tier["description"]);
+    tiers.set(id, {
+      id,
+      name: nonEmptyString(tier["name"]) ?? id,
+      ...(description === undefined ? {} : { description }),
+    });
+  }
+  return [...tiers.values()];
 }
 
 export interface HubCatalogModel {

@@ -5,16 +5,26 @@ import { piSpeedTiers } from "./modelCapabilities.ts";
 const fast = [{ id: "priority", name: "Fast" }];
 const hubModels = [
   {
-    url: "http://hub.test:8317/a",
+    url: "http://hub.test:8317/a/management.html",
     models: [{ id: "x", serviceTiers: [{ id: "flex", name: "Flex" }] }],
   },
-  { url: "http://hub.test:8317/b", models: [{ id: "x", serviceTiers: fast }, { id: "y" }] },
+  { url: "http://hub.test:8317/", models: [{ id: "x", serviceTiers: fast }, { id: "y" }] },
 ];
 
 describe("piSpeedTiers", () => {
   it.each([
     {
-      label: "the last hub listed for the model's host",
+      label: "the hub behind the matching path prefix",
+      model: { id: "x", baseUrl: "http://hub.test:8317/a/backend-api/" },
+      expected: [{ id: "flex", name: "Flex" }],
+    },
+    {
+      label: "nothing for a separate gateway on the same host",
+      model: { id: "x", baseUrl: "http://hub.test:8317/b/v1" },
+      expected: [],
+    },
+    {
+      label: "the root hub's tiers",
       model: { id: "x", baseUrl: "http://hub.test:8317/v1" },
       expected: fast,
     },

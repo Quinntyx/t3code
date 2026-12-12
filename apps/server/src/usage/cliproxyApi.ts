@@ -9,7 +9,10 @@ import {
   type UsageLimitSourceConfig,
   type UsageLimitSourceUnmeteredProvider,
 } from "@t3tools/contracts";
-import type { HubCatalogModel, HubServiceTier } from "@t3tools/provider-core/server/ProviderHost";
+import {
+  type HubCatalogModel,
+  normalizeServiceTiers,
+} from "@t3tools/provider-core/server/ProviderHost";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
@@ -149,26 +152,6 @@ type HubManagementProvider = (typeof HubProviders.Type)["providers"][number];
 // GET /v8/management/models, the hub's exposed catalog in OpenAI list form. Entries and their speed
 // tiers are read one by one, so a malformed one never discards the whole catalog.
 const HubModels = Schema.Struct({ data: Schema.Array(Schema.Unknown) });
-
-const nonEmptyString = (value: unknown) =>
-  typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
-
-const hubServiceTiers = (value: unknown): ReadonlyArray<HubServiceTier> => {
-  if (!Array.isArray(value)) return [];
-  const tiers = new Map<string, HubServiceTier>();
-  for (const tier of value) {
-    if (!Predicate.isObject(tier)) continue;
-    const id = nonEmptyString(tier["id"]);
-    if (id === undefined || tiers.has(id)) continue;
-    const description = nonEmptyString(tier["description"]);
-    tiers.set(id, {
-      id,
-      name: nonEmptyString(tier["name"]) ?? id,
-      ...(description === undefined ? {} : { description }),
-    });
-  }
-  return [...tiers.values()];
-};
 
 const OptionalNumber = Schema.optional(Schema.NullOr(Schema.Number));
 const HubUsageWindow = Schema.Struct({
@@ -1001,12 +984,12 @@ export const makeCliproxyApi = Effect.gen(function* () {
       Effect.map((response) => {
         const models = new Map<string, HubCatalogModel>();
         for (const entry of response.data) {
-          const id = Predicate.isObject(entry) ? entry["id"] : undefined;
-          // Pi rejects a whole inventory over one blank id.
-          if (typeof id !== "string" || id.trim() === "" || models.get(id)?.serviceTiers) continue;
-          const serviceTiers = hubServiceTiers(
-            Predicate.isObject(entry) ? entry["service_tiers"] : undefined,
-          );
+          if (!Predicate.isObject(entry)) continue;
+          const id = entry["id"];
+          // Pi rejects a whole inventory over one invalid id.
+          if (typeof id !== "string" || !id || id.trim() !== id || models.get(id)?.serviceTiers)
+            continue;
+          const serviceTiers = normalizeServiceTiers(entry["service_tiers"]);
           if (serviceTiers.length > 0) models.set(id, { id, serviceTiers });
           else if (!models.has(id)) models.set(id, { id });
         }

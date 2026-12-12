@@ -7,7 +7,17 @@ import type { HubModelCatalog } from "@t3tools/provider-core/server/ProviderHost
 
 export const PI_T3_DISCOVER_EXTENSION_FILENAME = "pi-t3-discover-extension.ts";
 
-/** JSON `[{ url, models }]`: each usage hub's model ids, read by T3 with the hub's management key. */
+// Match the hub mount, not just the origin: a reverse proxy can serve multiple hubs.
+const API_SUFFIX = /\/(?:v1|v1beta|backend-api)\/?$|\/$/;
+
+export function hubMount(value: unknown, kind: "management" | "api") {
+  if (typeof value !== "string") return undefined;
+  const url = URL.parse(value);
+  if (!url || url.origin === "null") return undefined;
+  const suffix = kind === "management" ? /\/management\.html\/?$|\/$/i : API_SUFFIX;
+  return url.origin + url.pathname.replace(suffix, "");
+}
+
 const PI_T3_HUB_MODELS_ENV = "T3_HUB_MODELS";
 
 // Speed tiers stay in T3 (see `piSpeedTiers`), so Pi only needs the ids.
@@ -16,7 +26,10 @@ export function withHubModelsEnvironment(
   catalogs: ReadonlyArray<HubModelCatalog>,
 ): NodeJS.ProcessEnv {
   const { [PI_T3_HUB_MODELS_ENV]: _stale, ...rest } = environment;
-  const ids = catalogs.map(({ url, models }) => ({ url, models: models.map((model) => model.id) }));
+  const ids = catalogs.map(({ url, models }) => ({
+    mount: hubMount(url, "management"),
+    models: models.map((model) => model.id),
+  }));
   return catalogs.length === 0 ? rest : { ...rest, [PI_T3_HUB_MODELS_ENV]: JSON.stringify(ids) };
 }
 
@@ -86,7 +99,7 @@ function toPiModel(model: HubModel) {
   };
 }
 
-type HubCatalog = { readonly url: string; readonly models: ReadonlyArray<string> };
+type HubCatalog = { readonly mount: string; readonly models: ReadonlyArray<string> };
 
 function hubCatalogs(): HubCatalog[] {
   try {
@@ -94,7 +107,7 @@ function hubCatalogs(): HubCatalog[] {
     return Array.isArray(parsed)
       ? parsed.filter(
           (entry): entry is HubCatalog =>
-            typeof entry?.url === "string" && Array.isArray(entry.models),
+            typeof entry?.mount === "string" && Array.isArray(entry.models),
         )
       : [];
   } catch {
@@ -102,24 +115,16 @@ function hubCatalogs(): HubCatalog[] {
   }
 }
 
-function originOf(url: string | undefined): string | undefined {
-  try {
-    return url ? new URL(url).origin : undefined;
-  } catch {
-    return undefined;
-  }
+function mountOf(baseUrl: string): string | undefined {
+  const url = URL.parse(baseUrl);
+  return url && url.origin !== "null" ? url.origin + url.pathname.replace(${API_SUFFIX}, "") : undefined;
 }
 
 type RegistryModel = ReturnType<ExtensionContext["modelRegistry"]["getAll"]>[number];
 
-// A provider in models.json whose base URL is on a hub's host gains the hub's other models. Each
-// added model copies the shape of one the user configured there; listing it keeps its own.
+// Each added model copies the shape of one configured on the same hub.
 function addHubModels(pi: ExtensionAPI, models: ReadonlyArray<RegistryModel>) {
-  const catalogs = new Map<string, HubCatalog>();
-  for (const catalog of hubCatalogs()) {
-    const origin = originOf(catalog.url);
-    if (origin) catalogs.set(origin, catalog);
-  }
+  const catalogs = new Map(hubCatalogs().map((catalog) => [catalog.mount, catalog] as const));
   if (catalogs.size === 0) return;
   const byProvider = new Map<string, RegistryModel[]>();
   // Virtual models have no baseUrl and fail registration; Pi keeps them apart and re-adds them.
@@ -128,9 +133,8 @@ function addHubModels(pi: ExtensionAPI, models: ReadonlyArray<RegistryModel>) {
     byProvider.set(model.provider, [...(byProvider.get(model.provider) ?? []), model]);
   }
   for (const [provider, existing] of byProvider) {
-    // Clone from a model on the hub's host, so added models reach that hub.
-    const source = existing.find((model) => catalogs.has(originOf(model.baseUrl) ?? ""));
-    const catalog = source && catalogs.get(originOf(source.baseUrl) ?? "");
+    const source = existing.find((model) => catalogs.has(mountOf(model.baseUrl) ?? ""));
+    const catalog = source && catalogs.get(mountOf(source.baseUrl) ?? "");
     if (!source || !catalog) continue;
     // Another model's speed tiers must not reach the hub's models through the template.
     const { serviceTiers: _templateTiers, ...template } = source as RegistryModel & {
