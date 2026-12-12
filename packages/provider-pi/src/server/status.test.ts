@@ -333,11 +333,20 @@ describe("PiProvider", () => {
       const spawner = yield* piDiscoverySpawner(
         {
           models: [
-            { provider: "anthropic", id: "claude-sonnet-4" },
+            { provider: "anthropic", id: "claude-sonnet-4", baseUrl: "https://example.org/v1" },
+            {
+              provider: "anthropic",
+              id: "claude-sonnet-4:fast",
+              baseUrl: "https://example.org/v1",
+            },
             { provider: "demo", id: "demo-model" },
           ],
         },
-        { models: [{ provider: "anthropic", id: "claude-sonnet-4" }] },
+        {
+          models: [
+            { provider: "anthropic", id: "claude-sonnet-4", baseUrl: "https://example.org/v1" },
+          ],
+        },
       );
       const snapshot = yield* checkPiProviderStatus(settings).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -349,6 +358,12 @@ describe("PiProvider", () => {
           ["anthropic/claude-sonnet-4", undefined],
           ["demo/demo-model", false],
         ],
+      );
+      assert.deepInclude(
+        snapshot.models[1]?.capabilities?.optionDescriptors?.find(({ id }) => id === "fastMode"),
+        {
+          supportsTextGeneration: false,
+        },
       );
       assert.equal(snapshot.supportsTextGeneration, undefined);
     }).pipe(Effect.provide(NodeServices.layer)),
@@ -522,6 +537,7 @@ describe("PiProvider", () => {
       assert.deepEqual(descriptors("columbia-codex/gpt-6.1-sol")[1], {
         id: "serviceTier",
         label: "Service Tier",
+        supportsTextGeneration: false,
         type: "select",
         options: [
           { id: "default", label: "Standard", isDefault: true },

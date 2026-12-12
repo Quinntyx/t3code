@@ -19,6 +19,7 @@ const ProviderOptionDescriptorBase = {
   id: TrimmedNonEmptyString,
   label: TrimmedNonEmptyString,
   description: Schema.optional(TrimmedNonEmptyString),
+  supportsTextGeneration: Schema.optional(Schema.Boolean),
 } as const;
 
 export const SelectProviderOptionDescriptor = Schema.Struct({

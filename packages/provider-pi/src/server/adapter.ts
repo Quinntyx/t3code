@@ -3668,6 +3668,19 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               ) ?? null)
             : null;
         if (serviceTier !== null || serviceTierMayBeSet) {
+          // Pi sends unknown commands to the model as ordinary prompts, including after reload.
+          const commands = recordField(yield* request({ type: "get_commands" }), "commands");
+          if (
+            !Array.isArray(commands) ||
+            !commands.some(
+              (command) =>
+                recordString(command, "name") === PI_T3_SERVICE_TIER_COMMAND &&
+                recordString(command, "source") === "extension" &&
+                recordString(recordField(command, "sourceInfo"), "path") === extensionPath,
+            )
+          ) {
+            return yield* protocolError("T3 Code's Pi service tier command is unavailable");
+          }
           serviceTierMayBeSet = true;
           const result = yield* request({
             type: "prompt",

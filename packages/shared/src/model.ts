@@ -70,6 +70,7 @@ export function pairFastModelVariants<
     readonly slug: string;
     readonly subProvider?: string | undefined;
     readonly aliases?: ReadonlyArray<string> | undefined;
+    readonly supportsTextGeneration?: boolean | undefined;
     readonly capabilities: ModelCapabilities | null;
   },
 >(
@@ -109,7 +110,14 @@ export function pairFastModelVariants<
         capabilities: createModelCapabilities({
           optionDescriptors: [
             ...(model.capabilities?.optionDescriptors ?? []),
-            { id: "fastMode", label: "Fast Mode", type: "boolean" },
+            {
+              id: "fastMode",
+              label: "Fast Mode",
+              type: "boolean",
+              ...(bySlug.get(sibling)?.supportsTextGeneration === false
+                ? { supportsTextGeneration: false }
+                : {}),
+            },
           ],
         }),
       },

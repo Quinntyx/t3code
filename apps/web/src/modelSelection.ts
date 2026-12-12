@@ -302,6 +302,27 @@ export function resolveAppModelSelectionForInstance(
   return options.find((option) => option.isDefault)?.slug ?? options[0]?.slug ?? "";
 }
 
+export function resolvePairedModelOptions(
+  selection: ModelSelection,
+  model: string,
+  providers: ReadonlyArray<ServerProvider>,
+) {
+  if (selection.model !== `${model}:fast`) return selection.options;
+  const provider = providers.find(({ instanceId }) => instanceId === selection.instanceId);
+  const base = provider?.models.find(({ slug }) => slug === model);
+  if (
+    provider?.driver !== "pi" ||
+    !base?.aliases?.includes(selection.model) ||
+    !base.capabilities?.optionDescriptors?.some(({ id }) => id === "fastMode")
+  ) {
+    return selection.options;
+  }
+  return [
+    ...(selection.options ?? []).filter(({ id }) => id !== "fastMode" && id !== "serviceTier"),
+    { id: "fastMode", value: true },
+  ];
+}
+
 // New drafts carry the stored selection; capabilities resolve its raw options later.
 export function resolveEffectiveDefaultModelSelection(
   settings: UnifiedSettings,
@@ -315,7 +336,13 @@ export function resolveEffectiveDefaultModelSelection(
     selection.model,
     { preserveUnavailableSelection: true },
   );
-  return model === null || model === selection.model ? selection : { ...selection, model };
+  return model === null || model === selection.model
+    ? selection
+    : createModelSelection(
+        selection.instanceId,
+        model,
+        resolvePairedModelOptions(selection, model, providers),
+      );
 }
 
 export function defaultModelSelectionsAreMixed(
@@ -370,17 +397,15 @@ export function getCustomModelOptionsByInstance(
   return out;
 }
 
-// Pi runs background generation without the extension that applies service tiers.
 export function textGenerationModels(entry: ProviderInstanceEntry) {
-  if (entry.driverKind !== "pi") return entry.models;
   return entry.models.map((model) => {
     const descriptors = model.capabilities?.optionDescriptors;
-    if (!descriptors?.some(({ id }) => id === "serviceTier")) return model;
+    if (!descriptors?.some((option) => option.supportsTextGeneration === false)) return model;
     return {
       ...model,
       capabilities: {
         ...model.capabilities,
-        optionDescriptors: descriptors.filter(({ id }) => id !== "serviceTier"),
+        optionDescriptors: descriptors.filter((option) => option.supportsTextGeneration !== false),
       },
     };
   });
@@ -465,7 +490,9 @@ export function resolveAppModelSelectionState(
       provider,
       model,
       models: textGenerationModels(entry),
-      modelOptions: selectedEntry ? selection.options : undefined,
+      modelOptions: selectedEntry
+        ? resolvePairedModelOptions(selection, model, providers)
+        : undefined,
       includePlanAgent: selectsPlanAgent(selection.options),
     });
 

@@ -149,6 +149,7 @@ function serviceTierDescriptor(
     id: "serviceTier",
     label: "Service Tier",
     type: "select",
+    supportsTextGeneration: false,
     options: [{ id: STANDARD_SERVICE_TIER, label: "Standard", isDefault: true }, ...options],
     currentValue: STANDARD_SERVICE_TIER,
   };

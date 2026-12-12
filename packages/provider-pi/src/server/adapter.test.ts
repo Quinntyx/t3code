@@ -196,7 +196,7 @@ interface FakePi {
   /** T3 extension's service tier as each prompt was sent; Pi resets it with each session. */
   readonly promptServiceTiers: ReadonlyArray<string | null>;
   /** Pi reloads extensions without the adapter seeing it, e.g. a user extension's ctx.newSession(). */
-  readonly reloadExtensions: (newSessionFile?: string) => void;
+  readonly reloadExtensions: (newSessionFile?: string, tierCommandAvailable?: boolean) => void;
   /** Pi before 0.99 acknowledges prompts without a disposition. */
   readonly omitPromptDisposition: () => void;
   readonly queueStats: (data: unknown) => void;
@@ -260,6 +260,7 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
   const promptModels: Array<string> = [];
   const promptServiceTiers: Array<string | null> = [];
   let serviceTier: string | null = null;
+  let hasTierCommand = true;
   let promptDisposition = true;
   let currentModel = "default";
   let modelSelectionError: string | null = null;
@@ -339,8 +340,23 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
         }
         thinkingLevel = String(record["level"]);
         return base;
+      case "get_commands":
+        return {
+          ...base,
+          data: {
+            commands: [
+              {
+                name: hasTierCommand
+                  ? PI_T3_SERVICE_TIER_COMMAND
+                  : `other:${PI_T3_SERVICE_TIER_COMMAND}`,
+                source: "extension",
+                sourceInfo: { path: lastSpawn.env.T3_PI_MCP_EXTENSION_PATH },
+              },
+            ],
+          },
+        };
       case "prompt":
-        if (String(record["message"]).startsWith(serviceTierCommand)) {
+        if (hasTierCommand && String(record["message"]).startsWith(serviceTierCommand)) {
           const [, channel, tier] = String(record["message"]).split(" ");
           if (channel === lastSpawn.env.T3_PI_TIER_CHANNEL) serviceTier = tier ?? null;
           return promptDisposition ? { ...base, data: { disposition: "handled" } } : base;
@@ -484,7 +500,8 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
       thinkingLevel = change.thinking ?? thinkingLevel;
     },
     promptServiceTiers,
-    reloadExtensions: (newSessionFile) => {
+    reloadExtensions: (newSessionFile, tierCommandAvailable = true) => {
+      hasTierCommand = tierCommandAvailable;
       serviceTier = null;
       if (newSessionFile !== undefined) sessionFile = newSessionFile;
     },
@@ -2897,6 +2914,8 @@ describe("PiAdapterV2", () => {
       hubCatalog = [];
       fake.queueModels([base, sibling]);
       yield* turn("Back to sibling", undefined, 13, "cliproxyapi/gpt-6.2-sol", true);
+      fake.queueModels([base, { ...sibling, serviceTiers: [{ id: "fast" }] }]);
+      yield* turn("Same slug gained a tier", "fast", 14, "cliproxyapi/gpt-6.2-sol:fast");
 
       assert.deepEqual(fake.promptServiceTiers, [
         "priority",
@@ -2912,6 +2931,7 @@ describe("PiAdapterV2", () => {
         null,
         null,
         null,
+        "fast",
       ]);
       assert.deepEqual(
         fake
@@ -2929,8 +2949,20 @@ describe("PiAdapterV2", () => {
       );
       assert.deepEqual(
         fake.promptThinkingLevels,
-        Array.from({ length: 13 }, () => "high"),
+        Array.from({ length: 14 }, () => "high"),
       );
+
+      fake.reloadExtensions(undefined, false);
+      const prompts = () => fake.allRequests().filter((request) => request["type"] === "prompt");
+      const before = prompts();
+      const result = yield* turn(
+        "Missing command",
+        "fast",
+        15,
+        "cliproxyapi/gpt-6.2-sol:fast",
+      ).pipe(Effect.exit);
+      assert.deepEqual(prompts(), before);
+      assert.equal(result._tag, "Failure");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
