@@ -8,6 +8,7 @@ import { ThreadTerminalStatusButton } from "../ThreadStatusIndicators";
 import { discardComposerDraft } from "../../lib/discardComposerDraft";
 import { formatWorktreePathForDisplay } from "../../worktreeCleanup";
 import { contextMenuSourceOf } from "../../contextMenuSource";
+import type { ThreadActionMenuState } from "../threadActionMenu.logic";
 import { requestCustomSnooze } from "../CustomSnoozeDialog";
 import { useSupportsMultiplePullRequests } from "~/hooks/useSupportsMultiplePullRequests";
 import { useDeadlinePassed } from "~/hooks/useDeadline";
@@ -38,6 +39,7 @@ import {
   type ContextMenuSource,
   type EnvironmentId,
   type EnvironmentMachineKind,
+  type ProviderInstanceId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 
@@ -59,6 +61,7 @@ import {
   MessageCircleQuestionIcon,
   PinIcon,
   PinOffIcon,
+  RefreshCwIcon,
   ShieldQuestionIcon,
   SquarePenIcon,
   TerminalIcon,
@@ -129,7 +132,7 @@ import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { getTriggerDisplayModelName } from "../chat/providerIconUtils";
 import { shouldShowInstanceBadge, type ProviderInstanceEntry } from "../../providerInstances";
 import { useThreadRunningTerminalIds } from "../../state/terminalSessions";
-import { InlineButton } from "../ui/button";
+import { Button, InlineButton } from "../ui/button";
 import { Kbd } from "../ui/kbd";
 import { Menu, MenuItem, MenuItemDetail, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -218,6 +221,7 @@ function terminalProcessLabel(count: number, resolve: MessageResolver): string {
 
 function SidebarProviderStack(props: {
   thread: SidebarThreadSummary;
+  onContextMenu?: (event: ReactMouseEvent, instanceId: ProviderInstanceId) => void;
   providerEntryByInstanceId: ReadonlyMap<string, SidebarProviderEntry>;
 }) {
   const stack = resolveThreadProviderStack(props.thread);
@@ -241,7 +245,14 @@ function SidebarProviderStack(props: {
     />
   );
   if (stack.length === 1) {
-    return <span className="inline-flex shrink-0 items-center">{current}</span>;
+    return (
+      <span
+        className="inline-flex shrink-0 items-center"
+        onContextMenu={(event) => props.onContextMenu?.(event, currentInstanceId)}
+      >
+        {current}
+      </span>
+    );
   }
   return (
     <span className="inline-flex shrink-0 items-center gap-1.5">
@@ -249,17 +260,27 @@ function SidebarProviderStack(props: {
         const entry = props.providerEntryByInstanceId.get(instanceId);
         if (entry === undefined) return null;
         return (
-          <ProviderInstanceIcon
+          <span
             key={instanceId}
-            driverKind={entry.driverKind}
-            displayName={entry.displayName}
-            acpRegistryAgentId={entry.acpRegistryAgentId}
-            acpRegistryIconUrl={entry.acpRegistryIconUrl}
-            iconClassName="size-3 opacity-35 grayscale"
-          />
+            className="inline-flex"
+            onContextMenu={(event) => props.onContextMenu?.(event, instanceId)}
+          >
+            <ProviderInstanceIcon
+              driverKind={entry.driverKind}
+              displayName={entry.displayName}
+              acpRegistryAgentId={entry.acpRegistryAgentId}
+              acpRegistryIconUrl={entry.acpRegistryIconUrl}
+              iconClassName="size-3 opacity-35 grayscale"
+            />
+          </span>
         );
       })}
-      <span className="relative z-10 inline-flex items-center">{current}</span>
+      <span
+        className="relative z-10 inline-flex items-center"
+        onContextMenu={(event) => props.onContextMenu?.(event, currentInstanceId)}
+      >
+        {current}
+      </span>
     </span>
   );
 }
@@ -449,6 +470,11 @@ function SnoozeMenuButton(props: {
                 <button
                   type="button"
                   aria-label={gt("Snooze thread")}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    onOpenChange(true);
+                  }}
                   onClick={(event) => event.stopPropagation()}
                   onDoubleClick={(event) => event.stopPropagation()}
                   className="inline-flex h-full cursor-pointer items-center gap-0.5 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
@@ -667,6 +693,11 @@ function TopStatusIcon(props: { icon: keyof typeof TOP_STATUS_ICONS; className: 
   return <Icon aria-hidden className={cn("shrink-0", props.className)} />;
 }
 
+export type SidebarThreadMenuTarget =
+  | NonNullable<ThreadActionMenuState["target"]>
+  | "machine"
+  | { instanceId: ProviderInstanceId };
+
 export type SidebarThreadRowProps = {
   thread: SidebarThreadSummary;
   // "folder" is a one-line row inside a boring sidebar project folder;
@@ -715,12 +746,15 @@ export type SidebarThreadRowProps = {
   onRenameTitleChange: (title: string) => void;
   onCommitRename: (threadRef: ScopedThreadRef, title: string) => void;
   onCancelRename: () => void;
+  onRegenerateTitle: (threadRef: ScopedThreadRef) => void;
+  titleRegenerationSupported: boolean;
   isRenaming: boolean;
   renamingTitle: string;
   onContextMenu: (
     threadRef: ScopedThreadRef,
     position: { x: number; y: number },
     source: ContextMenuSource,
+    target: SidebarThreadMenuTarget,
   ) => void;
   isHidden: boolean;
   onHiddenChange: (threadRef: ScopedThreadRef, hidden: boolean) => void;
@@ -733,6 +767,7 @@ export type SidebarThreadRowProps = {
   onUnsettle: (threadRef: ScopedThreadRef) => void;
   onSnooze: (threadRef: ScopedThreadRef, preset: Pick<SnoozePreset, "snoozedUntil">) => void;
   onUnsnooze: (threadRef: ScopedThreadRef) => void;
+  onPin: (threadRef: ScopedThreadRef) => void;
   onUnpin: (threadRef: ScopedThreadRef) => void;
   onAcknowledgeWoke: (threadRef: ScopedThreadRef, visitedAt: string) => void;
   onFileDropThreads?: ((threadRef: ScopedThreadRef, files: File[]) => void) | undefined;
@@ -744,14 +779,15 @@ function ThreadRenameInput(props: {
   onTitleChange: (title: string) => void;
   onCommit: () => void;
   onCancel: () => void;
+  onRegenerate: (() => void) | null;
 }) {
   // Enter and Escape blur the input as it unmounts; that blur must not commit again.
   const settledRef = useRef(false);
   const gt = useGT();
-  const handleKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+  const handleKeyDown = (event: ReactKeyboardEvent) => {
     event.stopPropagation();
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-    if (event.key === "Enter") {
+    if (event.key === "Enter" && event.target instanceof HTMLInputElement) {
       event.preventDefault();
       settledRef.current = true;
       props.onCommit();
@@ -762,21 +798,52 @@ function ThreadRenameInput(props: {
     }
   };
   return (
-    <input
-      autoFocus
-      value={props.title}
-      dir="auto"
-      aria-label={gt("Thread title")}
-      onChange={(event) => props.onTitleChange(event.target.value)}
-      onFocus={(event) => event.currentTarget.select()}
+    <span
+      className="flex min-w-0 flex-1 items-center gap-1.5"
       onKeyDown={handleKeyDown}
-      onBlur={() => {
-        if (!settledRef.current) props.onCommit();
+      onBlur={(event) => {
+        if (!settledRef.current && !event.currentTarget.contains(event.relatedTarget))
+          props.onCommit();
       }}
       onClick={(event) => event.stopPropagation()}
       onDoubleClick={(event) => event.stopPropagation()}
-      className="-mx-1 min-w-0 flex-1 rounded-sm bg-card px-1 text-sm font-medium text-card-foreground outline-none ring-1 ring-inset ring-input focus:ring-foreground"
-    />
+      onContextMenu={(event) => event.stopPropagation()}
+    >
+      <input
+        autoFocus
+        value={props.title}
+        dir="auto"
+        aria-label={gt("Thread title")}
+        onChange={(event) => props.onTitleChange(event.target.value)}
+        onFocus={(event) => event.currentTarget.select()}
+        className="-mx-1 min-w-0 flex-1 rounded-sm bg-card px-1 text-sm font-medium text-card-foreground outline-none ring-1 ring-inset ring-input focus:ring-foreground"
+      />
+      {props.onRegenerate && (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                type="button"
+                variant="ghost-muted"
+                size="icon-micro"
+                aria-label={gt("Regenerate title")}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  settledRef.current = true;
+                  props.onCancel();
+                  props.onRegenerate?.();
+                }}
+              />
+            }
+          >
+            <RefreshCwIcon />
+          </TooltipTrigger>
+          <TooltipPopup>
+            <T>Regenerate title</T>
+          </TooltipPopup>
+        </Tooltip>
+      )}
+    </span>
   );
 }
 
@@ -1029,9 +1096,19 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     if (props.wokeAt === null) return;
     onAcknowledgeWoke(threadRef, props.wokeAt);
   };
-  const handleContextMenu = (event: ReactMouseEvent) => {
+  const handleContextMenu = (event: ReactMouseEvent, target: SidebarThreadMenuTarget = "full") => {
     event.preventDefault();
-    onContextMenu(threadRef, { x: event.clientX, y: event.clientY }, contextMenuSourceOf(event));
+    event.stopPropagation();
+    const source = contextMenuSourceOf(event);
+    onContextMenu(
+      threadRef,
+      { x: event.clientX, y: event.clientY },
+      source,
+      source === "keyboard" ||
+        ("pointerType" in event.nativeEvent && event.nativeEvent.pointerType === "touch")
+        ? "full"
+        : target,
+    );
   };
   const handleKeyDown = (event: ReactKeyboardEvent) => {
     if (event.target !== event.currentTarget) return;
@@ -1221,6 +1298,11 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
       onTitleChange={onRenameTitleChange}
       onCommit={() => onCommitRename(threadRef, renamingTitle)}
       onCancel={onCancelRename}
+      onRegenerate={
+        props.titleRegenerationSupported && canOperateThread && !isRegeneratingTitle
+          ? () => props.onRegenerateTitle(threadRef)
+          : null
+      }
     />
   ) : (
     <span
@@ -1745,7 +1827,12 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
               onClick={handleClick}
               onDoubleClick={handleDoubleClick}
               onKeyDown={handleKeyDown}
-              onContextMenu={handleContextMenu}
+              onContextMenu={(event) =>
+                handleContextMenu(
+                  event,
+                  props.hideProject || !props.projectDisplayName ? "full" : "thread",
+                )
+              }
             />
           }
         >
@@ -1753,7 +1840,12 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             <div className="flex h-5 min-w-0 items-center gap-1.5">
               {draftIndicator}
               {props.project && !props.hideProject ? (
-                <ProjectFavicon project={props.project} className="size-4 shrink-0" />
+                <span
+                  className="inline-flex shrink-0"
+                  onContextMenu={(event) => handleContextMenu(event, "project")}
+                >
+                  <ProjectFavicon project={props.project} className="size-4" />
+                </span>
               ) : null}
               {pinIndicator}
               {title}
@@ -1773,15 +1865,24 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
               >
                 <SidebarProviderStack
                   thread={thread}
+                  onContextMenu={(event, instanceId) => handleContextMenu(event, { instanceId })}
                   providerEntryByInstanceId={props.providerEntryByInstanceId}
                 />
               </span>
               <span className="flex min-w-0 flex-1 items-center gap-1.5">
                 {!props.hideProject && props.projectDisplayName ? (
-                  <span className="min-w-0 truncate-fade">{props.projectDisplayName}</span>
+                  <span
+                    className="min-w-0 truncate"
+                    onContextMenu={(event) => handleContextMenu(event, "project")}
+                  >
+                    {props.projectDisplayName}
+                  </span>
                 ) : null}
                 {props.environmentLabel !== null ? (
-                  <span className="inline-flex min-w-0 shrink items-center gap-1 text-muted-foreground/75">
+                  <span
+                    className="inline-flex min-w-0 shrink items-center gap-1 text-muted-foreground/75"
+                    onContextMenu={(event) => handleContextMenu(event, "machine")}
+                  >
                     <EnvironmentMachineIcon
                       aria-hidden
                       kind={props.environmentMachine}
@@ -1890,6 +1991,29 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                         </TooltipTrigger>
                         <TooltipPopup side="top">
                           <T>Discard draft</T>
+                        </TooltipPopup>
+                      </Tooltip>
+                    ) : null}
+                    {props.pinningSupported && canOperateThread && !props.isPinned ? (
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <button
+                              type="button"
+                              aria-label={gt("Pin thread")}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                props.onPin(threadRef);
+                              }}
+                              onPointerDown={(event) => event.stopPropagation()}
+                              className="inline-flex cursor-pointer items-center rounded-md bg-transparent px-1.5 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                            />
+                          }
+                        >
+                          <PinIcon className="size-3.5" />
+                        </TooltipTrigger>
+                        <TooltipPopup>
+                          <T>Pin thread</T>
                         </TooltipPopup>
                       </Tooltip>
                     ) : null}
