@@ -40,9 +40,13 @@ const readIndexes = Effect.gen(function* () {
 });
 
 describe("legacy fork migration reconciliation", () => {
-  it.effect.each(["AwaitedEventListenersIndex", "ProxyUsageRequests"])(
-    "moves the old fork tail ending in 117_%s out of upstream history",
-    (lastName) =>
+  it.effect.each([
+    [116, "AwaitedEventListenersIndex"],
+    [117, "AwaitedEventListenersIndex"],
+    [117, "ProxyUsageRequests"],
+  ] as const)(
+    "moves the old fork tail ending in %i_%s out of upstream history",
+    ([lastId, lastName]) =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         yield* runMigrations({ toMigrationInclusive: 110 });
@@ -52,7 +56,7 @@ describe("legacy fork migration reconciliation", () => {
           "OverloadedFailureIndex",
           "WaitingEmailRequestIndex",
           "ScratchDocuments",
-          "CohortPendingRecoveryIndex",
+          ...(lastId === 117 ? ["CohortPendingRecoveryIndex"] : []),
           lastName,
         ];
         for (const [index, name] of oldNames.entries()) {
@@ -65,14 +69,10 @@ describe("legacy fork migration reconciliation", () => {
           SELECT migration_id, name, created_at FROM fork_sql_migrations ORDER BY migration_id
         `;
         assert.deepStrictEqual(
-          rows.slice(0, 6).map((row) => row.name),
-          oldNames.slice(0, 6),
+          rows.map((row) => [row.migration_id, row.name] as const),
+          forkMigrationManifest,
         );
         assert.equal(rows[0]?.created_at, "2026-12-01");
-        assert.includeMembers(
-          rows.map((row) => row.name),
-          ["ProxyUsageRequests", "AwaitedEventListenersIndex"],
-        );
         assert.deepStrictEqual(yield* runMigrations(), []);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );

@@ -28,6 +28,7 @@ const legacyTails = [
       "ScratchDocuments",
     ],
   },
+  { startId: 111, names: [...forkPrefix.slice(0, 5), "AwaitedEventListenersIndex"] },
   { startId: 111, names: [...forkPrefix, "AwaitedEventListenersIndex"] },
   { startId: 111, names: [...forkPrefix, "ProxyUsageRequests"] },
 ];
@@ -88,11 +89,12 @@ export const reconcileForkMigration = Effect.fn("reconcileForkMigration")(functi
       }
       if (classified.startId === 111) {
         yield* Migrator.make({})({ table: FORK_MIGRATION_TABLE, loader: Migrator.fromRecord({}) });
-        // The other 117 (proxy usage) only creates missing tables and an index; run it after 10006.
+        // Record only the matching prefix. Reapply the early listener index or proxy tables in order.
         yield* sql`
           INSERT INTO ${sql(FORK_MIGRATION_TABLE)} (migration_id, name, created_at)
           SELECT migration_id - 111 + 10000, name, created_at FROM effect_sql_migrations
           WHERE migration_id >= 111 AND name != 'ProxyUsageRequests'
+            AND NOT (migration_id = 116 AND name = 'AwaitedEventListenersIndex')
         `;
       }
       yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id >= ${classified.startId}`;

@@ -677,9 +677,10 @@ describe("EventBusService hardening invariants", () => {
           .pipe(Effect.result);
         expect(retype._tag).toBe("Failure");
 
-        // Second bootstrap on an already-upgraded DB with trg_event_stream_immutable_published
-        // installed succeeds cleanly and preserves is_webhook = 0 on non-webhook published rows.
+        const log = yield* sql`SELECT log_id, next_seq FROM event_stream_meta`;
+        yield* sql`ALTER TABLE event_stream_meta DROP COLUMN pruned_through_seq`;
         yield* BotDatabase.bootstrapBotDatabaseForTest(sql);
+        expect(yield* sql`SELECT log_id, next_seq FROM event_stream_meta`).toEqual(log);
         const evtRow = yield* sql<{ readonly is_webhook: number }>`
           SELECT is_webhook FROM event_stream WHERE event_id = ${emitted.id}
         `;

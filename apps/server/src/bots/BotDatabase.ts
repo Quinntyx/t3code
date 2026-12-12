@@ -261,10 +261,6 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
       pruned_through_seq INTEGER NOT NULL DEFAULT 0
     )
   `;
-  yield* sql`
-    INSERT OR IGNORE INTO event_stream_meta (singleton, log_id, next_seq, pruned_through_seq)
-    VALUES (1, lower(hex(randomblob(16))), 1, 0)
-  `;
 
   yield* sql`
     CREATE TABLE IF NOT EXISTS event_stream (
@@ -335,6 +331,10 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
     log_id: "TEXT NOT NULL DEFAULT ''",
     pruned_through_seq: zeroDefault,
   });
+  yield* sql`
+    INSERT OR IGNORE INTO event_stream_meta (singleton, log_id, next_seq, pruned_through_seq)
+    VALUES (1, lower(hex(randomblob(16))), 1, 0)
+  `;
   yield* sql`
     UPDATE event_stream_meta
     SET log_id = lower(hex(randomblob(16)))
