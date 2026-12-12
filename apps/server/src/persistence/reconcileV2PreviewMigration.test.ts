@@ -5,6 +5,7 @@ import * as Exit from "effect/Exit";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { forkMigrationManifest } from "./ForkMigrations.ts";
 import { migrationManifest, runMigrations } from "./Migrations.ts";
 import PullRequestFilesViewed from "./Migrations/053_PullRequestFilesViewed.ts";
 import RemoveRedundantProjectionIndexes from "./Migrations/056_RemoveRedundantProjectionIndexes.ts";
@@ -90,14 +91,7 @@ describe("V2 preview upgrade", () => {
         [108, "AgentFeedback"],
         [109, "IssueTrackerAccounts"],
         [110, "Workflows"],
-        [10000, "VoiceNotificationIndex"],
-        [10001, "SubagentLineageIndex"],
-        [10002, "OverloadedFailureIndex"],
-        [10003, "WaitingEmailRequestIndex"],
-        [10004, "ScratchDocuments"],
-        [10005, "CohortPendingRecoveryIndex"],
-        [10006, "AwaitedEventListenersIndex"],
-        [10007, "ProxyUsageRequests"],
+        ...forkMigrationManifest,
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);
@@ -231,14 +225,7 @@ describe("V2 preview upgrade", () => {
         [108, "AgentFeedback"],
         [109, "IssueTrackerAccounts"],
         [110, "Workflows"],
-        [10000, "VoiceNotificationIndex"],
-        [10001, "SubagentLineageIndex"],
-        [10002, "OverloadedFailureIndex"],
-        [10003, "WaitingEmailRequestIndex"],
-        [10004, "ScratchDocuments"],
-        [10005, "CohortPendingRecoveryIndex"],
-        [10006, "AwaitedEventListenersIndex"],
-        [10007, "ProxyUsageRequests"],
+        ...forkMigrationManifest,
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );

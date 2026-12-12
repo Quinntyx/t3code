@@ -174,6 +174,31 @@ describe("runMigrations", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
+  it.effect("keeps future time snoozes and queues their wake through the effect outbox", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 10007 });
+      const until = "2099-02-01T00:00:00.000Z";
+      for (const deadline of [until, "1969-12-31T23:59:59.000Z", null]) {
+        yield* sql`INSERT INTO orchestration_v2_projection_threads (
+          thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json
+        ) VALUES (${String(deadline)}, 'p', 'T', 'pi', 'full-access', 'default', '2026', '2026',
+          json_object('snoozedUntil', ${deadline}))`;
+      }
+      yield* runMigrations();
+      const rows = yield* sql`SELECT
+          json_extract(t.payload_json, '$.snoozedEventListeners[0].nextFireAt') AS deadline,
+          json_extract(o.payload_json, '$.snoozedUntil') AS wake,
+          json_extract(t.payload_json, '$.snoozedEventListeners[0].pairedEventId') = json_extract(o.payload_json, '$.eventId') AS paired
+        FROM orchestration_v2_effect_outbox o JOIN orchestration_v2_projection_threads t USING (thread_id)
+        WHERE o.effect_type = 'thread.snooze.schedule' AND o.status = 'pending'`;
+      assert.deepStrictEqual(
+        rows.map((row) => ({ ...row })),
+        [{ deadline: until, wake: until, paired: 1 }],
+      );
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("runs upstream migrations below a recorded fork id without replaying the fork", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
