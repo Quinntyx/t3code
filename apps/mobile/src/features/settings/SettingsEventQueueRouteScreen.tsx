@@ -5,7 +5,6 @@ import {
   EnvironmentId,
   allowedOneShotActionKindsForScope,
   type EventEmitInput,
-  type EventListener,
   type EventListenerAction,
   type EventScope,
   type EventUrgency,
@@ -52,10 +51,7 @@ import {
   scopeLabel,
   UrgencyBadge,
 } from "../bots/botsUi";
-import {
-  EventListenerControlsRow,
-  confirmResumeListenerBacklog,
-} from "../bots/EventListenerControlsRow";
+import { EventListenerControlsRow } from "../bots/EventListenerControlsRow";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
@@ -189,75 +185,10 @@ function EnvironmentEvents(props: {
   const roomList = bots.data?.rooms ?? [];
   const botName = (botId: string) => botList.find((bot) => bot.id === botId)?.name;
   const roomName = (roomId: string) => roomList.find((room) => room.id === roomId)?.name;
-  const setListenerEnabled = useAtomCommand(serverEnvironment.setEventListenerEnabled, {
-    label: "event queue listener toggle",
-    reportFailure: false,
-  });
-  const deleteListener = useAtomCommand(serverEnvironment.deleteEventListener, {
-    label: "event queue listener delete",
-    reportFailure: false,
-  });
   const canOperateEvents = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const visibleListeners = (events.data?.listeners ?? []).filter(
     (listener) => scope === "all" || listener.scope.kind === scope,
   );
-  const toggleListener = (listener: EventListener, enabled: boolean) => {
-    if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
-    const applyToggle = (discardBuffered?: boolean) => {
-      void setListenerEnabled({
-        environmentId,
-        input: {
-          listenerId: listener.id,
-          enabled,
-          ...(discardBuffered ? { discardBuffered: true } : {}),
-        },
-      }).then((result) => {
-        if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-          Dialog.alert(
-            gt("Could not update listener"),
-            formatCommandError(result, m, gt("An error occurred.")),
-          );
-        }
-      });
-    };
-    if (
-      enabled &&
-      !listener.enabled &&
-      ((listener.bufferedCount ?? 0) > 0 || listener.sourceEnvironmentId !== undefined)
-    ) {
-      confirmResumeListenerBacklog({
-        bufferedCount: listener.bufferedCount ?? 0,
-        isRemote: listener.sourceEnvironmentId !== undefined,
-        onDeliver: () => applyToggle(false),
-        onDiscard: () => applyToggle(true),
-      });
-      return;
-    }
-    applyToggle();
-  };
-  const removeListener = (listener: EventListener) => {
-    Dialog.confirm({
-      title: gt("Delete listener"),
-      message: gt("Delete {name}?", { name: listener.name }),
-      confirmText: gt("Delete"),
-      destructive: true,
-      onConfirm: () => {
-        if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
-        void deleteListener({
-          environmentId,
-          input: { listenerId: listener.id },
-        }).then((result) => {
-          if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-            Dialog.alert(
-              gt("Could not delete listener"),
-              formatCommandError(result, m, gt("An error occurred.")),
-            );
-          }
-        });
-      },
-    });
-  };
-
   return (
     <SettingsSection
       title={props.environment.label}
@@ -349,8 +280,6 @@ function EnvironmentEvents(props: {
                 listener={listener}
                 description={parts.join(" · ")}
                 disabled={!canOperateEvents}
-                onToggleEnabled={(enabled) => toggleListener(listener, enabled)}
-                onDelete={() => removeListener(listener)}
               />
             );
           })

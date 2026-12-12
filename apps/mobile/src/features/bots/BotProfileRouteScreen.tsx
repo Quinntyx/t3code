@@ -43,7 +43,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { SettingsSection } from "../settings/components/SettingsSection";
 import { BotFormField, formatAbsoluteTime, formatCommandError, urgencyLabel } from "./botsUi";
-import { EventListenerControlsRow, confirmResumeListenerBacklog } from "./EventListenerControlsRow";
+import { EventListenerControlsRow } from "./EventListenerControlsRow";
 import { m } from "../../i18n/messages";
 
 export type BotProfileParams = {
@@ -309,81 +309,10 @@ function ListenersSection(props: {
   const [adding, setAdding] = useState(false);
   const [addingSchedule, setAddingSchedule] = useState(false);
   const events = useEnvironmentQuery(serverEnvironment.eventsLive({ environmentId, input: {} }));
-  const setEnabled = useAtomCommand(serverEnvironment.setEventListenerEnabled, {
-    label: "listener toggle",
-    reportFailure: false,
-  });
-  const deleteListener = useAtomCommand(serverEnvironment.deleteEventListener, {
-    label: "listener delete",
-    reportFailure: false,
-  });
   const allListeners = events.data?.listeners ?? [];
   const owned = allListeners.filter(
     (listener) => listener.owner.kind === "bot" && listener.owner.botId === bot.id,
   );
-
-  const toggle = (listener: EventListener, enabled: boolean) => {
-    if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
-    const applyToggle = (discardBuffered?: boolean) => {
-      void setEnabled({
-        environmentId,
-        input: {
-          listenerId: listener.id,
-          enabled,
-          syncExclusiveBotTimerSource: true,
-          ...(discardBuffered ? { discardBuffered: true } : {}),
-        },
-      }).then((result) => {
-        if (result._tag === "Failure") {
-          if (!isAtomCommandInterrupted(result)) {
-            Dialog.alert(
-              gt("Could not update listener"),
-              formatCommandError(result, m, gt("An error occurred.")),
-            );
-          }
-        }
-      });
-    };
-    if (
-      enabled &&
-      !listener.enabled &&
-      ((listener.bufferedCount ?? 0) > 0 || listener.sourceEnvironmentId !== undefined)
-    ) {
-      confirmResumeListenerBacklog({
-        bufferedCount: listener.bufferedCount ?? 0,
-        isRemote: listener.sourceEnvironmentId !== undefined,
-        onDeliver: () => applyToggle(false),
-        onDiscard: () => applyToggle(true),
-      });
-      return;
-    }
-    applyToggle();
-  };
-
-  const remove = (listener: EventListener) => {
-    Dialog.confirm({
-      title: gt("Delete listener"),
-      message: gt("Delete {name}?", { name: listener.name }),
-      confirmText: gt("Delete"),
-      destructive: true,
-      onConfirm: () => {
-        if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
-        void deleteListener({
-          environmentId,
-          input: { listenerId: listener.id, syncExclusiveBotTimerSource: true },
-        }).then((result) => {
-          if (result._tag === "Failure") {
-            if (!isAtomCommandInterrupted(result)) {
-              Dialog.alert(
-                gt("Could not delete listener"),
-                formatCommandError(result, m, gt("An error occurred.")),
-              );
-            }
-          }
-        });
-      },
-    });
-  };
 
   return (
     <SettingsSection title={gt("Listeners")}>
@@ -407,8 +336,7 @@ function ListenersSection(props: {
                 debounce: (seconds) => gt("Debounce {seconds}s", { seconds }),
                 buffered: (count) => gt("{count} buffered", { count }),
               })}
-              onToggleEnabled={(enabled) => toggle(listener, enabled)}
-              onDelete={() => remove(listener)}
+              syncExclusiveBotTimerSource
             />
           ))}
         </View>

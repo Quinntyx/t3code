@@ -24,11 +24,11 @@ import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import { providerInstanceEntriesFor } from "../../providerInstances";
 import { useBotInbox, useEnvironmentEvents } from "../../state/bots";
-import { useProjects, useThreadShells } from "../../state/entities";
+import { useBotThreadIndex } from "./useBotThreadIndex";
 import { useOpenEnvironmentThread } from "../../state/linkedThreadView";
 import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
 import { Button } from "../ui/button";
-import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+import { BotModelBadge } from "./BotModelBadge";
 import type { BotProfileTab } from "./BotProfileModal";
 import {
   BotThreadActivityCard,
@@ -212,12 +212,7 @@ function ChannelPanel(props: {
   const m = useMessages();
 
   const { sources, listeners } = useEnvironmentEvents(environmentId);
-  const projectsByEnvKey = new Map(
-    useProjects().map((project) => [`${project.environmentId}\0${project.id}`, project]),
-  );
-  const threadShellsByEnvKey = new Map(
-    useThreadShells().map((shell) => [`${shell.environmentId}\0${shell.id}`, shell]),
-  );
+  const { resolveWorker } = useBotThreadIndex(environmentId);
   const canManageListeners = useAtomValue(
     serverEnvironment.upsertEventListener.permissionAtom(environmentId),
   );
@@ -241,12 +236,8 @@ function ChannelPanel(props: {
       const openThreadEntries = threadAssignments
         .filter((lifetime) => lifetime.botId === bot.id)
         .filter((lifetime) => lifetime.settledAt === null)
-        .map((lifetime) => {
-          const workerEnvId = lifetime.environmentId ?? environmentId;
-          const shell = threadShellsByEnvKey.get(`${workerEnvId}\0${lifetime.threadId}`);
-          const project = shell?.projectId
-            ? (projectsByEnvKey.get(`${workerEnvId}\0${shell.projectId}`) ?? null)
-            : null;
+        .map(resolveWorker)
+        .map(({ shell, project }) => {
           return {
             projectName: project?.title ?? null,
             isRunning: isThreadShellRunning(shell),
@@ -448,33 +439,14 @@ function DmPanel(props: {
   const inbox = useBotInbox(environmentId, bot.id);
 
   const { listeners } = useEnvironmentEvents(environmentId);
-  const projectsByEnvKey = new Map(
-    useProjects().map((project) => [`${project.environmentId}\0${project.id}`, project]),
-  );
-  const threadShellsByEnvKey = new Map(
-    useThreadShells().map((shell) => [`${shell.environmentId}\0${shell.id}`, shell]),
-  );
+  const { threadShellsByEnvKey, resolveWorker } = useBotThreadIndex(environmentId);
 
   const botListeners = listeners.filter(
     (listener) => listener.owner.kind === "bot" && listener.owner.botId === bot.id,
   );
   const ownedThreads = threadAssignments
     .filter((lifetime) => lifetime.botId === bot.id)
-    .map((lifetime) => {
-      // An assigned thread can live on another machine, so its shell and project follow it there.
-      const workerEnvId = lifetime.environmentId ?? environmentId;
-      const shell = threadShellsByEnvKey.get(`${workerEnvId}\0${lifetime.threadId}`);
-      return {
-        key: `${workerEnvId}\0${lifetime.threadId}`,
-        threadId: lifetime.threadId,
-        workerEnvId,
-        lifetime,
-        shell,
-        project: shell?.projectId
-          ? (projectsByEnvKey.get(`${workerEnvId}\0${shell.projectId}`) ?? null)
-          : null,
-      };
-    })
+    .map(resolveWorker)
     .filter((entry) => entry.lifetime.settledAt === null)
     .slice(0, 4);
 
@@ -566,21 +538,7 @@ function DmPanel(props: {
         ) : null}
 
         <div className="mt-3 flex flex-wrap items-center gap-1.5">
-          <span className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-2xs font-medium text-foreground/85">
-            {providerEntry ? (
-              <ProviderInstanceIcon
-                driverKind={providerEntry.driverKind}
-                displayName={providerEntry.displayName}
-                accentColor={providerEntry.accentColor}
-                acpRegistryAgentId={providerEntry.acpRegistryAgentId}
-                acpRegistryIconUrl={providerEntry.acpRegistryIconUrl}
-                showBadge={false}
-                size="compact"
-                iconClassName="opacity-80"
-              />
-            ) : null}
-            <span className="min-w-0 truncate">{modelName}</span>
-          </span>
+          <BotModelBadge providerEntry={providerEntry} modelName={modelName} />
         </div>
       </div>
 

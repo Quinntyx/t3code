@@ -2,24 +2,12 @@ import type { Bot, EnvironmentId, ThreadId } from "@t3tools/contracts";
 import type { JSONContent } from "@tiptap/core";
 import type { EditorState } from "@tiptap/pm/state";
 import { EditorContent, useEditor, useEditorState } from "@tiptap/react";
-import StarterKit from "@tiptap/starter-kit";
 import { useGT } from "gt-react";
 import { AtSignIcon, SendHorizontalIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
-import { ComposerMarkdownSourceExtension } from "~/composer-markdown-source";
-import {
-  ComposerBlockExtensions,
-  ComposerBoldExtension,
-  ComposerCodeBlockExtension,
-  ComposerCodeExtension,
-  ComposerItalicExtension,
-  ComposerListExtensions,
-  ComposerStrikeExtension,
-  ComposerTaskItemExtension,
-  ComposerTaskListExtension,
-  serializeEditorDoc,
-} from "~/composer-rich-text-doc";
+import { botEditorExtensions } from "./botEditorExtensions";
+import { serializeEditorDoc } from "~/composer-rich-text-doc";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { buildPeerThreadSeedInput } from "../../lib/threadContextAttachment";
 import { cn } from "../../lib/utils";
@@ -292,38 +280,7 @@ export function BotComposer({
   });
 
   const editor = useEditor({
-    extensions: [
-      StarterKit.configure({
-        blockquote: false,
-        bulletList: false,
-        codeBlock: false,
-        heading: false,
-        horizontalRule: false,
-        listItem: false,
-        orderedList: false,
-        code: false,
-        italic: false,
-        bold: false,
-        strike: false,
-        underline: false,
-        link: false,
-        dropcursor: false,
-        gapcursor: false,
-        trailingNode: false,
-        listKeymap: false,
-      }),
-      ComposerMarkdownSourceExtension,
-      ComposerItalicExtension,
-      ComposerBoldExtension,
-      ComposerStrikeExtension,
-      ComposerCodeExtension,
-      ComposerCodeBlockExtension,
-      ...ComposerListExtensions,
-      ComposerTaskListExtension,
-      ComposerTaskItemExtension,
-      ...ComposerBlockExtensions,
-      ComposerContextReferenceExtension,
-    ],
+    extensions: [...botEditorExtensions(), ComposerContextReferenceExtension],
     content: "",
     editorProps: {
       attributes: {

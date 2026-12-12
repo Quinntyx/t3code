@@ -54,11 +54,11 @@ import { getCustomModelOptionsByInstance } from "../../modelSelection";
 import { usePanelAnimationSettings } from "../../panelAnimations";
 import { providerInstanceEntriesFor } from "../../providerInstances";
 import { useBotInbox, useEnvironmentEvents } from "../../state/bots";
-import { useProjects, useThreadShells } from "../../state/entities";
+import { useBotThreadIndex } from "./useBotThreadIndex";
 import { useOpenEnvironmentThread } from "../../state/linkedThreadView";
 import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+import { BotModelBadge } from "./BotModelBadge";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { Button } from "../ui/button";
@@ -227,32 +227,14 @@ function BotProfileEditor(
   const modelDisplayName = formatBotModelDisplayName(modelSelection, providers);
   const { sources, listeners } = useEnvironmentEvents(environmentId);
   const inbox = useBotInbox(environmentId, bot.id);
-  const projectsByEnvKey = new Map(
-    useProjects().map((project) => [`${project.environmentId}\0${project.id}`, project]),
-  );
-  const threadShellsByEnvKey = new Map(
-    useThreadShells().map((shell) => [`${shell.environmentId}\0${shell.id}`, shell]),
-  );
+  const { projectsByEnvKey, threadShellsByEnvKey, resolveWorker } =
+    useBotThreadIndex(environmentId);
 
   const accentStyle = botAccentInlineStyles(accentColor);
 
   const ownedThreads = resolveThreadAssignments(threadAssignments, threadLifetimes)
     .filter((assignment) => assignment.botId === bot.id)
-    .map((lifetime) => {
-      // A worker thread can live on another machine, so its shell and project follow it there.
-      const workerEnvId = lifetime.environmentId ?? environmentId;
-      const shell = threadShellsByEnvKey.get(`${workerEnvId}\0${lifetime.threadId}`);
-      return {
-        key: `${workerEnvId}\0${lifetime.threadId}`,
-        threadId: lifetime.threadId,
-        workerEnvId,
-        lifetime,
-        shell,
-        project: shell?.projectId
-          ? (projectsByEnvKey.get(`${workerEnvId}\0${shell.projectId}`) ?? null)
-          : null,
-      };
-    })
+    .map(resolveWorker)
     .sort((a, b) => {
       const aActive = a.lifetime?.settledAt === null || a.lifetime === null;
       const bActive = b.lifetime?.settledAt === null || b.lifetime === null;
@@ -1085,21 +1067,7 @@ function BotProfileEditor(
               ) : null}
 
               <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                <span className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-2xs font-medium text-foreground/85">
-                  {providerEntry ? (
-                    <ProviderInstanceIcon
-                      driverKind={providerEntry.driverKind}
-                      displayName={providerEntry.displayName}
-                      accentColor={providerEntry.accentColor}
-                      acpRegistryAgentId={providerEntry.acpRegistryAgentId}
-                      acpRegistryIconUrl={providerEntry.acpRegistryIconUrl}
-                      showBadge={false}
-                      size="compact"
-                      iconClassName="opacity-80"
-                    />
-                  ) : null}
-                  <span className="min-w-0 truncate">{modelDisplayName}</span>
-                </span>
+                <BotModelBadge providerEntry={providerEntry} modelName={modelDisplayName} />
                 <span className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
                   {runtimeMode === "full-access" ? (
                     <T>Full access</T>

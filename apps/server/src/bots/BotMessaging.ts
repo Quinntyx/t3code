@@ -232,6 +232,21 @@ export function makeBotMessaging(rt: BotRuntime) {
     return { ok: true as const };
   });
 
+  const roomResetPending = Effect.fn("BotService.roomResetPending")(function* (
+    botId: BotId,
+    roomId: BotRoomId,
+  ) {
+    const [pending] = yield* sql`
+      SELECT 1 FROM bot_room_members
+      WHERE bot_id = ${botId} AND room_id = ${roomId} AND context_reset_requested = 1
+      UNION ALL
+      SELECT 1 FROM bot_room_sessions
+      WHERE bot_id = ${botId} AND room_id = ${roomId} AND context_reset_requested = 1
+      LIMIT 1
+    `.pipe(mapBotError("Could not read bot room context reset.", botId));
+    return pending !== undefined;
+  });
+
   const resetContext: BotServiceApi["resetContext"] = Effect.fn("BotService.resetContext")(
     function* (input) {
       const now = yield* nowIso;
@@ -263,28 +278,7 @@ export function makeBotMessaging(rt: BotRuntime) {
             botId: input.botId,
           });
         }
-        const [memberRows, sessionRows] = yield* Effect.all([
-          sql<{ readonly context_reset_requested: number }>`
-          SELECT context_reset_requested FROM bot_room_members
-          WHERE bot_id = ${input.botId} AND room_id = ${roomId}
-        `.pipe(
-            Effect.orElseSucceed(
-              () => [] as ReadonlyArray<{ readonly context_reset_requested: number }>,
-            ),
-          ),
-          sql<{ readonly context_reset_requested: number }>`
-          SELECT context_reset_requested FROM bot_room_sessions
-          WHERE bot_id = ${input.botId} AND room_id = ${roomId}
-        `.pipe(
-            Effect.orElseSucceed(
-              () => [] as ReadonlyArray<{ readonly context_reset_requested: number }>,
-            ),
-          ),
-        ]);
-        if (
-          (memberRows[0]?.context_reset_requested ?? 0) === 1 ||
-          (sessionRows[0]?.context_reset_requested ?? 0) === 1
-        ) {
+        if (yield* roomResetPending(input.botId, roomId)) {
           return { botId: input.botId, roomId, resetScheduled: true as const };
         }
         yield* sql`
@@ -342,28 +336,7 @@ export function makeBotMessaging(rt: BotRuntime) {
       if (room === null || room.archived) {
         return yield* botError("Channel not found.", { botId: input.botId });
       }
-      const [memberRows, sessionRows] = yield* Effect.all([
-        sql<{ readonly context_reset_requested: number }>`
-          SELECT context_reset_requested FROM bot_room_members
-          WHERE bot_id = ${input.botId} AND room_id = ${roomId}
-        `.pipe(
-          Effect.orElseSucceed(
-            () => [] as ReadonlyArray<{ readonly context_reset_requested: number }>,
-          ),
-        ),
-        sql<{ readonly context_reset_requested: number }>`
-          SELECT context_reset_requested FROM bot_room_sessions
-          WHERE bot_id = ${input.botId} AND room_id = ${roomId}
-        `.pipe(
-          Effect.orElseSucceed(
-            () => [] as ReadonlyArray<{ readonly context_reset_requested: number }>,
-          ),
-        ),
-      ]);
-      if (
-        (memberRows[0]?.context_reset_requested ?? 0) === 1 ||
-        (sessionRows[0]?.context_reset_requested ?? 0) === 1
-      ) {
+      if (yield* roomResetPending(input.botId, roomId)) {
         cancelled = true;
         yield* sql`
           UPDATE bot_room_members
@@ -382,29 +355,15 @@ export function makeBotMessaging(rt: BotRuntime) {
     }
     if (cancelled) {
       // Remove the trailing reset-scheduled notice if no newer messages were posted after it.
-      const latestMsgRows =
-        roomId === null
-          ? yield* sql<{
-              readonly message_id: string;
-              readonly kind: string;
-              readonly text: string;
-            }>`
-              SELECT message_id, kind, text FROM bot_messages
-              WHERE bot_id = ${input.botId} AND room_id IS NULL
-              ORDER BY created_at DESC, rowid DESC
-              LIMIT 1
-            `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<never>))
-          : yield* sql<{
-              readonly message_id: string;
-              readonly kind: string;
-              readonly text: string;
-            }>`
-              SELECT message_id, kind, text FROM bot_messages
-              WHERE room_id = ${roomId} AND bot_id = ${input.botId}
-              ORDER BY created_at DESC, rowid DESC
-              LIMIT 1
-            `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<never>));
-      const latest = latestMsgRows[0];
+      const [latest] = yield* sql<{
+        readonly message_id: string;
+        readonly kind: string;
+        readonly text: string;
+      }>`
+        SELECT message_id, kind, text FROM bot_messages
+        WHERE bot_id = ${input.botId} AND room_id IS ${roomId}
+        ORDER BY created_at DESC, rowid DESC LIMIT 1
+      `.pipe(Effect.orElseSucceed(() => []));
       if (latest && latest.kind === "event_notice" && latest.text === CONTEXT_RESET_NOTICE_TEXT) {
         yield* sql`DELETE FROM bot_messages WHERE message_id = ${latest.message_id}`.pipe(
           Effect.ignore,
@@ -421,79 +380,22 @@ export function makeBotMessaging(rt: BotRuntime) {
     roomId: BotRoomId | null,
     selection: ModelSelection,
   ) {
-    if (roomId === null) {
-      const latestRow = yield* getBotRow(bot.id);
-      const existingThreadId = latestRow?.dm_thread_id
-        ? ThreadId.make(latestRow.dm_thread_id)
-        : null;
-      if (existingThreadId !== null) {
-        const existingShell = yield* threadManagement
-          .getThreadShell(existingThreadId)
-          .pipe(Effect.orElseSucceed(() => null));
-        if (existingShell !== null && existingShell.deletedAt === null) {
-          if (existingShell.runtimeMode !== bot.runtimeMode) {
-            yield* threadManagement
-              .dispatch({
-                type: "thread.runtime-mode.set",
-                commandId: CommandId.make(yield* makeId("bot-runtime-mode")),
-                threadId: existingThreadId,
-                runtimeMode: bot.runtimeMode,
-              })
-              .pipe(Effect.ignore);
-          }
-          return {
-            threadId: existingThreadId,
-            projectId: existingShell.projectId,
-            contextReleaseAfter: latestRow?.dm_context_release_after ?? null,
-          };
-        }
-      }
-      const scratch = yield* managedFolders.ensureScratchProject.pipe(
-        mapBotError("Could not prepare workspace for bot DM session.", bot.id),
-      );
-      const threadId = ThreadId.make(yield* makeId("botdm"));
-      yield* threadManagement
-        .dispatch({
-          type: "thread.create",
-          commandId: CommandId.make(yield* makeId("bot-dm-create")),
-          threadId,
-          projectId: scratch.projectId,
-          title: `${bot.name} (Bot DM)`,
-          modelSelection: selection,
-          runtimeMode: bot.runtimeMode,
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          botSession: true,
-          createdBy: "system",
-          creationSource: "server",
-        })
-        .pipe(mapBotError("Could not create bot DM session thread.", bot.id));
-      const dmCreatedAt = yield* nowIso;
-      yield* sql`
-        UPDATE bots
-        SET dm_thread_id = ${threadId},
-            dm_context_release_after = NULL,
-            dm_context_reset_requested = 0,
-            dm_prev_release_at = NULL,
-            dm_last_released_at = CASE
-              WHEN dm_context_reset_requested = 1 THEN ${dmCreatedAt}
-              ELSE dm_last_released_at
-            END,
-            updated_at = ${dmCreatedAt}
-        WHERE bot_id = ${bot.id}
-      `.pipe(mapBotError("Could not store bot DM session thread.", bot.id));
-      yield* notifyListChanged;
-      return { threadId, projectId: scratch.projectId, contextReleaseAfter: null };
-    }
-
-    // Per-room session so brainstorming in #room never leaks into DM or another room!
-    const sessionRows = yield* sql<RoomSessionRow>`
+    const session =
+      roomId === null
+        ? yield* getBotRow(bot.id).pipe(
+            Effect.map((row) => ({
+              provider_thread_id: row?.dm_thread_id,
+              context_release_after: row?.dm_context_release_after ?? null,
+            })),
+          )
+        : yield* sql<RoomSessionRow>`
       SELECT * FROM bot_room_sessions WHERE bot_id = ${bot.id} AND room_id = ${roomId}
-    `.pipe(mapBotError("Could not read bot room session.", bot.id));
-    const existingSession = sessionRows[0] ?? null;
-    if (existingSession !== null) {
-      const existingThreadId = ThreadId.make(existingSession.provider_thread_id);
+    `.pipe(
+            Effect.map((rows) => rows[0]),
+            mapBotError("Could not read bot room session.", bot.id),
+          );
+    if (session?.provider_thread_id) {
+      const existingThreadId = ThreadId.make(session.provider_thread_id);
       const existingShell = yield* threadManagement
         .getThreadShell(existingThreadId)
         .pipe(Effect.orElseSucceed(() => null));
@@ -511,28 +413,30 @@ export function makeBotMessaging(rt: BotRuntime) {
         return {
           threadId: existingThreadId,
           projectId: existingShell.projectId,
-          contextReleaseAfter: existingSession.context_release_after,
+          contextReleaseAfter: session.context_release_after,
         };
       }
     }
 
-    const roomRow = yield* getRoomRow(roomId);
+    const roomRow = roomId === null ? null : yield* getRoomRow(roomId);
     const projectId =
-      roomRow?.project_id !== null && roomRow?.project_id !== undefined
+      roomRow?.project_id != null
         ? ProjectId.make(roomRow.project_id)
         : yield* managedFolders.ensureScratchProject.pipe(
             Effect.map((s) => s.projectId),
-            mapBotError("Could not prepare workspace for room session.", bot.id),
+            mapBotError("Could not prepare workspace for bot session.", bot.id),
           );
-    const threadId = ThreadId.make(yield* makeId("botroom"));
-    const now = yield* nowIso;
+    const threadId = ThreadId.make(yield* makeId(roomId === null ? "botdm" : "botroom"));
     yield* threadManagement
       .dispatch({
         type: "thread.create",
-        commandId: CommandId.make(yield* makeId("bot-room-session-create")),
+        commandId: CommandId.make(
+          yield* makeId(roomId === null ? "bot-dm-create" : "bot-room-session-create"),
+        ),
         threadId,
         projectId,
-        title: `${bot.name} (#${roomRow?.slug ?? roomId})`,
+        title:
+          roomId === null ? `${bot.name} (Bot DM)` : `${bot.name} (#${roomRow?.slug ?? roomId})`,
         modelSelection: selection,
         runtimeMode: bot.runtimeMode,
         interactionMode: "default",
@@ -542,9 +446,24 @@ export function makeBotMessaging(rt: BotRuntime) {
         createdBy: "system",
         creationSource: "server",
       })
-      .pipe(mapBotError("Could not create bot room session thread.", bot.id));
-
-    yield* sql`
+      .pipe(mapBotError("Could not create bot session thread.", bot.id));
+    const now = yield* nowIso;
+    if (roomId === null) {
+      yield* sql`
+        UPDATE bots
+        SET dm_thread_id = ${threadId},
+            dm_context_release_after = NULL,
+            dm_context_reset_requested = 0,
+            dm_prev_release_at = NULL,
+            dm_last_released_at = CASE
+              WHEN dm_context_reset_requested = 1 THEN ${now}
+              ELSE dm_last_released_at
+            END,
+            updated_at = ${now}
+        WHERE bot_id = ${bot.id}
+      `.pipe(mapBotError("Could not store bot DM session thread.", bot.id));
+    } else {
+      yield* sql`
       INSERT INTO bot_room_sessions (
         bot_id, room_id, provider_thread_id, context_release_after,
         context_reset_requested, prev_release_at, last_released_at, created_at, updated_at
@@ -557,11 +476,12 @@ export function makeBotMessaging(rt: BotRuntime) {
         prev_release_at = NULL,
         updated_at = excluded.updated_at
     `.pipe(mapBotError("Could not store bot room session.", bot.id));
-    yield* sql`
+      yield* sql`
       UPDATE bot_room_members
       SET context_reset_requested = 0
       WHERE bot_id = ${bot.id} AND room_id = ${roomId}
     `.pipe(Effect.ignore);
+    }
     yield* notifyListChanged;
     return { threadId, projectId, contextReleaseAfter: null };
   }, mutationPermit.withPermits(1));

@@ -7,12 +7,12 @@ import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import { providerInstanceEntriesFor } from "../../providerInstances";
 import { useBotInbox, useEnvironmentEvents } from "../../state/bots";
-import { useProjects, useThreadShells } from "../../state/entities";
+import { useBotThreadIndex } from "./useBotThreadIndex";
 import { useOpenEnvironmentThread } from "../../state/linkedThreadView";
 import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup } from "../ui/popover";
-import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+import { BotModelBadge } from "./BotModelBadge";
 import type { BotProfileTab } from "./BotProfileModal";
 import { BotAvatar } from "./BotRightPanel";
 import {
@@ -118,12 +118,7 @@ export function BotMiniProfileDialog({
   const providers =
     useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? EMPTY_SERVER_PROVIDERS;
   const environmentSettings = useEnvironmentSettings(environmentId);
-  const projectsByEnvKey = new Map(
-    useProjects().map((project) => [`${project.environmentId}\0${project.id}`, project]),
-  );
-  const threadShellsByEnvKey = new Map(
-    useThreadShells().map((shell) => [`${shell.environmentId}\0${shell.id}`, shell]),
-  );
+  const { threadShellsByEnvKey, resolveWorker } = useBotThreadIndex(environmentId);
 
   const bot = botProp;
   if (!bot) return null;
@@ -140,21 +135,7 @@ export function BotMiniProfileDialog({
   const modelName = formatBotModelDisplayName(bot.modelSelection, providers);
   const ownedThreads = resolveThreadAssignments(threadAssignments, threadLifetimes)
     .filter((lifetime) => lifetime.botId === bot.id)
-    .map((lifetime) => {
-      // A worker thread can live on another machine, so its shell and project follow it there.
-      const workerEnvId = lifetime.environmentId ?? environmentId;
-      const shell = threadShellsByEnvKey.get(`${workerEnvId}\0${lifetime.threadId}`);
-      return {
-        key: `${workerEnvId}\0${lifetime.threadId}`,
-        threadId: lifetime.threadId,
-        workerEnvId,
-        lifetime,
-        shell,
-        project: shell?.projectId
-          ? (projectsByEnvKey.get(`${workerEnvId}\0${shell.projectId}`) ?? null)
-          : null,
-      };
-    })
+    .map(resolveWorker)
     .filter((entry) => entry.lifetime.settledAt === null);
 
   const projectActivitySummary = formatProjectActivitySummary(
@@ -279,21 +260,7 @@ export function BotMiniProfileDialog({
           ) : null}
 
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            <span className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-2xs font-medium text-foreground/85">
-              {providerEntry ? (
-                <ProviderInstanceIcon
-                  driverKind={providerEntry.driverKind}
-                  displayName={providerEntry.displayName}
-                  accentColor={providerEntry.accentColor}
-                  acpRegistryAgentId={providerEntry.acpRegistryAgentId}
-                  acpRegistryIconUrl={providerEntry.acpRegistryIconUrl}
-                  showBadge={false}
-                  size="compact"
-                  iconClassName="opacity-80"
-                />
-              ) : null}
-              <span className="min-w-0 truncate">{modelName}</span>
-            </span>
+            <BotModelBadge providerEntry={providerEntry} modelName={modelName} />
             <span className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
               <BellIcon aria-hidden="true" className="size-2.5" />
               {gt("{count} listening", { count: activeListenerCount })}

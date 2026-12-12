@@ -2,7 +2,10 @@ import {
   buildEventListenerPatchInput,
   type EventListenerControlPatch,
 } from "@t3tools/client-runtime/event-listener-controls";
-import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
+import {
+  type AtomCommandResult,
+  isAtomCommandInterrupted,
+} from "@t3tools/client-runtime/state/runtime";
 import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
@@ -59,36 +62,24 @@ const DELIVER_BACKLOG_LABEL = msg("Deliver backlog");
 const DISCARD_BACKLOG_LABEL = msg("Discard backlog");
 const CANCEL_LABEL = msg("Cancel");
 
-export function confirmResumeListenerBacklog(input: {
-  readonly bufferedCount: number;
-  readonly isRemote?: boolean;
-  readonly onDeliver: () => void;
-  readonly onDiscard: () => void;
-}): void {
-  const message =
-    input.bufferedCount > 0
-      ? m(RESUME_LISTENER_BODY, { count: input.bufferedCount })
-      : input.isRemote
-        ? m(RESUME_REMOTE_LISTENER_BODY)
-        : m(RESUME_LISTENER_BODY, { count: 0 });
-  Dialog.alert(m(RESUME_LISTENER_TITLE), message, [
-    { text: m(DELIVER_BACKLOG_LABEL), onPress: input.onDeliver },
-    { text: m(DISCARD_BACKLOG_LABEL), style: "destructive", onPress: input.onDiscard },
-    { text: m(CANCEL_LABEL), style: "cancel" },
-  ]);
-}
-
 export function EventListenerControlsRow(props: {
   readonly environmentId: EnvironmentId;
   readonly listener: EventListener;
   readonly description: string;
   readonly disabled?: boolean;
-  readonly onToggleEnabled: (enabled: boolean) => void;
-  readonly onDelete: () => void;
+  readonly syncExclusiveBotTimerSource?: boolean;
 }) {
   const gt = useGT();
   const [expanded, setExpanded] = useState(false);
   const [saving, setSaving] = useState(false);
+  const setListenerEnabled = useAtomCommand(serverEnvironment.setEventListenerEnabled, {
+    label: "event listener toggle",
+    reportFailure: false,
+  });
+  const deleteListener = useAtomCommand(serverEnvironment.deleteEventListener, {
+    label: "event listener delete",
+    reportFailure: false,
+  });
   const upsertListener = useAtomCommand(serverEnvironment.upsertEventListener, {
     label: "event listener controls update",
     reportFailure: false,
@@ -98,20 +89,71 @@ export function EventListenerControlsRow(props: {
   const canEditWaitState = listener.owner.kind === "thread";
   const caps = eventListenerCapabilities(listener);
 
+  const reportUpdate = (result: AtomCommandResult<unknown, unknown>) => {
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      Dialog.alert(
+        gt("Could not update listener"),
+        formatCommandError(result, m, gt("An error occurred.")),
+      );
+    }
+  };
+  const listenerInput = {
+    listenerId: listener.id,
+    ...(props.syncExclusiveBotTimerSource ? { syncExclusiveBotTimerSource: true } : {}),
+  };
+  const toggle = (enabled: boolean) => {
+    const applyToggle = (discardBuffered = false) => {
+      if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
+      void setListenerEnabled({
+        environmentId,
+        input: { ...listenerInput, enabled, ...(discardBuffered ? { discardBuffered: true } : {}) },
+      }).then(reportUpdate);
+    };
+    const bufferedCount = listener.bufferedCount ?? 0;
+    const needsConfirmation = bufferedCount > 0 || listener.sourceEnvironmentId !== undefined;
+    if (!enabled || listener.enabled || !needsConfirmation) {
+      applyToggle();
+      return;
+    }
+    const message =
+      bufferedCount > 0
+        ? m(RESUME_LISTENER_BODY, { count: bufferedCount })
+        : m(RESUME_REMOTE_LISTENER_BODY);
+    Dialog.alert(m(RESUME_LISTENER_TITLE), message, [
+      { text: m(DELIVER_BACKLOG_LABEL), onPress: () => applyToggle() },
+      { text: m(DISCARD_BACKLOG_LABEL), style: "destructive", onPress: () => applyToggle(true) },
+      { text: m(CANCEL_LABEL), style: "cancel" },
+    ]);
+  };
+  const removeListener = () => {
+    Dialog.confirm({
+      title: gt("Delete listener"),
+      message: gt("Delete {name}?", { name: listener.name }),
+      confirmText: gt("Delete"),
+      destructive: true,
+      onConfirm: () => {
+        if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
+        void deleteListener({
+          environmentId,
+          input: listenerInput,
+        }).then((result) => {
+          if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+            Dialog.alert(
+              gt("Could not delete listener"),
+              formatCommandError(result, m, gt("An error occurred.")),
+            );
+          }
+        });
+      },
+    });
+  };
   const savePatch = (patch: EventListenerControlPatch) => {
     if (disabled || saving) return;
     if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
     const input = buildEventListenerPatchInput(listener, patch);
     setSaving(true);
     void upsertListener({ environmentId, input })
-      .then((result) => {
-        if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-          Dialog.alert(
-            gt("Could not update listener"),
-            formatCommandError(result, m, gt("An error occurred.")),
-          );
-        }
-      })
+      .then(reportUpdate)
       .finally(() => setSaving(false));
   };
 
@@ -122,7 +164,7 @@ export function EventListenerControlsRow(props: {
         description={props.description}
         value={listener.enabled}
         disabled={disabled || !caps.canToggle}
-        onValueChange={props.onToggleEnabled}
+        onValueChange={toggle}
       />
       {caps.canEditControls || caps.canDelete ? (
         <View className="flex-row justify-end gap-2">
@@ -140,7 +182,7 @@ export function EventListenerControlsRow(props: {
               tone="danger"
               size="compact"
               disabled={disabled}
-              onPress={props.onDelete}
+              onPress={removeListener}
             />
           ) : null}
         </View>

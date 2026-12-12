@@ -225,6 +225,25 @@ export function makeBotRemoteWorkers(
     // Rolling cursor for settled remote rows so reopen detection never starves active workers.
     const settledSyncCursorRef = yield* Ref.make<string>("");
 
+    const cancelRemoteLifetime = Effect.fn("BotService.cancelRemoteLifetime")(function* (
+      row: BotAssignmentRow,
+    ) {
+      if (row.lifetime_event_id) {
+        yield* eventBus
+          .cancelEvent(
+            { eventId: StreamEventId.make(row.lifetime_event_id) },
+            { authority: { kind: "system" } },
+          )
+          .pipe(Effect.ignore);
+      }
+      yield* eventBus
+        .deleteListener(
+          { listenerId: lifetimeListenerId(row.thread_id, row.environment_key) },
+          { authority: { kind: "system" } },
+        )
+        .pipe(Effect.ignore);
+    });
+
     const cleanupUnlinkedEnvironment = Effect.fn("BotService.cleanupUnlinkedEnvironment")(
       function* (environmentId: EnvironmentId) {
         const now = yield* nowIso;
@@ -232,20 +251,7 @@ export function makeBotRemoteWorkers(
           SELECT * FROM bot_thread_assignments WHERE environment_key = ${environmentId}
         `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotAssignmentRow>));
         for (const row of rows) {
-          if (row.lifetime_event_id) {
-            yield* eventBus
-              .cancelEvent(
-                { eventId: StreamEventId.make(row.lifetime_event_id) },
-                { authority: { kind: "system" } },
-              )
-              .pipe(Effect.ignore);
-          }
-          yield* eventBus
-            .deleteListener(
-              { listenerId: lifetimeListenerId(row.thread_id, row.environment_key) },
-              { authority: { kind: "system" } },
-            )
-            .pipe(Effect.ignore);
+          yield* cancelRemoteLifetime(row);
         }
         if (rows.length > 0) {
           yield* sql`
@@ -274,35 +280,30 @@ export function makeBotRemoteWorkers(
 
       // Always sync ALL unsettled remote workers (never starved by historical settled rows),
       // plus a rolling slice of settled remote rows to catch reopens.
-      const unsettledRows =
-        targetEnvId !== undefined
-          ? yield* sql<BotAssignmentRow>`
-              SELECT * FROM bot_thread_assignments
-              WHERE environment_key = ${targetEnvId} AND settled_at IS NULL
-              ORDER BY assigned_at ASC
-            `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotAssignmentRow>))
-          : yield* sql<BotAssignmentRow>`
-              SELECT * FROM bot_thread_assignments
-              WHERE environment_key != '' AND settled_at IS NULL
-              ORDER BY assigned_at ASC
-            `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotAssignmentRow>));
+      const environmentFilter =
+        targetEnvId === undefined
+          ? sql`environment_key != ''`
+          : sql`environment_key = ${targetEnvId}`;
+      const unsettledRows = yield* sql<BotAssignmentRow>`
+        SELECT * FROM bot_thread_assignments
+        WHERE ${environmentFilter} AND settled_at IS NULL
+        ORDER BY assigned_at ASC
+      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotAssignmentRow>));
 
       const settledCursor = yield* Ref.get(settledSyncCursorRef);
-      const settledBatch =
-        targetEnvId !== undefined
-          ? yield* sql<BotAssignmentRow>`
-              SELECT * FROM bot_thread_assignments
-              WHERE environment_key = ${targetEnvId} AND settled_at IS NOT NULL
-              ORDER BY assigned_at DESC
-              LIMIT 25
-            `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotAssignmentRow>))
-          : yield* sql<BotAssignmentRow>`
-              SELECT * FROM bot_thread_assignments
-              WHERE environment_key != '' AND settled_at IS NOT NULL
-                AND (environment_key || char(0) || thread_id) > ${settledCursor}
-              ORDER BY environment_key ASC, thread_id ASC
-              LIMIT 25
-            `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotAssignmentRow>));
+      const settledOrder =
+        targetEnvId === undefined
+          ? sql`
+        AND (environment_key || char(0) || thread_id) > ${settledCursor}
+        ORDER BY environment_key ASC, thread_id ASC
+      `
+          : sql`ORDER BY assigned_at DESC`;
+      const settledBatch = yield* sql<BotAssignmentRow>`
+        SELECT * FROM bot_thread_assignments
+        WHERE ${environmentFilter} AND settled_at IS NOT NULL
+        ${settledOrder}
+        LIMIT 25
+      `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<BotAssignmentRow>));
       if (targetEnvId === undefined) {
         const lastSettled = settledBatch.at(-1);
         yield* Ref.set(
@@ -365,20 +366,7 @@ export function makeBotRemoteWorkers(
 
           if (readResult._tag === "Failure") {
             if (readResult.failure.code === "thread_not_found") {
-              if (row.lifetime_event_id) {
-                yield* eventBus
-                  .cancelEvent(
-                    { eventId: StreamEventId.make(row.lifetime_event_id) },
-                    { authority: { kind: "system" } },
-                  )
-                  .pipe(Effect.ignore);
-              }
-              yield* eventBus
-                .deleteListener(
-                  { listenerId: lifetimeListenerId(row.thread_id, row.environment_key) },
-                  { authority: { kind: "system" } },
-                )
-                .pipe(Effect.ignore);
+              yield* cancelRemoteLifetime(row);
               yield* sql`
                 DELETE FROM bot_thread_assignments
                 WHERE environment_key = ${row.environment_key} AND thread_id = ${row.thread_id}
@@ -531,20 +519,7 @@ export function makeBotRemoteWorkers(
             const timing = formatThreadTimingSummary({ ...row, settled_at: settledAtIso });
             const fallbackSummary =
               row.episode_summary.trim() || (timing ? `Settled (${timing})` : "Settled");
-            if (row.lifetime_event_id) {
-              yield* eventBus
-                .cancelEvent(
-                  { eventId: StreamEventId.make(row.lifetime_event_id) },
-                  { authority: { kind: "system" } },
-                )
-                .pipe(Effect.ignore);
-            }
-            yield* eventBus
-              .deleteListener(
-                { listenerId: lifetimeListenerId(row.thread_id, row.environment_key) },
-                { authority: { kind: "system" } },
-              )
-              .pipe(Effect.ignore);
+            yield* cancelRemoteLifetime(row);
             yield* sql`
               UPDATE bot_thread_assignments
               SET settled_at = ${settledAtIso}, episode_summary = ${fallbackSummary}
@@ -621,20 +596,7 @@ export function makeBotRemoteWorkers(
                 }),
               );
               if (interrupted._tag === "Success") {
-                if (row.lifetime_event_id) {
-                  yield* eventBus
-                    .cancelEvent(
-                      { eventId: StreamEventId.make(row.lifetime_event_id) },
-                      { authority: { kind: "system" } },
-                    )
-                    .pipe(Effect.ignore);
-                }
-                yield* eventBus
-                  .deleteListener(
-                    { listenerId: lifetimeListenerId(row.thread_id, row.environment_key) },
-                    { authority: { kind: "system" } },
-                  )
-                  .pipe(Effect.ignore);
+                yield* cancelRemoteLifetime(row);
                 yield* sql`
                   UPDATE bot_thread_assignments
                   SET expired_at = ${nowIsoStr}

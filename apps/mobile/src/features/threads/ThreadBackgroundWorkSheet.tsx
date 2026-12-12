@@ -21,7 +21,6 @@ import {
   AuthOrchestrationOperateScope,
   AuthTerminalOperateScope,
   type EnvironmentId,
-  type EventListener,
   type EventSource,
   type StreamEvent,
   type ThreadId,
@@ -54,10 +53,7 @@ import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useQuietThreadStructure } from "../../state/use-thread-detail";
 import { formatCommandError, formatEventTime } from "../bots/botsUi";
-import {
-  EventListenerControlsRow,
-  confirmResumeListenerBacklog,
-} from "../bots/EventListenerControlsRow";
+import { EventListenerControlsRow } from "../bots/EventListenerControlsRow";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { stageCommandTerminalLaunch } from "../terminal/terminalLaunchContext";
 import { ThreadCommandOutput, useCommandOutputStreaming } from "./thread-command-output";
@@ -92,14 +88,6 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
       input: { threadId: target.threadId },
     }),
   );
-  const setListenerEnabled = useAtomCommand(serverEnvironment.setEventListenerEnabled, {
-    label: "thread listener toggle",
-    reportFailure: false,
-  });
-  const deleteListener = useAtomCommand(serverEnvironment.deleteEventListener, {
-    label: "thread listener delete",
-    reportFailure: false,
-  });
   const editEvent = useAtomCommand(serverEnvironment.editEvent, {
     label: "thread event pull forward",
     reportFailure: false,
@@ -132,40 +120,6 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
       ((event.scope.kind === "thread" && event.scope.threadId === target.threadId) ||
         event.createdByThreadId === target.threadId),
   );
-  const toggleListener = (listener: EventListener, enabled: boolean) => {
-    if (!readEnvironmentScope(target.environmentId, AuthOrchestrationOperateScope)) return;
-    const applyToggle = (discardBuffered?: boolean) => {
-      void setListenerEnabled({
-        environmentId: target.environmentId,
-        input: {
-          listenerId: listener.id,
-          enabled,
-          ...(discardBuffered ? { discardBuffered: true } : {}),
-        },
-      }).then((result) => {
-        if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-          Dialog.alert(
-            gt("Could not update listener"),
-            formatCommandError(result, i18nMessages, gt("An error occurred.")),
-          );
-        }
-      });
-    };
-    if (
-      enabled &&
-      !listener.enabled &&
-      ((listener.bufferedCount ?? 0) > 0 || listener.sourceEnvironmentId !== undefined)
-    ) {
-      confirmResumeListenerBacklog({
-        bufferedCount: listener.bufferedCount ?? 0,
-        isRemote: listener.sourceEnvironmentId !== undefined,
-        onDeliver: () => applyToggle(false),
-        onDiscard: () => applyToggle(true),
-      });
-      return;
-    }
-    applyToggle();
-  };
   const toggleThreadSource = (source: EventSource, enabled: boolean) => {
     if (!readEnvironmentScope(target.environmentId, AuthOrchestrationOperateScope)) return;
     void setSourceEnabled({
@@ -209,28 +163,6 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
           if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
             Dialog.alert(
               gt("Could not delete source"),
-              formatCommandError(result, i18nMessages, gt("An error occurred.")),
-            );
-          }
-        });
-      },
-    });
-  };
-  const removeListener = (listener: EventListener) => {
-    Dialog.confirm({
-      title: gt("Delete listener"),
-      message: gt("Delete {name}?", { name: listener.name }),
-      confirmText: gt("Delete"),
-      destructive: true,
-      onConfirm: () => {
-        if (!readEnvironmentScope(target.environmentId, AuthOrchestrationOperateScope)) return;
-        void deleteListener({
-          environmentId: target.environmentId,
-          input: { listenerId: listener.id },
-        }).then((result) => {
-          if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-            Dialog.alert(
-              gt("Could not delete listener"),
               formatCommandError(result, i18nMessages, gt("An error occurred.")),
             );
           }
@@ -350,8 +282,6 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
                     listener={listener}
                     description={badges.join(" · ")}
                     disabled={!canOperateEvents}
-                    onToggleEnabled={(enabled) => toggleListener(listener, enabled)}
-                    onDelete={() => removeListener(listener)}
                   />
                 );
               })}
