@@ -17,7 +17,12 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 
+import * as EventBusService from "../bots/EventBusService.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import {
+  pullRequestWatchListenerId,
+  pullRequestWatchSourceId,
+} from "../orchestration-v2/pullRequestWatch.ts";
 import {
   type PullRequestTestThread,
   v2PullRequestThread,
@@ -115,15 +120,16 @@ interface HarnessOptions {
   readonly readFailure?: PullRequestService.PullRequestError;
   readonly readState?: PullRequestSummary["state"];
   readonly readChecksState?: PullRequestSummary["checksState"];
+  readonly eventBusLayer?: Layer.Layer<EventBusService.EventBusService>;
 }
 
 const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
   options: HarnessOptions = {},
 ) {
   const commands = yield* Ref.make<ReadonlyArray<OrchestrationCommand>>([]);
-  const thread = options.thread === undefined ? makeThread([]) : options.thread;
+  let thread = options.thread === undefined ? makeThread([]) : options.thread;
   const project = options.project === undefined ? makeProject() : options.project;
-  const dependencies = Layer.mergeAll(
+  const baseDeps = Layer.mergeAll(
     Layer.mock(ProjectService.ProjectService)({
       getShell: () => Effect.succeed(Option.fromNullishOr(project)),
     }),
@@ -132,6 +138,54 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
         Effect.succeed(id === thread?.id ? v2PullRequestThread(thread) : null),
       dispatch: (command) =>
         Ref.update(commands, (recorded) => [...recorded, command]).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              if (command.type === "thread.pull-request.watch" && thread !== null) {
+                const existing = thread.pullRequests ?? [];
+                const rest = existing.filter(
+                  (item) =>
+                    !(
+                      item.host === command.host &&
+                      item.repository === command.repository &&
+                      item.number === command.number
+                    ),
+                );
+                const nextLink = command.watching
+                  ? {
+                      host: command.host,
+                      repository: command.repository,
+                      number: command.number,
+                      url:
+                        command.link?.url ??
+                        `https://${command.host}/${command.repository}/pull/${command.number}`,
+                      source: "agent" as const,
+                      linkedAt: "2026-08-20T00:00:00.000Z",
+                      snapshot: null,
+                      stack: null,
+                      watch: {
+                        startedAt: "2026-08-20T00:00:00.000Z",
+                        headSha: null,
+                        failedChecks: [],
+                        passed: false,
+                        passedChecks: [],
+                        remarksThrough: "2026-08-20T00:00:00.000Z",
+                        remarkIds: [],
+                        conflicting: false,
+                        wakes: 0,
+                        ...(command.checksPending !== undefined
+                          ? { checksPending: command.checksPending }
+                          : {}),
+                        ...(command.until === "merged" ? { until: "merged" as const } : {}),
+                      },
+                    }
+                  : null;
+                thread = {
+                  ...thread,
+                  pullRequests: nextLink ? [...rest, nextLink] : rest,
+                };
+              }
+            }),
+          ),
           Effect.as({ sequence: 1, storedEvents: [] }),
         ),
     }),
@@ -155,13 +209,21 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
     }),
     Layer.succeed(SecureRandom.SecureRandom, testCrypto),
   );
+  const dependencies = options.eventBusLayer
+    ? Layer.merge(baseDeps, options.eventBusLayer)
+    : baseDeps;
   const service = yield* PullRequestWatchService.PullRequestWatchService.pipe(
     Effect.provide(PullRequestWatchService.layer.pipe(Layer.provide(dependencies))),
   );
   return {
     commands,
-    setWatching: (watching: boolean, target: PullRequestTarget) =>
-      service.setWatching({ threadId: THREAD_ID, target, watching }),
+    setWatching: (watching: boolean, target: PullRequestTarget, until?: "checks" | "merged") =>
+      service.setWatching({
+        threadId: THREAD_ID,
+        target,
+        watching,
+        ...(until !== undefined ? { until } : {}),
+      }),
   };
 });
 
@@ -317,5 +379,57 @@ describe("PullRequestWatchService", () => {
       expect(error).toMatchObject({ _tag: "PullRequestWatchFromSubagentError" });
       expect(yield* Ref.get(harness.commands)).toEqual([]);
     }),
+  );
+
+  it.effect(
+    "syncs a thread-scoped pull_request Event Source and pull_request_watch listener on watch and removes both on unwatch",
+    () =>
+      Effect.gen(function* () {
+        const calls: Array<string> = [];
+        const eventBusLayer = Layer.mock(EventBusService.EventBusService)({
+          getListener: () => Effect.succeed(null),
+          hasPendingEventsForSource: () => Effect.succeed(false),
+          setSourceRuntimeState: () => Effect.void,
+          syncSystemSource: (input) =>
+            Effect.sync(() => {
+              calls.push(`syncSource:${input.id}:${input.config.kind}`);
+              return {} as never;
+            }),
+          upsertListener: (input, opts) =>
+            Effect.sync(() => {
+              const systemKind = typeof opts === "object" && opts ? opts.systemKind : undefined;
+              calls.push(`upsertListener:${input.id}:${input.awaitMode}:${systemKind}`);
+              return {} as never;
+            }),
+          deleteListener: (input) =>
+            Effect.sync(() => {
+              calls.push(`deleteListener:${input.listenerId}`);
+              return { listenerId: input.listenerId, deleted: true };
+            }),
+          deleteSource: (input) =>
+            Effect.sync(() => {
+              calls.push(`deleteSource:${input.sourceId}`);
+              return { sourceId: input.sourceId, deleted: true };
+            }),
+        });
+
+        const harness = yield* makeHarness({ readChecksState: "pending", eventBusLayer });
+        const key = "github.com/t3tools/t3code#42";
+        const expectedSourceId = pullRequestWatchSourceId(THREAD_ID, key);
+        const expectedListenerId = pullRequestWatchListenerId(THREAD_ID, key);
+
+        yield* harness.setWatching(true, { repository: "t3tools/t3code", number: 42 }, "checks");
+        expect(calls).toEqual([
+          `syncSource:${expectedSourceId}:pull_request`,
+          `upsertListener:${expectedListenerId}:working:pull_request_watch`,
+        ]);
+
+        calls.length = 0;
+        yield* harness.setWatching(false, { repository: "t3tools/t3code", number: 42 });
+        expect(calls).toEqual([
+          `deleteListener:${expectedListenerId}`,
+          `deleteSource:${expectedSourceId}`,
+        ]);
+      }),
   );
 });

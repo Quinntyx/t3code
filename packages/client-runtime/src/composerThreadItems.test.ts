@@ -1,4 +1,4 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId, timeSnoozeListenerId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -25,7 +25,6 @@ function shell(
     opens: null,
     archivedAt: null,
     settledOverride: null,
-    snoozedUntil: null,
     hasPendingApprovals: false,
     hasPendingUserInput: false,
     lineage: { rootThreadId: ThreadId.make(id), parentThreadId: null, relationshipToParent: null },
@@ -41,11 +40,25 @@ describe("matchComposerThreadTriggerItems", () => {
       latestUserMessageAt: "2026-10-22T00:00:00.000Z",
     }),
     shell("snoozed", "Model snoozed", {
-      snoozedUntil: "2026-10-24T00:00:00.000Z",
+      snoozedEventListeners: [
+        {
+          listenerId: timeSnoozeListenerId(ThreadId.make("snoozed")),
+          label: "Snooze",
+          sourceKind: "timer",
+          nextFireAt: "2026-10-24T00:00:00.000Z",
+        },
+      ],
       latestUserMessageAt: "2026-10-21T00:00:00.000Z",
     }),
     shell("woke", "Model woke", {
-      snoozedUntil: "2026-10-22T00:00:00.000Z",
+      snoozedEventListeners: [
+        {
+          listenerId: timeSnoozeListenerId(ThreadId.make("woke")),
+          label: "Snooze",
+          sourceKind: "timer",
+          nextFireAt: "2026-10-22T00:00:00.000Z",
+        },
+      ],
       latestUserMessageAt: "2026-10-10T00:00:00.000Z",
     }),
     shell("active-old", "Model active old", { latestUserMessageAt: "2026-10-05T00:00:00.000Z" }),

@@ -114,7 +114,7 @@ const SETTINGS_SECTION_ICONS: Readonly<
   "/settings/email": MailIcon,
   "/settings/bots": BotIcon,
   "/settings/event-sources": RadioIcon,
-  "/settings/scheduled-tasks": CalendarClockIcon,
+  "/settings/event-queue": CalendarClockIcon,
   "/settings/source-control": GitBranchIcon,
   "/settings/worktrees": FolderTreeIcon,
   "/settings/connections": ServerIcon,

@@ -4,6 +4,9 @@ import { DebugShakeSettingsSection } from "./DebugShakeSettingsSection";
 import {
   type AgentFeedbackMode,
   AuthSettingsWriteScope,
+  DEFAULT_PROCEDURAL_PROMPT_MAX_CHARS,
+  MAX_PROCEDURAL_PROMPT_MAX_CHARS,
+  MIN_PROCEDURAL_PROMPT_MAX_CHARS,
   isManagedSettingPath,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
@@ -18,7 +21,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
 import { supportsSharedSettingsSync } from "@t3tools/client-runtime/state/shared-settings";
-import { AppText as Text } from "../../components/ui/AppText";
+import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { useEnvironments } from "../../state/environments";
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
 import { serverEnvironment } from "../../state/server";
@@ -112,8 +115,7 @@ export function AutoSettleSettingsRows(props: {
   const writeToAll = (
     patch: Partial<AutoSettleSettings> & {
       autoResumeLimitedThreads?: boolean;
-      autoResumePullRequestThreadsFirst?: boolean;
-      snoozeLimitedThreads?: boolean;
+      proceduralPromptMaxChars?: number;
     },
   ) => props.write(patch);
 
@@ -144,32 +146,43 @@ export function AutoSettleSettingsRows(props: {
             icon="clock"
             label={gt("Resume after usage limits")}
             subtitle={gt(
-              "Automatically resume threads when their usage limits reset. You can cancel auto-resume in each thread.",
+              "Snooze quota-limited threads and resume them automatically when their quota refills.",
             )}
             value={uniformMobileSetting(displayTargets, "autoResumeLimitedThreads")}
             disabled={disabledFor("autoResumeLimitedThreads")}
             onValueChange={(value) => writeToAll({ autoResumeLimitedThreads: value })}
           />
-          <SettingsSwitchRow
-            icon="clock"
-            label={gt("Resume threads with PRs first")}
-            subtitle={gt(
-              "Resume limited threads with a linked pull request before the rest. Other limited threads wait until those finish.",
-            )}
-            value={uniformMobileSetting(displayTargets, "autoResumePullRequestThreadsFirst")}
-            disabled={disabledFor("autoResumePullRequestThreadsFirst")}
-            onValueChange={(value) => writeToAll({ autoResumePullRequestThreadsFirst: value })}
-          />
-          <SettingsSwitchRow
-            icon="clock"
-            label={gt("Snooze until limits reset")}
-            subtitle={gt(
-              "Snooze threads until their usage limits reset. Enable auto-resume to continue the agent after the reset.",
-            )}
-            value={uniformMobileSetting(displayTargets, "snoozeLimitedThreads")}
-            disabled={disabledFor("snoozeLimitedThreads")}
-            onValueChange={(value) => writeToAll({ snoozeLimitedThreads: value })}
-          />
+          <View className="flex-row items-center gap-4 px-4 py-4 android:min-h-14 android:py-3">
+            <View className="w-[22px] android:w-6" />
+            <View className="flex-1 gap-0.5">
+              <Text className="text-foreground text-lg android:text-base">
+                <T>Procedural prompt limit</T>
+              </Text>
+              <Text className="text-foreground-muted text-xs">
+                <T>Overflowing server-injected prompts spill to a file.</T>
+              </Text>
+            </View>
+            <AppTextInput
+              className="w-24 rounded-lg border border-border bg-surface-muted px-2.5 py-1.5 text-right text-sm text-foreground"
+              keyboardType="number-pad"
+              editable={!disabledFor("proceduralPromptMaxChars")}
+              accessibilityLabel={gt("Procedural prompt character limit")}
+              defaultValue={String(
+                referenceSettings.proceduralPromptMaxChars ?? DEFAULT_PROCEDURAL_PROMPT_MAX_CHARS,
+              )}
+              onEndEditing={(event) => {
+                const parsed = Number.parseInt(event.nativeEvent.text.trim(), 10);
+                if (!Number.isFinite(parsed)) return;
+                const clamped = Math.min(
+                  MAX_PROCEDURAL_PROMPT_MAX_CHARS,
+                  Math.max(MIN_PROCEDURAL_PROMPT_MAX_CHARS, parsed),
+                );
+                if (clamped !== referenceSettings.proceduralPromptMaxChars) {
+                  writeToAll({ proceduralPromptMaxChars: clamped });
+                }
+              }}
+            />
+          </View>
         </SettingsSection>
       ) : null}
       <SettingsSection title={gt("Auto-settle")}>

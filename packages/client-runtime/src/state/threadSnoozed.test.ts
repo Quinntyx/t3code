@@ -1,6 +1,6 @@
 // @effect-diagnostics globalDate:off -- Tests exercise local calendar snooze boundaries.
 import * as DateTime from "effect/DateTime";
-import { RunId, RuntimeRequestId } from "@t3tools/contracts";
+import { EventListenerId, RunId, RuntimeRequestId, timeSnoozeListenerId } from "@t3tools/contracts";
 import { ThreadId } from "@t3tools/contracts";
 import { TurnId } from "@t3tools/contracts";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
@@ -15,6 +15,8 @@ import {
   resolveSnoozePresets,
   snoozeWakeLabel,
   threadRaisedHandWhileSnoozed,
+  threadSnoozeEventLabel,
+  threadSnoozeWakeAt,
   threadWokeAt,
   isThreadWokeUnseen,
   type ThreadSnoozeShell,
@@ -32,6 +34,7 @@ function localDate(year: number, month: number, day: number, hour: number, minut
 function makeShell(input: {
   readonly snoozedUntil?: string | null;
   readonly snoozedAt?: string | null;
+  readonly lastSnoozeWakeAt?: string | null;
   readonly sessionStatus?: "starting" | "running" | "ready" | "error";
   readonly pending?: "approval" | "user-input";
   readonly pendingUserInputAt?: string | null;
@@ -40,8 +43,20 @@ function makeShell(input: {
 }): ThreadSnoozeShell {
   const threadId = ThreadId.make("thread-1");
   return {
-    snoozedUntil: input.snoozedUntil ?? null,
     snoozedAt: input.snoozedAt ?? (input.snoozedUntil != null ? SNOOZED_AT : null),
+    lastSnoozeWakeAt: input.lastSnoozeWakeAt ?? null,
+    ...(input.snoozedUntil != null
+      ? {
+          snoozedEventListeners: [
+            {
+              listenerId: timeSnoozeListenerId(threadId),
+              label: "Snooze",
+              sourceKind: "timer" as const,
+              nextFireAt: input.snoozedUntil,
+            },
+          ],
+        }
+      : {}),
     hasPendingApprovals: input.pending === "approval",
     hasPendingUserInput: input.pending === "user-input",
     pendingUserInputAt: input.pendingUserInputAt ?? null,
@@ -213,6 +228,35 @@ describe("effectiveSnoozed", () => {
 
     expect(effectiveSnoozed(shell, { now: NOW })).toBe(true);
     expect(threadWokeAt(shell, { now: NOW })).toBe(null);
+  });
+
+  it("snoozes on snoozedEventListeners unless an active run or working wait takes precedence", () => {
+    const snoozedByEvent: ThreadSnoozeShell = {
+      ...makeShell({}),
+      snoozedEventListeners: [
+        {
+          listenerId: EventListenerId.make("system:quota_resume:t1"),
+          label: "Resume after Claude quota refill",
+          sourceKind: "quota_refill",
+          nextFireAt: FUTURE_WAKE,
+        },
+      ],
+    };
+    expect(effectiveSnoozed(snoozedByEvent, { now: NOW })).toBe(true);
+    expect(threadSnoozeWakeAt(snoozedByEvent, { now: NOW })).toBe(FUTURE_WAKE);
+    expect(threadSnoozeEventLabel(snoozedByEvent)).toBe("Resume after Claude quota refill");
+
+    const runningOverEventSnooze: ThreadSnoozeShell = {
+      ...snoozedByEvent,
+      runtime: { status: "running", updatedAt: NOW },
+    };
+    expect(effectiveSnoozed(runningOverEventSnooze, { now: NOW })).toBe(false);
+
+    const workingWaitOverEventSnooze: ThreadSnoozeShell = {
+      ...snoozedByEvent,
+      pendingBackgroundTasks: [{ kind: "background_task", awaited: true }],
+    };
+    expect(effectiveSnoozed(workingWaitOverEventSnooze, { now: NOW })).toBe(false);
   });
 });
 

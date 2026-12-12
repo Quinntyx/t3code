@@ -1581,4 +1581,42 @@ describe("scratch image blocks", () => {
     );
     expect(serializeEditorDoc(doc).value).toBe(source);
   });
+
+  it("keeps @mentions and links as plain text when inlineAtoms is false", () => {
+    const plainMarkdownSchema = getSchemaByResolvedExtensions(
+      resolveExtensions([
+        StarterKit.configure({
+          blockquote: false,
+          bulletList: false,
+          codeBlock: false,
+          heading: false,
+          horizontalRule: false,
+          listItem: false,
+          orderedList: false,
+          code: false,
+          italic: false,
+          bold: false,
+          strike: false,
+          dropcursor: false,
+          gapcursor: false,
+          trailingNode: false,
+        }),
+        ComposerItalicExtension,
+        ComposerBoldExtension,
+        ComposerStrikeExtension,
+        ComposerCodeExtension,
+        ComposerCodeBlockExtension,
+        ...ComposerListExtensions,
+        TaskList,
+        ComposerTaskItemExtension,
+        ...ComposerBlockExtensions,
+      ]),
+    );
+    const source =
+      "#### Section 4\n\nAsk @ops about [Deploy](/env:1/thr:2) and `code`.\n\n| k | v |\n| --- | --- |\n| a | b |";
+    const doc = plainMarkdownSchema.nodeFromJSON(
+      buildDocJson(source, () => null, { inlineAtoms: false }),
+    );
+    expect(serializeEditorDoc(doc).value).toBe(source);
+  });
 });

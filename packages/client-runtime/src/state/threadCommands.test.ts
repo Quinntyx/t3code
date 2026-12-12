@@ -9,6 +9,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  timeSnoozeListenerId,
   type OrchestrationV2Command,
   type OrchestrationV2ShellSnapshot,
 } from "@t3tools/contracts";
@@ -408,11 +409,21 @@ describe("title regeneration", () => {
 });
 
 describe("remote thread lifecycle commands", () => {
+  const futureListener = {
+    listenerId: timeSnoozeListenerId(THREAD_ID),
+    label: "",
+    sourceKind: "timer" as const,
+    nextFireAt: DateTime.formatIso(FUTURE),
+  };
   const actions = [
-    ["settle", {}, { settledOverride: "settled", pinnedAt: null, snoozedUntil: null }],
+    ["settle", {}, { settledOverride: "settled", pinnedAt: null, snoozedEventListeners: [] }],
     ["unsettle", { reason: "user" }, { settledOverride: "active", settledAt: null }],
-    ["snooze", { snoozedUntil: "2099-01-01T00:00:00.000Z" }, { snoozedUntil: FUTURE }],
-    ["unsnooze", { reason: "user" }, { snoozedUntil: null, snoozedAt: null }],
+    [
+      "snooze",
+      { snoozedUntil: "2099-01-01T00:00:00.000Z" },
+      { snoozedEventListeners: [futureListener] },
+    ],
+    ["unsnooze", { reason: "user" }, { snoozedEventListeners: [], snoozedAt: null }],
     ["pin", { orderKey: "a" }, { pinnedAt: expect.any(Object), pinOrderKey: "a" }],
     ["unpin", {}, { pinnedAt: null, pinOrderKey: null }],
     ["setAutoSettle", { enabled: false }, { autoSettleDisabledAt: expect.any(Object) }],
@@ -435,7 +446,7 @@ describe("remote thread lifecycle commands", () => {
                 ? { settledOverride: "settled" as const, settledAt: NOW }
                 : {}),
               ...(action === "unsnooze" || action === "settle" || action === "pin"
-                ? { snoozedUntil: FUTURE, snoozedAt: NOW }
+                ? { snoozedEventListeners: [futureListener], snoozedAt: NOW }
                 : {}),
               ...(action === "unpin" || action === "settle"
                 ? { pinnedAt: NOW, pinOrderKey: "a" }
@@ -476,7 +487,13 @@ describe("remote thread lifecycle commands", () => {
       const earlierSnoozedAt = DateTime.makeUnsafe("2000-01-01T00:00:00.000Z");
       h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), {
         ...SNAPSHOT,
-        threads: [{ ...SNAPSHOT.threads[0]!, snoozedUntil: FUTURE, snoozedAt: earlierSnoozedAt }],
+        threads: [
+          {
+            ...SNAPSHOT.threads[0]!,
+            snoozedEventListeners: [futureListener],
+            snoozedAt: earlierSnoozedAt,
+          },
+        ],
       });
       const result = yield* Effect.forkChild(
         Effect.exit(
@@ -614,8 +631,11 @@ describe("remote thread lifecycle commands", () => {
     Effect.gen(function* () {
       const h = yield* makeHarness();
       const parked =
-        action === "settle" ? { settledOverride: "settled" as const } : { snoozedUntil: FUTURE };
-      const awake = action === "settle" ? { settledOverride: "active" } : { snoozedUntil: null };
+        action === "settle"
+          ? { settledOverride: "settled" as const }
+          : { snoozedEventListeners: [futureListener] };
+      const awake =
+        action === "settle" ? { settledOverride: "active" } : { snoozedEventListeners: [] };
       const result = yield* Effect.forkChild(
         Effect.exit(
           h.commands[action].run(h.registry, {
@@ -706,14 +726,16 @@ describe("remote thread lifecycle commands", () => {
           expect(h.registry.get(h.visibleAtom)?.threads[0]).toBe(stale.threads[0]);
         } else {
           expect(h.registry.get(h.visibleAtom)?.threads[0]).toMatchObject({
-            snoozedUntil: FUTURE,
+            snoozedEventListeners: [futureListener],
             pendingRuntimeRequest: USER_INPUT,
           });
         }
         yield* Deferred.succeed(request.reply, { sequence: 2 });
         expect((yield* Fiber.join(result))._tag).toBe("Success");
         expect(h.registry.get(h.visibleAtom)?.threads[0]).toMatchObject(
-          action === "settle" ? { settledOverride: "settled" } : { snoozedUntil: FUTURE },
+          action === "settle"
+            ? { settledOverride: "settled" }
+            : { snoozedEventListeners: [futureListener] },
         );
         expect(h.registry.get(h.visibleAtom)?.threads[0]?.pendingRuntimeRequest).toEqual(
           action === "settle" ? null : USER_INPUT,
@@ -731,7 +753,7 @@ describe("remote thread lifecycle commands", () => {
             ...SNAPSHOT.threads[0]!,
             pendingRuntimeRequest: USER_INPUT,
             snoozedAt: DateTime.makeUnsafe("2026-09-12T09:00:00.000Z"),
-            snoozedUntil: FUTURE,
+            snoozedEventListeners: [futureListener],
           },
         ],
       };

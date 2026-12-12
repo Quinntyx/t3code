@@ -2,6 +2,8 @@ import { msg } from "gt-react-native";
 import {
   canSnooze,
   effectiveSnoozed,
+  threadSnoozeEventLabel,
+  threadSnoozeWakeAt,
   hasQueuedTurnStart,
   pickSnoozePreset,
   QUEUED_TURN_START_GRACE_MS,
@@ -214,23 +216,31 @@ export function resolveThreadListV2SnoozeGateExpiryMs(
   return messageAtMs + QUEUED_TURN_START_GRACE_MS;
 }
 
-/** The earliest `snoozedUntil` strictly after `nowMs`, in epoch ms. */
+type SnoozeListenersLike = {
+  readonly snoozedEventListeners?:
+    | ReadonlyArray<{ readonly nextFireAt?: string | null | undefined }>
+    | undefined;
+};
+
+/** The earliest snooze wake timestamp strictly after `nowMs`, in epoch ms. */
 export function nextSnoozeWakeAfter(
-  threads: ReadonlyArray<{ readonly snoozedUntil?: string | null }>,
+  threads: ReadonlyArray<SnoozeListenersLike>,
   nowMs: number,
 ): number | null {
   let next: number | null = null;
   for (const thread of threads) {
-    if (thread.snoozedUntil == null) continue;
-    const wakeAtMs = Date.parse(thread.snoozedUntil);
-    if (wakeAtMs > nowMs && (next === null || wakeAtMs < next)) next = wakeAtMs;
+    for (const listener of thread.snoozedEventListeners ?? []) {
+      if (listener.nextFireAt == null) continue;
+      const wakeAtMs = Date.parse(listener.nextFireAt);
+      if (wakeAtMs > nowMs && (next === null || wakeAtMs < next)) next = wakeAtMs;
+    }
   }
   return next;
 }
 
 // Outside search, the clock only changes list membership/order at snooze deadlines.
 export function threadListV2LayoutTime(input: {
-  readonly threads: ReadonlyArray<{ readonly snoozedUntil?: string | null }>;
+  readonly threads: ReadonlyArray<SnoozeListenersLike>;
   readonly now: string;
   readonly searchQuery: string;
 }) {
@@ -240,11 +250,13 @@ export function threadListV2LayoutTime(input: {
   let previousWakeAt: number | undefined;
   let nextWakeAt: number | undefined;
   for (const thread of input.threads) {
-    if (thread.snoozedUntil == null) continue;
-    const wakeAt = Date.parse(thread.snoozedUntil);
-    if (!Number.isFinite(wakeAt)) continue;
-    if (wakeAt <= nowMs) previousWakeAt = Math.max(previousWakeAt ?? wakeAt, wakeAt);
-    else nextWakeAt = Math.min(nextWakeAt ?? wakeAt, wakeAt);
+    for (const listener of thread.snoozedEventListeners ?? []) {
+      if (listener.nextFireAt == null) continue;
+      const wakeAt = Date.parse(listener.nextFireAt);
+      if (!Number.isFinite(wakeAt)) continue;
+      if (wakeAt <= nowMs) previousWakeAt = Math.max(previousWakeAt ?? wakeAt, wakeAt);
+      else nextWakeAt = Math.min(nextWakeAt ?? wakeAt, wakeAt);
+    }
   }
   return new Date(previousWakeAt ?? (nextWakeAt === undefined ? 0 : nextWakeAt - 1)).toISOString();
 }
@@ -625,10 +637,16 @@ export function buildThreadListV2ListItems(input: {
   const resolve = input.resolve ?? m;
   const queuedThreadKeys = input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined;
   const threadItems = input.items.map((item): ThreadListV2ListItem => {
+    const snoozeWakeIso =
+      item.snoozed && input.snoozeLabelNow !== undefined
+        ? threadSnoozeWakeAt(item.thread, { now: input.snoozeLabelNow })
+        : null;
     const snoozeWakeLabelText =
-      item.snoozed && item.thread.snoozedUntil != null && input.snoozeLabelNow !== undefined
-        ? snoozeWakeLabel(item.thread.snoozedUntil, { now: input.snoozeLabelNow }, resolve)
-        : undefined;
+      snoozeWakeIso !== null && input.snoozeLabelNow !== undefined
+        ? snoozeWakeLabel(snoozeWakeIso, { now: input.snoozeLabelNow }, resolve)
+        : item.snoozed
+          ? (threadSnoozeEventLabel(item.thread) ?? undefined)
+          : undefined;
     // Put the clock on items so recycler equality limits ticks to rows displaying snooze preset times.
     const snoozePresetMinute =
       !item.snoozed &&
@@ -828,12 +846,12 @@ export function buildThreadListV2Items(input: {
     const supportsSnooze = input.snoozeEnvironmentIds?.has(thread.environmentId) ?? true;
     if (supportsSnooze && effectiveSnoozed(thread, { now })) {
       snoozed.push(thread);
+      const wakeAt = threadSnoozeWakeAt(thread, { now });
       if (
-        thread.snoozedUntil != null &&
-        (nextSnoozeWakeAt === null ||
-          parseTimestampMs(thread.snoozedUntil) < parseTimestampMs(nextSnoozeWakeAt))
+        wakeAt != null &&
+        (nextSnoozeWakeAt === null || parseTimestampMs(wakeAt) < parseTimestampMs(nextSnoozeWakeAt))
       ) {
-        nextSnoozeWakeAt = thread.snoozedUntil;
+        nextSnoozeWakeAt = wakeAt;
       }
       continue;
     }
@@ -917,9 +935,14 @@ export function buildThreadListV2Items(input: {
     buildThreadStackForest(orderedWorking, stackParents),
     orderedWorking,
   );
+  const snoozeSortMs = (thread: EnvironmentThreadShell): number => {
+    const wakeAt = threadSnoozeWakeAt(thread, { now });
+    if (wakeAt === null) return Number.POSITIVE_INFINITY;
+    const ms = parseTimestampMs(wakeAt);
+    return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
+  };
   const orderedSnoozed = [...snoozed].sort(
-    (left, right) =>
-      parseTimestampMs(left.snoozedUntil ?? "") - parseTimestampMs(right.snoozedUntil ?? ""),
+    (left, right) => snoozeSortMs(left) - snoozeSortMs(right),
   );
   const selectedThreadKey = input.selectedThreadKey ?? null;
   const holdsSelected = (node: ThreadStackNode<EnvironmentThreadShell>) =>

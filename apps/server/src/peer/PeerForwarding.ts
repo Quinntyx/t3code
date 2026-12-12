@@ -23,12 +23,16 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as Tool from "effect/ai/Tool";
 
+import * as EventBusService from "../bots/EventBusService.ts";
 import { runtimeModeRank } from "../mcp/delegatedTaskModes.ts";
 import { assertNotLinked } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { readCaller, unavailable } from "../mcp/threadAccess.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
-import { AGENT_THREAD_WAIT_MS, threadWatchStartCommand } from "../orchestration-v2/threadWatch.ts";
+import {
+  AGENT_THREAD_WAIT_MS,
+  registerThreadWatchOnEventBus,
+} from "../orchestration-v2/threadWatch.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 
@@ -120,6 +124,7 @@ const make = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
   const crypto = yield* Digest.Digest;
   const threads = yield* ThreadManagement.ThreadManagementService;
+  const eventBusOption = yield* Effect.serviceOption(EventBusService.EventBusService);
 
   /**
    * The caller's own limits and thread, which travel with every forwarded call: the peer sees only the
@@ -298,16 +303,23 @@ const make = Effect.gen(function* () {
     ) {
       return { ...result, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT };
     }
-    yield* threads
-      .dispatch(
-        threadWatchStartCommand(watcherThreadId, {
-          threadId: input.threadId,
-          environmentId,
-          runId: result.runId,
-          startedAt: waitStartedAt,
-        }),
-      )
-      .pipe(Effect.mapError(unavailable));
+    if (
+      Option.isNone(eventBusOption) ||
+      result.eventLogId === undefined ||
+      result.eventSeq === undefined
+    ) {
+      return result;
+    }
+    yield* registerThreadWatchOnEventBus(eventBusOption.value, {
+      watcherThreadId,
+      targetThreadId: input.threadId,
+      targetEnvironmentId: environmentId,
+      targetRunId: result.runId,
+      waitStartedAt,
+      initialCursor: { remoteLogId: result.eventLogId, lastSeenSeq: result.eventSeq },
+      runtimeMode: delegated.thread.runtimeMode,
+      interactionMode: delegated.thread.interactionMode,
+    }).pipe(Effect.mapError(unavailable));
     return { ...result, next: ORCHESTRATOR_MCP_THREAD_WATCH_NEXT };
   });
 

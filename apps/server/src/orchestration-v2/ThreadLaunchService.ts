@@ -19,7 +19,7 @@ import {
   ProjectId,
   type RunId,
   type RuntimeMode,
-  type ScheduledTaskId,
+  type StreamEventId,
   type GitCommandError,
   type GitManagerServiceError,
   TaskFolderError,
@@ -88,7 +88,7 @@ export type ThreadLaunchWorkspaceStrategy =
 
 export interface ThreadLaunchInitialMessage {
   readonly messageId?: MessageId;
-  readonly scheduledTaskId?: ScheduledTaskId;
+  readonly triggerEventId?: StreamEventId;
   readonly senderThreadId?: ThreadId;
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
@@ -1472,9 +1472,9 @@ const make = Effect.gen(function* () {
                     .message({ threadId: candidateThreadId, ordinal: 1 })
                     .pipe(Effect.mapError(mapError(input, "dispatch-message", candidateThreadId)))),
                 text: input.initialMessage.text,
-                ...(input.initialMessage.scheduledTaskId === undefined
+                ...(input.initialMessage.triggerEventId === undefined
                   ? {}
-                  : { scheduledTaskId: input.initialMessage.scheduledTaskId }),
+                  : { triggerEventId: input.initialMessage.triggerEventId }),
                 ...(input.initialMessage.senderThreadId === undefined
                   ? {}
                   : { senderThreadId: input.initialMessage.senderThreadId }),

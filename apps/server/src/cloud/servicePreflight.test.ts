@@ -142,6 +142,33 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
       ).toContain("83_CommandReadIndexes");
 
       const newerId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
+      db.exec("DELETE FROM effect_sql_migrations WHERE migration_id >= 111");
+      for (const last of ["AwaitedEventListenersIndex", "ProxyUsageRequests"]) {
+        for (const [index, name] of [
+          "VoiceNotificationIndex",
+          "SubagentLineageIndex",
+          "OverloadedFailureIndex",
+          "WaitingEmailRequestIndex",
+          "ScratchDocuments",
+          "CohortPendingRecoveryIndex",
+          last,
+        ].entries()) {
+          insert.run(111 + index, name);
+        }
+        expect(preflight().status).toBe("ready");
+        expect(databaseMigrationHead(databasePath)).toBe(BUILD_MIGRATION_HEAD);
+        db.exec("DELETE FROM effect_sql_migrations WHERE migration_id >= 111");
+      }
+      for (const [id, name] of migrationManifest) if (id >= 111) insert.run(id, name);
+      db.exec("CREATE TABLE fork_sql_migrations (migration_id INTEGER PRIMARY KEY, name TEXT)");
+      db.exec("INSERT INTO fork_sql_migrations VALUES (10000, 'VoiceNotificationIndex')");
+      expect(preflight().status).toBe("ready");
+      db.exec("INSERT INTO fork_sql_migrations VALUES (10001, 'WrongForkMigration')");
+      expect(preflight().status).toBe("blocked");
+      db.exec("DELETE FROM fork_sql_migrations WHERE migration_id = 10001");
+      db.exec("INSERT INTO fork_sql_migrations VALUES (20000, 'FutureForkMigration')");
+      expect(preflight().status).toBe("blocked");
+      db.exec("DELETE FROM fork_sql_migrations WHERE migration_id = 20000");
       insert.run(newerId, "FromNightly");
       db.close();
       const result = preflight();

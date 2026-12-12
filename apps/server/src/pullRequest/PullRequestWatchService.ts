@@ -14,7 +14,16 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import * as EventBusService from "../bots/EventBusService.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import {
+  retirePullRequestWatchBinding,
+  syncPullRequestWatchBinding,
+} from "../orchestration-v2/ResourceCleanupService.ts";
+import {
+  pullRequestWatchListenerId,
+  pullRequestWatchSourceId,
+} from "../orchestration-v2/pullRequestWatch.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as PullRequestService from "./PullRequestService.ts";
 import {
@@ -24,6 +33,7 @@ import {
   type ResolvedTarget,
 } from "./pullRequestTarget.ts";
 import {
+  threadPullRequestKeyOf,
   threadPullRequestKeysEqual,
   threadPullRequestsOf,
 } from "../sourceControl/threadPullRequests.ts";
@@ -86,6 +96,7 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const pullRequests = yield* PullRequestService.PullRequestService;
   const random = yield* SecureRandom.SecureRandom;
+  const eventBusOption = yield* Effect.serviceOption(EventBusService.EventBusService);
 
   const requireThread = Effect.fn("PullRequestWatchService.requireThread")(function* (
     threadId: ThreadId,
@@ -157,6 +168,11 @@ const make = Effect.gen(function* () {
       checksPendingAtStart = read === undefined ? undefined : read.checksState === "pending";
       checksStateAtStart = read?.checksState ?? undefined;
     }
+    const eventBus = Option.isSome(eventBusOption) ? eventBusOption.value : null;
+    const key = threadPullRequestKeyOf(target);
+    const sourceId = pullRequestWatchSourceId(thread.id, key);
+    const listenerId = pullRequestWatchListenerId(thread.id, key);
+
     const uuid = yield* random.uuidV4().pipe(Effect.orDie);
     yield* engine
       .dispatch({
@@ -181,9 +197,40 @@ const make = Effect.gen(function* () {
         ),
       );
     const after = yield* requireThread(thread.id);
+    const activeWatch = watchedLink(after)?.watch;
+    // Domain commit already enqueued `pr-watch.event-bus.sync` in the outbox for all clients
+    // (MCP, web, mobile); also ensure the binding is visible immediately for MCP callers.
+    if (eventBus !== null) {
+      if (activeWatch !== undefined) {
+        yield* syncPullRequestWatchBinding(eventBus, {
+          threadId: thread.id,
+          sourceId,
+          listenerId,
+          host: target.host,
+          repository: target.repository,
+          number: target.number,
+          url: target.url,
+          until: activeWatch.until,
+          checksPending: activeWatch.checksPending,
+          watchStartedAt: activeWatch.startedAt,
+          runtimeMode: thread.runtimeMode,
+          interactionMode: thread.interactionMode,
+        }).pipe(Effect.ignore);
+      } else {
+        yield* retirePullRequestWatchBinding(eventBus, {
+          threadId: thread.id,
+          sourceId,
+          listenerId,
+          host: target.host,
+          repository: target.repository,
+          number: target.number,
+          url: target.url,
+        });
+      }
+    }
     return {
       ...target,
-      watching: watchedLink(after)?.watch !== undefined,
+      watching: activeWatch !== undefined,
       wasWatching,
       ...(checksStateAtStart !== undefined && { checksState: checksStateAtStart }),
     };

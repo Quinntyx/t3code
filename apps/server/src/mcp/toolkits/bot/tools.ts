@@ -5,20 +5,37 @@ import {
   BotMemoryPatch,
   BotMessageActionRef,
   BotMessageId,
-  BotNotificationUrgency,
   BotRoomId,
   BotThreadLifetime,
   BotThreadLifetimeMinutes,
+  EnvironmentId,
+  EVENT_LISTENER_NAME_MAX_CHARS,
+  EVENT_LISTENER_PROMPT_TEMPLATE_MAX_CHARS,
+  EVENT_LISTENER_WAKE_PROMPT_MAX_CHARS,
+  EVENT_SOURCE_NAME_MAX_CHARS,
   EventFilterPredicate,
   EventListener,
+  EventListenerAction,
+  EventListenerAwaitMode,
   EventListenerId,
+  EventListenerPauseBehavior,
+  EventPeerPullInput,
+  EventPeerPullResult,
   EventScope,
+  EventSource,
+  EventSourceConfig,
   EventSourceId,
+  EventUrgency,
   IsoDateTime,
+  MAX_LISTENER_DEBOUNCE_MS,
+  MAX_LISTENER_MAX_WAIT_MS,
   ModelSelection,
+  NonNegativeInt,
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
   OrchestratorMcpFailure,
+  PositiveInt,
   ProjectId,
+  ProviderInteractionMode,
   RuntimeMode,
   StreamEvent,
   StreamEventId,
@@ -69,7 +86,7 @@ const SendBotMessageTool = Tool.make("send_bot_message", {
 
 const BotMemoryTool = Tool.make("bot_memory", {
   description:
-    "Read or patch this bot's 4-layer persistent memory: coreMemory, openItches (dated codebase annoyances/out-of-scope desires), recentJournal, and threadIndex (newest-first summary index of active & settled threads).",
+    "Read or update this bot's persistent Markdown memory document (organize freely with Markdown headings such as ## Notes, ## Recent Journal, and ## Thread Index).",
   parameters: Schema.Struct({
     action: Schema.Literals(["read", "patch"]),
     patch: Schema.optional(BotMemoryPatch),
@@ -95,10 +112,11 @@ const BotMemoryTool = Tool.make("bot_memory", {
 
 const BotSpawnThreadTool = Tool.make("bot_spawn_thread", {
   description:
-    "Spawn an isolated Kiln worker thread owned by this bot. The worker receives only your prompt plus an owning-bot/origin/lifetime context block (never your full memory). In a project-bound Room, projectId defaults to that Room's project. Defaults `releaseContext: true` to schedule deferred brainstorm context release after the grace window.",
+    "Spawn an isolated Kiln worker thread owned by this bot, locally or on a linked environment (`environmentId`). The worker receives only your prompt plus an owning-bot/origin/lifetime context block (never your full memory). In a project-bound Room, projectId defaults to that Room's project. Defaults `releaseContext: true` to schedule deferred brainstorm context release after the grace window.",
   parameters: Schema.Struct({
     title: TrimmedNonEmptyString.check(Schema.isMaxLength(160)),
     prompt: TrimmedNonEmptyString.check(Schema.isMaxLength(32_000)),
+    environmentId: Schema.optional(EnvironmentId),
     projectId: Schema.optional(ProjectId),
     modelSelection: Schema.optional(ModelSelection),
     runtimeMode: Schema.optional(RuntimeMode),
@@ -108,6 +126,7 @@ const BotSpawnThreadTool = Tool.make("bot_spawn_thread", {
   }),
   success: Schema.Struct({
     threadId: ThreadId,
+    environmentId: Schema.optional(Schema.NullOr(EnvironmentId)),
     link: Schema.String,
     releasedContext: Schema.Boolean,
     lifetime: Schema.NullOr(BotThreadLifetime),
@@ -135,6 +154,7 @@ const BotExtendThreadLifetimeTool = Tool.make("bot_extend_thread_lifetime", {
     "Extend the real-world lifetime budget of an owned worker thread (cancels its previous deadline event and schedules a new visible thread.lifetime_expired event).",
   parameters: Schema.Struct({
     threadId: ThreadId,
+    environmentId: Schema.optional(Schema.NullOr(EnvironmentId)),
     additionalMinutes: BotThreadLifetimeMinutes,
   }),
   success: Schema.Struct({
@@ -198,6 +218,7 @@ const BotListThreadsTool = Tool.make("bot_list_threads", {
     threads: Schema.Array(
       Schema.Struct({
         threadId: ThreadId,
+        environmentId: Schema.NullOr(EnvironmentId),
         title: Schema.String,
         projectName: Schema.NullOr(Schema.String),
         originRoomName: Schema.NullOr(Schema.String),
@@ -255,9 +276,9 @@ const BotResetContextTool = Tool.make("bot_reset_context", {
 
 const NotifyBotTool = Tool.make("notify_bot", {
   description:
-    "Send a status update or blocker from this worker thread back to its owning bot's inbox (origin Room or DM). Use `silent` for routine notes, `when_idle` for review/decisions, and `interrupt` only for urgent blockers.",
+    "Send a status update or blocker from this worker thread back to its owning bot's inbox (origin Room or DM). Pass integer `urgency` 1..5 (1=ambient, 2=low, 3=normal, 4=high, 5=critical); the bot's listener cutoffs decide whether to record silently, wake when idle, or interrupt.",
   parameters: Schema.Struct({
-    urgency: BotNotificationUrgency,
+    urgency: EventUrgency,
     title: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))),
     message: TrimmedNonEmptyString.check(Schema.isMaxLength(4_000)),
   }),
@@ -282,13 +303,14 @@ const NotifyBotTool = Tool.make("notify_bot", {
 
 const EventEmitTool = Tool.make("event_emit", {
   description:
-    "Emit an immutable event into this thread's local Event Stream. Pass a future ISO `deliverAt` timestamp to schedule a one-shot timer event (fires once, never self-spawns). Persistent bots are receivers only; owned worker threads notify their bot via `notify_bot`.",
+    "Emit an immediate immutable event into the Event Stream (`urgency` 1..5, default 3). Ordinary threads emit to their own thread scope ('self') or 'global' (requires full-access runtime mode). Persistent bots emit to their own bot scope ('self'), a channel they belong to ('channel' with `roomId`), or 'global' (requires full-access runtime mode). To schedule a future one-shot event or reminder, use `event_schedule` instead.",
   parameters: Schema.Struct({
     eventType: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
-    urgency: Schema.optional(BotNotificationUrgency),
+    scopeKind: Schema.optional(Schema.Literals(["self", "channel", "global"])),
+    roomId: Schema.optional(BotRoomId),
+    urgency: Schema.optional(EventUrgency),
     title: TrimmedNonEmptyString.check(Schema.isMaxLength(240)),
     payload: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
-    deliverAt: Schema.optional(IsoDateTime),
   }),
   success: Schema.Struct({
     event: StreamEvent,
@@ -302,27 +324,123 @@ const EventEmitTool = Tool.make("event_emit", {
     ThreadManagementService.ThreadManagementService,
   ],
 })
-  .annotate(Tool.Title, "Emit event or one-shot timer")
+  .annotate(Tool.Title, "Emit immediate event")
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, false)
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const EventScheduleTool = Tool.make("event_schedule", {
+  description:
+    "Schedule a future one-shot event on the Global Event Stream (fires once and naturally ages into the past). Pass `deliverAt` (ISO timestamp) or `delaySeconds`. Pass `copyFromEventId` to clone an existing event (including any paired one-shot action) with a new time and optional overrides. Optionally pass `oneShotAction` (such as waking this thread or spawning a standalone thread) so the event triggers an action directly.",
+  parameters: Schema.Struct({
+    copyFromEventId: Schema.optional(StreamEventId),
+    scopeKind: Schema.optional(Schema.Literals(["self", "global", "channel"])),
+    roomId: Schema.optional(BotRoomId),
+    eventType: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(120))),
+    urgency: Schema.optional(EventUrgency),
+    title: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(240))),
+    payload: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+    deliverAt: Schema.optional(IsoDateTime),
+    delaySeconds: Schema.optional(PositiveInt),
+    oneShotAction: Schema.optional(EventListenerAction),
+    await: Schema.optional(Schema.Boolean),
+  }),
+  success: Schema.Struct({
+    event: StreamEvent,
+    listener: Schema.optional(EventListener),
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    BotService.BotService,
+    EventBusService.EventBusService,
+    ThreadManagementService.ThreadManagementService,
+  ],
+})
+  .annotate(Tool.Title, "Schedule one-shot event")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, false)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const EventEditTool = Tool.make("event_edit", {
+  description:
+    "Edit, reschedule, pull forward (`pullForward: true` to deliver immediately), or cancel (`cancel: true`) a pending scheduled event owned by the caller.",
+  parameters: Schema.Struct({
+    eventId: StreamEventId,
+    deliverAt: Schema.optional(IsoDateTime),
+    delaySeconds: Schema.optional(PositiveInt),
+    pullForward: Schema.optional(Schema.Boolean),
+    title: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(240))),
+    urgency: Schema.optional(EventUrgency),
+    payload: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+    cancel: Schema.optional(Schema.Boolean),
+  }),
+  success: Schema.Struct({
+    event: StreamEvent,
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    BotService.BotService,
+    EventBusService.EventBusService,
+    ThreadManagementService.ThreadManagementService,
+  ],
+})
+  .annotate(Tool.Title, "Edit or pull forward pending event")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 const EventListenTool = Tool.make("event_listen", {
   description:
-    "Register a filter-based event listener for this thread or bot. Threads may listen to self or global scopes (`once: true` by default).",
+    "Register a filter-based event listener for this thread or bot (`minUrgency` 1..5 filters by event urgency). For bot sessions, `whenIdleMinUrgency` (default 3, null disables) and `interruptMinUrgency` (default 5, null disables) control bot wake behavior. Threads may listen to `self` or `global` scopes (`once: true` by default), and may pass `spawnThread` to launch a standalone thread when matching events fire.",
   parameters: Schema.Struct({
-    name: TrimmedNonEmptyString.check(Schema.isMaxLength(100)),
+    name: TrimmedNonEmptyString.check(Schema.isMaxLength(EVENT_LISTENER_NAME_MAX_CHARS)),
     scopeKind: Schema.Literals(["self", "global", "channel"]),
     roomId: Schema.optional(BotRoomId),
+    sourceEnvironmentId: Schema.optional(EnvironmentId),
     sourceId: Schema.optional(EventSourceId),
     eventTypePattern: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
+    minUrgency: Schema.optional(EventUrgency),
     filters: Schema.optional(Schema.Array(EventFilterPredicate)),
     once: Schema.optional(Schema.Boolean),
     await: Schema.optional(Schema.Boolean),
-    urgency: Schema.optional(BotNotificationUrgency),
-    promptTemplate: Schema.optional(Schema.String.check(Schema.isMaxLength(4_000))),
+    awaitMode: Schema.optional(EventListenerAwaitMode),
+    blocking: Schema.optional(Schema.Boolean),
+    pauseBehavior: Schema.optional(EventListenerPauseBehavior),
+    debounceMs: Schema.optional(
+      Schema.NullOr(NonNegativeInt.check(Schema.isLessThanOrEqualTo(MAX_LISTENER_DEBOUNCE_MS))),
+    ),
+    maxWaitMs: Schema.optional(
+      Schema.NullOr(PositiveInt.check(Schema.isLessThanOrEqualTo(MAX_LISTENER_MAX_WAIT_MS))),
+    ),
+    whenIdleMinUrgency: Schema.optional(Schema.NullOr(EventUrgency)),
+    interruptMinUrgency: Schema.optional(Schema.NullOr(EventUrgency)),
+    promptTemplate: Schema.optional(
+      Schema.String.check(Schema.isMaxLength(EVENT_LISTENER_WAKE_PROMPT_MAX_CHARS)),
+    ),
+    spawnThread: Schema.optional(
+      Schema.Struct({
+        environmentId: Schema.optional(Schema.NullOr(EnvironmentId)),
+        projectId: Schema.optional(Schema.NullOr(ProjectId)),
+        title: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(160))),
+        promptTemplate: TrimmedNonEmptyString.check(
+          Schema.isMaxLength(EVENT_LISTENER_PROMPT_TEMPLATE_MAX_CHARS),
+        ),
+        modelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
+        runtimeMode: Schema.optional(RuntimeMode),
+        interactionMode: Schema.optional(ProviderInteractionMode),
+        workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
+      }),
+    ),
   }),
   success: Schema.Struct({
     listener: EventListener,
@@ -345,11 +463,12 @@ const EventListenTool = Tool.make("event_listen", {
 
 const EventListUpcomingTool = Tool.make("event_list_upcoming", {
   description:
-    "List upcoming pending events (including this thread's visible `thread.lifetime_expired` deadline event and one-shot timers) and active event listeners owned by the caller.",
+    "List upcoming pending events (including this thread's visible `thread.lifetime_expired` deadline and one-shot timers), active listeners, and recurring event sources for the caller.",
   success: Schema.Struct({
     scope: EventScope,
     upcomingEvents: Schema.Array(StreamEvent),
     listeners: Schema.Array(EventListener),
+    sources: Schema.Array(EventSource),
   }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
@@ -360,7 +479,7 @@ const EventListUpcomingTool = Tool.make("event_list_upcoming", {
     ThreadManagementService.ThreadManagementService,
   ],
 })
-  .annotate(Tool.Title, "List upcoming events and listeners")
+  .annotate(Tool.Title, "List upcoming events, listeners, and sources")
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true)
@@ -392,6 +511,149 @@ const EventCancelListenerTool = Tool.make("event_cancel_listener", {
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const EventSourceUpsertTool = Tool.make("event_source_upsert", {
+  description:
+    "Create or update a recurring Event Source (`timer_interval`, `timer_fixed_time`, `webhook`, or `mcp_push`) with `defaultUrgency` 1..5. Use `scopeKind: 'self'` in a thread for recurring thread check-ins (survives settlement, paused on archive, cleaned up on delete) or in a bot session for bot-private sources. Pass `autoListen: true` on a thread `self` source to also attach a recurring wake listener on this thread.",
+  parameters: Schema.Struct({
+    id: Schema.optional(EventSourceId),
+    name: TrimmedNonEmptyString.check(Schema.isMaxLength(EVENT_SOURCE_NAME_MAX_CHARS)),
+    scopeKind: Schema.Literals(["self", "global", "channel"]),
+    roomId: Schema.optional(BotRoomId),
+    enabled: Schema.optional(Schema.Boolean),
+    defaultUrgency: Schema.optional(EventUrgency),
+    config: EventSourceConfig,
+    webhookSigningSecret: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
+    autoListen: Schema.optional(Schema.Boolean),
+    promptTemplate: Schema.optional(
+      Schema.String.check(Schema.isMaxLength(EVENT_LISTENER_WAKE_PROMPT_MAX_CHARS)),
+    ),
+    await: Schema.optional(Schema.Boolean),
+    awaitMode: Schema.optional(EventListenerAwaitMode),
+    blocking: Schema.optional(Schema.Boolean),
+    pauseBehavior: Schema.optional(EventListenerPauseBehavior),
+    debounceMs: Schema.optional(
+      Schema.NullOr(NonNegativeInt.check(Schema.isLessThanOrEqualTo(MAX_LISTENER_DEBOUNCE_MS))),
+    ),
+    maxWaitMs: Schema.optional(
+      Schema.NullOr(PositiveInt.check(Schema.isLessThanOrEqualTo(MAX_LISTENER_MAX_WAIT_MS))),
+    ),
+  }),
+  success: Schema.Struct({
+    source: EventSource,
+    webhookUrl: Schema.optional(Schema.String),
+    webhookSigningSecret: Schema.optional(Schema.String),
+    listener: Schema.optional(EventListener),
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    BotService.BotService,
+    EventBusService.EventBusService,
+    ThreadManagementService.ThreadManagementService,
+  ],
+})
+  .annotate(Tool.Title, "Create or update recurring event source")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, false)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const EventSourceListTool = Tool.make("event_source_list", {
+  description: "List recurring Event Sources visible to this thread or bot.",
+  parameters: Schema.Struct({
+    scopeKind: Schema.optional(Schema.Literals(["all", "self", "global", "channel"])),
+  }),
+  success: Schema.Struct({
+    sources: Schema.Array(EventSource),
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    BotService.BotService,
+    EventBusService.EventBusService,
+    ThreadManagementService.ThreadManagementService,
+  ],
+})
+  .annotate(Tool.Title, "List event sources")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const EventSourceDeleteTool = Tool.make("event_source_delete", {
+  description: "Delete a recurring Event Source owned by this thread or bot.",
+  parameters: Schema.Struct({
+    sourceId: EventSourceId,
+  }),
+  success: Schema.Struct({
+    sourceId: EventSourceId,
+    deleted: Schema.Literal(true),
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    BotService.BotService,
+    EventBusService.EventBusService,
+    ThreadManagementService.ThreadManagementService,
+  ],
+})
+  .annotate(Tool.Title, "Delete event source")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const EventSourceTriggerTool = Tool.make("event_source_trigger", {
+  description: "Manually trigger an enabled Event Source immediately to emit an event now.",
+  parameters: Schema.Struct({
+    sourceId: EventSourceId,
+  }),
+  success: Schema.Struct({
+    source: EventSource,
+    event: StreamEvent,
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    BotService.BotService,
+    EventBusService.EventBusService,
+    ThreadManagementService.ThreadManagementService,
+  ],
+})
+  .annotate(Tool.Title, "Trigger event source now")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, false)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const EventPullTool = Tool.make("event_pull", {
+  description:
+    "Read-only peer cursor-pull of local delivered events since `afterSeq` (no transitive relaying; webhook/secret payloads redacted).",
+  parameters: EventPeerPullInput,
+  success: EventPeerPullResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    EventBusService.EventBusService,
+    ThreadManagementService.ThreadManagementService,
+  ],
+})
+  .annotate(Tool.Title, "Pull peer events by cursor")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromThreads);
+
 export const BotToolkit = Toolkit.make(
   SendBotMessageTool,
   BotMemoryTool,
@@ -402,7 +664,14 @@ export const BotToolkit = Toolkit.make(
   BotResetContextTool,
   NotifyBotTool,
   EventEmitTool,
+  EventScheduleTool,
+  EventEditTool,
   EventListenTool,
   EventListUpcomingTool,
   EventCancelListenerTool,
+  EventSourceUpsertTool,
+  EventSourceListTool,
+  EventSourceDeleteTool,
+  EventSourceTriggerTool,
+  EventPullTool,
 );

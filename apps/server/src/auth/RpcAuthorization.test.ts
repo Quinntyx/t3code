@@ -44,12 +44,8 @@ describe("RPC authorization scopes", () => {
     expect(new Set(Object.keys(RPC_REQUIRED_SCOPES))).toEqual(new Set(WsRpcGroup.requests.keys()));
   });
 
-  it("keeps webhook delivery logs, which hold request bodies, behind operate scope", () => {
-    for (const method of [
-      WS_METHODS.scheduledTasksListWebhookDeliveries,
-      WS_METHODS.scheduledTasksGetWebhookDelivery,
-      WS_METHODS.scheduledTasksRotateWebhookToken,
-    ]) {
+  it("keeps event editing and webhook token rotation behind operate scope", () => {
+    for (const method of [WS_METHODS.eventsEdit, WS_METHODS.eventsSourcesRotateWebhookToken]) {
       expect(requiredScopeForRpcMethod(method)).toBe(AuthOrchestrationOperateScope);
     }
   });
@@ -99,6 +95,19 @@ describe("RPC authorization scopes", () => {
 
   it("still lets readers load settings the way installed Swift clients ask", () => {
     expect(requiredScopeForRpcMethod("server.getSettings")).toBe(AuthOrchestrationReadScope);
+  });
+
+  it("guards bot mutations, event triggers, and peer thread cache endpoints", () => {
+    expect(requiredScopeForRpcMethod(WS_METHODS.peerThreadsRead)).toBe(AuthOrchestrationReadScope);
+    for (const method of [
+      WS_METHODS.botsCancelContextReset,
+      WS_METHODS.botsReorderSidebar,
+      WS_METHODS.eventsSourcesTriggerNow,
+      WS_METHODS.peerThreadsWarm,
+      WS_METHODS.peerThreadsSeed,
+    ]) {
+      expect(requiredScopeForRpcMethod(method)).toBe(AuthOrchestrationOperateScope);
+    }
   });
 
   it("rejects unknown RPC method names", () => {

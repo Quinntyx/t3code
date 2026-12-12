@@ -14,7 +14,11 @@ import {
 
 const MOUNTED_AT_MS = Date.parse("2026-10-24T08:00:00.000Z");
 
-function WakeClock(props: { readonly threads: ReadonlyArray<{ readonly snoozedUntil: string }> }) {
+function WakeClock(props: {
+  readonly threads: ReadonlyArray<{
+    readonly snoozedEventListeners?: ReadonlyArray<{ readonly nextFireAt?: string | null }>;
+  }>;
+}) {
   return <output>{useSnoozeWakeClock(props.threads)}</output>;
 }
 
@@ -23,7 +27,9 @@ describe("useSnoozeWakeClock", () => {
     using now = vi.spyOn(Date, "now").mockReturnValue(MOUNTED_AT_MS);
     // More distinct wakes than React's 25 render-phase re-render limit.
     const threads = Array.from({ length: 40 }, (_, index) => ({
-      snoozedUntil: new Date(MOUNTED_AT_MS + 1 + index * 60_000).toISOString(),
+      snoozedEventListeners: [
+        { nextFireAt: new Date(MOUNTED_AT_MS + 1 + index * 60_000).toISOString() },
+      ],
     }));
     await using screen = await render(<WakeClock threads={threads} />, {
       // A bare hook host; nothing here links or navigates.

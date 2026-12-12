@@ -1,9 +1,15 @@
-import { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  IsoDateTime,
+  type PeerThreadSnapshot,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import { makeThreadProjectionFixture } from "../test-fixtures";
-import { threadContextAttachment } from "./threadContextAttachment";
+import { peerThreadSnapshotAttachment, threadContextAttachment } from "./threadContextAttachment";
 
 describe("threadContextAttachment", () => {
   it("preserves full inherited history and structured context without exposing runtime state", async () => {
@@ -83,5 +89,48 @@ describe("threadContextAttachment", () => {
     ).not.toBe(first.name);
     expect(first.name).toMatch(/^Same _ title_ notes-[a-f0-9]+\.jsonl$/);
     expect(first.name.length).toBeLessThan(255);
+  });
+});
+
+describe("peerThreadSnapshotAttachment", () => {
+  const snapshot: PeerThreadSnapshot = {
+    environmentId: EnvironmentId.make("remote"),
+    threadId: ThreadId.make("cached-thread"),
+    title: "Cached thread",
+    projectId: null,
+    projectName: "project",
+    updatedAt: IsoDateTime.make("2026-09-29T00:00:00.000Z"),
+    revision: 2,
+    summaryMarkdown: "# Cached thread\n\n- user: hello",
+    messagesJson: JSON.stringify([
+      { position: 0, item: { type: "user", text: "hello" } },
+      { position: 1, item: { type: "assistant", text: "hi" } },
+    ]),
+    cachedAt: IsoDateTime.make("2026-09-29T00:00:05.000Z"),
+    stale: false,
+  };
+
+  it("rebuilds the transcript rows from the cached messages", async () => {
+    const file = peerThreadSnapshotAttachment(snapshot);
+    const [header, ...rows] = (await file.text())
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+
+    expect(file.type).toBe("application/x-ndjson");
+    expect(file.name.endsWith(".jsonl")).toBe(true);
+    expect(header).toMatchObject({ environmentId: "remote", threadId: "cached-thread" });
+    expect(rows).toEqual(JSON.parse(snapshot.messagesJson));
+  });
+
+  it("falls back to the summary when no rows were cached", async () => {
+    const file = peerThreadSnapshotAttachment({ ...snapshot, messagesJson: "[]", stale: true });
+    const text = await file.text();
+
+    expect(file.type).toBe("text/markdown");
+    expect(file.name.endsWith(".md")).toBe(true);
+    expect(text).toContain("# Cached thread");
+    expect(text).toContain("may be out of date");
+    expect(text).toContain("- user: hello");
   });
 });

@@ -733,7 +733,14 @@ describe("sidebar tabs", () => {
           id: ThreadId.make("snoozed-0"),
           title: "Snoozed thread 0",
           snoozedAt: "2026-01-01T00:00:00.000Z",
-          snoozedUntil: "2099-01-01T00:00:00.000Z",
+          snoozedEventListeners: [
+            {
+              listenerId: "evtlis:snooze:snoozed-0" as never,
+              label: "Snooze",
+              sourceKind: "timer",
+              nextFireAt: "2099-01-01T00:00:00.000Z",
+            },
+          ],
         }),
       ],
       "snoozed-0",

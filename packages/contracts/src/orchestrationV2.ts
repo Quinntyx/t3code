@@ -20,6 +20,8 @@ import {
   ContextHandoffId,
   ContextTransferId,
   EventId,
+  EventListenerId,
+  EventSourceId,
   GuestMessageId,
   GuestShareId,
   IsoDateTime,
@@ -42,6 +44,7 @@ import {
   RunId,
   RuntimeRequestId,
   ScheduledTaskId,
+  StreamEventId,
   ThreadId,
   TrimmedNonEmptyString,
   TurnItemId,
@@ -544,6 +547,15 @@ const OrchestrationV2LastTitleRegeneration = Schema.Struct({
   completedAt: Schema.DateTimeUtc,
 });
 
+export const OrchestrationV2AwaitedEventListener = Schema.Struct({
+  listenerId: EventListenerId,
+  label: TrimmedNonEmptyString,
+  sourceKind: Schema.optional(Schema.String),
+  nextFireAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  pairedEventId: Schema.optional(Schema.NullOr(StreamEventId)),
+});
+export type OrchestrationV2AwaitedEventListener = typeof OrchestrationV2AwaitedEventListener.Type;
+
 export const OrchestrationV2AppThread = Schema.Struct({
   ...OrchestrationV2CreationFields,
   id: ThreadId,
@@ -562,6 +574,10 @@ export const OrchestrationV2AppThread = Schema.Struct({
   branchPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   /** Issues linked to this thread; optional so pre-linking servers still decode. */
   issues: Schema.optional(Schema.Array(ThreadIssueLink)),
+  awaitedEventListenerIds: Schema.optional(Schema.Array(EventListenerId)),
+  awaitedEventListeners: Schema.optional(Schema.Array(OrchestrationV2AwaitedEventListener)),
+  snoozedEventListeners: Schema.optional(Schema.Array(OrchestrationV2AwaitedEventListener)),
+  /** Deprecated historical field kept optional so pre-event-bus SQLite logs still decode. */
   awaitedScheduledTaskIds: Schema.optional(Schema.Array(ScheduledTaskId)),
   threadWatches: Schema.optional(Schema.Array(OrchestrationV2ThreadWatch)),
   activeProviderThreadId: Schema.NullOr(ProviderThreadId),
@@ -591,7 +607,6 @@ export const OrchestrationV2AppThread = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
-  snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   lastSnoozeWakeAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
@@ -703,6 +718,7 @@ export function withMessageSenderNote(
   message: {
     readonly createdBy: OrchestrationV2Actor;
     readonly creationSource: OrchestrationV2CreationSource;
+    readonly triggerEventId?: StreamEventId | undefined;
     readonly scheduledTaskId?: ScheduledTaskId | undefined;
     readonly senderThreadId?: ThreadId | undefined;
     readonly linkedSender?: OrchestrationV2LinkedSender | undefined;
@@ -715,11 +731,13 @@ export function withMessageSenderNote(
       ? `[T3 Code: the agent in T3 thread ${JSON.stringify(message.linkedSender.threadId)} on linked environment ${JSON.stringify(message.linkedSender.environmentId)} sent this message, not the user.]`
       : agent && message.senderThreadId !== undefined
         ? `[T3 Code: the agent in T3 thread ${JSON.stringify(message.senderThreadId)} sent this message, not the user.]`
-        : message.scheduledTaskId !== undefined
-          ? `[T3 Code: scheduled task ${JSON.stringify(message.scheduledTaskId)} sent this prompt, not the user typing in this chat.]`
-          : agent && message.creationSource === "mcp"
-            ? "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]"
-            : undefined;
+        : message.triggerEventId !== undefined
+          ? `[T3 Code: event ${JSON.stringify(message.triggerEventId)} triggered this prompt, not the user typing in this chat.]`
+          : message.scheduledTaskId !== undefined
+            ? `[T3 Code: scheduled task ${JSON.stringify(message.scheduledTaskId)} sent this prompt, not the user typing in this chat.]`
+            : agent && message.creationSource === "mcp"
+              ? "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]"
+              : undefined;
   if (note === undefined || LEADING_COMMAND.test(text)) return text;
   return text === "" ? note : `${note}\n\n${text}`;
 }
@@ -1627,6 +1645,7 @@ export type OrchestrationV2IdleCompaction = typeof OrchestrationV2IdleCompaction
 export const OrchestrationV2ConversationMessage = Schema.Struct({
   notification: Schema.optional(OrchestrationV2Notification),
   ...OrchestrationV2CreationFields,
+  triggerEventId: Schema.optional(StreamEventId),
   scheduledTaskId: Schema.optional(ScheduledTaskId),
   /** A message that named no model; it runs on the thread's selection at start. */
   followsThreadSelection: Schema.optional(Schema.Literal(true)),
@@ -2064,6 +2083,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ...OrchestrationV2CreationFields,
     type: Schema.Literal("user_message"),
     messageId: MessageId,
+    triggerEventId: Schema.optional(StreamEventId),
     scheduledTaskId: Schema.optional(ScheduledTaskId),
     senderThreadId: Schema.optional(ThreadId),
     linkedSender: Schema.optional(OrchestrationV2LinkedSender),
@@ -2355,6 +2375,7 @@ export const OrchestrationV2DomainEvent = Schema.Union([
       "thread.unsettled",
       "thread.snoozed",
       "thread.unsnoozed",
+      "thread.stopped",
       "thread.pinned",
       "thread.auto-settle-set",
       "thread.unpinned",
@@ -2627,8 +2648,10 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   settledOverride: Schema.NullOr(Schema.Literals(["settled", "active"])),
   settledAt: Schema.NullOr(Schema.DateTimeUtc),
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
-  snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
+  lastSnoozeWakeAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
+  snoozedEventListeners: Schema.optional(Schema.Array(OrchestrationV2AwaitedEventListener)),
+  /** Deprecated historical field kept decode-only so older statev2 snapshots still decode. */
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
   stallRecovery: Schema.optional(Schema.NullOr(OrchestrationV2StallRecovery)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -2802,7 +2825,6 @@ export const OrchestrationV2AppThreadJson = OrchestrationV2AppThread.mapFields((
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
-  snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   lastSnoozeWakeAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
@@ -2977,6 +2999,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     ...OrchestrationV2CreationFields,
     type: Schema.Literal("user_message"),
     messageId: MessageId,
+    triggerEventId: Schema.optional(StreamEventId),
     scheduledTaskId: Schema.optional(ScheduledTaskId),
     senderThreadId: Schema.optional(ThreadId),
     linkedSender: Schema.optional(OrchestrationV2LinkedSender),
@@ -3269,8 +3292,8 @@ export const OrchestrationV2ThreadShellJson = OrchestrationV2ThreadShell.mapFiel
   archivedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   settledAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
-  snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
+  lastSnoozeWakeAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   lastVisitedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
@@ -3324,6 +3347,7 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
       "thread.unsettled",
       "thread.snoozed",
       "thread.unsnoozed",
+      "thread.stopped",
       "thread.pinned",
       "thread.auto-settle-set",
       "thread.unpinned",
@@ -3520,6 +3544,7 @@ export const OrchestrationV2Command = Schema.Union([
         attachments: Schema.Array(ChatAttachment),
         context: Schema.optional(OrchestrationMessageContext),
         titleSeed: Schema.optional(TrimmedNonEmptyString),
+        triggerEventId: Schema.optional(StreamEventId),
         scheduledTaskId: Schema.optional(ScheduledTaskId),
         senderThreadId: Schema.optional(ThreadId),
         outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
@@ -3588,7 +3613,9 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.unsnooze"),
     commandId: CommandId,
     threadId: ThreadId,
-    reason: Schema.Literal("user"),
+    reason: Schema.Literals(["user", "timer"]),
+    expectedSnoozedAt: Schema.optional(IsoDateTime),
+    expectedEventId: Schema.optional(StreamEventId),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.auto-settle.set"),
@@ -3647,10 +3674,12 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     title: Schema.optional(TrimmedNonEmptyString),
     regenerateTitle: Schema.optional(Schema.Boolean),
-    scheduledTaskWait: Schema.optional(
+    eventListenerWait: Schema.optional(
       Schema.Struct({
-        taskIds: Schema.Array(ScheduledTaskId),
-        awaited: Schema.Boolean,
+        listenerIds: Schema.Array(EventListenerId),
+        awaited: Schema.optional(Schema.Boolean),
+        awaitMode: Schema.optional(Schema.Literals(["none", "working", "snoozed"])),
+        entries: Schema.optional(Schema.Array(OrchestrationV2AwaitedEventListener)),
       }),
     ),
     branch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
@@ -3783,6 +3812,7 @@ export const OrchestrationV2Command = Schema.Union([
     /** Sends this pending guest message; the server uses the guest's text, not `text`. */
     guestMessageId: Schema.optional(GuestMessageId),
     ...OrchestrationV2CreationFields,
+    triggerEventId: Schema.optional(StreamEventId),
     scheduledTaskId: Schema.optional(ScheduledTaskId),
     senderThreadId: Schema.optional(ThreadId),
     linkedSender: Schema.optional(OrchestrationV2LinkedSender),
@@ -3807,7 +3837,6 @@ export const OrchestrationV2Command = Schema.Union([
     manualContinuationOfRunId: Schema.optional(RunId),
     steerFollowUpOfRunId: Schema.optional(RunId),
     steerFollowUpAfterRunOrdinal: Schema.optional(NonNegativeInt),
-    usageLimitRecoveryRequestId: Schema.optional(CommandId),
     /** The provider reported the limit available again, so the recorded reset time no longer holds. */
     usageLimitResetObserved: Schema.optional(Schema.Boolean),
     deliveryIntent: Schema.optional(Schema.Literals(["auto", "steer", "restart"])),
@@ -4128,23 +4157,24 @@ const OrchestrationV2InternalCommand = Schema.Union([
         sections: Schema.optional(Schema.Array(PullRequestWakeSection)),
       }),
     ),
-  }),
-  /**
-   * Starts (`watching`) or ends a thread watch. An end applies only to the watch that started at
-   * `watch.startedAt`, so a newer watch on the same thread survives a late end.
-   */
-  Schema.Struct({
-    type: Schema.Literal("thread.thread-watch.sync"),
-    commandId: CommandId,
-    threadId: ThreadId,
-    watch: OrchestrationV2ThreadWatch,
-    watching: Schema.Boolean,
-    wake: Schema.optional(
-      Schema.Struct({
-        messageId: MessageId,
-        text: Schema.String,
-        notification: OrchestrationV2Notification,
-      }),
+    /** Transactional Event Bus publication batches enqueued atomically with the watch watermark. */
+    eventBusPublish: Schema.optional(
+      Schema.Array(
+        Schema.Struct({
+          batchKey: Schema.String,
+          sourceId: EventSourceId,
+          eventTypes: Schema.Array(Schema.String),
+          host: Schema.String,
+          repository: Schema.String,
+          number: Schema.Int,
+          url: Schema.String,
+          wakeText: Schema.String,
+          wakeSummary: Schema.String,
+          watchEnded: Schema.Boolean,
+          watchStartedAt: Schema.optional(IsoDateTime),
+          outcome: Schema.optional(Schema.String),
+        }),
+      ),
     ),
   }),
   /**

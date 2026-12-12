@@ -21,7 +21,6 @@ import {
   type ServerProvider,
   type ServerProviderModel,
   type OrchestrationV2ExecutionNode,
-  type OrchestrationV2LimitRecovery,
   isUpstreamOverloadFailure,
   type OrchestrationV2ThreadProjection,
   orchestrationV2RunWorkStartedAt,
@@ -32,7 +31,6 @@ import {
 import {
   backgroundWorkHoldsCompletion,
   derivePendingBackgroundWork,
-  findPullRequestForWatchTask,
   waitingOnAgents,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
@@ -446,8 +444,8 @@ export function deriveThreadStructureRuntime(
     activeProviderThreadId: projection.thread.activeProviderThreadId,
     runs: projection.runs,
     pullRequests: projection.thread.pullRequests,
-    awaitedScheduledTaskIds: projection.thread.awaitedScheduledTaskIds,
-    threadWatches: projection.thread.threadWatches,
+    awaitedEventListenerIds: projection.thread.awaitedEventListenerIds,
+    awaitedEventListeners: projection.thread.awaitedEventListeners,
   });
   const backgroundWorkHoldsRun = backgroundWorkHoldsCompletion(pendingBackgroundTasks);
   const agentsHoldRun = waitingOnAgents({ pendingBackgroundTasks });
@@ -647,25 +645,6 @@ export function withoutStallNoticeRows<
   return rows.some(({ item }) => notice.itemIds.has(item.id))
     ? rows.filter(({ item }) => !notice.itemIds.has(item.id))
     : rows;
-}
-
-/** Whether a usage-limit recovery holds the thread's snooze, so its notice offers Wake now. */
-export function limitRecoveryOwnsSnooze(input: {
-  readonly runId: RunId | null | undefined;
-  readonly resetAt: string | null | undefined;
-  readonly recovery: OrchestrationV2LimitRecovery | null | undefined;
-  readonly snoozedUntil: string | null | undefined;
-}): boolean {
-  const { runId, resetAt, recovery, snoozedUntil } = input;
-  return (
-    recovery?.snooze === true &&
-    runId != null &&
-    recovery.runId === runId &&
-    resetAt != null &&
-    recovery.resetAt === resetAt &&
-    snoozedUntil != null &&
-    Date.parse(snoozedUntil) === Date.parse(resetAt)
-  );
 }
 
 export function threadRuntimeHasInterruptibleRun(
@@ -896,7 +875,6 @@ export interface BackgroundWorkDetail {
   readonly updatedAtMs: number;
   readonly activity: string | null;
   readonly childThreadId: ThreadId | undefined;
-  readonly pullRequest: ThreadPullRequestLink | undefined;
 }
 
 export function deriveBackgroundWorkDetails(input: {
@@ -938,7 +916,6 @@ export function deriveBackgroundWorkDetails(input: {
           : 0,
       activity: subagent?.progress?.replace(/\s+/gu, " ").trim() || null,
       childThreadId: item.childThreadId ?? subagent?.childThreadId ?? undefined,
-      pullRequest: findPullRequestForWatchTask(item.taskId, input.pullRequests),
     };
   });
   return { presentation, details };

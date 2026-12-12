@@ -16,10 +16,42 @@ import { connectPairing, reachesEnvironment } from "../connection/onboarding";
 import { openLinkedThreadRead } from "../lib/sideChatPane";
 import type { LinkedThreadSurface } from "../linkedThreadSurface";
 import { buildThreadRouteParams } from "../threadRoutes";
-import { useEnvironment } from "./environments";
+import { useEnvironment, useEnvironments } from "./environments";
 import { peerLinkEnvironment, useLinkedEnvironments } from "./peerLinks";
 import { useEnvironmentQuery } from "./query";
 import { useAtomCommand } from "./use-atom-command";
+
+function openResolvedThread(input: {
+  readonly panelRef: ScopedThreadRef | null;
+  readonly viaEnvironmentId: EnvironmentId | null;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly label: string;
+  readonly title: string | null;
+  readonly resolved: LinkedThreadOpen;
+  readonly intent: SideThreadOpenIntent;
+  readonly navigate: ReturnType<typeof useNavigate>;
+}): void {
+  if (input.resolved === "linked" && input.viaEnvironmentId !== null) {
+    openLinkedThreadRead({
+      panelRef: input.panelRef,
+      target: {
+        viaEnvironmentId: input.viaEnvironmentId,
+        environmentId: input.environmentId,
+        threadId: input.threadId,
+        label: input.label,
+        title: input.title,
+      },
+      intent: input.intent,
+      navigate: input.navigate,
+    });
+    return;
+  }
+  void input.navigate({
+    to: "/$environmentId/$threadId",
+    params: buildThreadRouteParams(scopeThreadRef(input.environmentId, input.threadId)),
+  });
+}
 
 /**
  * How a click opens a thread `panelRef` says is on a linked environment: in place when this client
@@ -55,27 +87,59 @@ export function useLinkedThreadOpener(
   const mode = resolved === "direct" ? "direct" : "linked";
   return {
     mode,
-    open: (intent) => {
-      if (mode === "linked") {
-        openLinkedThreadRead({
-          panelRef,
-          target: {
+    open: (intent) =>
+      openResolvedThread({
+        panelRef,
+        viaEnvironmentId,
+        environmentId: thread.environmentId,
+        threadId: thread.threadId,
+        label: own?.label ?? thread.label,
+        title,
+        resolved: mode,
+        intent,
+        navigate,
+      }),
+  };
+}
+
+/**
+ * Opens a thread referenced from a non-thread screen (such as `/bots` or `/settings`) on
+ * `targetEnvironmentId`: directly when this client is connected to `targetEnvironmentId`,
+ * otherwise read-only through `viaEnvironmentId` when that host has a peer link to it.
+ */
+export function useOpenEnvironmentThread(viaEnvironmentId: EnvironmentId | null) {
+  const navigate = useNavigate();
+  const { presentationById } = useEnvironments();
+  const links = useLinkedEnvironments(viaEnvironmentId);
+  return (input: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly title?: string | null | undefined;
+    readonly label?: string | null | undefined;
+  }) => {
+    const own = presentationById.get(input.environmentId) ?? null;
+    const connected = own?.connection.phase === "connected";
+    const linkLabel = links.get(input.environmentId);
+    const resolved =
+      viaEnvironmentId !== null && viaEnvironmentId !== input.environmentId && !connected
+        ? resolveLinkedThreadOpen({
+            environmentId: input.environmentId,
             viaEnvironmentId,
-            environmentId: thread.environmentId,
-            threadId: thread.threadId,
-            label: own?.label ?? thread.label,
-            title,
-          },
-          intent,
-          navigate,
-        });
-        return;
-      }
-      void navigate({
-        to: "/$environmentId/$threadId",
-        params: buildThreadRouteParams(scopeThreadRef(thread.environmentId, thread.threadId)),
-      });
-    },
+            own: own === null ? undefined : { connected },
+            linked: linkLabel !== undefined,
+          })
+        : "direct";
+    openResolvedThread({
+      panelRef: null,
+      viaEnvironmentId,
+      environmentId: input.environmentId,
+      threadId: input.threadId,
+      label: own?.entry.target.label ?? linkLabel ?? input.label ?? input.environmentId,
+      title: input.title ?? null,
+      resolved,
+      intent: "main",
+      navigate,
+    });
   };
 }
 

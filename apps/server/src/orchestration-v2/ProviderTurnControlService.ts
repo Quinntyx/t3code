@@ -13,14 +13,19 @@ import {
 import type * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ServerConfig from "../config.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as EventSink from "./EventSink.ts";
+import { assembleProviderMessageText } from "./ProceduralPromptOverflow.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { makeLoadRecentHumanMessages } from "./ProviderTurnStartService.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -126,6 +131,10 @@ export const layer: Layer.Layer<
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
+    const serverConfigOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const serverSettingsOption = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+    const fileSystemOption = yield* Effect.serviceOption(FileSystem.FileSystem);
+    const pathOption = yield* Effect.serviceOption(Path.Path);
 
     const load = Effect.fn("ProviderTurnControlService.load")(function* (input: {
       readonly threadId: ThreadId;
@@ -459,6 +468,30 @@ export const layer: Layer.Layer<
             messageId: message.id,
             runId: run.id,
           });
+          const steerText =
+            Option.isSome(serverConfigOption) &&
+            Option.isSome(fileSystemOption) &&
+            Option.isSome(pathOption)
+              ? yield* assembleProviderMessageText({
+                  threadId: input.threadId,
+                  message,
+                  maxChars:
+                    message.creationSource === "server" && Option.isSome(serverSettingsOption)
+                      ? (yield* serverSettingsOption.value.getSettings.pipe(
+                          Effect.orElseSucceed(() => null),
+                        ))?.proceduralPromptMaxChars
+                      : undefined,
+                  attachmentsDir: serverConfigOption.value.attachmentsDir,
+                  fileSystem: fileSystemOption.value,
+                  path: pathOption.value,
+                })
+              : withMessageSenderNote(
+                  message,
+                  projectComposerContextForProvider({
+                    text: message.text,
+                    records: message.context?.records ?? [],
+                  }),
+                );
           yield* loaded.session.value
             .steerTurn({
               threadId: input.threadId,
@@ -472,16 +505,13 @@ export const layer: Layer.Layer<
               loadRecentHumanMessages,
               message: {
                 messageId: message.id,
-                text: withMessageSenderNote(
-                  message,
-                  projectComposerContextForProvider({
-                    text: message.text,
-                    records: message.context?.records ?? [],
-                  }),
-                ),
+                text: steerText,
                 attachments: message.attachments,
                 createdBy: message.createdBy,
                 creationSource: message.creationSource,
+                ...(message.triggerEventId === undefined
+                  ? {}
+                  : { triggerEventId: message.triggerEventId }),
                 ...(message.scheduledTaskId === undefined
                   ? {}
                   : { scheduledTaskId: message.scheduledTaskId }),

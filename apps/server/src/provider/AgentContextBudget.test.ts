@@ -46,7 +46,6 @@ import { IssueService } from "../issue/IssueService.ts";
 import { PullRequestReviewGuideService } from "../pullRequest/PullRequestReviewGuideService.ts";
 import { PullRequestService } from "../pullRequest/PullRequestService.ts";
 import { PullRequestStackService } from "../pullRequest/PullRequestStackService.ts";
-import { ScheduledTaskService } from "../scheduledTasks/ScheduledTaskService.ts";
 import { BotService } from "../bots/BotService.ts";
 import { EventBusService } from "../bots/EventBusService.ts";
 import { SecretRequests } from "../secrets/SecretRequests.ts";
@@ -93,7 +92,6 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(PullRequestStackService)({}),
   Layer.mock(GitManager)({}),
   Layer.mock(RemoteDelegation)({}),
-  Layer.mock(ScheduledTaskService)({}),
   Layer.mock(BotService)({}),
   Layer.mock(EventBusService)({}),
   Layer.mock(SecretRequests)({}),

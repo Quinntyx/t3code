@@ -8,13 +8,7 @@ import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { T, useGT, Var } from "gt-react";
-import {
-  ActivityIcon,
-  CircleDashedIcon,
-  ExternalLinkIcon,
-  ListTodoIcon,
-  TerminalIcon,
-} from "lucide-react";
+import { ActivityIcon, CircleDashedIcon, ListTodoIcon, TerminalIcon } from "lucide-react";
 import { useState } from "react";
 
 import { m } from "~/i18n/messages";
@@ -30,7 +24,6 @@ import {
   DialogTrigger,
 } from "../ui/dialog";
 import { CommandOutputPanel, useCommandOutputStreaming } from "./CommandOutputPanel";
-import { resolveExternalWebLinkHref } from "./externalLinkContextMenu";
 import { MessageCopyButton } from "./MessageCopyButton";
 import { ShellCommandBlock } from "./ShellCommandBlock";
 import { V2ItemInspector } from "./V2ItemInspector";
@@ -59,7 +52,7 @@ function BackgroundWorkSection(
 ) {
   const gt = useGT();
   const { detail } = props;
-  const { item, turnItem, command, startedAtMs, childThreadId, pullRequest } = detail;
+  const { item, turnItem, command, startedAtMs, childThreadId } = detail;
   const wireCommand = turnItem?.type === "command_execution" ? turnItem : undefined;
   const fetchesOutput = wireCommand?.outputOmitted === true;
   const fetchedOutput = useTurnItemDetail(
@@ -92,7 +85,6 @@ function BackgroundWorkSection(
     { kind: item.kind, awaited: detail.awaited ? true : undefined },
   ]);
   const description = turnItem?.title?.trim();
-  const prHref = pullRequest ? resolveExternalWebLinkHref(pullRequest.url) : null;
   return (
     <section className="space-y-2 border-b border-border/50 pb-4 text-sm last:border-0 last:pb-0">
       <div className="flex items-start gap-2">
@@ -201,34 +193,6 @@ function BackgroundWorkSection(
           <T>Open thread</T>
         </Button>
       )}
-      {pullRequest ? (
-        <div className="space-y-1">
-          {prHref ? (
-            <a
-              href={prHref}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 font-medium hover:underline"
-            >
-              #{pullRequest.number} {pullRequest.snapshot?.title ?? gt("Pull request")}
-              <ExternalLinkIcon aria-hidden className="size-3" />
-            </a>
-          ) : (
-            <p>
-              #{pullRequest.number} {pullRequest.snapshot?.title ?? gt("Pull request")}
-            </p>
-          )}
-          <p className="text-xs text-muted-foreground">
-            <T>Watching</T>
-            {pullRequest.snapshot
-              ? ` · ${pullRequest.snapshot.isDraft ? `${gt("Draft")} · ` : ""}${pullRequest.snapshot.state}`
-              : ""}
-            {pullRequest.snapshot?.checksState
-              ? ` · ${gt("checks")} ${pullRequest.snapshot.checksState}`
-              : ""}
-          </p>
-        </div>
-      ) : null}
       {turnItem?.type === "dynamic_tool" ? (
         <V2ItemInspector
           environmentId={props.environmentId}
@@ -243,7 +207,6 @@ function BackgroundWorkSection(
       ) : null}
       {turnItem === undefined &&
       command === null &&
-      pullRequest === undefined &&
       detail.activity === null &&
       childThreadId === undefined ? (
         <p className="text-muted-foreground">

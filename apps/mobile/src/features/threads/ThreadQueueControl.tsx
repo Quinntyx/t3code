@@ -10,6 +10,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { resolveTriggerEventTitle } from "@t3tools/client-runtime/event-bus";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import type { ChatAttachment, EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
@@ -78,16 +79,18 @@ function QueuedRunSender(props: {
   readonly message: QueuedRunMessage;
 }) {
   const gt = useGT();
-  const { attribution, scheduledTaskId } = resolveUserMessagePresentation(props.message);
+  const { attribution, scheduledTaskId, triggerEventId } = resolveUserMessagePresentation(
+    props.message,
+  );
   const senderThreadId = attribution === "agent" ? props.message.senderThreadId : undefined;
   // A linked environment's agent sent it from a thread there.
   const linkedSender = attribution === "agent" ? props.message.linkedSender : undefined;
   const senderShell = useQuietThreadShell(
     linkedSender ?? (senderThreadId ? scopeThreadRef(props.environmentId, senderThreadId) : null),
   );
-  const tasks = useEnvironmentQuery(
-    scheduledTaskId
-      ? serverEnvironment.scheduledTasksLive({ environmentId: props.environmentId, input: {} })
+  const events = useEnvironmentQuery(
+    triggerEventId
+      ? serverEnvironment.eventsLive({ environmentId: props.environmentId, input: {} })
       : null,
   );
   const sender =
@@ -95,8 +98,8 @@ function QueuedRunSender(props: {
       ? {
           icon: "calendar.badge.clock" as const,
           label:
-            tasks.data?.tasks.find((task) => task.id === scheduledTaskId)?.title ??
-            gt("Automation"),
+            resolveTriggerEventTitle(events.data, triggerEventId) ??
+            (scheduledTaskId ? gt("Automation") : gt("Event")),
         }
       : attribution === "agent"
         ? {

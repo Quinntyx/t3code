@@ -25,11 +25,14 @@ import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
+import * as PubSub from "effect/PubSub";
 import * as Redacted from "effect/Redacted";
+import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
@@ -73,6 +76,11 @@ export const certificateErrorCode = (error: unknown) => {
   }
   return undefined;
 };
+
+export interface PeerLinkLifecycleEvent {
+  readonly kind: "reached" | "unlinked";
+  readonly environmentId: EnvironmentId;
+}
 
 /** A usable link: where to reach the peer and the token to send there. */
 export interface ResolvedPeerLink {
@@ -134,6 +142,8 @@ export class PeerLinks extends Context.Service<
       environmentId: EnvironmentId,
       expiresAt: DateTime.Utc,
     ) => Effect.Effect<void>;
+    /** Emits when a linked peer becomes reachable again or is unlinked. */
+    readonly events: Stream.Stream<PeerLinkLifecycleEvent>;
   }
 >()("t3/peer/PeerLinks") {}
 
@@ -255,6 +265,31 @@ const make = Effect.gen(function* () {
     Effect.map((settings) => settings.linkedEnvironmentsEnabled),
     Effect.orElseSucceed(() => false),
   );
+  const lifecyclePubSub = yield* PubSub.sliding<PeerLinkLifecycleEvent>(256);
+  // Tracks peers currently known to be unreachable/errored so `reached` fires ONLY on
+  // offline -> online transitions (never on every healthy resolve/outcome).
+  const initialDegraded = yield* sql<{ readonly environment_id: string }>`
+    SELECT environment_id FROM peer_environment_links WHERE last_error IS NOT NULL
+  `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly environment_id: string }>));
+  const degradedPeers = yield* Ref.make<ReadonlySet<EnvironmentId>>(
+    new Set(initialDegraded.map((row) => EnvironmentId.make(row.environment_id))),
+  );
+  const publishLifecycle = (event: PeerLinkLifecycleEvent) =>
+    PubSub.publish(lifecyclePubSub, event).pipe(Effect.asVoid, Effect.ignore);
+  const markPeerDegraded = (environmentId: EnvironmentId) =>
+    Ref.update(degradedPeers, (set) => {
+      if (set.has(environmentId)) return set;
+      const next = new Set(set);
+      next.add(environmentId);
+      return next;
+    });
+  const clearPeerDegraded = (environmentId: EnvironmentId) =>
+    Ref.modify(degradedPeers, (set) => {
+      if (!set.has(environmentId)) return [false, set] as const;
+      const next = new Set(set);
+      next.delete(environmentId);
+      return [true, next] as const;
+    });
 
   /** A fresh name for one link's token; the row records it. */
   const newSecretName = random.randomBytes(16).pipe(
@@ -610,9 +645,18 @@ const make = Effect.gen(function* () {
   });
 
   const link: PeerLinks["Service"]["link"] = (input) =>
-    linkWith(input, false).pipe(Effect.map((result) => result.link));
+    linkWith(input, false).pipe(
+      Effect.tap((result) =>
+        publishLifecycle({ kind: "reached", environmentId: result.link.environmentId }),
+      ),
+      Effect.map((result) => result.link),
+    );
   const linkUnlessLinked: PeerLinks["Service"]["linkUnlessLinked"] = (input) =>
-    linkWith(input, true);
+    linkWith(input, true).pipe(
+      Effect.tap((result) =>
+        publishLifecycle({ kind: "reached", environmentId: result.link.environmentId }),
+      ),
+    );
 
   /** A peer's label follows its machine name, so the link takes the one its own address answers with. */
   const withLabel = (link: PeerLink, label: string) =>
@@ -723,6 +767,10 @@ const make = Effect.gen(function* () {
           );
         }
       }
+      if (deleted.length > 0) {
+        yield* clearPeerDegraded(environmentId);
+        yield* publishLifecycle({ kind: "unlinked", environmentId });
+      }
       return { removed: deleted.length > 0, endedThere };
     },
   );
@@ -766,6 +814,7 @@ const make = Effect.gen(function* () {
               ),
             ).pipe(Effect.option);
       if (Option.isNone(answered)) {
+        yield* markPeerDegraded(environmentId);
         return yield* new PeerLinkError({
           reason: "unreachable",
           message: `${link.label} did not answer at ${link.urls.join(", ")}.`,
@@ -780,6 +829,16 @@ const make = Effect.gen(function* () {
           message: `${link.label} runs a T3 Code version that cannot keep a linked agent's limits. Update it, then link again.`,
         });
       }
+      const wasDegraded = yield* clearPeerDegraded(environmentId);
+      if (wasDegraded || row.value.last_error !== null) {
+        const now = yield* DateTime.now;
+        yield* sql`
+          UPDATE peer_environment_links
+          SET last_reached_at = ${DateTime.formatIso(now)}, last_error = NULL
+          WHERE environment_id = ${environmentId} AND last_error IS NOT NULL
+        `.pipe(Effect.ignore);
+        yield* publishLifecycle({ kind: "reached", environmentId });
+      }
       return {
         link: yield* withLabel(link, peer.label),
         url,
@@ -791,18 +850,27 @@ const make = Effect.gen(function* () {
 
   const recordOutcome: PeerLinks["Service"]["recordOutcome"] = (environmentId, outcome) =>
     DateTime.now.pipe(
-      Effect.flatMap((now) =>
-        outcome.error === null
-          ? sql`
-              UPDATE peer_environment_links
-              SET last_reached_at = ${DateTime.formatIso(now)}, last_error = NULL
-              WHERE environment_id = ${environmentId}
-            `
-          : sql`
+      Effect.flatMap((now) => {
+        if (outcome.error !== null) {
+          return markPeerDegraded(environmentId).pipe(
+            Effect.andThen(sql`
               UPDATE peer_environment_links SET last_error = ${outcome.error}
               WHERE environment_id = ${environmentId}
-            `,
-      ),
+            `),
+          );
+        }
+        return Effect.gen(function* () {
+          const wasDegraded = yield* clearPeerDegraded(environmentId);
+          yield* sql`
+            UPDATE peer_environment_links
+            SET last_reached_at = ${DateTime.formatIso(now)}, last_error = NULL
+            WHERE environment_id = ${environmentId}
+          `;
+          if (wasDegraded) {
+            yield* publishLifecycle({ kind: "reached", environmentId });
+          }
+        });
+      }),
       Effect.asVoid,
       Effect.ignoreCause({ log: true }),
     );
@@ -824,6 +892,7 @@ const make = Effect.gen(function* () {
     resolve,
     recordOutcome,
     recordExpiry,
+    events: Stream.fromPubSub(lifecyclePubSub),
   });
 });
 

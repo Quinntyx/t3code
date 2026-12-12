@@ -18,8 +18,15 @@ import { useState } from "react";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
 import { providerInstanceEntriesFor } from "../../providerInstances";
+import { useEnvironmentBots } from "../../state/bots";
+import {
+  useConnectedEnvironmentIds,
+  useEnvironmentMachines,
+  useEnvironments,
+} from "../../state/environments";
 import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -30,12 +37,16 @@ import { BotAvatarPickerModal } from "./BotAvatarPickerModal";
 import { BotColorPicker } from "./BotColorPicker";
 import { reorderFallbackModels, unwrapBotCommandResult } from "./bots.logic";
 
+const UNSET_VALUE = "__none__";
+
 export interface BotFormProps {
   readonly environmentId: EnvironmentId;
   readonly bot: Bot | null;
   readonly categories: ReadonlyArray<BotCategory>;
   readonly defaultCategoryId?: BotCategoryId | null;
-  readonly onSaved?: (bot: Bot) => void;
+  /** Creating a bot lets the user pick which connected machine hosts it. */
+  readonly allowEnvironmentSelection?: boolean | undefined;
+  readonly onSaved?: (bot: Bot, environmentId?: EnvironmentId) => void;
   readonly onDeleted?: (botId: Bot["id"]) => void;
   readonly onCancel?: () => void;
 }
@@ -45,21 +56,52 @@ export function BotForm({
   bot,
   categories,
   defaultCategoryId,
+  allowEnvironmentSelection = true,
   onSaved,
   onDeleted,
   onCancel,
 }: BotFormProps) {
   const gt = useGT();
   const m = useMessages();
+
+  const [targetEnvironmentId, setTargetEnvironmentId] = useState<EnvironmentId>(environmentId);
+  const hostsAnotherEnvironment = targetEnvironmentId !== environmentId;
+  const otherEnvironment = useEnvironmentBots(hostsAnotherEnvironment ? targetEnvironmentId : null);
+  const availableCategories = hostsAnotherEnvironment ? otherEnvironment.categories : categories;
+
+  const { environments } = useEnvironments();
+  const connectedIds = useConnectedEnvironmentIds();
+  const machineById = useEnvironmentMachines();
+  const connectedEnvironments = environments
+    .filter((environment) => connectedIds.includes(environment.environmentId))
+    .slice()
+    .sort((a, b) =>
+      a.environmentId === environmentId ? -1 : b.environmentId === environmentId ? 1 : 0,
+    );
+  const showEnvironmentPicker =
+    bot === null && allowEnvironmentSelection && connectedEnvironments.length > 1;
+  const targetEnvironment = environments.find(
+    (environment) => environment.environmentId === targetEnvironmentId,
+  );
+
   const providers =
-    useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? EMPTY_SERVER_PROVIDERS;
-  const canSaveBot = useAtomValue(serverEnvironment.upsertBot.permissionAtom(environmentId));
-  const canDeleteBot = useAtomValue(serverEnvironment.deleteBot.permissionAtom(environmentId));
-  const settings = useEnvironmentSettings(environmentId);
+    useAtomValue(serverEnvironment.providersValueAtom(targetEnvironmentId)) ??
+    EMPTY_SERVER_PROVIDERS;
+  const canSaveBot = useAtomValue(serverEnvironment.upsertBot.permissionAtom(targetEnvironmentId));
+  const canDeleteBot = useAtomValue(
+    serverEnvironment.deleteBot.permissionAtom(targetEnvironmentId),
+  );
+  const settings = useEnvironmentSettings(targetEnvironmentId);
   const instanceEntries = providerInstanceEntriesFor(providers, settings, null);
-  const defaultInstance = instanceEntries.find((entry) => entry.enabled) ?? instanceEntries[0];
+  const defaultInstance =
+    instanceEntries.find((entry) => entry.enabled && entry.models.length > 0) ??
+    instanceEntries.find((entry) => entry.models.length > 0) ??
+    instanceEntries.find((entry) => entry.enabled) ??
+    instanceEntries[0];
   const defaultModelSelection: ModelSelection = bot?.modelSelection ?? {
-    instanceId: (defaultInstance?.instanceId ?? "claudeAgent") as ProviderInstanceId,
+    instanceId: (defaultInstance?.models[0]
+      ? defaultInstance.instanceId
+      : "claudeAgent") as ProviderInstanceId,
     model: defaultInstance?.models[0]?.slug ?? "claude-sonnet-5-5",
   };
 
@@ -70,9 +112,7 @@ export function BotForm({
   const [avatarImage, setAvatarImage] = useState<string | null>(bot?.avatarImage ?? null);
   const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
   const [accentColor, setAccentColor] = useState<BotAccentColor>(bot?.accentColor ?? "sky");
-  const [categoryId, setCategoryId] = useState<string>(
-    bot?.categoryId ?? defaultCategoryId ?? categories[0]?.id ?? "",
-  );
+  const [categoryId, setCategoryId] = useState<string>(bot?.categoryId ?? defaultCategoryId ?? "");
   const [modelSelection, setModelSelection] = useState<ModelSelection>(defaultModelSelection);
   const [fallbackModels, setFallbackModels] = useState<ReadonlyArray<ModelSelection>>(
     bot?.fallbackModelSelections ?? [],
@@ -80,6 +120,14 @@ export function BotForm({
   const [foldingModelSelection, setFoldingModelSelection] = useState<ModelSelection | null>(
     bot?.foldingModelSelection ?? null,
   );
+  // A model selection names a provider instance that only exists on one machine, so switching
+  // machines drops the ones chosen for the old one instead of leaving dead rows behind.
+  const [appliedEnvironmentId, setAppliedEnvironmentId] = useState<EnvironmentId>(environmentId);
+  if (targetEnvironmentId !== appliedEnvironmentId) {
+    setAppliedEnvironmentId(targetEnvironmentId);
+    setFallbackModels([]);
+    setFoldingModelSelection(null);
+  }
   const [personaPrompt, setPersonaPrompt] = useState(bot?.personaPrompt ?? "");
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(bot?.runtimeMode ?? "full-access");
   const [defaultLifetimeMinutes, setDefaultLifetimeMinutes] = useState<string>(
@@ -94,11 +142,37 @@ export function BotForm({
   const upsertBot = useAtomCommand(serverEnvironment.upsertBot);
   const deleteBot = useAtomCommand(serverEnvironment.deleteBot);
 
+  const instanceAvailable = instanceEntries.some(
+    (entry) => entry.instanceId === modelSelection.instanceId,
+  );
+  const effectiveModelSelection = instanceAvailable ? modelSelection : defaultModelSelection;
+  const effectiveFoldingSelection =
+    foldingModelSelection !== null &&
+    instanceEntries.some((entry) => entry.instanceId === foldingModelSelection.instanceId)
+      ? foldingModelSelection
+      : null;
+  const effectiveFallbacks = hostsAnotherEnvironment
+    ? fallbackModels.filter((fallback) =>
+        instanceEntries.some((entry) => entry.instanceId === fallback.instanceId),
+      )
+    : [...fallbackModels];
+
+  // Every edit and the saved payload read the same filtered list, so the form never shows a row
+  // the server would reject as belonging to another machine.
+  const updateFallbackModel = (index: number, next: ModelSelection) =>
+    setFallbackModels(
+      effectiveFallbacks.map((item, position) => (position === index ? next : item)),
+    );
+  const moveFallbackModel = (index: number, delta: number) =>
+    setFallbackModels(reorderFallbackModels(effectiveFallbacks, index, index + delta));
+  const removeFallbackModel = (index: number) =>
+    setFallbackModels(effectiveFallbacks.filter((_, position) => position !== index));
+
   const primaryOptionsByInstance = getCustomModelOptionsByInstance(
     settings,
     providers,
-    modelSelection.instanceId,
-    modelSelection.model,
+    effectiveModelSelection.instanceId,
+    effectiveModelSelection.model,
   );
 
   const handleSubmit = async (event: React.FormEvent) => {
@@ -118,6 +192,12 @@ export function BotForm({
       .replace(/[^a-z0-9_-]+/g, "-")
       .replace(/^-+|-+$/g, "");
 
+    const categoryExists = availableCategories.some((category) => category.id === categoryId);
+    const resolvedCategoryId =
+      categoryId === "" || (hostsAnotherEnvironment && !categoryExists)
+        ? null
+        : (categoryId as BotCategoryId);
+
     const input: BotUpsertInput = {
       ...(bot ? { id: bot.id } : {}),
       name: trimmedName,
@@ -126,10 +206,10 @@ export function BotForm({
       avatarEmoji: avatarEmoji.trim() || null,
       avatarImage,
       accentColor,
-      categoryId: categoryId ? (categoryId as BotCategoryId) : null,
-      modelSelection,
-      fallbackModelSelections: [...fallbackModels],
-      foldingModelSelection,
+      categoryId: resolvedCategoryId,
+      modelSelection: effectiveModelSelection,
+      fallbackModelSelections: effectiveFallbacks,
+      foldingModelSelection: effectiveFoldingSelection,
       personaPrompt: personaPrompt.trim(),
       runtimeMode,
       defaultThreadLifetimeMinutes: Number.isFinite(parsedLifetime ?? Number.NaN)
@@ -141,10 +221,10 @@ export function BotForm({
     };
 
     setSaving(true);
-    const result = await upsertBot({ environmentId, input });
+    const result = await upsertBot({ environmentId: targetEnvironmentId, input });
     const value = unwrapBotCommandResult(result, gt("Could not save bot"), m);
     if (value !== null) {
-      onSaved?.(value.bot);
+      onSaved?.(value.bot, targetEnvironmentId);
     }
     setSaving(false);
   };
@@ -152,7 +232,10 @@ export function BotForm({
   const handleDelete = async () => {
     if (!bot) return;
     setSaving(true);
-    const result = await deleteBot({ environmentId, input: { botId: bot.id } });
+    const result = await deleteBot({
+      environmentId: targetEnvironmentId,
+      input: { botId: bot.id },
+    });
     if (unwrapBotCommandResult(result, gt("Could not delete bot"), m) !== null) {
       onDeleted?.(bot.id);
     }
@@ -161,6 +244,40 @@ export function BotForm({
 
   return (
     <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+      {showEnvironmentPicker ? (
+        <div className="space-y-1.5">
+          <Label>
+            <T>Machine</T>
+          </Label>
+          <Select
+            value={targetEnvironmentId}
+            onValueChange={(value) => {
+              if (value !== null) {
+                setTargetEnvironmentId(value as EnvironmentId);
+                setCategoryId("");
+              }
+            }}
+          >
+            <SelectTrigger>
+              <SelectValue>{targetEnvironment?.label ?? ""}</SelectValue>
+            </SelectTrigger>
+            <SelectPopup>
+              {connectedEnvironments.map((environment) => (
+                <SelectItem key={environment.environmentId} value={environment.environmentId}>
+                  <span className="inline-flex items-center gap-1.5">
+                    <EnvironmentMachineIcon
+                      kind={machineById.get(environment.environmentId) ?? "server"}
+                      className="size-3.5 shrink-0"
+                    />
+                    <span>{environment.label}</span>
+                  </span>
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        </div>
+      ) : null}
+
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="space-y-1.5">
           <Label htmlFor="bot-name">
@@ -189,7 +306,7 @@ export function BotForm({
 
       <div className="space-y-1.5">
         <Label htmlFor="bot-description">
-          <T>Short role</T>
+          <T>Bio</T>
         </Label>
         <Input
           id="bot-description"
@@ -227,18 +344,22 @@ export function BotForm({
             <T>Category</T>
           </Label>
           <Select
-            value={categoryId}
+            value={categoryId === "" ? UNSET_VALUE : categoryId}
             onValueChange={(value) => {
-              if (value !== null) setCategoryId(value);
+              if (value !== null) setCategoryId(value === UNSET_VALUE ? "" : value);
             }}
           >
             <SelectTrigger>
               <SelectValue>
-                {categories.find((cat) => cat.id === categoryId)?.name ?? ""}
+                {availableCategories.find((cat) => cat.id === categoryId)?.name ??
+                  gt("No category")}
               </SelectValue>
             </SelectTrigger>
             <SelectPopup>
-              {categories.map((cat) => (
+              <SelectItem value={UNSET_VALUE}>
+                <T>No category</T>
+              </SelectItem>
+              {availableCategories.map((cat) => (
                 <SelectItem key={cat.id} value={cat.id}>
                   {cat.name}
                 </SelectItem>
@@ -267,10 +388,10 @@ export function BotForm({
             <T>Primary model</T>
           </Label>
           <ProviderModelPicker
-            environmentId={environmentId}
+            environmentId={targetEnvironmentId}
             disabled={saving}
-            activeInstanceId={modelSelection.instanceId}
-            model={modelSelection.model}
+            activeInstanceId={effectiveModelSelection.instanceId}
+            model={effectiveModelSelection.model}
             lockedProvider={null}
             instanceEntries={instanceEntries}
             modelOptionsByInstance={primaryOptionsByInstance}
@@ -284,20 +405,20 @@ export function BotForm({
           <Label>
             <T>Memory dreaming model</T>
           </Label>
-          {foldingModelSelection ? (
+          {effectiveFoldingSelection ? (
             <div className="flex items-center gap-1">
               <ProviderModelPicker
-                environmentId={environmentId}
+                environmentId={targetEnvironmentId}
                 disabled={saving}
-                activeInstanceId={foldingModelSelection.instanceId}
-                model={foldingModelSelection.model}
+                activeInstanceId={effectiveFoldingSelection.instanceId}
+                model={effectiveFoldingSelection.model}
                 lockedProvider={null}
                 instanceEntries={instanceEntries}
                 modelOptionsByInstance={getCustomModelOptionsByInstance(
                   settings,
                   providers,
-                  foldingModelSelection.instanceId,
-                  foldingModelSelection.model,
+                  effectiveFoldingSelection.instanceId,
+                  effectiveFoldingSelection.model,
                 )}
                 isComposerOwned={false}
                 compact
@@ -319,7 +440,7 @@ export function BotForm({
               type="button"
               variant="outline"
               size="xs"
-              onClick={() => setFoldingModelSelection(modelSelection)}
+              onClick={() => setFoldingModelSelection(effectiveModelSelection)}
             >
               <T>Use custom model</T>
             </Button>
@@ -335,14 +456,14 @@ export function BotForm({
               type="button"
               variant="ghost"
               size="xs"
-              onClick={() => setFallbackModels((prev) => [...prev, modelSelection])}
+              onClick={() => setFallbackModels([...effectiveFallbacks, effectiveModelSelection])}
             >
               <PlusIcon className="mr-1 size-3" />
               <T>Add fallback</T>
             </Button>
           </div>
-          {fallbackModels.map((fallback, index) => {
-            const occurrence = fallbackModels
+          {effectiveFallbacks.map((fallback, index) => {
+            const occurrence = effectiveFallbacks
               .slice(0, index)
               .filter(
                 (item) => item.instanceId === fallback.instanceId && item.model === fallback.model,
@@ -353,7 +474,7 @@ export function BotForm({
                 className="flex items-center gap-1"
               >
                 <ProviderModelPicker
-                  environmentId={environmentId}
+                  environmentId={targetEnvironmentId}
                   disabled={saving}
                   activeInstanceId={fallback.instanceId}
                   model={fallback.model}
@@ -368,9 +489,7 @@ export function BotForm({
                   isComposerOwned={false}
                   compact
                   onInstanceModelChange={(instanceId, model) =>
-                    setFallbackModels((prev) =>
-                      prev.map((item, i) => (i === index ? { instanceId, model } : item)),
-                    )
+                    updateFallbackModel(index, { instanceId, model })
                   }
                 />
                 <Button
@@ -378,9 +497,7 @@ export function BotForm({
                   variant="ghost"
                   size="icon-xs"
                   disabled={index === 0}
-                  onClick={() =>
-                    setFallbackModels((prev) => reorderFallbackModels(prev, index, index - 1))
-                  }
+                  onClick={() => moveFallbackModel(index, -1)}
                   aria-label={gt("Move up")}
                 >
                   <ArrowUpIcon className="size-3" />
@@ -389,10 +506,8 @@ export function BotForm({
                   type="button"
                   variant="ghost"
                   size="icon-xs"
-                  disabled={index === fallbackModels.length - 1}
-                  onClick={() =>
-                    setFallbackModels((prev) => reorderFallbackModels(prev, index, index + 1))
-                  }
+                  disabled={index === effectiveFallbacks.length - 1}
+                  onClick={() => moveFallbackModel(index, 1)}
                   aria-label={gt("Move down")}
                 >
                   <ArrowDownIcon className="size-3" />
@@ -401,7 +516,7 @@ export function BotForm({
                   type="button"
                   variant="ghost"
                   size="icon-xs"
-                  onClick={() => setFallbackModels((prev) => prev.filter((_, i) => i !== index))}
+                  onClick={() => removeFallbackModel(index)}
                   aria-label={gt("Remove fallback")}
                 >
                   <Trash2Icon className="size-3" />

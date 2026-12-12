@@ -387,65 +387,37 @@ describe("derivePendingBackgroundWork kinds", () => {
     ]);
   });
 
-  describe("pull request watches", () => {
-    const watch = {
-      startedAt: "2026-10-05T00:00:00.000Z",
-      headSha: null,
-      failedChecks: [],
-      passed: false,
-      passedChecks: [],
-      remarksThrough: "2026-10-05T00:00:00.000Z",
-      remarkIds: [],
-      conflicting: false,
-      wakes: 0,
-    };
-    const link = (
-      number: number,
-      extra: {
-        source?: "agent" | "stack-dismissed";
-        watched?: boolean;
-        state?: "open" | "closed" | "merged";
+  describe("awaited event listeners (PR watches, thread watches, custom listeners)", () => {
+    const awaitedEvents = [
+      {
+        listenerId: "evtlis:pr:thread-1:github.com/acme/app#1" as never,
+        label: "PR #1",
+        sourceKind: "pull_request" as const,
       },
-    ) => ({
-      host: "github.com",
-      repository: "acme/app",
-      number,
-      url: `https://github.com/acme/app/pull/${number}`,
-      source: extra.source ?? "agent",
-      snapshot: extra.state === undefined ? null : { state: extra.state },
-      ...(extra.watched === false ? {} : { watch }),
-    });
-    const pullRequests = [
-      link(1, {}),
-      link(2, { watched: false }),
-      link(3, { source: "stack-dismissed" }),
-      link(4, { state: "merged" }),
-      link(5, { state: "closed" }),
+      {
+        listenerId: "evtlis:thread_watch:thread-1:local:thread-2" as never,
+        label: "Thread: Build job",
+        sourceKind: "thread_watch" as const,
+      },
     ];
 
-    it("keeps a settled run waiting on each visible watch, as an awaited monitor", () => {
+    it("keeps a settled run waiting on each awaited event listener, as an awaited monitor", () => {
       const tasks = derivePendingBackgroundWork({
         latestRun: { id: "run-1" as never, ordinal: 1, status: "completed" },
         providerThreads: [],
         turnItems: [],
-        pullRequests,
+        awaitedEventListeners: awaitedEvents,
       });
       expect(tasks).toEqual([
         {
-          taskId: "pull-request-watch:github.com/acme/app#1",
-          description: "Watching pull request #1",
+          taskId: "event-listener:evtlis:pr:thread-1:github.com/acme/app#1",
+          description: "PR #1",
           kind: "monitor",
           awaited: true,
         },
         {
-          taskId: "pull-request-watch:github.com/acme/app#4",
-          description: "Watching pull request #4",
-          kind: "monitor",
-          awaited: true,
-        },
-        {
-          taskId: "pull-request-watch:github.com/acme/app#5",
-          description: "Watching pull request #5",
+          taskId: "event-listener:evtlis:thread_watch:thread-1:local:thread-2",
+          description: "Thread: Build job",
           kind: "monitor",
           awaited: true,
         },
@@ -453,93 +425,72 @@ describe("derivePendingBackgroundWork kinds", () => {
       expect(backgroundWorkHoldsCompletion(tasks)).toBe(true);
     });
 
-    it("keeps a thread that never ran waiting on its watch", () => {
+    it("keeps a thread that never ran waiting on its awaited event listeners", () => {
       expect(
         derivePendingBackgroundWork({
           latestRun: null,
           providerThreads: [],
           turnItems: [],
-          pullRequests,
+          awaitedEventListeners: awaitedEvents,
         }).map((task) => task.taskId),
       ).toEqual([
-        "pull-request-watch:github.com/acme/app#1",
-        "pull-request-watch:github.com/acme/app#4",
-        "pull-request-watch:github.com/acme/app#5",
+        "event-listener:evtlis:pr:thread-1:github.com/acme/app#1",
+        "event-listener:evtlis:thread_watch:thread-1:local:thread-2",
       ]);
     });
 
-    it("stops a watch whose checks all finished from holding the thread, while still listing it", () => {
+    it("does not emit legacy pull-request-watch or thread-watch tasks when awaitedEvents is empty", () => {
       const tasks = derivePendingBackgroundWork({
         latestRun: { id: "run-1" as never, ordinal: 1, status: "completed" },
         providerThreads: [],
         turnItems: [],
-        pullRequests: [{ ...link(1, {}), watch: { ...watch, passed: true, checksPending: false } }],
+        pullRequests: [
+          {
+            host: "github.com",
+            repository: "acme/app",
+            number: 1,
+            url: "https://github.com/acme/app/pull/1",
+            source: "agent",
+            snapshot: null,
+            watch: {
+              startedAt: "2026-10-05T00:00:00.000Z",
+              headSha: null,
+              failedChecks: [],
+              passed: false,
+              passedChecks: [],
+              remarksThrough: "2026-10-05T00:00:00.000Z",
+              remarkIds: [],
+              conflicting: false,
+              wakes: 0,
+            },
+          },
+        ],
       });
-      expect(tasks).toEqual([
-        {
-          taskId: "pull-request-watch:github.com/acme/app#1",
-          description: "Watching pull request #1",
-          kind: "monitor",
-        },
-      ]);
+      expect(tasks).toEqual([]);
       expect(backgroundWorkHoldsCompletion(tasks)).toBe(false);
-      // Unlike a monitor that wakes per line, it lets a comment wake's run complete too.
       expect(
         monitorHoldsWakeCompletion({
           latestRunBackgroundWake: true,
-          pendingBackgroundTasks: tasks,
+          pendingBackgroundTasks: [
+            { taskId: "event-listener:evtlis:pr:thread-1:github.com/acme/app#1", kind: "monitor" },
+          ],
         }),
       ).toBe(false);
       expect(
         monitorHoldsWakeCompletion({
           latestRunBackgroundWake: true,
-          pendingBackgroundTasks: [...tasks, { taskId: "tail", kind: "monitor" }],
+          pendingBackgroundTasks: [{ taskId: "tail", kind: "monitor" }],
         }),
       ).toBe(true);
-
-      const running = derivePendingBackgroundWork({
-        latestRun: { id: "run-1" as never, ordinal: 1, status: "completed" },
-        providerThreads: [],
-        turnItems: [],
-        pullRequests: [{ ...link(1, {}), watch: { ...watch, checksPending: true } }],
-      });
-      expect(backgroundWorkHoldsCompletion(running)).toBe(true);
-
-      // Its watch has yet to wake the agent with the merge, so settling on merge waits for it.
-      const merged = derivePendingBackgroundWork({
-        latestRun: { id: "run-1" as never, ordinal: 1, status: "completed" },
-        providerThreads: [],
-        turnItems: [],
-        pullRequests: [
-          {
-            ...link(1, { state: "merged" }),
-            watch: { ...watch, passed: true, checksPending: false },
-          },
-        ],
-      });
-      expect(backgroundWorkHoldsCompletion(merged)).toBe(true);
-
-      const untilMerged = derivePendingBackgroundWork({
-        latestRun: { id: "run-1" as never, ordinal: 1, status: "completed" },
-        providerThreads: [],
-        turnItems: [],
-        pullRequests: [
-          {
-            ...link(1, { state: "open" }),
-            watch: { ...watch, passed: true, checksPending: false, until: "merged" as const },
-          },
-        ],
-      });
-      expect(backgroundWorkHoldsCompletion(untilMerged)).toBe(true);
     });
 
-    it("lists no watch while a run is active", () => {
+    it("lists no awaited event listeners while a run is active", () => {
       expect(
         derivePendingBackgroundWork({
           latestRun: { id: "run-1" as never, ordinal: 1, status: "running" },
           providerThreads: [],
           turnItems: [],
-          pullRequests,
+          awaitedEventListeners: awaitedEvents,
         }),
       ).toEqual([]);
     });

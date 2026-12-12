@@ -1,10 +1,18 @@
 // @effect-diagnostics globalDate:off -- UI snooze presets use local calendar boundaries and Intl labels.
 import * as DateTime from "effect/DateTime";
+import {
+  isTimeSnoozeListenerId,
+  type OrchestrationV2AwaitedEventListener,
+  type OrchestrationV2PendingBackgroundTask,
+} from "@t3tools/contracts";
 import { DEFAULT_SNOOZE_PRESETS, type SnoozePresetSetting } from "@t3tools/contracts/settings";
-
-import type { EnvironmentThreadShell, PendingSubagentRequest } from "./models.ts";
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
+
+import { type EnvironmentThreadShell, type PendingSubagentRequest } from "./models.ts";
+
+const ACTIVE_SNOOZE_RUNTIME_STATUSES = new Set(["preparing", "starting", "running", "waiting"]);
 
 interface SettlementRunLike {
   readonly turnId?: unknown;
@@ -73,8 +81,12 @@ export function hasQueuedTurnStart(
 
 export interface ThreadSnoozeShell extends QueuedThreadShell {
   readonly source?: Pick<EnvironmentThreadShell["source"], "pendingRuntimeRequest">;
-  readonly snoozedUntil?: string | null;
   readonly snoozedAt?: string | null;
+  readonly lastSnoozeWakeAt?: string | null;
+  readonly snoozedEventListeners?: ReadonlyArray<OrchestrationV2AwaitedEventListener> | undefined;
+  readonly pendingBackgroundTasks?:
+    | ReadonlyArray<Pick<OrchestrationV2PendingBackgroundTask, "kind" | "awaited">>
+    | undefined;
   readonly hasPendingApprovals: boolean;
   readonly hasPendingUserInput: boolean;
   readonly pendingUserInputAt?: string | null;
@@ -159,29 +171,98 @@ export function canSnooze(
   return true;
 }
 
+export function clearThreadSnoozeFields(): {
+  readonly snoozedAt: null;
+  readonly snoozedEventListeners: ReadonlyArray<OrchestrationV2AwaitedEventListener>;
+} {
+  return {
+    snoozedAt: null,
+    snoozedEventListeners: [],
+  };
+}
+
+function timeSnoozeListenerOf(
+  listeners: ReadonlyArray<OrchestrationV2AwaitedEventListener> | undefined,
+): OrchestrationV2AwaitedEventListener | null {
+  for (const listener of listeners ?? []) {
+    if (isTimeSnoozeListenerId(listener.listenerId)) {
+      return listener;
+    }
+  }
+  return null;
+}
+
 export function effectiveSnoozed(
   shell: ThreadSnoozeShell,
   options: { readonly now: string },
 ): boolean {
-  if (shell.snoozedUntil == null) return false;
-  const wakeAtMs = Date.parse(shell.snoozedUntil);
-  if (Number.isNaN(wakeAtMs)) return false;
-  if (wakeAtMs <= Date.parse(options.now)) return false;
-  return !threadRaisedHandWhileSnoozed(shell);
+  if (threadRaisedHandWhileSnoozed(shell)) return false;
+  const nowMs = Date.parse(options.now);
+  const snoozedListeners = shell.snoozedEventListeners ?? [];
+  if (snoozedListeners.length === 0) return false;
+  // A manual time-based snooze stays snoozed even while a run is active (until wake time or hand-raise).
+  const timeSnooze = timeSnoozeListenerOf(snoozedListeners);
+  if (timeSnooze?.nextFireAt != null) {
+    const wakeAtMs = Date.parse(timeSnooze.nextFireAt);
+    if (!Number.isNaN(wakeAtMs) && wakeAtMs > nowMs) {
+      return true;
+    }
+  }
+  const hasEventSnooze = snoozedListeners.some((l) => !isTimeSnoozeListenerId(l.listenerId));
+  if (!hasEventSnooze) return false;
+  // Active runs and "working" waits take precedence over event-listener snooze.
+  const runtime = shell.runtime ?? shell.session ?? null;
+  if (runtime !== null && ACTIVE_SNOOZE_RUNTIME_STATUSES.has(runtime.status)) {
+    return false;
+  }
+  if (backgroundWorkHoldsCompletion(shell.pendingBackgroundTasks ?? [])) {
+    return false;
+  }
+  return true;
+}
+
+export function threadSnoozeWakeAt(
+  shell: Pick<ThreadSnoozeShell, "snoozedEventListeners">,
+  options: { readonly now: string },
+): string | null {
+  const nowMs = Date.parse(options.now);
+  const candidates: Array<{ readonly iso: string; readonly ms: number }> = [];
+  for (const listener of shell.snoozedEventListeners ?? []) {
+    if (listener.nextFireAt == null) continue;
+    const ms = Date.parse(listener.nextFireAt);
+    if (!Number.isNaN(ms) && ms > nowMs) {
+      candidates.push({ iso: listener.nextFireAt, ms });
+    }
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => a.ms - b.ms);
+  return candidates[0]!.iso;
+}
+
+export function threadSnoozeEventLabel(
+  shell: Pick<ThreadSnoozeShell, "snoozedEventListeners">,
+): string | null {
+  const listeners = (shell.snoozedEventListeners ?? []).filter(
+    (listener) => !isTimeSnoozeListenerId(listener.listenerId),
+  );
+  if (listeners.length === 0) return null;
+  const first = listeners[0]!.label.trim();
+  if (listeners.length === 1) return first || null;
+  return first ? `${first} (+${listeners.length - 1})` : `${listeners.length} waiting events`;
 }
 
 export function threadWokeAt(
   shell: ThreadSnoozeShell,
   options: { readonly now: string },
 ): string | null {
-  if (shell.snoozedUntil == null) return null;
-  const wakeAtMs = Date.parse(shell.snoozedUntil);
-  if (Number.isNaN(wakeAtMs)) return null;
+  const timeSnooze = timeSnoozeListenerOf(shell.snoozedEventListeners);
+  const scheduledWake = timeSnooze?.nextFireAt ?? null;
+  const wakeAtMs = scheduledWake !== null ? Date.parse(scheduledWake) : Number.NaN;
+  const hasActiveSnoozeEntry = (shell.snoozedEventListeners?.length ?? 0) > 0;
   // An early hand-raise wake stays authoritative even after the scheduled
-  // wake time passes: reporting snoozedUntil then would resurface a Woke
-  // indicator the user already cleared by visiting (snoozedUntil is newer
-  // than that visit's lastVisitedAt).
-  if (threadRaisedHandWhileSnoozed(shell)) {
+  // wake time passes: reporting nextFireAt then would resurface a Woke
+  // indicator the user already cleared by visiting.
+  if (hasActiveSnoozeEntry && threadRaisedHandWhileSnoozed(shell)) {
     const failedAt = failureEdgeAt(shell);
     const questionAt = pendingQuestionAt(shell);
     const freshFailure =
@@ -198,7 +279,16 @@ export function threadWokeAt(
     const runtime = shell.runtime ?? shell.session ?? null;
     return runtime?.updatedAt ?? shell.snoozedAt ?? null;
   }
-  return wakeAtMs <= Date.parse(options.now) ? shell.snoozedUntil : null;
+  if (scheduledWake !== null && !Number.isNaN(wakeAtMs) && wakeAtMs <= Date.parse(options.now)) {
+    return scheduledWake;
+  }
+  if (!hasActiveSnoozeEntry && shell.lastSnoozeWakeAt != null) {
+    const lastWakeMs = Date.parse(shell.lastSnoozeWakeAt);
+    if (!Number.isNaN(lastWakeMs) && lastWakeMs <= Date.parse(options.now)) {
+      return shell.lastSnoozeWakeAt;
+    }
+  }
+  return null;
 }
 
 const HOUR_MS = 60 * 60 * 1_000;

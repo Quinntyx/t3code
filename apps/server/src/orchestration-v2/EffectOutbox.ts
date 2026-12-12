@@ -2,6 +2,8 @@ import {
   CheckpointId,
   CheckpointScopeId,
   CommandId,
+  EventSourceId,
+  IsoDateTime,
   MessageId,
   ModelSelection,
   NodeId,
@@ -9,11 +11,15 @@ import {
   ProviderSessionId,
   RunAttemptId,
   ProviderApprovalDecision,
+  ProviderInteractionMode,
   ProviderUserInputAnswers,
   ProviderThreadId,
   ProviderTurnId,
+  PullRequestWatchUntil,
   RunId,
+  RuntimeMode,
   RuntimeRequestId,
+  StreamEventId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -138,6 +144,56 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     type: Schema.Literal("delegated-tasks.stop"),
     reason: Schema.optional(Schema.String),
   }),
+  Schema.Struct({
+    type: Schema.Literal("pr-watch.event-bus.publish"),
+    batches: Schema.Array(
+      Schema.Struct({
+        batchKey: Schema.String,
+        sourceId: EventSourceId,
+        eventTypes: Schema.Array(Schema.String),
+        host: Schema.String,
+        repository: Schema.String,
+        number: Schema.Int,
+        url: Schema.String,
+        wakeText: Schema.String,
+        wakeSummary: Schema.String,
+        watchEnded: Schema.Boolean,
+        watchStartedAt: Schema.optional(IsoDateTime),
+        outcome: Schema.optional(Schema.String),
+      }),
+    ),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("pr-watch.event-bus.sync"),
+    host: Schema.String,
+    repository: Schema.String,
+    number: Schema.Int,
+    url: Schema.String,
+    watching: Schema.Boolean,
+    watchStartedAt: Schema.optional(IsoDateTime),
+    until: Schema.optional(PullRequestWatchUntil),
+    checksPending: Schema.optional(Schema.Boolean),
+    runtimeMode: Schema.optional(RuntimeMode),
+    interactionMode: Schema.optional(ProviderInteractionMode),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("thread.snooze.schedule"),
+    snoozedUntil: IsoDateTime,
+    snoozedAt: Schema.optional(IsoDateTime),
+    eventId: Schema.optional(StreamEventId),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("thread.snooze.cancel"),
+    reason: Schema.Literals([
+      "user",
+      "timer",
+      "manual_message",
+      "pin",
+      "settle",
+      "archive",
+      "lifecycle",
+    ]),
+  }),
 ]);
 export type OrchestrationEffectRequestV2 = typeof OrchestrationEffectRequestV2.Type;
 
@@ -152,6 +208,10 @@ export const REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS = [
   "attachment.cleanup",
   "thread-title.generate",
   "delegated-tasks.stop",
+  "pr-watch.event-bus.publish",
+  "pr-watch.event-bus.sync",
+  "thread.snooze.schedule",
+  "thread.snooze.cancel",
 ] as const satisfies ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
 
 export const PROCESS_BOUND_EFFECT_TYPES = [

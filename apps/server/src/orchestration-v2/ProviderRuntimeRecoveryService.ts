@@ -419,6 +419,7 @@ export const make = Effect.gen(function* () {
           .filter(
             (message) =>
               message.createdBy === "user" &&
+              message.triggerEventId === undefined &&
               message.scheduledTaskId === undefined &&
               message.notification === undefined &&
               message.delegatedCompletion === undefined,
@@ -438,7 +439,9 @@ export const make = Effect.gen(function* () {
                 !retryableMessageIds.has(message.id) &&
                 message.notification === undefined &&
                 message.delegatedCompletion === undefined &&
-                (message.scheduledTaskId !== undefined || message.creationSource === "mcp"),
+                (message.triggerEventId !== undefined ||
+                  message.scheduledTaskId !== undefined ||
+                  message.creationSource === "mcp"),
             ),
           )
         : [];
@@ -596,12 +599,7 @@ export const make = Effect.gen(function* () {
       const unsentStallRunIds = runs.flatMap((run) =>
         run.startedAt === null && run.stallContinuationOfRunId !== undefined ? [run.id] : [],
       );
-      const limitRecovery = projection.thread.limitRecovery;
       const stallRecovery = projection.thread.stallRecovery;
-      const nextLimitRecovery =
-        limitRecovery?.autoResume === true && unsentResumeRunIds.length > 0
-          ? { ...limitRecovery, requestId: commandId }
-          : undefined;
       // An unsent stall retry already spent its command id; bump nextAttemptAt so StallRecoveryWorker
       // gets a fresh deliveryIdentity instead of re-dispatching the spent command as a no-op forever.
       const nextStallRecovery =
@@ -618,9 +616,7 @@ export const make = Effect.gen(function* () {
               ),
             }
           : undefined;
-      // The unsent resume spent the worker's request id, so a fresh one lets it send again. An
-      // untagged resume from an older server stays cancelled: its copy couldn't be hidden.
-      if (nextLimitRecovery !== undefined || nextStallRecovery !== undefined) {
+      if (nextStallRecovery !== undefined) {
         events.push({
           id: yield* allocateEventId(),
           type: "thread.metadata-updated",
@@ -628,8 +624,7 @@ export const make = Effect.gen(function* () {
           occurredAt: now,
           payload: {
             ...projection.thread,
-            ...(nextLimitRecovery === undefined ? {} : { limitRecovery: nextLimitRecovery }),
-            ...(nextStallRecovery === undefined ? {} : { stallRecovery: nextStallRecovery }),
+            stallRecovery: nextStallRecovery,
             updatedAt: now,
           },
         });

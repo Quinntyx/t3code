@@ -1,6 +1,6 @@
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
-import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
+import * as QuotaRefillSource from "../usage/QuotaRefillSource.ts";
 import * as StallRecoveryWorker from "./StallRecoveryWorker.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as Layer from "effect/Layer";
@@ -57,6 +57,7 @@ import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import * as PeerEventSync from "../peer/PeerEventSync.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as WorkflowRuntime from "../workflows/WorkflowRuntime.ts";
@@ -65,7 +66,6 @@ import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as MachineHandoffService from "./MachineHandoffService.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
-import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as BotDatabase from "../bots/BotDatabase.ts";
 import * as EventBusService from "../bots/EventBusService.ts";
 import * as BotService from "../bots/BotService.ts";
@@ -348,16 +348,6 @@ const layerEmailRequestsProvided = EmailRequests.layer.pipe(
 const layerFeedbackStoreProvided = FeedbackStore.layer.pipe(
   Layer.provide(layerThreadManagementProvided),
 );
-const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      layerThreadLaunchProvided,
-      layerThreadManagementProvided,
-      layerManagedProjectFoldersProvided,
-      layerSecretRequestsProvided,
-    ),
-  ),
-);
 const layerEventBusProvided = EventBusService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -387,11 +377,9 @@ const layerBotServiceProvided = BotService.layer.pipe(
 );
 const layerScratchThreadPromotionProvided = ScratchThreadPromotion.layer.pipe(
   Layer.provide(
-    Layer.mergeAll(
-      layerManagedProjectFoldersProvided,
-      layerThreadManagementProvided,
-      layerScheduledTaskProvided,
-    ).pipe(Layer.provideMerge(layerProjectService)),
+    Layer.mergeAll(layerManagedProjectFoldersProvided, layerThreadManagementProvided).pipe(
+      Layer.provideMerge(layerProjectService),
+    ),
   ),
 );
 const layerProviderContinuationWorkerProvided = ProviderContinuationService.layer.pipe(
@@ -488,7 +476,6 @@ export const layerProduction = Layer.mergeAll(
       ),
     ),
   ),
-  layerScheduledTaskProvided,
   BotDatabase.layer,
   layerEventBusProvided,
   layerBotServiceProvided,
@@ -500,9 +487,10 @@ export const layerProduction = Layer.mergeAll(
   GuestShareService.layer.pipe(
     Layer.provide(Layer.merge(layerOrchestratorProvided, layerCommandOutputHubProvided)),
   ),
-  UsageLimitRecoveryWorker.layer.pipe(
+  QuotaRefillSource.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
+        layerEventBusProvided,
         ProjectionStore.layer,
         layerEventSink,
         IdAllocator.layer,
@@ -511,6 +499,7 @@ export const layerProduction = Layer.mergeAll(
       ),
     ),
   ),
+  PeerEventSync.layer.pipe(Layer.provide(layerEventBusProvided)),
   StallRecoveryWorker.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -525,7 +514,7 @@ export const layerProduction = Layer.mergeAll(
   layerAgentSessionImporterProvided,
   EffectOutbox.layerPruneWorker.pipe(Layer.provide(EffectOutbox.layer)),
 ).pipe(
-  Layer.provide(ResourceCleanupService.layer.pipe(Layer.provide(layerScheduledTaskProvided))),
+  Layer.provide(ResourceCleanupService.layer.pipe(Layer.provide(layerEventBusProvided))),
   Layer.provideMerge(layerProjectService),
   Layer.provide(Scheduler.layer),
   Layer.provideMerge(layerEventInfrastructure),

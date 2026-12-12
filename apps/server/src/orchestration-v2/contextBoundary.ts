@@ -14,7 +14,7 @@ export function isScheduledFreshRun(
       (item) =>
         item.type === "user_message" &&
         item.messageId === run.userMessageId &&
-        item.scheduledTaskId !== undefined,
+        (item.triggerEventId !== undefined || item.scheduledTaskId !== undefined),
     )
   );
 }

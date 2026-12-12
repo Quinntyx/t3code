@@ -32,6 +32,8 @@ import { restrictToFirstScrollableAncestor, restrictToVerticalAxis } from "@dnd-
 import {
   canSnooze,
   effectiveSnoozed,
+  threadSnoozeEventLabel,
+  threadSnoozeWakeAt,
   threadWokeAt,
 } from "@t3tools/client-runtime/state/thread-settled";
 import {
@@ -800,9 +802,15 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
         optimisticDrop.occurredAt,
         optimisticDrop.assignedKeys.get(threadKey),
       );
-      const placed = optimisticDrop.clearsSnooze
+      const placed: EnvironmentThreadShell = optimisticDrop.clearsSnooze
         ? projected
-        : { ...projected, snoozedAt: thread.snoozedAt, snoozedUntil: thread.snoozedUntil };
+        : {
+            ...projected,
+            snoozedAt: thread.snoozedAt,
+            ...(thread.snoozedEventListeners !== undefined
+              ? { snoozedEventListeners: thread.snoozedEventListeners }
+              : {}),
+          };
       if (optimisticDrop.section === "pinned") pinned.push(placed);
       else if (optimisticDrop.section === "settled") settled.push(placed);
       else pushInbox(placed, true);
@@ -889,8 +897,8 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     stackByRootKey,
     snoozedThreads: snoozed.toSorted(
       (left, right) =>
-        firstValidTimestampMs(left.snoozedUntil ?? null) -
-        firstValidTimestampMs(right.snoozedUntil ?? null),
+        firstValidTimestampMs(threadSnoozeWakeAt(left, { now: preciseNow })) -
+        firstValidTimestampMs(threadSnoozeWakeAt(right, { now: preciseNow })),
     ),
     settledThreads: sortSettledThreads(settled),
     visibleThreads: visible,
@@ -951,14 +959,14 @@ function isOptimisticDropReleased(input: {
     if (
       canonicalSection === optimisticDrop.section &&
       thread.pinnedAt == null &&
-      (!optimisticDrop.clearsSnooze || thread.snoozedUntil == null)
+      (!optimisticDrop.clearsSnooze || (thread.snoozedEventListeners?.length ?? 0) === 0)
     ) {
       return true;
     }
     return false;
   }
   if (canonicalSection !== optimisticDrop.section) return false;
-  if (optimisticDrop.clearsSnooze && thread.snoozedUntil != null) return false;
+  if (optimisticDrop.clearsSnooze && (thread.snoozedEventListeners?.length ?? 0) > 0) return false;
   const destinationKeys = optimisticDrop.section === "pinned" ? pinnedKeys : activeKeys;
   const canonicalDestination = destinationKeys.flatMap((key) => {
     const canonical = canonicalByKey.get(key);
@@ -3955,14 +3963,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         dragOverPinned:
                           dragState?.activeKey === threadKey && dragTargetSection === "pinned",
                         sweepAction: actionSweep?.keys.has(threadKey) ? actionSweep.action : null,
-                        snoozeWakeLabelText:
-                          section === "snoozed" && thread.snoozedUntil != null
-                            ? snoozeWakeLabel(
-                                thread.snoozedUntil,
-                                { now: new Date().toISOString() },
-                                messages,
-                              )
-                            : null,
+                        snoozeWakeLabelText: (() => {
+                          if (section !== "snoozed") return null;
+                          const nowIso = new Date().toISOString();
+                          const wakeAt = threadSnoozeWakeAt(thread, { now: nowIso });
+                          if (wakeAt !== null) {
+                            return snoozeWakeLabel(wakeAt, { now: nowIso }, messages);
+                          }
+                          return threadSnoozeEventLabel(thread);
+                        })(),
                         wokeAt: threadWokeAt(thread, { now: snoozeNow }),
                         isActive: routeRowThreadKey === threadKey,
                         isOffFocusProject:

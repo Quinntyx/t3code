@@ -41,6 +41,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { parse as parseYaml } from "yaml";
 
+import * as EventBusService from "./bots/EventBusService.ts";
 import * as ServerConfig from "./config.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
@@ -51,7 +52,6 @@ import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import { checkpointRefForScopeOrdinal } from "./orchestration-v2/CheckpointService.ts";
 import { threadHasQueuedTurnStart } from "./orchestration-v2/ThreadSettlementService.ts";
-import { MAX_OVERDUE_ARM_MS } from "./orchestration-v2/UsageLimitRecoveryWorker.ts";
 import * as WorktreeBranchSync from "./orchestration-v2/WorktreeBranchSync.ts";
 import { forkParked } from "./serverActivation.ts";
 import * as Settings from "./serverSettings.ts";
@@ -62,6 +62,8 @@ import { isNonRepositoryGitStderr } from "./vcs/GitVcsDriverCore.ts";
 import { isLinkedWorktree, removeLinkedWorktree } from "./vcs/worktreeRemoval.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
 import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
+
+const MAX_OVERDUE_ARM_MS = 24 * 60 * 60 * 1000;
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { isNetworkPath } from "@t3tools/shared/path";
@@ -149,10 +151,7 @@ function sameProjectWorktreePolicies(left: ServerSettings, right: ServerSettings
   );
 }
 
-type LimitRecoverySettings = Pick<
-  ServerSettings,
-  "autoResumeLimitedThreads" | "snoozeLimitedThreads"
->;
+type LimitRecoverySettings = Pick<ServerSettings, "autoResumeLimitedThreads">;
 
 export function storageCleanupThreadIdle(
   thread: OrchestrationV2ThreadShell,
@@ -186,36 +185,35 @@ function threadIdle(
   );
 }
 
-// A run held for its usage-limit reset has its work still ahead of it, and a
-// fresh worktree would otherwise look unchanged and be removed before it runs.
+// A run waiting on a snoozed event listener (e.g. quota refill auto-resume) has work still ahead of it.
 function heldForLimitRecovery(
   thread: OrchestrationV2ThreadShell,
   now: number,
   settings: LimitRecoverySettings,
 ): boolean {
+  if (thread.archivedAt !== null || thread.settledOverride === "settled") return false;
+  const hasActiveSnoozedListener = (thread.snoozedEventListeners ?? []).some((entry) => {
+    if (entry.nextFireAt == null) return true;
+    const ms = Date.parse(entry.nextFireAt);
+    return Number.isNaN(ms) || ms > now;
+  });
+  if (hasActiveSnoozedListener) return true;
   if (
     thread.status !== "failed" ||
     thread.lastErrorClass !== "usage_limit" ||
-    !thread.usageLimitResetAt ||
-    thread.archivedAt !== null ||
-    thread.settledOverride === "settled"
-  )
+    !thread.usageLimitResetAt
+  ) {
     return false;
+  }
   const resetMs = Date.parse(thread.usageLimitResetAt);
-  const recovery = thread.limitRecovery;
-  if (recovery?.runId === thread.latestRunId && recovery.resetAt === thread.usageLimitResetAt)
-    // An auto-resume holds until its continuation replaces the failed run.
-    return recovery.autoResume || (recovery.snooze === true && resetMs > now);
-  // The recovery worker arms this failure on a later tick; hold it until then.
-  // Like the worker, skip a reset that had already passed when the run ended
-  // or that is too overdue to arm.
   if (
     !Number.isFinite(resetMs) ||
     resetMs <= DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt) ||
     now - resetMs > MAX_OVERDUE_ARM_MS
-  )
+  ) {
     return false;
-  return settings.autoResumeLimitedThreads || (settings.snoozeLimitedThreads && resetMs > now);
+  }
+  return settings.autoResumeLimitedThreads;
 }
 
 /** PR metadata refreshes must not reset the inactivity clock. */
@@ -330,6 +328,7 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
   const sql = yield* SqlClient.SqlClient;
+  const eventBusOption = yield* Effect.serviceOption(EventBusService.EventBusService);
   const git = yield* GitVcsDriver.GitVcsDriver;
   const gitManager = yield* GitManager.GitManager;
   const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
@@ -1145,13 +1144,13 @@ const make = Effect.gen(function* () {
         const file = (yield* fs.readDirectory(folder)).find((name) => name !== "node_modules");
         if (file !== undefined) return `has local files (${file})`;
       }
-      // Each run of a scheduled task works on what its earlier runs left in the folder.
-      const scheduled = yield* sql<{ threadId: string }>`
-        SELECT thread_id AS "threadId" FROM scheduled_tasks
-        WHERE enabled = 1 AND thread_id IS NOT NULL
-      `.pipe(NodeSqliteClient.readOnly);
-      if (scheduled.some((task) => threadIds.includes(task.threadId)))
-        return "thread has a scheduled task";
+      // Active thread-scoped event sources or pending timers keep their scratch folder until done.
+      if (eventBusOption._tag === "Some") {
+        const hasSchedule = yield* eventBusOption.value
+          .hasActiveThreadSchedule(threadIds)
+          .pipe(Effect.orElseSucceed(() => false));
+        if (hasSchedule) return "thread has an active event schedule";
+      }
       return null;
     });
     const worktreePathReason = Effect.fn("StorageCleanup.worktreePathReason")(function* (
@@ -1504,7 +1503,6 @@ const make = Effect.gen(function* () {
           const current = resolveWorktreeCleanup(currentSettings, thread.projectId);
           return (
             currentSettings.autoResumeLimitedThreads !== serverSettings.autoResumeLimitedThreads ||
-            currentSettings.snoozeLimitedThreads !== serverSettings.snoozeLimitedThreads ||
             Object.keys(settings).some(
               (key) =>
                 current[key as keyof typeof settings] !== settings[key as keyof typeof settings],

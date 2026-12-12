@@ -1913,7 +1913,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         primaryAction={canOperateThread ? primaryAction : hiddenAction}
         secondaryAction={canOperateThread ? secondaryAction : null}
         oppositeAction={canOperateThread ? hiddenAction : undefined}
-        resetKey={`${thread.environmentId}:${thread.id}:${variant}:${snoozedRow}:${thread.settledAt}:${thread.unsettledAt}:${thread.snoozedUntil}:${thread.pinnedAt}:${hidden}`}
+        resetKey={`${thread.environmentId}:${thread.id}:${variant}:${snoozedRow}:${thread.settledAt}:${thread.unsettledAt}:${thread.snoozedAt}:${thread.snoozedEventListeners?.length ?? 0}:${thread.pinnedAt}:${hidden}`}
         simultaneousWith={props.simultaneousSwipeGesture}
         threadTitle={thread.title}
       >

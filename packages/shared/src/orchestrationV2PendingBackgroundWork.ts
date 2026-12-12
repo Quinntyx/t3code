@@ -1,9 +1,9 @@
 import type {
+  OrchestrationV2AwaitedEventListener,
   OrchestrationV2PendingBackgroundTask,
   OrchestrationV2ProviderThread,
   OrchestrationV2Run,
   OrchestrationV2ThreadShell,
-  OrchestrationV2ThreadWatch,
   OrchestrationV2TurnItem,
   ThreadId,
   ThreadPullRequestLink,
@@ -131,14 +131,14 @@ function backgroundWorkKindHoldsCompletion(kind: PendingBackgroundWorkTask["kind
   }
 }
 
-const PULL_REQUEST_WATCH_TASK_ID = "pull-request-watch:";
+const EVENT_LISTENER_TASK_ID_PREFIX = "event-listener:";
 
-export const isPullRequestWatchTask = (task: Pick<PendingBackgroundWorkTask, "taskId">) =>
-  task.taskId.startsWith(PULL_REQUEST_WATCH_TASK_ID);
+export const isEventListenerTask = (task: Pick<PendingBackgroundWorkTask, "taskId">) =>
+  task.taskId.startsWith(EVENT_LISTENER_TASK_ID_PREFIX);
 
 /**
  * A monitor wakes the agent once per line, so a progress wake run's completion waits for the
- * monitor to end. A pull request watch wakes only on news and holds while its checks run.
+ * monitor to end. Event-bus listener waits wake only on matching events.
  */
 export function monitorHoldsWakeCompletion(
   thread: Pick<OrchestrationV2ThreadShell, "latestRunBackgroundWake" | "pendingBackgroundTasks">,
@@ -146,7 +146,7 @@ export function monitorHoldsWakeCompletion(
   return (
     thread.latestRunBackgroundWake === true &&
     (thread.pendingBackgroundTasks ?? []).some(
-      (task) => task.kind === "monitor" && !isPullRequestWatchTask(task),
+      (task) => task.kind === "monitor" && !isEventListenerTask(task),
     )
   );
 }
@@ -278,8 +278,8 @@ export function derivePendingBackgroundWork(input: {
   /** Excludes rolled-back runs; optional only when the caller already filtered them, as SQL shell reads do. */
   readonly runs?: ReadonlyArray<PendingBackgroundWorkRun>;
   readonly pullRequests?: ReadonlyArray<PendingBackgroundWorkPullRequest> | undefined;
-  readonly awaitedScheduledTaskIds?: ReadonlyArray<string> | undefined;
-  readonly threadWatches?: ReadonlyArray<OrchestrationV2ThreadWatch> | undefined;
+  readonly awaitedEventListenerIds?: ReadonlyArray<string> | undefined;
+  readonly awaitedEventListeners?: ReadonlyArray<OrchestrationV2AwaitedEventListener> | undefined;
 }): ReadonlyArray<PendingBackgroundWorkTask> {
   const hasActiveRun =
     input.hasActiveRun ??
@@ -290,19 +290,28 @@ export function derivePendingBackgroundWork(input: {
   if (hasActiveRun) {
     return [];
   }
-  const scheduledTasks: Array<PendingBackgroundWorkTask> = (
-    input.awaitedScheduledTaskIds ?? []
-  ).map((taskId) => ({
-    taskId,
-    description: "Scheduled follow-up",
-    kind: "monitor",
-    awaited: true,
-  }));
-  const watchTasks = [
-    ...pullRequestWatchTasks(input.pullRequests),
-    ...scheduledTasks,
-    ...(input.threadWatches ?? []).map(threadWatchTask),
+  const awaitedById = new Map<string, OrchestrationV2AwaitedEventListener>();
+  for (const entry of input.awaitedEventListeners ?? []) {
+    awaitedById.set(entry.listenerId, entry);
+  }
+  const awaitedIds = [
+    ...new Set([
+      ...(input.awaitedEventListeners ?? []).map((entry) => entry.listenerId),
+      ...(input.awaitedEventListenerIds ?? []),
+    ]),
   ];
+  const awaitedEvents: Array<PendingBackgroundWorkTask> = awaitedIds.map((listenerId) => {
+    const entry = awaitedById.get(listenerId);
+    return {
+      taskId: listenerId.startsWith(EVENT_LISTENER_TASK_ID_PREFIX)
+        ? listenerId
+        : `${EVENT_LISTENER_TASK_ID_PREFIX}${listenerId}`,
+      description: entry?.label.trim() || "Awaiting event",
+      kind: "monitor",
+      awaited: true,
+    };
+  });
+  const watchTasks = [...awaitedEvents];
   if (input.latestRun == null) {
     return watchTasks;
   }
@@ -353,65 +362,4 @@ export function derivePendingBackgroundWork(input: {
     childThreadIds.add(task.childThreadId);
     return true;
   });
-}
-
-type WatchStateFields = Pick<ThreadPullRequestLink, "source" | "watch">;
-
-type PullRequestWatchLink = Pick<ThreadPullRequestLink, "host" | "repository" | "number"> &
-  WatchStateFields;
-
-const isWatchedLink = (link: WatchStateFields) =>
-  link.watch !== undefined && link.source !== "stack-dismissed";
-
-// Links store their normalized identity, and this id only has to be unique within the
-// thread, so it reads those fields instead of parsing the URL.
-const pullRequestWatchTaskId = (link: PullRequestWatchLink) =>
-  `${PULL_REQUEST_WATCH_TASK_ID}${link.host.toLowerCase()}/${link.repository.toLowerCase()}#${link.number}`;
-
-/** Maps a PR-watch monitor's task id back to the linked PR it watches. */
-export function findPullRequestForWatchTask<Link extends PullRequestWatchLink>(
-  taskId: string,
-  pullRequests: ReadonlyArray<Link> | undefined,
-): Link | undefined {
-  return pullRequests?.find(
-    (link) => isWatchedLink(link) && pullRequestWatchTaskId(link) === taskId,
-  );
-}
-
-function pullRequestWatchTasks(
-  pullRequests: ReadonlyArray<PendingBackgroundWorkPullRequest> | undefined,
-): Array<PendingBackgroundWorkTask> {
-  return (pullRequests ?? []).flatMap((link) =>
-    !isWatchedLink(link)
-      ? []
-      : [
-          {
-            taskId: pullRequestWatchTaskId(link),
-            description: `Watching pull request #${link.number}`,
-            kind: "monitor" as const,
-            // Once every check finished, a person moves the PR next: the watch stays on but holds
-            // nothing, unless the agent said it acts on the PR itself. A merged PR's watch holds
-            // until its read wakes the agent, so settling on merge waits.
-            ...(link.watch!.checksPending === false &&
-            link.watch!.until !== "merged" &&
-            link.snapshot?.state !== "merged"
-              ? {}
-              : { awaited: true as const }),
-          },
-        ],
-  );
-}
-
-/** Unique within the watching thread: it watches each thread at most once. */
-const threadWatchTaskId = (watch: Pick<OrchestrationV2ThreadWatch, "environmentId" | "threadId">) =>
-  `thread-watch:${watch.environmentId ?? "here"}/${watch.threadId}`;
-
-function threadWatchTask(watch: OrchestrationV2ThreadWatch): PendingBackgroundWorkTask {
-  return {
-    taskId: threadWatchTaskId(watch),
-    description: watch.title ?? "Another thread",
-    kind: "monitor",
-    awaited: true,
-    ...(watch.environmentId === undefined ? { watchedThreadId: watch.threadId } : {}),
-  };
 }

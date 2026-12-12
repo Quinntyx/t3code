@@ -1,9 +1,10 @@
 import {
-  BOT_MEMORY_SECTION_MAX_CHARS,
+  BOT_MEMORY_MARKDOWN_MAX_CHARS,
   type Bot,
   type BotInboxEvent,
   type BotMemory,
   type BotRoom,
+  type EnvironmentId,
   type EventFilterPredicate,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -12,6 +13,7 @@ export const BOT_PROMPT_MAX_PENDING_EVENTS = 25;
 
 export interface BotOwnedThreadDigest {
   readonly threadId: ThreadId;
+  readonly environmentId: EnvironmentId | null;
   readonly title: string;
   readonly projectName: string | null;
   readonly originRoomName: string | null;
@@ -69,6 +71,7 @@ export interface Stage1FrictionSignal {
 
 export interface Stage1ExtractionInput {
   readonly botName: string;
+  readonly environmentId?: string | null;
   readonly threadId: string;
   readonly threadTitle: string;
   readonly projectName: string | null;
@@ -80,6 +83,7 @@ export interface Stage1ExtractionInput {
 }
 
 export interface Stage1EpisodeCard {
+  readonly environmentId?: string | null;
   readonly threadId: string;
   readonly threadTitle: string;
   readonly projectName: string | null;
@@ -90,10 +94,112 @@ export interface Stage1EpisodeCard {
   readonly episodeSummary: string;
 }
 
-export function capMemorySection(value: string, maxChars = BOT_MEMORY_SECTION_MAX_CHARS): string {
+export function formatEpisodeThreadToken(episode: {
+  readonly environmentId?: string | null;
+  readonly threadId: string;
+}): string {
+  return episode.environmentId
+    ? `[thread:${episode.environmentId}/${episode.threadId}]`
+    : `[thread:${episode.threadId}]`;
+}
+
+export function capMemoryMarkdown(value: string, maxChars = BOT_MEMORY_MARKDOWN_MAX_CHARS): string {
   const trimmed = value.trim();
   if (trimmed.length <= maxChars) return trimmed;
   return `${trimmed.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
+export function upsertMarkdownSection(
+  markdown: string,
+  heading: string,
+  newLines: ReadonlyArray<string>,
+  options?: { readonly replaceToken?: ReadonlySet<string>; readonly maxLines?: number | null },
+): string {
+  if (newLines.length === 0) return capMemoryMarkdown(markdown);
+  const maxLines = options?.maxLines === undefined ? 50 : options.maxLines;
+  const applyLineCap = (items: ReadonlyArray<string>) =>
+    maxLines === null ? items : items.slice(0, maxLines);
+  const replaceToken = options?.replaceToken;
+  const headerLine = `## ${heading}`;
+  const trimmed = markdown.trim();
+  if (!trimmed) {
+    return capMemoryMarkdown(`${headerLine}\n\n${applyLineCap(newLines).join("\n")}`);
+  }
+  const lines = trimmed.split("\n");
+  // Track fenced code blocks so `#` / `##` inside code samples never act as section boundaries.
+  let openFence: { readonly char: string; readonly len: number } | null = null;
+  const updateFence = (line: string): boolean => {
+    const match = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (!match) return openFence !== null;
+    const marker = match[1]!;
+    if (openFence === null) {
+      openFence = { char: marker[0]!, len: marker.length };
+      return true;
+    }
+    if (
+      marker[0] === openFence.char &&
+      marker.length >= openFence.len &&
+      /^\s*(`{3,}|~{3,})\s*$/.test(line)
+    ) {
+      openFence = null;
+    }
+    return true;
+  };
+  let startIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const wasInFence = openFence !== null;
+    const isFence = updateFence(line);
+    if (!wasInFence && !isFence && line.trim().toLowerCase() === headerLine.toLowerCase()) {
+      startIdx = i;
+      break;
+    }
+  }
+  if (startIdx === -1) {
+    return capMemoryMarkdown(`${trimmed}\n\n${headerLine}\n\n${applyLineCap(newLines).join("\n")}`);
+  }
+  let endIdx = lines.length;
+  openFence = null;
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    const line = lines[i]!;
+    const wasInFence = openFence !== null;
+    const isFence = updateFence(line);
+    if (!wasInFence && !isFence && /^#{1,2}\s+/.test(line)) {
+      endIdx = i;
+      break;
+    }
+  }
+  const rawBody = lines.slice(startIdx + 1, endIdx);
+  // Trim only leading/trailing blank lines; preserve internal blank lines and indentation.
+  let firstNonBlank = 0;
+  while (firstNonBlank < rawBody.length && rawBody[firstNonBlank]!.trim().length === 0) {
+    firstNonBlank += 1;
+  }
+  let lastNonBlank = rawBody.length - 1;
+  while (lastNonBlank >= firstNonBlank && rawBody[lastNonBlank]!.trim().length === 0) {
+    lastNonBlank -= 1;
+  }
+  const existingBody = rawBody.slice(firstNonBlank, lastNonBlank + 1).filter((line) => {
+    if (replaceToken) {
+      for (const token of replaceToken) {
+        if (line.includes(token)) return false;
+      }
+    }
+    return true;
+  });
+  const mergedBody = applyLineCap([...newLines, ...existingBody]);
+  const before = lines.slice(0, startIdx);
+  const after = lines.slice(endIdx);
+  const rebuilt = [
+    ...before,
+    headerLine,
+    "",
+    ...mergedBody,
+    ...(after.length > 0 ? ["", ...after] : []),
+  ]
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n");
+  return capMemoryMarkdown(rebuilt);
 }
 
 export function slugifyBotHandle(raw: string): string {
@@ -204,6 +310,29 @@ export function matchesEventFilters(
   for (const predicate of filters) {
     const value = readNestedField(payload, predicate.fieldPath);
     if (value === undefined || value === null) return false;
+    if (Array.isArray(value)) {
+      if (predicate.equals !== undefined) {
+        const elementMatch = value.some(
+          (entry) =>
+            (typeof entry === "string" ? entry : JSON.stringify(entry)) === predicate.equals,
+        );
+        if (!elementMatch && JSON.stringify(value) !== predicate.equals) {
+          return false;
+        }
+      }
+      if (predicate.contains !== undefined) {
+        const needle = predicate.contains.toLowerCase();
+        const elementMatch = value.some((entry) =>
+          (typeof entry === "string" ? entry : JSON.stringify(entry))
+            .toLowerCase()
+            .includes(needle),
+        );
+        if (!elementMatch && !JSON.stringify(value).toLowerCase().includes(needle)) {
+          return false;
+        }
+      }
+      continue;
+    }
     const text = typeof value === "string" ? value : JSON.stringify(value);
     if (predicate.equals !== undefined && text !== predicate.equals) {
       return false;
@@ -231,20 +360,26 @@ export function buildWorkerThreadBotContext(input: {
   readonly originRoom: { readonly id: string; readonly slug: string; readonly name: string } | null;
   readonly lifetimeMinutes: number | null;
   readonly expiresAt: string | null;
+  readonly isRemote?: boolean | undefined;
 }): string {
   const originLine = input.originRoom
     ? `origin_channel: #${input.originRoom.slug} (${input.originRoom.name}, roomId=${input.originRoom.id})`
     : `origin_channel: direct message with @${input.botHandle}`;
   const lifetimeLine =
     input.lifetimeMinutes !== null && input.expiresAt !== null
-      ? `lifetime_budget: ${input.lifetimeMinutes}m (expires at ${input.expiresAt}). A visible one-shot thread.lifetime_expired event is active on this thread (inspect via event_list_upcoming). Work efficiently, settle when complete, or flag blockers before time runs out.`
+      ? input.isRemote
+        ? `lifetime_budget: ${input.lifetimeMinutes}m (expires at ${input.expiresAt}). Work efficiently, settle when complete, or flag blockers before time runs out.`
+        : `lifetime_budget: ${input.lifetimeMinutes}m (expires at ${input.expiresAt}). A visible one-shot thread.lifetime_expired event is active on this thread (inspect via event_list_upcoming). Work efficiently, settle when complete, or flag blockers before time runs out.`
       : `lifetime_budget: none (work until settled or paused).`;
+  const reportingLine = input.isRemote
+    ? `reporting: You are running on a linked remote environment for @${input.botHandle}. Your turn completion, failures, and pending user-input requests are relayed automatically to @${input.botHandle}; put your final status or blockers in your assistant reply. Local event_emit/event_schedule calls stay on this machine's event bus and do not cross back to @${input.botHandle}.`
+    : `reporting: Use notify_bot({ urgency: 1..5, message }) (1=ambient, 2=low, 3=normal, 4=high, 5=critical) to send progress updates or blockers back to @${input.botHandle}. Blocking UI requests (questions, approvals, secret requests, email drafts) automatically wake @${input.botHandle} (secret values are never shared). Use event_schedule, event_edit, event_source_upsert, event_listen, and event_list_upcoming to schedule one-off reminders, recurring check-ins, or wait on events.`;
   return [
     `<bot_worker_context>`,
     `owning_bot: ${input.botName} (@${input.botHandle}, botId=${input.botId})`,
     originLine,
     lifetimeLine,
-    `reporting: Use notify_bot({ urgency: "silent" | "when_idle" | "interrupt", message }) to send progress updates or blockers back to @${input.botHandle}. Blocking UI requests (questions, approvals, secret requests, email drafts) automatically wake @${input.botHandle} (secret values are never shared). Use event_list_upcoming / event_listen to inspect your deadline or wait on an external event or one-shot timer.`,
+    reportingLine,
     `</bot_worker_context>`,
   ].join("\n");
 }
@@ -278,9 +413,9 @@ export function buildBotSystemPromptAddendum(
     `- You may answer worker questions via \`t3_pending_request\`, decline/discard unnecessary secret requests, email drafts, or approvals via \`bot_decline_request\` (never approve/send), or bubble a pending card inline via \`send_bot_message\` with \`actionRef\`.`,
     ``,
     `## Memory & Past Thread Recall`,
-    `- Maintain 4 compact memory layers via \`bot_memory\`: coreMemory, openItches (dated codebase annoyances / out-of-scope desires with [thread:<id>] pointers), recentJournal, and threadIndex (newest-first summary index of active and settled threads).`,
+    `- Maintain your persistent Markdown memory document via \`bot_memory\` (organize freely with Markdown headings such as ## Notes, ## Recent Journal, and ## Thread Index; keep newest \`[thread:<id>]\` pointers near the top).`,
     `- Use \`bot_list_threads\` (with \`status: "all" | "active" | "settled"\` and \`query\`) and \`t3_thread_read\` whenever you need full detail from any past thread.`,
-    `- Use \`event_listen\`, \`event_list_upcoming\`, and \`event_cancel_listener\` to subscribe to events or inspect upcoming timers. Bots are event receivers only; owned worker threads act as bot-scoped event sources.`,
+    `- Use \`event_schedule\`, \`event_edit\`, \`event_source_upsert\`, \`event_listen\`, \`event_list_upcoming\`, and \`event_cancel_listener\` to manage one-off events, recurring event sources, and listeners (bot_inbox listeners map event urgency 1..5 through \`whenIdleMinUrgency\` and \`interruptMinUrgency\` cutoffs).`,
   ];
 
   if (bot.personaPrompt.trim().length > 0) {
@@ -292,22 +427,8 @@ export function buildBotSystemPromptAddendum(
 }
 
 function formatMemoryBlock(memory: BotMemory): string {
-  const parts: Array<string> = [];
-  if (memory.coreMemory.trim()) {
-    parts.push(`### Core memory\n${memory.coreMemory.trim()}`);
-  }
-  if (memory.openItches.trim()) {
-    parts.push(`### Open itches & project impressions\n${memory.openItches.trim()}`);
-  }
-  if (memory.recentJournal.trim()) {
-    parts.push(`### Recent journal\n${memory.recentJournal.trim()}`);
-  }
-  if (memory.threadIndex.trim()) {
-    parts.push(
-      `### Past threads index (newest first; call t3_thread_read for full detail)\n${memory.threadIndex.trim()}`,
-    );
-  }
-  return parts.length > 0 ? parts.join("\n\n") : "(No saved memories yet.)";
+  const trimmed = memory.markdown.trim();
+  return trimmed.length > 0 ? trimmed : "(No saved memories yet.)";
 }
 
 function formatChannelsBlock(channels: ReadonlyArray<BotChannelDigest>): string {
@@ -356,7 +477,8 @@ function formatOwnedThreadsBlock(threads: ReadonlyArray<BotOwnedThreadDigest>): 
     const summary = thread.episodeSummary?.trim()
       ? `: ${thread.episodeSummary.trim().slice(0, 180)}`
       : "";
-    return `- [thread:${thread.threadId}]${project}${room} [${thread.status}${settledTag}${lifetime}, updated ${thread.updatedAt}]: ${thread.title}${summary}`;
+    const envTag = thread.environmentId ? ` [env:${thread.environmentId}]` : "";
+    return `- [thread:${thread.threadId}]${envTag}${project}${room} [${thread.status}${settledTag}${lifetime}, updated ${thread.updatedAt}]: ${thread.title}${summary}`;
   };
   const blocks: Array<string> = [];
   if (active.length > 0) {
@@ -421,7 +543,7 @@ export function buildBotTurnPrompt(input: BotTurnContextInput): string {
     return `${headerLines.join("\n")}${roomTranscriptBlock}${prefixBlock}\n\nAn urgent event arrived in your inbox. Inspect relevant threads or channels and message the user via send_bot_message (in the appropriate roomId or DM) if it warrants their attention.`;
   }
 
-  return `${headerLines.join("\n")}${prefixBlock}\n\nScheduled heartbeat across all your channels. Review your channel-scoped inbox, owned threads, and open itches. If you discover something worth raising or want to follow up proactively, call send_bot_message (targeting the right roomId or DM). If nothing needs attention, stay silent (do not call send_bot_message).`;
+  return `${headerLines.join("\n")}${prefixBlock}\n\nScheduled heartbeat across all your channels. Review your channel-scoped inbox, owned threads, and open follow-ups. If you discover something worth raising or want to follow up proactively, call send_bot_message (targeting the right roomId or DM). If nothing needs attention, stay silent (do not call send_bot_message).`;
 }
 
 function compactThreadTranscriptForStage1(
@@ -479,7 +601,7 @@ export function buildStage2ReflectionPrompt(input: {
       ? input.episodes
           .map((ep, idx) =>
             [
-              `### Episode ${idx + 1}: "${ep.threadTitle}" (${ep.projectName ?? "no project"}, ${ep.occurredDate}, [thread:${ep.threadId}])`,
+              `### Episode ${idx + 1}: "${ep.threadTitle}" (${ep.projectName ?? "no project"}, ${ep.occurredDate}, ${formatEpisodeThreadToken(ep)})`,
               `- Summary: ${ep.episodeSummary}`,
               ep.userAndDynamic ? `- User & dynamic: ${ep.userAndDynamic}` : null,
               ep.frictionAndAnnoyances
@@ -499,7 +621,7 @@ export function buildStage2ReflectionPrompt(input: {
     `You are "${input.bot.name}" running your daily memory consolidation (dreaming pass) on ${input.nowDate}.`,
     input.bot.personaPrompt.trim() ? `Your persona: ${input.bot.personaPrompt.trim()}` : "",
     ``,
-    `Current 4-layer memory:`,
+    `Current memory (Markdown):`,
     formatMemoryBlock(input.bot.memory),
     ``,
     `New episodes to fold:`,
@@ -512,8 +634,8 @@ export function buildStage2ReflectionPrompt(input: {
         ]
       : []),
     ``,
-    `Update all 4 layers concisely (keep newest entries at the TOP of threadIndex with [thread:<id>] pointers).`,
-    `Return ONLY valid JSON: { "coreMemory": "...", "openItches": "...", "recentJournal": "...", "threadIndex": "..." }`,
+    `Update your Markdown memory document concisely using clean Markdown headings (preserve the user's structure and keep newest [thread:<id>] entries near the top of ## Thread Index).`,
+    `Return ONLY valid JSON: { "markdown": "..." }`,
   ]
     .filter((line) => line !== undefined)
     .join("\n");
@@ -534,6 +656,7 @@ export function buildFallbackEpisodeCard(input: Stage1ExtractionInput): Stage1Ep
     lastAssistant,
   );
   return {
+    ...(input.environmentId ? { environmentId: input.environmentId } : {}),
     threadId: input.threadId,
     threadTitle: input.threadTitle,
     projectName: input.projectName,
@@ -548,73 +671,55 @@ export function buildFallbackEpisodeCard(input: Stage1ExtractionInput): Stage1Ep
 export function mergeEpisodesIntoMemoryDeterministically(
   current: BotMemory,
   episodes: ReadonlyArray<Stage1EpisodeCard>,
-): Pick<BotMemory, "coreMemory" | "openItches" | "recentJournal" | "threadIndex"> {
+): Pick<BotMemory, "markdown"> {
   if (episodes.length === 0) {
-    return {
-      coreMemory: current.coreMemory,
-      openItches: current.openItches,
-      recentJournal: current.recentJournal,
-      threadIndex: current.threadIndex,
-    };
+    return { markdown: capMemoryMarkdown(current.markdown) };
   }
 
-  const newJournalLines = episodes.map(
-    (episode) =>
-      `- [${episode.occurredDate}${episode.projectName ? ` · ${episode.projectName}` : ""}] ${episode.episodeSummary} [thread:${episode.threadId}]`,
-  );
-  const newItchLines = episodes.flatMap((episode) => {
-    const items: Array<string> = [];
-    const proj = episode.projectName ?? "General";
-    if (episode.frictionAndAnnoyances.trim()) {
-      items.push(
-        `- [${episode.occurredDate} · ${proj}] Friction: ${episode.frictionAndAnnoyances.trim()} [thread:${episode.threadId}]`,
-      );
-    }
-    if (episode.unfinishedBusiness.trim()) {
-      items.push(
-        `- [${episode.occurredDate} · ${proj}] Unfinished: ${episode.unfinishedBusiness.trim()} [thread:${episode.threadId}]`,
-      );
-    }
-    return items;
-  });
+  const newJournalLines = episodes
+    .map(
+      (episode) =>
+        `- [${episode.occurredDate}${episode.projectName ? ` · ${episode.projectName}` : ""}] ${episode.episodeSummary} ${formatEpisodeThreadToken(episode)}`,
+    )
+    .reverse();
 
-  const existingJournalLines = current.recentJournal
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const combinedJournal = [...newJournalLines.reverse(), ...existingJournalLines]
-    .slice(0, 40)
-    .join("\n");
-
-  const existingItchLines = current.openItches
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const combinedItches = [...newItchLines.reverse(), ...existingItchLines].slice(0, 30).join("\n");
-
-  const replacedIds = new Set(episodes.map((episode) => `[thread:${episode.threadId}]`));
-  const existingIndexLines = current.threadIndex
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => {
-      if (!line) return false;
-      for (const token of replacedIds) {
-        if (line.includes(token)) return false;
+  const newNoteLines = episodes
+    .flatMap((episode) => {
+      const items: Array<string> = [];
+      const proj = episode.projectName ?? "General";
+      const token = formatEpisodeThreadToken(episode);
+      if (episode.frictionAndAnnoyances.trim()) {
+        items.push(
+          `- [${episode.occurredDate} · ${proj}] Friction: ${episode.frictionAndAnnoyances.trim()} ${token}`,
+        );
       }
-      return true;
-    });
-  const newIndexLines = episodes.map((episode) => {
-    const proj = episode.projectName ? `[${episode.projectName}] ` : "";
-    const summary = episode.episodeSummary.trim().slice(0, 220);
-    return `- [${episode.occurredDate}] ${proj}${episode.threadTitle}: ${summary} [thread:${episode.threadId}]`;
-  });
-  // Newest entries at the TOP so character capping never drops the newest thread pointers.
-  const combinedIndex = [...newIndexLines.reverse(), ...existingIndexLines].slice(0, 60).join("\n");
+      if (episode.unfinishedBusiness.trim()) {
+        items.push(
+          `- [${episode.occurredDate} · ${proj}] Follow-up: ${episode.unfinishedBusiness.trim()} ${token}`,
+        );
+      }
+      return items;
+    })
+    .reverse();
 
-  return {
-    coreMemory: capMemorySection(current.coreMemory),
-    openItches: capMemorySection(combinedItches),
-    recentJournal: capMemorySection(combinedJournal),
-    threadIndex: capMemorySection(combinedIndex),
-  };
+  const replacedIds = new Set(episodes.map((episode) => formatEpisodeThreadToken(episode)));
+  const newIndexLines = episodes
+    .map((episode) => {
+      const proj = episode.projectName ? `[${episode.projectName}] ` : "";
+      const summary = episode.episodeSummary.trim().slice(0, 220);
+      return `- [${episode.occurredDate}] ${proj}${episode.threadTitle}: ${summary} ${formatEpisodeThreadToken(episode)}`;
+    })
+    .reverse();
+
+  let next = current.markdown;
+  next = upsertMarkdownSection(next, "Recent Journal", newJournalLines, { maxLines: 40 });
+  if (newNoteLines.length > 0) {
+    next = upsertMarkdownSection(next, "Notes", newNoteLines, { maxLines: null });
+  }
+  next = upsertMarkdownSection(next, "Thread Index", newIndexLines, {
+    replaceToken: replacedIds,
+    maxLines: 60,
+  });
+
+  return { markdown: capMemoryMarkdown(next) };
 }

@@ -341,7 +341,20 @@ describe("resolveThreadListV2SwipeActions", () => {
     ).toBe("snooze");
 
     const layout = buildThreadListV2Items({
-      threads: [{ ...thread, snoozedAt: NOW, snoozedUntil: "2026-06-03T00:00:00.000Z" }],
+      threads: [
+        {
+          ...thread,
+          snoozedAt: NOW,
+          snoozedEventListeners: [
+            {
+              listenerId: "evtlis:snooze:t" as never,
+              label: "Snooze",
+              sourceKind: "timer",
+              nextFireAt: "2026-06-03T00:00:00.000Z",
+            },
+          ],
+        },
+      ],
       environmentId: null,
       searchQuery: "",
       now: NOW,
@@ -404,14 +417,28 @@ describe("getThreadListV2OrderedSection", () => {
       makeThread({
         id: ThreadId.make("snoozed"),
         title: "Snoozed",
-        snoozedUntil: "2026-06-03T10:00:00.000Z",
+        snoozedEventListeners: [
+          {
+            listenerId: "evtlis:snooze:snoozed" as never,
+            label: "Snooze",
+            sourceKind: "timer",
+            nextFireAt: "2026-06-03T10:00:00.000Z",
+          },
+        ],
         snoozedAt: NOW,
       }),
       makeThread({
         id: ThreadId.make("pinned-snoozed"),
         title: "Pinned snoozed",
         pinnedAt: NOW,
-        snoozedUntil: "2026-06-03T10:00:00.000Z",
+        snoozedEventListeners: [
+          {
+            listenerId: "evtlis:snooze:pinned-snoozed" as never,
+            label: "Snooze",
+            sourceKind: "timer",
+            nextFireAt: "2026-06-03T10:00:00.000Z",
+          },
+        ],
         snoozedAt: NOW,
       }),
     ];
@@ -436,13 +463,27 @@ describe("buildThreadListV2Items", () => {
         makeThread({
           id: ThreadId.make("snoozed"),
           title: "Snoozed",
-          snoozedUntil: "2026-06-03T09:00:00.000Z",
+          snoozedEventListeners: [
+            {
+              listenerId: "evtlis:snooze:snoozed" as never,
+              label: "Snooze",
+              sourceKind: "timer",
+              nextFireAt: "2026-06-03T09:00:00.000Z",
+            },
+          ],
           snoozedAt: "2026-06-01T12:00:00.000Z",
         }),
         makeThread({
           id: ThreadId.make("woken"),
           title: "Woken",
-          snoozedUntil: "2026-06-01T18:00:00.000Z",
+          snoozedEventListeners: [
+            {
+              listenerId: "evtlis:snooze:woken" as never,
+              label: "Snooze",
+              sourceKind: "timer",
+              nextFireAt: "2026-06-01T18:00:00.000Z",
+            },
+          ],
           snoozedAt: "2026-06-01T12:00:00.000Z",
         }),
       ],
@@ -485,7 +526,14 @@ describe("buildThreadListV2Items", () => {
           id: ThreadId.make("pinned-snoozed"),
           title: "Pinned and snoozed",
           pinnedAt: "2026-06-01T12:00:00.000Z",
-          snoozedUntil: "2026-06-03T09:00:00.000Z",
+          snoozedEventListeners: [
+            {
+              listenerId: "evtlis:snooze:pinned-snoozed" as never,
+              label: "Snooze",
+              sourceKind: "timer",
+              nextFireAt: "2026-06-03T09:00:00.000Z",
+            },
+          ],
           snoozedAt: "2026-06-01T11:00:00.000Z",
         }),
       ],
@@ -516,13 +564,27 @@ describe("buildThreadListV2Items", () => {
         makeThread({
           id: ThreadId.make("later"),
           title: "Wakes later",
-          snoozedUntil: "2026-06-03T09:00:00.000Z",
+          snoozedEventListeners: [
+            {
+              listenerId: "evtlis:snooze:later" as never,
+              label: "Snooze",
+              sourceKind: "timer",
+              nextFireAt: "2026-06-03T09:00:00.000Z",
+            },
+          ],
           snoozedAt: "2026-06-01T12:00:00.000Z",
         }),
         makeThread({
           id: ThreadId.make("sooner"),
           title: "Wakes sooner",
-          snoozedUntil: "2026-06-02T09:00:00.000Z",
+          snoozedEventListeners: [
+            {
+              listenerId: "evtlis:snooze:sooner" as never,
+              label: "Snooze",
+              sourceKind: "timer",
+              nextFireAt: "2026-06-02T09:00:00.000Z",
+            },
+          ],
           snoozedAt: "2026-06-01T12:00:00.000Z",
         }),
       ],
@@ -549,13 +611,27 @@ describe("buildThreadListV2Items", () => {
         makeThread({
           id: ThreadId.make("open"),
           title: "Open",
-          snoozedUntil: "2026-06-03T09:00:00.000Z",
+          snoozedEventListeners: [
+            {
+              listenerId: "evtlis:snooze:open" as never,
+              label: "Snooze",
+              sourceKind: "timer",
+              nextFireAt: "2026-06-03T09:00:00.000Z",
+            },
+          ],
           snoozedAt: "2026-06-01T12:00:00.000Z",
         }),
         makeThread({
           id: ThreadId.make("other"),
           title: "Other",
-          snoozedUntil: "2026-06-03T10:00:00.000Z",
+          snoozedEventListeners: [
+            {
+              listenerId: "evtlis:snooze:other" as never,
+              label: "Snooze",
+              sourceKind: "timer",
+              nextFireAt: "2026-06-03T10:00:00.000Z",
+            },
+          ],
           snoozedAt: "2026-06-01T12:00:00.000Z",
         }),
       ],
@@ -576,7 +652,14 @@ describe("buildThreadListV2Items", () => {
         makeThread({
           id: ThreadId.make("snoozed"),
           title: "Snoozed",
-          snoozedUntil: "2026-06-03T09:00:00.000Z",
+          snoozedEventListeners: [
+            {
+              listenerId: "evtlis:snooze:snoozed" as never,
+              label: "Snooze",
+              sourceKind: "timer",
+              nextFireAt: "2026-06-03T09:00:00.000Z",
+            },
+          ],
           snoozedAt: "2026-06-01T12:00:00.000Z",
         }),
       ],
@@ -950,7 +1033,14 @@ describe("buildThreadListV2ListItems", () => {
         makeThread({
           id: ThreadId.make("snoozed"),
           title: "snoozed",
-          snoozedUntil: "2026-06-03T09:00:00.000Z",
+          snoozedEventListeners: [
+            {
+              listenerId: "evtlis:snooze:snoozed" as never,
+              label: "Snooze",
+              sourceKind: "timer",
+              nextFireAt: "2026-06-03T09:00:00.000Z",
+            },
+          ],
           snoozedAt: "2026-06-01T12:00:00.000Z",
         }),
         makeThread({
@@ -1186,7 +1276,14 @@ describe("mobile move availability", () => {
         ...ordered[0]!,
         id: ThreadId.make("snoozed"),
         snoozedAt: NOW,
-        snoozedUntil: "2099-01-01T00:00:00.000Z",
+        snoozedEventListeners: [
+          {
+            listenerId: "evtlis:snooze:snoozed" as never,
+            label: "Snooze",
+            sourceKind: "timer",
+            nextFireAt: "2099-01-01T00:00:00.000Z",
+          },
+        ],
         pinOrderKey: section === "pinned" ? collision : null,
         activeOrderKey: section === "active" ? collision : null,
       };
@@ -1362,7 +1459,14 @@ describe("cross-section thread drops", () => {
       pinnedAt: NOW,
       settledOverride: "settled",
       snoozedAt: NOW,
-      snoozedUntil: "2099-01-01T00:00:00.000Z",
+      snoozedEventListeners: [
+        {
+          listenerId: "evtlis:snooze:t" as never,
+          label: "Snooze",
+          sourceKind: "timer",
+          nextFireAt: "2099-01-01T00:00:00.000Z",
+        },
+      ],
     });
     expect(threadDropLifecycle(thread, "active", NOW)).toEqual({
       pin: false,
@@ -1493,7 +1597,14 @@ describe("threadListV2ListItemsAreEqual", () => {
           id: ThreadId.make("wake"),
           title: "wake",
           snoozedAt: NOW,
-          snoozedUntil: isoAt(BASE_MS + 61 * MINUTE_MS),
+          snoozedEventListeners: [
+            {
+              listenerId: "evtlis:snooze:wake" as never,
+              label: "Snooze",
+              sourceKind: "timer",
+              nextFireAt: isoAt(BASE_MS + 61 * MINUTE_MS),
+            },
+          ],
         }),
       ],
       environmentId: null,
@@ -1570,7 +1681,14 @@ describe("thread list Woke marker", () => {
     title: "Woke",
     latestUserMessageAt: isoAt(BASE_MS - 90 * MINUTE_MS),
     snoozedAt: isoAt(BASE_MS - 60 * MINUTE_MS),
-    snoozedUntil: wokeAt,
+    snoozedEventListeners: [
+      {
+        listenerId: "evtlis:snooze:woke" as never,
+        label: "Snooze",
+        sourceKind: "timer",
+        nextFireAt: wokeAt,
+      },
+    ],
     lastVisitedAt: null,
   });
 
@@ -1598,14 +1716,26 @@ describe("thread list Woke marker", () => {
     expect(
       resolveThreadListV2WokeAt({ ...thread, lastVisitedAt: undefined }, { now: NOW }),
     ).toBeNull();
-    expect(resolveThreadListV2WokeAt({ ...thread, snoozedUntil: null }, { now: NOW })).toBeNull();
+    expect(
+      resolveThreadListV2WokeAt(
+        { ...thread, snoozedEventListeners: [], lastSnoozeWakeAt: null },
+        { now: NOW },
+      ),
+    ).toBeNull();
   });
 
   it("keeps an early failure wake acknowledged after the scheduled time passes", () => {
     const completedAt = isoAt(BASE_MS - 2 * MINUTE_MS);
     const failed = makeThread({
       ...thread,
-      snoozedUntil: isoAt(BASE_MS + MINUTE_MS),
+      snoozedEventListeners: [
+        {
+          listenerId: "evtlis:snooze:failed" as never,
+          label: "Snooze",
+          sourceKind: "timer",
+          nextFireAt: isoAt(BASE_MS + MINUTE_MS),
+        },
+      ],
       runtime: {
         status: "failed",
         activeRunId: null,
@@ -1633,7 +1763,18 @@ describe("thread list Woke marker", () => {
   });
 
   it("updates a recycled row at the wake boundary even without a new shell or minute tick", () => {
-    const waking = { ...thread, snoozedUntil: isoAt(BASE_MS + 30_000) };
+    const wakeAt = isoAt(BASE_MS + 30_000);
+    const waking = {
+      ...thread,
+      snoozedEventListeners: [
+        {
+          listenerId: "evtlis:snooze:waking" as never,
+          label: "Snooze",
+          sourceKind: "timer" as const,
+          nextFireAt: wakeAt,
+        },
+      ],
+    };
     const layout = (now: string) =>
       buildThreadListV2Items({
         threads: [waking],
@@ -1651,7 +1792,7 @@ describe("thread list Woke marker", () => {
     const before = list(NOW)[0]!;
     const after = list(isoAt(BASE_MS + 37_500))[0]!;
     expect(before.type === "v2-thread" && before.item.wokeAt).toBeNull();
-    expect(after.type === "v2-thread" && after.item.wokeAt).toBe(waking.snoozedUntil);
+    expect(after.type === "v2-thread" && after.item.wokeAt).toBe(wakeAt);
     expect(after.type === "v2-thread" && after.timeLabel).toBe("");
     expect(threadListV2ListItemsAreEqual(before, after)).toBe(false);
   });
@@ -1857,7 +1998,14 @@ describe("Working section beta", () => {
           id: ThreadId.make("snoozed"),
           title: "snoozed",
           runtime: running,
-          snoozedUntil: "2026-06-03T09:00:00.000Z",
+          snoozedEventListeners: [
+            {
+              listenerId: "evtlis:snooze:snoozed" as never,
+              label: "Snooze",
+              sourceKind: "timer",
+              nextFireAt: "2026-06-03T09:00:00.000Z",
+            },
+          ],
           snoozedAt: "2026-06-01T12:00:00.000Z",
         }),
         makeThread({

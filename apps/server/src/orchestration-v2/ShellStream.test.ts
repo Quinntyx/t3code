@@ -292,8 +292,26 @@ describe("omitOlderSettledShells", () => {
   it("keeps older rows that are snoozed, live, or above a kept subagent or side chat, and still counts them", () => {
     const threads = [
       ...newest,
-      row("snoozed", 30, { snoozedUntil: DateTime.makeUnsafe(101 * DAY) }),
-      row("woke", 30, { snoozedUntil: DateTime.makeUnsafe(99 * DAY) }),
+      row("snoozed", 30, {
+        snoozedEventListeners: [
+          {
+            listenerId: "evtlis:snooze:snoozed" as never,
+            label: "Snooze",
+            sourceKind: "timer",
+            nextFireAt: DateTime.formatIso(DateTime.makeUnsafe(101 * DAY)),
+          },
+        ],
+      }),
+      row("woke", 30, {
+        snoozedEventListeners: [
+          {
+            listenerId: "evtlis:snooze:woke" as never,
+            label: "Snooze",
+            sourceKind: "timer",
+            nextFireAt: DateTime.formatIso(DateTime.makeUnsafe(99 * DAY)),
+          },
+        ],
+      }),
       row("running", 30, { activityRunStatus: "running" }),
       row("parent", 30),
       shellFixture({

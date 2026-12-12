@@ -415,6 +415,9 @@ export const layerExecutor: Layer.Layer<
                         ...(message.notification === undefined
                           ? {}
                           : { notification: message.notification }),
+                        ...(message.triggerEventId === undefined
+                          ? {}
+                          : { triggerEventId: message.triggerEventId }),
                         ...(message.scheduledTaskId === undefined
                           ? {}
                           : { scheduledTaskId: message.scheduledTaskId }),
@@ -611,7 +614,7 @@ export const layerExecutor: Layer.Layer<
                 ),
               );
           case "scheduled-tasks.cleanup":
-            return resourceCleanup.cleanupScheduledTasks(effect.threadId).pipe(
+            return resourceCleanup.cleanupThreadEvents(effect.threadId).pipe(
               Effect.mapError(
                 (cause) =>
                   new OrchestrationEffectExecutionError({
@@ -713,6 +716,59 @@ export const layerExecutor: Layer.Layer<
                     }),
                 ),
               );
+          case "pr-watch.event-bus.publish":
+            return resourceCleanup
+              .publishPullRequestEvents(effect.threadId, effect.request.batches)
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestrationEffectExecutionError({
+                      effectId: effect.id,
+                      effectType: effect.request.type,
+                      cause,
+                    }),
+                ),
+              );
+          case "pr-watch.event-bus.sync":
+            return resourceCleanup.syncPullRequestWatch(effect.threadId, effect.request).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationEffectExecutionError({
+                    effectId: effect.id,
+                    effectType: effect.request.type,
+                    cause,
+                  }),
+              ),
+            );
+          case "thread.snooze.schedule":
+            return resourceCleanup
+              .scheduleThreadSnooze(
+                effect.threadId,
+                effect.request.snoozedUntil,
+                effect.request.snoozedAt,
+                effect.request.eventId,
+              )
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestrationEffectExecutionError({
+                      effectId: effect.id,
+                      effectType: effect.request.type,
+                      cause,
+                    }),
+                ),
+              );
+          case "thread.snooze.cancel":
+            return resourceCleanup.cancelThreadSnooze(effect.threadId, effect.request.reason).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationEffectExecutionError({
+                    effectId: effect.id,
+                    effectType: effect.request.type,
+                    cause,
+                  }),
+              ),
+            );
         }
       }),
     });

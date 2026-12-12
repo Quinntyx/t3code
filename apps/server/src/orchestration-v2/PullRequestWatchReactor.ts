@@ -1,8 +1,13 @@
 import {
   CommandId,
+  EventSourceId,
   isOrchestrationV2WorkActive,
+  isSystemManagedEventSourceId,
   MessageId,
+  StreamEventId,
+  type EventSource,
   type OrchestrationV2Notification,
+  type ProjectId,
   type PullRequestActivity,
   type PullRequestComment,
   type PullRequestDetail,
@@ -10,7 +15,7 @@ import {
   type PullRequestThreadCommentsResult,
   type ThreadPullRequestLink,
   type ThreadId,
-  type ThreadPullRequestWatch,
+  ThreadPullRequestWatch,
 } from "@t3tools/contracts";
 import { commandIndicatesFailure } from "@t3tools/shared/toolOutput";
 import {
@@ -26,6 +31,8 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FiberMap from "effect/FiberMap";
@@ -41,18 +48,35 @@ import {
   type ProviderChangeRequestWatchFingerprint,
   PullRequestProviderError,
 } from "@t3tools/source-control-core/server/PullRequestProvider";
+import * as EventBusService from "../bots/EventBusService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import {
+  retirePullRequestWatchBinding,
+  syncPullRequestWatchBinding,
+} from "./ResourceCleanupService.ts";
 import { isTerminalRunStatus } from "./ThreadManagementService.ts";
 import {
   combinePullRequestWatchWakes,
   evaluatePullRequestWatch,
   PULL_REQUEST_WATCH_NO_CHECKS_MS,
+  pullRequestChangeEventTypes,
   pullRequestWatchEndMessage,
+  pullRequestWatchListenerId,
   pullRequestWatchMessage,
+  pullRequestWatchSourceId,
 } from "./pullRequestWatch.ts";
+
+const ThreadPullRequestWatchJsonSchema = Schema.fromJsonString(ThreadPullRequestWatch);
+const decodeThreadPullRequestWatchJsonOption = Schema.decodeOption(
+  ThreadPullRequestWatchJsonSchema,
+);
+const encodeThreadPullRequestWatchJsonOption = Schema.encodeOption(
+  ThreadPullRequestWatchJsonSchema,
+);
 
 /** Checks take minutes; faster sweeps waste the account's shared host quota. */
 const SWEEP_MINUTES = 2;
@@ -122,6 +146,7 @@ interface HeldWake {
   readonly next: ThreadPullRequestWatch | null;
   readonly endedWatch?: ThreadPullRequestWatch;
   readonly wake: Wake;
+  readonly eventTypes: ReadonlyArray<string>;
   readonly reason?: WatchEndReason;
 }
 
@@ -248,8 +273,18 @@ export const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const pullRequests = yield* PullRequestService.PullRequestService;
   const random = yield* SecureRandom.SecureRandom;
+  const eventBusOption = yield* Effect.serviceOption(EventBusService.EventBusService);
+  const projectServiceOption = yield* Effect.serviceOption(ProjectService.ProjectService);
   const bootedAt = yield* Clock.currentTimeMillis;
   const lives = new Map<string, WatchLife>();
+  const standaloneWatchStates = new Map<EventSourceId, ThreadPullRequestWatch>();
+  let observedByPrKey = new Map<
+    string,
+    {
+      readonly detail: PullRequestDetail;
+      readonly remarks: ReadonlyArray<PullRequestComment> | null;
+    }
+  >();
 
   const lifeOf = (target: WatchTarget): WatchLife => {
     const existing = lives.get(lifeKey(target));
@@ -332,6 +367,154 @@ export const make = Effect.gen(function* () {
     number: link.number,
   });
 
+  const syncEventBusWatchState = Effect.fn("PullRequestWatchReactor.syncEventBusWatchState")(
+    function* (target: WatchTarget, next: ThreadPullRequestWatch | null) {
+      if (Option.isNone(eventBusOption)) return;
+      const eventBus = eventBusOption.value;
+      const key = threadPullRequestKeyOf(target.link);
+      const sourceId = pullRequestWatchSourceId(target.thread.id, key);
+      const listenerId = pullRequestWatchListenerId(target.thread.id, key);
+      if (next === null) {
+        yield* retirePullRequestWatchBinding(eventBus, {
+          threadId: target.thread.id,
+          sourceId,
+          listenerId,
+          host: normalizeThreadPullRequestKey(target.link).host,
+          repository: target.link.repository,
+          number: target.link.number,
+          url: target.link.url,
+        });
+        return;
+      }
+      const until = next.until ?? "checks";
+      const awaitMode = until === "merged" || next.checksPending !== false ? "working" : "none";
+      yield* eventBus
+        .awaitListeners({
+          threadId: target.thread.id,
+          listenerIds: [listenerId],
+          awaitMode,
+        })
+        .pipe(Effect.ignore);
+    },
+  );
+
+  const ensureEventBusWatchListener = Effect.fn(
+    "PullRequestWatchReactor.ensureEventBusWatchListener",
+  )(function* (target: WatchTarget): Effect.fn.Return<boolean> {
+    if (Option.isNone(eventBusOption)) return false;
+    const eventBus = eventBusOption.value;
+    const key = threadPullRequestKeyOf(target.link);
+    const sourceId = pullRequestWatchSourceId(target.thread.id, key);
+    const listenerId = pullRequestWatchListenerId(target.thread.id, key);
+    const exists = yield* eventBus.hasListener(listenerId).pipe(Effect.orElseSucceed(() => false));
+    if (exists) return true;
+    // Domain watches started from web/mobile or present before upgrade may not yet have their
+    // Event Bus source/listener bound when the first sweep lands; bind them idempotently here so
+    // every watch entry point wakes consistently through the Event Bus.
+    const identity = identityOf(target.link);
+    const bound = yield* Effect.gen(function* () {
+      const threadShell = yield* projections
+        .getThreadProjection(target.thread.id)
+        .pipe(Effect.orElseSucceed(() => null));
+      yield* syncPullRequestWatchBinding(eventBus, {
+        threadId: target.thread.id,
+        sourceId,
+        listenerId,
+        host: identity.host,
+        repository: identity.repository,
+        number: identity.number,
+        url: target.link.url,
+        until: target.watch.until,
+        checksPending: target.watch.checksPending,
+        watchStartedAt: target.watch.startedAt,
+        ...(threadShell !== null
+          ? {
+              runtimeMode: threadShell.thread.runtimeMode,
+              interactionMode: threadShell.thread.interactionMode,
+            }
+          : {}),
+      });
+      return true;
+    }).pipe(Effect.orElseSucceed(() => false));
+    return bound;
+  });
+
+  const PR_EVENT_PRIORITY: ReadonlyArray<string> = [
+    "pr.merged",
+    "pr.closed",
+    "pr.conflict",
+    "pr.checks_failed",
+    "pr.review_received",
+    "pr.comment_received",
+    "pr.checks_passed",
+    "pr.updated",
+  ];
+
+  const emitPullRequestEventBusEvents = Effect.fn(
+    "PullRequestWatchReactor.emitPullRequestEventBusEvents",
+  )(function* (input: {
+    readonly batchKey?: string;
+    readonly sourceId: EventSourceId;
+    readonly scope: EventSource["scope"];
+    readonly eventTypes: ReadonlyArray<string>;
+    readonly host: string;
+    readonly repository: string;
+    readonly number: number;
+    readonly url: string;
+    readonly wake: Wake;
+    readonly watchEnded?: boolean;
+  }) {
+    if (Option.isNone(eventBusOption)) return;
+    const eventBus = eventBusOption.value;
+    const orderedTypes =
+      input.eventTypes.length > 0
+        ? [...new Set(input.eventTypes)].toSorted((a, b) => {
+            const ai = PR_EVENT_PRIORITY.indexOf(a);
+            const bi = PR_EVENT_PRIORITY.indexOf(b);
+            return (ai === -1 ? 999 : ai) - (bi === -1 ? 999 : bi);
+          })
+        : ["pr.updated"];
+    // Emit every constituent PR change event in a single batch with deterministic eventIds so
+    // exact listeners (e.g. `pr.review_received`) match while `pr.*` listeners receive ONE
+    // consolidated EventGroup, and transient DB retries remain idempotent.
+    const batchInputs = orderedTypes.map((eventType) => {
+      const highUrgency =
+        eventType === "pr.checks_failed" ||
+        eventType === "pr.conflict" ||
+        eventType === "pr.review_received";
+      return {
+        sourceId: input.sourceId,
+        eventType,
+        scope: input.scope,
+        urgency: (highUrgency ? 4 : 3) as 3 | 4,
+        title: input.wake.notification.summary,
+        payload: {
+          host: input.host,
+          repository: input.repository,
+          number: input.number,
+          url: input.url,
+          changes: orderedTypes,
+          summary: input.wake.notification.summary,
+          outcome: input.wake.notification.outcome,
+          message: input.wake.text,
+          watchEnded: input.watchEnded ?? false,
+        },
+      };
+    });
+    const eventIds =
+      input.batchKey === undefined
+        ? undefined
+        : orderedTypes.map((eventType, index) =>
+            StreamEventId.make(`evt:pr:${input.batchKey}:${index}:${eventType}`),
+          );
+    yield* eventBus
+      .emitBatch(batchInputs, {
+        authority: { kind: "system" },
+        ...(eventIds === undefined ? {} : { eventIds }),
+      })
+      .pipe(Effect.retry({ times: 3, schedule: Schedule.spaced(Duration.millis(100)) }));
+  });
+
   /**
    * The orchestrator applies this only while the same watch is on, so a stop or restart
    * that lands during the host read wins.
@@ -356,6 +539,7 @@ export const make = Effect.gen(function* () {
         ? {}
         : { wake: { ...wake, messageId: MessageId.make(`message:pr-watch:${uuid}`) } }),
     });
+    yield* syncEventBusWatchState(target, next);
   });
 
   const giveUp = (target: WatchTarget, cause: Cause.Cause<PullRequestService.PullRequestError>) => {
@@ -477,8 +661,96 @@ export const make = Effect.gen(function* () {
   let held: Array<HeldWake> = [];
   const hold = (wake: HeldWake) => Effect.sync(() => void held.push(wake));
 
-  const sendOne = (item: HeldWake) =>
-    record(item.target, item.next, item.wake, item.endedWatch).pipe(
+  const isWatchStillActive = Effect.fn("PullRequestWatchReactor.isWatchStillActive")(function* (
+    target: WatchTarget,
+  ): Effect.fn.Return<boolean> {
+    const threads = yield* projections
+      .getThreadsWithPullRequests(target.thread.id)
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<never>));
+    const thread = threads.find((entry) => entry.id === target.thread.id);
+    if (thread === undefined) return false;
+    const key = threadPullRequestKeyOf(target.link);
+    const link = visibleThreadPullRequests(thread.pullRequests ?? []).find(
+      (entry) => threadPullRequestKeyOf(entry) === key,
+    );
+    return link?.watch !== undefined && link.watch.startedAt === target.watch.startedAt;
+  });
+
+  const sendOne = Effect.fn("PullRequestWatchReactor.sendOne")(function* (item: HeldWake) {
+    if (Option.isSome(eventBusOption)) {
+      const key = threadPullRequestKeyOf(item.target.link);
+      const sourceId = pullRequestWatchSourceId(item.target.thread.id, key);
+      const identity = identityOf(item.target.link);
+      const uuid = yield* random.uuidV4();
+      yield* Effect.gen(function* () {
+        if (!(yield* isWatchStillActive(item.target))) {
+          return;
+        }
+        const hasListener = yield* ensureEventBusWatchListener(item.target);
+        if (!hasListener) {
+          // Do not advance or retire the watch baseline if Event Bus binding failed transiently;
+          // retrying on the next pass preserves the transition and its wake.
+          return;
+        }
+        // Commit the Orchestrator watch watermark and enqueue the replay-safe Event Bus
+        // publication effect atomically in one transaction (zero lost wakes, zero ghost wakes).
+        const dispatched = yield* engine.dispatch({
+          type: "thread.pull-request-watch.sync",
+          commandId: CommandId.make(`server:pr-watch:${item.target.thread.id}:${uuid}`),
+          threadId: item.target.thread.id,
+          ...identity,
+          startedAt: item.target.watch.startedAt,
+          watch: item.next,
+          ...checksPendingBeforeOf(item.target),
+          ...(item.endedWatch === undefined ? {} : { endedWatch: item.endedWatch }),
+          ...(hasListener
+            ? {
+                eventBusPublish: [
+                  {
+                    batchKey: `${item.target.thread.id}:${key}:${uuid}`,
+                    sourceId,
+                    eventTypes: [...item.eventTypes],
+                    host: identity.host,
+                    repository: identity.repository,
+                    number: identity.number,
+                    url: item.target.link.url,
+                    wakeText: item.wake.text,
+                    wakeSummary: item.wake.notification.summary,
+                    watchEnded: item.next === null,
+                    watchStartedAt: item.target.watch.startedAt,
+                    outcome: item.wake.notification.outcome,
+                  },
+                ],
+              }
+            : {}),
+        });
+        if (dispatched.storedEvents.length === 0) {
+          return;
+        }
+        // When `hasListener && item.next === null`, post-publish cleanup runs inside the
+        // `pr-watch.event-bus.publish` outbox effect AFTER emitBatch succeeds so the source and
+        // listener are never deleted before the terminal event publishes.
+        if (!(hasListener && item.next === null)) {
+          yield* syncEventBusWatchState(item.target, item.next);
+        }
+        if (hasListener) {
+          yield* woke(item.target);
+        }
+        if (item.reason !== undefined) {
+          yield* ended(item.target, item.reason);
+        }
+      }).pipe(
+        Effect.catchCause((cause) => {
+          lastReads.delete(item.groupKey);
+          return logFailure("pull request watch Event Bus update failed", {
+            threadId: item.target.thread.id,
+            pullRequest: item.groupKey,
+          })(cause);
+        }),
+      );
+      return;
+    }
+    yield* record(item.target, item.next, item.wake, item.endedWatch).pipe(
       Effect.tap(() => woke(item.target)),
       Effect.tap(() => (item.reason === undefined ? Effect.void : ended(item.target, item.reason))),
       Effect.catchCause((cause) => {
@@ -489,10 +761,84 @@ export const make = Effect.gen(function* () {
         })(cause);
       }),
     );
+  });
 
   const sendTogether = Effect.fn("PullRequestWatchReactor.sendTogether")(function* (
     items: readonly [HeldWake, ...ReadonlyArray<HeldWake>],
   ) {
+    if (Option.isSome(eventBusOption)) {
+      const uuid = yield* random.uuidV4();
+      const activeItems: Array<{ readonly item: HeldWake; readonly hasListener: boolean }> = [];
+      for (const item of items) {
+        if (!(yield* isWatchStillActive(item.target))) continue;
+        const hasListener = yield* ensureEventBusWatchListener(item.target);
+        if (!hasListener) continue;
+        activeItems.push({ item, hasListener });
+      }
+      if (activeItems.length === 0) {
+        return;
+      }
+      const [activeFirst, ...activeRest] = activeItems;
+      const activeFirstIdentity = identityOf(activeFirst!.item.target.link);
+      const eventBusPublish = activeItems
+        .filter((entry) => entry.hasListener)
+        .map(({ item }) => {
+          const itemKey = threadPullRequestKeyOf(item.target.link);
+          const itemIdentity = identityOf(item.target.link);
+          return {
+            batchKey: `${item.target.thread.id}:${itemKey}:${uuid}`,
+            sourceId: pullRequestWatchSourceId(item.target.thread.id, itemKey),
+            eventTypes: [...item.eventTypes],
+            host: itemIdentity.host,
+            repository: itemIdentity.repository,
+            number: itemIdentity.number,
+            url: item.target.link.url,
+            wakeText: item.wake.text,
+            wakeSummary: item.wake.notification.summary,
+            watchEnded: item.next === null,
+            watchStartedAt: item.target.watch.startedAt,
+            outcome: item.wake.notification.outcome,
+          };
+        });
+      // Commit the batch watch watermark and enqueue transactional Event Bus publication in one
+      // transaction; dispatch failure propagates so `sendHeld` can fall back cleanly to `sendOne`.
+      const dispatched = yield* engine.dispatch({
+        type: "thread.pull-request-watch.sync",
+        commandId: CommandId.make(`server:pr-watch:${activeFirst!.item.target.thread.id}:${uuid}`),
+        threadId: activeFirst!.item.target.thread.id,
+        ...activeFirstIdentity,
+        startedAt: activeFirst!.item.target.watch.startedAt,
+        watch: activeFirst!.item.next,
+        ...checksPendingBeforeOf(activeFirst!.item.target),
+        ...(activeFirst!.item.endedWatch === undefined
+          ? {}
+          : { endedWatch: activeFirst!.item.endedWatch }),
+        others: activeRest.map(({ item }) => ({
+          ...identityOf(item.target.link),
+          startedAt: item.target.watch.startedAt,
+          watch: item.next,
+          ...checksPendingBeforeOf(item.target),
+          ...(item.endedWatch === undefined ? {} : { endedWatch: item.endedWatch }),
+          ...(item.wake.includesRemarks === true ? { includesRemarks: true } : {}),
+        })),
+        ...(eventBusPublish.length > 0 ? { eventBusPublish } : {}),
+      });
+      if (dispatched.storedEvents.length === 0) {
+        return;
+      }
+      for (const { item, hasListener } of activeItems) {
+        if (!(hasListener && item.next === null)) {
+          yield* syncEventBusWatchState(item.target, item.next);
+        }
+        if (hasListener) {
+          yield* woke(item.target);
+        }
+        if (item.reason !== undefined) {
+          yield* ended(item.target, item.reason);
+        }
+      }
+      return;
+    }
     const [first, ...rest] = items;
     const uuid = yield* random.uuidV4();
     yield* engine.dispatch({
@@ -573,6 +919,7 @@ export const make = Effect.gen(function* () {
             url: target.link.url,
             detail,
           }),
+          eventTypes: [reason === "merged" ? "pr.merged" : "pr.closed"],
           reason,
         });
   };
@@ -704,6 +1051,10 @@ export const make = Effect.gen(function* () {
       });
     }
     if (detail.state !== "open") {
+      observedByPrKey.set(threadPullRequestKeyOf(group.targets[0]!.link), {
+        detail,
+        remarks: null,
+      });
       lastReads.delete(group.key);
       return yield* eachTarget(group, (target) => finished(group.key, target, detail));
     }
@@ -732,6 +1083,10 @@ export const make = Effect.gen(function* () {
           fingerprint === null ? QUIET_REREAD_MS : FINGERPRINT_REREAD_MS,
         )
       : null;
+    observedByPrKey.set(threadPullRequestKeyOf(group.targets[0]!.link), {
+      detail,
+      remarks,
+    });
     lastReads.set(group.key, {
       at:
         plan.activity || last === undefined
@@ -759,6 +1114,7 @@ export const make = Effect.gen(function* () {
           }),
           includesRemarks: report.changes.some((change) => change.kind === "remarks"),
         };
+        const eventTypes = pullRequestChangeEventTypes(report.changes);
         // An ending watch keeps what this pass saw, so watching again starts from it.
         return hold(
           report.exhausted
@@ -768,19 +1124,221 @@ export const make = Effect.gen(function* () {
                 next: null,
                 endedWatch: report.next,
                 wake,
+                eventTypes,
                 reason: "comment-limit",
               }
-            : { groupKey: group.key, target, next: report.next, wake },
+            : { groupKey: group.key, target, next: report.next, wake, eventTypes },
         );
       }
       return watchesEqual(report.next, target.watch) ? Effect.void : record(target, report.next);
     });
   });
 
+  const resolveCandidateProjectsForStandalonePr = Effect.fn(
+    "PullRequestWatchReactor.resolveCandidateProjectsForStandalonePr",
+  )(function* (): Effect.fn.Return<ReadonlyArray<ProjectId>> {
+    if (Option.isNone(projectServiceOption)) return [];
+    const projects = yield* projectServiceOption.value
+      .listShells()
+      .pipe(Effect.orElseSucceed(() => []));
+    const served: Array<ProjectId> = [];
+    for (const project of projects) {
+      const serves = yield* pullRequests
+        .servesProject(project.id)
+        .pipe(Effect.orElseSucceed(() => false));
+      if (serves) served.push(project.id);
+    }
+    return served.length > 0 ? served : projects.map((p) => p.id);
+  });
+
+  const pollStandalonePullRequestSources = Effect.fn(
+    "PullRequestWatchReactor.pollStandalonePullRequestSources",
+  )(function* (changed: string | undefined, coveredSourceIds: ReadonlySet<string>) {
+    if (Option.isNone(eventBusOption)) return;
+    const eventBus = eventBusOption.value;
+    const sources = yield* eventBus
+      .listSourcesByKind("pull_request", { enabledOnly: true })
+      .pipe(Effect.orElseSucceed(() => []));
+    const standalone = sources.filter(
+      (source) =>
+        source.config.kind === "pull_request" &&
+        !isSystemManagedEventSourceId(source.id) &&
+        !coveredSourceIds.has(source.id),
+    );
+    const activeIds = new Set(standalone.map((source) => source.id));
+    for (const id of standaloneWatchStates.keys()) {
+      if (!activeIds.has(id)) standaloneWatchStates.delete(id);
+    }
+    if (standalone.length === 0) return;
+
+    const nowDt = yield* DateTime.now;
+    const now = DateTime.toEpochMillis(nowDt);
+    const nowIso = DateTime.formatIso(nowDt);
+    let candidateProjectIds: ReadonlyArray<ProjectId> | undefined;
+
+    for (const source of standalone) {
+      const cfg = source.config;
+      if (cfg.kind !== "pull_request") continue;
+      const prKey = threadPullRequestKeyOf({
+        host: cfg.host,
+        repository: cfg.repository,
+        number: cfg.number,
+      });
+      if (changed !== undefined && prKey !== changed) continue;
+
+      let observed = observedByPrKey.get(prKey);
+      if (observed === undefined) {
+        if (candidateProjectIds === undefined) {
+          candidateProjectIds = yield* resolveCandidateProjectsForStandalonePr();
+        }
+        if (candidateProjectIds.length === 0) continue;
+        // Try served projects in order until one can authenticate & resolve cfg.host/cfg.repository.
+        for (const projectId of candidateProjectIds) {
+          const ref: PullRequestRef = {
+            projectId,
+            host: cfg.host,
+            repository: cfg.repository,
+            number: cfg.number,
+            allowStale: false,
+          };
+          const detailResult = yield* pullRequests.detail(ref).pipe(Effect.result);
+          if (detailResult._tag === "Failure") continue;
+          const detail = detailResult.success;
+          let remarks: ReadonlyArray<PullRequestComment> | null = null;
+          if (detail.state === "open") {
+            const actResult = yield* pullRequests.activity(ref).pipe(Effect.result);
+            if (actResult._tag === "Success") {
+              remarks = yield* readRemarks(
+                `standalone:${prKey}`,
+                ref,
+                actResult.success,
+                now,
+                QUIET_REREAD_MS,
+              );
+            }
+          }
+          observed = { detail, remarks };
+          observedByPrKey.set(prKey, observed);
+          break;
+        }
+        if (observed === undefined) continue;
+      }
+
+      const { detail, remarks } = observed;
+      const url = cfg.url ?? detail.url;
+      if (detail.state !== "open") {
+        const endEventType = detail.state === "merged" ? "pr.merged" : "pr.closed";
+        const endWake = pullRequestWatchEndMessage({
+          number: cfg.number,
+          url,
+          detail,
+        });
+        const emitted = yield* emitPullRequestEventBusEvents({
+          sourceId: source.id,
+          scope: source.scope,
+          eventTypes: [endEventType],
+          host: cfg.host,
+          repository: cfg.repository,
+          number: cfg.number,
+          url,
+          wake: endWake,
+          watchEnded: true,
+        }).pipe(Effect.result);
+        if (emitted._tag === "Failure") {
+          continue;
+        }
+        standaloneWatchStates.delete(source.id);
+        yield* eventBus.setSourceRuntimeState(source.id, null).pipe(Effect.ignore);
+        yield* eventBus
+          .syncSystemSource({
+            id: source.id,
+            name: source.name,
+            ...(source.icon ? { icon: source.icon } : {}),
+            enabled: false,
+            scope: source.scope,
+            config: cfg,
+            defaultUrgency: source.defaultUrgency,
+            nextFireAt: null,
+            // Only disable the existing registration that produced this terminal event; never
+            // resurrect a standalone source the user deleted or replaced while polling.
+            onlyIf: (existing) =>
+              existing !== null && existing.enabled && existing.updatedAt === source.updatedAt,
+          })
+          .pipe(Effect.ignore);
+        continue;
+      }
+
+      // Restore persisted watch baseline across server restarts so CI transitions occurring while
+      // the server was down are not misclassified as pre-existing baseline failures.
+      let priorWatch = standaloneWatchStates.get(source.id);
+      if (priorWatch === undefined) {
+        const persistedJson = yield* eventBus
+          .getSourceRuntimeState(source.id)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (persistedJson !== null) {
+          const decodedWatch = decodeThreadPullRequestWatchJsonOption(persistedJson);
+          if (Option.isSome(decodedWatch)) {
+            priorWatch = decodedWatch.value;
+          }
+        }
+      }
+      const watermarkStart = source.lastFiredAt ?? source.createdAt ?? nowIso;
+      const effectivePriorWatch: ThreadPullRequestWatch = priorWatch ?? {
+        startedAt: source.createdAt || nowIso,
+        headSha: null,
+        failedChecks: [],
+        passed: false,
+        passedChecks: [],
+        remarksThrough: watermarkStart,
+        remarkIds: [],
+        conflicting: false,
+        rebaseRequired: false,
+        mergeQueueRemovalId: null,
+        wakes: 0,
+        awaitingBaseline: "all",
+        checksAwaitedSince: nowIso,
+        ...(cfg.until === "merged" ? { until: "merged" as const } : {}),
+      };
+      const report = evaluatePullRequestWatch(effectivePriorWatch, detail, remarks, now);
+      const persistStandaloneState = (nextWatch: ThreadPullRequestWatch) => {
+        standaloneWatchStates.set(source.id, nextWatch);
+        const encoded = encodeThreadPullRequestWatchJsonOption(nextWatch);
+        return Option.isSome(encoded)
+          ? eventBus.setSourceRuntimeState(source.id, encoded.value).pipe(Effect.ignore)
+          : Effect.void;
+      };
+      if (report.changes.length > 0) {
+        const wake = pullRequestWatchMessage({
+          number: cfg.number,
+          url,
+          baseBranch: detail.baseBranch,
+          headSha: report.next.headSha,
+          report,
+        });
+        const emitted = yield* emitPullRequestEventBusEvents({
+          sourceId: source.id,
+          scope: source.scope,
+          eventTypes: pullRequestChangeEventTypes(report.changes),
+          host: cfg.host,
+          repository: cfg.repository,
+          number: cfg.number,
+          url,
+          wake,
+        }).pipe(Effect.result);
+        if (emitted._tag === "Success") {
+          yield* persistStandaloneState(report.next);
+        }
+      } else {
+        yield* persistStandaloneState(report.next);
+      }
+    }
+  });
+
   /** Every watch, or with `changed`, only that pull request's after its host reported a change. */
   // The sweep and change reads each name their own span.
   const pass = Effect.fnUntraced(function* (changed: string | undefined) {
     held = [];
+    observedByPrKey = new Map();
     const threads = yield* projections.getThreadsWithPullRequests();
     const targets = threads.flatMap((thread) =>
       visibleThreadPullRequests(thread.pullRequests ?? []).flatMap((link) =>
@@ -875,6 +1433,14 @@ export const make = Effect.gen(function* () {
       { concurrency: "unbounded", discard: true },
     );
     yield* sendHeld;
+    const coveredSourceIds = new Set(
+      targets.map((target) =>
+        pullRequestWatchSourceId(target.thread.id, threadPullRequestKeyOf(target.link)),
+      ),
+    );
+    yield* pollStandalonePullRequestSources(changed, coveredSourceIds).pipe(
+      Effect.catchCause(logFailure("standalone pull request source poll failed", {})),
+    );
   }, passes.withPermit);
 
   const sweep = pass(undefined).pipe(

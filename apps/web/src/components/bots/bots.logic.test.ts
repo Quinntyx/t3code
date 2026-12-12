@@ -21,7 +21,6 @@ import {
   botAccentInlineStyles,
   botMentionMarkdownExtensions,
   buildTimelineRulerTicks,
-  computePopoverPosition,
   computeTimelineAnchorTimeMs,
   computeZoomTargetScrollTop,
   defaultEventPatternForSource,
@@ -32,22 +31,27 @@ import {
   filterVisibleBotMessages,
   formatAutoListenerName,
   formatBotLifetimeDisplay,
+  formatBotModelDisplayName,
   formatBotThoughtBubble,
   formatContextReleaseCountdown,
   formatEventSourceDisplayName,
   formatEventSourceOptionLabel,
   formatProjectActivitySummary,
+  formatQueuedUpdateCount,
   formatRelativeFutureTime,
   formatThinkingIndicatorLabel,
+  groupBotMessages,
   groupBotsAndRoomsByCategory,
   insertMentionHandle,
   isSourceDerivedEventTitle,
   layoutTimelineItems,
+  sanitizeChannelSlugInput,
   matchesEventQueueFilterDsl,
   matchesEventQueueScope,
   parseEventQueueFilterDsl,
   parseNowMinuteMs,
   planContinuousTimelineZoom,
+  reorderSidebarRows,
   resolveBotAccentHex,
   resolveBotPresenceStatus,
   resolveTimelineRuleScale,
@@ -68,7 +72,8 @@ const makeBot = (overrides: Partial<Bot> = {}): Bot => ({
   description: "Watches deploys",
   avatarEmoji: "🤖",
   accentColor: "sky",
-  categoryId: BotCategoryId.make("cat:dms"),
+  categoryId: BotCategoryId.make("cat:crew"),
+  position: 0,
   modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.1-sol" },
   fallbackModelSelections: [],
   foldingModelSelection: null,
@@ -78,14 +83,12 @@ const makeBot = (overrides: Partial<Bot> = {}): Bot => ({
   contextReleaseGraceMinutes: 15,
   dmThreadId: null,
   dmContextReleaseAfter: null,
+  dmContextResetScheduled: false,
   hasActiveHeartbeat: false,
   hasActiveDreaming: false,
   presence: "reactive",
   memory: {
-    coreMemory: "",
-    openItches: "",
-    recentJournal: "",
-    threadIndex: "",
+    markdown: "",
     updatedAt: null,
   },
   unreadCount: 0,
@@ -178,16 +181,16 @@ describe("bots.logic", () => {
   it("groups bots and rooms into categories and filters by search query", () => {
     const categories: ReadonlyArray<BotCategory> = [
       {
-        id: BotCategoryId.make("cat:dms"),
-        name: "DMs",
+        id: BotCategoryId.make("cat:crew"),
+        name: "Crew",
         position: 0,
         collapsed: false,
         createdAt: "2026-11-29T00:00:00.000Z",
         updatedAt: "2026-11-29T00:00:00.000Z",
       },
       {
-        id: BotCategoryId.make("cat:channels"),
-        name: "Channels",
+        id: BotCategoryId.make("cat:rooms"),
+        name: "Rooms",
         position: 1,
         collapsed: false,
         createdAt: "2026-11-29T00:00:00.000Z",
@@ -200,7 +203,8 @@ describe("bots.logic", () => {
         slug: "ai-stuff",
         name: "ai-stuff",
         description: "Models & evals",
-        categoryId: BotCategoryId.make("cat:channels"),
+        categoryId: BotCategoryId.make("cat:rooms"),
+        position: 0,
         projectId: null,
         leadBotId: null,
         memberBotIds: [BotId.make("bot:1")],
@@ -238,9 +242,7 @@ describe("bots.logic", () => {
       rooms,
       searchQuery: "",
     });
-    expect(fallback).toHaveLength(2);
-    expect(fallback[0]!.bots).toHaveLength(1);
-    expect(fallback[1]!.rooms).toHaveLength(1);
+    expect(fallback).toEqual([]);
   });
 
   it("formats thread lifetime and deferred context release countdowns", () => {
@@ -355,6 +357,33 @@ describe("bots.logic", () => {
 
     for (const id of batch2) attempted.add(id);
     expect(selectNextMissingTraceMessageIds(turnItems, known, attempted, 200)).toEqual([]);
+
+    // Bounded window prevents infinite refetch rotation when >800 unresolved refs exist:
+    // even with 850 unresolved items and a 400-item hydration window, once those 400 newest
+    // items are attempted, subsequent calls return [].
+    const manyItems: OrchestrationV2TurnItem[] = Array.from({ length: 850 }, (_, i) => ({
+      itemId: `many:${i}` as never,
+      runId: "run:many" as never,
+      type: "dynamic_tool",
+      status: "completed",
+      toolName: "t3-code/send_bot_message",
+      input: { message: `msg ${i}` },
+      output: { messageId: `manymsg:${String(i).padStart(4, "0")}` },
+      createdAt: "2026-11-29T00:00:00.000Z",
+      updatedAt: "2026-11-29T00:00:00.000Z",
+    })) as unknown as OrchestrationV2TurnItem[];
+    const boundedAttempted = new Set<string>();
+    const w1 = selectNextMissingTraceMessageIds(manyItems, new Set(), boundedAttempted, 200, 400);
+    expect(w1).toHaveLength(200);
+    expect(w1[0]).toBe("manymsg:0450");
+    for (const id of w1) boundedAttempted.add(id);
+    const w2 = selectNextMissingTraceMessageIds(manyItems, new Set(), boundedAttempted, 200, 400);
+    expect(w2).toHaveLength(200);
+    expect(w2[199]).toBe("manymsg:0849");
+    for (const id of w2) boundedAttempted.add(id);
+    expect(
+      selectNextMissingTraceMessageIds(manyItems, new Set(), boundedAttempted, 200, 400),
+    ).toEqual([]);
   });
 
   it("derives default listener event patterns that match what each event source emits", () => {
@@ -363,6 +392,7 @@ describe("bots.logic", () => {
       name: "My Fancy Source",
       enabled: true,
       scope: { kind: "global" as const },
+      defaultUrgency: 3 as const,
       nextFireAt: null,
       lastFiredAt: null,
       fireCount: 0,
@@ -390,9 +420,9 @@ describe("bots.logic", () => {
     expect(
       defaultEventPatternForSource({
         ...base,
-        config: { kind: "thread", threadId: "thread:w1" as never, eventType: "thread.update" },
+        config: { kind: "mcp_push", methodPattern: "notifications/*" },
       }),
-    ).toBe("thread.*");
+    ).toBe("mcp.push.*");
     const longAutoName = formatAutoListenerName("A".repeat(80), "B".repeat(80));
     expect(longAutoName.length).toBeLessThanOrEqual(100);
     expect(longAutoName).toContain(" → ");
@@ -451,47 +481,6 @@ describe("bots.logic", () => {
     expect(derive({})).toEqual({ label: "Idle", tone: "idle" });
   });
 
-  it("anchors mini profile popover to the preferred side and flips or clamps within the viewport", () => {
-    const rightPos = computePopoverPosition(
-      {
-        rect: { top: 200, left: 120, right: 200, bottom: 230, width: 80, height: 30 },
-        preferredSide: "right",
-      },
-      320,
-      400,
-      1280,
-      800,
-    );
-    expect(rightPos).toEqual({ left: 210, top: 188 });
-
-    // Clicking on the right panel places it to the left of the anchor.
-    const leftPos = computePopoverPosition(
-      {
-        rect: { top: 200, left: 1050, right: 1240, bottom: 230, width: 190, height: 30 },
-        preferredSide: "left",
-      },
-      320,
-      400,
-      1280,
-      800,
-    );
-    expect(leftPos).toEqual({ left: 720, top: 188 });
-
-    // Overflowing the right edge flips left; overflowing the bottom clamps vertically.
-    const flipped = computePopoverPosition(
-      {
-        rect: { top: 700, left: 1050, right: 1120, bottom: 730, width: 70, height: 30 },
-        preferredSide: "right",
-      },
-      320,
-      400,
-      1280,
-      800,
-    );
-    expect(flipped.left).toBe(720);
-    expect(flipped.top).toBe(388);
-  });
-
   it("formats live thinking labels and thought-bubble summaries", () => {
     expect(formatThinkingIndicatorLabel([])).toBeNull();
     expect(formatThinkingIndicatorLabel(["Ops Bot"])).toBe("Ops Bot is thinking…");
@@ -512,8 +501,8 @@ describe("bots.logic", () => {
     const items: Array<EventQueueTimelineItem> = [
       {
         id: "far",
-        kind: "scheduled_task",
-        eventCategory: "scheduled",
+        kind: "queued_event",
+        eventCategory: "queued",
         fireAtIso: "2026-11-30T12:00:00.000Z",
         fireAtMs: nowMs + 24 * 60 * 60_000,
         title: "Daily summary",
@@ -526,7 +515,7 @@ describe("bots.logic", () => {
         scopeToken: "global",
         scopeLabel: "Global",
         sourceName: null,
-        urgency: "when_idle",
+        urgency: 3,
       },
       {
         id: "soon",
@@ -546,7 +535,7 @@ describe("bots.logic", () => {
         sourceId: EventSourceId.make("evtsrc:heartbeat:bot:1"),
         sourceName: null,
         sourceDisplayName: "timer.heartbeat",
-        urgency: "silent",
+        urgency: 2,
       },
       {
         id: "mid",
@@ -565,9 +554,7 @@ describe("bots.logic", () => {
         scopeLabel: "#prod-alerts",
         sourceId: EventSourceId.make("evtsrc:deploy"),
         sourceName: "GitHub Deploy",
-        urgency: "interrupt",
-        targetBotIds: ["bot:1"],
-        targetBotHandles: ["ops"],
+        urgency: 5,
       },
     ];
 
@@ -579,7 +566,7 @@ describe("bots.logic", () => {
       items
         .filter((item) => matchesEventQueueScope(item, { kind: "bot", botId: "bot:1" }))
         .map((i) => i.id),
-    ).toEqual(["soon", "mid"]);
+    ).toEqual(["soon"]);
 
     // DSL filter queries (unnamed persistent source must NOT match source:ephemeral)
     expect(
@@ -594,7 +581,7 @@ describe("bots.logic", () => {
         .filter((item) =>
           matchesEventQueueFilterDsl(
             item,
-            parseEventQueueFilterDsl('scope:#prod-alerts urgency:interrupt source:"GitHub Deploy"'),
+            parseEventQueueFilterDsl('scope:#prod-alerts urgency:5 source:"GitHub Deploy"'),
           ),
         )
         .map((i) => i.id),
@@ -931,36 +918,32 @@ describe("bots.logic", () => {
     const hookA = {
       id: EventSourceId.make("evtsrc:aaa1"),
       name: "",
-      scope: { kind: "global" as const },
-      targetBotIds: [bot1.id],
+      scope: { kind: "bot" as const, botId: bot1.id },
       config: { kind: "webhook" as const, eventType: "deploy" },
     };
     const hookB = {
       id: EventSourceId.make("evtsrc:bbb2"),
       name: "",
-      scope: { kind: "global" as const },
-      targetBotIds: [bot2.id],
+      scope: { kind: "bot" as const, botId: bot2.id },
       config: { kind: "webhook" as const, eventType: "deploy" },
     };
     const hookDup1 = {
       id: EventSourceId.make("evtsrc:ccc3"),
       name: "",
       scope: { kind: "global" as const },
-      targetBotIds: null,
       config: { kind: "webhook" as const, eventType: "deploy" },
     };
     const hookDup2 = {
       id: EventSourceId.make("evtsrc:ddd4"),
       name: "",
       scope: { kind: "global" as const },
-      targetBotIds: null,
       config: { kind: "webhook" as const, eventType: "deploy" },
     };
     expect(formatEventSourceOptionLabel(hookA, [bot1, bot2], [], m, [hookA, hookB])).toBe(
-      "deploy (Global · @ops)",
+      "deploy (@ops)",
     );
     expect(formatEventSourceOptionLabel(hookB, [bot1, bot2], [], m, [hookA, hookB])).toBe(
-      "deploy (Global · @sec)",
+      "deploy (@sec)",
     );
     expect(formatEventSourceOptionLabel(hookDup1, [bot1, bot2], [], m, [hookDup1, hookDup2])).toBe(
       "deploy (Global) · #ccc3",
@@ -968,6 +951,31 @@ describe("bots.logic", () => {
     expect(formatEventSourceOptionLabel(hookDup2, [bot1, bot2], [], m, [hookDup1, hookDup2])).toBe(
       "deploy (Global) · #ddd4",
     );
+
+    // Singular/plural queued updates, Discord channel slug sanitization, message grouping, model display names.
+    expect(formatQueuedUpdateCount(1)).toBe("1 queued update");
+    expect(formatQueuedUpdateCount(3)).toBe("3 queued updates");
+    expect(formatBotThoughtBubble(makeBot({ pendingSilentCount: 1 }), 0)).toBe("1 queued update");
+    expect(sanitizeChannelSlugInput("Release Notes!!  v2")).toBe("release-notes-v2");
+    expect(formatBotModelDisplayName({ model: "claude-opus-5-5" })).toBe("Opus 5.5");
+    expect(formatBotModelDisplayName({ model: "cliproxyapi/gpt-6.2-sol" })).toBe("GPT 6.2 Sol");
+
+    const grouped = groupBotMessages([
+      makeMessage({ id: "m1" as BotChatMessage["id"], createdAt: "2026-11-29T00:00:00.000Z" }),
+      makeMessage({ id: "m2" as BotChatMessage["id"], createdAt: "2026-11-29T00:01:00.000Z" }),
+      makeMessage({
+        id: "m3" as BotChatMessage["id"],
+        kind: "wakeup_silent",
+        createdAt: "2026-11-29T00:02:00.000Z",
+      }),
+      makeMessage({ id: "m4" as BotChatMessage["id"], createdAt: "2026-11-29T00:02:30.000Z" }),
+    ]);
+    expect(grouped.map((g) => [g.isGroupStart, g.isGroupEnd])).toEqual([
+      [true, false],
+      [false, true],
+      [true, true],
+      [true, true],
+    ]);
 
     // Content summary & custom hex colors & project activity summaries ("Working on", never "Active on")
     expect(
@@ -1013,5 +1021,85 @@ describe("bots.logic", () => {
     expect(formatRelativeFutureTime(nowMs - 5_000, nowMs)).toBe("Due now");
     expect(formatRelativeFutureTime(nowMs + 5 * 60_000, nowMs)).toBe("in 5m");
     expect(formatRelativeFutureTime(nowMs + 90 * 60_000, nowMs)).toBe("in 1h 30m");
+  });
+});
+
+describe("reorderSidebarRows", () => {
+  interface Row {
+    readonly key: string;
+    readonly categoryId: string | null;
+  }
+
+  const keys = (
+    lists: ReadonlyMap<string, ReadonlyArray<Row>> | null,
+    categoryId: string,
+  ): ReadonlyArray<string> => (lists?.get(categoryId) ?? []).map((row) => row.key);
+
+  const sameCategoryRows: ReadonlyArray<Row> = [
+    { key: "bot:a", categoryId: "crew" },
+    { key: "bot:b", categoryId: "crew" },
+    { key: "bot:c", categoryId: "crew" },
+  ];
+
+  it("moves a row upward within the same category", () => {
+    const lists = reorderSidebarRows({
+      rows: sameCategoryRows,
+      activeKey: "bot:c",
+      overKey: "bot:a",
+      targetCategoryId: "crew",
+    });
+    expect(keys(lists, "crew")).toEqual(["bot:c", "bot:a", "bot:b"]);
+  });
+
+  it("moves a row down by one slot within the same category", () => {
+    const lists = reorderSidebarRows({
+      rows: sameCategoryRows,
+      activeKey: "bot:a",
+      overKey: "bot:b",
+      targetCategoryId: "crew",
+    });
+    expect(keys(lists, "crew")).toEqual(["bot:b", "bot:a", "bot:c"]);
+  });
+
+  it("moves a row to the bottom slot within the same category", () => {
+    const lists = reorderSidebarRows({
+      rows: sameCategoryRows,
+      activeKey: "bot:a",
+      overKey: "bot:c",
+      targetCategoryId: "crew",
+    });
+    expect(keys(lists, "crew")).toEqual(["bot:b", "bot:c", "bot:a"]);
+  });
+
+  it("moves a row across categories into the hovered slot", () => {
+    const rows: ReadonlyArray<Row> = [
+      { key: "bot:a", categoryId: "crew" },
+      { key: "room:general", categoryId: "channels" },
+      { key: "bot:b", categoryId: "crew" },
+      { key: "room:ops", categoryId: "channels" },
+    ];
+    const lists = reorderSidebarRows({
+      rows,
+      activeKey: "bot:b",
+      overKey: "room:general",
+      targetCategoryId: "channels",
+    });
+    expect(keys(lists, "channels")).toEqual(["bot:b", "room:general", "room:ops"]);
+    expect(keys(lists, "crew")).toEqual(["bot:a"]);
+  });
+
+  it("appends to an empty category when the drop target is the section itself", () => {
+    const rows: ReadonlyArray<Row> = [
+      { key: "bot:a", categoryId: "crew" },
+      { key: "bot:b", categoryId: "crew" },
+    ];
+    const lists = reorderSidebarRows({
+      rows,
+      activeKey: "bot:a",
+      overKey: null,
+      targetCategoryId: "channels",
+    });
+    expect(keys(lists, "channels")).toEqual(["bot:a"]);
+    expect(keys(lists, "crew")).toEqual(["bot:b"]);
   });
 });

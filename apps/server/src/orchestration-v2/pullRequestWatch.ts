@@ -1,9 +1,9 @@
-import type {
-  OrchestrationV2Notification,
-  PullRequestCheck,
-  PullRequestComment,
-  PullRequestDetail,
-  ThreadPullRequestWatch,
+import {
+  type OrchestrationV2Notification,
+  type PullRequestCheck,
+  type PullRequestComment,
+  type PullRequestDetail,
+  type ThreadPullRequestWatch,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
@@ -505,6 +505,49 @@ export function pullRequestWatchEndMessage(input: {
       summary: `#${input.number}: ${merged ? "merged" : "closed"}, stopped watching`,
     },
   };
+}
+
+export { pullRequestWatchListenerId, pullRequestWatchSourceId } from "@t3tools/contracts";
+
+export function pullRequestChangeEventTypes(
+  changes: ReadonlyArray<PullRequestWatchChange>,
+): ReadonlyArray<string> {
+  const types = new Set<string>();
+  for (const change of changes) {
+    switch (change.kind) {
+      case "checks-failed":
+        types.add("pr.checks_failed");
+        break;
+      case "checks-passed":
+      case "checks-finished":
+      case "no-checks":
+        types.add("pr.checks_passed");
+        break;
+      case "checks-awaiting-approval":
+        types.add("pr.review_received");
+        break;
+      case "remarks": {
+        let sawReview = false;
+        let sawComment = false;
+        for (const remark of change.remarks) {
+          if (remark.kind === "review" || remark.kind === "review-comment") {
+            sawReview = true;
+          } else {
+            sawComment = true;
+          }
+        }
+        if (sawReview) types.add("pr.review_received");
+        if (sawComment || !sawReview) types.add("pr.comment_received");
+        break;
+      }
+      case "conflicting":
+      case "needs-rebase":
+      case "merge-queue-removed":
+        types.add("pr.conflict");
+        break;
+    }
+  }
+  return [...types];
 }
 
 export function pullRequestWatchMessage(input: {

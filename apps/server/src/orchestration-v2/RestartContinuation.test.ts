@@ -12,6 +12,7 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
+  timeSnoozeListenerId,
   type OrchestrationV2Command,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
@@ -1368,14 +1369,33 @@ it.effect("does not wake a snoozed or settled thread, but continues once a snooz
   Effect.gen(function* () {
     const live = makeProjection();
     for (const held of [
-      { snoozedUntil: DateTime.add(now, { days: 1 }) },
+      {
+        snoozedEventListeners: [
+          {
+            listenerId: timeSnoozeListenerId(live.thread.id),
+            label: "Snooze",
+            sourceKind: "timer" as const,
+            nextFireAt: DateTime.formatIso(DateTime.add(now, { days: 1 })),
+          },
+        ],
+      },
       { settledOverride: "settled" as const },
     ]) {
       const thread = { ...live.thread, ...held };
       assert.isUndefined(restartContinuationRun({ ...live, thread }, now));
       assert.deepEqual(yield* continuationTexts({ ...cutMidTurn(), thread }), []);
     }
-    const thread = { ...live.thread, snoozedUntil: DateTime.subtract(now, { minutes: 1 }) };
+    const thread = {
+      ...live.thread,
+      snoozedEventListeners: [
+        {
+          listenerId: timeSnoozeListenerId(live.thread.id),
+          label: "Snooze",
+          sourceKind: "timer" as const,
+          nextFireAt: DateTime.formatIso(DateTime.subtract(now, { minutes: 1 })),
+        },
+      ],
+    };
     assert.equal(restartContinuationRun({ ...live, thread }, now)?.id, runId);
   }),
 );

@@ -50,7 +50,6 @@ const childModelSelection = {
 } satisfies ModelSelection;
 const parentCreatedAt = DateTime.makeUnsafe("2026-07-24T09:00:00.000Z");
 const snoozedAt = DateTime.makeUnsafe("2026-07-24T09:05:00.000Z");
-const snoozedUntil = DateTime.makeUnsafe("2026-07-25T09:00:00.000Z");
 const childCreatedAt = DateTime.makeUnsafe("2026-07-24T09:10:00.000Z");
 
 function makeParentThread(): OrchestrationV2AppThread {
@@ -79,7 +78,6 @@ function makeParentThread(): OrchestrationV2AppThread {
     settledOverride: null,
     settledAt: null,
     lastVisitedAt: null,
-    snoozedUntil,
     snoozedAt,
     deletedAt: null,
     historyOrigin: "v1_import",
@@ -111,7 +109,7 @@ it("resets a subagent child's snooze, title job and remote delegation but keeps 
     creationSource: "provider",
   });
 
-  assert.isNull(childThread.snoozedUntil);
+  assert.isUndefined(childThread.snoozedEventListeners);
   assert.isNull(childThread.snoozedAt);
   assert.isNull(childThread.titleRegeneration);
   assert.isUndefined(childThread.delegatedFrom);

@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   BOT_DEFAULT_CONTEXT_RELEASE_GRACE_MINUTES,
+  BOT_MEMORY_MARKDOWN_MAX_CHARS,
   type Bot,
   type BotAccentColor,
   type BotCategory,
@@ -10,15 +11,26 @@ import {
   type BotThreadLifetime,
   type BotUpsertInput,
   type EnvironmentId,
+  type EventCreateBotScheduleInput,
   type EventListener,
   type EventListenerId,
   type EventListenerUpsertInput,
   type EventSource,
+  type EventUrgency,
+  DEFAULT_INTERRUPT_MIN_URGENCY,
+  DEFAULT_WHEN_IDLE_MIN_URGENCY,
+  resolveBotInboxThresholds,
   type ModelSelection,
   type RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
+import {
+  buildBotScheduleInput,
+  getClientLocalTimeZone,
+  toggleScheduleWeekday,
+} from "@t3tools/client-runtime/event-bus";
 import { useNavigate } from "@tanstack/react-router";
+import { EventListenerControlsMenu, EventListenerToggleSwitch } from "./EventListenerControlsMenu";
 import { T, useGT, useMessages } from "gt-react";
 import {
   ArrowDownIcon,
@@ -27,9 +39,7 @@ import {
   BrainIcon,
   HashIcon,
   MoonIcon,
-  PauseIcon,
   PencilIcon,
-  PlayIcon,
   PlusIcon,
   SettingsIcon,
   Trash2Icon,
@@ -41,14 +51,19 @@ import { useState } from "react";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
+import { usePanelAnimationSettings } from "../../panelAnimations";
 import { providerInstanceEntriesFor } from "../../providerInstances";
 import { useBotInbox, useEnvironmentEvents } from "../../state/bots";
 import { useProjects, useThreadShells } from "../../state/entities";
+import { useOpenEnvironmentThread } from "../../state/linkedThreadView";
 import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { Button } from "../ui/button";
+import { EventUrgencySelect } from "../EventUrgencyBadge";
+import { formatBotInboxThresholds } from "./bots.logic";
 import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
@@ -58,6 +73,7 @@ import { stackedThreadToast, toastManager } from "../ui/toast";
 import { BotAvatarPickerModal } from "./BotAvatarPickerModal";
 import { BotColorPicker } from "./BotColorPicker";
 import { BotInfoTooltip } from "./BotInfoTooltip";
+import { BotMemoryEditor } from "./BotMemoryEditor";
 import { BotThoughtBubble } from "./BotMiniProfileDialog";
 import { BotAvatar } from "./BotRightPanel";
 import {
@@ -69,12 +85,15 @@ import {
   botAccentInlineStyles,
   defaultEventPatternForSource,
   formatAutoListenerName,
+  formatBotModelDisplayName,
   formatBotThoughtBubble,
   formatEventSourceDisplayName,
   formatEventSourceOptionLabel,
   formatListenerActionLabel,
   formatProjectActivitySummary,
+  formatQueuedUpdateCount,
   reorderFallbackModels,
+  resolveThreadAssignments,
   unwrapBotCommandResult,
 } from "./bots.logic";
 
@@ -86,6 +105,8 @@ function normalizeEditorTab(tab: BotProfileTab | undefined): EditorTab {
   return tab;
 }
 
+const UNSET_VALUE = "__none__";
+
 export interface BotProfileModalProps {
   readonly environmentId: EnvironmentId;
   readonly bot: Bot | null;
@@ -93,7 +114,7 @@ export interface BotProfileModalProps {
   readonly initialTab?: BotProfileTab | undefined;
   readonly categories: ReadonlyArray<BotCategory>;
   readonly rooms: ReadonlyArray<BotRoom>;
-  readonly threadBotMap: Readonly<Record<string, BotId>>;
+  readonly threadAssignments?: ReadonlyArray<BotThreadLifetime> | undefined;
   readonly threadLifetimes: Readonly<Record<string, BotThreadLifetime>>;
   readonly onOpenChange: (open: boolean) => void;
   readonly onMessageBot?: (botId: BotId) => void;
@@ -101,9 +122,16 @@ export interface BotProfileModalProps {
 }
 
 export function BotProfileModal(props: BotProfileModalProps) {
+  const animations = usePanelAnimationSettings();
   return (
     <Dialog open={props.open} onOpenChange={props.onOpenChange}>
-      <DialogPopup showCloseButton={false} className="w-[95vw] max-w-[1060px] overflow-hidden">
+      <DialogPopup
+        showCloseButton={false}
+        className="w-[95vw] max-w-[1060px] overflow-hidden"
+        style={
+          animations.active ? undefined : { animationDuration: "0ms", transitionDuration: "0ms" }
+        }
+      >
         {props.bot ? (
           <BotProfileEditor key={props.bot.id} {...props} bot={props.bot} />
         ) : (
@@ -148,10 +176,10 @@ function BotProfileEditor(
     readonly bot: Bot;
   },
 ) {
-  const { environmentId, bot, categories, rooms, threadBotMap, threadLifetimes } = props;
+  const { environmentId, bot, categories, rooms, threadAssignments, threadLifetimes } = props;
   const gt = useGT();
   const m = useMessages();
-  const navigate = useNavigate();
+  const openEnvironmentThread = useOpenEnvironmentThread(environmentId);
 
   const [tab, setTab] = useState<EditorTab>(() => normalizeEditorTab(props.initialTab));
   const [prevInitialTab, setPrevInitialTab] = useState<BotProfileTab | undefined>(props.initialTab);
@@ -159,6 +187,8 @@ function BotProfileEditor(
     setPrevInitialTab(props.initialTab);
     if (props.initialTab) setTab(normalizeEditorTab(props.initialTab));
   }
+  // The memory page is a writing canvas, so it takes the whole modal instead of a sidebar column.
+  const isMemoryTab = tab === "memory";
 
   const [name, setName] = useState(bot.name);
   const [handle, setHandle] = useState(bot.handle);
@@ -167,7 +197,7 @@ function BotProfileEditor(
   const [avatarImage, setAvatarImage] = useState<string | null>(bot.avatarImage ?? null);
   const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
   const [accentColor, setAccentColor] = useState<BotAccentColor>(bot.accentColor);
-  const [categoryId, setCategoryId] = useState<string>(bot.categoryId ?? categories[0]?.id ?? "");
+  const [categoryId, setCategoryId] = useState<string>(bot.categoryId ?? "");
   const [modelSelection, setModelSelection] = useState<ModelSelection>(bot.modelSelection);
   const [fallbackModels, setFallbackModels] = useState<ReadonlyArray<ModelSelection>>(
     bot.fallbackModelSelections,
@@ -181,17 +211,9 @@ function BotProfileEditor(
     bot.defaultThreadLifetimeMinutes !== null ? String(bot.defaultThreadLifetimeMinutes) : "",
   );
   const [graceMinutes, setGraceMinutes] = useState<string>(String(bot.contextReleaseGraceMinutes));
-  const [memoryDrafts, setMemoryDrafts] = useState<{
-    readonly coreMemory?: string;
-    readonly openItches?: string;
-    readonly recentJournal?: string;
-    readonly threadIndex?: string;
-  }>({});
-  const coreMemory = memoryDrafts.coreMemory ?? bot.memory.coreMemory;
-  const openItches = memoryDrafts.openItches ?? bot.memory.openItches;
-  const recentJournal = memoryDrafts.recentJournal ?? bot.memory.recentJournal;
-  const threadIndex = memoryDrafts.threadIndex ?? bot.memory.threadIndex;
-  const hasDirtyMemory = Object.keys(memoryDrafts).length > 0;
+  const [memoryMarkdown, setMemoryMarkdown] = useState<string | null>(null);
+  const memoryValue = memoryMarkdown ?? bot.memory.markdown;
+  const hasDirtyMemory = memoryMarkdown !== null && memoryMarkdown !== bot.memory.markdown;
   const [saving, setSaving] = useState(false);
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -200,19 +222,50 @@ function BotProfileEditor(
     useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? EMPTY_SERVER_PROVIDERS;
   const settings = useEnvironmentSettings(environmentId);
   const instanceEntries = providerInstanceEntriesFor(providers, settings, null);
+  const providerEntry =
+    instanceEntries.find((entry) => entry.instanceId === modelSelection.instanceId) ?? null;
+  const modelDisplayName = formatBotModelDisplayName(modelSelection, providers);
   const { sources, listeners } = useEnvironmentEvents(environmentId);
   const inbox = useBotInbox(environmentId, bot.id);
-  const projectsById = new Map(
-    useProjects()
-      .filter((project) => project.environmentId === environmentId)
-      .map((project) => [project.id, project]),
+  const projectsByEnvKey = new Map(
+    useProjects().map((project) => [`${project.environmentId}\0${project.id}`, project]),
   );
+  const threadShellsByEnvKey = new Map(
+    useThreadShells().map((shell) => [`${shell.environmentId}\0${shell.id}`, shell]),
+  );
+
+  const accentStyle = botAccentInlineStyles(accentColor);
+
+  const ownedThreads = resolveThreadAssignments(threadAssignments, threadLifetimes)
+    .filter((assignment) => assignment.botId === bot.id)
+    .map((lifetime) => {
+      // A worker thread can live on another machine, so its shell and project follow it there.
+      const workerEnvId = lifetime.environmentId ?? environmentId;
+      const shell = threadShellsByEnvKey.get(`${workerEnvId}\0${lifetime.threadId}`);
+      return {
+        key: `${workerEnvId}\0${lifetime.threadId}`,
+        threadId: lifetime.threadId,
+        workerEnvId,
+        lifetime,
+        shell,
+        project: shell?.projectId
+          ? (projectsByEnvKey.get(`${workerEnvId}\0${shell.projectId}`) ?? null)
+          : null,
+      };
+    })
+    .sort((a, b) => {
+      const aActive = a.lifetime?.settledAt === null || a.lifetime === null;
+      const bActive = b.lifetime?.settledAt === null || b.lifetime === null;
+      if (aActive !== bActive) return aActive ? -1 : 1;
+      return (a.lifetime?.expiresAt ?? "").localeCompare(b.lifetime?.expiresAt ?? "");
+    });
 
   const upsertBot = useAtomCommand(serverEnvironment.upsertBot);
   const deleteBot = useAtomCommand(serverEnvironment.deleteBot);
   const updateBotMemory = useAtomCommand(serverEnvironment.updateBotMemory);
   const reflectBotNow = useAtomCommand(serverEnvironment.reflectBotNow);
   const extendLifetime = useAtomCommand(serverEnvironment.extendBotThreadLifetime);
+  const createBotSchedule = useAtomCommand(serverEnvironment.createBotSchedule);
   const upsertListener = useAtomCommand(serverEnvironment.upsertEventListener);
   const setListenerEnabled = useAtomCommand(serverEnvironment.setEventListenerEnabled);
   const deleteListener = useAtomCommand(serverEnvironment.deleteEventListener);
@@ -225,31 +278,12 @@ function BotProfileEditor(
   const canManageListeners = useAtomValue(
     serverEnvironment.upsertEventListener.permissionAtom(environmentId),
   );
+  const canCreateSchedules = useAtomValue(
+    serverEnvironment.createBotSchedule.permissionAtom(environmentId),
+  );
   const canExtendLifetime = useAtomValue(
     serverEnvironment.extendBotThreadLifetime.permissionAtom(environmentId),
   );
-
-  const threadShellsById = new Map(
-    useThreadShells()
-      .filter((shell) => shell.environmentId === environmentId)
-      .map((shell) => [shell.id, shell]),
-  );
-
-  const accentStyle = botAccentInlineStyles(accentColor);
-
-  const ownedThreads = Object.entries(threadBotMap)
-    .filter(([, botId]) => botId === bot.id)
-    .map(([threadId]) => ({
-      threadId: threadId as ThreadId,
-      lifetime: threadLifetimes[threadId] ?? null,
-      shell: threadShellsById.get(threadId as ThreadId),
-    }))
-    .sort((a, b) => {
-      const aActive = a.lifetime?.settledAt === null || a.lifetime === null;
-      const bActive = b.lifetime?.settledAt === null || b.lifetime === null;
-      if (aActive !== bActive) return aActive ? -1 : 1;
-      return (a.lifetime?.expiresAt ?? "").localeCompare(b.lifetime?.expiresAt ?? "");
-    });
 
   const botListeners = listeners.filter(
     (listener) => listener.owner.kind === "bot" && listener.owner.botId === bot.id,
@@ -274,14 +308,11 @@ function BotProfileEditor(
     (entry) => entry.lifetime === null || entry.lifetime.settledAt === null,
   );
   const projectActivitySummary = formatProjectActivitySummary(
-    openThreads.map(({ shell }) => {
-      const project = shell?.projectId ? (projectsById.get(shell.projectId) ?? null) : null;
-      return {
-        projectName: project?.title ?? null,
-        isRunning: isThreadShellRunning(shell),
-        isWaiting: isThreadShellWaiting(shell),
-      };
-    }),
+    openThreads.map(({ shell, project }) => ({
+      projectName: project?.title ?? null,
+      isRunning: isThreadShellRunning(shell),
+      isWaiting: isThreadShellWaiting(shell),
+    })),
     m,
   );
   const thoughtBubbleText = formatBotThoughtBubble(
@@ -291,11 +322,13 @@ function BotProfileEditor(
     projectActivitySummary,
   );
 
-  const openThread = (threadId: ThreadId) => {
+  const openThread = (threadId: ThreadId, targetEnvironmentId: EnvironmentId) => {
+    const shell = threadShellsByEnvKey.get(`${targetEnvironmentId}\0${threadId}`);
     props.onOpenChange(false);
-    void navigate({
-      to: "/$environmentId/$threadId",
-      params: { environmentId, threadId },
+    openEnvironmentThread({
+      environmentId: targetEnvironmentId,
+      threadId,
+      title: shell?.title ?? null,
     });
   };
 
@@ -304,7 +337,7 @@ function BotProfileEditor(
     const parsedLifetime =
       lifetimeMinutes.trim() === ""
         ? null
-        : Math.max(5, Math.min(10080, Math.round(Number(lifetimeMinutes) || 0)));
+        : Math.max(1, Math.min(1440, Math.round(Number(lifetimeMinutes) || 0)));
     const parsedGrace =
       graceMinutes.trim() === ""
         ? BOT_DEFAULT_CONTEXT_RELEASE_GRACE_MINUTES
@@ -345,18 +378,18 @@ function BotProfileEditor(
   };
 
   const saveMemory = async () => {
-    if (!hasDirtyMemory || busy) return;
+    if (!hasDirtyMemory || busy || memoryMarkdown === null) return;
     setBusy(true);
     const result = await updateBotMemory({
       environmentId,
       input: {
         botId: bot.id,
-        patch: memoryDrafts,
+        patch: { markdown: memoryMarkdown },
       },
     });
     setBusy(false);
     if (unwrapBotCommandResult(result, gt("Could not save bot memory"), m) !== null) {
-      setMemoryDrafts({});
+      setMemoryMarkdown(null);
       toastManager.add(stackedThreadToast({ type: "success", title: gt("Bot memory updated") }));
     }
   };
@@ -364,32 +397,53 @@ function BotProfileEditor(
   const runDreamNow = () => {
     if (busy || !canEditMemory) return;
     setBusy(true);
-    void reflectBotNow({ environmentId, input: { botId: bot.id } })
-      .then((result) => {
-        const value = unwrapBotCommandResult(result, gt("Could not run memory dreaming"), m);
-        if (value !== null) {
-          setMemoryDrafts({});
-          toastManager.add(
-            stackedThreadToast({
-              type: "success",
-              title: gt("Folded {count} episodes into memory", {
-                count: value.foldedThreadCount,
-              }),
-            }),
-          );
+    void (async () => {
+      if (hasDirtyMemory && memoryMarkdown !== null) {
+        const saved = await updateBotMemory({
+          environmentId,
+          input: {
+            botId: bot.id,
+            patch: { markdown: memoryMarkdown },
+          },
+        });
+        if (unwrapBotCommandResult(saved, gt("Could not save bot memory"), m) === null) {
+          return;
         }
-      })
-      .finally(() => setBusy(false));
+      }
+      const result = await reflectBotNow({ environmentId, input: { botId: bot.id } });
+      const value = unwrapBotCommandResult(result, gt("Could not run memory dreaming"), m);
+      if (value !== null) {
+        setMemoryMarkdown(null);
+        toastManager.add(
+          stackedThreadToast({
+            type: "success",
+            title: gt("Folded {count} episodes into memory", {
+              count: value.foldedThreadCount,
+            }),
+          }),
+        );
+      }
+    })().finally(() => setBusy(false));
   };
 
-  const toggleListener = (listenerId: EventListenerId, enabled: boolean) => {
+  const toggleListener = (
+    listenerId: EventListenerId,
+    enabled: boolean,
+    options?: { readonly discardBuffered?: boolean },
+  ) => {
     setBusy(true);
-    void setListenerEnabled({
-      environmentId,
-      input: { listenerId, enabled },
-    })
-      .then((result) => unwrapBotCommandResult(result, gt("Could not update listener"), m))
-      .finally(() => setBusy(false));
+    void (async () => {
+      const result = await setListenerEnabled({
+        environmentId,
+        input: {
+          listenerId,
+          enabled,
+          syncExclusiveBotTimerSource: true,
+          ...(options?.discardBuffered === true ? { discardBuffered: true } : {}),
+        },
+      });
+      unwrapBotCommandResult(result, gt("Could not update listener"), m);
+    })().finally(() => setBusy(false));
   };
 
   const removeBot = async () => {
@@ -414,16 +468,38 @@ function BotProfileEditor(
   ];
 
   return (
-    <div className="flex h-[min(42rem,86vh)] min-h-0 flex-col md:flex-row">
+    <div className="relative flex h-[min(42rem,86vh)] min-h-0 flex-col md:flex-row">
       <DialogTitle className="sr-only">{bot.name}</DialogTitle>
+      {isMemoryTab ? (
+        <Button
+          type="button"
+          size="icon-xs"
+          variant="media-close"
+          aria-label={gt("Close")}
+          onClick={() => props.onOpenChange(false)}
+          className="absolute top-3 end-3 z-20"
+        >
+          <XIcon className="size-3.5" />
+        </Button>
+      ) : null}
 
       {/* Column 1: Compact Multi-Tab Editor (Discord left editor panel) */}
-      <div className="flex w-full shrink-0 flex-col border-b border-border/70 bg-background md:w-[320px] md:border-e md:border-b-0">
+      <div
+        className={cn(
+          "flex w-full min-h-0 flex-col bg-background",
+          isMemoryTab
+            ? "flex-1"
+            : "shrink-0 border-b border-border/70 md:w-[320px] md:border-e md:border-b-0",
+        )}
+      >
         {/* Top tab switcher row replacing Discord's server-profile dropdown */}
         <div
           role="tablist"
           aria-label={gt("Bot settings tabs")}
-          className="grid shrink-0 grid-cols-4 gap-0.5 border-b border-border/70 bg-muted/20 p-1.5"
+          className={cn(
+            "grid shrink-0 grid-cols-4 gap-0.5 border-b border-border/70 bg-muted/20 p-1.5",
+            isMemoryTab && "pe-10",
+          )}
         >
           {editorTabs.map(({ id, label, icon: Icon }) => {
             const active = tab === id;
@@ -449,7 +525,7 @@ function BotProfileEditor(
         </div>
 
         {/* Scrollable compact editor form */}
-        <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
+        <div className={cn("min-h-0 flex-1 overflow-y-auto p-3.5", isMemoryTab && "flex flex-col")}>
           {tab === "profile" ? (
             <div className="space-y-3">
               <div className="grid grid-cols-2 gap-2">
@@ -495,17 +571,20 @@ function BotProfileEditor(
                   <T>Sidebar category</T>
                 </Label>
                 <Select
-                  value={categoryId}
+                  value={categoryId === "" ? UNSET_VALUE : categoryId}
                   onValueChange={(value) => {
-                    if (value !== null) setCategoryId(value);
+                    if (value !== null) setCategoryId(value === UNSET_VALUE ? "" : value);
                   }}
                 >
                   <SelectTrigger>
                     <SelectValue>
-                      {categories.find((c) => c.id === categoryId)?.name ?? gt("Uncategorized")}
+                      {categories.find((c) => c.id === categoryId)?.name ?? gt("No category")}
                     </SelectValue>
                   </SelectTrigger>
                   <SelectPopup>
+                    <SelectItem value={UNSET_VALUE}>
+                      <T>No category</T>
+                    </SelectItem>
                     {categories.map((cat) => (
                       <SelectItem key={cat.id} value={cat.id}>
                         {cat.name}
@@ -746,8 +825,8 @@ function BotProfileEditor(
                   <Input
                     id="profile-lifetime"
                     type="number"
-                    min={5}
-                    max={10080}
+                    min={1}
+                    max={1440}
                     placeholder={gt("None")}
                     value={lifetimeMinutes}
                     onChange={(e) => setLifetimeMinutes(e.target.value)}
@@ -791,7 +870,7 @@ function BotProfileEditor(
           ) : null}
 
           {tab === "memory" ? (
-            <div className="space-y-3">
+            <div className={cn("space-y-3", isMemoryTab && "flex min-h-0 flex-1 flex-col")}>
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <p className="truncate text-2xs text-muted-foreground">
@@ -805,7 +884,7 @@ function BotProfileEditor(
                   </p>
                   {queuedCount > 0 ? (
                     <p className="text-3xs text-muted-foreground">
-                      {gt("{count} queued", { count: queuedCount })}
+                      {formatQueuedUpdateCount(queuedCount, m)}
                     </p>
                   ) : null}
                 </div>
@@ -821,64 +900,39 @@ function BotProfileEditor(
                 </Button>
               </div>
 
-              <div className="space-y-1">
-                <Label htmlFor="mem-core">
-                  <T>Core memory</T>
-                </Label>
-                <Textarea
-                  id="mem-core"
-                  rows={3}
-                  disabled={!canEditMemory}
-                  value={coreMemory}
-                  onChange={(e) =>
-                    setMemoryDrafts((prev) => ({ ...prev, coreMemory: e.target.value }))
-                  }
-                />
-              </div>
+              <BotMemoryEditor
+                value={memoryValue}
+                onChange={setMemoryMarkdown}
+                disabled={!canEditMemory}
+                className={isMemoryTab ? "min-h-0 flex-1" : undefined}
+              />
 
-              <div className="space-y-1">
-                <Label htmlFor="mem-itches">
-                  <T>Open itches</T>
-                </Label>
-                <Textarea
-                  id="mem-itches"
-                  rows={3}
-                  disabled={!canEditMemory}
-                  value={openItches}
-                  onChange={(e) =>
-                    setMemoryDrafts((prev) => ({ ...prev, openItches: e.target.value }))
-                  }
-                />
-              </div>
-
-              <div className="space-y-1">
-                <Label htmlFor="mem-journal">
-                  <T>Recent journal</T>
-                </Label>
-                <Textarea
-                  id="mem-journal"
-                  rows={3}
-                  disabled={!canEditMemory}
-                  value={recentJournal}
-                  onChange={(e) =>
-                    setMemoryDrafts((prev) => ({ ...prev, recentJournal: e.target.value }))
-                  }
-                />
-              </div>
-
-              <div className="space-y-1">
-                <Label htmlFor="mem-index">
-                  <T>Thread index</T>
-                </Label>
-                <Textarea
-                  id="mem-index"
-                  rows={3}
-                  disabled={!canEditMemory}
-                  value={threadIndex}
-                  onChange={(e) =>
-                    setMemoryDrafts((prev) => ({ ...prev, threadIndex: e.target.value }))
-                  }
-                />
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-3xs text-muted-foreground">
+                  {gt("{count} / {max} characters", {
+                    count: memoryValue.length,
+                    max: BOT_MEMORY_MARKDOWN_MAX_CHARS,
+                  })}
+                </p>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    disabled={!hasDirtyMemory || busy}
+                    onClick={() => setMemoryMarkdown(null)}
+                  >
+                    <T>Revert</T>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    disabled={!hasDirtyMemory || busy || !canEditMemory}
+                    onClick={() => void saveMemory()}
+                  >
+                    <T>Save memory</T>
+                  </Button>
+                </div>
               </div>
             </div>
           ) : null}
@@ -891,7 +945,17 @@ function BotProfileEditor(
               sources={sources}
               listeners={botListeners}
               canManage={canManageListeners}
+              canManageSources={canCreateSchedules}
               busy={busy}
+              onCreateSchedule={async (schedule) => {
+                setBusy(true);
+                const result = await createBotSchedule({
+                  environmentId,
+                  input: schedule,
+                });
+                setBusy(false);
+                return unwrapBotCommandResult(result, gt("Could not save schedule"), m) !== null;
+              }}
               onUpsert={async (input) => {
                 setBusy(true);
                 const result = await upsertListener({ environmentId, input });
@@ -903,11 +967,13 @@ function BotProfileEditor(
               onToggle={toggleListener}
               onDelete={(listenerId) => {
                 setBusy(true);
-                void deleteListener({ environmentId, input: { listenerId } })
-                  .then((result) =>
-                    unwrapBotCommandResult(result, gt("Could not delete listener"), m),
-                  )
-                  .finally(() => setBusy(false));
+                void (async () => {
+                  const result = await deleteListener({
+                    environmentId,
+                    input: { listenerId, syncExclusiveBotTimerSource: true },
+                  });
+                  unwrapBotCommandResult(result, gt("Could not delete listener"), m);
+                })().finally(() => setBusy(false));
               }}
             />
           ) : null}
@@ -948,16 +1014,7 @@ function BotProfileEditor(
             </Button>
           )}
 
-          {tab === "memory" ? (
-            <Button
-              type="button"
-              size="xs"
-              disabled={busy || !canEditMemory || !hasDirtyMemory}
-              onClick={() => void saveMemory()}
-            >
-              <T>Save memory</T>
-            </Button>
-          ) : tab === "profile" || tab === "model" ? (
+          {tab === "profile" || tab === "model" ? (
             <Button
               type="button"
               size="xs"
@@ -973,7 +1030,10 @@ function BotProfileEditor(
       {/* Columns 2 + 3: Accent-tinted Discord Profile Canvas */}
       <div
         style={accentStyle.cardSurfaceStyle}
-        className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-popover lg:flex-row"
+        className={cn(
+          "relative min-h-0 flex-1 flex-col overflow-hidden bg-popover lg:flex-row",
+          isMemoryTab ? "hidden" : "flex",
+        )}
       >
         <Button
           type="button"
@@ -1010,8 +1070,8 @@ function BotProfileEditor(
               <BotThoughtBubble text={thoughtBubbleText} className="mb-1 min-w-0 flex-1" />
             </div>
 
-            <div className="space-y-2.5 p-4 pt-2.5">
-              <div>
+            <div className="p-4 pt-2.5">
+              <div className="space-y-0.5">
                 <h2 className="truncate text-lg leading-tight font-bold text-foreground">
                   {previewBot.name}
                 </h2>
@@ -1019,12 +1079,41 @@ function BotProfileEditor(
               </div>
 
               {previewBot.description ? (
-                <p className="text-xs leading-relaxed text-foreground/90">
+                <p className="mt-2.5 line-clamp-4 whitespace-pre-wrap text-xs leading-relaxed text-foreground/90">
                   {previewBot.description}
                 </p>
               ) : null}
 
-              <div className="space-y-1.5 border-t border-border/50 pt-2.5">
+              <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-2xs font-medium text-foreground/85">
+                  {providerEntry ? (
+                    <ProviderInstanceIcon
+                      driverKind={providerEntry.driverKind}
+                      displayName={providerEntry.displayName}
+                      accentColor={providerEntry.accentColor}
+                      acpRegistryAgentId={providerEntry.acpRegistryAgentId}
+                      acpRegistryIconUrl={providerEntry.acpRegistryIconUrl}
+                      showBadge={false}
+                      size="compact"
+                      iconClassName="opacity-80"
+                    />
+                  ) : null}
+                  <span className="min-w-0 truncate">{modelDisplayName}</span>
+                </span>
+                <span className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
+                  {runtimeMode === "full-access" ? (
+                    <T>Full access</T>
+                  ) : runtimeMode === "auto" ? (
+                    <T>Auto</T>
+                  ) : runtimeMode === "auto-accept-edits" ? (
+                    <T>Auto-accept edits</T>
+                  ) : (
+                    <T>Approval required</T>
+                  )}
+                </span>
+              </div>
+
+              <div className="mt-3.5 space-y-1.5 border-t border-border/50 pt-2.5">
                 <p className="text-3xs font-semibold tracking-wide text-muted-foreground uppercase">
                   <T>Channels</T>
                 </p>
@@ -1036,7 +1125,7 @@ function BotProfileEditor(
                   <ul className="space-y-1">
                     {memberRooms.map((room) => {
                       const boundProject = room.projectId
-                        ? (projectsById.get(room.projectId) ?? null)
+                        ? (projectsByEnvKey.get(`${environmentId}\0${room.projectId}`) ?? null)
                         : null;
                       return (
                         <li
@@ -1088,6 +1177,9 @@ function BotProfileEditor(
                         {!listener.enabled ? (
                           <span className="shrink-0 rounded border border-border px-1 text-3xs text-muted-foreground">
                             <T>Paused</T>
+                            {(listener.bufferedCount ?? 0) > 0
+                              ? ` (${listener.bufferedCount})`
+                              : null}
                           </span>
                         ) : null}
                       </div>
@@ -1101,20 +1193,17 @@ function BotProfileEditor(
                         ) : null}
                       </p>
                     </div>
-                    <Button
-                      type="button"
-                      size="icon-micro"
-                      variant="ghost"
-                      aria-label={listener.enabled ? gt("Pause listener") : gt("Resume listener")}
+                    <EventListenerControlsMenu
+                      environmentId={environmentId}
+                      listener={listener}
+                      disabled={busy}
+                    />
+                    <EventListenerToggleSwitch
+                      listener={listener}
+                      variant="icon-button"
                       disabled={busy || !canManageListeners}
-                      onClick={() => toggleListener(listener.id, !listener.enabled)}
-                    >
-                      {listener.enabled ? (
-                        <PauseIcon className="size-3" />
-                      ) : (
-                        <PlayIcon className="size-3" />
-                      )}
-                    </Button>
+                      onToggle={(enabled, options) => toggleListener(listener.id, enabled, options)}
+                    />
                   </li>
                 ))}
               </ul>
@@ -1138,22 +1227,28 @@ function BotProfileEditor(
               <T>No assigned threads</T>
             </div>
           ) : (
-            ownedThreads.map(({ threadId, lifetime, shell }) => (
+            ownedThreads.map(({ key, threadId, workerEnvId, lifetime, shell, project }) => (
               <BotThreadActivityCard
-                key={threadId}
+                key={key}
                 environmentId={environmentId}
                 threadId={threadId}
                 shell={shell}
-                project={shell?.projectId ? (projectsById.get(shell.projectId) ?? null) : null}
+                project={project}
                 lifetime={lifetime}
                 busy={busy}
                 canExtendLifetime={canExtendLifetime}
-                onOpen={openThread}
+                onOpen={(id) => openThread(id, workerEnvId)}
                 onExtendLifetime={(id) => {
                   setBusy(true);
                   void extendLifetime({
+                    // The assignment and its timer live on the bot's home machine; the input
+                    // names the worker's machine.
                     environmentId,
-                    input: { threadId: id, additionalMinutes: 30 },
+                    input: {
+                      threadId: id,
+                      environmentId: lifetime.environmentId ?? null,
+                      additionalMinutes: 30,
+                    },
                   })
                     .then((result) =>
                       unwrapBotCommandResult(result, gt("Could not extend worker lifetime"), m),
@@ -1193,22 +1288,55 @@ function ListenersTab(props: {
   readonly sources: ReadonlyArray<EventSource>;
   readonly listeners: ReadonlyArray<EventListener>;
   readonly canManage: boolean;
+  readonly canManageSources: boolean;
   readonly busy: boolean;
+  readonly onCreateSchedule: (input: EventCreateBotScheduleInput) => Promise<boolean>;
   readonly onUpsert: (input: EventListenerUpsertInput) => Promise<boolean>;
-  readonly onToggle: (listenerId: EventListenerId, enabled: boolean) => void;
+  readonly onToggle: (
+    listenerId: EventListenerId,
+    enabled: boolean,
+    options?: { readonly discardBuffered?: boolean },
+  ) => void;
   readonly onDelete: (listenerId: EventListenerId) => void;
 }) {
-  const { bot, rooms, sources, listeners, canManage, busy } = props;
+  const { bot, rooms, sources, listeners, canManage, canManageSources, busy } = props;
   const gt = useGT();
   const m = useMessages();
   const navigate = useNavigate();
   const [adding, setAdding] = useState(false);
+  const [addingSchedule, setAddingSchedule] = useState(false);
+  const [scheduleName, setScheduleName] = useState("");
+  const [scheduleKind, setScheduleKind] = useState<"timer_interval" | "timer_fixed_time">(
+    "timer_interval",
+  );
+  const [scheduleIntervalMins, setScheduleIntervalMins] = useState("60");
+  const [scheduleTime, setScheduleTime] = useState("09:00");
+  const [scheduleDaysOfWeek, setScheduleDaysOfWeek] = useState<ReadonlyArray<number>>([]);
+  const [scheduleActionKind, setScheduleActionKind] = useState<"bot_inbox" | "bot_dream">(
+    "bot_inbox",
+  );
+  const localTimeZone = getClientLocalTimeZone();
+  const weekdays: ReadonlyArray<{ readonly day: number; readonly label: string }> = [
+    { day: 0, label: gt("Sun") },
+    { day: 1, label: gt("Mon") },
+    { day: 2, label: gt("Tue") },
+    { day: 3, label: gt("Wed") },
+    { day: 4, label: gt("Thu") },
+    { day: 5, label: gt("Fri") },
+    { day: 6, label: gt("Sat") },
+  ];
   const [sourceId, setSourceId] = useState<string>("");
   const [eventTypePattern, setEventTypePattern] = useState("");
   const [filterFieldPath, setFilterFieldPath] = useState("");
   const [filterEquals, setFilterEquals] = useState("");
-  const [urgency, setUrgency] = useState<"silent" | "when_idle" | "interrupt">("when_idle");
   const [actionKind, setActionKind] = useState<"bot_inbox" | "bot_dream">("bot_inbox");
+  const [minUrgency, setMinUrgency] = useState<EventUrgency>(1);
+  const [whenIdleMinUrgency, setWhenIdleMinUrgency] = useState<EventUrgency | null>(
+    DEFAULT_WHEN_IDLE_MIN_URGENCY,
+  );
+  const [interruptMinUrgency, setInterruptMinUrgency] = useState<EventUrgency | null>(
+    DEFAULT_INTERRUPT_MIN_URGENCY,
+  );
 
   const memberRoomIds = new Set(
     rooms
@@ -1217,10 +1345,9 @@ function ListenersTab(props: {
   );
   const eligibleSources = sources.filter(
     (source) =>
-      (source.targetBotIds == null || source.targetBotIds.includes(bot.id)) &&
-      (source.scope.kind === "global" ||
-        (source.scope.kind === "bot" && source.scope.botId === bot.id) ||
-        (source.scope.kind === "channel" && memberRoomIds.has(source.scope.roomId))),
+      source.scope.kind === "global" ||
+      (source.scope.kind === "bot" && source.scope.botId === bot.id) ||
+      (source.scope.kind === "channel" && memberRoomIds.has(source.scope.roomId)),
   );
   const selectedSource = eligibleSources.find((source) => source.id === sourceId) ?? null;
   const defaultPattern = defaultEventPatternForSource(selectedSource);
@@ -1229,16 +1356,34 @@ function ListenersTab(props: {
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-1.5">
-        <Button
-          type="button"
-          variant="outline"
-          size="xs"
-          disabled={!canManage}
-          onClick={() => setAdding((prev) => !prev)}
-        >
-          <PlusIcon className="mr-1 size-3" />
-          <T>Add listener</T>
-        </Button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={!canManage}
+            onClick={() => {
+              setAdding((prev) => !prev);
+              setAddingSchedule(false);
+            }}
+          >
+            <PlusIcon className="mr-1 size-3" />
+            <T>Add listener</T>
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={!canManageSources}
+            onClick={() => {
+              setAddingSchedule((prev) => !prev);
+              setAdding(false);
+            }}
+          >
+            <PlusIcon className="mr-1 size-3" />
+            <T>Add schedule</T>
+          </Button>
+        </div>
         <Button
           type="button"
           variant="ghost"
@@ -1253,6 +1398,167 @@ function ListenersTab(props: {
           <T>Event sources</T>
         </Button>
       </div>
+
+      {addingSchedule ? (
+        <div className="space-y-2 rounded-lg border border-border/70 bg-muted/20 p-2.5">
+          <div className="space-y-1">
+            <Label>
+              <T>Name</T>
+            </Label>
+            <Input
+              value={scheduleName}
+              onChange={(e) => setScheduleName(e.target.value)}
+              placeholder={gt("Daily check-in")}
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <div className="space-y-1">
+              <Label>
+                <T>Schedule</T>
+              </Label>
+              <Select
+                value={scheduleKind}
+                onValueChange={(value) => {
+                  if (value === "timer_interval" || value === "timer_fixed_time") {
+                    setScheduleKind(value);
+                  }
+                }}
+              >
+                <SelectTrigger>
+                  <SelectValue>
+                    {scheduleKind === "timer_interval" ? <T>Interval</T> : <T>Daily</T>}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  <SelectItem value="timer_interval">
+                    <T>Interval</T>
+                  </SelectItem>
+                  <SelectItem value="timer_fixed_time">
+                    <T>Daily</T>
+                  </SelectItem>
+                </SelectPopup>
+              </Select>
+            </div>
+            <div className="space-y-1">
+              <Label>
+                {scheduleKind === "timer_interval"
+                  ? gt("Minutes")
+                  : gt("Time ({timeZone})", { timeZone: localTimeZone })}
+              </Label>
+              {scheduleKind === "timer_interval" ? (
+                <Input
+                  type="number"
+                  min={1}
+                  max={10080}
+                  value={scheduleIntervalMins}
+                  onChange={(e) => setScheduleIntervalMins(e.target.value)}
+                />
+              ) : (
+                <Input
+                  type="time"
+                  value={scheduleTime}
+                  onChange={(e) => setScheduleTime(e.target.value)}
+                />
+              )}
+            </div>
+          </div>
+          {scheduleKind === "timer_fixed_time" ? (
+            <div className="space-y-1">
+              <Label>
+                <T>Days</T>
+              </Label>
+              <div className="flex flex-wrap gap-1">
+                {weekdays.map(({ day, label }) => {
+                  const selected = scheduleDaysOfWeek.includes(day);
+                  return (
+                    <Button
+                      key={day}
+                      type="button"
+                      size="xs"
+                      variant={selected ? "default" : "outline"}
+                      onClick={() =>
+                        setScheduleDaysOfWeek((prev) => toggleScheduleWeekday(prev, day))
+                      }
+                    >
+                      {label}
+                    </Button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+          <div className="space-y-1">
+            <Label>
+              <T>Action</T>
+            </Label>
+            <Select
+              value={scheduleActionKind}
+              onValueChange={(value) => {
+                if (value === "bot_inbox" || value === "bot_dream") {
+                  setScheduleActionKind(value);
+                }
+              }}
+            >
+              <SelectTrigger>
+                <SelectValue>
+                  {scheduleActionKind === "bot_dream" ? (
+                    <T>Run memory dreaming</T>
+                  ) : (
+                    <T>Send to bot inbox</T>
+                  )}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup>
+                <SelectItem value="bot_inbox">
+                  <T>Send to bot inbox</T>
+                </SelectItem>
+                <SelectItem value="bot_dream">
+                  <T>Run memory dreaming</T>
+                </SelectItem>
+              </SelectPopup>
+            </Select>
+          </div>
+          <div className="flex justify-end gap-1.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={() => setAddingSchedule(false)}
+            >
+              <T>Cancel</T>
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              disabled={busy || !canManageSources}
+              onClick={async () => {
+                const ok = await props.onCreateSchedule(
+                  buildBotScheduleInput({
+                    botId: bot.id,
+                    name: scheduleName,
+                    defaultIntervalName: gt("Interval timer"),
+                    defaultDailyName: gt("Daily timer"),
+                    kind: scheduleKind,
+                    intervalMinutes: scheduleIntervalMins,
+                    timeOfDay: scheduleTime,
+                    timeZone: localTimeZone,
+                    daysOfWeek: scheduleDaysOfWeek,
+                    actionKind: scheduleActionKind,
+                    defaultUrgency: 3,
+                  }),
+                );
+                if (ok) {
+                  setScheduleName("");
+                  setScheduleDaysOfWeek([]);
+                  setAddingSchedule(false);
+                }
+              }}
+            >
+              <T>Save</T>
+            </Button>
+          </div>
+        </div>
+      ) : null}
 
       {adding ? (
         <div className="space-y-2 rounded-lg border border-border/70 bg-muted/20 p-2.5">
@@ -1331,45 +1637,63 @@ function ListenersTab(props: {
                     </SelectPopup>
                   </Select>
                 </div>
-                {actionKind === "bot_inbox" ? (
-                  <div className="space-y-1">
-                    <Label>
-                      <T>Urgency</T>
-                    </Label>
-                    <Select
-                      value={urgency}
-                      onValueChange={(value) => {
-                        if (value !== null) {
-                          setUrgency(value as "silent" | "when_idle" | "interrupt");
-                        }
-                      }}
-                    >
-                      <SelectTrigger>
-                        <SelectValue>
-                          {urgency === "silent" ? (
-                            <T>Silent</T>
-                          ) : urgency === "when_idle" ? (
-                            <T>When idle</T>
-                          ) : (
-                            <T>Interrupt</T>
-                          )}
-                        </SelectValue>
-                      </SelectTrigger>
-                      <SelectPopup>
-                        <SelectItem value="silent">
-                          <T>Silent</T>
-                        </SelectItem>
-                        <SelectItem value="when_idle">
-                          <T>When idle</T>
-                        </SelectItem>
-                        <SelectItem value="interrupt">
-                          <T>Interrupt</T>
-                        </SelectItem>
-                      </SelectPopup>
-                    </Select>
-                  </div>
-                ) : null}
+                <div className="space-y-1">
+                  <Label>
+                    <T>Minimum event urgency</T>
+                  </Label>
+                  <EventUrgencySelect
+                    value={minUrgency}
+                    onValueChange={(value) => setMinUrgency(value ?? 1)}
+                    ariaLabel={gt("Minimum event urgency")}
+                    disabled={!canManage}
+                  />
+                </div>
               </div>
+              {actionKind === "bot_inbox" ? (
+                <div className="space-y-1.5 rounded-md border border-border/60 bg-background/60 p-2">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <div className="space-y-1">
+                      <Label>
+                        <T>Wake when idle at</T>
+                      </Label>
+                      <EventUrgencySelect
+                        value={whenIdleMinUrgency}
+                        onValueChange={(value) => setWhenIdleMinUrgency(value ?? null)}
+                        ariaLabel={gt("Wake when idle at urgency")}
+                        allowNever
+                        disabled={!canManage}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label>
+                        <T>Interrupt active turn at</T>
+                      </Label>
+                      <EventUrgencySelect
+                        value={interruptMinUrgency}
+                        onValueChange={(value) => setInterruptMinUrgency(value ?? null)}
+                        ariaLabel={gt("Interrupt active turn at urgency")}
+                        allowNever
+                        disabled={!canManage}
+                      />
+                    </div>
+                  </div>
+                  <p className="text-3xs text-muted-foreground">
+                    {formatBotInboxThresholds(
+                      {
+                        whenIdleMinUrgency:
+                          whenIdleMinUrgency === DEFAULT_WHEN_IDLE_MIN_URGENCY
+                            ? undefined
+                            : whenIdleMinUrgency,
+                        interruptMinUrgency:
+                          interruptMinUrgency === DEFAULT_INTERRUPT_MIN_URGENCY
+                            ? undefined
+                            : interruptMinUrgency,
+                      },
+                      m,
+                    )}
+                  </p>
+                </div>
+              ) : null}
               <div className="grid grid-cols-2 gap-1.5">
                 <div className="space-y-1">
                   <Label htmlFor="bot-listener-filter-path">
@@ -1423,11 +1747,19 @@ function ListenersTab(props: {
                         scope: selectedSource.scope,
                         sourceId: selectedSource.id,
                         eventTypePattern: pattern,
+                        minUrgency,
                         filters,
                         action:
                           actionKind === "bot_dream"
                             ? { kind: "bot_dream", botId: bot.id }
-                            : { kind: "bot_inbox", botId: bot.id, urgency },
+                            : {
+                                kind: "bot_inbox",
+                                botId: bot.id,
+                                ...resolveBotInboxThresholds({
+                                  whenIdleMinUrgency,
+                                  interruptMinUrgency,
+                                }),
+                              },
                       })
                       .then((ok) => {
                         if (ok) {
@@ -1466,6 +1798,12 @@ function ListenersTab(props: {
                   {!listener.enabled ? (
                     <span className="shrink-0 rounded border border-border px-1 text-3xs text-muted-foreground">
                       <T>Paused</T>
+                      {(listener.bufferedCount ?? 0) > 0 ? ` (${listener.bufferedCount})` : null}
+                    </span>
+                  ) : null}
+                  {listener.minUrgency !== undefined && listener.minUrgency > 1 ? (
+                    <span className="shrink-0 rounded border border-border px-1 font-mono text-3xs text-muted-foreground">
+                      {gt("{tier}+", { tier: listener.minUrgency })}
                     </span>
                   ) : null}
                 </div>
@@ -1480,20 +1818,17 @@ function ListenersTab(props: {
                   · {formatListenerActionLabel(listener.action, m)}
                 </p>
               </div>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-micro"
-                aria-label={listener.enabled ? gt("Pause listener") : gt("Resume listener")}
+              <EventListenerControlsMenu
+                environmentId={props.environmentId}
+                listener={listener}
+                disabled={busy}
+              />
+              <EventListenerToggleSwitch
+                listener={listener}
+                variant="icon-button"
                 disabled={busy || !canManage}
-                onClick={() => props.onToggle(listener.id, !listener.enabled)}
-              >
-                {listener.enabled ? (
-                  <PauseIcon className="size-3" />
-                ) : (
-                  <PlayIcon className="size-3" />
-                )}
-              </Button>
+                onToggle={(enabled, options) => props.onToggle(listener.id, enabled, options)}
+              />
               <Button
                 type="button"
                 variant="ghost"
