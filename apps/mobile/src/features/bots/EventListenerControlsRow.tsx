@@ -111,7 +111,7 @@ export function EventListenerControlsRow(props: {
     };
     const bufferedCount = listener.bufferedCount ?? 0;
     const needsConfirmation = bufferedCount > 0 || listener.sourceEnvironmentId !== undefined;
-    if (!enabled || listener.enabled || !needsConfirmation) {
+    if (!enabled || listener.enabled || !caps.canDiscard || !needsConfirmation) {
       applyToggle();
       return;
     }
@@ -198,12 +198,14 @@ export function EventListenerControlsRow(props: {
                 selected={(listener.pauseBehavior ?? "buffer") === "buffer"}
                 onPress={() => savePatch({ pauseBehavior: "buffer" })}
               />
-              <Chip
-                label={gt("Drop")}
-                size="small"
-                selected={listener.pauseBehavior === "drop"}
-                onPress={() => savePatch({ pauseBehavior: "drop" })}
-              />
+              {caps.canDiscard ? (
+                <Chip
+                  label={gt("Drop")}
+                  size="small"
+                  selected={listener.pauseBehavior === "drop"}
+                  onPress={() => savePatch({ pauseBehavior: "drop" })}
+                />
+              ) : null}
             </View>
           </View>
           <View className="gap-1.5">

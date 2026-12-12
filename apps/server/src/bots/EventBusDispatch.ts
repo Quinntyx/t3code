@@ -37,8 +37,6 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
     listenerMutationPermit,
     eventDispatchPermit,
     inFlightEvents,
-    inFlightOnceListeners,
-    inFlightListenerFlushes,
     executorRef,
     nowDateTime,
     notifyChanged,
@@ -58,6 +56,7 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
     hasBufferedDeliveriesForEvent,
     verifyEventSourceLive,
     isOverriddenBySpecificBotListener,
+    deliveryClaim,
     consolidateWakes,
     decideForRow,
     disarmEarlierBlocker,
@@ -120,10 +119,10 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
       if (input.events.length === 0 && input.gap === undefined) {
         return { status: "dropped" };
       }
-      if (inFlightListenerFlushes.has(input.listenerId)) {
+      const claim = deliveryClaim();
+      if (!claim.take(input.listenerId)) {
         return { status: "retry" };
       }
-      inFlightListenerFlushes.add(input.listenerId);
       return yield* Effect.ensuring(
         Effect.gen(function* () {
           const executor = yield* Ref.get(executorRef);
@@ -298,7 +297,12 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
                 rematchedEvents,
                 claimedDbRevision,
                 isGapOnly: decision.isGapOnly,
-                ...(yield* consolidateWakes(liveListener, now, decision.consolidateThreadBlocked)),
+                ...(yield* consolidateWakes(
+                  claim,
+                  liveListener,
+                  now,
+                  decision.consolidateThreadBlocked,
+                )),
               };
             }),
           );
@@ -434,9 +438,7 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
             postRevision: settled.primaryPostRevision ?? claimedDbRevision,
           };
         }),
-        Effect.sync(() => {
-          inFlightListenerFlushes.delete(input.listenerId);
-        }),
+        claim.release,
       );
     },
   );
@@ -514,13 +516,10 @@ AND scope_id IS ${scopeCols.scopeId}
             );
             if (initialMatched.length === 0) continue;
 
-            const reservedOnce = initialListener.once;
-            if (reservedOnce) {
-              if (inFlightOnceListeners.has(initialListener.id)) {
-                for (const evt of initialMatched) retryEventIds.add(evt.id);
-                continue;
-              }
-              inFlightOnceListeners.add(initialListener.id);
+            const claim = deliveryClaim();
+            if (initialListener.once && !claim.take(initialListener.id)) {
+              for (const evt of initialMatched) retryEventIds.add(evt.id);
+              continue;
             }
 
             yield* Effect.ensuring(
@@ -654,6 +653,7 @@ AND scope_id IS ${scopeCols.scopeId}
                       matchedEvents,
                       claimedDbRevision,
                       ...(yield* consolidateWakes(
+                        claim,
                         liveListener,
                         now,
                         decision.consolidateThreadBlocked,
@@ -748,9 +748,7 @@ AND scope_id IS ${scopeCols.scopeId}
                   yield* flushBufferedForThread(tid, "resumed").pipe(Effect.ignore);
                 }
               }),
-              Effect.sync(() => {
-                if (reservedOnce) inFlightOnceListeners.delete(initialListener.id);
-              }),
+              claim.release,
             );
           }
 

@@ -118,9 +118,28 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
     activeListenerSourceSql,
     decodeEventRow,
     decodeListenerRow,
-    cleanupPairedEventListeners,
+    cleanupDrainedEvents,
+    hasBufferedDeliveriesForEvent,
     validateActiveListener,
   } = guards;
+
+  // A thread wake can consume several listeners while its executor runs outside the mutation permit.
+  const inFlight = new Set<EventListenerId>();
+  const deliveryClaim = () => {
+    const held = new Set<EventListenerId>();
+    return {
+      available: (id: EventListenerId) => !inFlight.has(id) || held.has(id),
+      take(id: EventListenerId) {
+        if (inFlight.has(id)) return held.has(id);
+        inFlight.add(id);
+        held.add(id);
+        return true;
+      },
+      release: Effect.sync(() => {
+        for (const id of held) inFlight.delete(id);
+      }),
+    };
+  };
 
   const hasOtherActiveBlockersForThread = Effect.fn(
     "EventBusService.hasOtherActiveBlockersForThread",
@@ -155,40 +174,6 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
             LIMIT 1
           `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly listener_id: string }>));
     return rows.length > 0;
-  });
-
-  const hasBufferedDeliveriesForEvent = Effect.fn("EventBusService.hasBufferedDeliveriesForEvent")(
-    function* (eventId: StreamEventId) {
-      const rows = yield* sql<{ readonly event_id: string }>`
-      SELECT event_id FROM event_deliveries
-      WHERE event_id = ${eventId} AND status = 'buffered'
-      LIMIT 1
-    `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly event_id: string }>));
-      return rows.length > 0;
-    },
-  );
-
-  const cleanupDrainedEvents = Effect.fn("EventBusService.cleanupDrainedEvents")(function* (
-    eventIds: ReadonlyArray<StreamEventId>,
-  ) {
-    const uniqueEventIds = [...new Set(eventIds)];
-    const reconcileThreadIds = new Set<ThreadId>();
-    const unblockedThreadIds = new Set<ThreadId>();
-    for (const eventId of uniqueEventIds) {
-      if (yield* hasBufferedDeliveriesForEvent(eventId)) continue;
-      yield* sql`
-        UPDATE event_stream
-        SET raw_webhook_request_json = NULL
-        WHERE event_id = ${eventId} AND raw_webhook_request_json IS NOT NULL
-      `.pipe(Effect.ignore);
-      const settlement = yield* cleanupPairedEventListeners(eventId, "disable");
-      for (const tid of settlement.reconcileThreadIds) reconcileThreadIds.add(tid);
-      for (const tid of settlement.unblockedThreadIds) unblockedThreadIds.add(tid);
-    }
-    return {
-      reconcileThreadIds: [...reconcileThreadIds],
-      unblockedThreadIds: [...unblockedThreadIds],
-    };
   });
 
   const verifyEventSourceLive = Effect.fn("EventBusService.verifyEventSourceLive")(function* (
@@ -770,6 +755,7 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
   )(function* (
     threadId: ThreadId,
     now: string,
+    claim: ReturnType<typeof deliveryClaim>,
     primaryListener?: EventListener,
   ): Effect.fn.Return<BufferedWakeGroup> {
     const entries = yield* loadBufferedThreadWakeEntries(threadId);
@@ -818,21 +804,25 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
     if (droppedEntries.length)
       yield* settleBufferedEntries(droppedEntries, "delivered", "ignored", now);
 
-    if (!matchedValidEntries.length) return noBufferedWakes;
-
-    const targetKey = threadWakeContractKey(
-      primaryListener ?? validListeners.get(matchedValidEntries[0]!.listenerId)!.listener,
-    );
-    const selectedEntries = matchedValidEntries.filter(
-      ({ listenerId }) =>
-        listenerId === primaryListener?.id ||
-        threadWakeContractKey(validListeners.get(listenerId)!.listener) === targetKey,
-    );
-    const hasRemainingSiblingGroups = selectedEntries.length !== matchedValidEntries.length;
-
     const consolidatedSnapshots = new Map<EventListenerId, ListenerSettlementSnapshot>();
-    for (const { listenerId } of selectedEntries)
-      consolidatedSnapshots.set(listenerId, validListeners.get(listenerId)!);
+    const selectedEntries: BufferedThreadWakeEntry[] = [];
+    let targetKey = primaryListener && threadWakeContractKey(primaryListener);
+    let hasRemainingSiblingGroups = false;
+    for (const entry of matchedValidEntries) {
+      const { listenerId } = entry;
+      if (!claim.available(listenerId)) continue;
+      const snapshot = validListeners.get(listenerId)!;
+      const key = threadWakeContractKey(snapshot.listener);
+      targetKey ??= key;
+      if (key !== targetKey && listenerId !== primaryListener?.id) {
+        hasRemainingSiblingGroups = true;
+        continue;
+      }
+      claim.take(listenerId);
+      selectedEntries.push(entry);
+      consolidatedSnapshots.set(listenerId, snapshot);
+    }
+    if (!selectedEntries.length) return noBufferedWakes;
     const overflowGap = yield* loadLocalBufferOverflowGap([...consolidatedSnapshots.keys()]);
     return {
       consolidatedBuffered: selectedEntries,
@@ -841,9 +831,14 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
       hasRemainingSiblingGroups,
     };
   });
-  const consolidateWakes = (listener: EventListener, now: string, consolidate: boolean) =>
+  const consolidateWakes = (
+    claim: ReturnType<typeof deliveryClaim>,
+    listener: EventListener,
+    now: string,
+    consolidate: boolean,
+  ) =>
     consolidate && listener.action.kind === "thread_wake"
-      ? loadValidatedBufferedThreadWakeEntries(listener.action.threadId, now, listener)
+      ? loadValidatedBufferedThreadWakeEntries(listener.action.threadId, now, claim, listener)
       : Effect.succeed(noBufferedWakes);
   const settleBufferedEntries = Effect.fn("EventBusService.settleBufferedEntries")(function* (
     entries: ReadonlyArray<BufferedThreadWakeEntry>,
@@ -1058,6 +1053,7 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
   );
 
   return {
+    deliveryClaim,
     hasOtherActiveBlockersForThread,
     hasBufferedDeliveriesForEvent,
     verifyEventSourceLive,

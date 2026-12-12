@@ -23,6 +23,7 @@ import {
   StreamEventId,
   ThreadId,
   canonicalizeEventListenerAction,
+  eventListenerCapabilities,
   isReservedSystemEventType,
   isRuntimeModeAbove,
   isTimeSnoozeListenerId,
@@ -162,6 +163,9 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
       enabled: row.enabled === 1,
       once: row.once === 1,
       ...settings,
+      ...(!eventListenerCapabilities({ id: row.listener_id, systemKind, filters }).canDiscard
+        ? { pauseBehavior: "buffer" as const }
+        : {}),
       blocking: row.blocking === 1,
       ...(typeof row.debounce_ms === "number" && row.debounce_ms >= 0
         ? { debounceMs: row.debounce_ms }
@@ -459,7 +463,7 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
   });
 
   const cleanupPairedEventListeners = Effect.fn("EventBusService.cleanupPairedEventListeners")(
-    function* (eventId: StreamEventId, mode: "delete" | "disable" = "delete") {
+    function* (eventId: StreamEventId, mode: "delete" | "disable" | "pause" = "delete") {
       const paired = yield* sql<{
         readonly listener_id: string;
         readonly owner_kind: string;
@@ -500,11 +504,14 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
           }
         }
       }
-      if (mode === "disable") {
+      if (mode !== "delete") {
         const now = yield* nowIso;
         yield* sql`
           UPDATE event_listeners
-          SET enabled = 0, revision = revision + 1, updated_at = ${now}
+          SET enabled = 0, revision = revision + 1, updated_at = ${now},
+              user_paused = CASE WHEN ${mode} = 'pause' THEN user_paused ELSE 0 END,
+              blocking = CASE WHEN ${mode} = 'pause' THEN blocking ELSE 0 END,
+              await_mode = CASE WHEN ${mode} = 'pause' THEN await_mode ELSE 'none' END
           WHERE ${sql.in("listener_id", ids)}
         `.pipe(Effect.ignore);
       } else {
@@ -518,6 +525,40 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
       };
     },
   );
+
+  const hasBufferedDeliveriesForEvent = Effect.fn("EventBusService.hasBufferedDeliveriesForEvent")(
+    function* (eventId: StreamEventId) {
+      const rows = yield* sql<{ readonly event_id: string }>`
+      SELECT event_id FROM event_deliveries
+      WHERE event_id = ${eventId} AND status = 'buffered'
+      LIMIT 1
+    `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly event_id: string }>));
+      return rows.length > 0;
+    },
+  );
+
+  const cleanupDrainedEvents = Effect.fn("EventBusService.cleanupDrainedEvents")(function* (
+    eventIds: ReadonlyArray<StreamEventId>,
+  ) {
+    const uniqueEventIds = [...new Set(eventIds)];
+    const reconcileThreadIds = new Set<ThreadId>();
+    const unblockedThreadIds = new Set<ThreadId>();
+    for (const eventId of uniqueEventIds) {
+      if (yield* hasBufferedDeliveriesForEvent(eventId)) continue;
+      yield* sql`
+        UPDATE event_stream
+        SET raw_webhook_request_json = NULL
+        WHERE event_id = ${eventId} AND raw_webhook_request_json IS NOT NULL
+      `.pipe(Effect.ignore);
+      const settlement = yield* cleanupPairedEventListeners(eventId, "disable");
+      for (const tid of settlement.reconcileThreadIds) reconcileThreadIds.add(tid);
+      for (const tid of settlement.unblockedThreadIds) unblockedThreadIds.add(tid);
+    }
+    return {
+      reconcileThreadIds: [...reconcileThreadIds],
+      unblockedThreadIds: [...unblockedThreadIds],
+    };
+  });
 
   const enablePairedEventListeners = Effect.fn("EventBusService.enablePairedEventListeners")(
     function* (eventId: StreamEventId) {
@@ -1144,6 +1185,8 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
     reconcileThreadWaitProjection,
     releaseThreadWaitsForListeners,
     cleanupPairedEventListeners,
+    cleanupDrainedEvents,
+    hasBufferedDeliveriesForEvent,
     enablePairedEventListeners,
     assertListenerScopeAllowed,
     assertDecodedListenerScopeAllowed,

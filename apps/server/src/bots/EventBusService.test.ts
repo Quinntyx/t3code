@@ -307,6 +307,16 @@ it.effect(
       expect(dream.source.config.kind).toBe("timer_fixed_time");
       expect(dream.listener.action.kind).toBe("bot_dream");
 
+      yield* sql`INSERT INTO bots (bot_id, handle, name, model_selection_json, created_at, updated_at)
+        SELECT 'bot:second', 'second', 'Second', model_selection_json, created_at, updated_at FROM bots WHERE bot_id = ${botId}`;
+      yield* TestClock.adjust(Duration.minutes(12));
+      const second = yield* bus.attachHeartbeatPreset({
+        botId: BotId.make("bot:second"),
+        everyMinutes: 15,
+      });
+      expect(second.source.nextFireAt).toBe(hb.source.nextFireAt);
+      expect(second.listener.id).not.toBe(hb.listener.id);
+
       yield* bus.setSourceEnabled({ sourceId: hb.source.id, enabled: false });
       const failed = yield* bus
         .attachHeartbeatPreset({ botId: BotId.make("bot:missing"), everyMinutes: 15 })
@@ -871,6 +881,26 @@ it.effect(
       expect(cloned.event.title).toBe("Pulled forward reminder");
       expect(cloned.event.urgency).toBe(5);
       expect(cloned.listener?.action.kind).toBe("spawn_thread");
+      const discard = yield* bus.emit({
+        copyFromEventId: scheduledWithAction.event.id,
+        deliverAt: futureAt,
+      });
+      const listenerId = discard.listener!.id;
+      yield* bus.setListenerEnabled({ listenerId, enabled: false });
+      yield* bus.editEvent({ eventId: discard.event.id, pullForward: true }, undefined, {
+        kind: "user",
+      });
+      expect((yield* bus.getListener(listenerId))?.bufferedCount).toBe(1);
+      const resumed = yield* bus.setListenerEnabled({
+        listenerId,
+        enabled: true,
+        discardBuffered: true,
+      });
+      expect(resumed.listener.enabled).toBe(false);
+      expect(yield* Effect.isFailure(bus.setListenerEnabled({ listenerId, enabled: true }))).toBe(
+        true,
+      );
+
       // Cancelling the cloned event also removes its paired one-shot listener cleanly.
       yield* bus.cancelEvent({ eventId: cloned.event.id });
       const afterCancelListeners = (yield* bus.snapshot()).listeners;
@@ -1826,6 +1856,19 @@ it.effect(
       expect(snapAfter.listeners.find((l) => l.id === recurring.id)?.enabled).toBe(false);
       expect(capturedRawAuthHeader).toBe("Bearer top-secret-token");
       expect(capturedRedactedAuthHeader).toBe("[redacted]");
+      yield* bus.handleWebhook({
+        sourceId: wh.source.id,
+        token,
+        method: "POST",
+        rawBody: new TextEncoder().encode("{}"),
+        headers: { authorization: "Bearer buffered" },
+      });
+      expect((yield* bus.getListener(recurring.id))?.bufferedCount).toBe(1);
+      yield* bus.setListenerEnabled({
+        listenerId: recurring.id,
+        enabled: true,
+        discardBuffered: true,
+      });
       const scrubbedRows = yield* botSql<{ readonly raw_webhook_request_json: string | null }>`
         SELECT raw_webhook_request_json FROM event_stream WHERE source_id = ${wh.source.id}
       `;

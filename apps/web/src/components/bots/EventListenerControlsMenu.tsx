@@ -3,6 +3,7 @@ import {
   buildEventListenerPatchInput,
   type EventListenerControlPatch,
 } from "@t3tools/client-runtime/event-listener-controls";
+import { eventListenerCapabilities } from "@t3tools/contracts";
 import type {
   EnvironmentId,
   EventListener,
@@ -74,6 +75,7 @@ export function EventListenerControlsMenu(props: {
     serverEnvironment.upsertEventListener.permissionAtom(environmentId),
   );
   const disabled = Boolean(props.disabled) || busy || !canOperate;
+  const { canDiscard } = eventListenerCapabilities(listener);
   const bufferedCount = listener.bufferedCount ?? 0;
   const pauseBehavior: EventListenerPauseBehavior = listener.pauseBehavior ?? "buffer";
   const awaitMode: EventListenerAwaitMode = listener.awaitMode ?? "none";
@@ -138,9 +140,11 @@ export function EventListenerControlsMenu(props: {
                   ? gt("Resume and flush ({count})", { count: bufferedCount })
                   : gt("Deliver backlog")}
               </MenuItem>
-              <MenuItem onClick={() => resume(true)}>
-                <T>Resume and discard backlog</T>
-              </MenuItem>
+              {canDiscard ? (
+                <MenuItem onClick={() => resume(true)}>
+                  <T>Resume and discard backlog</T>
+                </MenuItem>
+              ) : null}
             </MenuGroup>
             <MenuSeparator />
           </>
@@ -161,7 +165,7 @@ export function EventListenerControlsMenu(props: {
             <MenuRadioItem value="buffer">
               <T>Buffer matching events</T>
             </MenuRadioItem>
-            <MenuRadioItem value="drop">
+            <MenuRadioItem value="drop" disabled={!canDiscard}>
               <T>Drop matching events</T>
             </MenuRadioItem>
           </MenuRadioGroup>
@@ -288,6 +292,7 @@ export function EventListenerToggleSwitch(props: {
   const handleRequestToggle = (nextEnabled: boolean) => {
     if (
       nextEnabled &&
+      eventListenerCapabilities(props.listener).canDiscard &&
       !props.listener.enabled &&
       (bufferedCount > 0 || props.listener.sourceEnvironmentId !== undefined)
     ) {

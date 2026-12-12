@@ -736,7 +736,7 @@ export function makeEventBusStream(
                     if (existing.status === "paused" && nextStatus === "pending") {
                       yield* enablePairedEventListeners(input.eventId);
                     } else if (existing.status === "pending" && nextStatus === "paused") {
-                      settlement = yield* cleanupPairedEventListeners(input.eventId, "disable");
+                      settlement = yield* cleanupPairedEventListeners(input.eventId, "pause");
                     }
                     yield* sql`
                       UPDATE event_stream

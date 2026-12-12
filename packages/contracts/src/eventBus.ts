@@ -490,6 +490,7 @@ export function eventSourceCapabilities(source: {
 export interface EventListenerCapabilities {
   readonly isLifetime: boolean;
   readonly isTimeSnooze: boolean;
+  readonly canDiscard: boolean;
   readonly canEditControls: boolean;
   readonly canToggle: boolean;
   readonly canDelete: boolean;
@@ -504,6 +505,10 @@ export function eventListenerCapabilities(listener: {
   readonly id: string;
   readonly systemKind?: EventListenerSystemKind | null | undefined;
   readonly action?: Pick<EventListenerAction, "kind"> | undefined;
+  readonly managedInactive?: boolean | undefined;
+  readonly filters?:
+    | ReadonlyArray<{ readonly fieldPath: string; readonly equals?: unknown }>
+    | undefined;
 }): EventListenerCapabilities {
   const isLifetime = listener.id.startsWith(LIFETIME_LISTENER_PREFIX);
   const isTimeSnooze =
@@ -513,8 +518,12 @@ export function eventListenerCapabilities(listener: {
   return {
     isLifetime,
     isTimeSnooze,
-    canEditControls: !isLifetime && !isTimeSnooze,
-    canToggle: !isLifetime && !isTimeSnooze,
+    canDiscard: !(
+      listener.systemKind === "thread_watch" &&
+      listener.filters?.some((f) => f.fieldPath === "runId" && typeof f.equals === "string")
+    ),
+    canEditControls: !isLifetime && !isTimeSnooze && !listener.managedInactive,
+    canToggle: !isLifetime && !isTimeSnooze && !listener.managedInactive,
     canDelete: !isLifetime,
   };
 }
@@ -807,6 +816,7 @@ export const EventListener = Schema.Struct({
     Schema.NullOr(PositiveInt.check(Schema.isLessThanOrEqualTo(MAX_LISTENER_MAX_WAIT_MS))),
   ),
   bufferedCount: Schema.optional(NonNegativeInt),
+  managedInactive: Schema.optional(Schema.Boolean),
   systemKind: Schema.optional(Schema.NullOr(EventListenerSystemKind)),
   pairedEventId: Schema.optional(Schema.NullOr(StreamEventId)),
   isCatchAllThreadListener: Schema.optional(Schema.Boolean),

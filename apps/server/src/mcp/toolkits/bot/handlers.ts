@@ -2,8 +2,7 @@ import {
   type BotRoomId,
   type EventListenerAwaitMode,
   CommandId,
-  DEFAULT_INTERRUPT_MIN_URGENCY,
-  DEFAULT_WHEN_IDLE_MIN_URGENCY,
+  resolveBotInboxThresholds,
   EventListenerId,
   type EventListenerAction,
   type EventScope,
@@ -680,8 +679,7 @@ const handlers = {
           ? {
               kind: "bot_inbox",
               botId: botSession.bot.id,
-              whenIdleMinUrgency: input.whenIdleMinUrgency ?? DEFAULT_WHEN_IDLE_MIN_URGENCY,
-              interruptMinUrgency: input.interruptMinUrgency ?? DEFAULT_INTERRUPT_MIN_URGENCY,
+              ...resolveBotInboxThresholds(input),
               roomId: input.roomId ?? botSession.roomId,
               ...(input.promptTemplate === undefined ? {} : { promptPrefix: input.promptTemplate }),
             }

@@ -267,6 +267,15 @@ export function makeEventBusSources(
     const configJson = yield* encodeSourceConfig(input.config).pipe(
       mapEventError("Could not encode event source config."),
     );
+    if (
+      purpose === "preset" &&
+      existing?.enabled === 1 &&
+      existing.scope_kind === scopeCols.scopeKind &&
+      existing.scope_id === scopeCols.scopeId &&
+      existing.config_json === configJson
+    ) {
+      return { result: { source: yield* decodeSourceRow(existing) }, settlement: null };
+    }
     const nextFireAt = enabled ? computeNextFireAt(input.config, nowDt) : null;
 
     let webhookTokenHash =

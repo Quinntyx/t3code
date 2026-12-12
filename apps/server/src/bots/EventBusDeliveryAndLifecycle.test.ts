@@ -84,8 +84,79 @@ describe("EventBus pause buffering, debounce, and retry backoff", () => {
         enabled: true,
         discardBuffered: true,
       });
+      const watch = (yield* bus.listenForWake(
+        threadPause,
+        "Watch run",
+        "thread.*",
+        {
+          sourceEnvironmentId: EnvironmentId.make("peer:remote"),
+          once: true,
+          enabled: false,
+          filters: [{ fieldPath: "runId", equals: "run:watched" }],
+        },
+        { ...SYSTEM_AUTH, systemKind: "thread_watch" },
+      )).listener;
+      const drop = yield* bus
+        .upsertListener({ ...watch, pauseBehavior: "drop" }, USER_AUTH)
+        .pipe(Effect.result);
+      expect(drop._tag).toBe("Failure");
+      yield* bus.registerPeerFrontierCapturer(() => Effect.succeed({ logId: "log", latestSeq: 5 }));
+      expect(
+        yield* Effect.isFailure(
+          bus.setListenerEnabled({ listenerId: watch.id, enabled: true, discardBuffered: true }),
+        ),
+      ).toBe(true);
+      yield* bus.setListenerEnabled({ listenerId: watch.id, enabled: true });
+
       expect(delivered).toHaveLength(1);
     }).pipe(Effect.provide(makeEventBusTestLayer())),
+  );
+
+  it.effect.each(["resume", "unblock"])(
+    "reserves a one-shot during %s against live delivery",
+    (mode) =>
+      Effect.gen(function* () {
+        const bus = yield* userEventBus;
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const calls: string[] = [];
+        yield* bus.registerActionExecutor(({ group }) =>
+          Effect.gen(function* () {
+            calls.push(group.reason);
+            if (group.reason === "resumed") {
+              yield* Deferred.succeed(entered, undefined);
+              yield* Deferred.await(release);
+            }
+            return "handled" as const;
+          }),
+        );
+        const threadId = ThreadId.make("blocked");
+        const { listener } =
+          mode === "resume"
+            ? yield* bus.listenForSpawn("once", "pause.once", "Once", {
+                enabled: false,
+                once: true,
+                pauseBehavior: "buffer",
+              })
+            : yield* bus.listenForWake(threadId, "gate", "gate.once", {
+                blocking: true,
+                once: true,
+                awaitMode: "snoozed",
+              });
+        if (mode === "unblock")
+          yield* bus.listenForWake(threadId, "once", "pause.once", { once: true });
+        yield* bus.emitGlobal("pause.once", "Buffered");
+        const resume = yield* Effect.forkChild(
+          bus.setListenerEnabled({ listenerId: listener.id, enabled: mode === "resume" }),
+        );
+        yield* Deferred.await(entered);
+        yield* bus.emitGlobal("pause.once", "Live");
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(resume);
+        yield* TestClock.adjust(Duration.seconds(31));
+        yield* bus.runDueWork();
+        expect(calls).toEqual(["resumed"]);
+      }).pipe(Effect.provide(makeEventBusTestLayer())),
   );
 
   it.effect(

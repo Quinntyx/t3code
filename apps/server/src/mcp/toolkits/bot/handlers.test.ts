@@ -430,6 +430,23 @@ it.effect(
         { authority: { kind: "user" } },
       )).source;
 
+      const sql = yield* BotDatabase.BotDatabase;
+      yield* sql`INSERT INTO bots (bot_id, handle, name, model_selection_json, created_at, updated_at)
+        VALUES (${botAdmin}, 'admin', 'Admin', '{}', ${futureIso}, ${futureIso})`;
+      const silent = yield* callAs(botThread, toolkit, "event_listen", {
+        name: "Inbox only",
+        scopeKind: "global",
+        eventTypePattern: "custom.inbox",
+        whenIdleMinUrgency: null,
+        interruptMinUrgency: null,
+      });
+      expect(silent.isFailure, JSON.stringify(silent.result)).toBe(false);
+      const [subscription] = yield* bus.listListenersForOwner({ kind: "bot", botId: botAdmin });
+      expect(subscription?.action).toMatchObject({
+        whenIdleMinUrgency: null,
+        interruptMinUrgency: null,
+      });
+
       const botOverwriteUser = yield* callAs(botThread, toolkit, "event_source_upsert", {
         id: userGlobal.id,
         name: "Hijacked by bot",

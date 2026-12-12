@@ -389,8 +389,6 @@ export const layer = Layer.effect(
     const eventDispatchPermit = yield* Semaphore.make(1);
     const sweepPermit = yield* Semaphore.make(1);
     const inFlightEvents = new Set<string>();
-    const inFlightOnceListeners = new Set<string>();
-    const inFlightListenerFlushes = new Set<string>();
     const inFlightThreadFlushes = new Set<string>();
     const webhookClaimPermit = yield* Semaphore.make(1);
     const webhookRateWindows = new Map<string, Array<number>>();
@@ -454,8 +452,6 @@ export const layer = Layer.effect(
       sweepPermit,
       webhookClaimPermit,
       inFlightEvents,
-      inFlightOnceListeners,
-      inFlightListenerFlushes,
       inFlightThreadFlushes,
       webhookRateWindows,
       changes,
@@ -494,6 +490,7 @@ export const layer = Layer.effect(
       },
     );
     const { writeListener, ...listeners } = makeEventBusListeners(rt, guards, {
+      settleAffectedThreads,
       flushBufferedForListener,
       flushBufferedForThread,
     });

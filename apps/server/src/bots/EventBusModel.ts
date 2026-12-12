@@ -472,6 +472,13 @@ export function listenerLifecycle(row: Pick<EventListenerRow, "await_mode" | "sy
 export function listenerSettings(row: EventListenerRow) {
   return {
     ...listenerLifecycle(row),
+    ...(row.enabled === 0 &&
+    row.user_paused !== 1 &&
+    row.paused_by_archive !== 1 &&
+    row.paused_by_unlink !== 1 &&
+    (row.paired_event_id || row.system_kind === "thread_watch")
+      ? { managedInactive: true as const }
+      : {}),
     pauseBehavior: Option.getOrNull(decodePauseBehavior(row.pause_behavior)) ?? "buffer",
     runtimeModeCeiling: persistedRuntimeMode(row.runtime_mode_ceiling),
     interactionModeCeiling:
@@ -701,8 +708,6 @@ export interface EventBusRuntime {
   readonly sweepPermit: Semaphore.Semaphore;
   readonly webhookClaimPermit: Semaphore.Semaphore;
   readonly inFlightEvents: Set<string>;
-  readonly inFlightOnceListeners: Set<string>;
-  readonly inFlightListenerFlushes: Set<string>;
   readonly inFlightThreadFlushes: Set<string>;
   readonly webhookRateWindows: Map<string, Array<number>>;
   readonly changes: PubSub.PubSub<void>;

@@ -145,6 +145,7 @@ describe("resolveTriggerEventTitle", () => {
       }),
     ).toEqual({
       isLifetime: true,
+      canDiscard: true,
       isTimeSnooze: false,
       canEditControls: false,
       canToggle: false,
@@ -157,6 +158,7 @@ describe("resolveTriggerEventTitle", () => {
       }),
     ).toEqual({
       isLifetime: false,
+      canDiscard: true,
       isTimeSnooze: true,
       canEditControls: false,
       canToggle: false,
@@ -169,6 +171,7 @@ describe("resolveTriggerEventTitle", () => {
       }),
     ).toEqual({
       isLifetime: false,
+      canDiscard: true,
       isTimeSnooze: false,
       canEditControls: true,
       canToggle: true,

@@ -30,7 +30,6 @@ export function makeEventBusFlush(
   const {
     sql,
     listenerMutationPermit,
-    inFlightListenerFlushes,
     inFlightThreadFlushes,
     executorRef,
     nowDateTime,
@@ -45,6 +44,7 @@ export function makeEventBusFlush(
   const {
     hasOtherActiveBlockersForThread,
     settleBufferedEntries,
+    deliveryClaim,
     consolidateWakes,
     decideForRow,
     disarmEarlierBlocker,
@@ -59,8 +59,8 @@ export function makeEventBusFlush(
     listenerId: EventListenerId,
     reason: "debounce" | "resumed" | "retry",
   ) {
-    if (inFlightListenerFlushes.has(listenerId)) return;
-    inFlightListenerFlushes.add(listenerId);
+    const claim = deliveryClaim();
+    if (!claim.take(listenerId)) return;
     yield* Effect.ensuring(
       Effect.gen(function* () {
         const executor = yield* Ref.get(executorRef);
@@ -244,6 +244,7 @@ export function makeEventBusFlush(
               entries.find((entry) => entry.gap !== undefined)?.gap ??
               (yield* loadLocalBufferOverflowGap([listenerId]));
             const wakes = yield* consolidateWakes(
+              claim,
               liveListener,
               now,
               preDecision.kind === "execute" && preDecision.consolidateThreadBlocked,
@@ -430,9 +431,7 @@ export function makeEventBusFlush(
           yield* flushBufferedForThread(tid, "resumed").pipe(Effect.ignore);
         }
       }),
-      Effect.sync(() => {
-        inFlightListenerFlushes.delete(listenerId);
-      }),
+      claim.release,
     );
   });
 
@@ -442,6 +441,7 @@ export function makeEventBusFlush(
   ): Effect.fn.Return<void, EventBusError> {
     if (inFlightThreadFlushes.has(threadId)) return;
     inFlightThreadFlushes.add(threadId);
+    const claim = deliveryClaim();
     yield* Effect.ensuring(
       Effect.gen(function* () {
         while (true) {
@@ -460,7 +460,7 @@ export function makeEventBusFlush(
                 consolidatedSnapshots: touchedSnapshots,
                 overflowGap,
                 hasRemainingSiblingGroups,
-              } = yield* loadValidatedBufferedThreadWakeEntries(threadId, now);
+              } = yield* loadValidatedBufferedThreadWakeEntries(threadId, now, claim);
 
               if (validEntries.length === 0) {
                 yield* sql`
@@ -592,7 +592,7 @@ export function makeEventBusFlush(
           }
         }
       }),
-      Effect.sync(() => {
+      Effect.map(claim.release, () => {
         inFlightThreadFlushes.delete(threadId);
       }),
     );

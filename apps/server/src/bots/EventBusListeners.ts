@@ -9,6 +9,8 @@ import {
   type ProviderInteractionMode,
   type RuntimeMode,
   ThreadId,
+  StreamEventId,
+  eventListenerCapabilities,
   canonicalizeEventListenerAction,
   isProtectedSystemListenerId,
   isRuntimeModeAbove,
@@ -52,6 +54,10 @@ export function makeEventBusListeners(
   rt: EventBusRuntime,
   guards: EventBusGuards,
   deps: {
+    readonly settleAffectedThreads: (input: {
+      readonly reconcileThreadIds?: ReadonlyArray<ThreadId>;
+      readonly unblockedThreadIds?: ReadonlyArray<ThreadId>;
+    }) => Effect.Effect<void>;
     readonly flushBufferedForListener: (
       listenerId: EventListenerId,
       reason: "debounce" | "resumed",
@@ -90,6 +96,21 @@ export function makeEventBusListeners(
 
   const withListenerWriteLock = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     mutationPermit.withPermits(1)(listenerMutationPermit.withPermits(1)(effect));
+
+  const discardBacklog = Effect.fn("EventBusService.discardBacklog")(function* (
+    listenerId: EventListenerId,
+    now: string,
+  ) {
+    const dropped = yield* sql<{ readonly event_id: string }>`
+      UPDATE event_deliveries SET status = 'dropped', outcome = 'ignored', delivered_at = ${now}
+      WHERE listener_id = ${listenerId} AND status = 'buffered' RETURNING event_id
+    `.pipe(mapEventError("Could not discard buffered events."));
+    yield* sql`DELETE FROM event_remote_buffered_deliveries WHERE listener_id = ${listenerId}`.pipe(
+      mapEventError("Could not discard remote events."),
+    );
+    const ids = dropped.map((row) => StreamEventId.make(row.event_id));
+    return { ids, settlement: yield* guards.cleanupDrainedEvents(ids) };
+  });
 
   // Callers hold both write permits. Flush only after the surrounding transaction commits and releases them.
   const writeListener = Effect.fn("EventBusService.writeListener")(function* (
@@ -207,6 +228,17 @@ export function makeEventBusListeners(
         ? options.pairedEventId
         : (existing?.paired_event_id ?? null);
 
+    if (current?.managedInactive && options.authority.kind !== "system")
+      return yield* eventBusError(
+        "This listener is inactive. Use the original schedule or watch instead.",
+      );
+    if (
+      pauseBehavior === "drop" &&
+      !eventListenerCapabilities({ id: listenerId, systemKind, filters: input.filters }).canDiscard
+    )
+      return yield* eventBusError(
+        "A run completion can only be delivered once. Buffer it while paused or cancel the watch.",
+      );
     const rawCeiling = input.runtimeModeCeiling ?? current?.runtimeModeCeiling ?? "full-access";
     const ceiling: RuntimeMode =
       options.authority?.kind === "agent" &&
@@ -322,6 +354,7 @@ export function makeEventBusListeners(
 
     const listenerNextFireAt =
       options.nextFireAt !== undefined ? options.nextFireAt : (existing?.next_fire_at ?? null);
+    let discarded: Effect.Success<ReturnType<typeof discardBacklog>> | undefined;
     let bindingChanged = false;
     if (existing === null) {
       const userPaused = enabled ? 0 : 1;
@@ -405,17 +438,7 @@ export function makeEventBusListeners(
                 updated_at = ${now}
             WHERE listener_id = ${listenerId}
           `.pipe(mapEventError("Could not update event listener."));
-      if (bindingChanged) {
-        yield* sql`
-              UPDATE event_deliveries
-              SET status = 'dropped', outcome = 'ignored', delivered_at = ${now}
-              WHERE listener_id = ${listenerId} AND status = 'buffered'
-            `.pipe(Effect.ignore);
-        yield* sql`
-              DELETE FROM event_remote_buffered_deliveries
-              WHERE listener_id = ${listenerId}
-            `.pipe(Effect.ignore);
-      }
+      if (bindingChanged) discarded = yield* discardBacklog(listenerId, now);
       if (
         options.pairedEventId !== undefined &&
         existing.paired_event_id !== null &&
@@ -485,6 +508,7 @@ export function makeEventBusListeners(
     return {
       listener: yield* decodeListenerRow(saved, bufferedCount),
       afterCommit: Effect.gen(function* () {
+        if (discarded) yield* deps.settleAffectedThreads(discarded.settlement);
         yield* notifyChanged;
         if (shouldFlushListener)
           yield* flushBufferedForListener(listenerId, "resumed").pipe(Effect.ignore);
@@ -545,6 +569,14 @@ export function makeEventBusListeners(
       return yield* eventBusError("Caller does not own that event listener.");
     }
     const decoded = yield* decodeListenerRow(existing);
+    if (decoded.managedInactive && options.authority.kind !== "system")
+      return yield* eventBusError(
+        "This listener is inactive. Use the original schedule or watch instead.",
+      );
+    if (input.discardBuffered && !eventListenerCapabilities(decoded).canDiscard)
+      return yield* eventBusError(
+        "Cannot discard a watched run completion. Resume or cancel the watch instead.",
+      );
     if (
       input.enabled &&
       decoded.sourceEnvironmentId !== undefined &&
@@ -637,19 +669,10 @@ export function makeEventBusListeners(
               : "Cannot capture remote peer frontier to discard backlog while peer environment is unreachable. Try again once connected, or switch pause behavior to buffer and resume without discarding.",
           );
         }
-        yield* sql
+        const discarded = yield* sql
           .withTransaction(
             Effect.gen(function* () {
               if (input.enabled && input.discardBuffered === true) {
-                yield* sql`
-                  UPDATE event_deliveries
-                  SET status = 'dropped', outcome = 'ignored', delivered_at = ${now}
-                  WHERE listener_id = ${input.listenerId} AND status = 'buffered'
-                `;
-                yield* sql`
-                  DELETE FROM event_remote_buffered_deliveries
-                  WHERE listener_id = ${input.listenerId}
-                `;
                 yield* sql`
                   UPDATE event_listeners
                   SET debounce_started_at = NULL, debounce_flush_at = NULL, flush_retry_at = NULL, flush_attempts = 0
@@ -690,6 +713,9 @@ export function makeEventBusListeners(
                     updated_at = ${now}
                 WHERE listener_id = ${input.listenerId}
               `;
+              return input.enabled && input.discardBuffered
+                ? yield* discardBacklog(input.listenerId, now)
+                : undefined;
             }),
           )
           .pipe(mapEventError("Could not toggle event listener."));
@@ -742,6 +768,7 @@ export function makeEventBusListeners(
           yield* reconcileThreadWaitProjection(decoded.owner.threadId);
         }
         yield* notifyChanged;
+        const exhausted = decoded.pairedEventId && discarded?.ids.includes(decoded.pairedEventId);
         const shouldFlushListener = input.enabled && input.discardBuffered !== true;
         const unblockedThreadIds = new Set<ThreadId>();
         if (!input.enabled && decoded.blocking === true) {
@@ -755,17 +782,22 @@ export function makeEventBusListeners(
         return {
           listener: {
             ...decoded,
-            enabled: input.enabled,
+            enabled: input.enabled && !exhausted,
+            ...(exhausted
+              ? { managedInactive: true, blocking: false, awaitMode: "none" as const }
+              : {}),
             ...(input.discardBuffered === true ? { bufferedCount: 0 } : {}),
             updatedAt: now,
           },
           shouldFlushListener,
+          discarded,
           unblockedThreadIds: [...unblockedThreadIds],
         };
       }),
     );
 
     // Flush outside the write lock so EventBusDispatch can acquire listenerMutationPermit cleanly.
+    if (result.discarded) yield* deps.settleAffectedThreads(result.discarded.settlement);
     if (result.shouldFlushListener) {
       yield* flushBufferedForListener(input.listenerId, "resumed").pipe(Effect.ignore);
     }
@@ -831,6 +863,7 @@ export function makeEventBusListeners(
         ) {
           return yield* eventBusError("Caller does not own that event listener.");
         }
+        const discarded = yield* discardBacklog(input.listenerId, yield* nowIso);
         let prWatchToCancel: {
           readonly threadId: ThreadId;
           readonly host: string;
@@ -937,10 +970,12 @@ export function makeEventBusListeners(
         }
         return {
           unblockedThreadIds: [...unblockedThreadIds],
+          discarded,
           prWatchToCancel,
         };
       }),
     );
+    yield* deps.settleAffectedThreads(deletion.discarded.settlement);
     if (deletion.prWatchToCancel !== null && threadManagementOption._tag === "Some") {
       const cancelId = yield* makeId("eventbus-pr-unwatch");
       yield* threadManagementOption.value
