@@ -43,7 +43,7 @@ import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
 } from "./Adapters/ClaudeAdapterV2.ts";
-import { withTurnStartReservation, withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import { withTurnStartLease, withTurnStartReservation } from "../workspace/workspaceLease.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
@@ -2793,7 +2793,7 @@ export const layer: Layer.Layer<
                   path.resolve(cwd),
                   thread.worktreePath === null
                     ? startSettled
-                    : withWorkspaceLease(path.resolve(thread.worktreePath), startSettled),
+                    : withTurnStartLease(path.resolve(thread.worktreePath), startSettled),
                 );
             if (providerTurn !== undefined) {
               // Run execution owns finalization after the running write. A later
