@@ -26,6 +26,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -195,7 +196,7 @@ interface FakePi {
   /** T3 extension's service tier as each prompt was sent; Pi resets it with each session. */
   readonly promptServiceTiers: ReadonlyArray<string | null>;
   /** Pi reloads extensions without the adapter seeing it, e.g. a user extension's ctx.newSession(). */
-  readonly reloadExtensions: (newSessionFile?: string) => void;
+  readonly reloadExtensions: (newSessionFile?: string, tierCommandAvailable?: boolean) => void;
   /** Pi before 0.99 acknowledges prompts without a disposition. */
   readonly omitPromptDisposition: () => void;
   readonly queueStats: (data: unknown) => void;
@@ -259,6 +260,7 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
   const promptModels: Array<string> = [];
   const promptServiceTiers: Array<string | null> = [];
   let serviceTier: string | null = null;
+  let hasTierCommand = true;
   let promptDisposition = true;
   let currentModel = "default";
   let modelSelectionError: string | null = null;
@@ -299,7 +301,11 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
             ...(currentModel === "default"
               ? {}
               : {
-                  model: {
+                  model: models.find(
+                    (model) =>
+                      Predicate.isObject(model) &&
+                      `${String(model["provider"])}/${String(model["id"])}` === currentModel,
+                  ) ?? {
                     provider: currentModel.slice(0, currentModel.indexOf("/")),
                     id: currentModel.slice(currentModel.indexOf("/") + 1),
                   },
@@ -317,7 +323,16 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
         // Pi reapplies the target model's configured thinking default.
         thinkingLevel = "low";
         currentModel = `${String(record["provider"])}/${String(record["modelId"])}`;
-        return base;
+        {
+          // Pi answers set_model with the model's current record.
+          const selected = models.find(
+            (model) =>
+              Predicate.isObject(model) &&
+              model["provider"] === record["provider"] &&
+              model["id"] === record["modelId"],
+          );
+          return selected === undefined ? base : { ...base, data: selected };
+        }
       case "set_thinking_level":
         if (failThinking) {
           failThinking = false;
@@ -325,9 +340,25 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
         }
         thinkingLevel = String(record["level"]);
         return base;
+      case "get_commands":
+        return {
+          ...base,
+          data: {
+            commands: [
+              {
+                name: hasTierCommand
+                  ? PI_T3_SERVICE_TIER_COMMAND
+                  : `other:${PI_T3_SERVICE_TIER_COMMAND}`,
+                source: "extension",
+                sourceInfo: { path: lastSpawn.env.T3_PI_MCP_EXTENSION_PATH },
+              },
+            ],
+          },
+        };
       case "prompt":
-        if (String(record["message"]).startsWith(serviceTierCommand)) {
-          serviceTier = String(record["message"]).slice(serviceTierCommand.length).trim() || null;
+        if (hasTierCommand && String(record["message"]).startsWith(serviceTierCommand)) {
+          const [, channel, tier] = String(record["message"]).split(" ");
+          if (channel === lastSpawn.env.T3_PI_TIER_CHANNEL) serviceTier = tier ?? null;
           return promptDisposition ? { ...base, data: { disposition: "handled" } } : base;
         }
         if (isCompacting) {
@@ -469,7 +500,8 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
       thinkingLevel = change.thinking ?? thinkingLevel;
     },
     promptServiceTiers,
-    reloadExtensions: (newSessionFile) => {
+    reloadExtensions: (newSessionFile, tierCommandAvailable = true) => {
+      hasTierCommand = tierCommandAvailable;
       serviceTier = null;
       if (newSessionFile !== undefined) sessionFile = newSessionFile;
     },
@@ -2780,16 +2812,47 @@ describe("PiAdapterV2", () => {
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("applies the selected service tier without changing thinking", () =>
+  it.effect("applies a tier the model or its hub offers, without changing thinking", () =>
     Effect.gen(function* () {
+      const host = yield* ProviderHost.ProviderHost;
       const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const hub = "http://hub.test:8317";
+      const fastTier = [{ id: "priority", name: "Fast" }];
+      let hubCatalog: ReadonlyArray<ProviderHost.HubModelCatalog> = [
+        {
+          url: hub,
+          models: [{ id: "gpt-6.2-sol", serviceTiers: fastTier }, { id: "glm-5.3-flash" }],
+        },
+      ];
+      fake.queueModels([
+        {
+          provider: "columbia-codex",
+          id: "gpt-6.1-sol",
+          serviceTiers: [{ id: "priority" }, { id: "ultrafast" }],
+        },
+        { provider: "cliproxyapi", id: "gpt-6.2-sol", baseUrl: `${hub}/v1` },
+        { provider: "cliproxyapi", id: "gpt-6.2-sol:fast", baseUrl: `${hub}/v1` },
+        { provider: "cliproxyapi", id: "glm-5.3-flash", baseUrl: `${hub}/v1` },
+      ]);
+      const { runtime, takeEvent } = yield* openRuntime(fake).pipe(
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          hubModels: Effect.sync(() => hubCatalog),
+          cachedHubModels: Effect.sync(() => hubCatalog),
+        }),
+      );
       const providerThread = yield* runtime.ensureThread({
         threadId: THREAD_ID,
         modelSelection: modelSelection("default"),
         runtimePolicy,
       });
-      const turn = (text: string, serviceTier: string | undefined, ordinal: number) =>
+      const turn = (
+        text: string,
+        serviceTier: string | undefined,
+        ordinal: number,
+        model = "columbia-codex/gpt-6.1-sol",
+        fastMode = false,
+      ) =>
         Effect.gen(function* () {
           yield* startTurn(
             runtime,
@@ -2799,10 +2862,11 @@ describe("PiAdapterV2", () => {
             text,
             {
               instanceId: PI_INSTANCE_ID,
-              model: "columbia-codex/gpt-6.1-sol",
+              model,
               options: [
                 { id: "thinking", value: "high" },
                 ...(serviceTier === undefined ? [] : [{ id: "serviceTier", value: serviceTier }]),
+                ...(fastMode ? [{ id: "fastMode", value: true }] : []),
               ],
             },
             ordinal,
@@ -2821,24 +2885,84 @@ describe("PiAdapterV2", () => {
       fake.omitPromptDisposition();
       yield* turn("Standard", "default", 4);
       yield* turn("Unset", undefined, 5);
+      yield* turn("Hub fast", "priority", 6, "cliproxyapi/gpt-6.2-sol");
+      yield* turn("Not offered", "priority", 7, "cliproxyapi/glm-5.3-flash");
+      // The hub lists a tier mid-session; the next turn reads it from the cached catalog.
+      hubCatalog = [
+        {
+          url: hub,
+          models: [
+            { id: "gpt-6.2-sol", serviceTiers: fastTier },
+            { id: "glm-5.3-flash", serviceTiers: fastTier },
+          ],
+        },
+      ];
+      yield* turn("Hub added a tier", "priority", 8, "cliproxyapi/glm-5.3-flash");
+      // A Fast flag saved before the hub listed tiers no longer runs the `:fast` sibling.
+      yield* turn("Stale fast", undefined, 9, "cliproxyapi/gpt-6.2-sol", true);
+      // Pi reloads glm-5.3-flash under the same slug, now with its own tier.
+      fake.queueModels([
+        { provider: "cliproxyapi", id: "glm-5.3-flash", serviceTiers: [{ id: "fast" }] },
+      ]);
+      yield* turn("Reloaded", "fast", 10, "cliproxyapi/glm-5.3-flash");
+      const base = { provider: "cliproxyapi", id: "gpt-6.2-sol", baseUrl: `${hub}/v1` };
+      const sibling = { ...base, id: `${base.id}:fast` };
+      fake.queueModels([base, sibling]);
+      yield* turn("Standard wins", "default", 11, "cliproxyapi/gpt-6.2-sol", true);
+      fake.queueModels([{ ...base, baseUrl: `${hub}/other/v1` }, sibling]);
+      yield* turn("Different mount", undefined, 12, "cliproxyapi/gpt-6.2-sol", true);
+      hubCatalog = [];
+      fake.queueModels([base, sibling]);
+      yield* turn("Back to sibling", undefined, 13, "cliproxyapi/gpt-6.2-sol", true);
+      fake.queueModels([base, { ...sibling, serviceTiers: [{ id: "fast" }] }]);
+      yield* turn("Same slug gained a tier", "fast", 14, "cliproxyapi/gpt-6.2-sol:fast");
 
-      assert.deepEqual(fake.promptServiceTiers, ["priority", "priority", "ultrafast", null, null]);
-      assert.deepEqual(fake.promptThinkingLevels, ["high", "high", "high", "high", "high"]);
+      assert.deepEqual(fake.promptServiceTiers, [
+        "priority",
+        "priority",
+        "ultrafast",
+        null,
+        null,
+        "priority",
+        null,
+        "priority",
+        "priority",
+        "fast",
+        null,
+        null,
+        null,
+        "fast",
+      ]);
       assert.deepEqual(
         fake
           .allRequests()
-          .flatMap((request) =>
-            String(request["message"]).startsWith(`/${PI_T3_SERVICE_TIER_COMMAND}`)
-              ? [request["message"]]
-              : [],
-          ),
+          .flatMap((request) => (request["type"] === "set_model" ? [request["modelId"]] : [])),
         [
-          `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
-          `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
-          `/${PI_T3_SERVICE_TIER_COMMAND} ultrafast`,
-          `/${PI_T3_SERVICE_TIER_COMMAND}`,
+          "gpt-6.1-sol",
+          "gpt-6.2-sol",
+          "glm-5.3-flash",
+          "gpt-6.2-sol",
+          "glm-5.3-flash",
+          "gpt-6.2-sol",
+          "gpt-6.2-sol:fast",
         ],
       );
+      assert.deepEqual(
+        fake.promptThinkingLevels,
+        Array.from({ length: 14 }, () => "high"),
+      );
+
+      fake.reloadExtensions(undefined, false);
+      const prompts = () => fake.allRequests().filter((request) => request["type"] === "prompt");
+      const before = prompts();
+      const result = yield* turn(
+        "Missing command",
+        "fast",
+        15,
+        "cliproxyapi/gpt-6.2-sol:fast",
+      ).pipe(Effect.exit);
+      assert.deepEqual(prompts(), before);
+      assert.equal(result._tag, "Failure");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

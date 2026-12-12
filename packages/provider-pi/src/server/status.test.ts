@@ -184,9 +184,9 @@ const BROKEN_ADVISORY = {
 describe("PiProvider", () => {
   it.effect("reports a version the policy rates broken as an error", () =>
     Effect.gen(function* () {
-      const snapshot = yield* checkPiProviderStatus(settings, undefined, undefined, () =>
-        Effect.succeed(BROKEN_ADVISORY),
-      ).pipe(
+      const snapshot = yield* checkPiProviderStatus(settings, {
+        compatibility: () => Effect.succeed(BROKEN_ADVISORY),
+      }).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, piProbeSpawner("0.84.2")),
       );
       assert.equal(snapshot.status, "error");
@@ -333,11 +333,20 @@ describe("PiProvider", () => {
       const spawner = yield* piDiscoverySpawner(
         {
           models: [
-            { provider: "anthropic", id: "claude-sonnet-4" },
+            { provider: "anthropic", id: "claude-sonnet-4", baseUrl: "https://example.org/v1" },
+            {
+              provider: "anthropic",
+              id: "claude-sonnet-4:fast",
+              baseUrl: "https://example.org/v1",
+            },
             { provider: "demo", id: "demo-model" },
           ],
         },
-        { models: [{ provider: "anthropic", id: "claude-sonnet-4" }] },
+        {
+          models: [
+            { provider: "anthropic", id: "claude-sonnet-4", baseUrl: "https://example.org/v1" },
+          ],
+        },
       );
       const snapshot = yield* checkPiProviderStatus(settings).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -350,6 +359,12 @@ describe("PiProvider", () => {
           ["demo/demo-model", false],
         ],
       );
+      assert.deepInclude(
+        snapshot.models[1]?.capabilities?.optionDescriptors?.find(({ id }) => id === "fastMode"),
+        {
+          supportsTextGeneration: false,
+        },
+      );
       assert.equal(snapshot.supportsTextGeneration, undefined);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -358,8 +373,27 @@ describe("PiProvider", () => {
     Effect.gen(function* () {
       const spawner = yield* piDiscoverySpawner({
         models: [
-          { provider: "cliproxy", id: "my-custom-model", reasoning: true },
-          { provider: "cliproxy", id: "my-custom-model:fast", reasoning: true },
+          {
+            provider: "cliproxy",
+            id: "my-custom-model",
+            reasoning: true,
+            baseUrl: "https://example.org/v1",
+          },
+          {
+            provider: "cliproxy",
+            id: "my-custom-model:fast",
+            reasoning: true,
+            baseUrl: "https://example.org/v1",
+          },
+          { provider: "hub", id: "y", baseUrl: "https://example.org/v1" },
+          {
+            provider: "hub",
+            id: "y:fast",
+            baseUrl: "https://example.org/v1",
+            serviceTiers: [{ id: "ultrafast" }],
+          },
+          { provider: "hub", id: "z" },
+          { provider: "hub", id: "z:fast" },
           { provider: "cliproxy-b", id: "glm-5.3-flash" },
           { provider: "inco", id: "glm-5.3-flash:fast" },
           {
@@ -368,9 +402,19 @@ describe("PiProvider", () => {
             serviceTiers: [{ id: "priority", name: "Fast" }],
           },
           { provider: "columbia-codex", id: "gpt-6.1-sol:fast" },
+          { provider: "hub", id: "gpt-6.2-sol", baseUrl: "http://hub.test:8317/v1" },
+          { provider: "hub", id: "gpt-6.2-sol:fast", baseUrl: "http://hub.test:8317/v1" },
+          { provider: "hub", id: "x", baseUrl: "http://hub.test:8317/a/v1" },
+          { provider: "hub", id: "x:fast", baseUrl: "http://hub.test:8317/b/v1" },
         ],
       });
-      const snapshot = yield* checkPiProviderStatus(settings).pipe(
+      const hubModels = [
+        {
+          url: "http://hub.test:8317/management.html",
+          models: [{ id: "gpt-6.2-sol", serviceTiers: [{ id: "priority", name: "Fast" }] }],
+        },
+      ];
+      const snapshot = yield* checkPiProviderStatus(settings, { hubModels }).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       );
       assert.deepEqual(
@@ -378,12 +422,27 @@ describe("PiProvider", () => {
         [
           "default",
           "cliproxy/my-custom-model",
+          "hub/y",
+          "hub/y:fast",
+          "hub/z",
+          "hub/z:fast",
           "cliproxy-b/glm-5.3-flash",
           "inco/glm-5.3-flash:fast",
           "columbia-codex/gpt-6.1-sol",
           "columbia-codex/gpt-6.1-sol:fast",
+          "hub/gpt-6.2-sol",
+          "hub/gpt-6.2-sol:fast",
+          "hub/x",
+          "hub/x:fast",
         ],
       );
+      // The hub's tiers give its model a speed picker, and its `:fast` sibling stays listed.
+      const speeds = (slug: string) =>
+        snapshot.models
+          .find((model) => model.slug === slug)
+          ?.capabilities?.optionDescriptors?.map((descriptor) => descriptor.id);
+      assert.deepEqual(speeds("hub/gpt-6.2-sol"), ["serviceTier"]);
+      assert.deepEqual(speeds("hub/y:fast"), ["serviceTier"]);
       const paired = snapshot.models.find((model) => model.slug === "cliproxy/my-custom-model");
       assert.deepEqual(
         paired?.capabilities?.optionDescriptors?.map((descriptor) => descriptor.id),
@@ -478,6 +537,7 @@ describe("PiProvider", () => {
       assert.deepEqual(descriptors("columbia-codex/gpt-6.1-sol")[1], {
         id: "serviceTier",
         label: "Service Tier",
+        supportsTextGeneration: false,
         type: "select",
         options: [
           { id: "default", label: "Standard", isDefault: true },

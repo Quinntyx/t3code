@@ -25,6 +25,38 @@ import {
 import { groupModelsBySubProvider } from "@t3tools/client-runtime/providerSubProviders";
 
 describe("mobile model options", () => {
+  it("selects the folded Pi row with Fast enabled instead of adding an unavailable sibling", () => {
+    const instanceId = ProviderInstanceId.make("pi");
+    const config = {
+      providers: [
+        {
+          instanceId,
+          driver: "pi",
+          enabled: true,
+          installed: true,
+          auth: { status: "authenticated" },
+          models: [
+            {
+              slug: "hub/x",
+              name: "X",
+              aliases: ["hub/x:fast"],
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [{ id: "fastMode", type: "boolean", label: "Fast" }],
+              },
+            },
+          ],
+        },
+      ],
+    } as unknown as ServerConfig;
+    const saved = { instanceId, model: "hub/x:fast" };
+    const expected = { instanceId, model: "hub/x", options: [{ id: "fastMode", value: true }] };
+    expect(buildModelOptions(config, saved, undefined, null)).toMatchObject([
+      { selection: expected },
+    ]);
+    expect(resolveSelectableModelSelection(config, saved, null)).toEqual(expected);
+  });
+
   it("distinguishes same-name OpenCode models without changing their routing", () => {
     const sources = [
       { id: "anthropic", label: "Anthropic" },

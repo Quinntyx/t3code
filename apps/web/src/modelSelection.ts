@@ -16,6 +16,7 @@ import {
   normalizeCustomModelSlug,
   readCustomModelEntries,
   resolveSelectableModel,
+  resolvePairedModelSelection,
 } from "@t3tools/shared/model";
 import { getComposerProviderState } from "./components/chat/composerProviderState";
 import { type ClientSettings, UnifiedSettings } from "@t3tools/contracts/settings";
@@ -302,6 +303,15 @@ export function resolveAppModelSelectionForInstance(
   return options.find((option) => option.isDefault)?.slug ?? options[0]?.slug ?? "";
 }
 
+export function resolvePairedModelOptions(
+  selection: ModelSelection,
+  model: string,
+  providers: ReadonlyArray<ServerProvider>,
+) {
+  const effective = resolvePairedModelSelection(selection, providers);
+  return effective.model === model ? effective.options : selection.options;
+}
+
 // New drafts carry the stored selection; capabilities resolve its raw options later.
 export function resolveEffectiveDefaultModelSelection(
   settings: UnifiedSettings,
@@ -315,7 +325,13 @@ export function resolveEffectiveDefaultModelSelection(
     selection.model,
     { preserveUnavailableSelection: true },
   );
-  return model === null || model === selection.model ? selection : { ...selection, model };
+  return model === null || model === selection.model
+    ? selection
+    : createModelSelection(
+        selection.instanceId,
+        model,
+        resolvePairedModelOptions(selection, model, providers),
+      );
 }
 
 export function defaultModelSelectionsAreMixed(
@@ -368,6 +384,20 @@ export function getCustomModelOptionsByInstance(
     );
   }
   return out;
+}
+
+export function textGenerationModels(entry: ProviderInstanceEntry) {
+  return entry.models.map((model) => {
+    const descriptors = model.capabilities?.optionDescriptors;
+    if (!descriptors?.some((option) => option.supportsTextGeneration === false)) return model;
+    return {
+      ...model,
+      capabilities: {
+        ...model.capabilities,
+        optionDescriptors: descriptors.filter((option) => option.supportsTextGeneration !== false),
+      },
+    };
+  });
 }
 
 function getTextGenerationModelOptionsForInstance(
@@ -448,8 +478,10 @@ export function resolveAppModelSelectionState(
     const { modelOptionsForDispatch } = getComposerProviderState({
       provider,
       model,
-      models: entry.models,
-      modelOptions: selectedEntry ? selection.options : undefined,
+      models: textGenerationModels(entry),
+      modelOptions: selectedEntry
+        ? resolvePairedModelOptions(selection, model, providers)
+        : undefined,
       includePlanAgent: selectsPlanAgent(selection.options),
     });
 

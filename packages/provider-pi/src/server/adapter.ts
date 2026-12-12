@@ -3,9 +3,9 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeUtil from "node:util";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import {
-  fastVariantDispatchModel,
+  getModelSelectionBooleanOptionValue,
   getModelSelectionStringOptionValue,
-  readCustomModelEntries,
+  selectedServiceTier,
 } from "@t3tools/shared/model";
 import { readToolOutputImage } from "@t3tools/shared/toolOutput";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
@@ -35,6 +35,7 @@ import {
 } from "@t3tools/contracts";
 import { PiSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Option from "effect/Option";
@@ -88,8 +89,8 @@ import {
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
 import { PI_FILE_CHANGE_TOOLS, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
-import { withHubModelsEnvironment } from "./discoverExtensionSource.ts";
-import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
+import { hubEndpoints, withHubModelsEnvironment } from "./discoverExtensionSource.ts";
+import { piDispatchModel, piModelSlug, piSpeedTiers } from "./modelCapabilities.ts";
 import { piFailureClassification } from "./usageLimits.ts";
 
 export const PI_PROVIDER = ProviderDriverKind.make("pi");
@@ -777,6 +778,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         (yield* sessionHeaderNamesCwd(input.initialNativeThreadId))
           ? input.initialNativeThreadId
           : undefined;
+      const tierChannel = yield* SecureRandom.SecureRandom.pipe(
+        Effect.flatMap((random) => random.uuidV4()),
+        Effect.provide(SecureRandom.layerWebCrypto),
+      );
       const startConnection = Effect.fnUntraced(function* (sessionPath?: string) {
         const connectionScope = yield* Scope.fork(scope, "sequential");
         return yield* Effect.gen(function* () {
@@ -784,7 +789,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             launchArgs: resolvedLaunchArgs.args,
             // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
             environment: withHubModelsEnvironment(
-              { ...options.environment, T3CODE_THREAD_ID: input.threadId, ...notebookEnvironment },
+              {
+                ...options.environment,
+                T3CODE_THREAD_ID: input.threadId,
+                ...notebookEnvironment,
+                T3_PI_TIER_CHANNEL: tierChannel,
+              },
               hubModels,
             ),
             mcpSession,
@@ -947,8 +957,15 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       let contextWindow: number | null = null;
       const modelContextWindows = new Map<string, number>();
       let discoveredModels: ReadonlyArray<unknown> | null = null;
-      // Pi's own inventory plus T3 custom models; null trusts a Fast choice before discovery.
-      let availableModels: Set<string> | null = null;
+      // Updated from the cached catalog each turn, which the picker reads too; never waits on a hub.
+      let hubs = hubEndpoints(hubModels);
+      // Pi's current record of the model it runs, which can change under one slug when Pi reloads.
+      let runningModel: unknown = undefined;
+      const dispatchModel = (selection: ModelSelection) =>
+        piDispatchModel(selection, discoveredModels, {
+          runningModel,
+          hubs,
+        });
       let nextPromptId = 0;
       const pendingPromptResponses: Array<PiPromptSend & { readonly id: string }> = [];
       const pendingCompactResponses: Array<{
@@ -3233,20 +3250,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           Effect.orElseSucceed(() => undefined),
         );
         const models = recordField(modelsData, "models");
-        if (Array.isArray(models)) {
-          availableModels = new Set(
-            readCustomModelEntries(options.settings.customModels).map((entry) => entry.slug),
-          );
-          for (const model of models) {
-            rememberModelContextWindow(model);
-            const provider = recordString(model, "provider");
-            const id = recordString(model, "id");
-            if (provider !== undefined && id !== undefined) {
-              availableModels.add(`${provider}/${id}`);
-            }
-          }
-          discoveredModels = models;
-        }
+        discoveredModels = Array.isArray(models) ? models : null;
+        for (const model of discoveredModels ?? []) rememberModelContextWindow(model);
       });
 
       // CLI --fork uses Pi's own session format and sets the destination cwd. RPC
@@ -3556,27 +3561,31 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       );
 
       const applySelection = Effect.fnUntraced(function* (modelSelection: ModelSelection) {
+        if (host.cachedHubModels) hubs = hubEndpoints(yield* host.cachedHubModels);
         const thinking = getModelSelectionStringOptionValue(modelSelection, "thinking");
-        // Fast on a paired catalog model runs its exact `:fast` sibling slug.
-        const model = fastVariantDispatchModel(
-          modelSelection,
-          (slug) => availableModels?.has(slug) ?? true,
-        );
+        // A reload can change either side of a legacy Fast pair without changing either slug.
+        const legacyFast =
+          getModelSelectionBooleanOptionValue(modelSelection, "fastMode") === true &&
+          getModelSelectionStringOptionValue(modelSelection, "serviceTier") === undefined;
+        if (legacyFast) yield* discoverModels();
         // pi.setModel and /preset can change the model without an RPC event.
         // Confirm cached selections against Pi before skipping them.
         const modelCached =
-          modelSelection.model !== PI_INHERIT_MODEL_SLUG && model === appliedModel;
+          modelSelection.model !== PI_INHERIT_MODEL_SLUG &&
+          (legacyFast || modelSelection.model === appliedModel);
         let modelDrifted = false;
         if (modelCached || (thinking !== undefined && thinking === appliedThinking)) {
           const state = yield* request({ type: "get_state" });
           const stateModel = recordField(state, "model");
           const piModel = `${recordString(stateModel, "provider")}/${recordString(stateModel, "id")}`;
           modelDrifted = modelCached && piModel !== appliedModel;
+          runningModel = stateModel;
           appliedThinking = recordString(state, "thinkingLevel") ?? null;
         }
         if (modelSelection.model === PI_INHERIT_MODEL_SLUG) {
           if (appliedModel !== null && baselineModel !== null) {
             const restoredModel = yield* request({ type: "set_model", ...baselineModel });
+            runningModel = restoredModel;
             appliedThinking = null;
             contextWindow = rememberModelContextWindow(restoredModel);
             appliedModel = null;
@@ -3596,15 +3605,15 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             yield* request({ type: "set_thinking_level", level: baselineThinking });
             appliedThinking = baselineThinking;
           }
-        } else if (modelDrifted || model !== appliedModel) {
+        } else if (modelDrifted || dispatchModel(modelSelection) !== appliedModel) {
           // Extensions and models.json edits can add providers after the first discovery.
-          if (findReportedPiModel(model, discoveredModels) === undefined) {
+          if (
+            !legacyFast &&
+            findReportedPiModel(modelSelection.model, discoveredModels) === undefined
+          ) {
             yield* discoverModels();
           }
-          const resolvedModel = fastVariantDispatchModel(
-            modelSelection,
-            (slug) => availableModels?.has(slug) ?? true,
-          );
+          const resolvedModel = dispatchModel(modelSelection);
           const parsed = resolvePiModelSlug(resolvedModel, discoveredModels);
           if (parsed === null) {
             return yield* new PiModelSelectionError({
@@ -3632,6 +3641,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           );
           // Pi resets thinking to the target model's configured default on set_model.
           appliedThinking = null;
+          runningModel = selectedModel;
           contextWindow = rememberModelContextWindow(selectedModel);
           appliedModel = resolvedModel;
           const updatedAt = yield* DateTime.now;
@@ -3650,16 +3660,29 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           yield* request({ type: "set_thinking_level", level: thinking });
           appliedThinking = thinking;
         }
-        const requestedTier = getModelSelectionStringOptionValue(modelSelection, "serviceTier");
         const serviceTier =
-          requestedTier === undefined || requestedTier === PI_STANDARD_SERVICE_TIER
-            ? null
-            : requestedTier;
+          appliedModel === modelSelection.model && piModelSlug(runningModel) === appliedModel
+            ? (selectedServiceTier(modelSelection.options, piSpeedTiers(runningModel, hubs)) ??
+              null)
+            : null;
         if (serviceTier !== null || serviceTierMayBeSet) {
+          // Pi sends unknown commands to the model as ordinary prompts, including after reload.
+          const commands = recordField(yield* request({ type: "get_commands" }), "commands");
+          if (
+            !Array.isArray(commands) ||
+            !commands.some(
+              (command) =>
+                recordString(command, "name") === PI_T3_SERVICE_TIER_COMMAND &&
+                recordString(command, "source") === "extension" &&
+                recordString(recordField(command, "sourceInfo"), "path") === extensionPath,
+            )
+          ) {
+            return yield* protocolError("T3 Code's Pi service tier command is unavailable");
+          }
           serviceTierMayBeSet = true;
           const result = yield* request({
             type: "prompt",
-            message: `/${PI_T3_SERVICE_TIER_COMMAND} ${serviceTier ?? ""}`.trimEnd(),
+            message: `/${PI_T3_SERVICE_TIER_COMMAND} ${tierChannel} ${serviceTier ?? ""}`.trimEnd(),
           });
           // Pi before 0.99 acknowledges a handled extension command without a disposition.
           const disposition = recordString(result, "disposition");
@@ -3717,7 +3740,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               ? baselineModel === null
                 ? undefined
                 : `${baselineModel.provider}/${baselineModel.modelId}`
-              : fastVariantDispatchModel(selection, (s) => availableModels?.has(s) ?? true);
+              : dispatchModel(selection);
           return slug === undefined ? undefined : modelContextWindows.get(slug);
         },
         ensureThread: (threadInput) =>

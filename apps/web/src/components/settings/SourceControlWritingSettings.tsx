@@ -25,6 +25,7 @@ import { providerInstanceEntriesFor } from "../../providerInstances";
 import { useTextGenerationTargets } from "../../textGenerators";
 import {
   getTextGenerationModelOptionsByInstance,
+  textGenerationModels,
   resolveAppModelSelectionState,
   selectsPlanAgent,
 } from "../../modelSelection";
@@ -396,7 +397,7 @@ export function SourceControlWritingSettingsSection() {
                   reviewGuideInstanceEntry ? (
                     <TraitsPicker
                       provider={reviewGuideInstanceEntry.driverKind}
-                      models={reviewGuideInstanceEntry.models}
+                      models={textGenerationModels(reviewGuideInstanceEntry)}
                       model={reviewGuideSelection.model}
                       modelOptions={reviewGuideSelection.options ?? []}
                       allowPromptInjectedEffort={false}
@@ -605,7 +606,7 @@ export function SourceControlWritingSettingsSection() {
                 writerInstanceEntry ? (
                   <TraitsPicker
                     provider={writerInstanceEntry.driverKind}
-                    models={writerInstanceEntry.models}
+                    models={textGenerationModels(writerInstanceEntry)}
                     model={activeSelection.model}
                     modelOptions={activeSelection.options ?? []}
                     allowPromptInjectedEffort={false}

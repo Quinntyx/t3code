@@ -1,5 +1,6 @@
 import type { ModelSelection, ProjectId, ServerProvider } from "@t3tools/contracts";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
+import { resolvePairedModelSelection } from "@t3tools/shared/model";
 import { msg } from "gt-react";
 
 import { resolveEffectiveDefaultModelSelection } from "../../modelSelection";
@@ -12,6 +13,7 @@ import { m, type MessageResolver } from "../../i18n/messages";
 
 export interface DefaultModelSettingsPresentation {
   readonly selection: ModelSelection | null;
+  readonly fallbackSelection: ModelSelection | null;
   /** Set when the saved model's provider cannot run; effort stays hidden until it can. */
   readonly providerNote: string | null;
 }
@@ -25,6 +27,8 @@ export function resolveDefaultModelSettingsPresentation(
   },
   resolve: MessageResolver = m,
 ): DefaultModelSettingsPresentation {
+  const fallback = input.settings.fallbackModelSelection;
+  const fallbackSelection = fallback && resolvePairedModelSelection(fallback, input.providers);
   const saved = input.settings.defaultModelSelection;
   if (saved === null) {
     const automatic = resolveProjectDefaultProviderModelSelection(
@@ -33,6 +37,7 @@ export function resolveDefaultModelSettingsPresentation(
       input.projectId,
     );
     return {
+      fallbackSelection,
       selection: automatic
         ? resolveEffectiveDefaultModelSelection(input.settings, input.providers, automatic)
         : null,
@@ -48,10 +53,11 @@ export function resolveDefaultModelSettingsPresentation(
     !savedEntry.isAvailable ||
     resolved?.instanceId !== saved.instanceId
   ) {
-    return { selection: saved, providerNote: providerNote(savedEntry, resolve) };
+    return { selection: saved, fallbackSelection, providerNote: providerNote(savedEntry, resolve) };
   }
   return {
     selection: resolveEffectiveDefaultModelSelection(input.settings, input.providers, resolved),
+    fallbackSelection,
     providerNote: null,
   };
 }

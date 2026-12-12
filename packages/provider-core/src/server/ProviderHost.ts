@@ -7,6 +7,7 @@ import type {
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 
@@ -30,10 +31,47 @@ export interface ProviderCredentials {
   readonly remove: Effect.Effect<void, ProviderCredentialError>;
 }
 
-/** The model ids one usage hub exposes, keyed by the hub URL from settings. */
+/** A speed tier in Pi's `serviceTiers` shape; its id is sent as the request's `service_tier`. */
+export interface HubServiceTier {
+  readonly id: string;
+  readonly name: string;
+  readonly description?: string;
+}
+
+export const STANDARD_SERVICE_TIER = "default";
+
+const nonEmptyString = (value: unknown) =>
+  typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
+
+// Both hub catalogs and Pi extensions supply external tier records. Standard is implicit.
+export function normalizeServiceTiers(value: unknown): ReadonlyArray<HubServiceTier> {
+  if (!Array.isArray(value)) return [];
+  const tiers = new Map<string, HubServiceTier>();
+  for (const tier of value) {
+    if (!Predicate.isObject(tier)) continue;
+    const id = nonEmptyString(tier["id"]);
+    if (id === undefined || id === STANDARD_SERVICE_TIER || tiers.has(id)) continue;
+    const description = nonEmptyString(tier["description"]);
+    tiers.set(id, {
+      id,
+      name:
+        nonEmptyString(tier["name"]) ??
+        (id === "fast" || id === "priority" ? "Fast" : id === "ultrafast" ? "Ultrafast" : id),
+      ...(description === undefined ? {} : { description }),
+    });
+  }
+  return [...tiers.values()];
+}
+
+export interface HubCatalogModel {
+  readonly id: string;
+  readonly serviceTiers?: ReadonlyArray<HubServiceTier>;
+}
+
+/** The models one usage hub exposes, keyed by the hub URL from settings. */
 export interface HubModelCatalog {
   readonly url: string;
-  readonly models: ReadonlyArray<string>;
+  readonly models: ReadonlyArray<HubCatalogModel>;
 }
 
 export class ProviderHost extends Context.Service<
@@ -58,6 +96,8 @@ export class ProviderHost extends Context.Service<
     readonly resolveExtractedTextPath?: (path: string) => Effect.Effect<string | undefined>;
     /** Catalogs of this environment's enabled usage hubs; never fails. */
     readonly hubModels?: Effect.Effect<ReadonlyArray<HubModelCatalog>>;
+    /** The catalogs `hubModels` last read, without waiting on a hub. */
+    readonly cachedHubModels?: Effect.Effect<ReadonlyArray<HubModelCatalog>>;
     /**
      * Counts a running agent for local server discovery, so listeners carrying its
      * T3CODE_THREAD_ID show under its thread. Call the returned function when it stops.

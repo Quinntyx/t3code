@@ -22,6 +22,7 @@ import {
   buildExplicitProviderOptionSelectionsFromDescriptors,
   createModelHiddenPredicate,
   getProviderOptionDescriptors,
+  resolvePairedModelSelection,
 } from "@t3tools/shared/model";
 import { resolveModelShortName } from "@t3tools/client-runtime/provider-clients";
 import { resolveProvidersForCwd } from "@t3tools/client-runtime/providerSkills";
@@ -280,12 +281,11 @@ export function describeUnavailableModelSelection(
 
 export function resolveSelectableModelSelection(
   config: T3ServerConfig | null | undefined,
-  selection: ModelSelection | null,
+  saved: ModelSelection | null,
   projectId: ProjectId | null,
 ): ModelSelection | null {
-  if (!selection || !config) {
-    return selection;
-  }
+  if (!saved || !config) return saved;
+  const selection = resolvePairedModelSelection(saved, config.providers);
   const provider = config.providers.find(
     (candidate) => candidate.instanceId === selection.instanceId,
   );
@@ -360,7 +360,7 @@ export function withStoredThreadModelOptions(
 
 export function buildModelOptions(
   config: T3ServerConfig | null | undefined,
-  fallbackModelSelection: ModelSelection | null,
+  savedSelection: ModelSelection | null,
   providerInstanceId: ModelSelection["instanceId"] | undefined,
   projectId: ProjectId | null,
   includeHidden = false,
@@ -479,6 +479,8 @@ export function buildModelOptions(
     }
   }
 
+  const fallbackModelSelection =
+    savedSelection && resolvePairedModelSelection(savedSelection, config?.providers);
   if (
     fallbackModelSelection &&
     (providerInstanceId === undefined ||

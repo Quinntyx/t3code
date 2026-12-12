@@ -9,6 +9,10 @@ import {
   type UsageLimitSourceConfig,
   type UsageLimitSourceUnmeteredProvider,
 } from "@t3tools/contracts";
+import {
+  type HubCatalogModel,
+  normalizeServiceTiers,
+} from "@t3tools/provider-core/server/ProviderHost";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
@@ -16,6 +20,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
 
@@ -144,8 +149,10 @@ const HubProviders = Schema.Struct({
   ),
 });
 type HubManagementProvider = (typeof HubProviders.Type)["providers"][number];
-// GET /v8/management/models, the hub's exposed catalog in OpenAI list form.
-const HubModels = Schema.Struct({ data: Schema.Array(Schema.Struct({ id: Schema.String })) });
+// GET /v8/management/models, the hub's exposed catalog in OpenAI list form. Entries and their speed
+// tiers are read one by one, so a malformed one never discards the whole catalog.
+const HubModels = Schema.Struct({ data: Schema.Array(Schema.Unknown) });
+
 const OptionalNumber = Schema.optional(Schema.NullOr(Schema.Number));
 const HubUsageWindow = Schema.Struct({
   id: Schema.String,
@@ -576,6 +583,13 @@ const hubAccountLimits = (
   };
 };
 
+// Users often paste the hub's web panel URL, which ends in management.html.
+export function managementBaseUrl(value: string) {
+  const base = URL.parse(value);
+  if (!base || base.origin === "null") return undefined;
+  return base.origin + base.pathname.replace(/(\/management\.html)?\/?$/i, "");
+}
+
 export const makeCliproxyApi = Effect.gen(function* () {
   const client = yield* HttpClient.HttpClient;
   const digest = yield* Digest.Digest;
@@ -585,10 +599,8 @@ export const makeCliproxyApi = Effect.gen(function* () {
   const managementUrl = (hub: CliproxyHub, path: string) =>
     Effect.try({
       try: () => {
-        const base = new URL(hub.url);
-        // Users often paste the hub's web panel URL, which ends in management.html.
-        base.pathname = base.pathname.replace(/(\/management\.html)?\/?$/i, "/");
-        return new URL(path, base).toString();
+        const base = managementBaseUrl(hub.url);
+        return new URL(path, base && `${base}/`).toString();
       },
       catch: () => new UsageLimitSourceError({ detail: "The hub URL is not valid." }),
     });
@@ -971,10 +983,27 @@ export const makeCliproxyApi = Effect.gen(function* () {
 
   const readModels = Effect.fn("CliproxyApi.readModels")(function* (
     hub: CliproxyHub,
-  ): Effect.fn.Return<ReadonlyArray<string>, UsageLimitSourceError> {
+  ): Effect.fn.Return<ReadonlyArray<HubCatalogModel>, UsageLimitSourceError> {
     return yield* managementRequest(hub, "v8/management/models").pipe(
       Effect.flatMap(decodeHubModels),
-      Effect.map((response) => [...new Set(response.data.map((model) => model.id))]),
+      Effect.flatMap((response) => {
+        const models = new Map<string, HubCatalogModel>();
+        for (const entry of response.data) {
+          if (!Predicate.isObject(entry)) continue;
+          const id = entry["id"];
+          // Pi rejects a whole inventory over one invalid id.
+          if (typeof id !== "string" || !id || id.trim() !== id || models.get(id)?.serviceTiers)
+            continue;
+          const serviceTiers = normalizeServiceTiers(entry["service_tiers"]);
+          if (serviceTiers.length > 0) models.set(id, { id, serviceTiers });
+          else if (!models.has(id)) models.set(id, { id });
+        }
+        return response.data.length && !models.size
+          ? Effect.fail(
+              new UsageLimitSourceError({ detail: "The hub returned no valid model records." }),
+            )
+          : Effect.succeed([...models.values()]);
+      }),
       Effect.mapError((error) =>
         isUsageLimitSourceError(error)
           ? error

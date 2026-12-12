@@ -97,7 +97,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
     targets.length > 0 &&
     targets.every((candidate) => candidate.settings.defaultModelSelection === null);
   const mixedFallback = useScopedSettingsMixed(["fallbackModelSelection"]);
-  const fallbackSelection = settings.fallbackModelSelection ?? selection;
+  const fallbackSelection = presentation.fallbackSelection ?? selection;
   const fallbackEntry = entries.find((entry) => entry.instanceId === fallbackSelection?.instanceId);
   const fallbackModelOptions = getCustomModelOptionsByInstance(
     settings,
@@ -314,7 +314,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
                 }
                 updateSettings({
                   fallbackModelSelection: pickModelSelection(
-                    mixedFallback ? null : settings.fallbackModelSelection,
+                    mixedFallback ? null : presentation.fallbackSelection,
                     instanceId,
                     model,
                   ),

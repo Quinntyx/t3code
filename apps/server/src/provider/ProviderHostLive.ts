@@ -108,7 +108,11 @@ export const layerWithHubModels = Layer.effect(
   ProviderHost.ProviderHost,
   Effect.gen(function* () {
     const host = yield* ProviderHost.ProviderHost;
-    const hubModels = yield* makeHubModelCatalogs;
-    return ProviderHost.ProviderHost.of({ ...host, hubModels });
+    const catalogs = yield* makeHubModelCatalogs;
+    return ProviderHost.ProviderHost.of({
+      ...host,
+      hubModels: catalogs.read,
+      cachedHubModels: catalogs.cached,
+    });
   }),
 ).pipe(Layer.provide(layer));
