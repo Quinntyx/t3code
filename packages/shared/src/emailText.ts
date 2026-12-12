@@ -353,6 +353,10 @@ export function isEmailMarkdownFenceClosing(
   return match !== null && match[1]![0] === fence.marker && match[1]!.length >= fence.length;
 }
 
+export function emailAttachmentHeader(value: string): string {
+  return value.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+}
+
 /** Whether a MIME type is a raster image format safe for inline email embedding and vision blocks. */
 export function isInlineImageMimeType(mimeType: string): boolean {
   const base = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";

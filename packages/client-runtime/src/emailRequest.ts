@@ -846,6 +846,8 @@ export const emailDraftController = {
     if (session.snapshot.answering) {
       return { ok: false, error: null };
     }
+    // Our own save can canonicalize fields. Adopting another revision or editing locally needs new approval.
+    const { syncEpoch, localEditVersion } = session;
     session.snapshot = {
       ...session.snapshot,
       answering: true,
@@ -865,7 +867,11 @@ export const emailDraftController = {
       ) {
         return { ok: false, error: null };
       }
-      if (latestSnap.agentConflictRevision !== null) {
+      if (
+        latestSnap.agentConflictRevision !== null ||
+        session.syncEpoch !== syncEpoch ||
+        session.localEditVersion !== localEditVersion
+      ) {
         return {
           ok: false,
           error: latestSnap.agentConflictByAgent

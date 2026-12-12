@@ -804,7 +804,8 @@ describe("emailRequest client-runtime helpers", () => {
       ...emailComposerFields(item.draft),
       body: "User rev 2",
     });
-    const flushPromise = emailDraftController.flushDraft(envId, threadId, item.id);
+    const executeAnswer = vi.fn(async () => ({ ok: true as const }));
+    const approval = emailDraftController.answerDraft(envId, item, "send", executeAnswer);
     // Agent builds on rev 2 -> rev 3 arrives via WebSocket before rev 2 RPC ACK returns.
     const itemRev3 = makeItem("ancestor-ack", 1, {
       draftRevision: 3,
@@ -820,7 +821,8 @@ describe("emailRequest client-runtime helpers", () => {
         lastEditedBy: "user",
       },
     });
-    expect(await flushPromise).toBe(true);
+    expect((await approval).ok).toBe(false);
+    expect(executeAnswer).not.toHaveBeenCalled();
     const afterAncestorAck = emailDraftController.getSnapshot(envId, itemRev3);
     expect(afterAncestorAck.agentConflictRevision).toBeNull();
     expect(afterAncestorAck.dirty).toBe(false);
@@ -1373,6 +1375,10 @@ describe("emailRequest client-runtime helpers", () => {
         "newer@example.com",
       ]);
 
+      controller.dispose();
+      const rebound = vi.fn(async () => ({ kind: "interrupted" as const }));
+      controller.setSearch(rebound);
+      expect(rebound).toHaveBeenCalledOnce();
       controller.dispose();
     } finally {
       vi.useRealTimers();

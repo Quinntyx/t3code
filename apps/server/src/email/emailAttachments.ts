@@ -11,12 +11,13 @@ import {
   type OrchestratorMcpEmailAttachmentInput,
   type ThreadId,
 } from "@t3tools/contracts";
-import { isInlineImageMimeType } from "@t3tools/shared/emailText";
+import { emailAttachmentHeader, isInlineImageMimeType } from "@t3tools/shared/emailText";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import type * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 
 import {
   attachmentFileExtension,
@@ -160,6 +161,7 @@ async function readRegularFileBytes(filePath: string, maxBytes: number): Promise
 }
 
 interface RegularFileRangeReadResult {
+  readonly contentVersion: string;
   readonly totalBytes: number;
   readonly slice: Uint8Array;
   readonly fullImageMime: SupportedMcpImageMimeType | null;
@@ -183,11 +185,15 @@ async function readRegularFileRange(
   try {
     const stat = await handle.stat();
     const totalBytes = stat.size;
+    // Pin continuations to the opened file without rereading the entire attachment per chunk.
+    const contentVersion = NodeCrypto.createHash("sha256")
+      .update(JSON.stringify([filePath, stat.dev, stat.ino, stat.ctimeMs, totalBytes]))
+      .digest("base64url");
     if (options.offset < 0 || options.offset > totalBytes) {
       return { outOfBounds: true, totalBytes };
     }
     if (totalBytes === 0 || options.offset === totalBytes) {
-      return { totalBytes, slice: new Uint8Array(0), fullImageMime: null };
+      return { contentVersion, totalBytes, slice: new Uint8Array(0), fullImageMime: null };
     }
 
     if (
@@ -203,13 +209,13 @@ async function readRegularFileRange(
         const full = new Uint8Array(head.byteLength + rest.byteLength);
         full.set(head, 0);
         full.set(rest, head.byteLength);
-        return { totalBytes, slice: full, fullImageMime: detected };
+        return { contentVersion, totalBytes, slice: full, fullImageMime: detected };
       }
     }
 
     const toRead = Math.min(totalBytes - options.offset, options.maxBytes);
     const slice = await readFromHandle(handle, options.offset, toRead);
-    return { totalBytes, slice, fullImageMime: null };
+    return { contentVersion, totalBytes, slice, fullImageMime: null };
   } finally {
     await handle.close();
   }
@@ -273,6 +279,8 @@ const expandHomePath = (pathMod: Path.Path, rawPath: string): string => {
   return rawPath;
 };
 
+const isEmailRequestError = Schema.is(EmailRequestError);
+
 const ownedDraftAttachmentId = (att: OrchestrationV2EmailAttachment): string | null => {
   if (att.source.kind === "uploaded") {
     return att.source.attachmentId.startsWith("pending-") ? null : att.source.attachmentId;
@@ -295,6 +303,7 @@ export const cardOwnedAttachments = (
 export const validateAttachmentTotals = <E>(
   attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
   onError: (detail: string) => E,
+  existing: ReadonlyArray<OrchestrationV2EmailAttachment> = [],
 ): Effect.Effect<void, E> => {
   if (attachments.length > MAX_EMAIL_ATTACHMENTS) {
     return Effect.fail(onError(`At most ${MAX_EMAIL_ATTACHMENTS} attachments are allowed.`));
@@ -311,6 +320,27 @@ export const validateAttachmentTotals = <E>(
   }
   if (totalBytes > MAX_EMAIL_ATTACHMENT_BYTES) {
     return Effect.fail(onError("Total attachment size exceeds 25 MiB."));
+  }
+  // Reserve four full batches for conflict recovery. Never evict versions or block restoring them.
+  const owned = new Map<string, number>();
+  for (const att of existing) {
+    const id = ownedDraftAttachmentId(att);
+    if (id !== null) owned.set(id, att.sizeBytes);
+  }
+  const previousCount = owned.size;
+  for (const att of attachments) {
+    const id = ownedDraftAttachmentId(att);
+    if (id !== null) owned.set(id, att.sizeBytes);
+  }
+  if (
+    owned.size > previousCount &&
+    (owned.size > MAX_EMAIL_ATTACHMENTS * 4 ||
+      Array.from(owned.values()).reduce((sum, bytes) => sum + bytes, 0) >
+        MAX_EMAIL_ATTACHMENT_BYTES * 4)
+  ) {
+    return Effect.fail(
+      onError("Draft recovery storage is full. Start a new draft to add more attachments."),
+    );
   }
   return Effect.void;
 };
@@ -571,7 +601,8 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
           return yield* mcpFailure("invalid_request", "Total attachment size exceeds 25 MiB.");
         }
         runningBytes += bytes.byteLength;
-        const filename = input.filename ?? pathMod.basename(realPath);
+        const filename =
+          emailAttachmentHeader(input.filename ?? pathMod.basename(realPath)) || "attachment";
         const detectedImageMime = detectRasterImageMime(bytes);
         if (inline && detectedImageMime === null) {
           return yield* mcpFailure(
@@ -616,7 +647,9 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
           return yield* mcpFailure("invalid_request", "Total attachment size exceeds 25 MiB.");
         }
         runningBytes += extracted.bytes.byteLength;
-        const filename = input.filename ?? extracted.filename ?? `attachment-${input.part}`;
+        const filename =
+          emailAttachmentHeader(input.filename ?? extracted.filename ?? "") ||
+          `attachment-${input.part}`;
         const detectedImageMime = detectRasterImageMime(extracted.bytes);
         if (inline && detectedImageMime === null) {
           return yield* mcpFailure(
@@ -628,7 +661,9 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
           kind: "inbox_part",
           id: attId,
           filename,
-          mimeType: detectedImageMime ?? (extracted.contentType || inferMimeType(filename)),
+          mimeType:
+            detectedImageMime ??
+            (emailAttachmentHeader(extracted.contentType) || inferMimeType(filename)),
           account: input.inboxMessage.account,
           messageId: input.inboxMessage.messageId,
           part: input.part,
@@ -745,29 +780,39 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
           claimedPaths: [] as Array<string>,
         };
       }
-      const existingById = new Map<string, OrchestrationV2EmailAttachment>();
-      const existingHostByPath = new Map<string, OrchestrationV2EmailAttachment>();
-      const existingInboxByKey = new Map<string, OrchestrationV2EmailAttachment>();
-      const existingUploadedByAttachmentId = new Map<string, OrchestrationV2EmailAttachment>();
-      for (const att of existing) {
-        if (!existingById.has(att.id)) {
-          existingById.set(att.id, att);
+      const trustedVersion = (requested: OrchestrationV2EmailAttachment) => {
+        const source = requested.source;
+        const storageId = ownedDraftAttachmentId(requested);
+        let match: OrchestrationV2EmailAttachment | undefined;
+        for (const candidate of existing) {
+          const other = candidate.source;
+          if (candidate.id !== requested.id || source.kind !== other.kind) continue;
+          if (
+            source.kind === "host_file" &&
+            other.kind === "host_file" &&
+            source.path !== other.path
+          )
+            continue;
+          if (
+            source.kind === "inbox_part" &&
+            other.kind === "inbox_part" &&
+            (source.account !== other.account ||
+              source.messageId !== other.messageId ||
+              source.part !== other.part)
+          )
+            continue;
+          const id = ownedDraftAttachmentId(candidate);
+          if (storageId !== null && id !== storageId) continue;
+          if (match && ownedDraftAttachmentId(match) !== id) {
+            return new EmailRequestError({
+              reason: "invalid_attachment",
+              detail: `Ambiguous attachment version for "${requested.filename}".`,
+            });
+          }
+          match ??= candidate;
         }
-        if (att.source.kind === "host_file") {
-          if (!existingHostByPath.has(att.source.path)) {
-            existingHostByPath.set(att.source.path, att);
-          }
-        } else if (att.source.kind === "inbox_part") {
-          const inboxKey = `${att.source.account}\0${att.source.messageId}\0${att.source.part}`;
-          if (!existingInboxByKey.has(inboxKey)) {
-            existingInboxByKey.set(inboxKey, att);
-          }
-        } else if (att.source.kind === "uploaded") {
-          if (!existingUploadedByAttachmentId.has(att.source.attachmentId)) {
-            existingUploadedByAttachmentId.set(att.source.attachmentId, att);
-          }
-        }
-      }
+        return match;
+      };
       const threadSegment = toSafeThreadAttachmentSegment(threadId);
       const normalized: Array<OrchestrationV2EmailAttachment> = [];
       const seenAttachmentIds = new Set<string>();
@@ -854,14 +899,9 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
         return rest;
       });
       for (const att of incoming) {
+        const trusted = trustedVersion(att);
+        if (isEmailRequestError(trusted)) return yield* trusted;
         if (att.source.kind === "host_file") {
-          const byId = existingById.get(att.id);
-          const trusted =
-            byId !== undefined &&
-            byId.source.kind === "host_file" &&
-            byId.source.path === att.source.path
-              ? byId
-              : existingHostByPath.get(att.source.path);
           if (trusted === undefined) {
             return yield* new EmailRequestError({
               reason: "invalid_attachment",
@@ -906,14 +946,6 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
           continue;
         }
         if (att.source.kind === "inbox_part") {
-          const key = `${att.source.account}\0${att.source.messageId}\0${att.source.part}`;
-          const byId = existingById.get(att.id);
-          const trusted =
-            byId !== undefined &&
-            byId.source.kind === "inbox_part" &&
-            `${byId.source.account}\0${byId.source.messageId}\0${byId.source.part}` === key
-              ? byId
-              : existingInboxByKey.get(key);
           if (trusted !== undefined) {
             const stagedPath =
               trusted.source.kind === "inbox_part" &&
@@ -988,7 +1020,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
           const cleanInboxBase: OrchestrationV2EmailAttachment = {
             id: att.id,
             filename: att.filename || extracted.filename || `attachment-${att.source.part}`,
-            mimeType: extracted.contentType || att.mimeType,
+            mimeType: emailAttachmentHeader(extracted.contentType) || att.mimeType,
             sizeBytes: extracted.bytes.byteLength,
             source: {
               kind: "inbox_part",
@@ -1011,7 +1043,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
         }
         const segment = parseThreadSegmentFromAttachmentId(att.source.attachmentId);
         if (segment !== null && segment === threadSegment) {
-          const trustedUpload = existingUploadedByAttachmentId.get(att.source.attachmentId);
+          const trustedUpload = trusted;
           if (trustedUpload === undefined) {
             return yield* new EmailRequestError({
               reason: "invalid_attachment",
@@ -1115,6 +1147,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
       yield* validateAttachmentTotals(
         normalized,
         (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
+        existing,
       );
       const copiedPaths: Array<string> = [];
       if (pendingClaims.length > 0 && Option.isSome(fileSystem)) {
@@ -1324,13 +1357,12 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
       return {
         outOfBounds: false as const,
         contentType: range.fullImageMime ?? att.mimeType,
-        totalBytes: range.totalBytes,
-        slice: range.slice,
-        fullImageMime: range.fullImageMime,
+        ...range,
       };
     }
     const { contentType, content } = yield* readAttachmentBytes(threadId, att, workspaceCwd);
     const totalBytes = content.byteLength;
+    const contentVersion = NodeCrypto.createHash("sha256").update(content).digest("base64url");
     if (options.offset < 0 || options.offset > totalBytes) {
       return { outOfBounds: true as const, totalBytes, contentType };
     }
@@ -1343,6 +1375,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
         outOfBounds: false as const,
         contentType: detected,
         totalBytes,
+        contentVersion,
         slice: content,
         fullImageMime: detected,
       };
@@ -1351,6 +1384,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
       outOfBounds: false as const,
       contentType,
       totalBytes,
+      contentVersion,
       slice: content.subarray(
         options.offset,
         Math.min(totalBytes, options.offset + options.maxBytes),

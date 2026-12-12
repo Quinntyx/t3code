@@ -1169,6 +1169,10 @@ export const OrchestratorMcpReadEmailDraftAttachmentInput = Schema.Struct({
   offset: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))).annotate({
     description: "Byte offset for continuing chunked text or base64 reads.",
   }),
+  contentVersion: Schema.optional(TrimmedNonEmptyString).annotate({
+    description:
+      "Pass the previous result's contentVersion with nextOffset. If the file changed, restart at offset 0.",
+  }),
   includeImage: Schema.optional(Schema.Boolean).annotate({
     description:
       "For raster images (PNG, JPEG, GIF, WebP up to 4 MiB) at offset 0, return a vision image block (default true). Pass false to receive raw base64 chunks instead.",
@@ -1179,6 +1183,7 @@ export type OrchestratorMcpReadEmailDraftAttachmentInput =
 
 export const OrchestratorMcpReadEmailDraftAttachmentResult = Schema.Struct({
   turnItemId: TurnItemId,
+  contentVersion: TrimmedNonEmptyString,
   attachmentId: TrimmedNonEmptyString,
   filename: Schema.String,
   contentType: Schema.String,

@@ -104,7 +104,8 @@ const withInbox = <A, E>(
             : JSON.stringify([[[message(tags, !options.missing), []]]]);
           if (args.includes("--format=raw"))
             text = args.includes("--part=0")
-              ? "Subject: =?UTF-8?B?UmF3IE1JTUU=?=\r\nReply-To: reply@example.invalid\r\nReferences: <earlier@example.invalid>\r\n\t<parent@example.invalid>\r\n\r\nbody"
+              ? "Subject: =?UTF-8?B?UmF3IE1JTUU=?=\r\nReply-To: reply@example.invalid\r\nReferences: <earlier@example.invalid>\r\n\t<parent@example.invalid>\r\n\r\nbody" +
+                "x".repeat(130_000)
               : args.includes("--part=5")
                 ? ""
                 : attachmentContents;

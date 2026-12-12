@@ -22,6 +22,7 @@ import {
   type EmailRequestItem,
 } from "@t3tools/client-runtime/email-request";
 import {
+  emailAttachmentHeader,
   ensureInlineImageUploadName,
   extractEmailImageAttachmentIds,
   inferImageMimeFromFilename,
@@ -729,12 +730,15 @@ function PendingEmailDraftEditor(props: {
     await emailDraftController.runAttachmentUploadBatch(props.environmentId, item, eligible, {
       initialCursor: kind === "media" ? bodyCursor : undefined,
       upload: async (att) => {
+        const filename = emailAttachmentHeader(att.name) || "attachment";
         const mimeType =
-          att.mimeType || inferImageMimeFromFilename(att.name) || "application/octet-stream";
+          emailAttachmentHeader(att.mimeType ?? "") ||
+          inferImageMimeFromFilename(filename) ||
+          "application/octet-stream";
         const uploadName = isInlineImageMimeType(mimeType)
-          ? ensureInlineImageUploadName(att.name, mimeType)
-          : att.name;
-        const uploadTarget = uploadName === att.name ? att : { ...att, name: uploadName };
+          ? ensureInlineImageUploadName(filename, mimeType)
+          : filename;
+        const uploadTarget = { ...att, name: uploadName, mimeType };
         const attachmentId = await Effect.runPromise(
           uploadComposerAttachment(props.environmentId, uploadTarget, undefined, { asFile: true }),
         )
@@ -755,7 +759,7 @@ function PendingEmailDraftEditor(props: {
         return {
           attachment: {
             id: attId,
-            filename: att.name,
+            filename,
             mimeType,
             sizeBytes: att.sizeBytes,
             ...(shouldInline

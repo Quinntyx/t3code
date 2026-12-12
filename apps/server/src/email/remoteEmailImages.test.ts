@@ -99,6 +99,7 @@ it("enforces strict IPv4/IPv6 SSRF allowlist, single-pass entity decoding, and s
   // HTML5 tokenizer skips comments, raw-text/RCDATA blocks, and src= inside other attributes,
   // while parsing real <img> tags with > inside quoted attribute values.
   const trickyHtml = [
+    "İ<style>body{}</style>",
     '<!-- <img src="https://comment.example/secret.png"> -->',
     '<script>const x = "<img src=\\"https://script.example/a.png\\">";</script>',
     '<style>/* <img src="https://style.example/b.png"> */</style>',

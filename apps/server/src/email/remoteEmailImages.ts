@@ -324,7 +324,8 @@ export function extractHtmlImageUrls(
 
     // HTML5 rawtext/RCDATA elements are never self-closing in HTML documents.
     if (HTML_RAW_OR_RCDATA_TAGS.has(tagName)) {
-      lowerHtml ??= html.toLowerCase();
+      // HTML tag matching folds ASCII only; Unicode case conversion can shift source offsets.
+      lowerHtml ??= html.replace(/[A-Z]+/g, (value) => value.toLowerCase());
       i = findRawTextCloseEnd(html, lowerHtml, i, tagName);
       continue;
     }

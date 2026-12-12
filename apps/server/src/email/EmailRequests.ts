@@ -1039,8 +1039,10 @@ const make = Effect.gen(function* () {
             ...keptAttachments,
             ...addedResult.attachments,
           ];
-          yield* validateAttachmentTotals(nextAttachments, (detail) =>
-            failure("invalid_request", detail),
+          yield* validateAttachmentTotals(
+            nextAttachments,
+            (detail) => failure("invalid_request", detail),
+            cardOwnedAttachments(item),
           ).pipe(Effect.tapError(() => attachmentOps.cleanupStagedFiles(addedResult.stagedPaths)));
 
           if (removeIds.size > 0) {
@@ -1270,7 +1272,10 @@ const make = Effect.gen(function* () {
                 : {}),
             });
           }
-          return yield* new EmailRequestError({ reason: "record_failed", cause: dispatchError });
+          return yield* new EmailRequestError({
+            reason: "draft_save_failed",
+            cause: dispatchError,
+          });
         }
         return {
           draft: nextDraft,
@@ -1482,7 +1487,7 @@ const make = Effect.gen(function* () {
               : {}),
           });
         }
-        return yield* new EmailRequestError({ reason: "record_failed", cause: discardError });
+        return yield* new EmailRequestError({ reason: "discard_failed", cause: discardError });
       }
       yield* reclaimCardOwnedBlobsOnClose(item, discardedDraft.attachments ?? []);
       clearSessionSeenForCard(item.id);
@@ -1684,20 +1689,32 @@ const make = Effect.gen(function* () {
         `Offset ${offset} is out of bounds for "${attachment.filename}" (${range.totalBytes} bytes).`,
       );
     }
-    const { totalBytes, contentType, slice, fullImageMime } = range;
-    const disposition = attachment.disposition ?? "attachment";
+    const { totalBytes, contentType, slice, fullImageMime, contentVersion } = range;
+    if (
+      (offset > 0 || request.contentVersion !== undefined) &&
+      request.contentVersion !== contentVersion
+    ) {
+      return yield* failure(
+        "invalid_request",
+        "Missing or stale attachment contentVersion. Restart at offset 0.",
+      );
+    }
+    const metadata = {
+      turnItemId: item.id,
+      attachmentId: attachment.id,
+      contentVersion,
+      filename: attachment.filename,
+      contentType,
+      disposition: attachment.disposition ?? "attachment",
+      totalBytes,
+      untrusted: true as const,
+    };
     if (fullImageMime !== null) {
       return {
         result: {
-          turnItemId: item.id,
-          attachmentId: attachment.id,
-          filename: attachment.filename,
-          contentType: fullImageMime,
-          disposition,
-          totalBytes,
+          ...metadata,
           imageIncluded: true as const,
           nextOffset: null,
-          untrusted: true as const,
         },
         images: [{ data: slice, mimeType: fullImageMime }],
       };
@@ -1716,15 +1733,9 @@ const make = Effect.gen(function* () {
         const nextEnd = offset + safeRelEnd;
         return {
           result: {
-            turnItemId: item.id,
-            attachmentId: attachment.id,
-            filename: attachment.filename,
-            contentType,
-            disposition,
-            totalBytes,
+            ...metadata,
             text: decoded,
             nextOffset: nextEnd < totalBytes ? nextEnd : null,
-            untrusted: true as const,
           },
           images: [],
         };
@@ -1733,15 +1744,9 @@ const make = Effect.gen(function* () {
     const end = offset + slice.byteLength;
     return {
       result: {
-        turnItemId: item.id,
-        attachmentId: attachment.id,
-        filename: attachment.filename,
-        contentType,
-        disposition,
-        totalBytes,
+        ...metadata,
         base64: Buffer.from(slice).toString("base64"),
         nextOffset: end < totalBytes ? end : null,
-        untrusted: true as const,
       },
       images: [],
     };

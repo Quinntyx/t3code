@@ -58,7 +58,6 @@ export function createEmailReplySearchController(options: {
   let syncedDefaultAccount = options.defaultAccount;
   let seq = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
-  let disposed = false;
   const listeners = new Set<() => void>();
 
   const emit = () => {
@@ -75,7 +74,7 @@ export function createEmailReplySearchController(options: {
   };
 
   const execute = async (queryText: string, accountFilter: string | undefined) => {
-    if (disposed || searchExecutor === undefined) return;
+    if (searchExecutor === undefined) return;
     const currentSeq = ++seq;
     snapshot = { ...snapshot, loading: true };
     emit();
@@ -84,7 +83,7 @@ export function createEmailReplySearchController(options: {
       query: queryText.trim(),
       limit: 15,
     });
-    if (disposed || currentSeq !== seq) return;
+    if (currentSeq !== seq) return;
     if (outcome.kind === "interrupted") {
       snapshot = { ...snapshot, loading: false };
       emit();
@@ -119,7 +118,7 @@ export function createEmailReplySearchController(options: {
 
   const scheduleSearch = (immediate = false) => {
     cancelTimer();
-    if (disposed || !snapshot.open) return;
+    if (!snapshot.open) return;
     const delay = immediate || snapshot.query.length === 0 ? 0 : REPLY_SEARCH_DEBOUNCE_MS;
     const queryText = snapshot.query;
     const accountFilter = snapshot.selectedAccount;
@@ -145,7 +144,7 @@ export function createEmailReplySearchController(options: {
     setSearch: (search) => {
       const wasUnbound = searchExecutor === undefined;
       searchExecutor = search;
-      if (wasUnbound && snapshot.open && !disposed) {
+      if (wasUnbound && snapshot.open) {
         scheduleSearch(true);
       }
     },
@@ -181,7 +180,7 @@ export function createEmailReplySearchController(options: {
       scheduleSearch(true);
     },
     dispose: () => {
-      disposed = true;
+      searchExecutor = undefined;
       seq += 1;
       cancelTimer();
       listeners.clear();

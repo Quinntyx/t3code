@@ -2783,6 +2783,7 @@ it.effect(
                   result: {
                     turnItemId: TurnItemId.make("item-1"),
                     attachmentId: "att-1",
+                    contentVersion: "v1",
                     filename: "shot.png",
                     contentType: "image/png",
                     disposition: "inline" as const,

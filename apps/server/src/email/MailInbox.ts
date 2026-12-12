@@ -951,16 +951,17 @@ const make = Effect.gen(function* () {
         }),
         Stream.runDrain,
       );
-      if (prefix.length > 128_000) {
+      const end = prefix.search(/\r?\n\r?\n/);
+      if ((end < 0 ? prefix.length : end) > 128_000) {
         return yield* new EmailInboxError({ reason: "output_limit" });
       }
-      if (!/\r?\n\r?\n/.test(prefix)) {
+      if (end < 0) {
         const code = yield* handle.exitCode;
         return yield* new EmailInboxError({
           reason: code === 0 ? "invalid_backend_data" : "backend_failed",
         });
       }
-      return prefix.split(/\r?\n\r?\n/, 1)[0] ?? "";
+      return prefix.slice(0, end);
     }).pipe(
       Effect.scoped,
       Effect.timeoutOption(30_000),
@@ -969,7 +970,6 @@ const make = Effect.gen(function* () {
       ),
     );
     if (Option.isNone(raw)) return yield* new EmailInboxError({ reason: "timeout" });
-    if (raw.value.length > 128_000) return yield* new EmailInboxError({ reason: "output_limit" });
     const headers = { ...message.headers };
     const existingLower = new Set(Object.keys(headers).map((key) => key.toLowerCase()));
     for (const line of raw.value.replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/)) {

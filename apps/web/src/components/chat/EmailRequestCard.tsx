@@ -19,6 +19,7 @@ import {
   type EmailRequestItem,
 } from "@t3tools/client-runtime/email-request";
 import {
+  emailAttachmentHeader,
   ensureInlineImageUploadName,
   extractEmailImageAttachmentIds,
   inferImageMimeFromFilename,
@@ -462,7 +463,9 @@ export function EmailDraftComposer(props: {
     };
   }, []);
 
-  const activeAttachmentIdKey = fields.attachments.map((att) => att.id).join("\0");
+  const activeAttachmentIdKey = fields.attachments
+    .flatMap(({ source }) => (source.kind === "uploaded" ? [source.attachmentId] : []))
+    .join("\0");
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- revokes optimistic blob URLs once their attachment is removed from the draft
   useEffect(() => {
     const activeIds = new Set(activeAttachmentIdKey ? activeAttachmentIdKey.split("\0") : []);
@@ -541,7 +544,9 @@ export function EmailDraftComposer(props: {
       return null;
     }
     const inferredMime =
-      file.type.trim() || inferImageMimeFromFilename(safeName) || "application/octet-stream";
+      emailAttachmentHeader(file.type) ||
+      inferImageMimeFromFilename(safeName) ||
+      "application/octet-stream";
     const mimeType = inferredMime.slice(0, 100);
     const isInlineableImage = isInlineImageMimeType(mimeType);
     const shouldInline = inlineImage && isInlineableImage;
@@ -621,8 +626,9 @@ export function EmailDraftComposer(props: {
       onAppended: () => {
         if (shouldInline && isMountedRef.current && typeof URL.createObjectURL === "function") {
           const blobUrl = URL.createObjectURL(file);
-          inlinePreviewUrlsRef.current[attId] = blobUrl;
-          setInlinePreviewUrls((current) => ({ ...current, [attId]: blobUrl }));
+          const storageId = uploadMeta.value.attachmentId;
+          inlinePreviewUrlsRef.current[storageId] = blobUrl;
+          setInlinePreviewUrls((current) => ({ ...current, [storageId]: blobUrl }));
         }
       },
       onClosed: () => {
@@ -645,7 +651,7 @@ export function EmailDraftComposer(props: {
     const validation = validateEmailAttachmentBatch(
       snap.fields.attachments,
       fileList.map((file) => ({
-        name: file.name.trim() || "attachment",
+        name: emailAttachmentHeader(file.name) || "attachment",
         sizeBytes: file.size,
         file,
       })),
@@ -778,14 +784,14 @@ export function EmailDraftComposer(props: {
     readOnly: locked || hasConflict,
     resolveAttachment: (attachmentId: string) => {
       const att = fields.attachments.find((candidate) => candidate.id === attachmentId);
-      if (att === undefined) return null;
+      if (att?.disposition !== "inline") return null;
       const storageId =
         att.source.kind === "uploaded"
           ? att.source.attachmentId
           : (att.source.stagedAttachmentId ?? null);
       return {
         storageAttachmentId: storageId !== null ? (storageId as ChatAttachmentId) : null,
-        previewUrl: inlinePreviewUrls[att.id] ?? null,
+        previewUrl: storageId === null ? null : (inlinePreviewUrls[storageId] ?? null),
         filename: att.filename,
       };
     },

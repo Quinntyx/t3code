@@ -31,6 +31,7 @@ import * as ServerConfig from "../config.ts";
 import { emailRecordReplaces } from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { validateAttachmentTotals } from "./emailAttachments.ts";
 import * as EmailRequests from "./EmailRequests.ts";
 import * as Mailer from "./Mailer.ts";
 import * as MailInbox from "./MailInbox.ts";
@@ -1048,6 +1049,22 @@ it.effect(
     ),
 );
 
+it.effect("bounds recovery storage without charging for restored versions twice", () =>
+  Effect.gen(function* () {
+    const retained = Array.from({ length: 4 }, (_, i) => ({
+      id: "same-slot",
+      filename: "asset.zip",
+      mimeType: "application/zip",
+      sizeBytes: 25 * 1024 * 1024,
+      source: { kind: "uploaded" as const, attachmentId: `version-${i}` },
+    }));
+    yield* validateAttachmentTotals([retained[0]!], String, retained);
+    const extra = { ...retained[0]!, source: { kind: "uploaded" as const, attachmentId: "extra" } };
+    const failure = yield* validateAttachmentTotals([extra], String, retained).pipe(Effect.flip);
+    assert.include(failure, "recovery");
+  }),
+);
+
 it.effect(
   "preserves distinct attachment IDs when the same workspace file is attached twice and leaves no staged orphans on rejected batches",
   () =>
@@ -1091,7 +1108,7 @@ it.effect(
                   ...draftInput.request,
                   attachments: [
                     { path: "report.txt", filename: "first.txt" },
-                    { path: "report.txt", filename: "second.txt" },
+                    { path: "report.txt", filename: "second\tcopy.txt" },
                   ],
                 },
               });
@@ -1104,6 +1121,7 @@ it.effect(
               assert.equal(read.draft.attachments.length, 2);
               const [a, b] = read.draft.attachments;
               assert.notEqual(a!.id, b!.id);
+              const normalizedName = b!.filename;
 
               const updated = yield* service.updateDraft({
                 threadId,
@@ -1134,9 +1152,35 @@ it.effect(
                 updated.draft.attachments?.map((att) => ({ id: att.id, filename: att.filename })),
                 [
                   { id: a!.id, filename: "first.txt" },
-                  { id: b!.id, filename: "second.txt" },
+                  { id: b!.id, filename: normalizedName },
                 ],
               );
+              const target = { threadId, requestNamespace: "test" };
+              const turnItemId = created.turnItemId;
+              yield* service.readDraft({ ...target, request: { turnItemId } });
+              yield* fs.writeFileString(reportPath, "replacement-bytes");
+              const replacement = yield* service.editDraft({
+                ...target,
+                request: {
+                  turnItemId,
+                  expectedRevision: updated.revision,
+                  removeAttachmentIds: [a!.id],
+                  addAttachments: [{ id: a!.id, path: "report.txt", filename: "first.txt" }],
+                },
+              });
+              const restored = yield* service.updateDraft({
+                threadId,
+                turnItemId,
+                baseRevision: replacement.revision,
+                draft: updated.draft,
+              });
+              assert.deepEqual(restored.draft.attachments, updated.draft.attachments);
+              const recovered = yield* service.readDraftAttachment({
+                threadId,
+                request: { turnItemId, attachmentId: a!.id },
+              });
+              assert.equal(recovered.result.text, "same-source-bytes");
+              assert.equal(normalizedName, "second copy.txt");
             }),
           { workspaceRoot, baseDir, attachmentsDir },
         );
@@ -1781,7 +1825,10 @@ it.effect(
                   message: "cancelled",
                 } as never);
               }
-              if (command.emailStatus === "sent" && failSentRecord) {
+              if (
+                (command.emailStatus === "sent" && failSentRecord) ||
+                command.draft.body === "Unsaved"
+              ) {
                 return Effect.fail(new Error("transient db lock") as never);
               }
               cardState = {
@@ -1811,6 +1858,17 @@ it.effect(
         });
         assert.equal(created.status, "pending");
         const createdTurnItemId = created.turnItemId!;
+
+        const saveFailure = yield* service
+          .updateDraft({
+            threadId,
+            turnItemId: createdTurnItemId,
+            baseRevision: 1,
+            draft: { ...cardState!.draft, body: "Unsaved" },
+          })
+          .pipe(Effect.flip);
+        assert.equal(saveFailure.reason, "draft_save_failed");
+        assert.equal(sendCount, 0);
 
         // Guarded update/discard fails with already_answered if thread settle cancels between load and dispatch.
         cancelOnNextDispatch = true;
@@ -2201,7 +2259,7 @@ it.live(
 
         // Extensionless inbox PNG stages with a verified "-png" ID suffix so AssetAccess serves inline.
         yield* withService(
-          ({ service }) =>
+          ({ service, dispatched }) =>
             Effect.gen(function* () {
               const inboxInlineDraft = yield* service.draft({
                 threadId,
@@ -2266,34 +2324,46 @@ it.live(
                 `Top\n\n![chart](t3-email-image://${stagedItem.attachments[0]!.id})\n\nBottom`,
               );
 
-              // Deleting the inline token from body without removing the attachment omits it on Send.
+              const latest = dispatched.at(-1);
+              if (latest?.type !== "email_request.record")
+                assert.fail("expected replacement record");
+              const ambiguous = yield* service
+                .updateDraft({
+                  threadId,
+                  turnItemId: inboxInlineDraft.turnItemId,
+                  baseRevision: replaced.revision,
+                  draft: {
+                    account: "school",
+                    to: ["alice@example.com"],
+                    cc: [],
+                    bcc: [],
+                    subject: "Extensionless inbox image",
+                    body: "Top\n\nBottom",
+                    attachments: [
+                      {
+                        id: stagedItem.attachments[0]!.id,
+                        filename: stagedItem.attachments[0]!.filename,
+                        mimeType: "image/png",
+                        sizeBytes: pngBytes.byteLength,
+                        disposition: "inline",
+                        source: {
+                          kind: "inbox_part",
+                          account: "school",
+                          messageId: "msg-img",
+                          part: 2,
+                        },
+                      },
+                    ],
+                  },
+                })
+                .pipe(Effect.flip);
+              assert.equal(ambiguous.reason, "invalid_attachment");
+              // Use the exact staged version from the card, not just the logical ID from MCP.
               const removedToken = yield* service.updateDraft({
                 threadId,
                 turnItemId: inboxInlineDraft.turnItemId,
                 baseRevision: replaced.revision,
-                draft: {
-                  account: "school",
-                  to: ["alice@example.com"],
-                  cc: [],
-                  bcc: [],
-                  subject: "Extensionless inbox image",
-                  body: "Top\n\nBottom",
-                  attachments: [
-                    {
-                      id: stagedItem.attachments[0]!.id,
-                      filename: stagedItem.attachments[0]!.filename,
-                      mimeType: "image/png",
-                      sizeBytes: pngBytes.byteLength,
-                      disposition: "inline",
-                      source: {
-                        kind: "inbox_part",
-                        account: "school",
-                        messageId: "msg-img",
-                        part: 2,
-                      },
-                    },
-                  ],
-                },
+                draft: { ...latest.draft, body: "Top\n\nBottom" },
               });
               yield* service.answer({
                 threadId,
@@ -2367,11 +2437,25 @@ it.live(
                   turnItemId: secDraft.turnItemId,
                   attachmentId: "utf8-1",
                   offset: chunk1.result.nextOffset!,
+                  contentVersion: chunk1.result.contentVersion,
                 },
               });
               assert.equal(typeof chunk2.result.text, "string");
               assert.isNull(chunk2.result.nextOffset);
               assert.equal(`${chunk1.result.text}${chunk2.result.text}`, multiByteFull);
+              assert.isString(chunk1.result.contentVersion);
+              const stale = yield* service
+                .readDraftAttachment({
+                  threadId,
+                  request: {
+                    turnItemId: secDraft.turnItemId,
+                    attachmentId: "utf8-1",
+                    offset: chunk1.result.nextOffset!,
+                    contentVersion: "old-version",
+                  },
+                })
+                .pipe(Effect.flip);
+              assert.equal(stale.code, "invalid_request");
 
               // Client supplies a forged inbox_part.stagedAttachmentId pointing at another thread's blob.
               const forgedUpdated = yield* service.updateDraft({

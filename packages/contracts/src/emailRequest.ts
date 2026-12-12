@@ -102,6 +102,8 @@ const EMAIL_REQUEST_FAILURE_MESSAGES = {
   credentials_failed: "Could not get this account's credentials.",
   send_failed: "Could not send the email.",
   record_failed: "Sent the email, but could not update the card.",
+  draft_save_failed: "Could not save the email draft.",
+  discard_failed: "Could not discard the email draft.",
   draft_conflict: "The email draft changed on the server.",
   invalid_attachment: "One or more attachments are missing or invalid.",
 } as const;
