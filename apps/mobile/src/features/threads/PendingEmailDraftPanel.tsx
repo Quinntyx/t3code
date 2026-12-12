@@ -4,6 +4,8 @@ import { pipe } from "effect/Function";
 import {
   createEmailReplySearchController,
   deriveEmailAttachmentChipState,
+  EMAIL_DELIVERY_UNCONFIRMED,
+  formatRecoverableDraftText,
   EMAIL_REQUEST_NO_PERMISSION_NOTE,
   EMAIL_REQUEST_PRIVACY_NOTE,
   emailDraftController,
@@ -104,10 +106,6 @@ function MobileEmailImageThumb(props: {
 const MAIL_SYMBOL: AppSymbolName = { ios: "envelope", android: "mail" };
 const NOOP_SUBSCRIBE = () => () => {};
 const EMPTY_CLOSED_DIRTY: ReadonlyArray<ClosedDirtyEmailDraft> = [];
-
-function formatRecoverableDraftText(draft: ClosedDirtyEmailDraft): string {
-  return draft.subject.trim() ? `${draft.subject.trim()}\n\n${draft.body}` : draft.body;
-}
 
 function headerValue(headers: Readonly<Record<string, string>>, name: string): string {
   const direct = headers[name];
@@ -619,7 +617,7 @@ function PendingEmailDraftEditor(props: {
   const canAnswer = useAtomValue(
     serverEnvironment.answerEmailRequest.permissionAtom(props.environmentId),
   );
-  const locked = submitting || !canAnswer;
+  const locked = submitting || !canAnswer || Boolean(item.deliveryAttemptId);
   const hasConflict = agentConflictRevision !== null;
   const referencedInlineIds = new Set(extractEmailImageAttachmentIds(fields.body));
   const canSend =
@@ -777,7 +775,7 @@ function PendingEmailDraftEditor(props: {
     });
   };
 
-  const send = async (type: "send" | "discard") => {
+  const send = async (type: "send" | "discard" | "close_unconfirmed") => {
     const preSnap = emailDraftController.getSnapshot(props.environmentId, item);
     if (
       preSnap.answering ||
@@ -785,7 +783,7 @@ function PendingEmailDraftEditor(props: {
     ) {
       return;
     }
-    if (preSnap.agentConflictRevision !== null) {
+    if (type !== "close_unconfirmed" && preSnap.agentConflictRevision !== null) {
       setError(
         preSnap.agentConflictByAgent
           ? gt("The agent updated this draft. Review their changes first.")
@@ -1166,24 +1164,40 @@ function PendingEmailDraftEditor(props: {
         </Text>
       ) : null}
 
-      <Button
-        label={submitting ? gt("Sending…") : gt("Send")}
-        tone="primary"
-        fullWidth
-        disabled={locked || !canSend}
-        onPress={() => void send("send")}
-      />
-      <View className="flex-row items-center justify-between gap-2">
-        <Text className="flex-1 font-sans text-xs text-foreground-muted">
-          {canAnswer ? m(EMAIL_REQUEST_PRIVACY_NOTE) : m(EMAIL_REQUEST_NO_PERMISSION_NOTE)}
-        </Text>
-        <Button
-          label={gt("Discard")}
-          tone="text"
-          disabled={locked || hasConflict}
-          onPress={() => void send("discard")}
-        />
-      </View>
+      {item.deliveryAttemptId ? (
+        <>
+          <Text className="font-sans text-sm text-foreground" accessibilityLiveRegion="polite">
+            {submitting ? gt("Sending…") : m(EMAIL_DELIVERY_UNCONFIRMED)}
+          </Text>
+          <Button
+            label={gt("Close")}
+            tone="text"
+            disabled={submitting || !canAnswer}
+            onPress={() => void send("close_unconfirmed")}
+          />
+        </>
+      ) : (
+        <>
+          <Button
+            label={submitting ? gt("Sending…") : gt("Send")}
+            tone="primary"
+            fullWidth
+            disabled={locked || !canSend}
+            onPress={() => void send("send")}
+          />
+          <View className="flex-row items-center justify-between gap-2">
+            <Text className="flex-1 font-sans text-xs text-foreground-muted">
+              {canAnswer ? m(EMAIL_REQUEST_PRIVACY_NOTE) : m(EMAIL_REQUEST_NO_PERMISSION_NOTE)}
+            </Text>
+            <Button
+              label={gt("Discard")}
+              tone="text"
+              disabled={locked || hasConflict}
+              onPress={() => void send("discard")}
+            />
+          </View>
+        </>
+      )}
     </>
   );
 

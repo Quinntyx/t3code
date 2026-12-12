@@ -31,7 +31,8 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   createSharedByteBudget,
-  detectRasterImageMime,
+  visionImageMime,
+  MAX_REMOTE_IMAGE_URL_LENGTH,
   extractHtmlImageUrls,
   fetchSafeRemoteImage,
   MAX_MCP_EMAIL_IMAGE_BYTES,
@@ -521,7 +522,7 @@ const make = Effect.gen(function* () {
 
       for (const candidate of requestedList) {
         const parsed = URL.parse(candidate);
-        if (parsed === null) {
+        if (parsed === null || parsed.href.length > MAX_REMOTE_IMAGE_URL_LENGTH) {
           if (!outcomesByUrl.has(candidate)) {
             outcomesByUrl.set(candidate, {
               url: candidate,
@@ -867,7 +868,7 @@ const make = Effect.gen(function* () {
         ),
       );
       if (full.ok) {
-        const detected = detectRasterImageMime(full.value.bytes);
+        const detected = visionImageMime(full.value.bytes);
         if (detected !== null) {
           return {
             result: {

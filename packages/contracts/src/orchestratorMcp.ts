@@ -1086,6 +1086,7 @@ export const OrchestratorMcpReadEmailDraftInput = Schema.Struct({
 export type OrchestratorMcpReadEmailDraftInput = typeof OrchestratorMcpReadEmailDraftInput.Type;
 
 export const OrchestratorMcpReadEmailDraftResult = Schema.Struct({
+  deliveryUnconfirmed: Schema.optional(Schema.Boolean),
   turnItemId: TurnItemId,
   status: Schema.Literals(["pending", "sent", "discarded", "cancelled"]),
   revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),

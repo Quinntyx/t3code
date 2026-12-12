@@ -24,6 +24,9 @@ import type { ThreadStructure, ThreadStructureVisibleTurnItem } from "./state/mo
 
 export type EmailRequestItem = Extract<OrchestrationV2TurnItem, { readonly type: "email_request" }>;
 
+export const EMAIL_DELIVERY_UNCONFIRMED = msg(
+  "Delivery is unconfirmed. Check your sent mail before composing another message.",
+);
 export const EMAIL_REQUEST_NO_PERMISSION_NOTE = msg(
   "Only a session that can run agents here can send this.",
 );
@@ -455,7 +458,7 @@ const recipientSummary = (draft: OrchestrationV2EmailDraft, resolve: MFunctionTy
  * thread (a fork) can only be sent where it was drafted.
  */
 export function emailRequestDisplay(
-  item: Pick<EmailRequestItem, "emailStatus" | "draft">,
+  item: Pick<EmailRequestItem, "emailStatus" | "draft" | "deliveryAttemptId">,
   visibility: "local" | "inherited" | "synthetic",
   resolve: MFunctionType = mFallback,
 ): EmailRequestDisplay {
@@ -489,7 +492,9 @@ export function emailRequestDisplay(
       return {
         kind: "answered",
         outcome: "ended",
-        label: resolve(msg("“{subject}” · Draft ended", { subject })),
+        label: item.deliveryAttemptId
+          ? resolve(EMAIL_DELIVERY_UNCONFIRMED)
+          : resolve(msg("“{subject}” · Draft ended", { subject })),
       };
   }
 }

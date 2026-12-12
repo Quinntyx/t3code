@@ -46,6 +46,7 @@ export {
   applyResolvedEmailReply,
   deriveEmailAttachmentChipState,
   derivePendingEmailRequests,
+  EMAIL_DELIVERY_UNCONFIRMED,
   EMAIL_REQUEST_NO_PERMISSION_NOTE,
   EMAIL_REQUEST_PRIVACY_NOTE,
   emailComposerFields,
@@ -85,8 +86,8 @@ interface DraftSession extends DraftSessionCore {
   serverDraft: OrchestrationV2EmailDraft;
   syncEpoch: number;
   localEditVersion: number;
-  replyOpSeq: number;
-  activeReplyOpId: number | null;
+  answerInFlight: boolean;
+  activeReplyOpId: symbol | null;
   replyBaseline: Pick<EmailComposerFields, "account" | "to" | "cc" | "bcc" | "subject"> | null;
   transport: EmailDraftSyncTransport | null;
   syncTimer: ReturnType<typeof setTimeout> | null;
@@ -100,15 +101,28 @@ function applyCoreToSession(session: DraftSession, core: DraftSessionCore): void
   session.serverDraft = core.serverDraft;
   session.syncEpoch = core.syncEpoch;
   session.localEditVersion = core.localEditVersion;
-  session.replyOpSeq = core.replyOpSeq;
   session.activeReplyOpId = core.activeReplyOpId;
   session.replyBaseline = core.replyBaseline;
 }
 
-export interface ClosedDirtyEmailDraft {
+export interface ClosedDirtyEmailDraft extends Pick<
+  EmailComposerFields,
+  "account" | "to" | "cc" | "bcc" | "subject" | "body"
+> {
   readonly turnItemId: string;
-  readonly subject: string;
-  readonly body: string;
+}
+
+export function formatRecoverableDraftText(draft: ClosedDirtyEmailDraft): string {
+  const headers = [
+    ["From", draft.account],
+    ["To", draft.to],
+    ["Cc", draft.cc],
+    ["Bcc", draft.bcc],
+    ["Subject", draft.subject],
+  ]
+    .filter(([, value]) => value?.trim())
+    .map(([label, value]) => `${label}: ${value}`);
+  return headers.length ? `${headers.join("\n")}\n\n${draft.body}` : draft.body;
 }
 
 const EMPTY_CLOSED_DIRTY_DRAFTS: ReadonlyArray<ClosedDirtyEmailDraft> = [];
@@ -153,13 +167,14 @@ function recordClosedDirtyDraft(session: DraftSession): void {
   const existing = closedDirtyDrafts.get(prefix) ?? EMPTY_CLOSED_DIRTY_DRAFTS;
   const nextEntry: ClosedDirtyEmailDraft = {
     turnItemId: session.turnItemId,
+    account: session.snapshot.fields.account,
+    to: session.snapshot.fields.to,
+    cc: session.snapshot.fields.cc,
+    bcc: session.snapshot.fields.bcc,
     subject: session.snapshot.fields.subject,
     body: session.snapshot.fields.body,
   };
-  const next = [
-    ...existing.filter((entry) => entry.turnItemId !== session.turnItemId),
-    nextEntry,
-  ].slice(-5);
+  const next = [...existing.filter((entry) => entry.turnItemId !== session.turnItemId), nextEntry];
   closedDirtyDrafts.set(prefix, next);
   notifyClosedDirtyPrefix(prefix);
 }
@@ -209,6 +224,7 @@ function createSession(
     environmentId,
     threadId: item.threadId,
     turnItemId: item.id,
+    answerInFlight: false,
     transport: transport ?? null,
     syncTimer: null,
     syncLoop: null,
@@ -521,7 +537,7 @@ export const emailDraftController = {
     const prefix = threadPrefix(environmentId, threadId);
     for (const [key, session] of sessions) {
       if (key.startsWith(prefix) && !activeTurnItemIds.has(session.turnItemId)) {
-        if (!session.snapshot.answering) {
+        if (!session.answerInFlight) {
           recordClosedDirtyDraft(session);
         }
         clearSession(session);
@@ -683,7 +699,7 @@ export const emailDraftController = {
       if (released) return;
       released = true;
       const current = sessions.get(key);
-      if (current === undefined) return;
+      if (current !== session) return;
       current.snapshot = {
         ...current.snapshot,
         pendingUploadFileCount: Math.max(0, current.snapshot.pendingUploadFileCount - 1),
@@ -696,10 +712,10 @@ export const emailDraftController = {
   beginReplyResolution(
     environmentId: EnvironmentId,
     item: Pick<EmailRequestItem, "id" | "threadId" | "draft" | "draftRevision">,
-  ): number {
+  ): symbol {
     const key = sessionKey(environmentId, item.threadId, item.id);
     const session = sessions.get(key) ?? createSession(environmentId, item);
-    const opId = ++session.replyOpSeq;
+    const opId = Symbol();
     session.activeReplyOpId = opId;
     const { account, to, cc, bcc, subject } = session.snapshot.fields;
     session.replyBaseline = { account, to, cc, bcc, subject };
@@ -720,7 +736,7 @@ export const emailDraftController = {
   applyReplyResolution(
     environmentId: EnvironmentId,
     item: Pick<EmailRequestItem, "id" | "threadId" | "draft" | "draftRevision" | "accounts">,
-    opId: number,
+    opId: symbol,
     resolved: EmailResolveReplyResult,
     replyAll: boolean,
   ): boolean {
@@ -766,7 +782,6 @@ export const emailDraftController = {
   ): EmailDraftSnapshot {
     const key = sessionKey(environmentId, item.threadId, item.id);
     const session = sessions.get(key) ?? createSession(environmentId, item);
-    session.replyOpSeq += 1;
     session.activeReplyOpId = null;
     session.replyBaseline = null;
     if (session.snapshot.pendingReplyResolutions !== 0) {
@@ -792,7 +807,7 @@ export const emailDraftController = {
     environmentId: EnvironmentId,
     threadId: ThreadId,
     turnItemId: string,
-    opId?: number,
+    opId?: symbol,
   ): void {
     const key = sessionKey(environmentId, threadId, turnItemId);
     const session = sessions.get(key);
@@ -830,8 +845,11 @@ export const emailDraftController = {
   /** Shared Send/Discard orchestration: locks the draft across remounts, flushes edits, dispatches answer, and ingests conflicts. */
   async answerDraft(
     environmentId: EnvironmentId,
-    item: Pick<EmailRequestItem, "id" | "threadId" | "draft" | "draftRevision">,
-    type: "send" | "discard",
+    item: Pick<
+      EmailRequestItem,
+      "id" | "threadId" | "draft" | "draftRevision" | "deliveryAttemptId"
+    >,
+    type: "send" | "discard" | "close_unconfirmed",
     executeAnswer: (
       input: EmailRequestAnswerInput,
     ) => Promise<
@@ -843,7 +861,10 @@ export const emailDraftController = {
   ): Promise<{ readonly ok: boolean; readonly error: string | null }> {
     const key = sessionKey(environmentId, item.threadId, item.id);
     const session = sessions.get(key) ?? createSession(environmentId, item);
-    if (session.snapshot.answering) {
+    if (
+      session.snapshot.answering ||
+      (type === "close_unconfirmed") !== Boolean(item.deliveryAttemptId)
+    ) {
       return { ok: false, error: null };
     }
     // Our own save can canonicalize fields. Adopting another revision or editing locally needs new approval.
@@ -854,11 +875,12 @@ export const emailDraftController = {
     };
     notifyKey(key);
     try {
-      await this.flushDraft(environmentId, item.threadId, item.id);
+      if (type !== "close_unconfirmed")
+        await this.flushDraft(environmentId, item.threadId, item.id);
       // If flushing discovered the draft was already closed elsewhere and evicted the session,
       // stop without issuing a redundant answer RPC.
       if (sessions.get(key) !== session) {
-        return { ok: true, error: null };
+        return { ok: false, error: null };
       }
       const latestSnap = this.getSnapshot(environmentId, item);
       if (
@@ -868,7 +890,7 @@ export const emailDraftController = {
         return { ok: false, error: null };
       }
       if (
-        latestSnap.agentConflictRevision !== null ||
+        (type !== "close_unconfirmed" && latestSnap.agentConflictRevision !== null) ||
         session.syncEpoch !== syncEpoch ||
         session.localEditVersion !== localEditVersion
       ) {
@@ -879,26 +901,41 @@ export const emailDraftController = {
             : resolve(msg("This draft was updated elsewhere. Review the changes first.")),
         };
       }
-      const input = emailRequestAnswerInput(item, {
-        type,
-        fields: latestSnap.fields,
-        baseRevision: latestSnap.baseRevision,
-      });
+      const input: EmailRequestAnswerInput | null =
+        type === "close_unconfirmed"
+          ? {
+              threadId: item.threadId,
+              turnItemId: item.id,
+              baseRevision: item.draftRevision ?? 1,
+              answer: { type, deliveryAttemptId: item.deliveryAttemptId! },
+            }
+          : emailRequestAnswerInput(item, {
+              type,
+              fields: latestSnap.fields,
+              baseRevision: latestSnap.baseRevision,
+            });
       if (input === null) {
         return { ok: false, error: null };
       }
+      // A projection may evict this session before the answer RPC confirms whose edit won.
+      session.answerInFlight = true;
       const result = await executeAnswer(input);
       if (result.ok) {
-        this.clear(environmentId, item.threadId, item.id);
+        if (type === "close_unconfirmed" || session.localEditVersion !== localEditVersion)
+          recordClosedDirtyDraft(session);
+        session.answerInFlight = false;
+        if (sessions.get(key) === session) clearSession(session);
         return { ok: true, error: null };
       }
-      if (result.interrupted) {
+      if (result.interrupted || sessions.get(key) !== session) {
         return { ok: false, error: null };
       }
       const failureMessage = this.ingestAnswerFailure(environmentId, item, result.failure, resolve);
       return { ok: false, error: failureMessage };
     } finally {
       const current = sessions.get(key);
+      if (session.answerInFlight && current !== session) recordClosedDirtyDraft(session);
+      session.answerInFlight = false;
       if (current === session && current.snapshot.answering) {
         current.snapshot = {
           ...current.snapshot,
@@ -1069,6 +1106,8 @@ export const emailDraftController = {
       candidate,
       releaseSlot: emailDraftController.reserveUploadSlot(environmentId, item, candidate.sizeBytes),
     }));
+    const key = sessionKey(environmentId, item.threadId, item.id);
+    const owner = sessions.get(key);
     emailDraftController.beginUpload(environmentId, item);
     try {
       let nextCursor = options.initialCursor;
@@ -1085,6 +1124,10 @@ export const emailDraftController = {
         } finally {
           releaseSlot();
           options.onItemFinished?.(candidate);
+        }
+        if (sessions.get(key) !== owner) {
+          uploaded?.onClosed?.();
+          break;
         }
         if (uploaded === null) continue;
         const appended = emailDraftController.appendAttachments(
@@ -1119,7 +1162,8 @@ export const emailDraftController = {
       for (const { releaseSlot } of batchEntries) {
         releaseSlot();
       }
-      emailDraftController.endUpload(environmentId, item.threadId, item.id);
+      if (sessions.get(key) === owner)
+        emailDraftController.endUpload(environmentId, item.threadId, item.id);
     }
   },
 

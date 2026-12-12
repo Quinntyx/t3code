@@ -16,6 +16,10 @@ export const EmailRequestAnswerInput = Schema.Struct({
   answer: Schema.Union([
     Schema.Struct({ type: Schema.Literal("send"), draft: OrchestrationV2EmailDraft }),
     Schema.Struct({
+      type: Schema.Literal("close_unconfirmed"),
+      deliveryAttemptId: TrimmedNonEmptyString,
+    }),
+    Schema.Struct({
       type: Schema.Literal("discard"),
       draft: Schema.optional(OrchestrationV2EmailDraft),
     }),
@@ -101,6 +105,8 @@ const EMAIL_REQUEST_FAILURE_MESSAGES = {
   unsupported_account: "T3 Code can't send from this account's outgoing setting.",
   credentials_failed: "Could not get this account's credentials.",
   send_failed: "Could not send the email.",
+  delivery_unknown:
+    "Delivery is unconfirmed. Check your sent mail before composing another message.",
   record_failed: "Sent the email, but could not update the card.",
   draft_save_failed: "Could not save the email draft.",
   discard_failed: "Could not discard the email draft.",

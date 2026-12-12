@@ -56,6 +56,7 @@
   "eb0f60ef4f92ab7d": "{fjUrl}에서 {fj} 0.6 이상을 설치하고 {fjLogin}을(를) 실행하거나, {teaUrl}에서 {tea} 0.16 이상을 설치하고 Forgejo 또는 Gitea 서버마다 {teaLogin}을(를) 실행하세요.",
   "d026a85e2e50e675": "{install}로 GitCafe CLI를 설치한 후 {login}을(를) 실행하거나, 설정에 토큰을 저장하거나, 서버에서 {variable}을(를) 설정하세요.",
   "22d3c0c48a34b5b3": "{install}로 TanStack Source CLI를 설치한 후 {login}을(를) 실행하거나, 설정에 토큰을 저장하거나, 서버에서 {variable}을(를) 설정하세요.",
+  "6dff8f0b15bf7637": "전송 여부를 확인할 수 없습니다. 새 메일을 작성하기 전에 보낸편지함을 확인하세요.",
   "ef56fb8bdf28a3e8": "여기서 에이전트를 실행할 수 있는 세션만 보낼 수 있습니다.",
   "8ffc3e9ff4e5a8d3": "보내기를 누를 때만 내 메일 계정에서 발송됩니다.",
   "05b1c5a58c9d43d0": "빈 파일은 첨부할 수 없습니다.",

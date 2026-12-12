@@ -45,7 +45,7 @@ function escapeHtmlAttr(text: string): string {
 
 function safeHref(raw: string): string | null {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.includes("t3-email-image://")) return null;
   try {
     const parsed = new URL(trimmed);
     return SAFE_URL_PROTOCOLS.has(parsed.protocol) ? trimmed : null;
@@ -265,7 +265,11 @@ function renderInlineHtml(
       }
       const img = findMarkdownLinkEnd(text, i + 1);
       if (img !== null) {
-        placeholders.push(escapeHtmlText(text.slice(i, img.end)));
+        placeholders.push(
+          escapeHtmlText(
+            img.dest.includes("t3-email-image://") ? img.label : text.slice(i, img.end),
+          ),
+        );
         shielded += sentinel;
         i = img.end;
         continue;

@@ -1,7 +1,15 @@
 import nodemailer from "nodemailer";
 import { describe, expect, it } from "vite-plus/test";
 
-import { buildMailOptions } from "./Mailer.ts";
+import { buildMailOptions, isDefiniteRejection } from "./Mailer.ts";
+
+it("distinguishes SMTP refusals from socket failures that can follow acceptance", () => {
+  expect(isDefiniteRejection({ command: "DATA", responseCode: 550 })).toBe(true);
+  expect(isDefiniteRejection({ command: "CONN", code: "EDNS" })).toBe(true);
+  for (const code of ["ETIMEDOUT", "ESOCKET", "ECONNECTION"]) {
+    expect(isDefiniteRejection({ command: "CONN", code })).toBe(false);
+  }
+});
 
 describe("Mailer MIME compilation", () => {
   it("builds a multipart/alternative HTML + plain-text email with threading headers and attachments", async () => {
@@ -59,7 +67,7 @@ describe("Mailer MIME compilation", () => {
         cc: [],
         bcc: [],
         subject: "Chart",
-        body: "See below:\n\n![Launch Chart](t3-email-image://img-1)\n\nThanks.",
+        body: "See below:\n\n![Launch Chart](t3-email-image://img-1)\n\n[Thanks](https://example.org/![hidden](t3-email-image://img-deleted))\n\n| A | B |\n| --- | --- |\n| x | y | ![hidden](t3-email-image://img-deleted) |",
       },
       [
         {

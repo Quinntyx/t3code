@@ -56,6 +56,7 @@
   "eb0f60ef4f92ab7d": "Install {fj} 0.6 or later from {fjUrl} and run {fjLogin}, or install {tea} 0.16 or later from {teaUrl} and run {teaLogin} for each Forgejo or Gitea server.",
   "d026a85e2e50e675": "Install the GitCafe CLI with {install}, then run {login}, save a token in Settings, or set {variable} on the server.",
   "22d3c0c48a34b5b3": "Install the TanStack Source CLI with {install}, then run {login}, save a token in Settings, or set {variable} on the server.",
+  "6dff8f0b15bf7637": "Delivery is unconfirmed. Check your sent mail before composing another message.",
   "ef56fb8bdf28a3e8": "Only a session that can run agents here can send this.",
   "8ffc3e9ff4e5a8d3": "Sends from your own mail account, only when you press Send.",
   "05b1c5a58c9d43d0": "Cannot attach an empty file.",

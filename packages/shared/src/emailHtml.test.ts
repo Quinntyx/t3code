@@ -234,6 +234,17 @@ describe("renderEmailMarkdownToHtml", () => {
     // Removing a non-matching ID leaves Markdown (including blank lines in fences) byte-for-byte unchanged.
     const fencedDoc = "Intro\n\n```ts\nconst a = 1;\n\n\nconst b = 2;\n```\n\nOutro";
     expect(removeEmailImageReferences(fencedDoc, "nonexistent")).toBe(fencedDoc);
+    const token = formatEmailImageMarkdown("old", "old.png");
+    const nested = insertEmailImageInMarkdown(token, "new", "new.png", 6);
+    expect(nested.body).toBe(`${token}\n\n${formatEmailImageMarkdown("new", "new.png")}`);
+    expect(removeEmailImageReferences(`A\r\n\t  B  C ${token} D  \nE`, "old")).toBe(
+      "A\r\n\t  B  C D  \nE",
+    );
+    for (const prefix of ["", "!"]) {
+      const link = `${prefix}[label](https://example.org/${token})`;
+      expect(renderEmailMarkdownToHtml(link)).not.toContain("t3-email-image://");
+      expect(renderEmailPlainText(link)).not.toContain("t3-email-image://");
+    }
 
     // Inserting inside a closed or unclosed fenced code block snaps outside the fence.
     const closedInsert = insertEmailImageInMarkdown(

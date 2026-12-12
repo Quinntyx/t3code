@@ -36,9 +36,7 @@ export interface DraftSessionCore {
   readonly syncEpoch: number;
   /** Monotonic counter bumped on every local user edit so canonical server responses never trigger retry loops. */
   readonly localEditVersion: number;
-  /** Monotonic sequence, active token, and field baseline for per-draft reply lookups. */
-  readonly replyOpSeq: number;
-  readonly activeReplyOpId: number | null;
+  readonly activeReplyOpId: symbol | null;
   readonly replyBaseline: Pick<
     EmailComposerFields,
     "account" | "to" | "cc" | "bcc" | "subject"
@@ -80,7 +78,6 @@ export function createInitialDraftSessionCore(
     serverDraft: item.draft,
     syncEpoch: 0,
     localEditVersion: 0,
-    replyOpSeq: 0,
     activeReplyOpId: null,
     replyBaseline: null,
   };
@@ -107,19 +104,8 @@ export function adoptServerSnapshotCore(
   const shouldInvalidateReply =
     options?.invalidateReplyLookup === true ||
     replyHeadersChanged(previousServerDraft, serverDraft);
-  const replyOpSeq = shouldInvalidateReply ? core.replyOpSeq + 1 : core.replyOpSeq;
   const activeReplyOpId = shouldInvalidateReply ? null : core.activeReplyOpId;
-  const replyBaseline = shouldInvalidateReply
-    ? null
-    : core.activeReplyOpId !== null
-      ? {
-          account: nextFields.account,
-          to: nextFields.to,
-          cc: nextFields.cc,
-          bcc: nextFields.bcc,
-          subject: nextFields.subject,
-        }
-      : core.replyBaseline;
+  const replyBaseline = shouldInvalidateReply ? null : core.replyBaseline;
   const bodyChanged =
     options?.forceExternalBody === true || nextFields.body !== core.snapshot.fields.body;
   return {
@@ -127,7 +113,6 @@ export function adoptServerSnapshotCore(
     serverRevision,
     serverDraft,
     syncEpoch: core.syncEpoch + 1,
-    replyOpSeq,
     activeReplyOpId,
     replyBaseline,
     snapshot: {

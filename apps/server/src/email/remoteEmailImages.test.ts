@@ -118,6 +118,9 @@ it("enforces strict IPv4/IPv6 SSRF allowlist, single-pass entity decoding, and s
 
   expect(extracted.allByUrl.has("https://cdn.example.com/21.png")).toBe(true);
   expect(detectRasterImageMime(VALID_PNG)).toBe("image/png");
+  expect(extractHtmlImageUrls(`<img src="https://example.org/${"é".repeat(400)}">`).listed).toEqual(
+    [],
+  );
 });
 
 it.effect("rejects non-standard ports by default", () =>
@@ -136,6 +139,17 @@ it.live(
 
       yield* withLocalServer(
         (req, res) => {
+          if (req.url === "/oversized-url") {
+            res.writeHead(302, { Location: `/${"x".repeat(2048)}` });
+            res.end();
+            return;
+          }
+          if (req.url === "/truncated" || req.url === "/excessive") {
+            const bytes = VALID_PNG.slice();
+            if (req.url === "/excessive") bytes[16] = 1;
+            res.end(req.url === "/truncated" ? bytes.subarray(0, 32) : bytes);
+            return;
+          }
           if (req.url === "/redirect") {
             res.writeHead(302, { Location: "/ok.png" });
             res.end("redirect body that should not be drained");
@@ -189,6 +203,15 @@ it.live(
             });
             expect(ok.mimeType).toBe("image/png");
             expect(ok.sizeBytes).toBe(VALID_PNG.byteLength);
+            for (const path of ["/truncated", "/excessive", "/oversized-url"]) {
+              const budget = createSharedByteBudget(1024);
+              const failure = yield* fetchSafeRemoteImage(`${baseUrl}${path}`, {
+                allowUnsafeForTest: true,
+                budget,
+              }).pipe(Effect.flip);
+              expect(failure).toContain(path === "/oversized-url" ? "URL" : "raster");
+              expect(budget.reserve(1024)).toBe(true);
+            }
 
             // Premature socket drop fails immediately (well before 10s timeout) and releases budget.
             const dropBudget = createSharedByteBudget(1024);

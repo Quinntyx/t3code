@@ -478,6 +478,20 @@ describe("emailRequest client-runtime helpers", () => {
     emailDraftController.pruneThread(envId, threadId, new Set());
     expect(emailDraftController.getSnapshot(envId, itemB).dirty).toBe(false);
 
+    const releaseOld = emailDraftController.reserveUploadSlot(envId, itemB, 128);
+    const oldLookup = emailDraftController.beginReplyResolution(envId, itemB);
+    emailDraftController.pruneThread(envId, threadId, new Set());
+    const releaseNew = emailDraftController.reserveUploadSlot(envId, itemB, 128);
+    emailDraftController.beginReplyResolution(envId, itemB);
+    releaseOld();
+    emailDraftController.endReplyResolution(envId, threadId, itemB.id, oldLookup);
+    expect(emailDraftController.getSnapshot(envId, itemB)).toMatchObject({
+      pendingUploadBytes: 128,
+      pendingReplyResolutions: 1,
+    });
+    releaseNew();
+    emailDraftController.clear(envId, threadId, itemB.id);
+
     // Shared attachment batch validator rejects empty files cleanly.
     const batch = validateEmailAttachmentBatch(
       [],
@@ -834,7 +848,7 @@ describe("emailRequest client-runtime helpers", () => {
     const itemRev4BodyOnly = makeItem("ancestor-ack", 1, {
       draftRevision: 4,
       lastEditedBy: "agent",
-      draft: { ...item.draft, body: "Agent refined body" },
+      draft: { ...item.draft, body: "Agent refined body", subject: "Saved while looking up" },
     });
     emailDraftController.reconcile(envId, itemRev4BodyOnly);
     expect(emailDraftController.getSnapshot(envId, itemRev4BodyOnly).pendingReplyResolutions).toBe(
@@ -861,6 +875,7 @@ describe("emailRequest client-runtime helpers", () => {
     ).toBe(true);
     const afterReplyOnBodyEdit = emailDraftController.getSnapshot(envId, itemRev4BodyOnly);
     expect(afterReplyOnBodyEdit.fields.body).toBe("Agent refined body");
+    expect(afterReplyOnBodyEdit.fields.subject).toBe("Saved while looking up");
     expect(afterReplyOnBodyEdit.fields.cc).toBe("bob@example.com");
 
     // Switching reply target to a message with NO usable sender clears previous `To` instead of retaining it.
@@ -1068,13 +1083,40 @@ describe("emailRequest client-runtime helpers", () => {
         return { ok: true as const };
       },
     );
-    expect(closedAnswerRes).toEqual({ ok: true, error: null });
+    expect(closedAnswerRes).toEqual({ ok: false, error: null });
     expect(answerCalled).toBe(false);
     const recoveredAfterRpc = emailDraftController.getClosedDirtyDrafts(envId, threadId);
     expect(recoveredAfterRpc.length).toBe(1);
     expect(recoveredAfterRpc[0]?.body).toBe("Typed before remote discard");
     emailDraftController.dismissClosedDirtyDraft(envId, threadId, recoveredAfterRpc[0]!.turnItemId);
     unregClosedRpc();
+
+    const flushing = makeItem("pruned-during-flush", 1);
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    emailDraftController.reconcile(envId, flushing, {
+      updateDraft: async () => {
+        started.resolve();
+        await release.promise;
+        return { ok: false, conflict: false, closed: true };
+      },
+    });
+    emailDraftController.edit(envId, flushing, {
+      ...emailComposerFields(flushing.draft),
+      body: "Keep this",
+      to: "new@example.org",
+    });
+    const attempt = emailDraftController.answerDraft(envId, flushing, "send", async () => {
+      throw new Error("must not submit");
+    });
+    await started.promise;
+    emailDraftController.pruneThread(envId, threadId, new Set());
+    release.resolve();
+    expect((await attempt).ok).toBe(false);
+    expect(emailDraftController.getClosedDirtyDrafts(envId, threadId)).toMatchObject([
+      { body: "Keep this", to: "new@example.org" },
+    ]);
+    emailDraftController.dismissClosedDirtyDraft(envId, threadId, flushing.id);
 
     // 8. Send/Discard `already_answered` preserves unsaved dirty edits, while self-initiated
     //    Send/Discard whose WS closure arrives mid-flight does NOT trigger a false recovery banner.
@@ -1135,6 +1177,16 @@ describe("emailRequest client-runtime helpers", () => {
     resolveSelfSend();
     await selfSendPromise;
     unregFailFlush();
+
+    const unconfirmed = { ...makeItem("unknown-delivery", 1), deliveryAttemptId: "attempt-1" };
+    const answers: unknown[] = [];
+    for (const action of ["send", "discard", "close_unconfirmed"] as const) {
+      await emailDraftController.answerDraft(envId, unconfirmed, action, async (input) => {
+        answers.push(input.answer);
+        return { ok: true };
+      });
+    }
+    expect(answers).toEqual([{ type: "close_unconfirmed", deliveryAttemptId: "attempt-1" }]);
   });
 
   it("embeds, toggles, removes, and protects inline image attachments across edits and fences", () => {

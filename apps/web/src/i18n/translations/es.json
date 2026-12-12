@@ -56,6 +56,7 @@
   "eb0f60ef4f92ab7d": "Instala {fj} 0.6 o posterior desde {fjUrl} y ejecuta {fjLogin}, o instala {tea} 0.16 o posterior desde {teaUrl} y ejecuta {teaLogin} para cada servidor de Forgejo o Gitea.",
   "d026a85e2e50e675": "Instala la CLI de GitCafe con {install} y ejecuta {login}, guarda un token en Ajustes o define {variable} en el servidor.",
   "22d3c0c48a34b5b3": "Instala la CLI de TanStack Source con {install} y ejecuta {login}, guarda un token en Ajustes o define {variable} en el servidor.",
+  "6dff8f0b15bf7637": "No se ha confirmado el envío. Revisa los mensajes enviados antes de redactar otro.",
   "ef56fb8bdf28a3e8": "Solo una sesión que pueda ejecutar agentes aquí puede enviar esto.",
   "8ffc3e9ff4e5a8d3": "Se envía desde tu propia cuenta de correo, solo cuando pulses Enviar.",
   "05b1c5a58c9d43d0": "No se puede adjuntar un archivo vacío.",

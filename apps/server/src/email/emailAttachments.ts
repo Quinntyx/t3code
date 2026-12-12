@@ -36,6 +36,7 @@ import type * as Mailer from "./Mailer.ts";
 import type * as MailInbox from "./MailInbox.ts";
 import {
   detectRasterImageMime,
+  visionImageMime,
   MAX_MCP_EMAIL_IMAGE_BYTES,
   type SupportedMcpImageMimeType,
 } from "./remoteEmailImages.ts";
@@ -209,7 +210,8 @@ async function readRegularFileRange(
         const full = new Uint8Array(head.byteLength + rest.byteLength);
         full.set(head, 0);
         full.set(rest, head.byteLength);
-        return { contentVersion, totalBytes, slice: full, fullImageMime: detected };
+        if (visionImageMime(full) !== null)
+          return { contentVersion, totalBytes, slice: full, fullImageMime: detected };
       }
     }
 

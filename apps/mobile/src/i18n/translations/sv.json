@@ -56,6 +56,7 @@
   "eb0f60ef4f92ab7d": "Installera {fj} 0.6 eller senare från {fjUrl} och kör {fjLogin}, eller installera {tea} 0.16 eller senare från {teaUrl} och kör {teaLogin} för varje Forgejo- eller Gitea-server.",
   "d026a85e2e50e675": "Installera GitCafe CLI med {install} och kör sedan {login}, spara en token i Inställningar eller ange {variable} på servern.",
   "22d3c0c48a34b5b3": "Installera TanStack Source CLI med {install} och kör sedan {login}, spara en token i Inställningar eller ange {variable} på servern.",
+  "6dff8f0b15bf7637": "Det är inte bekräftat att mejlet har skickats. Kontrollera skickade mejl innan du skriver ett nytt.",
   "ef56fb8bdf28a3e8": "Endast en session som kan köra agenter här kan skicka detta.",
   "8ffc3e9ff4e5a8d3": "Skickas från ditt eget e-postkonto, och bara när du trycker på Skicka.",
   "05b1c5a58c9d43d0": "Det går inte att bifoga en tom fil.",

@@ -3,6 +3,7 @@ import * as NodeDnsPromises from "node:dns/promises";
 import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
 import * as NodeNet from "node:net";
+import { readImageDimensions } from "@t3tools/shared/imageDimensions";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 
@@ -60,6 +61,7 @@ export interface FetchRemoteImageOptions {
 }
 
 export const MAX_MCP_EMAIL_IMAGE_BYTES = 4 * 1024 * 1024;
+export const MAX_REMOTE_IMAGE_URL_LENGTH = 2048;
 const MAX_REMOTE_EMAIL_IMAGES_LISTED = 20;
 const MAX_REMOTE_EMAIL_IMAGES_SCANNED = 500;
 export const MAX_REMOTE_EMAIL_IMAGES_LOADED = 5;
@@ -78,7 +80,46 @@ export class RemoteEmailImageFetcher extends Context.Service<
   }
 >()("t3/email/remoteEmailImages/RemoteEmailImageFetcher") {}
 
-/** Sniffs magic bytes to verify a supported vision-safe raster image (rejects SVG, HTML, scripts). */
+// File previews can sniff a prefix; native model blocks require bounded dimensions and a complete container.
+export function visionImageMime(bytes: Uint8Array): SupportedMcpImageMimeType | null {
+  if (bytes.length > MAX_MCP_EMAIL_IMAGE_BYTES) return null;
+  const mime = detectRasterImageMime(bytes);
+  if (!mime) return null;
+  const dimensions = readImageDimensions(bytes);
+  if (
+    !dimensions ||
+    dimensions.width > 16384 ||
+    dimensions.height > 16384 ||
+    dimensions.width * dimensions.height > 40_000_000
+  )
+    return null;
+  const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  switch (mime) {
+    case "image/png": {
+      if (data.readUInt32BE(8) !== 13) return null;
+      let hasData = false;
+      for (let pos = 8; pos + 12 <= data.length;) {
+        const length = data.readUInt32BE(pos);
+        const chunk = data.toString("latin1", pos + 4, pos + 8);
+        pos += length + 12;
+        if (chunk === "IDAT" && length > 0) hasData = true;
+        if (chunk === "IEND") return hasData && length === 0 && pos === data.length ? mime : null;
+      }
+      return null;
+    }
+    case "image/jpeg":
+      return data.readUInt16BE(data.length - 2) === 0xffd9 && data.includes("\xff\xda", 0, "latin1")
+        ? mime
+        : null;
+    case "image/gif":
+      return data.at(-1) === 0x3b && data.indexOf(0x2c, 13) !== -1 ? mime : null;
+    case "image/webp":
+      return data.readUInt32LE(4) + 8 === data.length && data.readUInt32LE(16) <= data.length - 20
+        ? mime
+        : null;
+  }
+}
+
 export function detectRasterImageMime(bytes: Uint8Array): SupportedMcpImageMimeType | null {
   if (bytes.byteLength < 12) return null;
   // PNG: 89 50 4E 47 0D 0A 1A 0A
@@ -330,13 +371,13 @@ export function extractHtmlImageUrls(
       continue;
     }
 
-    if (!isImg || !rawSrc || rawSrc.length > 2048) continue;
+    if (!isImg || !rawSrc || rawSrc.length > MAX_REMOTE_IMAGE_URL_LENGTH) continue;
     const parsed = URL.parse(rawSrc);
     if (parsed === null) continue;
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
     if (parsed.username !== "" || parsed.password !== "") continue;
     const normalized = parsed.toString();
-    if (allByUrl.has(normalized)) continue;
+    if (normalized.length > MAX_REMOTE_IMAGE_URL_LENGTH || allByUrl.has(normalized)) continue;
     const entry: ExtractedHtmlImage = {
       url: normalized,
       ...(rawAlt ? { alt: rawAlt.slice(0, 200) } : {}),
@@ -704,7 +745,7 @@ export function fetchSafeRemoteImage(
       let currentUrl = rawUrl;
       for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
         const parsed = URL.parse(currentUrl);
-        if (parsed === null) {
+        if (parsed === null || parsed.href.length > MAX_REMOTE_IMAGE_URL_LENGTH) {
           throw new Error("Invalid image URL.");
         }
         if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
@@ -727,7 +768,7 @@ export function fetchSafeRemoteImage(
           currentUrl = next.toString();
           continue;
         }
-        const mimeType = detectRasterImageMime(outcome.bytes);
+        const mimeType = visionImageMime(outcome.bytes);
         if (mimeType === null) {
           options?.budget?.release(outcome.bytes.byteLength);
           throw new Error("Remote asset is not a supported raster image (PNG, JPEG, GIF, WebP).");

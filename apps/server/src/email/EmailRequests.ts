@@ -35,6 +35,7 @@ import {
   type ProviderInstanceId,
   type ThreadId,
 } from "@t3tools/contracts";
+import { renderEmailMarkdownToHtml } from "@t3tools/shared/emailHtml";
 import {
   extractEmailImageAttachmentIds,
   insertEmailImageInMarkdown,
@@ -106,12 +107,18 @@ const appendMissingInlineImageTokens = (
  * Strips inline attachments whose tokens are no longer referenced in `body` so an image removed
  * from the editor is never silently emailed as a regular file attachment.
  */
-const filterDeliveredAttachments = (
-  body: string,
-  attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
-): ReadonlyArray<OrchestrationV2EmailAttachment> => {
-  const referenced = new Set(extractEmailImageAttachmentIds(body));
-  return attachments.filter((att) => att.disposition !== "inline" || referenced.has(att.id));
+const deliveredAttachmentFilter = (body: string) => {
+  const referenced = new Set<string>();
+  if (body.includes("t3-email-image://")) {
+    renderEmailMarkdownToHtml(body, {
+      resolveInlineImage(id) {
+        referenced.add(id);
+        return null;
+      },
+    });
+  }
+  return (att: OrchestrationV2EmailAttachment) =>
+    att.disposition !== "inline" || referenced.has(att.id);
 };
 
 type EmailRequestItem = Extract<OrchestrationV2TurnItem, { readonly type: "email_request" }>;
@@ -476,6 +483,7 @@ const make = Effect.gen(function* () {
   // In-process record of emails already delivered via SMTP whose `sent` event has not yet
   // committed, so retrying finalization completes without re-sending or accepting stale edits.
   interface PendingSentFinalization {
+    readonly deliveryAttemptId: string;
     readonly threadId: ThreadId;
     readonly runId: NonNullable<EmailRequestItem["runId"]>;
     readonly nodeId: NonNullable<EmailRequestItem["nodeId"]>;
@@ -788,6 +796,7 @@ const make = Effect.gen(function* () {
             const seenRev = fresh.agentSeenRevision ?? currentRev;
             if (
               fresh.emailStatus === "pending" &&
+              fresh.deliveryAttemptId === undefined &&
               seenRev < currentRev &&
               fresh.runId !== null &&
               fresh.nodeId !== null
@@ -848,6 +857,9 @@ const make = Effect.gen(function* () {
       return {
         turnItemId: item.id,
         status: effectiveStatus,
+        ...(item.deliveryAttemptId && effectiveStatus !== "sent"
+          ? { deliveryUnconfirmed: true }
+          : {}),
         revision: effectiveRevision,
         lastEditedBy: effectiveLastEditedBy,
         draft: toDraftView(effectiveDraft, item.accounts),
@@ -884,6 +896,12 @@ const make = Effect.gen(function* () {
           );
           if (item === undefined || item.runId === null || item.nodeId === null) {
             return yield* failure("invalid_request", `Email draft "${target.item.id}" not found.`);
+          }
+          if (item.deliveryAttemptId) {
+            return yield* failure(
+              "invalid_request",
+              "Delivery is unconfirmed. This email cannot be edited or resent.",
+            );
           }
           if (item.emailStatus !== "pending") {
             return yield* failure(
@@ -1184,6 +1202,8 @@ const make = Effect.gen(function* () {
         if (item === undefined || item.runId === null || item.nodeId === null) {
           return yield* new EmailRequestError({ reason: "not_found" });
         }
+        if (item.deliveryAttemptId)
+          return yield* new EmailRequestError({ reason: "delivery_unknown" });
         if (item.emailStatus !== "pending") {
           return yield* new EmailRequestError({ reason: "already_answered" });
         }
@@ -1304,7 +1324,8 @@ const make = Effect.gen(function* () {
     const commit = threadManagement
       .dispatch({
         type: "email_request.record",
-        commandId: CommandId.make(`email-request:${turnItemId}:sent`),
+        commandId: CommandId.make(`email-request:${turnItemId}:sent:${outcome.deliveryAttemptId}`),
+        expectedDeliveryAttemptId: outcome.deliveryAttemptId,
         threadId: outcome.threadId,
         runId: outcome.runId,
         nodeId: outcome.nodeId,
@@ -1364,7 +1385,7 @@ const make = Effect.gen(function* () {
         pendingSentFinalizations.delete(item.id);
         return yield* new EmailRequestError({ reason: "already_answered" });
       }
-      if (input.answer.type === "discard") {
+      if (input.answer.type !== "send") {
         // Commit the already-delivered send before rejecting discard; if committing still fails,
         // surface `record_failed` so the client keeps the card retryable instead of silently closing.
         yield* finalizeSentRecord(item.id, pendingSent, 0);
@@ -1394,6 +1415,34 @@ const make = Effect.gen(function* () {
       });
     }
 
+    if (input.answer.type === "close_unconfirmed") {
+      if (item.deliveryAttemptId !== input.answer.deliveryAttemptId) {
+        return yield* new EmailRequestError({ reason: "already_answered" });
+      }
+      yield* threadManagement
+        .dispatch({
+          type: "email_request.record",
+          commandId: CommandId.make(`email-request:${item.id}:close:${item.deliveryAttemptId}`),
+          threadId: input.threadId,
+          runId,
+          nodeId,
+          turnItemId: item.id,
+          accounts: item.accounts,
+          draft: item.draft,
+          emailStatus: "cancelled",
+          expectedEmailStatus: "pending",
+          expectedDraftRevision: currentRev,
+          deliveryAttemptId: item.deliveryAttemptId,
+          expectedDeliveryAttemptId: item.deliveryAttemptId,
+        })
+        .pipe(
+          Effect.mapError((cause) => new EmailRequestError({ reason: "delivery_unknown", cause })),
+        );
+      yield* reclaimCardOwnedBlobsOnClose(item, item.draft.attachments ?? []);
+      clearSessionSeenForCard(item.id);
+      return;
+    }
+    if (item.deliveryAttemptId) return yield* new EmailRequestError({ reason: "delivery_unknown" });
     const workspaceCwd = yield* resolveWorkspaceCwd(loaded.thread);
 
     if (input.answer.type === "discard") {
@@ -1501,10 +1550,8 @@ const make = Effect.gen(function* () {
     if (findAercAccount(item.accounts, incoming.account) === undefined) {
       return yield* new EmailRequestError({ reason: "unknown_account" });
     }
-    const activeIncomingAttachments = filterDeliveredAttachments(
-      incoming.body,
-      incoming.attachments ?? [],
-    );
+    const isDelivered = deliveredAttachmentFilter(incoming.body);
+    const activeIncomingAttachments = (incoming.attachments ?? []).filter(isDelivered);
     const { attachments: normalizedAttachments, claimedPaths } =
       yield* attachmentOps.normalizeClientAttachments(
         input.threadId,
@@ -1512,7 +1559,7 @@ const make = Effect.gen(function* () {
         activeIncomingAttachments,
         workspaceCwd,
       );
-    const deliveredAttachments = filterDeliveredAttachments(incoming.body, normalizedAttachments);
+    const deliveredAttachments = normalizedAttachments.filter(isDelivered);
     const sent: OrchestrationV2EmailDraft = {
       account: incoming.account,
       to: incoming.to,
@@ -1530,13 +1577,12 @@ const make = Effect.gen(function* () {
     const resolvedAttachments = yield* attachmentOps
       .resolveAttachmentsForSend(input.threadId, sent.attachments ?? [], workspaceCwd)
       .pipe(Effect.tapError(() => attachmentOps.cleanupStagedFiles(claimedPaths)));
-    yield* mailer
-      .send(sent, resolvedAttachments)
-      .pipe(Effect.tapError(() => attachmentOps.cleanupStagedFiles(claimedPaths)));
+    const deliveryAttemptId = yield* random.uuidV4();
     const from = findAercAccount(item.accounts, sent.account)?.from ?? sent.account;
     const edited = diffDraftFields(baseline, sent);
     const nextRev = draftsEqual(item.draft, sent) ? currentRev : currentRev + 1;
     const outcome: PendingSentFinalization = {
+      deliveryAttemptId,
       threadId: input.threadId,
       runId,
       nodeId,
@@ -1549,6 +1595,50 @@ const make = Effect.gen(function* () {
       seenRev,
       lastEditedBy: draftsEqual(item.draft, sent) ? (item.lastEditedBy ?? "agent") : "user",
     };
+    const attempt = {
+      type: "email_request.record",
+      threadId: input.threadId,
+      runId,
+      nodeId,
+      turnItemId: item.id,
+      accounts: item.accounts,
+      draft: sent,
+      initialDraft: outcome.initialDraft,
+      draftRevision: nextRev,
+      agentSeenRevision: seenRev,
+      lastEditedBy: outcome.lastEditedBy,
+      emailStatus: "pending",
+      expectedEmailStatus: "pending",
+    } as const;
+    // Only the live caller that committed this fresh attempt may enter SMTP. Never replay it on recovery.
+    yield* threadManagement
+      .dispatch({
+        ...attempt,
+        commandId: CommandId.make(`email-request:${item.id}:start:${deliveryAttemptId}`),
+        deliveryAttemptId,
+        expectedDraftRevision: currentRev,
+      })
+      .pipe(
+        Effect.mapError((cause) => new EmailRequestError({ reason: "draft_save_failed", cause })),
+      );
+    yield* mailer.send(sent, resolvedAttachments).pipe(
+      Effect.tapError((error) =>
+        error.reason === "delivery_unknown"
+          ? Effect.void
+          : threadManagement
+              .dispatch({
+                ...attempt,
+                commandId: CommandId.make(`email-request:${item.id}:reject:${deliveryAttemptId}`),
+                expectedDeliveryAttemptId: deliveryAttemptId,
+                expectedDraftRevision: nextRev,
+              })
+              .pipe(
+                Effect.mapError(
+                  (cause) => new EmailRequestError({ reason: "delivery_unknown", cause }),
+                ),
+              ),
+      ),
+    );
     pendingSentFinalizations.set(item.id, outcome);
     yield* finalizeSentRecord(item.id, outcome);
     yield* reclaimCardOwnedBlobsOnClose(item, sent.attachments ?? []);
@@ -1726,7 +1816,8 @@ const make = Effect.gen(function* () {
           : slice.byteLength;
       const textSlice = slice.subarray(0, safeRelEnd);
       const decoded = yield* Effect.try({
-        try: () => new TextDecoder("utf-8", { fatal: true }).decode(textSlice),
+        try: () =>
+          new TextDecoder("utf-8", { fatal: true, ignoreBOM: offset > 0 }).decode(textSlice),
         catch: () => null,
       }).pipe(Effect.orElseSucceed(() => null as string | null));
       if (decoded !== null) {

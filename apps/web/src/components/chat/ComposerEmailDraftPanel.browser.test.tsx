@@ -180,7 +180,10 @@ describe("ComposerEmailDraftPanel", () => {
   it("paginates multiple pending email drafts, edits with TipTap, and preserves edits on discard", async () => {
     setup();
     const first = makeEmailItem("email-1", "First subject", "Hello **Ada**", 1);
-    const second = makeEmailItem("email-2", "Second subject", "Second body", 2);
+    const second = {
+      ...makeEmailItem("email-2", "Second subject", "Second body", 2),
+      deliveryAttemptId: "unconfirmed-attempt",
+    };
 
     await using screen = await render(
       <ComposerEmailDraftPanel environmentId={envId} pendingEmailRequests={[first, second]} />,
@@ -238,6 +241,13 @@ describe("ComposerEmailDraftPanel", () => {
       .element(screen.getByTestId("email-draft-pagination-count"))
       .toHaveTextContent("2/2");
     await expect.element(screen.getByLabelText("Subject")).toHaveValue("Second subject");
+    await expect.element(screen.getByRole("button", { name: "Send" })).not.toBeInTheDocument();
+    await expect.element(screen.getByRole("button", { name: "Discard" })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Close", exact: true }));
+    expect(mockState.answerCalls[1]).toMatchObject({
+      turnItemId: second.id,
+      answer: { type: "close_unconfirmed", deliveryAttemptId: second.deliveryAttemptId },
+    });
   });
 
   it("picks an inbox email to reply-all to via Reply to…", async () => {

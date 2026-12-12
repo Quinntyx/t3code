@@ -4,6 +4,7 @@ import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
   createEmailReplySearchController,
   deriveEmailAttachmentChipState,
+  EMAIL_DELIVERY_UNCONFIRMED,
   EMAIL_REQUEST_NO_PERMISSION_NOTE,
   EMAIL_REQUEST_PRIVACY_NOTE,
   emailDraftController,
@@ -486,7 +487,7 @@ export function EmailDraftComposer(props: {
   const canAnswer = useAtomValue(
     serverEnvironment.answerEmailRequest.permissionAtom(props.environmentId),
   );
-  const locked = submitting || !canAnswer;
+  const locked = submitting || !canAnswer || Boolean(item.deliveryAttemptId);
   const hasConflict = agentConflictRevision !== null;
   const referencedInlineIds = new Set(extractEmailImageAttachmentIds(fields.body));
   const hasUploading = pendingUploads > 0 || pendingUploadFileCount > 0 || uploading.length > 0;
@@ -798,7 +799,7 @@ export function EmailDraftComposer(props: {
     onRemove: removeAttachment,
   };
 
-  const send = async (type: "send" | "discard") => {
+  const send = async (type: "send" | "discard" | "close_unconfirmed") => {
     const preSnap = emailDraftController.getSnapshot(props.environmentId, item);
     if (
       preSnap.answering ||
@@ -807,7 +808,7 @@ export function EmailDraftComposer(props: {
     ) {
       return;
     }
-    if (preSnap.agentConflictRevision !== null) {
+    if (type !== "close_unconfirmed" && preSnap.agentConflictRevision !== null) {
       setError(
         preSnap.agentConflictByAgent
           ? gt("The agent updated this draft. Review their changes first.")
@@ -1234,65 +1235,81 @@ export function EmailDraftComposer(props: {
           {visibleError}
         </p>
       ) : null}
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-t border-border/60 px-3 py-2">
-        <div className="flex min-w-0 items-center gap-1">
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost-muted"
-            disabled={locked || hasConflict}
-            onClick={() => fileInputRef.current?.click()}
-          >
-            <PaperclipIcon className="size-3.5" aria-hidden />
-            <span>
-              <T>Attach</T>
-            </span>
-          </Button>
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost-muted"
-            disabled={locked || hasConflict}
-            onClick={() => inlineImageInputRef.current?.click()}
-          >
-            <ImageIcon className="size-3.5" aria-hidden />
-            <span>
-              <T>Insert image</T>
-            </span>
-          </Button>
-          <ReplyToPicker
-            environmentId={props.environmentId}
-            disabled={locked || hasConflict}
-            defaultAccount={fields.account}
-            onPick={handlePickReply}
-          />
-          <p className="hidden min-w-0 truncate pl-1 text-xs text-muted-foreground sm:block">
-            {canAnswer ? m(EMAIL_REQUEST_PRIVACY_NOTE) : m(EMAIL_REQUEST_NO_PERMISSION_NOTE)}
+      {item.deliveryAttemptId ? (
+        <div className="flex items-center justify-between gap-2 border-t border-border/60 px-3 py-2">
+          <p role="status" className="text-xs">
+            {submitting ? gt("Sending…") : m(EMAIL_DELIVERY_UNCONFIRMED)}
           </p>
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost-muted"
-            disabled={locked || hasConflict}
-            onClick={() => void send("discard")}
-          >
-            <T>Discard</T>
-          </Button>
           <Button
             type="button"
             size="sm"
-            aria-keyshortcuts="Meta+Enter Control+Enter"
-            disabled={locked || !canSend}
-            aria-describedby={visibleError !== null ? ids.error : undefined}
-            onClick={() => void send("send")}
+            disabled={submitting || !canAnswer}
+            onClick={() => void send("close_unconfirmed")}
           >
-            <SendIcon aria-hidden />
-            {submitting ? gt("Sending…") : gt("Send")}
+            <T>Close</T>
           </Button>
         </div>
-      </div>
+      ) : (
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-t border-border/60 px-3 py-2">
+          <div className="flex min-w-0 items-center gap-1">
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost-muted"
+              disabled={locked || hasConflict}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <PaperclipIcon className="size-3.5" aria-hidden />
+              <span>
+                <T>Attach</T>
+              </span>
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost-muted"
+              disabled={locked || hasConflict}
+              onClick={() => inlineImageInputRef.current?.click()}
+            >
+              <ImageIcon className="size-3.5" aria-hidden />
+              <span>
+                <T>Insert image</T>
+              </span>
+            </Button>
+            <ReplyToPicker
+              environmentId={props.environmentId}
+              disabled={locked || hasConflict}
+              defaultAccount={fields.account}
+              onPick={handlePickReply}
+            />
+            <p className="hidden min-w-0 truncate pl-1 text-xs text-muted-foreground sm:block">
+              {canAnswer ? m(EMAIL_REQUEST_PRIVACY_NOTE) : m(EMAIL_REQUEST_NO_PERMISSION_NOTE)}
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost-muted"
+              disabled={locked || hasConflict}
+              onClick={() => void send("discard")}
+            >
+              <T>Discard</T>
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              aria-keyshortcuts="Meta+Enter Control+Enter"
+              disabled={locked || !canSend}
+              aria-describedby={visibleError !== null ? ids.error : undefined}
+              onClick={() => void send("send")}
+            >
+              <SendIcon aria-hidden />
+              {submitting ? gt("Sending…") : gt("Send")}
+            </Button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

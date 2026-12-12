@@ -5,11 +5,7 @@ import {
   type OrchestrationV2EmailDraft,
 } from "@t3tools/contracts";
 import { renderEmailMarkdownToHtml } from "@t3tools/shared/emailHtml";
-import {
-  extractEmailImageAttachmentIds,
-  isInlineImageMimeType,
-  renderEmailPlainText,
-} from "@t3tools/shared/emailText";
+import { isInlineImageMimeType, renderEmailPlainText } from "@t3tools/shared/emailText";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -64,14 +60,13 @@ export function buildMailOptions(
   draft: OrchestrationV2EmailDraft,
   attachments: ReadonlyArray<ResolvedEmailAttachment> = [],
 ) {
-  const referencedInlineIds = new Set(extractEmailImageAttachmentIds(draft.body));
+  const referencedInlineIds = new Set<string>();
   const inlineById = new Map<string, { readonly cid: string; readonly filename: string }>();
   for (const att of attachments) {
     if (
       att.id !== undefined &&
       att.disposition === "inline" &&
-      isInlineImageMimeType(att.contentType) &&
-      referencedInlineIds.has(att.id)
+      isInlineImageMimeType(att.contentType)
     ) {
       inlineById.set(att.id, {
         cid: att.cid ?? `${att.id}@t3code.inline`,
@@ -86,11 +81,13 @@ export function buildMailOptions(
   const html = renderEmailMarkdownToHtml(draft.body, {
     resolveInlineImage: (attachmentId) => {
       const entry = inlineById.get(attachmentId);
+      if (entry) referencedInlineIds.add(attachmentId);
       return entry === undefined ? null : { cid: entry.cid, alt: entry.filename };
     },
   });
   const deliveredAttachments = attachments.filter(
-    (att) => att.disposition !== "inline" || (att.id !== undefined && inlineById.has(att.id)),
+    (att) =>
+      att.disposition !== "inline" || (att.id !== undefined && referencedInlineIds.has(att.id)),
   );
   return {
     from,
@@ -267,13 +264,12 @@ const make = Effect.gen(function* () {
     const account = findAercAccount(yield* loadAccounts, draft.account);
     if (account === undefined) return yield* new EmailRequestError({ reason: "unknown_account" });
     const transport = yield* transportFor(account);
-    // No timeout of our own: abandoning a send that may still deliver invites a duplicate on retry.
-    // The transport's own socket timeouts end a stalled send as a failure.
+    // A disconnect after DATA can hide an acceptance. Only explicit rejection or pre-DATA failure is retryable.
     yield* Effect.tryPromise({
       try: () => transport.sendMail(buildMailOptions(account.from, draft, attachments)),
       catch: (cause) =>
         new EmailRequestError({
-          reason: "send_failed",
+          reason: isDefiniteRejection(cause) ? "send_failed" : "delivery_unknown",
           ...(cause instanceof Error && cause.message ? { detail: cause.message } : {}),
           cause,
         }),
@@ -288,5 +284,23 @@ const make = Effect.gen(function* () {
     report,
   });
 });
+
+export function isDefiniteRejection(cause: unknown): boolean {
+  if (typeof cause !== "object" || cause === null) return false;
+  if (
+    "responseCode" in cause &&
+    typeof cause.responseCode === "number" &&
+    cause.responseCode >= 400 &&
+    cause.responseCode < 600
+  )
+    return true;
+  // Nodemailer reports socket errors and timeouts as CONN even while waiting for the final DATA reply.
+  if ("code" in cause && cause.code === "EDNS") return true;
+  return (
+    "command" in cause &&
+    typeof cause.command === "string" &&
+    ["EHLO", "HELO", "STARTTLS", "AUTH", "MAIL FROM", "RCPT TO"].includes(cause.command)
+  );
+}
 
 export const layer = Layer.effect(Mailer, make);

@@ -151,9 +151,36 @@ it.effect(
       assert.isTrue(Exit.isFailure(deferredSettle));
 
       const editedDraft = { ...draft, subject: "Office hours (Tue)" };
+      const attempt = {
+        type: "email_request.record",
+        threadId,
+        runId: run.id,
+        nodeId: run.rootNodeId!,
+        turnItemId,
+        accounts,
+        draft,
+        emailStatus: "pending",
+        expectedEmailStatus: "pending",
+        expectedDraftRevision: 1,
+        deliveryAttemptId: "attempt-one",
+      } as const;
+      yield* orchestrator.dispatch({ ...attempt, commandId: CommandId.make("begin-send") });
+      const saved = (yield* projections.getThreadRecords(threadId, ["turnItems"], {
+        turnItemTypes: ["email_request"],
+      })).turnItems.find((candidate) => candidate.id === turnItemId);
+      assert.equal(saved?.type === "email_request" ? saved.deliveryAttemptId : null, "attempt-one");
+      const duplicate = yield* Effect.exit(
+        orchestrator.dispatch({
+          ...attempt,
+          commandId: CommandId.make("duplicate-send"),
+          deliveryAttemptId: "attempt-two",
+        }),
+      );
+      assert.isTrue(Exit.isFailure(duplicate));
       yield* orchestrator.dispatch({
         type: "email_request.record",
         commandId: CommandId.make("record-email-sent"),
+        expectedDeliveryAttemptId: "attempt-one",
         threadId,
         runId: run.id,
         nodeId: run.rootNodeId!,

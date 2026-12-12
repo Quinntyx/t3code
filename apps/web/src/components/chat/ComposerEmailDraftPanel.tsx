@@ -1,6 +1,7 @@
 import {
   emailDraftController,
   flushPendingEmailDraftEdits,
+  formatRecoverableDraftText,
   type ClosedDirtyEmailDraft,
   type EmailRequestItem,
 } from "@t3tools/client-runtime/email-request";
@@ -24,10 +25,6 @@ import { EmailDraftComposer, useRegisterWebEmailDraftTransport } from "./EmailRe
 
 const NOOP_SUBSCRIBE = () => () => {};
 const EMPTY_CLOSED_DIRTY: ReadonlyArray<ClosedDirtyEmailDraft> = [];
-
-function formatRecoverableDraftText(draft: ClosedDirtyEmailDraft): string {
-  return draft.subject.trim() ? `${draft.subject.trim()}\n\n${draft.body}` : draft.body;
-}
 
 export const ComposerEmailDraftPanel = memo(function ComposerEmailDraftPanel(props: {
   readonly environmentId: EnvironmentId;

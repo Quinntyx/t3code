@@ -56,6 +56,7 @@
   "eb0f60ef4f92ab7d": "Installez {fj} 0.6 ou version ultérieure depuis {fjUrl} et exécutez {fjLogin}, ou installez {tea} 0.16 ou version ultérieure depuis {teaUrl} et exécutez {teaLogin} pour chaque serveur Forgejo ou Gitea.",
   "d026a85e2e50e675": "Installez la CLI GitCafe avec {install}, puis exécutez {login}, enregistrez un jeton dans Paramètres ou définissez {variable} sur le serveur.",
   "22d3c0c48a34b5b3": "Installez la CLI TanStack Source avec {install}, puis exécutez {login}, enregistrez un jeton dans Paramètres ou définissez {variable} sur le serveur.",
+  "6dff8f0b15bf7637": "L’envoi n’est pas confirmé. Vérifiez vos messages envoyés avant d’en rédiger un autre.",
   "ef56fb8bdf28a3e8": "Seule une session pouvant exécuter des agents ici peut envoyer ceci.",
   "8ffc3e9ff4e5a8d3": "Envoie depuis votre propre compte de messagerie, uniquement lorsque vous cliquez sur Envoyer.",
   "05b1c5a58c9d43d0": "Impossible de joindre un fichier vide.",

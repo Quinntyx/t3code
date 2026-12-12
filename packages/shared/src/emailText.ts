@@ -451,6 +451,7 @@ function replaceEmailImageTokensInLine(
     readonly attachmentId: string;
     readonly alt: string;
     readonly raw: string;
+    readonly start: number;
   }) => string,
 ): string {
   if (!line.includes(EMAIL_IMAGE_SCHEME)) return line;
@@ -480,7 +481,7 @@ function replaceEmailImageTokensInLine(
       const parsed = parseEmailImageTokenAt(line.slice(i));
       if (parsed !== null) {
         const raw = line.slice(i, i + parsed.length);
-        out += replacer({ attachmentId: parsed.attachmentId, alt: parsed.alt, raw });
+        out += replacer({ attachmentId: parsed.attachmentId, alt: parsed.alt, raw, start: i });
         i += parsed.length;
         continue;
       }
@@ -587,6 +588,14 @@ export function insertEmailImageInMarkdown(
   if (requested > 0 && markdown[requested - 1] === "\r" && markdown[requested] === "\n") {
     requested -= 1;
   }
+  const start = markdown.lastIndexOf("\n", requested - 1) + 1;
+  const end = markdown.indexOf("\n", requested);
+  replaceEmailImageTokensInLine(markdown.slice(start, end < 0 ? undefined : end), (token) => {
+    const left = start + token.start;
+    const right = left + token.raw.length;
+    if (left < requested && requested < right) requested = right;
+    return token.raw;
+  });
   let targetOffset = requested;
   let closeFencePrefix = "";
   for (const fence of fences) {
@@ -635,7 +644,7 @@ export function insertEmailImageInMarkdown(
  * token's immediate separator lines when one does.
  */
 export function removeEmailImageReferences(markdown: string, attachmentId: string): string {
-  const eol = markdown.includes("\r\n") ? "\r\n" : "\n";
+  const endings = markdown.match(/\r\n|\n|\r/g) ?? [];
   const lines = markdown.split(/\r\n|\n|\r/);
   const matchedLineIndices = new Set<number>();
   let inlineModified = false;
@@ -657,12 +666,19 @@ export function removeEmailImageReferences(markdown: string, attachmentId: strin
       continue;
     }
     if (line.includes(EMAIL_IMAGE_SCHEME)) {
-      const stripped = replaceEmailImageTokensInLine(line, (token) =>
-        token.attachmentId === attachmentId ? "" : token.raw,
-      );
-      if (stripped !== line) {
+      let kept = "";
+      let from = 0;
+      replaceEmailImageTokensInLine(line, (token) => {
+        if (token.attachmentId === attachmentId) {
+          kept += line.slice(from, token.start);
+          from = token.start + token.raw.length;
+          if (kept.endsWith(" ") && line[from] === " ") from++;
+        }
+        return token.raw;
+      });
+      if (from > 0) {
         inlineModified = true;
-        lines[i] = stripped.replace(/[ \t]{2,}/g, " ").trimEnd();
+        lines[i] = kept + line.slice(from);
       }
     }
   }
@@ -682,8 +698,13 @@ export function removeEmailImageReferences(markdown: string, attachmentId: strin
       dropIndices.add(idx + 1);
     }
   }
-  const kept = lines.filter((_, i) => !dropIndices.has(i));
-  return kept.join(eol);
+  const kept: string[] = [];
+  for (const [i, line] of lines.entries()) {
+    if (dropIndices.has(i)) continue;
+    if (kept.length > 0) kept.push(endings[i - 1]!);
+    kept.push(line);
+  }
+  return kept.join("");
 }
 
 /** Converts internal `t3-email-image://` tokens to readable placeholders for the `text/plain` MIME part. */

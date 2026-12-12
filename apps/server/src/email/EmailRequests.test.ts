@@ -85,6 +85,7 @@ const withService = <A, E>(
     const sentAttachments: Array<ReadonlyArray<Mailer.ResolvedEmailAttachment>> = [];
     const dispatched: Array<OrchestrationV2ServerCommand> = [];
     let emailStatus: OrchestrationV2EmailRequestStatus = "pending";
+    let deliveryAttemptId: string | undefined;
     let cardId: string = turnItemId;
     let cardDraft = drafted;
     let cardInitialDraft: OrchestrationV2EmailDraft | undefined = drafted;
@@ -219,6 +220,7 @@ const withService = <A, E>(
                     type: "email_request",
                     accounts,
                     draft: cardDraft,
+                    deliveryAttemptId,
                     ...(cardInitialDraft === undefined ? {} : { initialDraft: cardInitialDraft }),
                     ...(cardLastAgentDraft === undefined
                       ? {}
@@ -269,6 +271,7 @@ const withService = <A, E>(
             if (
               !recorded ||
               pendingRevisionAdvances ||
+              deliveryAttemptId !== command.deliveryAttemptId ||
               emailRecordReplaces(emailStatus, command.emailStatus)
             ) {
               if (!recorded) {
@@ -279,6 +282,7 @@ const withService = <A, E>(
               }
               recorded = true;
               emailStatus = command.emailStatus;
+              deliveryAttemptId = command.deliveryAttemptId;
               if (command.emailStatus === "pending") {
                 const byStorage = new Map<string, OrchestrationV2EmailAttachment>();
                 for (const list of [
@@ -338,8 +342,9 @@ it.effect("sends the user's edited email, records edits, and wakes the agent", (
         answer: { type: "send", draft: edited },
       });
       assert.deepEqual(sent, [edited]);
-      assert.equal(dispatched.length, 1);
-      const record = dispatched[0] as Extract<
+      assert.equal(dispatched.length, 2);
+      assert.deepInclude(dispatched[0], { emailStatus: "pending", draft: edited });
+      const record = dispatched[1] as Extract<
         OrchestrationV2ServerCommand,
         { type: "email_request.record" }
       >;
@@ -443,6 +448,55 @@ it.effect("sends even after the drafting run has completed, and still rejects in
   }),
 );
 
+it.effect("a restarted service cannot resend or edit a draft with an unresolved delivery", () =>
+  Effect.gen(function* () {
+    const started = yield* Deferred.make<void>();
+    const open = yield* Deferred.make<void>();
+    yield* withService(
+      ({ service, withRestartedService, sent }) =>
+        Effect.gen(function* () {
+          const input = {
+            threadId,
+            turnItemId,
+            baseRevision: 1,
+            answer: { type: "send", draft: drafted },
+          } as const;
+          const first = yield* service.answer(input).pipe(Effect.forkChild);
+          yield* Deferred.await(started);
+          yield* Fiber.interrupt(first);
+          yield* Deferred.succeed(open, undefined);
+          yield* withRestartedService((restarted) =>
+            Effect.gen(function* () {
+              const read = yield* restarted.readDraft({
+                threadId,
+                requestNamespace: "test",
+                request: { turnItemId },
+              });
+              assert.isTrue(read.deliveryUnconfirmed);
+              assert.equal(
+                (yield* restarted.answer(input).pipe(Effect.flip)).reason,
+                "delivery_unknown",
+              );
+              assert.equal(
+                (yield* restarted.updateDraft({ ...input, draft: drafted }).pipe(Effect.flip))
+                  .reason,
+                "delivery_unknown",
+              );
+              assert.equal(
+                (yield* restarted
+                  .answer({ ...input, answer: { type: "discard" } })
+                  .pipe(Effect.flip)).reason,
+                "delivery_unknown",
+              );
+              assert.isEmpty(sent);
+            }),
+          );
+        }),
+      { sendGate: { started, open } },
+    );
+  }),
+);
+
 it.effect("a failed send leaves the card pending and says why", () =>
   withService(
     ({ service, dispatched }) =>
@@ -456,7 +510,8 @@ it.effect("a failed send leaves the card pending and says why", () =>
           })
           .pipe(Effect.flip);
         assert.equal(error.message, "Could not send the email. 535 Authentication failed");
-        assert.deepEqual(dispatched, []);
+        assert.lengthOf(dispatched, 2);
+        assert.notProperty(dispatched[1], "deliveryAttemptId");
       }),
     { sendFails: true },
   ),
@@ -2538,9 +2593,10 @@ it.effect(
         yield* fs.makeDirectory(realAttachmentsDir, { recursive: true });
         yield* fs.symlink(realBaseDir, linkBaseDir);
 
-        const validJpeg = new Uint8Array([
-          0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9,
-        ]);
+        const validJpeg = Buffer.from(
+          "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP7//2Q==",
+          "base64",
+        );
         const validPng = new Uint8Array(
           Buffer.from(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
