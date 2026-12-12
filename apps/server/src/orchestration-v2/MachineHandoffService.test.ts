@@ -159,12 +159,8 @@ it.effect("refuses waiting items and background work even when the provider is i
         ...base,
         thread: {
           ...base.thread,
-          threadWatches: [
-            {
-              threadId: ThreadId.make("watched-child"),
-              runId: RunId.make("run-watched"),
-              startedAt: "2026-10-01T00:00:00.000Z",
-            },
+          awaitedEventListeners: [
+            { listenerId: EventListenerId.make("evtlis:child"), label: "Wait for child" },
           ],
         },
       },

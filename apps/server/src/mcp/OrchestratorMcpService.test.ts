@@ -699,7 +699,7 @@ describe("OrchestratorMcpService", () => {
         Layer.mock(SecretRequests.SecretRequests)({}),
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
         Layer.mock(EventBusService.EventBusService)({
-          getStreamFrontier: () => Effect.succeed({ logId: "log:test", latestSeq: 0 }),
+          getScopedStreamFrontier: () => Effect.succeed({ logId: "log:test", latestSeq: 0 }),
           syncSystemSource: (input) =>
             Effect.succeed({
               id: input.id,
