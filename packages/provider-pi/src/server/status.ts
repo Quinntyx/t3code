@@ -54,7 +54,11 @@ import {
   enrichProviderSnapshotWithVersionAdvisory,
   type ProviderMaintenanceCapabilities,
 } from "@t3tools/provider-core/server/maintenanceResolver";
-import { EMPTY_PI_MODEL_CAPABILITIES, piModelCapabilities } from "./modelCapabilities.ts";
+import {
+  canPairPiModels,
+  EMPTY_PI_MODEL_CAPABILITIES,
+  piModelCapabilities,
+} from "./modelCapabilities.ts";
 import {
   parsePiDiscoveredCommands,
   withPiBuiltinSlashCommands,
@@ -84,6 +88,7 @@ const PI_DEFAULT_MODEL: ServerProviderModel = {
 };
 
 interface PiDiscovery extends PiDiscoveredCommands {
+  readonly endpoints: ReadonlyMap<string, string>;
   readonly models: ReadonlyArray<ServerProviderModel>;
   readonly usageRoutes: ReadonlyArray<ServerProviderUsageRoute>;
   readonly authenticated: boolean;
@@ -95,14 +100,16 @@ interface PiDiscovery extends PiDiscoveredCommands {
 
 function piModelsFromSettings(
   customModels: ReadonlyArray<CustomModelSetting> | undefined,
-  discovered: ReadonlyArray<ServerProviderModel> = [],
+  discovery?: PiDiscovery,
 ): ReadonlyArray<ServerProviderModel> {
   return pairFastModelVariants(
     providerModelsFromSettings(
-      [PI_DEFAULT_MODEL, ...discovered],
+      [PI_DEFAULT_MODEL, ...(discovery?.models ?? [])],
       customModels ?? [],
       EMPTY_PI_MODEL_CAPABILITIES,
     ),
+    (base, sibling) =>
+      canPairPiModels(discovery?.endpoints.get(base), discovery?.endpoints.get(sibling)),
   );
 }
 
@@ -121,6 +128,7 @@ function parseDiscoveredModels(
 ): Result.Result<
   {
     readonly models: ReadonlyArray<ServerProviderModel>;
+    readonly endpoints: ReadonlyMap<string, string>;
     readonly usageRoutes: ReadonlyArray<ServerProviderUsageRoute>;
   },
   PiRpcError
@@ -134,7 +142,7 @@ function parseDiscoveredModels(
   const activeModel = recordField(state, "model");
   const activeProvider = recordString(activeModel, "provider");
   const activeModelId = recordString(activeModel, "id");
-  const seen = new Set<string>();
+  const endpoints = new Map<string, string>();
   const parsed: Array<ServerProviderModel> = [];
   const usageRoutes: Array<ServerProviderUsageRoute> = [];
   const routeKeys = new Set<string>();
@@ -157,8 +165,8 @@ function parseDiscoveredModels(
       }
     }
     const slug = `${provider}/${id}`;
-    if (seen.has(slug)) continue;
-    seen.add(slug);
+    if (endpoints.has(slug)) continue;
+    endpoints.set(slug, baseUrl ?? "");
     parsed.push({
       slug,
       name: recordString(model, "name") ?? slug,
@@ -173,7 +181,7 @@ function parseDiscoveredModels(
       ),
     });
   }
-  return Result.succeed({ models: parsed, usageRoutes });
+  return Result.succeed({ models: parsed, endpoints, usageRoutes });
 }
 
 const makePiDiscoveryConnection = Effect.fnUntraced(function* (
@@ -345,6 +353,7 @@ const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function
               ? model
               : { ...model, supportsTextGeneration: false },
           ),
+    endpoints: discovered.endpoints,
     usageRoutes: discovered.usageRoutes,
     slashCommands: withPiBuiltinSlashCommands(slashCommands),
     skills,
@@ -700,7 +709,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
   }
 
   const discovery = discoveryExit.value.value;
-  const models = piModelsFromSettings(piSettings.customModels, discovery.models);
+  const models = piModelsFromSettings(piSettings.customModels, discovery);
   const message = !discovery.authenticated
     ? "Pi has no usable models. Run `pi` in a terminal and use /login, or configure an API key in ~/.pi/agent."
     : discovery.unavailableActiveModel === undefined

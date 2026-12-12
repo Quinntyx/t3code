@@ -124,8 +124,8 @@ type RegistryModel = ReturnType<ExtensionContext["modelRegistry"]["getAll"]>[num
 
 // Each added model copies the shape of one configured on the same hub.
 function addHubModels(pi: ExtensionAPI, models: ReadonlyArray<RegistryModel>) {
-  const catalogs = new Map(hubCatalogs().map((catalog) => [catalog.mount, catalog] as const));
-  if (catalogs.size === 0) return;
+  const catalogs = hubCatalogs();
+  if (catalogs.length === 0) return;
   const byProvider = new Map<string, RegistryModel[]>();
   // Virtual models have no baseUrl and fail registration; Pi keeps them apart and re-adds them.
   for (const model of models) {
@@ -133,27 +133,25 @@ function addHubModels(pi: ExtensionAPI, models: ReadonlyArray<RegistryModel>) {
     byProvider.set(model.provider, [...(byProvider.get(model.provider) ?? []), model]);
   }
   for (const [provider, existing] of byProvider) {
-    const source = existing.find((model) => catalogs.has(mountOf(model.baseUrl) ?? ""));
-    const catalog = source && catalogs.get(mountOf(source.baseUrl) ?? "");
-    if (!source || !catalog) continue;
-    // Another model's speed tiers must not reach the hub's models through the template.
-    const { serviceTiers: _templateTiers, ...template } = source as RegistryModel & {
-      readonly serviceTiers?: unknown;
-    };
     const known = new Set(existing.map((model) => model.id));
-    const added = catalog.models.filter((id) => !known.has(id));
-    if (added.length === 0) continue;
-    pi.registerProvider(provider, {
-      models: [
-        ...existing,
-        ...added.map((id) => ({
-          ...template,
-          id,
-          name: id,
+    const combined = [...existing];
+    for (const catalog of catalogs) {
+      const source = existing.find((model) => mountOf(model.baseUrl) === catalog.mount);
+      if (!source) continue;
+      // Another model's speed tiers must not reach the hub's models through the template.
+      const { serviceTiers: _templateTiers, ...template } = source as RegistryModel & {
+        readonly serviceTiers?: unknown;
+      };
+      for (const id of catalog.models) {
+        if (known.has(id)) continue;
+        known.add(id);
+        combined.push({
+          ...template, id, name: id,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        })),
-      ],
-    });
+        });
+      }
+    }
+    if (combined.length > existing.length) pi.registerProvider(provider, { models: combined });
   }
 }
 

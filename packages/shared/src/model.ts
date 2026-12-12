@@ -72,7 +72,10 @@ export function pairFastModelVariants<
     readonly aliases?: ReadonlyArray<string> | undefined;
     readonly capabilities: ModelCapabilities | null;
   },
->(models: ReadonlyArray<Model>): ReadonlyArray<Model> {
+>(
+  models: ReadonlyArray<Model>,
+  canPair?: (base: string, sibling: string) => boolean,
+): ReadonlyArray<Model> {
   const bySlug = new Map(models.map((model) => [model.slug, model]));
   const pairedBases = new Set<string>();
   for (const model of models) {
@@ -82,6 +85,7 @@ export function pairFastModelVariants<
       baseModel === undefined ||
       fastVariantBase(baseModel.slug) !== null ||
       hasSpeedDescriptor(baseModel.capabilities) ||
+      canPair?.(baseModel.slug, model.slug) === false ||
       (baseModel.subProvider !== undefined &&
         model.subProvider !== undefined &&
         baseModel.subProvider !== model.subProvider)
@@ -334,13 +338,39 @@ export function withLegacyUltracodeEffort<
   ];
 }
 
+export function selectedServiceTier(
+  selections: ReadonlyArray<ProviderOptionSelection> | null | undefined,
+  tiers: ReadonlyArray<{ readonly id: string }>,
+) {
+  const explicit = getRawSelectionValueById(selections, "serviceTier");
+  if (explicit !== undefined) return tiers.find(({ id }) => id === explicit)?.id;
+  if (getRawSelectionValueById(selections, "fastMode") !== true) return undefined;
+  return tiers.find(({ id }) => id === "fast")?.id ?? tiers.find(({ id }) => id === "priority")?.id;
+}
+
+function withLegacyOptions<
+  Selections extends ReadonlyArray<ProviderOptionSelection> | null | undefined,
+>(descriptors: ReadonlyArray<ProviderOptionDescriptor> | null | undefined, selections: Selections) {
+  const options = withLegacyUltracodeEffort(descriptors, selections);
+  if (
+    !options ||
+    getRawSelectionValueById(options, "fastMode") !== true ||
+    getRawSelectionValueById(options, "serviceTier") !== undefined
+  )
+    return options;
+  const speed = descriptors?.find(({ id }) => id === "serviceTier");
+  if (speed?.type !== "select") return options;
+  const tier = selectedServiceTier(options, speed.options);
+  return tier ? [...options, { id: "serviceTier", value: tier }] : options;
+}
+
 export function getProviderOptionDescriptors(input: {
   caps: ModelCapabilities;
   selections?: ReadonlyArray<ProviderOptionSelection> | null | undefined;
 }): ReadonlyArray<ProviderOptionDescriptor> {
   const { caps } = input;
   const baseDescriptors = (caps.optionDescriptors ?? []).map(cloneDescriptor);
-  const selections = withLegacyUltracodeEffort(baseDescriptors, input.selections);
+  const selections = withLegacyOptions(baseDescriptors, input.selections);
 
   return baseDescriptors.map((descriptor) =>
     withDescriptorCurrentValue(
@@ -464,9 +494,7 @@ export function buildExplicitProviderOptionSelectionsFromDescriptors(
   if (!selections || selections.length === 0) {
     return undefined;
   }
-  const explicitIds = new Set(
-    withLegacyUltracodeEffort(descriptors, selections).map(({ id }) => id),
-  );
+  const explicitIds = new Set(withLegacyOptions(descriptors, selections).map(({ id }) => id));
   const normalized = buildProviderOptionSelectionsFromDescriptors(descriptors)?.filter(
     (selection) => explicitIds.has(selection.id),
   );

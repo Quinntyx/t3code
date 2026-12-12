@@ -580,6 +580,7 @@ describe("Pi service tier", () => {
 
     await hook.setServiceTier("priority", sol);
     assert.deepEqual(hook({ payload }, { model: sol }), { ...payload, service_tier: "priority" });
+    assert.isUndefined(hook({ payload: { ...payload, model: "redirected" } }, { model: sol }));
     assert.isUndefined(hook({ payload }, { model: { provider: "cliproxyapi", id: "other" } }));
     assert.isUndefined(hook({ payload }, { model: { ...sol, baseUrl: "http://elsewhere/v1" } }));
     assert.isUndefined(hook({ payload }, { model: { provider: "anthropic", id: "gpt-6.1-sol" } }));

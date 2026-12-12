@@ -217,7 +217,10 @@ it.effect("selects the provider and id Pi reported when the provider contains a 
       JSON.stringify({ subject: "Update README", body: "" }),
       undefined,
       [],
-      [{ provider, id: "qwen3" }],
+      [
+        { provider, id: "qwen3", baseUrl: "https://example.org/team/v1" },
+        { provider, id: "qwen3:fast", baseUrl: "https://example.org/other/v1" },
+      ],
     );
     const textGeneration = yield* makePiTextGeneration(
       { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
@@ -229,7 +232,9 @@ it.effect("selects the provider and id Pi reported when the provider contains a 
       branch: "main",
       stagedSummary: "M README.md",
       stagedPatch: "diff --git a/README.md b/README.md",
-      modelSelection: createModelSelection(ProviderInstanceId.make("pi"), `${provider}/qwen3`),
+      modelSelection: createModelSelection(ProviderInstanceId.make("pi"), `${provider}/qwen3`, [
+        { id: "fastMode", value: true },
+      ]),
     });
 
     const setModel = pi.received.find((record) => record["type"] === "set_model");

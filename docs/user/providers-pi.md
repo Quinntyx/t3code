@@ -57,9 +57,10 @@ extension registers with `serviceTiers` (for example `[{ "id": "priority", "name
 gets a speed picker with Standard plus those tiers. Pi ignores `serviceTiers` in `models.json`.
 A chosen tier is sent as the request's `service_tier`; Standard sends none and leaves the
 endpoint's default. Titles and commit messages run Pi without extensions, so they never send a
-tier. When one Pi provider lists both `my-model` and `my-model:fast`, the picker
+tier. When one Pi provider lists both `my-model` and `my-model:fast` at the same endpoint, the picker
 shows `my-model` once with the Standard / Fast speed control: Standard runs `my-model` and Fast runs
-`my-model:fast`. If `my-model` already has its own speed picker, both stay listed; turn off
+`my-model:fast`. If `my-model` gains speed tiers, saved Fast selections use `fast` or `priority`
+when available. Both models stay listed in that case. Turn off
 `my-model:fast` in Settings → Providers → Models if you only want the picker. A `:fast` model
 without a base in the same provider stays a normal model. Threads
 use Pi's native session files for resume, rollback, and forks within the same Pi instance. Forks

@@ -583,6 +583,13 @@ const hubAccountLimits = (
   };
 };
 
+// Users often paste the hub's web panel URL, which ends in management.html.
+export function managementBaseUrl(value: string) {
+  const base = URL.parse(value);
+  if (!base || base.origin === "null") return undefined;
+  return base.origin + base.pathname.replace(/(\/management\.html)?\/?$/i, "");
+}
+
 export const makeCliproxyApi = Effect.gen(function* () {
   const client = yield* HttpClient.HttpClient;
   const digest = yield* Digest.Digest;
@@ -592,10 +599,8 @@ export const makeCliproxyApi = Effect.gen(function* () {
   const managementUrl = (hub: CliproxyHub, path: string) =>
     Effect.try({
       try: () => {
-        const base = new URL(hub.url);
-        // Users often paste the hub's web panel URL, which ends in management.html.
-        base.pathname = base.pathname.replace(/(\/management\.html)?\/?$/i, "/");
-        return new URL(path, base).toString();
+        const base = managementBaseUrl(hub.url);
+        return new URL(path, base && `${base}/`).toString();
       },
       catch: () => new UsageLimitSourceError({ detail: "The hub URL is not valid." }),
     });
@@ -981,7 +986,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
   ): Effect.fn.Return<ReadonlyArray<HubCatalogModel>, UsageLimitSourceError> {
     return yield* managementRequest(hub, "v8/management/models").pipe(
       Effect.flatMap(decodeHubModels),
-      Effect.map((response) => {
+      Effect.flatMap((response) => {
         const models = new Map<string, HubCatalogModel>();
         for (const entry of response.data) {
           if (!Predicate.isObject(entry)) continue;
@@ -993,7 +998,11 @@ export const makeCliproxyApi = Effect.gen(function* () {
           if (serviceTiers.length > 0) models.set(id, { id, serviceTiers });
           else if (!models.has(id)) models.set(id, { id });
         }
-        return [...models.values()];
+        return response.data.length && !models.size
+          ? Effect.fail(
+              new UsageLimitSourceError({ detail: "The hub returned no valid model records." }),
+            )
+          : Effect.succeed([...models.values()]);
       }),
       Effect.mapError((error) =>
         isUsageLimitSourceError(error)

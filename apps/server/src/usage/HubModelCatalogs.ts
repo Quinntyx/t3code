@@ -9,7 +9,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import { requireSettingsSecret } from "../secrets/settingsSecretValue.ts";
 import * as Settings from "../serverSettings.ts";
-import { makeCliproxyApi } from "./cliproxyApi.ts";
+import { makeCliproxyApi, managementBaseUrl } from "./cliproxyApi.ts";
 
 // Pi launches wait on this read. A hub that answered is trusted for a minute, while a failed
 // refresh keeps the last known good catalog and retries on a short window instead of reading as
@@ -22,6 +22,8 @@ interface CachedCatalog {
   readonly url: string;
   readonly models: ReadonlyArray<HubCatalogModel>;
   readonly expiresAtMs: number;
+  readonly loadedAtMs: number;
+  readonly stale: boolean;
 }
 
 const credentialFingerprint = (config: UsageLimitSourceConfig): string =>
@@ -34,15 +36,28 @@ const catalogsFor = (
   entries: ReadonlyMap<string, CachedCatalog>,
   keys: ReadonlyArray<string>,
 ): ReadonlyArray<HubModelCatalog> => {
-  const byUrl = new Map<string, Map<string, HubCatalogModel>>();
+  const byUrl = new Map<string, CachedCatalog[]>();
   for (const key of keys) {
     const entry = entries.get(key);
-    if (entry === undefined || entry.models.length === 0) continue;
-    const models = byUrl.get(entry.url) ?? new Map<string, HubCatalogModel>();
-    for (const model of entry.models) if (!models.has(model.id)) models.set(model.id, model);
-    byUrl.set(entry.url, models);
+    if (entry) byUrl.set(entry.url, [...(byUrl.get(entry.url) ?? []), entry]);
   }
-  return [...byUrl.entries()].map(([url, models]) => ({ url, models: [...models.values()] }));
+  return [...byUrl].flatMap(([url, sources]) => {
+    // Fall back to the latest good inventory only when every credential failed.
+    const healthy = sources.filter((source) => !source.stale);
+    const latest = Math.max(...sources.map((source) => source.loadedAtMs));
+    const catalogs = healthy.length
+      ? healthy
+      : sources.filter((source) => source.loadedAtMs === latest);
+    const models = new Map<string, HubCatalogModel>();
+    for (const catalog of catalogs) {
+      for (const model of catalog.models) {
+        if (!models.has(model.id) || (model.serviceTiers && !models.get(model.id)?.serviceTiers)) {
+          models.set(model.id, model);
+        }
+      }
+    }
+    return models.size ? [{ url, models: [...models.values()] }] : [];
+  });
 };
 
 type CatalogReadResult =
@@ -83,8 +98,11 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
     const byKey = new Map<string, UsageLimitSourceConfig>();
     for (const config of Object.values(settings.usageLimitSources)) {
       if (!config.enabled) continue;
-      const key = sourceKey(config);
-      if (!byKey.has(key)) byKey.set(key, config);
+      const url = managementBaseUrl(config.url);
+      if (url === undefined) continue;
+      const source = { ...config, url };
+      const key = sourceKey(source);
+      if (!byKey.has(key)) byKey.set(key, source);
     }
     return [...byKey.entries()];
   };
@@ -115,6 +133,8 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
                 {
                   url: config.url,
                   models: result.models,
+                  stale: false,
+                  loadedAtMs: finishedAt,
                   expiresAtMs: finishedAt + CATALOG_TTL_MS,
                 },
               ] as const;
@@ -124,6 +144,8 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
                 {
                   models: entry !== undefined ? entry.models : [],
                   url: config.url,
+                  stale: true,
+                  loadedAtMs: entry?.loadedAtMs ?? -1,
                   expiresAtMs: finishedAt + RETRY_TTL_MS,
                 },
               ] as const;

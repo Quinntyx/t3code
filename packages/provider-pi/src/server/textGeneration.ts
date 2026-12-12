@@ -6,10 +6,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { ProviderDriverKind, TextGenerationError } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import {
-  fastVariantDispatchModel,
-  getModelSelectionStringOptionValue,
-} from "@t3tools/shared/model";
+import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import {
   brokenVersionDetail,
   noCompatibilityPolicy,
@@ -22,7 +19,7 @@ import type { PiSettings } from "../settings.ts";
 import { makePiRpcConnection, piRecordField, piRecordString, resolvePiModelSlug } from "./rpc.ts";
 import { buildPiRpcLaunch, resolvePiLaunchArgs } from "./mcpInjection.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
-import { isPiThinkingLevel } from "./modelCapabilities.ts";
+import { isPiThinkingLevel, piDispatchModel } from "./modelCapabilities.ts";
 import { runPiVersionCommand } from "./status.ts";
 
 const PI_TIMEOUT_MS = 180_000;
@@ -97,15 +94,14 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
         env: launch.env,
       }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 
-      // Text generation runs Pi without extensions and cannot send a tier, so a saved Fast flag
-      // keeps the `:fast` sibling here even where chat turns would use the base's tier.
-      const model = fastVariantDispatchModel(modelSelection);
-      if (model !== "default") {
+      if (modelSelection.model !== "default") {
         // Reject unusable custom slugs; silently using Pi's default would misreport the requested model.
         const inventory = yield* connection
           .request({ type: "get_available_models" })
           .pipe(Effect.orElseSucceed(() => undefined));
-        const parsed = resolvePiModelSlug(model, piRecordField(inventory, "models"));
+        const models = piRecordField(inventory, "models");
+        const model = piDispatchModel(modelSelection, Array.isArray(models) ? models : null);
+        const parsed = resolvePiModelSlug(model, models);
         if (parsed === null) {
           return yield* new TextGenerationError({
             operation,

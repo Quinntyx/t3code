@@ -94,6 +94,26 @@ describe("Pi hub model catalogs", () => {
     ]);
   });
 
+  it("adds each mount's models once, preferring configured ids then the first catalog", async () => {
+    const a = { ...sol, baseUrl: "http://hub.test/a/v1" };
+    const b = { ...sol, id: "manual", baseUrl: "http://hub.test/b/v1" };
+    const env = withHubModelsEnvironment({}, [
+      { url: "http://hub.test/a", models: [{ id: "one" }, { id: "manual" }] },
+      { url: "http://hub.test/b", models: [{ id: "two" }, { id: "one" }] },
+    ]);
+    for (const models of [
+      [a, b],
+      [b, a],
+    ]) {
+      const registered = await startSession(env, models);
+      assert.equal(registered.length, 1);
+      assert.deepEqual(
+        registered[0]?.config.models.map(({ id, baseUrl }) => [id, baseUrl]),
+        [...models.map(({ id, baseUrl }) => [id, baseUrl]), ["one", a.baseUrl], ["two", b.baseUrl]],
+      );
+    }
+  });
+
   it("clones hub models from a model on the hub's host and never writes virtual models", async () => {
     const elsewhere = { ...sol, id: "local-model", baseUrl: "http://hub.test:8317/other/v1" };
     const env = withHubModelsEnvironment({}, [

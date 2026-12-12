@@ -3,9 +3,10 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeUtil from "node:util";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import {
-  fastVariantDispatchModel,
+  getModelSelectionBooleanOptionValue,
   getModelSelectionStringOptionValue,
   readCustomModelEntries,
+  selectedServiceTier,
 } from "@t3tools/shared/model";
 import { readToolOutputImage } from "@t3tools/shared/toolOutput";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
@@ -89,7 +90,7 @@ import {
 } from "./mcpInjection.ts";
 import { PI_FILE_CHANGE_TOOLS, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
 import { withHubModelsEnvironment } from "./discoverExtensionSource.ts";
-import { piSpeedTiers } from "./modelCapabilities.ts";
+import { piDispatchModel, piModelSlug, piSpeedTiers } from "./modelCapabilities.ts";
 import { piFailureClassification } from "./usageLimits.ts";
 
 export const PI_PROVIDER = ProviderDriverKind.make("pi");
@@ -953,22 +954,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       let currentHubModels = hubModels;
       // Pi's current record of the model it runs, which can change under one slug when Pi reloads.
       let runningModel: unknown = undefined;
-      const piModelSlug = (model: unknown) =>
-        `${recordString(model, "provider")}/${recordString(model, "id")}`;
-      const serviceTierIds = (slug: string) => {
-        const model =
-          runningModel !== undefined && piModelSlug(runningModel) === slug
-            ? runningModel
-            : discoveredModels?.find((entry) => piModelSlug(entry) === slug);
-        return piSpeedTiers(model, currentHubModels).map((tier) => tier.id);
-      };
-      // As in the picker, a base with its own speed tiers is not paired with its `:fast` sibling.
       const dispatchModel = (selection: ModelSelection) =>
-        fastVariantDispatchModel(
-          selection,
-          (slug) =>
-            (availableModels?.has(slug) ?? true) && serviceTierIds(selection.model).length === 0,
-        );
+        piDispatchModel(selection, discoveredModels, {
+          runningModel,
+          availableModels,
+          hubModels: currentHubModels,
+        });
       let nextPromptId = 0;
       const pendingPromptResponses: Array<PiPromptSend & { readonly id: string }> = [];
       const pendingCompactResponses: Array<{
@@ -3578,19 +3569,23 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const applySelection = Effect.fnUntraced(function* (modelSelection: ModelSelection) {
         currentHubModels = yield* host.cachedHubModels ?? Effect.succeed(currentHubModels);
         const thinking = getModelSelectionStringOptionValue(modelSelection, "thinking");
-        // Fast on a paired catalog model runs its exact `:fast` sibling slug.
-        const model = dispatchModel(modelSelection);
+        // A reload can change either side of a legacy Fast pair without changing either slug.
+        const legacyFast =
+          getModelSelectionBooleanOptionValue(modelSelection, "fastMode") === true &&
+          getModelSelectionStringOptionValue(modelSelection, "serviceTier") === undefined;
+        if (legacyFast) yield* discoverModels();
         // pi.setModel and /preset can change the model without an RPC event.
         // Confirm cached selections against Pi before skipping them.
         const modelCached =
-          modelSelection.model !== PI_INHERIT_MODEL_SLUG && model === appliedModel;
+          modelSelection.model !== PI_INHERIT_MODEL_SLUG &&
+          (legacyFast || modelSelection.model === appliedModel);
         let modelDrifted = false;
         if (modelCached || (thinking !== undefined && thinking === appliedThinking)) {
           const state = yield* request({ type: "get_state" });
           const stateModel = recordField(state, "model");
           const piModel = `${recordString(stateModel, "provider")}/${recordString(stateModel, "id")}`;
           modelDrifted = modelCached && piModel !== appliedModel;
-          if (!modelDrifted) runningModel = stateModel;
+          runningModel = stateModel;
           appliedThinking = recordString(state, "thinkingLevel") ?? null;
         }
         if (modelSelection.model === PI_INHERIT_MODEL_SLUG) {
@@ -3616,9 +3611,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             yield* request({ type: "set_thinking_level", level: baselineThinking });
             appliedThinking = baselineThinking;
           }
-        } else if (modelDrifted || model !== appliedModel) {
+        } else if (modelDrifted || dispatchModel(modelSelection) !== appliedModel) {
           // Extensions and models.json edits can add providers after the first discovery.
-          if (findReportedPiModel(model, discoveredModels) === undefined) {
+          if (
+            !legacyFast &&
+            findReportedPiModel(modelSelection.model, discoveredModels) === undefined
+          ) {
             yield* discoverModels();
           }
           const resolvedModel = dispatchModel(modelSelection);
@@ -3668,12 +3666,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           yield* request({ type: "set_thinking_level", level: thinking });
           appliedThinking = thinking;
         }
-        const requestedTier = getModelSelectionStringOptionValue(modelSelection, "serviceTier");
-        // Only a tier the running model offers is sent; Standard sends none.
         const serviceTier =
-          requestedTier !== undefined &&
-          serviceTierIds(dispatchModel(modelSelection)).includes(requestedTier)
-            ? requestedTier
+          appliedModel === modelSelection.model && piModelSlug(runningModel) === appliedModel
+            ? (selectedServiceTier(
+                modelSelection.options,
+                piSpeedTiers(runningModel, currentHubModels),
+              ) ?? null)
             : null;
         if (serviceTier !== null || serviceTierMayBeSet) {
           serviceTierMayBeSet = true;

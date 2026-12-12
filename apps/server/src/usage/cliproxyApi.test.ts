@@ -1047,10 +1047,10 @@ describe("CLIProxyAPI v8 provider discovery", () => {
           id: "gpt-6.2-sol",
           serviceTiers: [
             { id: "priority", name: "Fast", description: "2x speed" },
-            { id: "ultrafast", name: "ultrafast" },
+            { id: "ultrafast", name: "Ultrafast" },
           ],
         },
-        { id: "deepseek-v4.1-flash-1017", serviceTiers: [{ id: "fast", name: "fast" }] },
+        { id: "deepseek-v4.1-flash-1017", serviceTiers: [{ id: "fast", name: "Fast" }] },
         { id: "mimo-v2.6-pro" },
         { id: "explode-mid" },
         { id: "z-ai/glm-5.3-flash" },

@@ -54,6 +54,41 @@ describe("descriptor helpers", () => {
     ).toEqual([{ id: "fastMode", value: true }]);
   });
 
+  it.each([
+    ["fast", undefined, "fast"],
+    ["priority", undefined, "priority"],
+    ["priority", "default", "default"],
+    ["flex", undefined, "default"],
+  ] as const)(
+    "resolves a saved Fast flag with tier %s and override %s",
+    (id, override, expected) => {
+      const selections = [
+        { id: "fastMode", value: true },
+        ...(override ? [{ id: "serviceTier", value: override }] : []),
+      ];
+      const descriptors = getProviderOptionDescriptors({
+        caps: createModelCapabilities({
+          optionDescriptors: [
+            {
+              id: "serviceTier",
+              type: "select",
+              label: "Speed",
+              options: [
+                { id: "default", label: "Standard", isDefault: true },
+                { id, label: id },
+              ],
+            },
+          ],
+        }),
+        selections,
+      });
+      expect(getProviderOptionCurrentValue(descriptors[0])).toBe(expected);
+      expect(buildExplicitProviderOptionSelectionsFromDescriptors(descriptors, selections)).toEqual(
+        id === "flex" ? undefined : [{ id: "serviceTier", value: expected }],
+      );
+    },
+  );
+
   it("dispatches an old Ultracode effort as Extra High with the Ultracode toggle", () => {
     const legacy = [{ id: "effort", value: "ultracode" }];
     const descriptors = getProviderOptionDescriptors({

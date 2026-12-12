@@ -370,6 +370,8 @@ describe("PiProvider", () => {
           { provider: "columbia-codex", id: "gpt-6.1-sol:fast" },
           { provider: "hub", id: "gpt-6.2-sol", baseUrl: "http://hub.test:8317/v1" },
           { provider: "hub", id: "gpt-6.2-sol:fast", baseUrl: "http://hub.test:8317/v1" },
+          { provider: "hub", id: "x", baseUrl: "http://hub.test:8317/a/v1" },
+          { provider: "hub", id: "x:fast", baseUrl: "http://hub.test:8317/b/v1" },
         ],
       });
       const hubModels = [
@@ -392,6 +394,8 @@ describe("PiProvider", () => {
           "columbia-codex/gpt-6.1-sol:fast",
           "hub/gpt-6.2-sol",
           "hub/gpt-6.2-sol:fast",
+          "hub/x",
+          "hub/x:fast",
         ],
       );
       // The hub's tiers give its model a speed picker, and its `:fast` sibling stays listed.

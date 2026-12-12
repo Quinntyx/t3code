@@ -1,5 +1,6 @@
 import {
   type ModelCapabilities,
+  type ModelSelection,
   type ProviderOptionChoice,
   type ProviderOptionDescriptor,
 } from "@t3tools/contracts";
@@ -9,7 +10,11 @@ import {
   normalizeServiceTiers,
   STANDARD_SERVICE_TIER,
 } from "@t3tools/provider-core/server/ProviderHost";
-import { createModelCapabilities } from "@t3tools/shared/model";
+import {
+  createModelCapabilities,
+  fastVariantDispatchModel,
+  getModelSelectionStringOptionValue,
+} from "@t3tools/shared/model";
 import * as Predicate from "effect/Predicate";
 
 import { hubMount } from "./discoverExtensionSource.ts";
@@ -36,6 +41,46 @@ const PI_THINKING_LEVEL_LABELS: Record<PiThinkingLevel, string> = {
 export const EMPTY_PI_MODEL_CAPABILITIES: ModelCapabilities = createModelCapabilities({
   optionDescriptors: [],
 });
+
+export function canPairPiModels(baseUrl: unknown, siblingUrl: unknown) {
+  return (
+    !baseUrl ||
+    !siblingUrl ||
+    baseUrl === siblingUrl ||
+    (hubMount(baseUrl, "api") !== undefined &&
+      hubMount(baseUrl, "api") === hubMount(siblingUrl, "api"))
+  );
+}
+
+export const piModelSlug = (model: unknown) =>
+  `${recordField(model, "provider")}/${recordField(model, "id")}`;
+
+export function piDispatchModel(
+  selection: ModelSelection,
+  models: ReadonlyArray<unknown> | null,
+  session?: {
+    readonly runningModel: unknown;
+    readonly availableModels: ReadonlySet<string> | null;
+    readonly hubModels: ReadonlyArray<HubModelCatalog>;
+  },
+) {
+  if (getModelSelectionStringOptionValue(selection, "serviceTier") !== undefined)
+    return selection.model;
+  const modelRecord = (slug: string) =>
+    session?.runningModel && piModelSlug(session.runningModel) === slug
+      ? session.runningModel
+      : models?.find((entry) => piModelSlug(entry) === slug);
+  return fastVariantDispatchModel(selection, (slug) => {
+    const base = modelRecord(selection.model);
+    const sibling = modelRecord(slug);
+    return (
+      (session?.availableModels?.has(slug) ?? (models === null || sibling !== undefined)) &&
+      piSpeedTiers(base, session?.hubModels).length === 0 &&
+      (!base || !sibling || recordField(base, "provider") === recordField(sibling, "provider")) &&
+      canPairPiModels(recordField(base, "baseUrl"), recordField(sibling, "baseUrl"))
+    );
+  });
+}
 
 export function piModelCapabilities(
   model: unknown,
@@ -82,7 +127,7 @@ export function piSpeedTiers(
   if (own.length || !hubModels.length) return own;
   const mount = hubMount(recordField(model, "baseUrl"), "api");
   if (!mount) return [];
-  const catalog = hubModels.findLast((hub) => hubMount(hub.url, "management") === mount);
+  const catalog = hubModels.find((hub) => hubMount(hub.url, "management") === mount);
   const id = recordField(model, "id");
   return catalog?.models.find((entry) => entry.id === id)?.serviceTiers ?? [];
 }

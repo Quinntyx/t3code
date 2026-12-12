@@ -313,7 +313,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     description: "Set the service tier T3 Code sends with provider requests",
     handler: async (args, ctx) => {
       const id = args.trim();
-      serviceTier = id ? { id, model: modelKey(ctx.model) } : undefined;
+      serviceTier = id && ctx.model ? { id, model: modelKey(ctx.model) } : undefined;
     },
   });
 
@@ -336,7 +336,8 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
         }
       }
     }
-    if (serviceTier !== undefined && serviceTier.model === modelKey(ctx.model)) {
+    if (serviceTier !== undefined && serviceTier.model === modelKey(ctx.model) &&
+        (replacement.model === undefined || replacement.model === ctx.model?.id)) {
       replacement.service_tier = serviceTier.id;
       changed = true;
     }

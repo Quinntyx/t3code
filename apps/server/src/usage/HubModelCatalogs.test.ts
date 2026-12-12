@@ -229,6 +229,23 @@ it.effect(
         },
       ]);
       assert.equal(hub.reads.length - prevReads, 2);
+
+      // The first credential stops working while a second one serves the same mount.
+      hub.answers.set(HUB, "failing");
+      yield* TestClock.adjust(Duration.seconds(60));
+      yield* catalogs;
+      hub.answers.set(HUB, { models: ["cliproxyapi/from-working-key", "added"] });
+      yield* settings.updateSettings({
+        usageLimitSources: {
+          [sourceId("alias")]: hubConfig(`${HUB}/management.html`, true, "new-key"),
+        },
+      });
+      assert.deepEqual(yield* catalogs, [
+        { url: HUB, models: [{ id: "cliproxyapi/from-working-key" }, { id: "added" }] },
+      ]);
+      hub.answers.set(HUB, { models: [{ id: " " }] });
+      yield* TestClock.adjust(Duration.seconds(60));
+      assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/from-working-key", "added"]]);
     }).pipe(Effect.provide(hub.layer));
   },
 );

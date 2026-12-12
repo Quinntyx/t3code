@@ -54,7 +54,9 @@ export function normalizeServiceTiers(value: unknown): ReadonlyArray<HubServiceT
     const description = nonEmptyString(tier["description"]);
     tiers.set(id, {
       id,
-      name: nonEmptyString(tier["name"]) ?? id,
+      name:
+        nonEmptyString(tier["name"]) ??
+        (id === "fast" || id === "priority" ? "Fast" : id === "ultrafast" ? "Ultrafast" : id),
       ...(description === undefined ? {} : { description }),
     });
   }

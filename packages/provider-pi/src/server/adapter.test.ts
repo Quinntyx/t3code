@@ -2887,6 +2887,15 @@ describe("PiAdapterV2", () => {
         { provider: "cliproxyapi", id: "glm-5.3-flash", serviceTiers: [{ id: "fast" }] },
       ]);
       yield* turn("Reloaded", "fast", 10, "cliproxyapi/glm-5.3-flash");
+      const base = { provider: "cliproxyapi", id: "gpt-6.2-sol", baseUrl: `${hub}/v1` };
+      const sibling = { ...base, id: `${base.id}:fast` };
+      fake.queueModels([base, sibling]);
+      yield* turn("Standard wins", "default", 11, "cliproxyapi/gpt-6.2-sol", true);
+      fake.queueModels([{ ...base, baseUrl: `${hub}/other/v1` }, sibling]);
+      yield* turn("Different mount", undefined, 12, "cliproxyapi/gpt-6.2-sol", true);
+      hubCatalog = [];
+      fake.queueModels([base, sibling]);
+      yield* turn("Back to sibling", undefined, 13, "cliproxyapi/gpt-6.2-sol", true);
 
       assert.deepEqual(fake.promptServiceTiers, [
         "priority",
@@ -2897,18 +2906,29 @@ describe("PiAdapterV2", () => {
         "priority",
         null,
         "priority",
-        null,
+        "priority",
         "fast",
+        null,
+        null,
+        null,
       ]);
       assert.deepEqual(
         fake
           .allRequests()
           .flatMap((request) => (request["type"] === "set_model" ? [request["modelId"]] : [])),
-        ["gpt-6.1-sol", "gpt-6.2-sol", "glm-5.3-flash", "gpt-6.2-sol", "glm-5.3-flash"],
+        [
+          "gpt-6.1-sol",
+          "gpt-6.2-sol",
+          "glm-5.3-flash",
+          "gpt-6.2-sol",
+          "glm-5.3-flash",
+          "gpt-6.2-sol",
+          "gpt-6.2-sol:fast",
+        ],
       );
       assert.deepEqual(
         fake.promptThinkingLevels,
-        Array.from({ length: 10 }, () => "high"),
+        Array.from({ length: 13 }, () => "high"),
       );
       assert.deepEqual(
         fake
@@ -2926,8 +2946,9 @@ describe("PiAdapterV2", () => {
           `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
           `/${PI_T3_SERVICE_TIER_COMMAND}`,
           `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
-          `/${PI_T3_SERVICE_TIER_COMMAND}`,
+          `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
           `/${PI_T3_SERVICE_TIER_COMMAND} fast`,
+          `/${PI_T3_SERVICE_TIER_COMMAND}`,
         ],
       );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
