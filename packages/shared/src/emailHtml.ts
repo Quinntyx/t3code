@@ -201,23 +201,16 @@ function renderInlineHtml(
       continue;
     }
 
-    // Single-backtick spans are parsed natively by `parseInlineMarkdown` (so `**\`x\`**` matches TipTap);
-    // multi-backtick spans (```` ``a ` b`` ````) are shielded here as literal code spans.
     if (ch === "`") {
       let ticks = 1;
       while (text[i + ticks] === "`") ticks += 1;
-      if (ticks === 1) {
-        const close = text.indexOf("`", i + 1);
-        if (close > i + 1 && !text.slice(i + 1, close).includes("\n") && text[close + 1] !== "`") {
-          shielded += text.slice(i, close + 1);
-          i = close + 1;
-          continue;
-        }
-        shielded += "`";
-        i += 1;
+      const close = findMatchingBacktickClose(text, i + ticks, ticks);
+      // Leave simple code to TipTap's inline parser, shielding spans containing other tick runs.
+      if (ticks === 1 && close > i + 1 && !text.slice(i + 1, close).includes("`")) {
+        shielded += text.slice(i, close + 1);
+        i = close + 1;
         continue;
       }
-      const close = findMatchingBacktickClose(text, i + ticks, ticks);
       if (close !== -1) {
         let contentStart = i + ticks;
         let contentEnd = close;
@@ -472,6 +465,19 @@ function renderListHtml(list: PendingList, resolveInlineImage?: InlineImageResol
       ? "margin:0 0 12px 0;padding-left:4px;list-style-type:none;"
       : TAG_INLINE_STYLES.ul;
   return `<ul style="${style}">\n${itemsHtml}\n</ul>`;
+}
+
+export function renderedEmailImageIds(markdown: string): ReadonlySet<string> {
+  const referenced = new Set<string>();
+  if (markdown.includes("t3-email-image://")) {
+    renderEmailMarkdownToHtml(markdown, {
+      resolveInlineImage(id) {
+        referenced.add(id);
+        return null;
+      },
+    });
+  }
+  return referenced;
 }
 
 export interface RenderEmailHtmlOptions {

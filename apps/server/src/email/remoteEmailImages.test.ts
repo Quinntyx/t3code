@@ -108,6 +108,7 @@ it("enforces strict IPv4/IPv6 SSRF allowlist, single-pass entity decoding, and s
     '<textarea><img src="https://textarea.example/c.png"></textarea>',
     '<img data-note=\'src="https://fake.example/attr.png"\' alt="a > b" src="https://real.example/ok.png">',
   ].join("\n");
+  expect(extractHtmlImageUrls('<img src src="https://ignored.example/a">').listed).toEqual([]);
   const tricky = extractHtmlImageUrls(trickyHtml);
   expect(tricky.listed).toEqual([{ url: "https://real.example/ok.png", alt: "a > b" }]);
 
@@ -120,6 +121,13 @@ it("enforces strict IPv4/IPv6 SSRF allowlist, single-pass entity decoding, and s
   expect(extracted.allByUrl.has("https://cdn.example.com/21.png")).toBe(true);
   expect(detectRasterImageMime(VALID_PNG)).toBe("image/png");
   const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64");
+  const headerOnly = Buffer.from(
+    "524946461600000057454250565038580a00000000000000000000000000",
+    "hex",
+  );
+  expect(visionImageMime(headerOnly)).toBeNull();
+  const webp = Buffer.from("UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAcQ/Y/+ByKi/wEA", "base64");
+  expect(visionImageMime(webp)).toBe("image/webp");
   expect(visionImageMime(gif)).toBe("image/gif");
   expect(visionImageMime(Buffer.from("474946383961010001000000002c3b", "hex"))).toBeNull();
   expect(visionImageMime(Buffer.concat([gif.subarray(0, -3), gif.subarray(-1)]))).toBeNull();

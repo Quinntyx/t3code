@@ -110,6 +110,32 @@ function hasGifFrames(data: Buffer): boolean {
   return false;
 }
 
+function hasWebpFrame(data: Buffer, start: number, end: number, insideFrame = false): boolean {
+  let found = false;
+  let pos = start;
+  while (pos + 8 <= end) {
+    const tag = data.toString("latin1", pos, pos + 4);
+    const length = data.readUInt32LE(pos + 4);
+    pos += 8;
+    if (pos + length > end) return false;
+    if (tag === "VP8 " || tag === "VP8L") {
+      if (
+        tag === "VP8 "
+          ? length <= 10 || data.readUIntBE(pos + 3, 3) !== 0x9d012a
+          : length <= 5 || data[pos] !== 0x2f
+      )
+        return false;
+      found = true;
+    } else if (tag === "ANMF") {
+      if (insideFrame || length <= 16 || !hasWebpFrame(data, pos + 16, pos + length, true))
+        return false;
+      found = true;
+    }
+    pos += length + (length % 2);
+  }
+  return found && pos === end;
+}
+
 // File previews can sniff a prefix; native model blocks require bounded dimensions and a complete container.
 export function visionImageMime(bytes: Uint8Array): SupportedMcpImageMimeType | null {
   if (bytes.length > MAX_MCP_EMAIL_IMAGE_BYTES) return null;
@@ -144,7 +170,7 @@ export function visionImageMime(bytes: Uint8Array): SupportedMcpImageMimeType | 
     case "image/gif":
       return hasGifFrames(data) ? mime : null;
     case "image/webp":
-      return data.readUInt32LE(4) + 8 === data.length && data.readUInt32LE(16) <= data.length - 20
+      return data.readUInt32LE(4) + 8 === data.length && hasWebpFrame(data, 12, data.length)
         ? mime
         : null;
   }
@@ -359,7 +385,7 @@ export function extractHtmlImageUrls(
       }
       const attrName = html.slice(attrStart, i).toLowerCase();
       while (i < len && isHtmlSpace(html[i])) i += 1;
-      let attrValue: string | undefined;
+      let attrValue = "";
       if (html[i] === "=") {
         i += 1;
         while (i < len && isHtmlSpace(html[i])) i += 1;
@@ -383,7 +409,7 @@ export function extractHtmlImageUrls(
           attrValue = html.slice(valStart, i);
         }
       }
-      if (isImg && attrValue !== undefined) {
+      if (isImg) {
         // HTML5 ignores duplicate attributes after the first occurrence.
         if (attrName === "src" && rawSrc === undefined) {
           rawSrc = decodeHtmlEntitiesBasic(attrValue).trim();

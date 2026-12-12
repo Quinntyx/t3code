@@ -148,9 +148,23 @@ async function sniffRegularFileRasterMime(
 }
 
 /** Opens a regular file, enforces size bounds on the handle, and reads its bytes. */
-async function readRegularFileBytes(filePath: string, maxBytes: number): Promise<Uint8Array> {
+async function readRegularFileBytes(
+  filePath: string,
+  maxBytes: number,
+  expected?: { readonly dev: bigint; readonly ino: bigint },
+): Promise<Uint8Array> {
   const handle = await openRegularFile(filePath);
   try {
+    if (expected) {
+      const opened = await handle.stat({ bigint: true });
+      if (
+        opened.dev !== expected.dev ||
+        opened.ino !== expected.ino ||
+        (await NodeFSP.realpath(filePath)) !== filePath
+      ) {
+        throw new Error("Workspace file changed during attachment validation.");
+      }
+    }
     const stat = await handle.stat();
     if (stat.size < 1 || stat.size > maxBytes) {
       throw new Error(`File size (${stat.size} bytes) is out of bounds.`);
@@ -387,16 +401,15 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
       const settings = yield* serverSettings.value.getSettings.pipe(
         Effect.orElseSucceed(() => null),
       );
-      if (settings !== null) {
-        const configuredFiles = [settings.emailAccountsFile, settings.emailNotmuchConfigFile]
-          .filter((file): file is string => typeof file === "string" && file.trim().length > 0)
-          .map((file) => pathMod.resolve(expandHomePath(pathMod, file.trim())));
-        for (const configured of configuredFiles) {
-          const configuredReal = yield* fs
-            .realPath(configured)
-            .pipe(Effect.orElseSucceed(() => configured));
-          if (realPath === configured || realPath === configuredReal) return true;
-        }
+      if (settings === null) return true;
+      const configuredFiles = [settings.emailAccountsFile, settings.emailNotmuchConfigFile]
+        .filter((file): file is string => typeof file === "string" && file.trim().length > 0)
+        .map((file) => pathMod.resolve(expandHomePath(pathMod, file.trim())));
+      for (const configured of configuredFiles) {
+        const configuredReal = yield* fs
+          .realPath(configured)
+          .pipe(Effect.orElseSucceed(() => configured));
+        if (realPath === configured || realPath === configuredReal) return true;
       }
     }
     const base = pathMod.basename(realPath).toLowerCase();
@@ -462,7 +475,9 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
           onInvalid(`Attachment "${inputPath}" exceeds the 25 MiB email attachment limit.`),
         );
       }
-      return { realPath, statBytes };
+      if (Option.isNone(stat.ino))
+        return yield* Effect.fail(onDenied("Cannot verify attachment file identity."));
+      return { realPath, dev: stat.dev, ino: stat.ino.value };
     },
   );
 
@@ -581,7 +596,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
         }
         const fs = fileSystem.value;
         const pathMod = pathService.value;
-        const { realPath } = yield* validateHostFileInWorkspace(
+        const verified = yield* validateHostFileInWorkspace(
           input.path,
           workspaceCwd,
           fs,
@@ -589,8 +604,9 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
           (detail) => mcpFailure("capability_denied", detail),
           (detail) => mcpFailure("invalid_request", detail),
         );
+        const { realPath } = verified;
         const bytes = yield* Effect.tryPromise({
-          try: () => readRegularFileBytes(realPath, MAX_EMAIL_ATTACHMENT_BYTES),
+          try: () => readRegularFileBytes(realPath, MAX_EMAIL_ATTACHMENT_BYTES, verified),
           catch: () => mcpFailure("invalid_request", `Could not read attachment "${input.path}".`),
         });
         if (bytes.byteLength < 1 || bytes.byteLength > MAX_EMAIL_ATTACHMENT_BYTES) {
@@ -683,7 +699,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
       bytes: Uint8Array,
     ) {
       if (Option.isNone(serverConfig) || Option.isNone(fileSystem)) {
-        return undefined;
+        return yield* mcpFailure("orchestration_error", "Attachment storage is unavailable.");
       }
       const detectedImageMime = detectRasterImageMime(bytes);
       const rawExt =
@@ -691,7 +707,8 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
         attachmentFileExtension(filename);
       const normalizedExt = rawExt.replace(/^\.+/, "").toLowerCase() || "bin";
       const candidateId = createAttachmentId(threadId, normalizedExt);
-      if (candidateId === null) return undefined;
+      if (candidateId === null)
+        return yield* mcpFailure("invalid_request", "Invalid attachment ID.");
       const targetPath = resolveAttachmentPath({
         attachmentsDir: serverConfig.value.attachmentsDir,
         attachment: {
@@ -702,7 +719,8 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
           sizeBytes: bytes.byteLength,
         },
       });
-      if (targetPath === null) return undefined;
+      if (targetPath === null)
+        return yield* mcpFailure("invalid_request", "Invalid attachment path.");
       yield* fileSystem.value
         .makeDirectory(serverConfig.value.attachmentsDir, { recursive: true })
         .pipe(
@@ -739,7 +757,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
               account: item.account,
               messageId: item.messageId,
               part: item.part,
-              ...(stagedAttachmentId !== undefined ? { stagedAttachmentId } : {}),
+              stagedAttachmentId,
             },
           });
         } else {
@@ -752,7 +770,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
             source: {
               kind: "host_file" as const,
               path: item.realPath,
-              ...(stagedAttachmentId !== undefined ? { stagedAttachmentId } : {}),
+              stagedAttachmentId,
             },
           });
         }
@@ -763,12 +781,32 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
     return { attachments, stagedPaths };
   });
 
+  const resolveAttachmentDiskPath = Effect.fn("EmailAttachments.resolveAttachmentDiskPath")(
+    function* (threadId: ThreadId, att: OrchestrationV2EmailAttachment) {
+      const id = ownedDraftAttachmentId(att);
+      const filePath =
+        id !== null && isAttachmentOwnedByThread(threadId, id) && Option.isSome(serverConfig)
+          ? resolveAttachmentPathById({
+              attachmentsDir: serverConfig.value.attachmentsDir,
+              attachmentId: id,
+            })
+          : null;
+      if (filePath === null) {
+        return yield* new EmailRequestError({
+          reason: "invalid_attachment",
+          detail: `No staged copy of "${att.filename}" is available. Remove and reattach it.`,
+        });
+      }
+      return filePath;
+    },
+  );
+
   const normalizeClientAttachments = Effect.fn("EmailAttachments.normalizeClientAttachments")(
     function* (
       threadId: ThreadId,
       existing: ReadonlyArray<OrchestrationV2EmailAttachment>,
       incoming: ReadonlyArray<OrchestrationV2EmailAttachment>,
-      workspaceCwd: string | null = null,
+      mode: "save" | "send" | "discard",
     ) {
       if (incoming.length > MAX_EMAIL_ATTACHMENTS) {
         return yield* new EmailRequestError({
@@ -837,6 +875,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
         normalized.push(resolved);
         return null;
       };
+      const newInboxParts: Array<OrchestratorMcpEmailAttachmentInput> = [];
       const pendingClaims: Array<{
         readonly filename: string;
         readonly currentPath: string;
@@ -855,24 +894,12 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
       const withClientDisposition = Effect.fn("emailAttachments.withClientDisposition")(function* (
         base: OrchestrationV2EmailAttachment,
         requested: OrchestrationV2EmailAttachment,
-        verify?: {
-          readonly filePath?: string;
-          readonly bytes?: Uint8Array;
-        },
+        filePath: string,
       ) {
         if (requested.disposition === "inline") {
           let effectiveMime = base.mimeType;
-          if (verify?.bytes !== undefined) {
-            const detected = detectRasterImageMime(verify.bytes);
-            if (detected === null) {
-              return yield* new EmailRequestError({
-                reason: "invalid_attachment",
-                detail: `Only PNG, JPEG, GIF, and WebP images can be embedded inline ("${base.filename}").`,
-              });
-            }
-            effectiveMime = detected;
-          } else if (verify?.filePath !== undefined && base.disposition !== "inline") {
-            const detected = yield* sniffInlineRasterMime(verify.filePath, base.filename);
+          if (base.disposition !== "inline") {
+            const detected = yield* sniffInlineRasterMime(filePath, base.filename);
             if (detected === null) {
               return yield* new EmailRequestError({
                 reason: "invalid_attachment",
@@ -903,138 +930,31 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
       for (const att of incoming) {
         const trusted = trustedVersion(att);
         if (isEmailRequestError(trusted)) return yield* trusted;
-        if (att.source.kind === "host_file") {
-          if (trusted === undefined) {
-            return yield* new EmailRequestError({
-              reason: "invalid_attachment",
-              detail: `Unrecognized host attachment "${att.filename}".`,
-            });
-          }
-          let verifyHost: { readonly filePath?: string } | undefined;
-          if (att.disposition === "inline" && trusted.disposition !== "inline") {
-            if (
-              trusted.source.kind === "host_file" &&
-              trusted.source.stagedAttachmentId !== undefined &&
-              isAttachmentOwnedByThread(threadId, trusted.source.stagedAttachmentId) &&
-              Option.isSome(serverConfig)
-            ) {
-              const stagedPath = resolveAttachmentPathById({
-                attachmentsDir: serverConfig.value.attachmentsDir,
-                attachmentId: trusted.source.stagedAttachmentId,
-              });
-              if (stagedPath !== null) {
-                verifyHost = { filePath: stagedPath };
-              }
-            }
-            if (
-              verifyHost === undefined &&
-              trusted.source.kind === "host_file" &&
-              Option.isSome(fileSystem) &&
-              Option.isSome(pathService)
-            ) {
-              const validated = yield* validateHostFileInWorkspace(
-                trusted.source.path,
-                workspaceCwd,
-                fileSystem.value,
-                pathService.value,
-                (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
-                (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
-              );
-              verifyHost = { filePath: validated.realPath };
-            }
-          }
-          const dupErr = pushUnique(yield* withClientDisposition(trusted, att, verifyHost));
-          if (dupErr !== null) return yield* dupErr;
-          continue;
-        }
-        if (att.source.kind === "inbox_part") {
+        if (att.source.kind !== "uploaded") {
           if (trusted !== undefined) {
-            const stagedPath =
-              trusted.source.kind === "inbox_part" &&
-              trusted.source.stagedAttachmentId !== undefined &&
-              isAttachmentOwnedByThread(threadId, trusted.source.stagedAttachmentId) &&
-              Option.isSome(serverConfig)
-                ? resolveAttachmentPathById({
-                    attachmentsDir: serverConfig.value.attachmentsDir,
-                    attachmentId: trusted.source.stagedAttachmentId,
-                  })
-                : null;
-            let verifyInbox:
-              | {
-                  readonly filePath?: string;
-                  readonly bytes?: Uint8Array;
-                }
-              | undefined = stagedPath !== null ? { filePath: stagedPath } : undefined;
-            if (
-              verifyInbox === undefined &&
-              att.disposition === "inline" &&
-              trusted.disposition !== "inline" &&
-              Option.isSome(inbox)
-            ) {
-              const extractedExisting = yield* inbox.value
-                .attachmentBytes({
-                  account: att.source.account,
-                  messageId: att.source.messageId,
-                  part: att.source.part,
-                  maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
-                })
-                .pipe(
-                  Effect.mapError(
-                    (cause) =>
-                      new EmailRequestError({
-                        reason: "invalid_attachment",
-                        detail: cause.message,
-                        cause,
-                      }),
-                  ),
-                );
-              verifyInbox = { bytes: extractedExisting.bytes };
-            }
-            const dupErr = pushUnique(yield* withClientDisposition(trusted, att, verifyInbox));
+            const path = yield* resolveAttachmentDiskPath(threadId, trusted);
+            const dupErr = pushUnique(yield* withClientDisposition(trusted, att, path));
             if (dupErr !== null) return yield* dupErr;
             continue;
           }
-          if (Option.isNone(inbox)) {
+          // Only an edit may import new mailbox bytes. Send must use a snapshot already on the card.
+          if (
+            att.source.kind !== "inbox_part" ||
+            mode === "send" ||
+            existing.some((other) => other.id === att.id)
+          ) {
             return yield* new EmailRequestError({
               reason: "invalid_attachment",
-              detail: "Inbox access is unavailable for this attachment.",
+              detail: `Unrecognized attachment version for "${att.filename}".`,
             });
           }
-          const extracted = yield* inbox.value
-            .attachmentBytes({
-              account: att.source.account,
-              messageId: att.source.messageId,
-              part: att.source.part,
-              maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
-            })
-            .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new EmailRequestError({
-                    reason: "invalid_attachment",
-                    detail: cause.message,
-                    cause,
-                  }),
-              ),
-            );
-          // Construct an explicit allowlisted source object (never spreading untrusted client
-          // payload fields such as `stagedAttachmentId`).
-          const cleanInboxBase: OrchestrationV2EmailAttachment = {
+          newInboxParts.push({
             id: att.id,
-            filename: att.filename || extracted.filename || `attachment-${att.source.part}`,
-            mimeType: emailAttachmentHeader(extracted.contentType) || att.mimeType,
-            sizeBytes: extracted.bytes.byteLength,
-            source: {
-              kind: "inbox_part",
-              account: att.source.account,
-              messageId: att.source.messageId,
-              part: att.source.part,
-            },
-          };
-          const dupErr = pushUnique(
-            yield* withClientDisposition(cleanInboxBase, att, { bytes: extracted.bytes }),
-          );
-          if (dupErr !== null) return yield* dupErr;
+            inboxMessage: { account: att.source.account, messageId: att.source.messageId },
+            part: att.source.part,
+            filename: att.filename,
+            inline: att.disposition === "inline",
+          });
           continue;
         }
         if (Option.isNone(serverConfig) || Option.isNone(fileSystem)) {
@@ -1079,7 +999,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
                 sizeBytes: Number(stat.size),
               },
               att,
-              { filePath: existingPath },
+              existingPath,
             ),
           );
           if (dupErr !== null) return yield* dupErr;
@@ -1131,7 +1051,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
             source: { kind: "uploaded", attachmentId: plan.finalId },
           };
           const dupErr = pushUnique(
-            yield* withClientDisposition(claimedBase, att, { filePath: plan.currentPath }),
+            yield* withClientDisposition(claimedBase, att, plan.currentPath),
           );
           if (dupErr !== null) return yield* dupErr;
           pendingClaims.push({
@@ -1146,12 +1066,29 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
           detail: `Attachment "${att.filename}" does not belong to this thread.`,
         });
       }
+      const copiedPaths: Array<string> = [];
+      if (newInboxParts.length > 0) {
+        const staged = yield* resolveAgentAttachments(
+          threadId,
+          normalized,
+          newInboxParts,
+          null,
+        ).pipe(
+          Effect.mapError(
+            (error) =>
+              new EmailRequestError({ reason: "invalid_attachment", detail: error.message }),
+          ),
+        );
+        copiedPaths.push(...staged.stagedPaths);
+        const order = new Map(incoming.map((item, index) => [item.id, index]));
+        normalized.push(...staged.attachments);
+        normalized.sort((a, b) => order.get(a.id)! - order.get(b.id)!);
+      }
       yield* validateAttachmentTotals(
         normalized,
         (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
         existing,
-      );
-      const copiedPaths: Array<string> = [];
+      ).pipe(Effect.tapError(() => cleanupStagedFiles(copiedPaths)));
       if (pendingClaims.length > 0 && Option.isSome(fileSystem)) {
         const fs = fileSystem.value;
         yield* Effect.gen(function* () {
@@ -1180,227 +1117,58 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
     },
   );
 
-  const resolveAttachmentDiskPath = Effect.fn("EmailAttachments.resolveAttachmentDiskPath")(
-    function* (
-      threadId: ThreadId,
-      att: OrchestrationV2EmailAttachment,
-      workspaceCwd: string | null,
-    ): Effect.fn.Return<string | null, EmailRequestError> {
-      if (att.source.kind === "uploaded") {
-        if (Option.isNone(serverConfig) || Option.isNone(fileSystem)) {
-          return yield* new EmailRequestError({
-            reason: "invalid_attachment",
-            detail: "Attachment storage is unavailable.",
-          });
-        }
-        if (!isAttachmentOwnedByThread(threadId, att.source.attachmentId)) {
-          return yield* new EmailRequestError({
-            reason: "invalid_attachment",
-            detail: `Attachment "${att.filename}" does not belong to this thread.`,
-          });
-        }
-        const filePath = resolveAttachmentPathById({
-          attachmentsDir: serverConfig.value.attachmentsDir,
-          attachmentId: att.source.attachmentId,
-        });
-        if (!filePath) {
-          return yield* new EmailRequestError({
-            reason: "invalid_attachment",
-            detail: `Attachment "${att.filename}" could not be found.`,
-          });
-        }
-        return filePath;
-      }
-      if (att.source.kind === "host_file") {
-        if (Option.isNone(fileSystem)) {
-          return yield* new EmailRequestError({
-            reason: "invalid_attachment",
-            detail: "Host filesystem access is unavailable.",
-          });
-        }
-        if (att.source.stagedAttachmentId !== undefined && Option.isSome(serverConfig)) {
-          if (!isAttachmentOwnedByThread(threadId, att.source.stagedAttachmentId)) {
-            return yield* new EmailRequestError({
-              reason: "invalid_attachment",
-              detail: `Staged attachment "${att.filename}" does not belong to this thread.`,
-            });
-          }
-          const stagedPath = resolveAttachmentPathById({
-            attachmentsDir: serverConfig.value.attachmentsDir,
-            attachmentId: att.source.stagedAttachmentId,
-          });
-          if (!stagedPath) {
-            return yield* new EmailRequestError({
-              reason: "invalid_attachment",
-              detail: `Staged attachment "${att.filename}" could not be found.`,
-            });
-          }
-          return stagedPath;
-        }
-        if (Option.isNone(pathService)) {
-          return yield* new EmailRequestError({
-            reason: "invalid_attachment",
-            detail: "Host filesystem access is unavailable.",
-          });
-        }
-        const validated = yield* validateHostFileInWorkspace(
-          att.source.path,
-          workspaceCwd,
-          fileSystem.value,
-          pathService.value,
-          (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
-          (detail) => new EmailRequestError({ reason: "invalid_attachment", detail }),
-        );
-        return validated.realPath;
-      }
-      if (
-        att.source.stagedAttachmentId !== undefined &&
-        Option.isSome(serverConfig) &&
-        Option.isSome(fileSystem)
-      ) {
-        if (!isAttachmentOwnedByThread(threadId, att.source.stagedAttachmentId)) {
-          return yield* new EmailRequestError({
-            reason: "invalid_attachment",
-            detail: `Staged attachment "${att.filename}" does not belong to this thread.`,
-          });
-        }
-        const stagedPath = resolveAttachmentPathById({
-          attachmentsDir: serverConfig.value.attachmentsDir,
-          attachmentId: att.source.stagedAttachmentId,
-        });
-        if (stagedPath !== null) {
-          const exists = yield* fileSystem.value
-            .exists(stagedPath)
-            .pipe(Effect.orElseSucceed(() => false));
-          if (exists) {
-            return stagedPath;
-          }
-        }
-      }
-      return null;
-    },
-  );
-
   const readAttachmentBytes = Effect.fn("EmailAttachments.readAttachmentBytes")(function* (
     threadId: ThreadId,
     att: OrchestrationV2EmailAttachment,
-    workspaceCwd: string | null,
   ) {
-    const diskPath = yield* resolveAttachmentDiskPath(threadId, att, workspaceCwd);
-    if (diskPath !== null) {
-      const content = yield* Effect.tryPromise({
-        try: () => readRegularFileBytes(diskPath, MAX_EMAIL_ATTACHMENT_BYTES),
-        catch: (cause) =>
-          new EmailRequestError({
-            reason: "invalid_attachment",
-            detail: `Could not read attachment "${att.filename}".`,
-            cause,
-          }),
-      });
-      return { contentType: att.mimeType, content };
-    }
-    if (att.source.kind !== "inbox_part" || Option.isNone(inbox)) {
-      return yield* new EmailRequestError({
-        reason: "invalid_attachment",
-        detail: "Inbox access is unavailable for this attachment.",
-      });
-    }
-    const extracted = yield* inbox.value
-      .attachmentBytes({
-        account: att.source.account,
-        messageId: att.source.messageId,
-        part: att.source.part,
-        maxBytes: MAX_EMAIL_ATTACHMENT_BYTES,
-      })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new EmailRequestError({
-              reason: "invalid_attachment",
-              detail: cause.message,
-              cause,
-            }),
-        ),
-      );
-    return {
-      contentType: att.mimeType || extracted.contentType,
-      content: extracted.bytes,
-    };
+    const diskPath = yield* resolveAttachmentDiskPath(threadId, att);
+    const content = yield* Effect.tryPromise({
+      try: () => readRegularFileBytes(diskPath, MAX_EMAIL_ATTACHMENT_BYTES),
+      catch: (cause) =>
+        new EmailRequestError({
+          reason: "invalid_attachment",
+          detail: `Could not read attachment "${att.filename}".`,
+          cause,
+        }),
+    });
+    return { contentType: att.mimeType, content };
   });
 
   const readAttachmentRange = Effect.fn("EmailAttachments.readAttachmentRange")(function* (
     threadId: ThreadId,
     att: OrchestrationV2EmailAttachment,
-    workspaceCwd: string | null,
     options: {
       readonly offset: number;
       readonly maxBytes: number;
       readonly includeImage: boolean;
     },
   ) {
-    const diskPath = yield* resolveAttachmentDiskPath(threadId, att, workspaceCwd);
-    if (diskPath !== null) {
-      const range = yield* Effect.tryPromise({
-        try: () => readRegularFileRange(diskPath, options),
-        catch: (cause) =>
-          new EmailRequestError({
-            reason: "invalid_attachment",
-            detail: `Could not read attachment "${att.filename}".`,
-            cause,
-          }),
-      });
-      if ("outOfBounds" in range) {
-        return {
-          outOfBounds: true as const,
-          totalBytes: range.totalBytes,
-          contentType: att.mimeType,
-        };
-      }
+    const diskPath = yield* resolveAttachmentDiskPath(threadId, att);
+    const range = yield* Effect.tryPromise({
+      try: () => readRegularFileRange(diskPath, options),
+      catch: (cause) =>
+        new EmailRequestError({
+          reason: "invalid_attachment",
+          detail: `Could not read attachment "${att.filename}".`,
+          cause,
+        }),
+    });
+    if ("outOfBounds" in range) {
       return {
-        outOfBounds: false as const,
-        contentType: range.fullImageMime ?? att.mimeType,
-        ...range,
-      };
-    }
-    const { contentType, content } = yield* readAttachmentBytes(threadId, att, workspaceCwd);
-    const totalBytes = content.byteLength;
-    const contentVersion = NodeCrypto.createHash("sha256").update(content).digest("base64url");
-    if (options.offset < 0 || options.offset > totalBytes) {
-      return { outOfBounds: true as const, totalBytes, contentType };
-    }
-    const detected =
-      options.includeImage && options.offset === 0 && totalBytes <= MAX_MCP_EMAIL_IMAGE_BYTES
-        ? detectRasterImageMime(content)
-        : null;
-    if (detected !== null) {
-      return {
-        outOfBounds: false as const,
-        contentType: detected,
-        totalBytes,
-        contentVersion,
-        slice: content,
-        fullImageMime: detected,
+        outOfBounds: true as const,
+        totalBytes: range.totalBytes,
+        contentType: att.mimeType,
       };
     }
     return {
       outOfBounds: false as const,
-      contentType,
-      totalBytes,
-      contentVersion,
-      slice: content.subarray(
-        options.offset,
-        Math.min(totalBytes, options.offset + options.maxBytes),
-      ),
-      fullImageMime: null,
+      contentType: range.fullImageMime ?? att.mimeType,
+      ...range,
     };
   });
 
   const resolveAttachmentsForSend = Effect.fn("EmailAttachments.resolveAttachmentsForSend")(
-    function* (
-      threadId: ThreadId,
-      attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
-      workspaceCwd: string | null,
-    ) {
+    function* (threadId: ThreadId, attachments: ReadonlyArray<OrchestrationV2EmailAttachment>) {
       if (attachments.length === 0) return [];
       if (attachments.length > MAX_EMAIL_ATTACHMENTS) {
         return yield* new EmailRequestError({
@@ -1411,7 +1179,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
       const resolved: Array<Mailer.ResolvedEmailAttachment> = [];
       let totalBytes = 0;
       for (const att of attachments) {
-        const { contentType, content } = yield* readAttachmentBytes(threadId, att, workspaceCwd);
+        const { contentType, content } = yield* readAttachmentBytes(threadId, att);
         if (content.byteLength < 1) {
           return yield* new EmailRequestError({
             reason: "invalid_attachment",

@@ -35,7 +35,7 @@ import {
   type ProviderInstanceId,
   type ThreadId,
 } from "@t3tools/contracts";
-import { renderEmailMarkdownToHtml } from "@t3tools/shared/emailHtml";
+import { renderedEmailImageIds } from "@t3tools/shared/emailHtml";
 import {
   extractEmailImageAttachmentIds,
   insertEmailImageInMarkdown,
@@ -108,15 +108,7 @@ const appendMissingInlineImageTokens = (
  * from the editor is never silently emailed as a regular file attachment.
  */
 const deliveredAttachmentFilter = (body: string) => {
-  const referenced = new Set<string>();
-  if (body.includes("t3-email-image://")) {
-    renderEmailMarkdownToHtml(body, {
-      resolveInlineImage(id) {
-        referenced.add(id);
-        return null;
-      },
-    });
-  }
+  const referenced = renderedEmailImageIds(body);
   return (att: OrchestrationV2EmailAttachment) =>
     att.disposition !== "inline" || referenced.has(att.id);
 };
@@ -1230,13 +1222,12 @@ const make = Effect.gen(function* () {
         if (findAercAccount(item.accounts, input.draft.account) === undefined) {
           return yield* new EmailRequestError({ reason: "unknown_account" });
         }
-        const workspaceCwd = yield* resolveWorkspaceCwd(loaded.thread);
         const { attachments: normalizedAttachments, claimedPaths } =
           yield* attachmentOps.normalizeClientAttachments(
             input.threadId,
             cardOwnedAttachments(item),
             input.draft.attachments ?? [],
-            workspaceCwd,
+            "save",
           );
         const nextDraft: OrchestrationV2EmailDraft = {
           account: input.draft.account,
@@ -1457,7 +1448,6 @@ const make = Effect.gen(function* () {
       return;
     }
     if (item.deliveryAttemptId) return yield* new EmailRequestError({ reason: "delivery_unknown" });
-    const workspaceCwd = yield* resolveWorkspaceCwd(loaded.thread);
 
     if (input.answer.type === "discard") {
       let discardedDraft = item.draft;
@@ -1468,7 +1458,7 @@ const make = Effect.gen(function* () {
           input.threadId,
           cardOwnedAttachments(item),
           incoming.attachments ?? [],
-          workspaceCwd,
+          "discard",
         );
         discardClaimedPaths = normalized.claimedPaths;
         discardedDraft = {
@@ -1561,13 +1551,19 @@ const make = Effect.gen(function* () {
       return yield* new EmailRequestError({ reason: "invalid_recipient" });
     }
     const isDelivered = deliveredAttachmentFilter(incoming.body);
-    const activeIncomingAttachments = (incoming.attachments ?? []).filter(isDelivered);
+    // Don't claim a pending upload the user already removed from the message.
+    const activeIncomingAttachments = (incoming.attachments ?? []).filter(
+      (att) =>
+        isDelivered(att) ||
+        att.source.kind !== "uploaded" ||
+        !att.source.attachmentId.startsWith("pending-"),
+    );
     const { attachments: normalizedAttachments, claimedPaths } =
       yield* attachmentOps.normalizeClientAttachments(
         input.threadId,
         cardOwnedAttachments(item),
         activeIncomingAttachments,
-        workspaceCwd,
+        "send",
       );
     const deliveredAttachments = normalizedAttachments.filter(isDelivered);
     const sent: OrchestrationV2EmailDraft = {
@@ -1584,13 +1580,18 @@ const make = Effect.gen(function* () {
       ...(incoming.replyTo === undefined ? {} : { replyTo: incoming.replyTo }),
       ...(deliveredAttachments.length > 0 ? { attachments: deliveredAttachments } : {}),
     };
+    const editable =
+      normalizedAttachments.length === deliveredAttachments.length
+        ? sent
+        : { ...sent, attachments: normalizedAttachments };
     const resolvedAttachments = yield* attachmentOps
-      .resolveAttachmentsForSend(input.threadId, sent.attachments ?? [], workspaceCwd)
+      .resolveAttachmentsForSend(input.threadId, deliveredAttachments)
       .pipe(Effect.tapError(() => attachmentOps.cleanupStagedFiles(claimedPaths)));
     const deliveryAttemptId = yield* random.uuidV4();
     const from = findAercAccount(item.accounts, sent.account)?.from ?? sent.account;
     const edited = diffDraftFields(baseline, sent);
-    const nextRev = draftsEqual(item.draft, sent) ? currentRev : currentRev + 1;
+    const changed = !draftsEqual(item.draft, editable);
+    const nextRev = changed ? currentRev + 1 : currentRev;
     const approved: PendingSentFinalization = {
       deliveryAttemptId,
       threadId: input.threadId,
@@ -1603,7 +1604,7 @@ const make = Effect.gen(function* () {
       edited,
       nextRev,
       seenRev,
-      lastEditedBy: draftsEqual(item.draft, sent) ? (item.lastEditedBy ?? "agent") : "user",
+      lastEditedBy: changed ? "user" : (item.lastEditedBy ?? "agent"),
     };
     const attempt = {
       type: "email_request.record",
@@ -1612,7 +1613,7 @@ const make = Effect.gen(function* () {
       nodeId,
       turnItemId: item.id,
       accounts: item.accounts,
-      draft: sent,
+      draft: editable,
       initialDraft: approved.initialDraft,
       draftRevision: nextRev,
       agentSeenRevision: seenRev,
@@ -1768,9 +1769,8 @@ const make = Effect.gen(function* () {
       );
     }
     const offset = request.offset ?? 0;
-    const workspaceCwd = yield* resolveWorkspaceCwd(target.thread);
     const range = yield* attachmentOps
-      .readAttachmentRange(threadId, attachment, workspaceCwd, {
+      .readAttachmentRange(threadId, attachment, {
         offset,
         maxBytes: DRAFT_ATTACHMENT_CHUNK_BYTES,
         includeImage: request.includeImage !== false,

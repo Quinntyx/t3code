@@ -569,9 +569,7 @@ export function useComposerSend(input: ComposerSendInput) {
       );
       return;
     }
-    // Flush any unsaved local edits in open email drafts after connection/read-only/in-flight guards pass.
-    // On failure, stop the first send so the agent never starts on a stale draft silently; pressing Send
-    // a second time with the same prompt explicitly confirms proceeding anyway.
+    const draftBeforeFlush = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
     sendInFlightRef.current = true;
     const emailFlush = await flushPendingEmailDraftEditsWithStatus(
       environmentId,
@@ -579,6 +577,19 @@ export function useComposerSend(input: ComposerSendInput) {
     ).finally(() => {
       sendInFlightRef.current = false;
     });
+    if (
+      !scratchOverride &&
+      composerDraftContentChanged(
+        draftBeforeFlush,
+        useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
+      )
+    ) {
+      setThreadError(
+        activeThread.id,
+        m(msg("Draft changed while preparing this message. Review it and send again.")),
+      );
+      return;
+    }
     if (!emailFlush.ok) {
       const confirmed =
         unsyncedEmailSendConfirmRef.current?.threadKey === routeThreadKey &&

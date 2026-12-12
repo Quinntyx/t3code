@@ -22,10 +22,10 @@ import {
 import {
   emailAttachmentHeader,
   ensureInlineImageUploadName,
-  extractEmailImageAttachmentIds,
   inferImageMimeFromFilename,
   isInlineImageMimeType,
 } from "@t3tools/shared/emailText";
+import { renderedEmailImageIds } from "@t3tools/shared/emailHtml";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -489,7 +489,7 @@ export function EmailDraftComposer(props: {
   );
   const locked = submitting || !canAnswer || Boolean(item.deliveryAttemptId);
   const hasConflict = agentConflictRevision !== null;
-  const referencedInlineIds = new Set(extractEmailImageAttachmentIds(fields.body));
+  const referencedInlineIds = renderedEmailImageIds(fields.body);
   const hasUploading = pendingUploads > 0 || pendingUploadFileCount > 0 || uploading.length > 0;
   const hasPendingReply = pendingReplyResolutions > 0;
   const canSend =

@@ -26,10 +26,10 @@ import {
 import {
   emailAttachmentHeader,
   ensureInlineImageUploadName,
-  extractEmailImageAttachmentIds,
   inferImageMimeFromFilename,
   isInlineImageMimeType,
 } from "@t3tools/shared/emailText";
+import { renderedEmailImageIds } from "@t3tools/shared/emailHtml";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -619,7 +619,7 @@ function PendingEmailDraftEditor(props: {
   );
   const locked = submitting || !canAnswer || Boolean(item.deliveryAttemptId);
   const hasConflict = agentConflictRevision !== null;
-  const referencedInlineIds = new Set(extractEmailImageAttachmentIds(fields.body));
+  const referencedInlineIds = renderedEmailImageIds(fields.body);
   const canSend =
     pendingUploads === 0 &&
     pendingReplyResolutions === 0 &&

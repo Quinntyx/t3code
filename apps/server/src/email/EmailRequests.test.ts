@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   EmailRequestError,
+  ServerSettingsError,
   type OrchestrationV2EmailAttachment,
   type OrchestrationV2EmailDraft,
   type OrchestrationV2EmailEditedField,
@@ -28,6 +29,7 @@ import {
   resolveAttachmentPathById,
 } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { emailRecordReplaces } from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -64,6 +66,7 @@ const withService = <A, E>(
   options: {
     readonly runStatus?: string;
     readonly sendFails?: boolean;
+    readonly settingsUnavailable?: boolean;
     readonly rejectedRecipients?: readonly string[];
     /** Holds a send until it opens, and signals once a send is waiting on it. */
     readonly sendGate?: {
@@ -99,6 +102,19 @@ const withService = <A, E>(
     let rejectedRecipients: readonly string[] | undefined;
     let recorded = false;
     const extraLayers = [
+      ...(options.settingsUnavailable
+        ? [
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.fail(
+                new ServerSettingsError({
+                  settingsPath: "settings.json",
+                  operation: "read-file",
+                  cause: new Error("unavailable"),
+                }),
+              ),
+            }),
+          ]
+        : []),
       ...(options.workspaceRoot !== undefined
         ? [
             Layer.mock(ProjectStore.ProjectStoreV2)({
@@ -784,87 +800,96 @@ it.effect("preserves user edits on discard so read_email_draft can inspect what 
 );
 
 it.effect("supports replyAll, inbox search, resolveReply, and inbox MIME part attachments", () =>
-  withService(({ service, sentAttachments }) =>
+  Effect.scoped(
     Effect.gen(function* () {
-      const searched = yield* service.searchInbox({ query: "Tuesday" });
-      assert.isTrue(searched.available);
-      assert.equal(searched.messages.length, 1);
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped();
+      const attachmentsDir = (yield* Path.Path).join(baseDir, "attachments");
+      yield* withService(
+        ({ service, sentAttachments }) =>
+          Effect.gen(function* () {
+            const searched = yield* service.searchInbox({ query: "Tuesday" });
+            assert.isTrue(searched.available);
+            assert.equal(searched.messages.length, 1);
 
-      const resolved = yield* service.resolveReply({
-        ref: { account: "gmail", messageId: "original@example.invalid" },
-        replyAll: true,
-      });
-      assert.deepEqual(resolved.suggestedTo, ["reply@example.invalid"]);
-      assert.deepEqual(resolved.suggestedCc, [
-        "Bob <bob@example.invalid>",
-        "Carol <carol@example.invalid>",
-      ]);
-      assert.equal(resolved.suggestedSubject, "Re: Tuesday meeting");
+            const resolved = yield* service.resolveReply({
+              ref: { account: "gmail", messageId: "original@example.invalid" },
+              replyAll: true,
+            });
+            assert.deepEqual(resolved.suggestedTo, ["reply@example.invalid"]);
+            assert.deepEqual(resolved.suggestedCc, [
+              "Bob <bob@example.invalid>",
+              "Carol <carol@example.invalid>",
+            ]);
+            assert.equal(resolved.suggestedSubject, "Re: Tuesday meeting");
 
-      const created = yield* service.draft({
-        ...draftInput,
-        request: {
-          to: [],
-          subject: "",
-          body: "See **attached** agenda.",
-          replyTo: { account: "gmail", messageId: "original@example.invalid" },
-          replyAll: true,
-          attachments: [
-            {
-              inboxMessage: { account: "gmail", messageId: "original@example.invalid" },
-              part: 2,
-            },
-          ],
-        },
-      });
-      if (created.status !== "pending") assert.fail("expected pending");
+            const created = yield* service.draft({
+              ...draftInput,
+              request: {
+                to: [],
+                subject: "",
+                body: "See **attached** agenda.",
+                replyTo: { account: "gmail", messageId: "original@example.invalid" },
+                replyAll: true,
+                attachments: [
+                  {
+                    inboxMessage: { account: "gmail", messageId: "original@example.invalid" },
+                    part: 2,
+                  },
+                ],
+              },
+            });
+            if (created.status !== "pending") assert.fail("expected pending");
 
-      const read = yield* service.readDraft({
-        threadId,
-        requestNamespace: "test",
-        request: { turnItemId: created.turnItemId },
-      });
-      assert.equal(read.draft.attachments.length, 1);
-      assert.equal(read.draft.attachments[0]?.filename, "agenda.pdf");
-      assert.deepEqual(read.draft.cc, [
-        "Bob <bob@example.invalid>",
-        "Carol <carol@example.invalid>",
-      ]);
+            const read = yield* service.readDraft({
+              threadId,
+              requestNamespace: "test",
+              request: { turnItemId: created.turnItemId },
+            });
+            assert.equal(read.draft.attachments.length, 1);
+            assert.equal(read.draft.attachments[0]?.filename, "agenda.pdf");
+            assert.deepEqual(read.draft.cc, [
+              "Bob <bob@example.invalid>",
+              "Carol <carol@example.invalid>",
+            ]);
 
-      yield* service.answer({
-        threadId,
-        turnItemId: created.turnItemId,
-        baseRevision: 1,
-        answer: {
-          type: "send",
-          draft: {
-            account: "gmail",
-            to: ["reply@example.invalid"],
-            cc: read.draft.cc,
-            bcc: [],
-            subject: read.draft.subject,
-            body: read.draft.body,
-            attachments: [
-              {
-                id: read.draft.attachments[0]!.id,
-                filename: "agenda.pdf",
-                mimeType: "application/pdf",
-                sizeBytes: 4,
-                source: {
-                  kind: "inbox_part",
+            yield* service.answer({
+              threadId,
+              turnItemId: created.turnItemId,
+              baseRevision: 1,
+              answer: {
+                type: "send",
+                draft: {
                   account: "gmail",
-                  messageId: "original@example.invalid",
-                  part: 2,
+                  to: ["reply@example.invalid"],
+                  cc: read.draft.cc,
+                  bcc: [],
+                  subject: read.draft.subject,
+                  body: read.draft.body,
+                  attachments: [
+                    {
+                      id: read.draft.attachments[0]!.id,
+                      filename: "agenda.pdf",
+                      mimeType: "application/pdf",
+                      sizeBytes: 4,
+                      source: {
+                        kind: "inbox_part",
+                        account: "gmail",
+                        messageId: "original@example.invalid",
+                        part: 2,
+                      },
+                    },
+                  ],
                 },
               },
-            ],
-          },
-        },
-      });
-      assert.equal(sentAttachments[0]?.length, 1);
-      assert.equal(sentAttachments[0]?.[0]?.filename, "agenda.pdf");
-      assert.equal(sentAttachments[0]?.[0]?.content.byteLength, 4);
-    }),
+            });
+            assert.equal(sentAttachments[0]?.length, 1);
+            assert.equal(sentAttachments[0]?.[0]?.filename, "agenda.pdf");
+            assert.equal(sentAttachments[0]?.[0]?.content.byteLength, 4);
+          }),
+        { baseDir, attachmentsDir },
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
   ),
 );
 
@@ -901,6 +926,20 @@ it.effect(
           },
         })!;
         yield* fs.writeFileString(pendingFile, "uploaded-by-user");
+
+        yield* withService(
+          ({ service }) =>
+            Effect.gen(function* () {
+              const denied = yield* service
+                .draft({
+                  ...draftInput,
+                  request: { ...draftInput.request, attachments: [{ path: reportPath }] },
+                })
+                .pipe(Effect.flip);
+              assert.equal(denied.code, "capability_denied");
+            }),
+          { workspaceRoot, baseDir, attachmentsDir, settingsUnavailable: true },
+        );
 
         yield* withService(
           ({ service, sentAttachments }) =>
@@ -2489,17 +2528,24 @@ it.live(
                 baseRevision: replaced.revision,
                 draft: { ...latest.draft, body: "Top\n\nBottom" },
               });
-              yield* service.answer({
-                threadId,
-                turnItemId: inboxInlineDraft.turnItemId,
-                baseRevision: removedToken.revision,
-                answer: { type: "send", draft: removedToken.draft },
-              });
+              const rejection = yield* service
+                .answer({
+                  threadId,
+                  turnItemId: inboxInlineDraft.turnItemId,
+                  baseRevision: removedToken.revision,
+                  answer: { type: "send", draft: removedToken.draft },
+                })
+                .pipe(Effect.flip);
+              assert.equal(rejection.reason, "send_failed");
+              const restored = dispatched.at(-1);
+              if (restored?.type !== "email_request.record") assert.fail("expected restored draft");
+              assert.deepEqual(restored.draft.attachments, removedToken.draft.attachments);
             }),
           {
             workspaceRoot,
             baseDir,
             attachmentsDir,
+            sendFails: true,
             inboxAttachmentBytes: () =>
               Effect.succeed({
                 contentType: "application/octet-stream",
@@ -2612,14 +2658,36 @@ it.live(
               });
               const normalizedForged = forgedUpdated.draft.attachments?.[0];
               assert.equal(normalizedForged?.source.kind, "inbox_part");
-              if (normalizedForged?.source.kind === "inbox_part") {
-                assert.isUndefined(normalizedForged.source.stagedAttachmentId);
-              }
+              if (normalizedForged?.source.kind !== "inbox_part")
+                assert.fail("expected inbox part");
+              const stagedId = normalizedForged.source.stagedAttachmentId;
+              assert.isDefined(stagedId);
+              assert.notEqual(stagedId, victimAttachmentId);
               const readBackForged = yield* service.readDraftAttachment({
                 threadId,
                 request: { turnItemId: secDraft.turnItemId, attachmentId: "forged-inbox" },
               });
               assert.equal(readBackForged.result.text, "REAL_INBOX_PART");
+              const staged = resolveAttachmentPathById({
+                attachmentsDir,
+                attachmentId: stagedId!,
+              })!;
+              yield* fs.rename(staged, `${staged}.missing`);
+              yield* service
+                .readDraftAttachment({
+                  threadId,
+                  request: { turnItemId: secDraft.turnItemId, attachmentId: "forged-inbox" },
+                })
+                .pipe(Effect.flip);
+              const missing = yield* service
+                .answer({
+                  threadId,
+                  turnItemId: secDraft.turnItemId,
+                  baseRevision: forgedUpdated.revision,
+                  answer: { type: "send", draft: forgedUpdated.draft },
+                })
+                .pipe(Effect.flip);
+              assert.equal(missing.reason, "invalid_attachment");
 
               // Discarding the card must NEVER delete the other thread's blob.
               yield* service.answer({

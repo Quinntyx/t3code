@@ -202,9 +202,11 @@ describe("renderEmailMarkdownToHtml", () => {
       ["1. First A", "2. First B", "", "1. Second A", "2. Second B"].join("\n"),
     );
     expect(splitLists.match(/<ol\b/g)?.length).toBe(2);
-    // Unclosed single backtick before a double-backtick sequence does not suppress links like TipTap.
-    const tickMismatch = renderEmailMarkdownToHtml("`a `` [link](https://example.com) `");
-    expect(tickMismatch).toContain('href="https://example.com"');
+    const tickMismatch = "`a `` [link](https://example.com) ";
+    expect(renderEmailMarkdownToHtml(tickMismatch)).toContain('href="https://example.com"');
+    expect(renderEmailMarkdownToHtml(tickMismatch + "`")).not.toContain(
+      'href="https://example.com"',
+    );
 
     // Inline email image tokens resolve to CID <img> tags in HTML and readable placeholders in plain text.
     const inlineBody = [
@@ -305,6 +307,14 @@ describe("renderEmailMarkdownToHtml", () => {
     });
 
     // Nested backtick runs require exact run-length closing so code spans agree between extract and HTML.
+    const singleOuter = "`a `` b ![pic](t3-email-image://photo) `";
+    expect(extractEmailImageAttachmentIds(singleOuter)).toEqual([]);
+    expect(renderEmailPlainText(singleOuter)).toBe(singleOuter);
+    expect(
+      renderEmailMarkdownToHtml(singleOuter, {
+        resolveInlineImage: (id) => ({ cid: id, alt: id }),
+      }),
+    ).not.toContain('src="cid:photo"');
     const nestedBackticks =
       "``code ` ![Inside](t3-email-image://img-inside) `` ![Outside](t3-email-image://img-outside)";
     expect(extractEmailImageAttachmentIds(nestedBackticks)).toEqual(["img-outside"]);
