@@ -1,6 +1,6 @@
 import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
 import { DEFAULT_UNIFIED_SETTINGS, type UnifiedSettings } from "@t3tools/contracts/settings";
-import { createModelSelection } from "@t3tools/shared/model";
+import { createModelSelection, pairFastModelVariants } from "@t3tools/shared/model";
 import { describe, expect, it } from "vite-plus/test";
 
 import { providerInstanceEntriesFor } from "../../providerInstances";
@@ -75,20 +75,40 @@ describe("resolveDefaultModelSettingsPresentation", () => {
     // Settings turn Claude off before the server snapshot reflects it.
     expect(present(claudeAndCodex, claudeOff)).toEqual({
       selection: savedClaude,
+      fallbackSelection: null,
       providerNote: "Claude is turned off.",
     });
     expect(present(claudeUnavailable)).toEqual({
       selection: savedClaude,
+      fallbackSelection: null,
       providerNote: "Claude is unavailable.",
     });
     expect(present(withoutClaude)).toEqual({
       selection: savedClaude,
+      fallbackSelection: null,
       providerNote: "This provider is not available on this environment.",
     });
   });
 
   it("leaves effort editable when the saved provider can run", () => {
-    expect(present(claudeAndCodex)).toEqual({ selection: savedClaude, providerNote: null });
+    expect(present(claudeAndCodex)).toEqual({
+      selection: savedClaude,
+      fallbackSelection: null,
+      providerNote: null,
+    });
+  });
+
+  it("keeps a folded Pi fallback editable without changing an unavailable selection", () => {
+    const pi = provider({ instanceId: "pi", driver: "pi", models: ["hub/x", "hub/x:fast"] });
+    const saved = createModelSelection(pi.instanceId, "hub/x:fast");
+    const settings = { fallbackModelSelection: saved };
+    const folded = { ...pi, models: pairFastModelVariants(pi.models) };
+    expect(present([folded], settings)).toMatchObject({
+      fallbackSelection: createModelSelection(pi.instanceId, "hub/x", [
+        { id: "fastMode", value: true },
+      ]),
+    });
+    expect(present([], settings)).toMatchObject({ fallbackSelection: saved });
   });
 
   it("still follows a hidden model on the same provider", () => {

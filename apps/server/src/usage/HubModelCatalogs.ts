@@ -34,14 +34,9 @@ const sourceKey = (config: UsageLimitSourceConfig): string =>
 
 const catalogsFor = (
   entries: ReadonlyMap<string, CachedCatalog>,
-  keys: ReadonlyArray<string>,
 ): ReadonlyArray<HubModelCatalog> => {
-  const byUrl = new Map<string, CachedCatalog[]>();
-  for (const key of keys) {
-    const entry = entries.get(key);
-    if (entry) byUrl.set(entry.url, [...(byUrl.get(entry.url) ?? []), entry]);
-  }
-  return [...byUrl].flatMap(([url, sources]) => {
+  const byUrl = Map.groupBy(entries.values(), (entry) => entry.url);
+  return [...byUrl].map(([url, sources]) => {
     // Fall back to the latest good inventory only when every credential failed.
     const healthy = sources.filter((source) => !source.stale);
     const latest = Math.max(...sources.map((source) => source.loadedAtMs));
@@ -56,7 +51,7 @@ const catalogsFor = (
         }
       }
     }
-    return models.size ? [{ url, models: [...models.values()] }] : [];
+    return { url, models: [...models.values()] };
   });
 };
 
@@ -107,10 +102,19 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
     return [...byKey.entries()];
   };
 
+  // Even an unread or rekeyed mount owns its URL: it may overlap another hub's API endpoint.
+  const enabledEntries = (settings: ServerSettings, entries: ReadonlyMap<string, CachedCatalog>) =>
+    new Map(
+      uniqueEnabledSources(settings).map(([key, { url }]) => [
+        key,
+        entries.get(key) ?? { url, models: [], stale: true, loadedAtMs: -1, expiresAtMs: 0 },
+      ]),
+    );
+
   const read = Effect.fn("HubModelCatalogs.read")(function* () {
     const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => null));
     const previous = yield* Ref.get(cache);
-    if (settings === null) return catalogsFor(previous, [...previous.keys()]);
+    if (settings === null) return catalogsFor(previous);
 
     const sources = uniqueEnabledSources(settings);
     const startedAt = yield* Clock.currentTimeMillis;
@@ -158,24 +162,18 @@ export const makeHubModelCatalogs = Effect.gen(function* () {
     const latestSettings = yield* settingsService.getSettings.pipe(
       Effect.orElseSucceed(() => settings),
     );
-    const latestKeys = uniqueEnabledSources(latestSettings).map(([key]) => key);
-    const latestKeySet = new Set(latestKeys);
-    const next = new Map<string, CachedCatalog>();
-    for (const pair of entries) {
-      if (pair !== undefined && latestKeySet.has(pair[0])) {
-        next.set(pair[0], pair[1]);
-      }
-    }
+    const next = enabledEntries(
+      latestSettings,
+      new Map(entries.filter((pair) => pair !== undefined)),
+    );
     yield* Ref.set(cache, next);
-    return catalogsFor(next, latestKeys);
+    return catalogsFor(next);
   });
 
   const cached = Effect.fn("HubModelCatalogs.cached")(function* () {
     const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => null));
     const entries = yield* Ref.get(cache);
-    const keys =
-      settings === null ? [...entries.keys()] : uniqueEnabledSources(settings).map(([key]) => key);
-    return catalogsFor(entries, keys);
+    return catalogsFor(settings === null ? entries : enabledEntries(settings, entries));
   });
 
   return {
