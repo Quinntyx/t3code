@@ -64,6 +64,7 @@ const withService = <A, E>(
   options: {
     readonly runStatus?: string;
     readonly sendFails?: boolean;
+    readonly rejectedRecipients?: readonly string[];
     /** Holds a send until it opens, and signals once a send is waiting on it. */
     readonly sendGate?: {
       readonly started: Deferred.Deferred<void>;
@@ -95,6 +96,7 @@ const withService = <A, E>(
     let cardSeenRevision = 1;
     let cardLastEditedBy: "agent" | "user" = "agent";
     let cardEdited: ReadonlyArray<OrchestrationV2EmailEditedField> | undefined = undefined;
+    let rejectedRecipients: readonly string[] | undefined;
     let recorded = false;
     const extraLayers = [
       ...(options.workspaceRoot !== undefined
@@ -191,6 +193,7 @@ const withService = <A, E>(
               }
               sent.push(draft);
               sentAttachments.push(attachments ?? []);
+              return { rejectedRecipients: options.rejectedRecipients ?? [] };
             }),
         }),
       ),
@@ -233,6 +236,7 @@ const withService = <A, E>(
                     lastEditedBy: cardLastEditedBy,
                     emailStatus,
                     ...(cardEdited === undefined ? {} : { edited: cardEdited }),
+                    rejectedRecipients,
                   },
                 ],
               }) as never,
@@ -309,6 +313,7 @@ const withService = <A, E>(
               cardSeenRevision = command.agentSeenRevision ?? cardSeenRevision;
               cardLastEditedBy = command.lastEditedBy ?? cardLastEditedBy;
               cardEdited = command.edited;
+              rejectedRecipients = command.rejectedRecipients;
             }
             return Effect.succeed({} as never);
           }),
@@ -356,6 +361,35 @@ it.effect("sends the user's edited email, records edits, and wakes the agent", (
       assert.include(record.wake?.text ?? "", "Edited fields before sending: from, subject.");
       assert.equal(record.wake?.notification.outcome, "completed");
     }),
+  ),
+);
+
+it.effect("records partial SMTP acceptance without retrying accepted recipients", () =>
+  withService(
+    ({ service, dispatched, sent }) =>
+      Effect.gen(function* () {
+        const input = {
+          threadId,
+          turnItemId,
+          baseRevision: 1,
+          answer: { type: "send", draft: { ...drafted, cc: ["rejected@example.org"] } },
+        } as const;
+        yield* service.answer(input);
+        const record = dispatched.at(-1);
+        if (record?.type !== "email_request.record") assert.fail("missing sent record");
+        assert.equal(record.emailStatus, "sent");
+        assert.deepEqual(record.rejectedRecipients, ["rejected@example.org"]);
+        assert.include(record.wake?.text ?? "", "Rejected: rejected@example.org");
+        const read = yield* service.readDraft({
+          threadId,
+          requestNamespace: "test",
+          request: { turnItemId },
+        });
+        assert.deepEqual(read.rejectedRecipients, ["rejected@example.org"]);
+        yield* service.answer(input).pipe(Effect.flip);
+        assert.equal(sent.length, 1);
+      }),
+    { rejectedRecipients: ["rejected@example.org"] },
   ),
 );
 
@@ -433,6 +467,17 @@ it.effect("sends even after the drafting run has completed, and still rejects in
           })
           .pipe(Effect.flip);
         assert.equal(noRecipients.reason, "no_recipients");
+        for (const invalid of ["foo", "<>", "(foo)", "bob@example.com, foo"]) {
+          const failure = yield* service
+            .answer({
+              threadId,
+              turnItemId,
+              baseRevision: 1,
+              answer: { type: "send", draft: { ...drafted, cc: [invalid] } },
+            })
+            .pipe(Effect.flip);
+          assert.equal(failure.reason, "invalid_recipient");
+        }
         const unknown = yield* service
           .answer({
             threadId,
@@ -1594,6 +1639,29 @@ it.effect(
                 })
                 .pipe(Effect.flip);
               assert.equal(hijackErr.reason, "invalid_attachment");
+              const discardError = yield* service
+                .answer({
+                  threadId,
+                  turnItemId: created.turnItemId,
+                  baseRevision: 1,
+                  answer: {
+                    type: "discard",
+                    draft: {
+                      ...drafted,
+                      attachments: [
+                        {
+                          id: "att-hijack",
+                          filename: "chat.png",
+                          mimeType: "image/png",
+                          sizeBytes: 10,
+                          source: { kind: "uploaded", attachmentId: foreignThreadAttachmentId },
+                        },
+                      ],
+                    },
+                  },
+                })
+                .pipe(Effect.flip);
+              assert.equal(discardError.reason, "invalid_attachment");
               assert.isTrue(yield* fs.exists(foreignPath!));
 
               // Agent removes rev-1 workspace file in rev 2, then user clicks "Keep mine" over rev 2 -> succeeds!
@@ -1824,6 +1892,7 @@ it.effect(
           send: () =>
             Effect.sync(() => {
               sendCount += 1;
+              return { rejectedRecipients: [] };
             }),
         } as never),
         Layer.succeed(ThreadManagementService.ThreadManagementService, {

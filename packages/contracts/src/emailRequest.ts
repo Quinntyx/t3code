@@ -101,6 +101,7 @@ const EMAIL_REQUEST_FAILURE_MESSAGES = {
   already_answered: "This email was already sent or discarded.",
   agent_stopped: "The agent that drafted this email has stopped.",
   no_recipients: "Add at least one recipient.",
+  invalid_recipient: "Check the email addresses in To, Cc, and Bcc.",
   unknown_account: "That account is no longer in the mail client's config.",
   unsupported_account: "T3 Code can't send from this account's outgoing setting.",
   credentials_failed: "Could not get this account's credentials.",

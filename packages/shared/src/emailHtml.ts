@@ -400,7 +400,7 @@ type TableAlign = "left" | "center" | "right";
 
 function splitTableRow(line: string): Array<string> | null {
   const trimmed = line.trim();
-  if (!trimmed.includes("|")) return null;
+  if (!trimmed.includes("|") || parseEmailImageLine(trimmed)) return null;
   const stripped = trimmed.replace(/^\|/, "").replace(/\|$/, "");
   const cells: Array<string> = [];
   let current = "";

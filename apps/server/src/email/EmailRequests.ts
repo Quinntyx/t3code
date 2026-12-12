@@ -320,6 +320,7 @@ const outcomeNotice = (
   outcome:
     | {
         readonly status: "sent";
+        readonly rejectedRecipients?: readonly string[];
         readonly turnItemId: TurnItemId;
         readonly from: string;
         readonly draft: OrchestrationV2EmailDraft;
@@ -354,11 +355,18 @@ const outcomeNotice = (
   }
   const attachmentCount = outcome.draft.attachments?.length ?? 0;
   const parts = [
-    `The user sent the email "${subject}" (${outcome.turnItemId}) from ${outcome.from}${
-      outcome.draft.to.length > 0 ? ` to ${outcome.draft.to.join(", ")}` : ""
-    }.`,
-    ...(outcome.draft.cc.length > 0 ? [`Cc: ${outcome.draft.cc.join(", ")}.`] : []),
-    ...(outcome.draft.bcc.length > 0 ? [`Bcc: ${outcome.draft.bcc.join(", ")}.`] : []),
+    ...(outcome.rejectedRecipients
+      ? [
+          `The mail server accepted "${subject}" (${outcome.turnItemId}) from ${outcome.from} for only some recipients.`,
+          `Rejected: ${outcome.rejectedRecipients.join(", ")}. Do not resend.`,
+        ]
+      : [
+          `The user sent the email "${subject}" (${outcome.turnItemId}) from ${outcome.from}${
+            outcome.draft.to.length > 0 ? ` to ${outcome.draft.to.join(", ")}` : ""
+          }.`,
+          ...(outcome.draft.cc.length > 0 ? [`Cc: ${outcome.draft.cc.join(", ")}.`] : []),
+          ...(outcome.draft.bcc.length > 0 ? [`Bcc: ${outcome.draft.bcc.join(", ")}.`] : []),
+        ]),
     ...(attachmentCount > 0
       ? [`Attachments: ${attachmentCount} ${attachmentCount === 1 ? "file" : "files"}.`]
       : []),
@@ -373,7 +381,7 @@ const outcomeNotice = (
     notification: {
       source: { kind: "background_task" },
       outcome: "completed",
-      summary: `Sent “${subject}”`,
+      summary: outcome.rejectedRecipients ? `Partially sent “${subject}”` : `Sent “${subject}”`,
     },
   };
 };
@@ -484,6 +492,7 @@ const make = Effect.gen(function* () {
   // committed, so retrying finalization completes without re-sending or accepting stale edits.
   interface PendingSentFinalization {
     readonly deliveryAttemptId: string;
+    readonly rejectedRecipients?: readonly string[];
     readonly threadId: ThreadId;
     readonly runId: NonNullable<EmailRequestItem["runId"]>;
     readonly nodeId: NonNullable<EmailRequestItem["nodeId"]>;
@@ -785,7 +794,7 @@ const make = Effect.gen(function* () {
             const pendingSent = pendingSentFinalizations.get(fresh.id);
             if (pendingSent !== undefined) {
               return {
-                item: fresh,
+                item: { ...fresh, rejectedRecipients: pendingSent.rejectedRecipients },
                 effectiveStatus: "sent" as const,
                 effectiveDraft: pendingSent.draft,
                 effectiveRevision: pendingSent.nextRev,
@@ -857,6 +866,7 @@ const make = Effect.gen(function* () {
       return {
         turnItemId: item.id,
         status: effectiveStatus,
+        ...(item.rejectedRecipients ? { rejectedRecipients: item.rejectedRecipients } : {}),
         ...(item.deliveryAttemptId && effectiveStatus !== "sent"
           ? { deliveryUnconfirmed: true }
           : {}),
@@ -1337,11 +1347,15 @@ const make = Effect.gen(function* () {
         agentSeenRevision: outcome.seenRev,
         lastEditedBy: outcome.lastEditedBy,
         emailStatus: "sent",
+        rejectedRecipients: outcome.rejectedRecipients,
         edited: outcome.edited,
         wake: {
           messageId: MessageId.make(`message:email-request:${turnItemId}`),
           ...outcomeNotice({
             status: "sent",
+            ...(outcome.rejectedRecipients
+              ? { rejectedRecipients: outcome.rejectedRecipients }
+              : {}),
             turnItemId,
             from: outcome.from,
             draft: outcome.draft,
@@ -1450,19 +1464,12 @@ const make = Effect.gen(function* () {
       let discardClaimedPaths: ReadonlyArray<string> = [];
       if (input.answer.draft !== undefined) {
         const incoming = input.answer.draft;
-        const normalized = yield* attachmentOps
-          .normalizeClientAttachments(
-            input.threadId,
-            cardOwnedAttachments(item),
-            incoming.attachments ?? [],
-            workspaceCwd,
-          )
-          .pipe(
-            Effect.orElseSucceed(() => ({
-              attachments: item.draft.attachments ?? [],
-              claimedPaths: [] as ReadonlyArray<string>,
-            })),
-          );
+        const normalized = yield* attachmentOps.normalizeClientAttachments(
+          input.threadId,
+          cardOwnedAttachments(item),
+          incoming.attachments ?? [],
+          workspaceCwd,
+        );
         discardClaimedPaths = normalized.claimedPaths;
         discardedDraft = {
           account:
@@ -1550,6 +1557,9 @@ const make = Effect.gen(function* () {
     if (findAercAccount(item.accounts, incoming.account) === undefined) {
       return yield* new EmailRequestError({ reason: "unknown_account" });
     }
+    if (!Mailer.hasValidRecipients(incoming)) {
+      return yield* new EmailRequestError({ reason: "invalid_recipient" });
+    }
     const isDelivered = deliveredAttachmentFilter(incoming.body);
     const activeIncomingAttachments = (incoming.attachments ?? []).filter(isDelivered);
     const { attachments: normalizedAttachments, claimedPaths } =
@@ -1581,7 +1591,7 @@ const make = Effect.gen(function* () {
     const from = findAercAccount(item.accounts, sent.account)?.from ?? sent.account;
     const edited = diffDraftFields(baseline, sent);
     const nextRev = draftsEqual(item.draft, sent) ? currentRev : currentRev + 1;
-    const outcome: PendingSentFinalization = {
+    const approved: PendingSentFinalization = {
       deliveryAttemptId,
       threadId: input.threadId,
       runId,
@@ -1603,10 +1613,10 @@ const make = Effect.gen(function* () {
       turnItemId: item.id,
       accounts: item.accounts,
       draft: sent,
-      initialDraft: outcome.initialDraft,
+      initialDraft: approved.initialDraft,
       draftRevision: nextRev,
       agentSeenRevision: seenRev,
-      lastEditedBy: outcome.lastEditedBy,
+      lastEditedBy: approved.lastEditedBy,
       emailStatus: "pending",
       expectedEmailStatus: "pending",
     } as const;
@@ -1621,7 +1631,7 @@ const make = Effect.gen(function* () {
       .pipe(
         Effect.mapError((cause) => new EmailRequestError({ reason: "draft_save_failed", cause })),
       );
-    yield* mailer.send(sent, resolvedAttachments).pipe(
+    const { rejectedRecipients } = yield* mailer.send(sent, resolvedAttachments).pipe(
       Effect.tapError((error) =>
         error.reason === "delivery_unknown"
           ? Effect.void
@@ -1639,6 +1649,7 @@ const make = Effect.gen(function* () {
               ),
       ),
     );
+    const outcome = rejectedRecipients.length > 0 ? { ...approved, rejectedRecipients } : approved;
     pendingSentFinalizations.set(item.id, outcome);
     yield* finalizeSentRecord(item.id, outcome);
     yield* reclaimCardOwnedBlobsOnClose(item, sent.attachments ?? []);

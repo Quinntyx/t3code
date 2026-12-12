@@ -80,6 +80,36 @@ export class RemoteEmailImageFetcher extends Context.Service<
   }
 >()("t3/email/remoteEmailImages/RemoteEmailImageFetcher") {}
 
+// GIF extensions and palettes can contain arbitrary bytes, including image and trailer markers.
+function hasGifFrames(data: Buffer): boolean {
+  const paletteBytes = (flags: number) => ((flags & 0x80) === 0 ? 0 : 6 << (flags & 7));
+  let cursor = 13 + paletteBytes(data[10]!);
+  let hasFrame = false;
+  while (cursor < data.length) {
+    const tag = data[cursor++];
+    if (tag === 0x3b) return hasFrame && cursor === data.length;
+    if (tag === 0x21) {
+      cursor += 1; // extension label
+    } else if (tag === 0x2c) {
+      if (cursor + 9 > data.length) return false;
+      const width = data.readUInt16LE(cursor + 4);
+      const height = data.readUInt16LE(cursor + 6);
+      if (!width || !height || width > data.readUInt16LE(6) || height > data.readUInt16LE(8))
+        return false;
+      cursor += 9 + paletteBytes(data[cursor + 8]!);
+      const codeSize = data[cursor++];
+      if (!codeSize || codeSize < 2 || codeSize > 8 || !data[cursor]) return false;
+      hasFrame = true;
+    } else return false;
+    while (cursor < data.length) {
+      const length = data[cursor++]!;
+      if (!length) break;
+      cursor += length;
+    }
+  }
+  return false;
+}
+
 // File previews can sniff a prefix; native model blocks require bounded dimensions and a complete container.
 export function visionImageMime(bytes: Uint8Array): SupportedMcpImageMimeType | null {
   if (bytes.length > MAX_MCP_EMAIL_IMAGE_BYTES) return null;
@@ -112,7 +142,7 @@ export function visionImageMime(bytes: Uint8Array): SupportedMcpImageMimeType | 
         ? mime
         : null;
     case "image/gif":
-      return data.at(-1) === 0x3b && data.indexOf(0x2c, 13) !== -1 ? mime : null;
+      return hasGifFrames(data) ? mime : null;
     case "image/webp":
       return data.readUInt32LE(4) + 8 === data.length && data.readUInt32LE(16) <= data.length - 20
         ? mime

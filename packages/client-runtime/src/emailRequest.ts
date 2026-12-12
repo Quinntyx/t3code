@@ -128,6 +128,10 @@ export function formatRecoverableDraftText(draft: ClosedDirtyEmailDraft): string
 const EMPTY_CLOSED_DIRTY_DRAFTS: ReadonlyArray<ClosedDirtyEmailDraft> = [];
 
 const sessions = new Map<string, DraftSession>();
+
+function hasPendingDraftInputs(snapshot: EmailDraftSnapshot): boolean {
+  return snapshot.pendingUploads > 0 || snapshot.pendingReplyResolutions > 0;
+}
 const sessionListeners = new Map<string, Set<() => void>>();
 const subscriberCache = new Map<string, (listener: () => void) => () => void>();
 const closedDirtyDrafts = new Map<string, ReadonlyArray<ClosedDirtyEmailDraft>>();
@@ -883,10 +887,7 @@ export const emailDraftController = {
         return { ok: false, error: null };
       }
       const latestSnap = this.getSnapshot(environmentId, item);
-      if (
-        type === "send" &&
-        (latestSnap.pendingUploads > 0 || latestSnap.pendingReplyResolutions > 0)
-      ) {
+      if (type === "send" && hasPendingDraftInputs(latestSnap)) {
         return { ok: false, error: null };
       }
       if (
@@ -1207,26 +1208,26 @@ export async function flushPendingEmailDraftEditsWithStatus(
   const prefix = threadPrefix(environmentId, threadId);
   const targets: Array<{
     readonly session: DraftSession;
-    readonly promise: Promise<{ readonly id: string; readonly ok: boolean }>;
+    readonly promise: Promise<boolean>;
   }> = [];
   for (const [key, session] of sessions) {
     if (!key.startsWith(prefix)) continue;
     const hasUnsavedNonConflictedEdits =
       (session.snapshot.dirty && session.snapshot.agentConflictRevision === null) ||
       session.syncLoop !== null;
-    if (!hasUnsavedNonConflictedEdits) continue;
+    if (!hasUnsavedNonConflictedEdits && !hasPendingDraftInputs(session.snapshot)) continue;
     targets.push({
       session,
-      promise: runSerializedSync(session)
-        .then((ok) => ({ id: session.turnItemId, ok }))
-        .catch(() => ({ id: session.turnItemId, ok: false })),
+      promise: hasUnsavedNonConflictedEdits
+        ? runSerializedSync(session).catch(() => false)
+        : Promise.resolve(false),
     });
   }
   if (targets.length === 0) return { ok: true, failureKey: "" };
   const timeoutMs = options?.timeoutMs ?? CHAT_SEND_FLUSH_TIMEOUT_MS;
   const allSaved = Promise.all(targets.map((entry) => entry.promise)).then((results) => {
     const failed = targets
-      .filter((entry, index) => !results[index]?.ok)
+      .filter(({ session }, index) => !results[index] || hasPendingDraftInputs(session.snapshot))
       .map((entry) => `${entry.session.turnItemId}:${entry.session.localEditVersion}`)
       .sort();
     return { ok: failed.length === 0, failureKey: failed.join("|") };
@@ -1237,7 +1238,12 @@ export async function flushPendingEmailDraftEditsWithStatus(
     // @effect-diagnostics-next-line globalTimers:off -- bounded chat-send wait outside Effect
     timer = setTimeout(() => {
       const stillPending = targets
-        .filter((entry) => entry.session.snapshot.dirty || entry.session.syncLoop !== null)
+        .filter(
+          ({ session }) =>
+            session.snapshot.dirty ||
+            session.syncLoop !== null ||
+            hasPendingDraftInputs(session.snapshot),
+        )
         .map((entry) => `${entry.session.turnItemId}:${entry.session.localEditVersion}`)
         .sort();
       resolve({ ok: false, failureKey: stillPending.join("|") || "timeout" });

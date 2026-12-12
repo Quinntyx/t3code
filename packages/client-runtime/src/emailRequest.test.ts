@@ -470,6 +470,7 @@ describe("emailRequest client-runtime helpers", () => {
     // Track per-session pending uploads independently of editor mount state.
     emailDraftController.reconcile(envId, itemB);
     emailDraftController.beginUpload(envId, itemB);
+    expect(await flushPendingEmailDraftEdits(envId, threadId)).toBe(false);
     expect(emailDraftController.getSnapshot(envId, itemB).pendingUploads).toBe(1);
     emailDraftController.endUpload(envId, threadId, itemB.id);
     expect(emailDraftController.getSnapshot(envId, itemB).pendingUploads).toBe(0);
@@ -480,6 +481,7 @@ describe("emailRequest client-runtime helpers", () => {
 
     const releaseOld = emailDraftController.reserveUploadSlot(envId, itemB, 128);
     const oldLookup = emailDraftController.beginReplyResolution(envId, itemB);
+    expect(await flushPendingEmailDraftEdits(envId, threadId)).toBe(false);
     emailDraftController.pruneThread(envId, threadId, new Set());
     const releaseNew = emailDraftController.reserveUploadSlot(envId, itemB, 128);
     emailDraftController.beginReplyResolution(envId, itemB);

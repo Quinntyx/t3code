@@ -69,6 +69,7 @@
   "24f2b21b6557f46e": "{name} 等 {count} 人",
   "3bdc1b60c2f8a5b5": "（无主题）",
   "44f6e449ea60fb52": "{subject} · 正在原会话中等待",
+  "245c3c925f2ab1ed": "“{subject}”已部分发送 · 被拒收的地址：{recipients}",
   "7172df175b7f978c": "已将“{subject}”发送给 {recipients}",
   "c596c6e64519b935": "已放弃“{subject}”",
   "cab49e62a691a4eb": "“{subject}” · 草稿已结束",

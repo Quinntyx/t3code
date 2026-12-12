@@ -216,6 +216,12 @@ describe("renderEmailMarkdownToHtml", () => {
       "",
       "Unresolved ![remote](https://example.com/pixel.png) stays literal.",
     ].join("\n");
+    const afterTable = renderEmailMarkdownToHtml(
+      "| A | B |\n| --- | --- |\n| a | b |\n![Before | After](t3-email-image://pic)",
+      { resolveInlineImage: (id) => ({ cid: id, alt: "image" }) },
+    );
+    expect(afterTable).toContain('src="cid:pic"');
+    expect(afterTable.indexOf("</table>")).toBeLessThan(afterTable.indexOf("<img"));
     const inlineHtml = renderEmailMarkdownToHtml(inlineBody, {
       resolveInlineImage: (id) =>
         id === "img-chart" ? { cid: "img-chart@t3code.inline", alt: "chart.png" } : null,

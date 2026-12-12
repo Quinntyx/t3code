@@ -11943,6 +11943,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(command.deliveryAttemptId === undefined
               ? {}
               : { deliveryAttemptId: command.deliveryAttemptId }),
+            ...(command.rejectedRecipients === undefined
+              ? {}
+              : { rejectedRecipients: command.rejectedRecipients }),
             ...(command.edited === undefined ? {} : { edited: command.edited }),
           };
       if (!unchanged && command.emailStatus === "sent" && projection.thread.snoozedUntil != null) {

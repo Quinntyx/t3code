@@ -18,6 +18,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Nodemailer from "nodemailer";
+import parseAddresses from "nodemailer/lib/addressparser/index.js";
 
 import * as ServerSettings from "../serverSettings.ts";
 import {
@@ -49,7 +50,7 @@ export class Mailer extends Context.Service<
     readonly send: (
       draft: OrchestrationV2EmailDraft,
       attachments?: ReadonlyArray<ResolvedEmailAttachment>,
-    ) => Effect.Effect<void, EmailRequestError>;
+    ) => Effect.Effect<{ readonly rejectedRecipients: readonly string[] }, EmailRequestError>;
     /** Every account in the configured accounts.conf and whether it can send, for settings. */
     readonly report: Effect.Effect<EmailAccountsReport>;
   }
@@ -265,7 +266,7 @@ const make = Effect.gen(function* () {
     if (account === undefined) return yield* new EmailRequestError({ reason: "unknown_account" });
     const transport = yield* transportFor(account);
     // A disconnect after DATA can hide an acceptance. Only explicit rejection or pre-DATA failure is retryable.
-    yield* Effect.tryPromise({
+    const info = yield* Effect.tryPromise({
       try: () => transport.sendMail(buildMailOptions(account.from, draft, attachments)),
       catch: (cause) =>
         new EmailRequestError({
@@ -274,6 +275,12 @@ const make = Effect.gen(function* () {
           cause,
         }),
     }).pipe(Effect.ensuring(Effect.sync(() => transport.close())));
+    return {
+      // The sendmail transport omits rejected at runtime despite Nodemailer's declarations.
+      rejectedRecipients: (info.rejected ?? []).map((entry) =>
+        typeof entry === "string" ? entry : entry.address,
+      ),
+    };
   });
 
   return Mailer.of({
@@ -284,6 +291,13 @@ const make = Effect.gen(function* () {
     report,
   });
 });
+
+export function hasValidRecipients(draft: OrchestrationV2EmailDraft): boolean {
+  return [...draft.to, ...draft.cc, ...draft.bcc].every((field) => {
+    const addresses = parseAddresses(field, { flatten: true });
+    return addresses.length > 0 && addresses.every(({ address }) => /^.+@[^@\s]+$/.test(address));
+  });
+}
 
 export function isDefiniteRejection(cause: unknown): boolean {
   if (typeof cause !== "object" || cause === null) return false;
@@ -296,6 +310,13 @@ export function isDefiniteRejection(cause: unknown): boolean {
     return true;
   // Nodemailer reports socket errors and timeouts as CONN even while waiting for the final DATA reply.
   if ("code" in cause && cause.code === "EDNS") return true;
+  if (
+    "code" in cause &&
+    cause.code === "EENVELOPE" &&
+    "command" in cause &&
+    cause.command === "API"
+  )
+    return true;
   return (
     "command" in cause &&
     typeof cause.command === "string" &&

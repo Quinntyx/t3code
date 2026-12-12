@@ -13,6 +13,7 @@ import {
   extractHtmlImageUrls,
   fetchSafeRemoteImage,
   isPublicUnicastIp,
+  visionImageMime,
 } from "./remoteEmailImages.ts";
 
 const VALID_PNG = new Uint8Array(
@@ -118,6 +119,10 @@ it("enforces strict IPv4/IPv6 SSRF allowlist, single-pass entity decoding, and s
 
   expect(extracted.allByUrl.has("https://cdn.example.com/21.png")).toBe(true);
   expect(detectRasterImageMime(VALID_PNG)).toBe("image/png");
+  const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64");
+  expect(visionImageMime(gif)).toBe("image/gif");
+  expect(visionImageMime(Buffer.from("474946383961010001000000002c3b", "hex"))).toBeNull();
+  expect(visionImageMime(Buffer.concat([gif.subarray(0, -3), gif.subarray(-1)]))).toBeNull();
   expect(extractHtmlImageUrls(`<img src="https://example.org/${"é".repeat(400)}">`).listed).toEqual(
     [],
   );

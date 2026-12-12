@@ -69,6 +69,7 @@
   "24f2b21b6557f46e": "{name} et {count} autres",
   "3bdc1b60c2f8a5b5": "(sans objet)",
   "44f6e449ea60fb52": "{subject} · En attente dans le fil d’origine",
+  "245c3c925f2ab1ed": "« {subject} » envoyé en partie · Destinataires refusés : {recipients}",
   "7172df175b7f978c": "« {subject} » envoyé à {recipients}",
   "c596c6e64519b935": "« {subject} » supprimé",
   "cab49e62a691a4eb": "« {subject} » · Brouillon terminé",

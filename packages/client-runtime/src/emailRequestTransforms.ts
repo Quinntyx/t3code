@@ -458,7 +458,10 @@ const recipientSummary = (draft: OrchestrationV2EmailDraft, resolve: MFunctionTy
  * thread (a fork) can only be sent where it was drafted.
  */
 export function emailRequestDisplay(
-  item: Pick<EmailRequestItem, "emailStatus" | "draft" | "deliveryAttemptId">,
+  item: Pick<
+    EmailRequestItem,
+    "emailStatus" | "draft" | "deliveryAttemptId" | "rejectedRecipients"
+  >,
   visibility: "local" | "inherited" | "synthetic",
   resolve: MFunctionType = mFallback,
 ): EmailRequestDisplay {
@@ -475,12 +478,19 @@ export function emailRequestDisplay(
       return {
         kind: "answered",
         outcome: "sent",
-        label: resolve(
-          msg("Sent “{subject}” to {recipients}", {
-            subject,
-            recipients: recipientSummary(item.draft, resolve),
-          }),
-        ),
+        label: item.rejectedRecipients?.length
+          ? resolve(
+              msg("Partially sent “{subject}” · Rejected: {recipients}", {
+                subject,
+                recipients: item.rejectedRecipients.join(", "),
+              }),
+            )
+          : resolve(
+              msg("Sent “{subject}” to {recipients}", {
+                subject,
+                recipients: recipientSummary(item.draft, resolve),
+              }),
+            ),
       };
     case "discarded":
       return {

@@ -6,6 +6,7 @@ import { buildMailOptions, isDefiniteRejection } from "./Mailer.ts";
 it("distinguishes SMTP refusals from socket failures that can follow acceptance", () => {
   expect(isDefiniteRejection({ command: "DATA", responseCode: 550 })).toBe(true);
   expect(isDefiniteRejection({ command: "CONN", code: "EDNS" })).toBe(true);
+  expect(isDefiniteRejection({ command: "API", code: "EENVELOPE" })).toBe(true);
   for (const code of ["ETIMEDOUT", "ESOCKET", "ECONNECTION"]) {
     expect(isDefiniteRejection({ command: "CONN", code })).toBe(false);
   }

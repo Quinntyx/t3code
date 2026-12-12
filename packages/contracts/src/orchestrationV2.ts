@@ -2063,6 +2063,7 @@ const OrchestrationV2EmailRequestFields = {
   emailStatus: OrchestrationV2EmailRequestStatus,
   /** SMTP may have accepted this snapshot. Never replay an unresolved attempt. */
   deliveryAttemptId: Schema.optional(TrimmedNonEmptyString),
+  rejectedRecipients: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   edited: Schema.optional(Schema.Array(OrchestrationV2EmailEditedField)),
 } as const;
 
@@ -4350,6 +4351,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     emailStatus: OrchestrationV2EmailRequestStatus,
     deliveryAttemptId: Schema.optional(TrimmedNonEmptyString),
     expectedDeliveryAttemptId: Schema.optional(TrimmedNonEmptyString),
+    rejectedRecipients: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
     expectedEmailStatus: Schema.optional(OrchestrationV2EmailRequestStatus),
     expectedDraftRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
     edited: Schema.optional(Schema.Array(OrchestrationV2EmailEditedField)),
