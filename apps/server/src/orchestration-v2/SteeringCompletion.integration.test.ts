@@ -2732,6 +2732,70 @@ it.effect("an agent's automatic send steers past another sender's queued message
   }),
 );
 
+it.effect("a linked agent's queued message only holds back its own automatic sends", () =>
+  Effect.gen(function* () {
+    const { started, steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+      "agent-steer-past-linked-sender",
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = yield* startFirstTurn;
+      const active = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+        (run) => run.status === "running",
+      )!;
+      const sender = {
+        environmentId: EnvironmentId.make("environment-one"),
+        threadId: ThreadId.make("thread:linked-sender"),
+        title: "Linked sender",
+      };
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send-linked-queued"),
+        threadId,
+        messageId: MessageId.make("message:linked-queued"),
+        text: "queued from linked sender",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        deliveryIntent: "auto",
+        createdBy: "agent",
+        creationSource: "mcp",
+        linkedSender: sender,
+      });
+      yield* worker.drain();
+      const sendAuto = (codeword: string, linkedSender: typeof sender) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`send-${codeword}`),
+          threadId,
+          messageId: MessageId.make(`message:${codeword}`),
+          text: codeword,
+          attachments: [],
+          dispatchMode: { type: "steer_active", targetRunId: active.id },
+          deliveryIntent: "auto",
+          createdBy: "agent",
+          creationSource: "mcp",
+          linkedSender,
+        });
+      yield* sendAuto("SAME", { ...sender, title: "Renamed" });
+      yield* worker.drain();
+      yield* sendAuto("OTHER", { ...sender, threadId: ThreadId.make("thread:other") });
+      yield* worker.drain();
+      yield* sendAuto("OTHER_ENV", {
+        ...sender,
+        environmentId: EnvironmentId.make("environment-two"),
+      });
+      yield* worker.drain();
+
+      assert.lengthOf(started, 1);
+      assert.deepEqual(
+        steered.map((text) => text.split("\n").at(-1)),
+        ["OTHER", "OTHER_ENV"],
+      );
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
 // regression: #33454 a steer that restarts a completion wake run left its cohort claimed forever
 const restartCompletionWake = Effect.fn("restartCompletionWake")(function* (
   harness: Pick<
