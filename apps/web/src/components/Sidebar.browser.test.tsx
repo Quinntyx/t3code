@@ -25,7 +25,7 @@ import { useNowMinute } from "../hooks/useNowMinute";
 import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSettings";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { useProjects, useServerConfigs, useQuietThreadShells } from "../state/entities";
-import { useConnectedEnvironmentIds } from "../state/environments";
+import { useConnectedEnvironmentIds, useEnvironmentIdentities } from "../state/environments";
 import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
@@ -260,6 +260,7 @@ async function renderTabsSidebar(
         {
           scratchWorkspaceRoot: null,
           shellThreadFamilies: false,
+          environment: { capabilities: { threadAutoSettleOptOut: true } },
         } as unknown as EnvironmentServerConfig,
       ],
     ]),
@@ -425,8 +426,28 @@ describe("sidebar thread rename", () => {
 });
 
 describe("sidebar thread menu", () => {
-  it("tells the menu whether the keyboard opened it", async () => {
+  it("regenerates without committing the pending rename on blur", async () => {
+    await using screen = await renderTabsSidebar((current) => [threadShell(current.id, 0)]);
+    const command = vi.fn().mockResolvedValue({ _tag: "Success" });
+    vi.mocked(useOrchestrationCommand).mockReturnValue(command);
+    await userEvent.dblClick(screen.getByText("Thread 0").first());
+    const input = screen.getByRole("textbox", { name: "Thread title" });
+    await userEvent.fill(input, "Unfinished edit");
+    await userEvent.keyboard("{Tab}");
+    await expect.element(screen.getByRole("button", { name: "Regenerate title" })).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(input).not.toBeInTheDocument();
+    expect(command).toHaveBeenCalledExactlyOnceWith({
+      environmentId: "local",
+      input: { threadId: "thread-0" },
+    });
+  });
+
+  it("keeps all actions on the keyboard and scopes right-clicks to the card target", async () => {
     const activeProject = project("active");
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: activeProject.environmentId, label: "Laptop" },
+    ]);
     const thread = threadShell(activeProject.id, 0);
     const threadRef = { environmentId: activeProject.environmentId, threadId: thread.id };
     const show = vi.fn().mockResolvedValue(null);
@@ -457,9 +478,20 @@ describe("sidebar thread menu", () => {
     await userEvent.keyboard("{Shift>}{F10}{/Shift}");
     await vi.waitFor(() => expect(show).toHaveBeenCalledTimes(1));
     expect(show.mock.lastCall?.[2]).toBe("keyboard");
+    const actions = () => show.mock.lastCall?.[0].map((item: { id: string }) => item.id);
+    expect(actions()).toContain("rename");
     await userEvent.click(row, { button: "right" });
     await vi.waitFor(() => expect(show).toHaveBeenCalledTimes(2));
     expect(show.mock.lastCall?.[2]).toBe("mouse");
+    expect(actions()).toContain("mark-unread");
+    expect(actions()).not.toContain("rename");
+    expect(actions()).not.toContain("project-settings");
+    const card = screen.getByTestId("sidebar-row-card");
+    await userEvent.click(card.getByText("active"), { button: "right" });
+    await vi.waitFor(() => expect(actions()).toContain("project-settings"));
+    expect(actions()).not.toContain("delete");
+    await userEvent.click(card.getByText("Laptop"), { button: "right" });
+    await vi.waitFor(() => expect(actions()).toEqual(["connections"]));
   });
 });
 

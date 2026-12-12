@@ -55,9 +55,10 @@ folder, so the files the agent wrote stay until you delete them. Branch, worktre
 these folders are not Git repositories. This is unavailable when the data
 directory itself sits inside a Git checkout.
 
-When the work grows into something real, pick **Turn into project** from the
-thread's menu. The thread's folder becomes a project where it is, so nothing
-moves and the agent keeps working in the same place. Other threads in that folder
+To make the folder a project, right-click **No project** on the thread card
+and choose **Turn into project**. On mobile, use the thread menu. The thread's
+folder becomes a project where it is, so nothing moves and the agent keeps
+working in the same place. Other threads in that folder
 move with it. Rename the project in its settings, and use **Initialize Git** to
 get branch and diff controls.
 
@@ -73,9 +74,17 @@ in a new thread's model picker to add or remove them. A regular click returns to
 single model. Choose a base branch and send. Each selection starts a separate thread
 and worktree while you stay in the new thread composer. This requires a Git project.
 
+## Thread card actions
+
+On web and desktop, right-click the title to copy, share, or manage the thread.
+Right-click the project name or icon for project actions, the provider icon for
+provider settings, or the machine name to move work to another machine with a
+matching checkout. To see the full thread menu, focus the card and press **Shift+F10**.
+
 ## Pin and reorder threads
 
-Pin a thread from its menu to keep it above your active work.
+Hover over a thread card and click the pin to keep it above your active work.
+Click the pin beside its title to unpin it. On mobile, use the thread menu.
 
 On web and desktop, unpinning, settling, snoozing, and archiving a thread each show
 a notification with **Undo** for five seconds. Undo restores the thread's previous
@@ -133,8 +142,10 @@ If dragging is unavailable for one environment, update the T3 Code server runnin
 environment. Pinned and active reordering require server support. Threads from older servers keep
 their default order until the server is updated.
 
-To generate a fresh title from the conversation, open a thread's menu and choose
-**Regenerate title**. The action is unavailable while title generation is in progress
+Double-click the title or press **F2** to edit it. Press **Enter** to save or
+**Escape** to cancel. To replace the title using the conversation instead, choose
+**Regenerate title** beside the editor or in the full thread menu. This discards
+any unsaved edits. The action is unavailable while title generation is in progress
 or when the connected environment needs a server update.
 
 To change how titles are written, add **Thread title instructions** in **Settings → Threads →
@@ -177,7 +188,7 @@ section is off. Each device keeps its own choice.
 
 ## Hide work on this device
 
-Choose **Hide on this device** from a thread's menu to remove it from this
+Choose **Hide on this device** to remove a thread from this
 client's thread list without settling or snoozing it. It keeps running and stays
 visible on your other devices. New activity does not unhide it.
 
@@ -187,15 +198,15 @@ phones' main list, swipe left. In an Android phone's thread drawer, use the menu
 so the swipe can still close the drawer.
 
 Use **Undo** immediately, or turn on **Show hidden threads on this device** in
-the list filters and choose **Restore on this device** from the thread's menu.
+the list filters and choose **Restore on this device** on the thread.
 Hidden threads stay hidden after restarting this client; clearing its local data
 resets them. Hiding does not prevent automatic settlement or change any shared
 thread settings.
 
 ## Settle finished work
 
-Choose **Settle thread** from its menu to move finished work out of the active list
-without deleting the conversation. **Un-settle thread** restores it to active work
+Choose **Settle** on a thread card or **Settle thread** in the full menu to move
+finished work out of the active list without deleting the conversation. **Un-settle thread** restores it to active work
 and prevents automatic settlement until new activity resumes the usual rules.
 Manually settling an idle thread dismisses unanswered async questions without
 sending an answer or restarting the agent. Settling also closes the thread's
@@ -410,7 +421,8 @@ tomorrow. A weekday means the next one after today. Menus list the options soone
 first and hide a today option after its time passes. Saved with **All environments**
 selected, the options apply to every connected environment, and the mobile app uses them too.
 
-Choose **Snooze → Custom…** from a thread's menu to pick a date and time in your
+Click or right-click the clock on a thread card, or choose **Snooze** in the full menu.
+Choose **Custom…** to pick a date and time in your
 local time zone, or a duration in minutes, hours, or days. Durations start when
 you confirm; one day means 24 hours. On web and desktop, you can also snooze
 several selected threads together. Choose **Wake thread** to bring a thread back early.

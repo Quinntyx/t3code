@@ -125,6 +125,7 @@ export function buildDraftActionMenuItems(
 }
 
 export interface ThreadActionMenuState {
+  readonly target?: "full" | "thread" | "project";
   readonly canOperate: boolean;
   readonly canContinue?: boolean;
   readonly canFind?: boolean;
@@ -175,6 +176,24 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
     "copy-thread-id",
   ].includes(action);
 }
+
+const cardActions = {
+  project: new Set<ThreadActionMenuId>([
+    "filter-by-project",
+    "turn-into-project",
+    "project-settings",
+    "new-thread-on-branch",
+  ]),
+  thread: new Set<ThreadActionMenuId>([
+    "continue",
+    "mark-unread",
+    "share-guest",
+    "auto-settle",
+    "copy",
+    "archive",
+    "delete",
+  ]),
+};
 
 export function buildThreadActionMenuItems(
   state: ThreadActionMenuState,
@@ -349,9 +368,12 @@ export function buildThreadActionMenuItems(
       icon: "trash",
     },
   ];
+  const target = state.target;
+  const visible =
+    !target || target === "full" ? items : items.filter(({ id }) => cardActions[target].has(id));
   return state.canOperate
-    ? items
-    : items.map((item) =>
+    ? visible
+    : visible.map((item) =>
         threadActionRequiresOperate(item.id)
           ? {
               ...item,
