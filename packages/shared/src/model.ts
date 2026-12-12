@@ -8,6 +8,7 @@ import {
   ProviderInstanceId,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
+  type ServerProvider,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -24,6 +25,32 @@ export function createModelHiddenPredicate(
     !model.isCustom &&
     (hidden.has(model.slug) ||
       (preferences?.newModelsEnabled === false && !enabled.has(model.slug)));
+}
+
+// A saved explicit sibling becomes a toggle only when discovery folded that exact pair.
+export function resolvePairedModelSelection(
+  selection: ModelSelection,
+  providers: ReadonlyArray<ServerProvider> | undefined,
+): ModelSelection {
+  if (!selection.model.endsWith(":fast")) return selection;
+  const provider = providers?.find(({ instanceId }) => instanceId === selection.instanceId);
+  if (provider?.driver !== "pi") return selection;
+  const model = selection.model.slice(0, -5);
+  const base = provider.models.find(({ slug }) => slug === model);
+  if (
+    !base?.aliases?.includes(selection.model) ||
+    !base.capabilities?.optionDescriptors?.some(({ id }) => id === "fastMode") ||
+    provider.models.some(({ slug }) => slug === selection.model)
+  )
+    return selection;
+  return {
+    ...selection,
+    model,
+    options: [
+      ...(selection.options ?? []).filter(({ id }) => id !== "fastMode" && id !== "serviceTier"),
+      { id: "fastMode", value: true },
+    ],
+  };
 }
 
 export function modelSelectionCommandType(

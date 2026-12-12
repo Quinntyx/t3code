@@ -152,6 +152,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
       effectiveConfig,
       processEnv,
       host.compatibility,
+      host.cachedHubModels,
     );
 
     const discoverExtensionPath = yield* materializePiT3DiscoverExtension(

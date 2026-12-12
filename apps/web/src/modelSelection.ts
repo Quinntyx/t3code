@@ -16,6 +16,7 @@ import {
   normalizeCustomModelSlug,
   readCustomModelEntries,
   resolveSelectableModel,
+  resolvePairedModelSelection,
 } from "@t3tools/shared/model";
 import { getComposerProviderState } from "./components/chat/composerProviderState";
 import { type ClientSettings, UnifiedSettings } from "@t3tools/contracts/settings";
@@ -307,20 +308,8 @@ export function resolvePairedModelOptions(
   model: string,
   providers: ReadonlyArray<ServerProvider>,
 ) {
-  if (selection.model !== `${model}:fast`) return selection.options;
-  const provider = providers.find(({ instanceId }) => instanceId === selection.instanceId);
-  const base = provider?.models.find(({ slug }) => slug === model);
-  if (
-    provider?.driver !== "pi" ||
-    !base?.aliases?.includes(selection.model) ||
-    !base.capabilities?.optionDescriptors?.some(({ id }) => id === "fastMode")
-  ) {
-    return selection.options;
-  }
-  return [
-    ...(selection.options ?? []).filter(({ id }) => id !== "fastMode" && id !== "serviceTier"),
-    { id: "fastMode", value: true },
-  ];
+  const effective = resolvePairedModelSelection(selection, providers);
+  return effective.model === model ? effective.options : selection.options;
 }
 
 // New drafts carry the stored selection; capabilities resolve its raw options later.

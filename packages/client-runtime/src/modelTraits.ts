@@ -107,6 +107,24 @@ export function getTraitSelectChange(
   };
 }
 
+function tierSpeed({ id, label }: { id: string; label: string }) {
+  if (id === "ultrafast" || label === "Ultrafast") return "ultrafast" as const;
+  if (id === "fast" || id === "priority" || label === "Fast") return "fast" as const;
+  return null;
+}
+
+export function selectedTierSpeed(descriptor: ProviderOptionDescriptor) {
+  if (descriptor.id !== "serviceTier" || descriptor.type !== "select") return null;
+  const value = getProviderOptionCurrentValue(descriptor);
+  const current = descriptor.options.find(({ id }) => id === value);
+  const speed = current && tierSpeed(current);
+  if (speed) return { speed, label: current.label };
+  if (value === "default" && descriptor.options.some(tierSpeed)) {
+    return { speed: null, label: current?.label };
+  }
+  return null;
+}
+
 export function buildTraitsTriggerDisplay(
   input: {
     descriptors: ReadonlyArray<ProviderOptionDescriptor>;
@@ -141,26 +159,12 @@ export function buildTraitsTriggerDisplay(
       }
       continue;
     }
-    if (descriptor.id === "serviceTier" && descriptor.type === "select") {
-      const currentValue = getProviderOptionCurrentValue(descriptor);
-      const fastTier = descriptor.options.find(({ label }) => label === "Fast");
-      const ultrafastTier = descriptor.options.find(({ label }) => label === "Ultrafast");
-      if (
-        ((fastTier || ultrafastTier) && currentValue === "default") ||
-        (fastTier && currentValue === fastTier.id) ||
-        (ultrafastTier && currentValue === ultrafastTier.id)
-      ) {
-        speedLabel =
-          ultrafastTier && currentValue === ultrafastTier.id
-            ? "Ultrafast"
-            : fastTier && currentValue === fastTier.id
-              ? "Fast"
-              : null;
-        fastModeFallbackLabel =
-          descriptor.options.find(({ id }) => id === currentValue)?.label ??
-          resolve(msg("Normal", { $context: "model speed tier" }));
-        continue;
-      }
+    const tier = selectedTierSpeed(descriptor);
+    if (tier) {
+      speedLabel = tier.speed === "ultrafast" ? "Ultrafast" : tier.speed === "fast" ? "Fast" : null;
+      fastModeFallbackLabel =
+        tier.label ?? resolve(msg("Normal", { $context: "model speed tier" }));
+      continue;
     }
     const label =
       input.ultrathinkPromptControlled && descriptor.id === input.primarySelectDescriptorId

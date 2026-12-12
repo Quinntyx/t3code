@@ -92,6 +92,7 @@ import {
   isModelSelectionUnavailable,
   serverConfigForCwd,
 } from "../../lib/modelOptions";
+import { resolvePairedModelSelection } from "@t3tools/shared/model";
 import { useComposerTextRole } from "../settings/appearance/useScaledTextRole";
 import type { RemoteClientConnectionState } from "../../lib/connection";
 import { Menu } from "../../components/ui/Menu";
@@ -339,7 +340,10 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       serverConfig: props.serverConfig,
       states: uploadStates,
     });
-  const currentModelSelection = props.selectedThread.modelSelection;
+  const currentModelSelection = resolvePairedModelSelection(
+    props.selectedThread.modelSelection,
+    props.serverConfig?.providers,
+  );
   const modelUnavailable =
     props.connectionState === "connected" &&
     isModelSelectionUnavailable(
@@ -402,6 +406,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       currentModelSelection.instanceId,
       props.serverConfig?.providers ?? [],
       props.serverConfig?.usageLimitSources ?? [],
+      // oxlint-disable-next-line react/purity -- runs in the usage limits command handler (oxc#27309)
       Date.now(),
       currentModelSelection.model,
     );

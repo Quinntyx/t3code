@@ -78,6 +78,7 @@ function Picker(props: {
   thread: EnvironmentThreadShell;
   runtime: Parameters<typeof useComposerSelection>[0]["activeRuntime"];
   model?: string;
+  provider?: ServerProvider;
 }) {
   const { onProviderModelSelectStable } = useComposerSelection({
     environmentId,
@@ -87,7 +88,7 @@ function Picker(props: {
     activeRuntime: props.runtime,
     activeProjectSettings: { settings: { newWorktreesStartFromOrigin: false } },
     settings: DEFAULT_UNIFIED_SETTINGS,
-    providerStatuses: providers,
+    providerStatuses: props.provider ? [props.provider] : providers,
     lockedProvider: null,
     supportsProviderSwitchingViaHandoff: true,
     multipleModelSelections: null,
@@ -101,12 +102,52 @@ function Picker(props: {
   return (
     <button
       type="button"
-      onClick={() => onProviderModelSelectStable(cursor, props.model ?? stored.model)}
+      onClick={() =>
+        onProviderModelSelectStable(
+          props.thread.modelSelection.instanceId,
+          props.model ?? stored.model,
+        )
+      }
     >
       Pick the model
     </button>
   );
 }
+
+it("keeps the saved Fast choice when re-picking a folded Pi model", async () => {
+  setup();
+  const instanceId = ProviderInstanceId.make("pi");
+  const provider = {
+    ...providers[0]!,
+    instanceId,
+    driver: ProviderDriverKind.make("pi"),
+    models: [
+      {
+        slug: "hub/x",
+        name: "X",
+        isCustom: false,
+        aliases: ["hub/x:fast"],
+        capabilities: {
+          optionDescriptors: [{ id: "fastMode", type: "boolean" as const, label: "Fast" }],
+        },
+      },
+    ],
+  };
+  const thread = {
+    ...cursorThread("thread-pi"),
+    modelSelection: createModelSelection(instanceId, "hub/x:fast"),
+  };
+  await using _screen = await render(
+    <Picker thread={thread} runtime={null} model="hub/x" provider={provider} />,
+  );
+  await page.getByRole("button", { name: "Pick the model" }).click();
+  const draft = useComposerDraftStore
+    .getState()
+    .getComposerDraft(scopeThreadRef(environmentId, thread.id));
+  expect(draft?.modelSelectionByProvider[instanceId] ?? thread.modelSelection).toEqual(
+    thread.modelSelection,
+  );
+});
 
 it("keeps a Cursor thread's stored model and options when the user re-picks its unavailable row", async () => {
   setup();

@@ -7,15 +7,25 @@ import type { HubModelCatalog } from "@t3tools/provider-core/server/ProviderHost
 
 export const PI_T3_DISCOVER_EXTENSION_FILENAME = "pi-t3-discover-extension.ts";
 
-// Match the hub mount, not just the origin: a reverse proxy can serve multiple hubs.
-const API_SUFFIX = /\/(?:v1|v1beta|backend-api)\/?$|\/$/;
-
-export function hubMount(value: unknown, kind: "management" | "api") {
+export function piEndpoint(value: unknown) {
   if (typeof value !== "string") return undefined;
   const url = URL.parse(value);
   if (!url || url.origin === "null") return undefined;
-  const suffix = kind === "management" ? /\/management\.html\/?$|\/$/i : API_SUFFIX;
-  return url.origin + url.pathname.replace(suffix, "");
+  return url.origin + url.pathname.replace(/\/$/, "");
+}
+
+// A nested mount can itself be named /v1. Never infer which hub owns an ambiguous URL.
+export function hubEndpoints(catalogs: ReadonlyArray<HubModelCatalog>) {
+  const endpoints = new Map<string, HubModelCatalog | null>();
+  for (const catalog of catalogs) {
+    const mount = piEndpoint(catalog.url)?.replace(/\/management\.html$/i, "");
+    if (!mount) continue;
+    for (const suffix of ["", "/v1", "/v1beta", "/backend-api"]) {
+      const endpoint = mount + suffix;
+      endpoints.set(endpoint, endpoints.has(endpoint) ? null : catalog);
+    }
+  }
+  return endpoints;
 }
 
 const PI_T3_HUB_MODELS_ENV = "T3_HUB_MODELS";
@@ -26,9 +36,10 @@ export function withHubModelsEnvironment(
   catalogs: ReadonlyArray<HubModelCatalog>,
 ): NodeJS.ProcessEnv {
   const { [PI_T3_HUB_MODELS_ENV]: _stale, ...rest } = environment;
-  const ids = catalogs.map(({ url, models }) => ({
-    mount: hubMount(url, "management"),
-    models: models.map((model) => model.id),
+  const endpoints = hubEndpoints(catalogs);
+  const ids = catalogs.map((catalog) => ({
+    endpoints: [...endpoints].flatMap(([url, owner]) => (owner === catalog ? [url] : [])),
+    models: catalog.models.map((model) => model.id),
   }));
   return catalogs.length === 0 ? rest : { ...rest, [PI_T3_HUB_MODELS_ENV]: JSON.stringify(ids) };
 }
@@ -99,7 +110,7 @@ function toPiModel(model: HubModel) {
   };
 }
 
-type HubCatalog = { readonly mount: string; readonly models: ReadonlyArray<string> };
+type HubCatalog = { readonly endpoints: ReadonlyArray<string>; readonly models: ReadonlyArray<string> };
 
 function hubCatalogs(): HubCatalog[] {
   try {
@@ -107,7 +118,7 @@ function hubCatalogs(): HubCatalog[] {
     return Array.isArray(parsed)
       ? parsed.filter(
           (entry): entry is HubCatalog =>
-            typeof entry?.mount === "string" && Array.isArray(entry.models),
+            Array.isArray(entry?.endpoints) && Array.isArray(entry.models),
         )
       : [];
   } catch {
@@ -115,9 +126,9 @@ function hubCatalogs(): HubCatalog[] {
   }
 }
 
-function mountOf(baseUrl: string): string | undefined {
+function endpointOf(baseUrl: string): string {
   const url = URL.parse(baseUrl);
-  return url && url.origin !== "null" ? url.origin + url.pathname.replace(${API_SUFFIX}, "") : undefined;
+  return url && url.origin !== "null" ? url.origin + url.pathname.replace(/\\/$/, "") : "";
 }
 
 type RegistryModel = ReturnType<ExtensionContext["modelRegistry"]["getAll"]>[number];
@@ -136,7 +147,7 @@ function addHubModels(pi: ExtensionAPI, models: ReadonlyArray<RegistryModel>) {
     const known = new Set(existing.map((model) => model.id));
     const combined = [...existing];
     for (const catalog of catalogs) {
-      const source = existing.find((model) => mountOf(model.baseUrl) === catalog.mount);
+      const source = existing.find((model) => catalog.endpoints.includes(endpointOf(model.baseUrl)));
       if (!source) continue;
       // Another model's speed tiers must not reach the hub's models through the template.
       const { serviceTiers: _templateTiers, ...template } = source as RegistryModel & {

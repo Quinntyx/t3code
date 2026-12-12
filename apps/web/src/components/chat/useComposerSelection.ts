@@ -18,6 +18,7 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { type SetStateAction } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { toastManager } from "../ui/toast";
+import { resolvePairedModelSelection } from "@t3tools/shared/model";
 import { resolveAppModelSelectionForInstance } from "../../modelSelection";
 import {
   draftModelSelectionApplies,
@@ -184,8 +185,14 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       draft?.activeProvider ??
       activeRuntime?.providerInstanceId ??
       activeThread.modelSelection.instanceId;
-    const shownSelection =
-      draft?.modelSelectionByProvider[shownInstanceId] ?? activeThread.modelSelection;
+    const threadSelection = resolvePairedModelSelection(
+      activeThread.modelSelection,
+      providerStatuses,
+    );
+    const shownSelection = resolvePairedModelSelection(
+      draft?.modelSelectionByProvider[shownInstanceId] ?? threadSelection,
+      providerStatuses,
+    );
     if (
       !resolvedModel ||
       (instanceId === shownInstanceId &&
@@ -199,7 +206,6 @@ export function useComposerSelection(input: ComposerSelectionInput) {
     }
     const rememberedOptions =
       useComposerDraftStore.getState().stickyOptionsByModelByProvider[instanceId]?.[resolvedModel];
-    const threadSelection = activeThread.modelSelection;
     // This pick replaces the stored options, so the thread's own model carries them over.
     const pickOptions =
       rememberedOptions !== undefined && rememberedOptions.length > 0

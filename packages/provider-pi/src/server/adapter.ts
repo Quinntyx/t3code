@@ -89,7 +89,7 @@ import {
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
 import { PI_FILE_CHANGE_TOOLS, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
-import { withHubModelsEnvironment } from "./discoverExtensionSource.ts";
+import { hubEndpoints, withHubModelsEnvironment } from "./discoverExtensionSource.ts";
 import { piDispatchModel, piModelSlug, piSpeedTiers } from "./modelCapabilities.ts";
 import { piFailureClassification } from "./usageLimits.ts";
 
@@ -958,13 +958,13 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const modelContextWindows = new Map<string, number>();
       let discoveredModels: ReadonlyArray<unknown> | null = null;
       // Updated from the cached catalog each turn, which the picker reads too; never waits on a hub.
-      let currentHubModels = hubModels;
+      let hubs = hubEndpoints(hubModels);
       // Pi's current record of the model it runs, which can change under one slug when Pi reloads.
       let runningModel: unknown = undefined;
       const dispatchModel = (selection: ModelSelection) =>
         piDispatchModel(selection, discoveredModels, {
           runningModel,
-          hubModels: currentHubModels,
+          hubs,
         });
       let nextPromptId = 0;
       const pendingPromptResponses: Array<PiPromptSend & { readonly id: string }> = [];
@@ -3561,7 +3561,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       );
 
       const applySelection = Effect.fnUntraced(function* (modelSelection: ModelSelection) {
-        currentHubModels = yield* host.cachedHubModels ?? Effect.succeed(currentHubModels);
+        if (host.cachedHubModels) hubs = hubEndpoints(yield* host.cachedHubModels);
         const thinking = getModelSelectionStringOptionValue(modelSelection, "thinking");
         // A reload can change either side of a legacy Fast pair without changing either slug.
         const legacyFast =
@@ -3662,10 +3662,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         }
         const serviceTier =
           appliedModel === modelSelection.model && piModelSlug(runningModel) === appliedModel
-            ? (selectedServiceTier(
-                modelSelection.options,
-                piSpeedTiers(runningModel, currentHubModels),
-              ) ?? null)
+            ? (selectedServiceTier(modelSelection.options, piSpeedTiers(runningModel, hubs)) ??
+              null)
             : null;
         if (serviceTier !== null || serviceTierMayBeSet) {
           // Pi sends unknown commands to the model as ordinary prompts, including after reload.

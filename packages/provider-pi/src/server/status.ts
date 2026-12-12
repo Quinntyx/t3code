@@ -31,6 +31,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import { isPiHubModelProvider, usageOrigin } from "@t3tools/shared/usageLimits";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { hubEndpoints } from "./discoverExtensionSource.ts";
 import { buildPiRpcLaunch, resolvePiLaunchArgs } from "./mcpInjection.ts";
 import {
   makePiRpcConnection,
@@ -142,6 +143,7 @@ function parseDiscoveredModels(
   const activeModel = recordField(state, "model");
   const activeProvider = recordString(activeModel, "provider");
   const activeModelId = recordString(activeModel, "id");
+  const hubs = hubEndpoints(hubModels);
   const endpoints = new Map<string, string>();
   const parsed: Array<ServerProviderModel> = [];
   const usageRoutes: Array<ServerProviderUsageRoute> = [];
@@ -177,7 +179,7 @@ function parseDiscoveredModels(
         provider === activeProvider && id === activeModelId
           ? recordString(state, "thinkingLevel")
           : undefined,
-        hubModels,
+        hubs,
       ),
     });
   }

@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 
 import { ProviderInstanceId } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
+import { hubEndpoints } from "./discoverExtensionSource.ts";
 import { piDispatchModel, piModelCapabilities, piSpeedTiers } from "./modelCapabilities.ts";
 
 const fast = [{ id: "priority", name: "Fast" }];
@@ -25,11 +26,18 @@ describe("piDispatchModel", () => {
     { label: "missing endpoint", models: [base, { ...sibling, baseUrl: undefined }] },
     { label: "tiered sibling", models: [base, { ...sibling, serviceTiers: fast }] },
   ])("keeps the base for a saved Fast choice with $label", ({ models }) => {
-    assert.equal(piDispatchModel(selection, models), "hub/x");
+    assert.equal(piDispatchModel(selection, models, { hubs: new Map() }), "hub/x");
   });
 });
 
 describe("piSpeedTiers", () => {
+  it("does not borrow tiers across ambiguous nested API mounts", () => {
+    const url = "http://hub.test:8317/a/v1";
+    const nested = { url, models: [{ id: "x", serviceTiers: fast }] };
+    const hubs = hubEndpoints([...hubModels, nested]);
+    assert.deepEqual(piSpeedTiers({ id: "x", baseUrl: url }, hubs), []);
+    assert.deepEqual(piSpeedTiers({ id: "x", baseUrl: `${url}/v1` }, hubs), fast);
+  });
   it("distinguishes priority from fast when a provider offers both", () => {
     const speed = piModelCapabilities(
       { serviceTiers: [{ id: "fast" }, { id: "priority" }] },
@@ -93,6 +101,6 @@ describe("piSpeedTiers", () => {
       expected: [{ id: "priority", name: "Fast", description: "2x" }],
     },
   ])("offers $label", ({ model, expected }) => {
-    assert.deepEqual(piSpeedTiers(model, hubModels), expected);
+    assert.deepEqual(piSpeedTiers(model, hubEndpoints(hubModels)), expected);
   });
 });

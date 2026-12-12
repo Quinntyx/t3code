@@ -17,7 +17,7 @@ import {
 } from "@t3tools/shared/model";
 import * as Predicate from "effect/Predicate";
 
-import { hubMount } from "./discoverExtensionSource.ts";
+import { piEndpoint } from "./discoverExtensionSource.ts";
 
 // xhigh/max require per-model thinkingLevelMap opt-in; global advertising makes set_thinking_level fail.
 const PI_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -43,19 +43,21 @@ export const EMPTY_PI_MODEL_CAPABILITIES: ModelCapabilities = createModelCapabil
 });
 
 export function canPairPiModels(baseUrl: unknown, siblingUrl: unknown) {
-  const mount = hubMount(baseUrl, "api");
-  return mount !== undefined && mount === hubMount(siblingUrl, "api");
+  const endpoint = piEndpoint(baseUrl);
+  return endpoint !== undefined && endpoint === piEndpoint(siblingUrl);
 }
 
 export const piModelSlug = (model: unknown) =>
   `${recordField(model, "provider")}/${recordField(model, "id")}`;
 
+type HubEndpoints = ReadonlyMap<string, HubModelCatalog | null>;
+
 export function piDispatchModel(
   selection: ModelSelection,
   models: ReadonlyArray<unknown> | null,
-  session?: {
-    readonly runningModel: unknown;
-    readonly hubModels: ReadonlyArray<HubModelCatalog>;
+  session: {
+    readonly runningModel?: unknown;
+    readonly hubs: HubEndpoints;
   },
 ) {
   if (getModelSelectionStringOptionValue(selection, "serviceTier") !== undefined)
@@ -67,8 +69,8 @@ export function piDispatchModel(
       return false;
     const eligible = (model: unknown) =>
       canPairPiModels(recordField(base, "baseUrl"), recordField(model, "baseUrl")) &&
-      piSpeedTiers(model, session?.hubModels).length === 0;
-    const running = session?.runningModel;
+      piSpeedTiers(model, session.hubs).length === 0;
+    const running = session.runningModel;
     return (
       eligible(base) &&
       eligible(sibling) &&
@@ -82,11 +84,11 @@ export function piDispatchModel(
 export function piModelCapabilities(
   model: unknown,
   defaultThinkingLevel: unknown,
-  hubModels: ReadonlyArray<HubModelCatalog> = [],
+  hubs: HubEndpoints = new Map(),
 ): ModelCapabilities {
   const optionDescriptors = [
     thinkingDescriptor(model, defaultThinkingLevel),
-    serviceTierDescriptor(piSpeedTiers(model, hubModels)),
+    serviceTierDescriptor(piSpeedTiers(model, hubs)),
   ].filter(Predicate.isNotUndefined);
   return optionDescriptors.length === 0
     ? EMPTY_PI_MODEL_CAPABILITIES
@@ -116,15 +118,12 @@ function thinkingDescriptor(
  * The speed tiers T3 offers for a Pi model: its own `serviceTiers` (set by a provider extension)
  * when they name any, else its hub's. The picker and the tier the adapter sends both read this.
  */
-export function piSpeedTiers(
-  model: unknown,
-  hubModels: ReadonlyArray<HubModelCatalog> = [],
-): ReadonlyArray<HubServiceTier> {
+export function piSpeedTiers(model: unknown, hubs: HubEndpoints): ReadonlyArray<HubServiceTier> {
   const own = normalizeServiceTiers(recordField(model, "serviceTiers"));
-  if (own.length || !hubModels.length) return own;
-  const mount = hubMount(recordField(model, "baseUrl"), "api");
-  if (!mount) return [];
-  const catalog = hubModels.find((hub) => hubMount(hub.url, "management") === mount);
+  if (own.length || !hubs.size) return own;
+  const endpoint = piEndpoint(recordField(model, "baseUrl"));
+  if (!endpoint) return [];
+  const catalog = hubs.get(endpoint);
   const id = recordField(model, "id");
   return catalog?.models.find((entry) => entry.id === id)?.serviceTiers ?? [];
 }

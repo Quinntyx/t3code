@@ -132,6 +132,15 @@ describe("Pi hub model catalogs", () => {
     });
   });
 
+  it("skips a template that could belong to either of two nested mounts", async () => {
+    const baseUrl = "http://hub.test/a/v1";
+    const env = withHubModelsEnvironment({}, [
+      { url: "http://hub.test/a", models: [{ id: "one" }] },
+      { url: baseUrl, models: [{ id: "two" }] },
+    ]);
+    assert.deepEqual(await startSession(env, [{ ...sol, baseUrl }]), []);
+  });
+
   it("leaves providers alone without a catalog or with nothing new in it", async () => {
     assert.deepEqual(await startSession({}, [sol, direct]), []);
     const known = withHubModelsEnvironment({}, [

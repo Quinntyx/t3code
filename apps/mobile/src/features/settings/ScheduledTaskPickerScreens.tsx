@@ -12,6 +12,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppText as Text } from "../../components/ui/AppText";
 import { SelectionRow } from "../../components/ui/SelectionRow";
 import { useSearchToolbarInset } from "../../components/ui/useBarInset";
+import { resolvePairedModelSelection } from "@t3tools/shared/model";
 import { buildModelOptions, groupByProvider } from "../../lib/modelOptions";
 import { resolveProviderOptionDescriptors } from "../../lib/providerOptions";
 import {
@@ -45,7 +46,11 @@ export function ScheduledTaskModelPickerRouteScreen() {
   const navigation = useNavigation();
   const { editor, setEditor } = useScheduledTaskEditor();
   const config = useEnvironmentServerConfig(editor?.environmentId ?? null);
-  const selectedModel = editor?.draft.modelSelection ?? null;
+  const saved = editor?.draft.modelSelection;
+  const selectedModel = useMemo(
+    () => (saved ? resolvePairedModelSelection(saved, config?.providers) : null),
+    [saved, config?.providers],
+  );
   const projectId = editor?.draft.projectId ?? null;
   const models = useMemo(
     () => buildModelOptions(config, selectedModel, undefined, projectId),
@@ -103,7 +108,10 @@ export function ScheduledTaskModelPickerRouteScreen() {
                 ...current,
                 draft: {
                   ...current.draft,
-                  modelSelection: { ...current.draft.modelSelection, options },
+                  modelSelection: {
+                    ...resolvePairedModelSelection(current.draft.modelSelection, config?.providers),
+                    options,
+                  },
                   modelSelectionIsExplicit: true,
                 },
               }
