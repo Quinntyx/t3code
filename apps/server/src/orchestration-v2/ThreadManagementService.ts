@@ -41,6 +41,7 @@ import {
   resolveProjectProviderInstanceEnabled,
   RunId,
   type StreamEventId,
+  type OrchestrationV2Notification,
   ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
@@ -163,6 +164,7 @@ export interface ThreadManagementSendInput {
   readonly threadId: ThreadId;
   readonly messageId: MessageId;
   readonly triggerEventId?: StreamEventId;
+  readonly notification?: OrchestrationV2Notification;
   readonly senderThreadId?: ThreadId;
   readonly linkedSender?: OrchestrationV2LinkedSender;
   readonly text: string;
@@ -1033,6 +1035,7 @@ const make = Effect.gen(function* () {
       commandId: input.commandId,
       threadId: input.threadId,
       messageId: input.messageId,
+      ...(input.notification === undefined ? {} : { notification: input.notification }),
       ...(input.triggerEventId === undefined ? {} : { triggerEventId: input.triggerEventId }),
       ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
       ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),

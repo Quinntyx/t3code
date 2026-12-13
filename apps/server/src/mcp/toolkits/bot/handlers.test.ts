@@ -197,6 +197,16 @@ it.effect(
         listener?: { id: string };
       };
       expect(secondPayload.listener?.id).toBe(firstPayload.listener?.id);
+      const disabledWait = yield* callAs(ordinaryThread, toolkit, "event_source_upsert", {
+        id: firstPayload.source.id,
+        name: "Invalid update",
+        scopeKind: "self",
+        autoListen: true,
+        enabled: false,
+        awaitMode: "working",
+        config: { kind: "timer_interval", everyMs: 600_000 },
+      });
+      expect(disabledWait.isFailure).toBe(true);
       const threadListeners = yield* bus.listListenersForOwner({
         kind: "thread",
         threadId: ordinaryThread,

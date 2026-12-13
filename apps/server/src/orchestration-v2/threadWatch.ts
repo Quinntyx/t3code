@@ -15,7 +15,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import type * as EventBusService from "../bots/EventBusService.ts";
-import { peerSubscriptionCursorKey } from "../peer/PeerEventSync.ts";
+import { peerSubscriptionCursorKey } from "../bots/EventBusModel.ts";
 
 /** Long enough for a quick child to finish in-call; anything longer becomes a watch. */
 export const AGENT_THREAD_WAIT_MS = 60_000;
@@ -86,16 +86,12 @@ export const registerThreadWatchOnEventBus = Effect.fn("registerThreadWatchOnEve
   const label = input.targetTitle?.trim() || input.targetThreadId;
   const isRemote = input.targetEnvironmentId !== undefined;
 
-  // Create the source DISABLED first so the local listener can bind its foreign key cleanly
-  // without racing ThreadWatchReactor.checkNewSources before the listener exists, then enable
-  // the source AFTER the listener is registered and awaited so any already-finished target run
-  // is guaranteed to hit the attached listener.
+  // Bind the listener before the reactor can publish a completion for an already-finished run.
   const effectiveWaitStartedAt = input.waitStartedAt ?? DateTime.formatIso(yield* DateTime.now);
-  yield* eventBus.syncSystemSource({
+  const source = {
     id: sourceId,
     name: `Watch thread: ${label}`,
     icon: "eye",
-    enabled: false,
     scope: { kind: "thread", threadId: input.watcherThreadId },
     config: {
       kind: "thread_watch",
@@ -109,7 +105,8 @@ export const registerThreadWatchOnEventBus = Effect.fn("registerThreadWatchOnEve
     },
     defaultUrgency: 3,
     nextFireAt: null,
-  });
+  } as const;
+  yield* eventBus.syncSystemSource({ ...source, enabled: false });
 
   const remotePromptTemplate = isRemote
     ? `Thread "${label}" you waited on (threadId ${input.targetThreadId}, environmentId ${input.targetEnvironmentId}) reported an update. Read it with t3_thread_read before you continue.`
@@ -176,28 +173,7 @@ export const registerThreadWatchOnEventBus = Effect.fn("registerThreadWatchOnEve
     { systemKind: "thread_watch", authority: { kind: "system" } },
   );
 
-  // Enable the watch source now that the listener is durably bound (and before awaitListeners
-  // validates that the local source is enabled).
-  yield* eventBus.syncSystemSource({
-    id: sourceId,
-    name: `Watch thread: ${label}`,
-    icon: "eye",
-    enabled: true,
-    scope: { kind: "thread", threadId: input.watcherThreadId },
-    config: {
-      kind: "thread_watch",
-      targetThreadId: input.targetThreadId,
-      ...(input.targetEnvironmentId !== undefined
-        ? { targetEnvironmentId: input.targetEnvironmentId }
-        : {}),
-      ...(input.targetRunId !== undefined ? { targetRunId: input.targetRunId } : {}),
-      ...(input.targetTitle !== undefined ? { targetTitle: input.targetTitle } : {}),
-      waitStartedAt: effectiveWaitStartedAt,
-    },
-    defaultUrgency: 3,
-    nextFireAt: null,
-  });
-
+  yield* eventBus.syncSystemSource({ ...source, enabled: true });
   yield* eventBus.awaitListeners({
     threadId: input.watcherThreadId,
     listenerIds: [listenerId],

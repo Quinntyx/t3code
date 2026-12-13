@@ -140,10 +140,17 @@ export type EventBusPeerFrontierCapturer = (
   listener: EventListener,
 ) => Effect.Effect<{ readonly logId: string; readonly latestSeq: number } | null>;
 
+export function peerSubscriptionCursorKey(input: {
+  readonly listenerId: EventListener["id"];
+}): string {
+  return `listener:${input.listenerId}`;
+}
+
 export const REMOTE_THREAD_WATCH_LIFECYCLE_EVENTS: ReadonlySet<string> = new Set([
   "thread.completed",
   "thread.failed",
   "thread.interrupted",
+  "thread.queued_cancelled",
   "thread.needs_input",
   "thread.deleted",
 ]);
@@ -192,6 +199,8 @@ export function eventMatchesListener(
       event.createdBySystem !== true ||
       event.createdByThreadId != null ||
       event.createdByBotId != null ||
+      (event.eventType === "thread.queued_cancelled" &&
+        !listener.filters.some((f) => f.fieldPath === "runId" && typeof f.equals === "string")) ||
       !REMOTE_THREAD_WATCH_LIFECYCLE_EVENTS.has(event.eventType)
     ) {
       return false;

@@ -1,6 +1,8 @@
 import {
   type EventListenerId,
   type EventSourceId,
+  type OrchestrationV2ThreadWatch,
+  type PullRequestEventBatch,
   type ProviderInteractionMode,
   pullRequestWatchListenerId,
   pullRequestWatchSourceId,
@@ -9,6 +11,8 @@ import {
   StreamEventId,
   ThreadId,
 } from "@t3tools/contracts";
+import { registerThreadWatchOnEventBus } from "./threadWatch.ts";
+import { pullRequestEventBatch } from "./pullRequestWatch.ts";
 import { threadPullRequestKeyOf } from "../sourceControl/threadPullRequests.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -241,6 +245,10 @@ export interface PullRequestWatchSyncInput {
 
 export class ResourceCleanupService extends Context.Reference<{
   readonly cleanupThreadEvents: (threadId: ThreadId) => Effect.Effect<void, ResourceCleanupError>;
+  readonly restoreThreadWatch: (
+    threadId: ThreadId,
+    watch: OrchestrationV2ThreadWatch,
+  ) => Effect.Effect<void, ResourceCleanupError>;
   readonly scheduleThreadSnooze: (
     threadId: ThreadId,
     snoozedUntil: string,
@@ -257,20 +265,7 @@ export class ResourceCleanupService extends Context.Reference<{
   ) => Effect.Effect<void, ResourceCleanupError>;
   readonly publishPullRequestEvents: (
     threadId: ThreadId,
-    batches: ReadonlyArray<{
-      readonly batchKey: string;
-      readonly sourceId: EventSourceId;
-      readonly eventTypes: ReadonlyArray<string>;
-      readonly host: string;
-      readonly repository: string;
-      readonly number: number;
-      readonly url: string;
-      readonly wakeText: string;
-      readonly wakeSummary: string;
-      readonly watchEnded: boolean;
-      readonly watchStartedAt?: string | undefined;
-      readonly outcome?: string | undefined;
-    }>,
+    batches: ReadonlyArray<PullRequestEventBatch>,
   ) => Effect.Effect<void, ResourceCleanupError>;
   readonly cleanupTerminals: (threadId: string) => Effect.Effect<void, ResourceCleanupError>;
   readonly cleanupPreviews: (threadId: string) => Effect.Effect<void, ResourceCleanupError>;
@@ -282,6 +277,7 @@ export class ResourceCleanupService extends Context.Reference<{
 }>("t3/orchestration-v2/ResourceCleanupService", {
   defaultValue: () => ({
     cleanupThreadEvents: () => Effect.void,
+    restoreThreadWatch: () => Effect.void,
     scheduleThreadSnooze: () => Effect.void,
     cancelThreadSnooze: () => Effect.void,
     syncPullRequestWatch: () => Effect.void,
@@ -312,6 +308,23 @@ export const layer = Layer.effect(
           Effect.andThen(
             fileSystem.remove(promptDir, { recursive: true, force: true }).pipe(Effect.ignore),
           ),
+          Effect.mapError(
+            (cause) => new ResourceCleanupError({ operation: "thread-events", threadId, cause }),
+          ),
+        );
+      }),
+      restoreThreadWatch: Effect.fn("ResourceCleanupService.restoreThreadWatch")(function (
+        threadId: ThreadId,
+        watch: OrchestrationV2ThreadWatch,
+      ) {
+        return registerThreadWatchOnEventBus(eventBus, {
+          watcherThreadId: threadId,
+          targetThreadId: watch.threadId,
+          targetRunId: watch.runId,
+          targetTitle: watch.title,
+          waitStartedAt: watch.startedAt,
+        }).pipe(
+          Effect.asVoid,
           Effect.mapError(
             (cause) => new ResourceCleanupError({ operation: "thread-events", threadId, cause }),
           ),
@@ -415,16 +428,6 @@ export const layer = Layer.effect(
       }),
       publishPullRequestEvents: Effect.fn("ResourceCleanupService.publishPullRequestEvents")(
         function (threadId, batches) {
-          const priority: ReadonlyArray<string> = [
-            "pr.merged",
-            "pr.closed",
-            "pr.conflict",
-            "pr.checks_failed",
-            "pr.review_received",
-            "pr.comment_received",
-            "pr.checks_passed",
-            "pr.updated",
-          ];
           return Effect.forEach(
             batches,
             (batch) =>
@@ -446,48 +449,8 @@ export const layer = Layer.effect(
                     return;
                   }
                 }
-                const orderedTypes =
-                  batch.eventTypes.length > 0
-                    ? [...new Set(batch.eventTypes)].toSorted((a, b) => {
-                        const ai = priority.indexOf(a);
-                        const bi = priority.indexOf(b);
-                        return (ai === -1 ? 999 : ai) - (bi === -1 ? 999 : bi);
-                      })
-                    : ["pr.updated"];
                 yield* eventBus.emitBatch(
-                  orderedTypes.map((eventType) => {
-                    const highUrgency =
-                      eventType === "pr.checks_failed" ||
-                      eventType === "pr.conflict" ||
-                      eventType === "pr.review_received";
-                    return {
-                      sourceId: batch.sourceId,
-                      eventType,
-                      scope: { kind: "thread" as const, threadId },
-                      urgency: (highUrgency ? 4 : 3) as 3 | 4,
-                      title: batch.wakeSummary,
-                      payload: {
-                        host: batch.host,
-                        repository: batch.repository,
-                        number: batch.number,
-                        url: batch.url,
-                        changes: orderedTypes,
-                        summary: batch.wakeSummary,
-                        message: batch.wakeText,
-                        watchEnded: batch.watchEnded,
-                        ...(batch.outcome !== undefined ? { outcome: batch.outcome } : {}),
-                        ...(batch.watchStartedAt !== undefined
-                          ? { watchStartedAt: batch.watchStartedAt }
-                          : {}),
-                      },
-                    };
-                  }),
-                  {
-                    authority: { kind: "system" },
-                    eventIds: orderedTypes.map((eventType, index) =>
-                      StreamEventId.make(`evt:pr:${batch.batchKey}:${index}:${eventType}`),
-                    ),
-                  },
+                  ...pullRequestEventBatch({ kind: "thread", threadId }, batch),
                 );
                 if (!batch.watchEnded) return;
                 // Re-check generation after emitBatch before retiring the source/listener.

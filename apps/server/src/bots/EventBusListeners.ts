@@ -461,21 +461,6 @@ export function makeEventBusListeners(
       }
     }
 
-    if (input.owner.kind === "thread") {
-      if (enabled && localSourceEnabled && (awaitMode === "working" || awaitMode === "snoozed")) {
-        yield* updateThreadListenerWait(
-          input.owner.threadId,
-          [listenerId],
-          awaitMode,
-          options.nextFireAt !== undefined ? { nextFireAt: options.nextFireAt } : undefined,
-        ).pipe(Effect.ignore);
-      } else {
-        yield* updateThreadListenerWait(input.owner.threadId, [listenerId], "none").pipe(
-          Effect.ignore,
-        );
-      }
-    }
-
     const savedRows = yield* sql<EventListenerRow>`
           SELECT * FROM event_listeners WHERE listener_id = ${listenerId}
         `.pipe(mapEventError("Could not reload event listener."));
@@ -507,6 +492,24 @@ export function makeEventBusListeners(
           (debounceMs === null || debounceMs < existing.debounce_ms)));
     return {
       listener: yield* decodeListenerRow(saved, bufferedCount),
+      // Orchestration can write to the same database, so project waits outside SQL transactions.
+      projectWait:
+        input.owner.kind === "thread"
+          ? updateThreadListenerWait(
+              input.owner.threadId,
+              [listenerId],
+              enabled && localSourceEnabled ? awaitMode : "none",
+              {
+                strict:
+                  options.authority.kind === "agent" &&
+                  awaitMode !== "none" &&
+                  localSourceEnabled &&
+                  enabled &&
+                  input.id !== undefined,
+                ...(options.nextFireAt !== undefined && { nextFireAt: options.nextFireAt }),
+              },
+            )
+          : Effect.void,
       afterCommit: Effect.gen(function* () {
         if (discarded) yield* deps.settleAffectedThreads(discarded.settlement);
         yield* notifyChanged;
@@ -522,7 +525,9 @@ export function makeEventBusListeners(
   const upsertListener: EventBusService["Service"]["upsertListener"] = Effect.fn(
     "EventBusService.upsertListener",
   )(function* (input, options) {
-    const { listener, afterCommit } = yield* withListenerWriteLock(writeListener(input, options));
+    const { listener, afterCommit } = yield* withListenerWriteLock(
+      writeListener(input, options).pipe(Effect.tap(({ projectWait }) => projectWait)),
+    );
     yield* afterCommit;
     return { listener };
   });

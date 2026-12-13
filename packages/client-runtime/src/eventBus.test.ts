@@ -19,6 +19,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   buildBotScheduleInput,
+  scheduleIntervalMs,
   resolveTriggerEventTitle,
   toggleScheduleWeekday,
 } from "./eventBus.ts";
@@ -109,6 +110,7 @@ describe("resolveTriggerEventTitle", () => {
     const days = toggleScheduleWeekday(toggleScheduleWeekday([], 5), 1);
     expect(days).toEqual([1, 5]);
     expect(toggleScheduleWeekday(days, 1)).toEqual([5]);
+    expect(scheduleIntervalMs(String(90_001 / 60_000))).toBe(90_001);
     const input = buildBotScheduleInput({
       botId: BotId.make("bot:sched"),
       name: "",

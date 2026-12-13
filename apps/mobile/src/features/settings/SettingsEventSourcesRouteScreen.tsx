@@ -11,6 +11,7 @@ import {
   type EventUrgency,
   type WebhookSignature,
 } from "@t3tools/contracts";
+import { scheduleIntervalMs } from "@t3tools/client-runtime/event-bus";
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import * as Clipboard from "expo-clipboard";
 import { T, useGT } from "gt-react-native";
@@ -346,9 +347,7 @@ function SourceSheet(props: {
   );
   const [defaultUrgency, setDefaultUrgency] = useState<EventUrgency>(existing?.defaultUrgency ?? 3);
   const [everyMinutes, setEveryMinutes] = useState(() =>
-    existing?.config.kind === "timer_interval"
-      ? String(Math.round(existing.config.everyMs / 60_000))
-      : "60",
+    existing?.config.kind === "timer_interval" ? String(existing.config.everyMs / 60_000) : "60",
   );
   const [timeOfDay, setTimeOfDay] = useState(() =>
     existing?.config.kind === "timer_fixed_time" ? existing.config.timeOfDay : "09:00",
@@ -411,7 +410,7 @@ function SourceSheet(props: {
       : kind === "timer_interval"
         ? {
             kind: "timer_interval",
-            everyMs: Math.max(1, Number(everyMinutes) || 60) * 60_000,
+            everyMs: scheduleIntervalMs(everyMinutes),
             ...(existing?.config.kind === "timer_interval" && existing.config.eventType
               ? { eventType: existing.config.eventType }
               : {}),
@@ -558,7 +557,7 @@ function SourceSheet(props: {
               label={gt("Every (minutes)")}
               value={everyMinutes}
               onChangeText={setEveryMinutes}
-              keyboardType="number-pad"
+              keyboardType="decimal-pad"
             />
           ) : null}
           {kind === "timer_fixed_time" ? (
@@ -725,7 +724,7 @@ function FormField(props: {
   readonly label: string;
   readonly value: string;
   readonly onChangeText: (value: string) => void;
-  readonly keyboardType?: "default" | "number-pad";
+  readonly keyboardType?: "default" | "decimal-pad";
 }) {
   return (
     <View className="gap-1.5">

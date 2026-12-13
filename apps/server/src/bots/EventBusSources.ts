@@ -7,6 +7,7 @@ import {
   type EventCreateBotScheduleInput,
   EventListenerId,
   type EventSource,
+  type EventListenerUpsertInput,
   type EventSourceConfig,
   type EventSourceForecastItem,
   EventSourceId,
@@ -362,9 +363,58 @@ export function makeEventBusSources(
     };
   });
 
+  const saveSourceWithListener = Effect.fn("EventBusService.saveSourceWithListener")(function* (
+    input: EventSourceUpsertInput,
+    guard: EventSourceAccessGuard,
+    purpose: "source" | "preset" | "schedule",
+    subscription: (source: EventSource) => EventListenerUpsertInput,
+  ) {
+    const { result, settlement, listener, afterCommit } = yield* mutationPermit.withPermits(1)(
+      listenerMutationPermit.withPermits(1)(
+        sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const saved = yield* upsertSourceInternal(input, guard, purpose);
+              const binding = subscription(saved.result.source);
+              if (
+                !saved.result.source.enabled &&
+                binding.awaitMode &&
+                binding.awaitMode !== "none"
+              ) {
+                return yield* eventBusError("Cannot await a disabled event source.");
+              }
+              const written = yield* writeListener(binding, { authority: guard.authority });
+              return { ...saved, ...written };
+            }),
+          )
+          .pipe(
+            mapEventError("Could not save event source and listener."),
+            Effect.tap(({ projectWait }) => projectWait),
+          ),
+      ),
+    );
+    if (settlement) yield* settleAffectedThreads(settlement);
+    yield* afterCommit;
+    return { ...result, listener };
+  });
+
   const upsertSource: EventBusService["Service"]["upsertSource"] = Effect.fn(
     "EventBusService.upsertSource",
-  )(function* (input, guard) {
+  )(function* (input, guard, autoListen) {
+    if (autoListen && input.scope.kind === "thread") {
+      const scope = input.scope;
+      return yield* saveSourceWithListener(input, guard, "source", (source) => ({
+        ...autoListen,
+        id: EventListenerId.make(`evtlis:auto:${source.id}:${scope.threadId}`),
+        name: source.name,
+        enabled: true,
+        once: false,
+        owner: scope,
+        scope,
+        sourceId: source.id,
+        eventTypePattern: source.config.eventType ?? "*",
+      }));
+    }
     const { result, settlement } = yield* mutationPermit.withPermits(1)(
       listenerMutationPermit.withPermits(1)(upsertSourceInternal(input, guard)),
     );
@@ -812,64 +862,44 @@ export function makeEventBusSources(
     const eventType =
       input.schedule.eventType ??
       (input.schedule.kind === "timer_interval" ? "timer.interval" : "timer.fixed_time");
-    const { source, listener, settlement, afterCommit } = yield* mutationPermit.withPermits(1)(
-      listenerMutationPermit.withPermits(1)(
-        sql
-          .withTransaction(
-            Effect.gen(function* () {
-              const {
-                result: { source },
-                settlement,
-              } = yield* upsertSourceInternal(
-                {
-                  ...(preset && { id: preset.sourceId }),
-                  name: input.name,
-                  enabled: true,
-                  ...(input.defaultUrgency !== undefined && {
-                    defaultUrgency: input.defaultUrgency,
-                  }),
-                  scope,
-                  config: { ...input.schedule, eventType },
-                },
-                { authority, createdByAgent: !preset && authority.kind === "agent" },
-                preset ? "preset" : "schedule",
-              );
-              const { listener, afterCommit } = yield* writeListener(
-                {
-                  id: preset?.listenerId ?? scheduleListenerId(source.id),
-                  name: preset?.listenerName ?? input.name.trim(),
-                  enabled: true,
-                  once: false,
-                  owner,
-                  scope,
-                  sourceId: source.id,
-                  eventTypePattern: eventType,
-                  filters: [],
-                  action:
-                    input.actionKind === "bot_dream"
-                      ? { kind: "bot_dream", botId: input.botId }
-                      : {
-                          kind: "bot_inbox",
-                          botId: input.botId,
-                          whenIdleMinUrgency: DEFAULT_WHEN_IDLE_MIN_URGENCY,
-                          interruptMinUrgency: DEFAULT_INTERRUPT_MIN_URGENCY,
-                          ...(input.modelOverride === undefined
-                            ? {}
-                            : { modelOverride: input.modelOverride }),
-                        },
-                  runtimeModeCeiling: "full-access",
-                },
-                { authority },
-              );
-              return { source, listener, settlement, afterCommit };
-            }),
-          )
-          .pipe(mapEventError("Could not create bot schedule.")),
-      ),
+    return yield* saveSourceWithListener(
+      {
+        ...(preset && { id: preset.sourceId }),
+        name: input.name,
+        enabled: true,
+        ...(input.defaultUrgency !== undefined && {
+          defaultUrgency: input.defaultUrgency,
+        }),
+        scope,
+        config: { ...input.schedule, eventType },
+      },
+      { authority, createdByAgent: !preset && authority.kind === "agent" },
+      preset ? "preset" : "schedule",
+      (source) => ({
+        id: preset?.listenerId ?? scheduleListenerId(source.id),
+        name: preset?.listenerName ?? input.name.trim(),
+        enabled: true,
+        once: false,
+        owner,
+        scope,
+        sourceId: source.id,
+        eventTypePattern: eventType,
+        filters: [],
+        action:
+          input.actionKind === "bot_dream"
+            ? { kind: "bot_dream", botId: input.botId }
+            : {
+                kind: "bot_inbox",
+                botId: input.botId,
+                whenIdleMinUrgency: DEFAULT_WHEN_IDLE_MIN_URGENCY,
+                interruptMinUrgency: DEFAULT_INTERRUPT_MIN_URGENCY,
+                ...(input.modelOverride === undefined
+                  ? {}
+                  : { modelOverride: input.modelOverride }),
+              },
+        runtimeModeCeiling: "full-access",
+      }),
     );
-    if (settlement) yield* settleAffectedThreads(settlement);
-    yield* afterCommit;
-    return { source, listener };
   });
 
   const attachHeartbeatPreset: EventBusService["Service"]["attachHeartbeatPreset"] = Effect.fn(

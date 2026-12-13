@@ -1,4 +1,7 @@
 import {
+  type EventScope,
+  type PullRequestEventBatch,
+  StreamEventId,
   type OrchestrationV2Notification,
   type PullRequestCheck,
   type PullRequestComment,
@@ -11,6 +14,50 @@ import * as DateTime from "effect/DateTime";
 export const PULL_REQUEST_WATCH_WAKE_LIMIT = 10;
 /** How long a head may go without any check before the agent is told none reported. */
 export const PULL_REQUEST_WATCH_NO_CHECKS_MS = 15 * 60_000;
+const PR_EVENT_PRIORITY: ReadonlyArray<string> = [
+  "pr.merged",
+  "pr.closed",
+  "pr.conflict",
+  "pr.checks_failed",
+  "pr.review_received",
+  "pr.comment_received",
+  "pr.checks_passed",
+  "pr.updated",
+];
+
+export function pullRequestEventBatch(
+  scope: EventScope,
+  input: Omit<PullRequestEventBatch, "batchKey"> & { readonly batchKey?: string },
+) {
+  const { batchKey, sourceId, eventTypes, wakeText, wakeSummary, ...metadata } = input;
+  const priority = (type: string) => {
+    const index = PR_EVENT_PRIORITY.indexOf(type);
+    return index < 0 ? PR_EVENT_PRIORITY.length : index;
+  };
+  const changes =
+    eventTypes.length === 0
+      ? ["pr.updated"]
+      : [...new Set(eventTypes)].toSorted((a, b) => priority(a) - priority(b));
+  const events = changes.map((eventType) => ({
+    sourceId,
+    eventType,
+    scope,
+    urgency:
+      eventType === "pr.checks_failed" ||
+      eventType === "pr.conflict" ||
+      eventType === "pr.review_received"
+        ? (4 as const)
+        : (3 as const),
+    title: wakeSummary,
+    payload: { ...metadata, changes, summary: wakeSummary, message: wakeText },
+  }));
+  const eventIds =
+    batchKey === undefined
+      ? undefined
+      : changes.map((type, i) => StreamEventId.make(`evt:pr:${batchKey}:${i}:${type}`));
+  return [events, { authority: { kind: "system" }, ...(eventIds ? { eventIds } : {}) }] as const;
+}
+
 const LISTED_ITEMS = 10;
 const SNIPPET_LENGTH = 200;
 

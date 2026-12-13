@@ -3,7 +3,7 @@ import {
   type EventListenerAwaitMode,
   CommandId,
   resolveBotInboxThresholds,
-  EventListenerId,
+  type EventListenerId,
   type EventListenerAction,
   type EventScope,
   MessageId,
@@ -807,18 +807,10 @@ const handlers = {
 
   event_source_upsert: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
-      const {
-        authority,
-        eventBus,
-        threadId,
-        caller,
-        callerRuntimeMode,
-        botSession,
-        resolveScope,
-        awaitListener,
-      } = yield* eventCaller("event_source_upsert");
+      const { authority, eventBus, threadId, caller, callerRuntimeMode, botSession, resolveScope } =
+        yield* eventCaller("event_source_upsert");
       const sourceScope = yield* resolveScope(input);
-      const saved = yield* eventBus
+      return yield* eventBus
         .upsertSource(
           {
             ...(input.id === undefined ? {} : { id: input.id }),
@@ -835,51 +827,20 @@ const handlers = {
             authority,
             createdByAgent: true,
           },
+          input.autoListen && botSession === null && sourceScope.kind === "thread"
+            ? {
+                awaitMode: input.awaitMode ?? (input.await === true ? "working" : "none"),
+                blocking: input.blocking,
+                pauseBehavior: input.pauseBehavior,
+                debounceMs: input.debounceMs,
+                maxWaitMs: input.maxWaitMs,
+                action: { kind: "thread_wake", threadId, promptTemplate: input.promptTemplate },
+                runtimeModeCeiling: callerRuntimeMode,
+                interactionModeCeiling: caller.limits.interactionMode,
+              }
+            : undefined,
         )
         .pipe(Effect.mapError((error) => mcpError("invalid_request", error.message)));
-
-      let autoListener = undefined;
-      if (input.autoListen === true && botSession === null && sourceScope.kind === "thread") {
-        const pattern = saved.source.config.eventType ?? "*";
-        const autoAwaitMode = input.awaitMode ?? (input.await === true ? "working" : "none");
-        const created = yield* eventBus
-          .upsertListener(
-            {
-              id: EventListenerId.make(`evtlis:auto:${saved.source.id}:${threadId}`),
-              name: saved.source.name,
-              enabled: true,
-              once: false,
-              awaitMode: autoAwaitMode,
-              ...(input.blocking === undefined ? {} : { blocking: input.blocking }),
-              ...(input.pauseBehavior === undefined ? {} : { pauseBehavior: input.pauseBehavior }),
-              ...(input.debounceMs === undefined ? {} : { debounceMs: input.debounceMs }),
-              ...(input.maxWaitMs === undefined ? {} : { maxWaitMs: input.maxWaitMs }),
-              owner: { kind: "thread", threadId: threadId },
-              scope: { kind: "thread", threadId: threadId },
-              sourceId: saved.source.id,
-              eventTypePattern: pattern,
-              filters: [],
-              action: {
-                kind: "thread_wake",
-                threadId,
-                ...(input.promptTemplate === undefined
-                  ? {}
-                  : { promptTemplate: input.promptTemplate }),
-              },
-              runtimeModeCeiling: callerRuntimeMode,
-              interactionModeCeiling: caller.limits.interactionMode,
-            },
-            { authority },
-          )
-          .pipe(Effect.mapError((error) => mcpError("invalid_request", error.message)));
-        autoListener = created.listener;
-        yield* awaitListener(created.listener.id, autoAwaitMode);
-      }
-
-      return {
-        ...saved,
-        ...(autoListener === undefined ? {} : { listener: autoListener }),
-      };
     }),
   ),
 

@@ -185,6 +185,10 @@ describe("runMigrations", () => {
         ) VALUES (${String(deadline)}, 'p', 'T', 'pi', 'full-access', 'default', '2026', '2026',
           json_object('snoozedUntil', ${deadline}))`;
       }
+      yield* sql`INSERT INTO orchestration_v2_projection_threads (
+        thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, archived_at, payload_json
+      ) VALUES ('archived', 'p', 'T', 'pi', 'full-access', 'default', '2026', '2026', '2026',
+        json_object('snoozedUntil', ${until}))`;
       yield* runMigrations();
       const rows = yield* sql`SELECT
           json_extract(t.payload_json, '$.snoozedEventListeners[0].nextFireAt') AS deadline,
@@ -194,7 +198,27 @@ describe("runMigrations", () => {
         WHERE o.effect_type = 'thread.snooze.schedule' AND o.status = 'pending'`;
       assert.deepStrictEqual(
         rows.map((row) => ({ ...row })),
-        [{ deadline: until, wake: until, paired: 1 }],
+        Array.from({ length: 2 }, () => ({ deadline: until, wake: until, paired: 1 })),
+      );
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("restores local run watches without assuming a remote peer grant", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 10008 });
+      const startedAt = "2026-12-01T00:00:00.000Z";
+      yield* sql`INSERT INTO orchestration_v2_projection_threads (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+        VALUES ('watcher','p','T','pi','full-access','default','2026','2026',json_object('threadWatches', json_array(
+        json_object('threadId','worker','runId','run1','startedAt',${startedAt}),
+        json_object('threadId','peer','runId','run2','startedAt',${startedAt},'environmentId','remote'))))`;
+      yield* runMigrations();
+      const rows = yield* sql<{
+        payload_json: string;
+      }>`SELECT payload_json FROM orchestration_v2_effect_outbox WHERE thread_id='watcher'`;
+      assert.deepStrictEqual(
+        rows.map((row) => JSON.parse(row.payload_json)),
+        [{ type: "thread.watch.restore", watch: { threadId: "worker", runId: "run1", startedAt } }],
       );
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
@@ -254,6 +278,11 @@ it.effect.each(["Migrations", "ForkMigrations"])("registers every migration file
       const match = /^(\d+)_(\w+)\.ts$/.exec(name);
       return match ? [[Number(match[1]), match[2]] as const] : [];
     });
+    if (folder === "ForkMigrations") {
+      const ids = files.map(([id]) => id);
+      assert.ok(ids.every((id) => id >= 10000));
+      assert.strictEqual(new Set(ids).size, ids.length);
+    }
     assert.deepStrictEqual(
       files.toSorted(([a], [b]) => a - b),
       folder === "Migrations" ? migrationManifest : forkMigrationManifest,

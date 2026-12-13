@@ -63,11 +63,14 @@ export interface BotScheduleDraft {
   readonly defaultUrgency?: EventUrgency;
 }
 
+export function scheduleIntervalMs(minutes: string, fallback = 60): number {
+  return Math.round(Math.max(1, Math.min(10080, Number(minutes) || fallback)) * 60_000);
+}
+
 export function buildBotScheduleInput(draft: BotScheduleDraft): EventCreateBotScheduleInput {
   const trimmedName =
     draft.name.trim() ||
     (draft.kind === "timer_interval" ? draft.defaultIntervalName : draft.defaultDailyName);
-  const mins = Math.max(1, Math.min(10080, Math.round(Number(draft.intervalMinutes) || 60)));
   const timeMatch = /^(\d{1,2}):(\d{2})$/.exec(draft.timeOfDay.trim());
   const hour = Math.max(0, Math.min(23, Number(timeMatch?.[1] ?? 9)));
   const minute = Math.max(0, Math.min(59, Number(timeMatch?.[2] ?? 0)));
@@ -81,7 +84,7 @@ export function buildBotScheduleInput(draft: BotScheduleDraft): EventCreateBotSc
     name: trimmedName,
     schedule:
       draft.kind === "timer_interval"
-        ? { kind: "timer_interval", everyMs: mins * 60_000, eventType }
+        ? { kind: "timer_interval", everyMs: scheduleIntervalMs(draft.intervalMinutes), eventType }
         : {
             kind: "timer_fixed_time",
             timeOfDay: normalizedTime,

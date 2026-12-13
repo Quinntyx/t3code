@@ -53,6 +53,7 @@ interface MockDispatchRecord {
   readonly threadId: ThreadId;
   readonly text?: string;
   readonly mode?: string;
+  readonly notification?: unknown;
   readonly freshContext?: boolean;
   readonly modeLimit?: {
     readonly runtimeMode: string;
@@ -165,6 +166,7 @@ const makeTestLayer = <ROut = never>(extraLayer?: Layer.Layer<ROut>) => {
           threadId: input.threadId,
           text: input.text,
           mode: input.mode,
+          notification: input.notification,
           ...(input.freshContext ? { freshContext: true } : {}),
           ...(limit !== undefined
             ? {
@@ -2250,6 +2252,14 @@ it.effect(
           Effect.forkChild,
         );
         yield* Queue.offer(domainEventsQueue, {
+          sequence: 0,
+          event: {
+            type: "run.updated",
+            threadId: settledThread,
+            payload: { id: "run:queued", status: "cancelled", startedAt: null },
+          },
+        });
+        yield* Queue.offer(domainEventsQueue, {
           sequence: 1,
           event: {
             type: "thread.settled",
@@ -2266,6 +2276,15 @@ it.effect(
           },
         });
         yield* Fiber.join(archivedPaused);
+        const events = yield* bus.pullEventsForPeer(
+          { scope: { kind: "thread", threadId: settledThread }, afterSeq: 0 },
+          localEnvId,
+        );
+        expect(
+          events.events
+            .filter((event) => event.payload.runId === "run:queued")
+            .map((event) => event.eventType),
+        ).toEqual(["thread.queued_cancelled"]);
         expect((yield* bus.getSource(srcSettled.id))?.enabled).toBe(true);
         expect((yield* bus.getSource(srcArchived.id))?.enabled).toBe(false);
 
@@ -2413,14 +2432,14 @@ it.effect(
         const src = (yield* bus.upsertSource({
           name: "Recurring thread check",
           scope: { kind: "thread", threadId: targetThread },
-          config: { kind: "timer_interval", everyMs: 60_000, eventType: "timer.legacy_schedule" },
+          config: { kind: "timer_interval", everyMs: 60_000, eventType: "daily.check" },
         })).source;
         const lis = (yield* bus.upsertListener({
           name: "Recurring wake",
           owner: { kind: "thread", threadId: targetThread },
           scope: { kind: "thread", threadId: targetThread },
           sourceId: src.id,
-          eventTypePattern: "timer.legacy_schedule",
+          eventTypePattern: "daily.check",
           action: { kind: "thread_wake", threadId: targetThread, promptTemplate: "Check logs" },
         })).listener;
 
@@ -2448,12 +2467,8 @@ it.effect(
           return next;
         });
 
-        yield* bus.emit({
-          sourceId: src.id,
-          eventType: "timer.legacy_schedule",
-          scope: { kind: "thread", threadId: targetThread },
-          title: "Tick 2",
-        });
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* bus.runDueWork();
         const sendsWhileQueued = (yield* Ref.get(dispatchedRef)).filter(
           (d) => d.kind === "send" && d.threadId === targetThread,
         );
@@ -2466,18 +2481,66 @@ it.effect(
           next.set(targetThread, { ...cur, runs: [] });
           return next;
         });
-        yield* bus.emit({
-          sourceId: src.id,
-          eventType: "timer.legacy_schedule",
-          scope: { kind: "thread", threadId: targetThread },
-          title: "Tick 3",
-        });
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* bus.runDueWork();
         const sendsAfterDrain = (yield* Ref.get(dispatchedRef)).filter(
           (d) => d.kind === "send" && d.threadId === targetThread,
         );
         expect(sendsAfterDrain).toHaveLength(1);
       }).pipe(Effect.provide(botLayer));
     }),
+);
+
+it.effect("keeps a watch generation on queued PR notifications", () =>
+  Effect.gen(function* () {
+    const { botLayer, dispatchedRef, threadsRef, scratchProjectId } = makeTestLayer();
+    yield* Effect.gen(function* () {
+      yield* BotService.BotService;
+      const bus = yield* userEventBus;
+      const targetThread = ThreadId.make("thread:pr-watch");
+      const now = yield* DateTime.now;
+      yield* Ref.update(threadsRef, (map) =>
+        new Map(map).set(targetThread, {
+          id: targetThread,
+          projectId: scratchProjectId,
+          title: "Watching",
+          activeRunId: RunId.make("run:active"),
+          deletedAt: null,
+          settledAt: null,
+          updatedAt: now,
+          createdAt: now,
+          status: "running",
+        }),
+      );
+      const scope = { kind: "thread", threadId: targetThread } as const;
+      yield* bus.listenForWake(
+        targetThread,
+        "PR watch",
+        "pr.*",
+        { scope },
+        { systemKind: "pull_request_watch", authority: { kind: "system" } },
+      );
+      const stamp = {
+        host: "github.com",
+        repository: "test/repo",
+        number: 1,
+        watchStartedAt: "2026-01-01T00:00:00.000Z",
+        headSha: "abcdef",
+      };
+      yield* bus.emit(
+        {
+          scope,
+          eventType: "pr.checks_failed",
+          title: "Checks failed",
+          payload: { ...stamp, summary: "Checks failed", outcome: "failed" },
+        },
+        { authority: { kind: "system" } },
+      );
+      expect((yield* Ref.get(dispatchedRef)).at(-1)?.notification).toMatchObject({
+        source: { kind: "monitor", pullRequest: stamp },
+      });
+    }).pipe(Effect.provide(botLayer));
+  }),
 );
 
 it.effect(

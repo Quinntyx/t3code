@@ -135,7 +135,21 @@ export class EventBusService extends Context.Service<
     readonly upsertSource: (
       input: EventSourceUpsertInput,
       guard: EventSourceAccessGuard,
-    ) => Effect.Effect<EventSourceMutationResult, EventBusError>;
+      autoListen?: Pick<
+        EventListenerUpsertInput,
+        | "action"
+        | "awaitMode"
+        | "blocking"
+        | "pauseBehavior"
+        | "debounceMs"
+        | "maxWaitMs"
+        | "runtimeModeCeiling"
+        | "interactionModeCeiling"
+      >,
+    ) => Effect.Effect<
+      EventSourceMutationResult & { readonly listener?: EventListener },
+      EventBusError
+    >;
     readonly syncSystemSource: (input: {
       readonly id: EventSourceId;
       readonly name: string;
@@ -814,6 +828,13 @@ export const layer = Layer.effect(
           .deleteListener({ listenerId }, { authority: { kind: "system" } })
           .pipe(Effect.ignore);
         return yield* emitted.failure;
+      }
+      // A restored snooze can be armed after its thread was archived.
+      if (threadManagementOption._tag === "Some") {
+        const shell = yield* threadManagementOption.value
+          .getThreadShell(threadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (shell?.archivedAt != null) yield* sources.onThreadLifecycle(threadId, "archived");
       }
     });
 

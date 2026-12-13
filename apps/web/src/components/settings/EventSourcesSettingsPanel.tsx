@@ -20,7 +20,7 @@ import {
   isSystemManagedEventSourceKind,
   isWebhookDedupeTemplate,
 } from "@t3tools/contracts";
-import { toggleScheduleWeekday } from "@t3tools/client-runtime/event-bus";
+import { scheduleIntervalMs, toggleScheduleWeekday } from "@t3tools/client-runtime/event-bus";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { Atom } from "effect/reactivity";
 import { msg, T, useGT, useMessages } from "gt-react";
@@ -725,7 +725,7 @@ export function EventSourcesSettingsPanel(target: {
     );
     setSourceDefaultUrgency(source.defaultUrgency);
     if (source.config.kind === "timer_interval") {
-      setSourceIntervalMins(String(Math.max(1, Math.round(source.config.everyMs / 60_000))));
+      setSourceIntervalMins(String(source.config.everyMs / 60_000));
     } else if (source.config.kind === "timer_fixed_time") {
       const [hour = "3", minute = "0"] = source.config.timeOfDay.split(":");
       setSourceHour(String(Number(hour) || 0));
@@ -794,10 +794,9 @@ export function EventSourcesSettingsPanel(target: {
 
     let config: EventSourceConfig;
     if (sourceKind === "timer_interval") {
-      const mins = Math.max(1, Math.min(10080, Math.round(Number(sourceIntervalMins) || 15)));
       config = {
         kind: "timer_interval",
-        everyMs: mins * 60_000,
+        everyMs: scheduleIntervalMs(sourceIntervalMins, 15),
         ...(trimmedEventType ? { eventType: trimmedEventType } : {}),
       };
     } else if (sourceKind === "timer_fixed_time") {
@@ -1317,6 +1316,7 @@ export function EventSourcesSettingsPanel(target: {
                     type="number"
                     min={1}
                     max={10080}
+                    step="any"
                     value={sourceIntervalMins}
                     onChange={(event) => setSourceIntervalMins(event.target.value)}
                   />

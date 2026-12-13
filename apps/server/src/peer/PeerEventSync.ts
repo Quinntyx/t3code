@@ -8,6 +8,7 @@ import {
   type EventGroupReason,
   type EventListener,
   type StreamEvent,
+  type ThreadId,
   peerLinkSourceId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -20,7 +21,8 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as SessionStore from "../auth/SessionStore.ts";
-import { eventMatchesListener } from "../bots/EventBusModel.ts";
+import { threadWatchOutcomeEventType } from "../orchestration-v2/threadWatch.ts";
+import { eventMatchesListener, peerSubscriptionCursorKey } from "../bots/EventBusModel.ts";
 import * as EventBusService from "../bots/EventBusService.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -32,11 +34,7 @@ const MAX_PAGES_PER_PULL = 5;
 
 export { peerLinkSourceId } from "@t3tools/contracts";
 
-export function peerSubscriptionCursorKey(input: {
-  readonly listenerId: EventListener["id"];
-}): string {
-  return `listener:${input.listenerId}`;
-}
+export { peerSubscriptionCursorKey };
 
 function filterEventsForListener(
   listener: EventListener,
@@ -118,6 +116,46 @@ const make = Effect.gen(function* () {
       }
     }
   });
+
+  const resolveWatch = Effect.fn("PeerEventSync.resolveWatch")(
+    function* (environmentId: EnvironmentId, threadId: ThreadId, runId?: string) {
+      const limits = { runtimeMode: "approval-required", interactionMode: "plan" } as const;
+      if (runId !== undefined) {
+        const result = yield* peerMcp.call({
+          environmentId,
+          tool: "t3_thread_wait",
+          arguments: { threadId, runId, timeoutMs: 1 },
+          limits,
+          success: OrchestratorMcpThreadWaitResult,
+        });
+        if (result.status === "waiting") return "thread.needs_input";
+        if (result.timedOut) return null;
+        return result.status === "idle"
+          ? "thread.deleted"
+          : threadWatchOutcomeEventType({ kind: "ended", status: result.status });
+      }
+      const { thread } = yield* peerMcp.call({
+        environmentId,
+        tool: "t3_thread_read",
+        arguments: { threadId, limit: 1 },
+        limits,
+        success: OrchestratorMcpThreadReadResult,
+      });
+      if (thread.pendingRequestCount > 0) return "thread.needs_input";
+      if (
+        !thread.archived &&
+        ["running", "queued", "preparing", "starting"].includes(thread.status)
+      )
+        return null;
+      return thread.status === "idle"
+        ? "thread.completed"
+        : threadWatchOutcomeEventType({ kind: "ended", status: thread.status });
+    },
+    Effect.catchIf(
+      (error) => /not found/i.test(String(error)),
+      () => Effect.succeed("thread.deleted"),
+    ),
+  );
 
   const pullPeerSubscriptions = Effect.fn("PeerEventSync.pullPeerSubscriptions")(function* (
     environmentId: EnvironmentId,
@@ -281,146 +319,57 @@ const make = Effect.gen(function* () {
             const deliveryReason: EventGroupReason =
               outcome.detectedGap !== undefined || reason === "resumed" ? "resumed" : "immediate";
             let matched = filterEventsForListener(listener, outcome.pulledEvents);
-            // If a retention gap or log reset swallowed a remote thread_watch's terminal event,
-            // reconcile against the peer's live thread state so the watch wakes instead of stranding.
+            const candidate = matched[0];
+            const needsConfirmation =
+              candidate?.eventType === "thread.failed" ||
+              (candidate?.eventType === "thread.interrupted" && candidate.payload.runId != null);
             if (
-              matched.length === 0 &&
-              outcome.detectedGap !== undefined &&
               listener.systemKind === "thread_watch" &&
-              listener.scope.kind === "thread"
+              listener.scope.kind === "thread" &&
+              ((candidate === undefined && outcome.detectedGap !== undefined) || needsConfirmation)
             ) {
-              const targetThreadId = listener.scope.threadId;
-              const targetRunId = listener.filters.find(
-                (f) => f.fieldPath === "runId" && typeof f.equals === "string",
-              )?.equals;
-              const readResult = yield* peerMcp
-                .call({
-                  environmentId,
-                  tool: "t3_thread_read",
-                  arguments: { threadId: targetThreadId, limit: 1 },
-                  limits: { runtimeMode: "approval-required", interactionMode: "plan" },
-                  success: OrchestratorMcpThreadReadResult,
-                })
-                .pipe(
-                  Effect.map((data) => ({ _tag: "Success" as const, success: data })),
-                  Effect.catchCause((cause) =>
-                    Effect.succeed({ _tag: "Failure" as const, failure: Cause.pretty(cause) }),
-                  ),
-                );
-              let reconciledType: string | null = null;
-              let reconciliationFailedTransiently = false;
-              if (readResult._tag === "Failure") {
-                const errMessage = String(readResult.failure);
-                if (/not found/i.test(errMessage)) {
-                  reconciledType = "thread.deleted";
-                } else {
-                  reconciliationFailedTransiently = true;
-                }
-              } else {
-                const threadData = readResult.success;
-                const watchedRun =
-                  targetRunId !== undefined
-                    ? threadData.recentRuns.find((r) => r.runId === targetRunId)
-                    : undefined;
-                const activeStatuses = new Set(["running", "queued", "preparing", "starting"]);
-                if (watchedRun !== undefined) {
-                  if (watchedRun.status === "failed") reconciledType = "thread.failed";
-                  else if (
-                    watchedRun.status === "interrupted" ||
-                    watchedRun.status === "cancelled" ||
-                    watchedRun.status === "rolled_back"
-                  ) {
-                    reconciledType = "thread.interrupted";
-                  } else if (watchedRun.status === "waiting") {
-                    reconciledType = "thread.needs_input";
-                  } else if (watchedRun.status === "completed") {
-                    reconciledType = "thread.completed";
-                  }
-                } else if (targetRunId !== undefined) {
-                  // Do not attribute a later run's thread status to targetRunId when it fell out
-                  // of recentRuns; query the exact run's terminal state via t3_thread_wait.
-                  const waitResult = yield* peerMcp
-                    .call({
-                      environmentId,
-                      tool: "t3_thread_wait",
-                      arguments: { threadId: targetThreadId, runId: targetRunId, timeoutMs: 1 },
-                      limits: { runtimeMode: "approval-required", interactionMode: "plan" },
-                      success: OrchestratorMcpThreadWaitResult,
-                    })
-                    .pipe(
-                      Effect.map((data) => ({ _tag: "Success" as const, success: data })),
-                      Effect.catchCause((cause) =>
-                        Effect.succeed({ _tag: "Failure" as const, failure: Cause.pretty(cause) }),
-                      ),
-                    );
-                  if (waitResult._tag === "Failure") {
-                    const errMessage = String(waitResult.failure);
-                    if (/not found/i.test(errMessage)) {
-                      reconciledType = "thread.deleted";
-                    } else {
-                      reconciliationFailedTransiently = true;
-                    }
-                  } else if (!waitResult.success.timedOut) {
-                    const runStatus = waitResult.success.status;
-                    if (runStatus === "failed") reconciledType = "thread.failed";
-                    else if (
-                      runStatus === "interrupted" ||
-                      runStatus === "cancelled" ||
-                      runStatus === "rolled_back"
-                    ) {
-                      reconciledType = "thread.interrupted";
-                    } else if (runStatus === "waiting") {
-                      reconciledType = "thread.needs_input";
-                    } else if (!activeStatuses.has(runStatus)) {
-                      reconciledType = "thread.completed";
-                    }
-                  }
-                } else if (threadData.thread.pendingRequestCount > 0) {
-                  reconciledType = "thread.needs_input";
-                } else if (
-                  threadData.thread.archived ||
-                  !activeStatuses.has(threadData.thread.status)
-                ) {
-                  reconciledType =
-                    threadData.thread.status === "failed"
-                      ? "thread.failed"
-                      : threadData.thread.status === "interrupted" ||
-                          threadData.thread.status === "cancelled" ||
-                          threadData.thread.status === "rolled_back"
-                        ? "thread.interrupted"
-                        : "thread.completed";
-                }
-              }
-              if (reconciliationFailedTransiently) {
-                // Retain the pre-gap cursor across transient read failures so the next sync retries
-                // reconciliation instead of advancing past the gap and stranding the remote watch.
-                canAdvanceCursor = false;
-              } else if (reconciledType !== null) {
+              const threadId = listener.scope.threadId;
+              const runId =
+                listener.filters.find((f) => f.fieldPath === "runId")?.equals ??
+                candidate?.payload.runId;
+              const checked = yield* resolveWatch(
+                environmentId,
+                threadId,
+                typeof runId === "string" ? runId : undefined,
+              ).pipe(Effect.result);
+              // Keep a recoverable failure under the cursor until the peer reports the final continuation.
+              if (checked._tag === "Failure" || (needsConfirmation && !checked.success)) continue;
+              if (checked.success) {
+                const eventType = checked.success;
                 const nowIso = DateTime.formatIso(yield* DateTime.now);
                 const synthesized: StreamEvent = {
                   id: StreamEventId.make(
-                    `evt:thread-watch-gap:${listener.id}:${outcome.latestLogId ?? "none"}:${outcome.highestSeenSeq}`,
+                    `evt:thread-watch:${listener.id}:${outcome.latestLogId ?? "none"}:${outcome.highestSeenSeq}`,
                   ),
                   seq: outcome.highestSeenSeq,
                   sourceId: null,
-                  eventType: reconciledType,
+                  eventType,
                   scope: listener.scope,
                   urgency: 3,
                   createdBySystem: true,
-                  title: `Thread watch reconciled (${reconciledType})`,
+                  title: `Thread watch reconciled (${eventType})`,
                   payload: {
-                    threadId: targetThreadId,
-                    ...(targetRunId !== undefined ? { runId: targetRunId } : {}),
-                    reconciledFromGap: outcome.detectedGap.kind,
+                    threadId,
+                    ...(typeof runId === "string" ? { runId } : {}),
+                    ...(outcome.detectedGap ? { reconciledFromGap: outcome.detectedGap.kind } : {}),
                   },
                   deliverAt: nowIso,
                   deliveredAt: null,
                   createdAt: nowIso,
                   status: "pending",
                 };
-                matched = filterEventsForListener(listener, [synthesized]);
+                matched =
+                  candidate?.eventType === eventType
+                    ? [candidate]
+                    : filterEventsForListener(listener, [synthesized]);
               }
             }
+
             // A history/retention gap with no matching events must NEVER consume a one-shot listener
             // or thread_watch; record gap metadata on the cursor and keep the watch armed.
             const shouldDeliverGapOnly =

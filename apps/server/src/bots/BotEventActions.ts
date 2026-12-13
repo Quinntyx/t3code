@@ -7,6 +7,7 @@ import {
   isRuntimeModeAbove,
   MessageId,
   type ModelSelection,
+  OrchestrationV2Notification,
   ProjectId,
   resolveBotWakeBehavior,
   type RuntimeMode,
@@ -16,6 +17,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
@@ -34,6 +36,8 @@ import {
 } from "./BotModel.ts";
 import type { makeBotReflection } from "./BotReflection.ts";
 import type { BotOperations } from "./BotTurnDispatch.ts";
+
+const decodeWatchNotification = Schema.decodeUnknownOption(OrchestrationV2Notification);
 
 export function makeBotEventActions(
   rt: BotRuntime,
@@ -598,7 +602,9 @@ export function makeBotEventActions(
           if (
             !listener.once &&
             event.sourceId !== null &&
-            event.eventType.startsWith("timer.") &&
+            (event.payload.sourceKind === "timer_interval" ||
+              event.payload.sourceKind === "timer_fixed_time" ||
+              event.eventType.startsWith("timer.")) &&
             event.urgency < 5
           ) {
             const threadRunRecords = yield* threadManagement
@@ -646,6 +652,17 @@ export function makeBotEventActions(
             interactionMode: listener.interactionModeCeiling ?? "default",
             refused,
           };
+          const notification =
+            listener.systemKind === "pull_request_watch"
+              ? decodeWatchNotification({
+                  source: {
+                    kind: "monitor",
+                    pullRequest: { ...event.payload, headSha: event.payload.headSha ?? null },
+                  },
+                  outcome: event.payload.outcome ?? "updated",
+                  summary: event.payload.summary ?? event.title,
+                })
+              : Option.none();
           const dispatchWake = (commandId: CommandId, mode: "auto" | "queue" | "steer") => {
             const call = threadManagement.sendToThread({
               projectId: shell.projectId,
@@ -659,6 +676,7 @@ export function makeBotEventActions(
               createdBy: "system",
               creationSource: "server",
               triggerEventId: event.id,
+              ...(Option.isSome(notification) ? { notification: notification.value } : {}),
             });
             return isSystemFollowLiveMode
               ? call.pipe(Effect.result)

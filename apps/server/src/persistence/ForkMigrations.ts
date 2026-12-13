@@ -7,6 +7,7 @@ import CohortPendingRecoveryIndex from "./ForkMigrations/10005_CohortPendingReco
 import AwaitedEventListenersIndex from "./ForkMigrations/10006_AwaitedEventListenersIndex.ts";
 import ProxyUsageRequests from "./ForkMigrations/10007_ProxyUsageRequests.ts";
 import ThreadSnoozeTimers from "./ForkMigrations/10008_ThreadSnoozeTimers.ts";
+import LocalThreadWatches from "./ForkMigrations/10009_LocalThreadWatches.ts";
 
 // Effect skips everything below a table's highest id. Keep fork ids out of the upstream ledger.
 export const FORK_MIGRATION_TABLE = "fork_sql_migrations";
@@ -21,6 +22,7 @@ export const forkMigrationEntries = [
   [10006, "AwaitedEventListenersIndex", AwaitedEventListenersIndex],
   [10007, "ProxyUsageRequests", ProxyUsageRequests],
   [10008, "ThreadSnoozeTimers", ThreadSnoozeTimers],
+  [10009, "LocalThreadWatches", LocalThreadWatches],
 ] as const;
 
 export const forkMigrationManifest = forkMigrationEntries.map(([id, name]) => [id, name] as const);

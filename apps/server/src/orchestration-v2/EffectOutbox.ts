@@ -2,7 +2,8 @@ import {
   CheckpointId,
   CheckpointScopeId,
   CommandId,
-  EventSourceId,
+  OrchestrationV2ThreadWatch,
+  PullRequestEventBatch,
   IsoDateTime,
   MessageId,
   ModelSelection,
@@ -146,22 +147,7 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("pr-watch.event-bus.publish"),
-    batches: Schema.Array(
-      Schema.Struct({
-        batchKey: Schema.String,
-        sourceId: EventSourceId,
-        eventTypes: Schema.Array(Schema.String),
-        host: Schema.String,
-        repository: Schema.String,
-        number: Schema.Int,
-        url: Schema.String,
-        wakeText: Schema.String,
-        wakeSummary: Schema.String,
-        watchEnded: Schema.Boolean,
-        watchStartedAt: Schema.optional(IsoDateTime),
-        outcome: Schema.optional(Schema.String),
-      }),
-    ),
+    batches: Schema.Array(PullRequestEventBatch),
   }),
   Schema.Struct({
     type: Schema.Literal("pr-watch.event-bus.sync"),
@@ -175,6 +161,10 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     checksPending: Schema.optional(Schema.Boolean),
     runtimeMode: Schema.optional(RuntimeMode),
     interactionMode: Schema.optional(ProviderInteractionMode),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("thread.watch.restore"),
+    watch: OrchestrationV2ThreadWatch,
   }),
   Schema.Struct({
     type: Schema.Literal("thread.snooze.schedule"),
@@ -210,6 +200,7 @@ export const REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS = [
   "delegated-tasks.stop",
   "pr-watch.event-bus.publish",
   "pr-watch.event-bus.sync",
+  "thread.watch.restore",
   "thread.snooze.schedule",
   "thread.snooze.cancel",
 ] as const satisfies ReadonlyArray<OrchestrationEffectRequestV2["type"]>;

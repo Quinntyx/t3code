@@ -102,6 +102,7 @@ const layerCleanup = Layer.effect(
       scheduleThreadSnooze: () => Effect.void,
       cancelThreadSnooze: () => Effect.void,
       syncPullRequestWatch: () => Effect.void,
+      restoreThreadWatch: () => Effect.void,
       publishPullRequestEvents: () => Effect.void,
       cleanupTerminals: () => Effect.void,
       cleanupPreviews: () => Effect.void,

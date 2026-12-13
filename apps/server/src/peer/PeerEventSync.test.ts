@@ -500,7 +500,7 @@ it.effect(
 );
 
 it.effect(
-  "remote thread_watch subscribes via cursor-pull, delivers thread.completed, and disables its paired source",
+  "keeps a remote watch through a recoverable failure until the continuation finishes",
   () =>
     Effect.gen(function* () {
       const peerEnv = EnvironmentId.make("env:remote-worker");
@@ -508,14 +508,22 @@ it.effect(
       const remoteThreadId = ThreadId.make("thread:target-remote");
       const remoteRunId = RunId.make("run:remote-1");
 
+      let pending = true;
       const syncLayer = makePeerSyncLayer({
+        onWaitThread: (_env, args) =>
+          Effect.succeed({
+            threadId: args.threadId,
+            runId: args.runId,
+            status: pending ? "failed" : "completed",
+            timedOut: pending,
+          }),
         peers: [{ environmentId: peerEnv, label: "Remote Worker" }],
         onPull: (_env, input) => {
           expect(input.scope).toEqual({ kind: "thread", threadId: remoteThreadId });
           return singleEventPage(
             input,
             "log-remote-1",
-            remoteEvent(1, "evt:remote-done", "thread.completed", {
+            remoteEvent(1, "evt:remote-done", "thread.failed", {
               scope: { kind: "thread", threadId: remoteThreadId },
               createdAt: "2026-01-01T15:00:00.000Z",
               createdByEnvironmentId: peerEnv,
@@ -523,7 +531,7 @@ it.effect(
               payload: {
                 threadId: remoteThreadId,
                 runId: remoteRunId,
-                status: "completed",
+                status: "failed",
               },
             }),
           );
@@ -548,6 +556,9 @@ it.effect(
         const srcId = threadWatchSourceId(watcherThreadId, remoteThreadId, peerEnv);
         expect((yield* bus.getSource(srcId))?.enabled).toBe(true);
 
+        yield* sync.pullPeerSubscriptions(peerEnv, "resumed");
+        expect(wakes).toHaveLength(0);
+        pending = false;
         yield* sync.pullPeerSubscriptions(peerEnv, "resumed");
         expect(wakes).toHaveLength(1);
         expect(wakes[0]?.group.events[0]?.eventType).toBe("thread.completed");
@@ -1231,23 +1242,9 @@ it.effect(
               : remoteEvent(2, "evt:after-resume", "drop.new", { createdAt: afterResumeTs }),
           );
         },
-        onReadThread: (_env, threadId) => {
-          readThreadAttempts += 1;
-          if (readThreadAttempts === 1) {
-            return Effect.fail("transient peer connection timeout");
-          }
-          return Effect.succeed({
-            thread: {
-              threadId,
-              status: "completed",
-              archived: false,
-              pendingRequestCount: 0,
-            },
-            recentRuns: [{ runId: watchedRemoteRun, status: "completed" }],
-            items: [],
-            nextPosition: null,
-            hasMore: false,
-          });
+        onWaitThread: (_env, args) => {
+          if (++readThreadAttempts === 1) return Effect.fail("transient peer connection timeout");
+          return Effect.succeed({ ...args, status: "completed", timedOut: false });
         },
       });
 
@@ -1289,7 +1286,7 @@ it.effect(
         // enabling, the backlog event (seq 1) is discarded and the post-resume event (seq 2) is
         // delivered on the very first sweep even with a skewed clock!
         dropPhase = "post_resume";
-        // First sweep hits a transient t3_thread_read error during gap reconciliation: cursor
+        // First sweep hits a transient t3_thread_wait error during gap reconciliation: cursor
         // MUST stay at seq 5 instead of advancing past the gap, and watch stays armed.
         yield* sync.sweep;
         expect(dropDelivered).toEqual(["evt:after-resume"]);
@@ -1492,7 +1489,6 @@ it.effect(
       const watcherThread = ThreadId.make("thread:watcher-exact-run");
       const remoteThread = ThreadId.make("thread:remote-exact-run");
       const runA = RunId.make("run:old-watched-a");
-      const runB = RunId.make("run:newer-failed-b");
       const waitCalls: Array<{ readonly threadId: ThreadId; readonly runId?: string }> = [];
       const syncLayer = makePeerSyncLayer({
         peers: [{ environmentId: peerEnv, label: "Peer" }],
@@ -1503,43 +1499,6 @@ it.effect(
             latestSeq: 25,
             events: [],
             retentionGap: true,
-          }),
-        onReadThread: (_envId, tid) =>
-          Effect.succeed({
-            thread: {
-              threadId: tid,
-              projectId: "proj:1",
-              title: "Remote",
-              status: "failed",
-              latestRunId: runB,
-              activeRunId: null,
-              pendingRequestCount: 0,
-              archived: false,
-              settled: false,
-              settledAt: null,
-              snoozed: false,
-              snoozedUntil: null,
-              pinned: false,
-              blockedOnThreadWait: false,
-              pendingBackgroundTasks: [],
-              createdAt: "2026-01-01T00:00:00.000Z",
-              updatedAt: "2026-01-01T00:00:00.000Z",
-            },
-            // recentRuns does NOT contain runA — only newer runB (failed)!
-            recentRuns: [
-              {
-                runId: runB,
-                ordinal: 2,
-                status: "failed",
-                requestedAt: "2026-01-01T00:02:00.000Z",
-                startedAt: "2026-01-01T00:02:00.000Z",
-                completedAt: "2026-01-01T00:02:05.000Z",
-              },
-            ],
-            items: [],
-            nextPosition: null,
-            hasMore: false,
-            earlierPosition: null,
           }),
         onWaitThread: (_envId, args) => {
           waitCalls.push(args);
@@ -1571,7 +1530,6 @@ it.effect(
         });
         yield* sync.sweep;
         expect(waitCalls).toEqual([{ threadId: remoteThread, runId: runA, timeoutMs: 1 }]);
-        // MUST emit runA's actual outcome (thread.completed), NOT runB's thread.failed!
         expect(deliveredTypes).toEqual(["thread.completed"]);
       }).pipe(Effect.provide(syncLayer));
     }),

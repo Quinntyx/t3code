@@ -3490,6 +3490,23 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
 ]);
 export type OrchestrationV2DomainEventJson = typeof OrchestrationV2DomainEventJson.Type;
 
+export const PullRequestEventBatch = Schema.Struct({
+  batchKey: Schema.String,
+  sourceId: EventSourceId,
+  eventTypes: Schema.Array(Schema.String),
+  host: Schema.String,
+  repository: Schema.String,
+  number: Schema.Int,
+  url: Schema.String,
+  wakeText: Schema.String,
+  wakeSummary: Schema.String,
+  watchEnded: Schema.Boolean,
+  watchStartedAt: Schema.optional(IsoDateTime),
+  headSha: Schema.optional(Schema.NullOr(Schema.String)),
+  outcome: Schema.optional(OrchestrationV2NotificationOutcome),
+});
+export type PullRequestEventBatch = typeof PullRequestEventBatch.Type;
+
 export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("thread.stop"),
@@ -4158,24 +4175,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
       }),
     ),
     /** Transactional Event Bus publication batches enqueued atomically with the watch watermark. */
-    eventBusPublish: Schema.optional(
-      Schema.Array(
-        Schema.Struct({
-          batchKey: Schema.String,
-          sourceId: EventSourceId,
-          eventTypes: Schema.Array(Schema.String),
-          host: Schema.String,
-          repository: Schema.String,
-          number: Schema.Int,
-          url: Schema.String,
-          wakeText: Schema.String,
-          wakeSummary: Schema.String,
-          watchEnded: Schema.Boolean,
-          watchStartedAt: Schema.optional(IsoDateTime),
-          outcome: Schema.optional(Schema.String),
-        }),
-      ),
-    ),
+    eventBusPublish: Schema.optional(Schema.Array(PullRequestEventBatch)),
   }),
   /**
    * Records a delegated task that runs in a linked environment: the task, its

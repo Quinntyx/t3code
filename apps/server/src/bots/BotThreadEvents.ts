@@ -288,6 +288,7 @@ export function makeBotThreadEvents(rt: BotRuntime, operations: BotOperations) {
       readonly eventType:
         | "thread.completed"
         | "thread.failed"
+        | "thread.queued_cancelled"
         | "thread.interrupted"
         | "thread.needs_input"
         | "thread.deleted";
@@ -610,15 +611,11 @@ export function makeBotThreadEvents(rt: BotRuntime, operations: BotOperations) {
       ) {
         return;
       }
-      // Cancelling an unstarted queued message is NOT a run interruption and must not emit
-      // thread.interrupted or wake remote thread watches.
-      if (status === "cancelled" && event.payload.startedAt === null) {
-        return;
-      }
-      // Always emit the canonical thread lifecycle event into this thread's durable append-only
-      // event stream BEFORE branching on bot-session runs so remote watches on bot threads wake too.
-      const canonicalEventType =
-        status === "failed"
+      // A queued cancellation ends only that run, not the thread's active work.
+      const queuedCancellation = status === "cancelled" && event.payload.startedAt === null;
+      const canonicalEventType = queuedCancellation
+        ? "thread.queued_cancelled"
+        : status === "failed"
           ? ("thread.failed" as const)
           : status === "completed"
             ? ("thread.completed" as const)
@@ -636,6 +633,7 @@ export function makeBotThreadEvents(rt: BotRuntime, operations: BotOperations) {
         runId: event.payload.id,
         orchestrationSequence,
       });
+      if (queuedCancellation) return;
       const activeMeta = (yield* Ref.get(activeRuns)).get(event.payload.id);
       const pendingMeta =
         activeMeta === undefined
