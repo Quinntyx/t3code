@@ -197,7 +197,7 @@ const withService = <A, E>(
         Mailer.Mailer.of({
           accounts: Effect.succeed(accounts),
           report: Effect.succeed({ file: "accounts.conf", accounts: [] }),
-          send: (draft, attachments) =>
+          send: (_sender, draft, attachments) =>
             Effect.gen(function* () {
               if (options.sendGate !== undefined) {
                 yield* Deferred.succeed(options.sendGate.started, undefined);

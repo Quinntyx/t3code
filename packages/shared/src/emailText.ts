@@ -590,12 +590,11 @@ export function insertEmailImageInMarkdown(
   }
   const start = markdown.lastIndexOf("\n", requested - 1) + 1;
   const end = markdown.indexOf("\n", requested);
-  replaceEmailImageTokensInLine(markdown.slice(start, end < 0 ? undefined : end), (token) => {
-    const left = start + token.start;
-    const right = left + token.raw.length;
-    if (left < requested && requested < right) requested = right;
-    return token.raw;
-  });
+  const line = markdown.slice(start, end < 0 ? undefined : end).replace(/\r$/, "");
+  // A paragraph break can strand a paired delimiter, link destination or image token.
+  if (requested > start && requested < start + line.length && /[*_~`[<]|:\/\//.test(line)) {
+    requested = start + line.length;
+  }
   let targetOffset = requested;
   let closeFencePrefix = "";
   for (const fence of fences) {

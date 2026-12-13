@@ -1057,6 +1057,21 @@ describe("emailRequest client-runtime helpers", () => {
     const recovered = emailDraftController.getClosedDirtyDrafts(envId, threadId);
     expect(recovered.length).toBe(1);
     expect(recovered[0]?.body).toBe("Unsaved paragraph");
+    const copy = (write: (text: string) => Promise<boolean | void>) =>
+      emailDraftController.copyClosedDirtyDraft(envId, threadId, recovered[0]!.turnItemId, write);
+    const recovery = () => emailDraftController.getClosedDirtyDrafts(envId, threadId)[0];
+    await copy(async () => {
+      throw new Error("Clipboard unavailable");
+    });
+    expect(recovery()).toMatchObject({ copyStatus: "manual", body: "Unsaved paragraph" });
+    await copy(async () => false);
+    expect(recovery()?.copyStatus).toBe("manual");
+    const clipboard = Promise.withResolvers<void>();
+    const copying = copy(() => clipboard.promise);
+    expect(recovery()?.copyStatus).not.toBe("copied");
+    clipboard.resolve();
+    await copying;
+    expect(recovery()?.copyStatus).toBe("copied");
     emailDraftController.dismissClosedDirtyDraft(envId, threadId, recovered[0]!.turnItemId);
     expect(emailDraftController.getClosedDirtyDrafts(envId, threadId)).toEqual([]);
 

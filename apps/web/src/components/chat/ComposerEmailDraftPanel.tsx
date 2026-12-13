@@ -36,7 +36,6 @@ export const ComposerEmailDraftPanel = memo(function ComposerEmailDraftPanel(pro
   const { pendingEmailRequests } = props;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
   const panelThreadId = props.threadId ?? pendingEmailRequests[0]?.threadId;
 
   useRegisterWebEmailDraftTransport(props.environmentId, panelThreadId);
@@ -86,13 +85,17 @@ export const ComposerEmailDraftPanel = memo(function ComposerEmailDraftPanel(pro
   if (activeItem === undefined && latestClosedDirty === undefined) return null;
 
   const copyClosedDraft = (draft: ClosedDirtyEmailDraft) => {
-    void navigator.clipboard?.writeText(formatRecoverableDraftText(draft)).catch(() => {});
-    setCopiedId(draft.turnItemId);
+    if (panelThreadId === undefined) return;
+    void emailDraftController.copyClosedDirtyDraft(
+      props.environmentId,
+      panelThreadId,
+      draft.turnItemId,
+      (text) => navigator.clipboard.writeText(text),
+    );
   };
 
   const dismissClosedDraft = (draft: ClosedDirtyEmailDraft) => {
     if (panelThreadId === undefined) return;
-    if (copiedId === draft.turnItemId) setCopiedId(null);
     emailDraftController.dismissClosedDirtyDraft(
       props.environmentId,
       panelThreadId,
@@ -120,31 +123,40 @@ export const ComposerEmailDraftPanel = memo(function ComposerEmailDraftPanel(pro
       {latestClosedDirty !== undefined ? (
         <div
           role="status"
-          className="flex items-center justify-between gap-2 border-b border-border/60 bg-warning/10 px-3 py-1.5 text-xs text-foreground"
+          className="border-b border-border/60 bg-warning/10 px-3 py-1.5 text-xs text-foreground"
         >
-          <span className="min-w-0 truncate">
-            <T>A draft closed elsewhere with unsaved edits.</T>
-          </span>
-          <div className="flex shrink-0 items-center gap-1">
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              onClick={() => copyClosedDraft(latestClosedDirty)}
-            >
-              <CopyIcon className="size-3" aria-hidden />
-              <span>{copiedId === latestClosedDirty.turnItemId ? gt("Copied") : gt("Copy")}</span>
-            </Button>
-            <Button
-              type="button"
-              size="icon-xs"
-              variant="ghost"
-              aria-label={gt("Dismiss")}
-              onClick={() => dismissClosedDraft(latestClosedDirty)}
-            >
-              <XIcon className="size-3.5" />
-            </Button>
+          <div className="flex items-center justify-between gap-2">
+            <span className="min-w-0 truncate">
+              <T>A draft closed elsewhere with unsaved edits.</T>
+            </span>
+            <div className="flex shrink-0 items-center gap-1">
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={latestClosedDirty.copyStatus === "copying"}
+                onClick={() => copyClosedDraft(latestClosedDirty)}
+              >
+                <CopyIcon className="size-3" aria-hidden />
+                <span>{latestClosedDirty.copyStatus === "copied" ? gt("Copied") : gt("Copy")}</span>
+              </Button>
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                aria-label={gt("Dismiss")}
+                disabled={latestClosedDirty.copyStatus === "copying"}
+                onClick={() => dismissClosedDraft(latestClosedDirty)}
+              >
+                <XIcon className="size-3.5" />
+              </Button>
+            </div>
           </div>
+          {latestClosedDirty.copyStatus === "manual" ? (
+            <pre className="mt-2 max-h-32 select-text overflow-auto whitespace-pre-wrap break-all">
+              {formatRecoverableDraftText(latestClosedDirty)}
+            </pre>
+          ) : null}
         </div>
       ) : null}
       {activeItem !== undefined ? (

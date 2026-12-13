@@ -31,17 +31,19 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   createSharedByteBudget,
-  visionImageMime,
   MAX_REMOTE_IMAGE_URL_LENGTH,
   extractHtmlImageUrls,
   fetchSafeRemoteImage,
-  MAX_MCP_EMAIL_IMAGE_BYTES,
   MAX_REMOTE_EMAIL_IMAGES_LOADED,
   MAX_REMOTE_EMAIL_IMAGES_TOTAL_BYTES,
   RemoteEmailImageFetcher,
   type SharedByteBudget,
-  type SupportedMcpImageMimeType,
 } from "./remoteEmailImages.ts";
+import {
+  MAX_MCP_EMAIL_IMAGE_BYTES,
+  visionImageMime,
+  type SupportedMcpImageMimeType,
+} from "./emailVision.ts";
 
 export interface McpEmailImageBlock {
   readonly data: Uint8Array;
@@ -868,7 +870,7 @@ const make = Effect.gen(function* () {
         ),
       );
       if (full.ok) {
-        const detected = visionImageMime(full.value.bytes);
+        const detected = yield* Effect.promise(() => visionImageMime(full.value.bytes));
         if (detected !== null) {
           return {
             result: {

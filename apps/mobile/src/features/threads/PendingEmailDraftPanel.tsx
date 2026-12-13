@@ -177,7 +177,6 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
   const { pendingEmailRequests, onInputFocusChange } = props;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [panelHasFocus, setPanelHasFocus] = useState(false);
   const [replyModalOpen, setReplyModalOpen] = useState(false);
   const stackedNow = props.stackedWithBlockingPanel === true;
@@ -278,13 +277,17 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
   if (activeItem === undefined && latestClosedDirty === undefined) return null;
 
   const copyClosedDraft = (draft: ClosedDirtyEmailDraft) => {
-    void Clipboard.setStringAsync(formatRecoverableDraftText(draft)).catch(() => {});
-    setCopiedId(draft.turnItemId);
+    if (panelThreadId === undefined) return;
+    void emailDraftController.copyClosedDirtyDraft(
+      props.environmentId,
+      panelThreadId,
+      draft.turnItemId,
+      Clipboard.setStringAsync,
+    );
   };
 
   const dismissClosedDraft = (draft: ClosedDirtyEmailDraft) => {
     if (panelThreadId === undefined) return;
-    if (copiedId === draft.turnItemId) setCopiedId(null);
     emailDraftController.dismissClosedDirtyDraft(
       props.environmentId,
       panelThreadId,
@@ -294,22 +297,33 @@ export function PendingEmailDraftPanel(props: PendingEmailDraftPanelProps) {
 
   const closedDirtyBanner =
     latestClosedDirty !== undefined ? (
-      <View className="mb-2 flex-row items-center justify-between gap-2 rounded-2xl border border-border bg-card-alt px-3 py-2">
-        <Text className="flex-1 font-sans text-xs text-foreground" numberOfLines={2}>
-          <T>A draft closed elsewhere with unsaved edits.</T>
-        </Text>
-        <View className="flex-row items-center gap-1.5">
-          <Button
-            label={copiedId === latestClosedDirty.turnItemId ? gt("Copied") : gt("Copy")}
-            tone="secondary"
-            onPress={() => copyClosedDraft(latestClosedDirty)}
-          />
-          <Button
-            label={gt("Dismiss")}
-            tone="text"
-            onPress={() => dismissClosedDraft(latestClosedDirty)}
-          />
+      <View className="mb-2 gap-2 rounded-2xl border border-border bg-card-alt px-3 py-2">
+        <View className="flex-row items-center justify-between gap-2">
+          <Text className="flex-1 font-sans text-xs text-foreground" numberOfLines={2}>
+            <T>A draft closed elsewhere with unsaved edits.</T>
+          </Text>
+          <View className="flex-row items-center gap-1.5">
+            <Button
+              label={latestClosedDirty.copyStatus === "copied" ? gt("Copied") : gt("Copy")}
+              tone="secondary"
+              disabled={latestClosedDirty.copyStatus === "copying"}
+              onPress={() => copyClosedDraft(latestClosedDirty)}
+            />
+            <Button
+              label={gt("Dismiss")}
+              tone="text"
+              disabled={latestClosedDirty.copyStatus === "copying"}
+              onPress={() => dismissClosedDraft(latestClosedDirty)}
+            />
+          </View>
         </View>
+        {latestClosedDirty.copyStatus === "manual" ? (
+          <ScrollView className="max-h-32" nestedScrollEnabled>
+            <Text selectable className="font-sans text-xs text-foreground">
+              {formatRecoverableDraftText(latestClosedDirty)}
+            </Text>
+          </ScrollView>
+        ) : null}
       </View>
     ) : null;
 

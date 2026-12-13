@@ -3,12 +3,14 @@ import * as NodeDnsPromises from "node:dns/promises";
 import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
 import * as NodeNet from "node:net";
-import * as NodeZlib from "node:zlib";
-import { readImageDimensions } from "@t3tools/shared/imageDimensions";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 
-export type SupportedMcpImageMimeType = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+import {
+  MAX_MCP_EMAIL_IMAGE_BYTES,
+  visionImageMime,
+  type SupportedMcpImageMimeType,
+} from "./emailVision.ts";
 
 export interface FetchedEmailImage {
   readonly data: Uint8Array;
@@ -61,7 +63,6 @@ export interface FetchRemoteImageOptions {
   readonly autoSelectFamily?: boolean;
 }
 
-export const MAX_MCP_EMAIL_IMAGE_BYTES = 4 * 1024 * 1024;
 export const MAX_REMOTE_IMAGE_URL_LENGTH = 2048;
 const MAX_REMOTE_EMAIL_IMAGES_LISTED = 20;
 const MAX_REMOTE_EMAIL_IMAGES_SCANNED = 500;
@@ -80,154 +81,6 @@ export class RemoteEmailImageFetcher extends Context.Service<
     ) => Effect.Effect<FetchedEmailImage, string>;
   }
 >()("t3/email/remoteEmailImages/RemoteEmailImageFetcher") {}
-
-// GIF extensions and palettes can contain arbitrary bytes, including image and trailer markers.
-function hasGifFrames(data: Buffer): boolean {
-  const paletteBytes = (flags: number) => ((flags & 0x80) === 0 ? 0 : 6 << (flags & 7));
-  let cursor = 13 + paletteBytes(data[10]!);
-  let hasFrame = false;
-  while (cursor < data.length) {
-    const tag = data[cursor++];
-    if (tag === 0x3b) return hasFrame && cursor === data.length;
-    if (tag === 0x21) {
-      cursor += 1; // extension label
-    } else if (tag === 0x2c) {
-      if (cursor + 9 > data.length) return false;
-      const width = data.readUInt16LE(cursor + 4);
-      const height = data.readUInt16LE(cursor + 6);
-      if (!width || !height || width > data.readUInt16LE(6) || height > data.readUInt16LE(8))
-        return false;
-      cursor += 9 + paletteBytes(data[cursor + 8]!);
-      const codeSize = data[cursor++];
-      if (!codeSize || codeSize < 2 || codeSize > 8 || !data[cursor]) return false;
-      hasFrame = true;
-    } else return false;
-    while (cursor < data.length) {
-      const length = data[cursor++]!;
-      if (!length) break;
-      cursor += length;
-    }
-  }
-  return false;
-}
-
-function hasWebpFrame(data: Buffer, start: number, end: number, insideFrame = false): boolean {
-  let found = false;
-  let pos = start;
-  while (pos + 8 <= end) {
-    const tag = data.toString("latin1", pos, pos + 4);
-    const length = data.readUInt32LE(pos + 4);
-    pos += 8;
-    if (pos + length > end) return false;
-    if (tag === "VP8 " || tag === "VP8L") {
-      if (
-        tag === "VP8 "
-          ? length <= 10 || data.readUIntBE(pos + 3, 3) !== 0x9d012a
-          : length <= 5 || data[pos] !== 0x2f
-      )
-        return false;
-      found = true;
-    } else if (tag === "ANMF") {
-      if (insideFrame || length <= 16 || !hasWebpFrame(data, pos + 16, pos + length, true))
-        return false;
-      found = true;
-    }
-    pos += length + (length % 2);
-  }
-  return found && pos === end;
-}
-
-// File previews can sniff a prefix; native model blocks require bounded dimensions and a complete container.
-export function visionImageMime(bytes: Uint8Array): SupportedMcpImageMimeType | null {
-  if (bytes.length > MAX_MCP_EMAIL_IMAGE_BYTES) return null;
-  const mime = detectRasterImageMime(bytes);
-  if (!mime) return null;
-  const dimensions = readImageDimensions(bytes);
-  if (
-    !dimensions ||
-    dimensions.width > 16384 ||
-    dimensions.height > 16384 ||
-    dimensions.width * dimensions.height > 40_000_000
-  )
-    return null;
-  const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  switch (mime) {
-    case "image/png": {
-      if (data.readUInt32BE(8) !== 13) return null;
-      let hasData = false;
-      for (let pos = 8; pos + 12 <= data.length;) {
-        const length = data.readUInt32BE(pos);
-        const checksum = pos + 8 + length;
-        if (
-          checksum + 4 > data.length ||
-          NodeZlib.crc32(data.subarray(pos + 4, checksum)) !== data.readUInt32BE(checksum)
-        )
-          return null;
-        const chunk = data.toString("latin1", pos + 4, pos + 8);
-        pos = checksum + 4;
-        if (chunk === "IDAT" && length > 0) hasData = true;
-        if (chunk === "IEND") return hasData && length === 0 && pos === data.length ? mime : null;
-      }
-      return null;
-    }
-    case "image/jpeg":
-      return data.readUInt16BE(data.length - 2) === 0xffd9 && data.includes("\xff\xda", 0, "latin1")
-        ? mime
-        : null;
-    case "image/gif":
-      return hasGifFrames(data) ? mime : null;
-    case "image/webp":
-      return data.readUInt32LE(4) + 8 === data.length && hasWebpFrame(data, 12, data.length)
-        ? mime
-        : null;
-  }
-}
-
-export function detectRasterImageMime(bytes: Uint8Array): SupportedMcpImageMimeType | null {
-  if (bytes.byteLength < 12) return null;
-  // PNG: 89 50 4E 47 0D 0A 1A 0A
-  if (
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
-  ) {
-    return "image/png";
-  }
-  // JPEG: FF D8 FF
-  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return "image/jpeg";
-  }
-  // GIF87a / GIF89a
-  if (
-    bytes[0] === 0x47 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x38 &&
-    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
-    bytes[5] === 0x61
-  ) {
-    return "image/gif";
-  }
-  // RIFF....WEBP
-  if (
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
-    return "image/webp";
-  }
-  return null;
-}
 
 const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
   amp: "&",
@@ -831,7 +684,7 @@ export function fetchSafeRemoteImage(
           currentUrl = next.toString();
           continue;
         }
-        const mimeType = visionImageMime(outcome.bytes);
+        const mimeType = await visionImageMime(outcome.bytes);
         if (mimeType === null) {
           options?.budget?.release(outcome.bytes.byteLength);
           throw new Error("Remote asset is not a supported raster image (PNG, JPEG, GIF, WebP).");

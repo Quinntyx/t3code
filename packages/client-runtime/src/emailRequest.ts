@@ -110,6 +110,7 @@ export interface ClosedDirtyEmailDraft extends Pick<
   "account" | "to" | "cc" | "bcc" | "subject" | "body"
 > {
   readonly turnItemId: string;
+  readonly copyStatus?: "copying" | "copied" | "manual";
 }
 
 export function formatRecoverableDraftText(draft: ClosedDirtyEmailDraft): string {
@@ -584,6 +585,35 @@ export const emailDraftController = {
     };
     closedDirtySubscriberCache.set(prefix, subscriber);
     return subscriber;
+  },
+
+  async copyClosedDirtyDraft(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    turnItemId: string,
+    write: (text: string) => Promise<boolean | void>,
+  ): Promise<void> {
+    const prefix = threadPrefix(environmentId, threadId);
+    const draft = closedDirtyDrafts.get(prefix)?.find((entry) => entry.turnItemId === turnItemId);
+    if (!draft || draft.copyStatus === "copying") return;
+    const replace = (current: ClosedDirtyEmailDraft, next: ClosedDirtyEmailDraft) => {
+      const entries = closedDirtyDrafts.get(prefix);
+      if (!entries?.includes(current)) return;
+      closedDirtyDrafts.set(
+        prefix,
+        entries.map((entry) => (entry === current ? next : entry)),
+      );
+      notifyClosedDirtyPrefix(prefix);
+    };
+    const copying = { ...draft, copyStatus: "copying" as const };
+    replace(draft, copying);
+    let copied = false;
+    try {
+      copied = (await write(formatRecoverableDraftText(draft))) !== false;
+    } catch {
+      // Clipboard access can be denied or absent on an insecure origin.
+    }
+    replace(copying, { ...draft, copyStatus: copied ? "copied" : "manual" });
   },
 
   dismissClosedDirtyDraft(

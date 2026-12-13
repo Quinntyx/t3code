@@ -9,12 +9,11 @@ import * as Fiber from "effect/Fiber";
 import {
   createSharedByteBudget,
   decodeHtmlEntitiesBasic,
-  detectRasterImageMime,
   extractHtmlImageUrls,
   fetchSafeRemoteImage,
   isPublicUnicastIp,
-  visionImageMime,
 } from "./remoteEmailImages.ts";
+import { detectRasterImageMime, visionImageMime } from "./emailVision.ts";
 
 const VALID_PNG = new Uint8Array(
   Buffer.from(
@@ -44,7 +43,7 @@ const withLocalServer = <A, E>(
       }),
   );
 
-it("enforces strict IPv4/IPv6 SSRF allowlist, single-pass entity decoding, and standard ports", () => {
+it("enforces strict IPv4/IPv6 SSRF allowlist, single-pass entity decoding, and standard ports", async () => {
   // Blocked IPv4 & IPv6 special-use ranges
   for (const blocked of [
     "127.0.0.1",
@@ -120,23 +119,32 @@ it("enforces strict IPv4/IPv6 SSRF allowlist, single-pass entity decoding, and s
 
   expect(extracted.allByUrl.has("https://cdn.example.com/21.png")).toBe(true);
   expect(detectRasterImageMime(VALID_PNG)).toBe("image/png");
-  expect(visionImageMime(VALID_PNG)).toBe("image/png");
+  expect(await visionImageMime(VALID_PNG)).toBe("image/png");
+  const jpeg = Buffer.from(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAIAAgBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP//Z",
+    "base64",
+  );
+  expect(await visionImageMime(jpeg)).toBe("image/jpeg");
+  const scan = jpeg.indexOf(Buffer.from([0xff, 0xda]));
+  expect(
+    await visionImageMime(Buffer.concat([jpeg.subarray(0, scan + 2), jpeg.subarray(-2)])),
+  ).toBeNull();
   const corruptPng = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
     "base64",
   );
-  expect(visionImageMime(corruptPng)).toBeNull();
+  expect(await visionImageMime(corruptPng)).toBeNull();
   const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64");
   const headerOnly = Buffer.from(
     "524946461600000057454250565038580a00000000000000000000000000",
     "hex",
   );
-  expect(visionImageMime(headerOnly)).toBeNull();
+  expect(await visionImageMime(headerOnly)).toBeNull();
   const webp = Buffer.from("UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAcQ/Y/+ByKi/wEA", "base64");
-  expect(visionImageMime(webp)).toBe("image/webp");
-  expect(visionImageMime(gif)).toBe("image/gif");
-  expect(visionImageMime(Buffer.from("474946383961010001000000002c3b", "hex"))).toBeNull();
-  expect(visionImageMime(Buffer.concat([gif.subarray(0, -3), gif.subarray(-1)]))).toBeNull();
+  expect(await visionImageMime(webp)).toBe("image/webp");
+  expect(await visionImageMime(gif)).toBe("image/gif");
+  expect(await visionImageMime(Buffer.from("474946383961010001000000002c3b", "hex"))).toBeNull();
+  expect(await visionImageMime(Buffer.concat([gif.subarray(0, -3), gif.subarray(-1)]))).toBeNull();
   expect(extractHtmlImageUrls(`<img src="https://example.org/${"é".repeat(400)}">`).listed).toEqual(
     [],
   );

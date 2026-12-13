@@ -243,6 +243,20 @@ describe("renderEmailMarkdownToHtml", () => {
     const fencedDoc = "Intro\n\n```ts\nconst a = 1;\n\n\nconst b = 2;\n```\n\nOutro";
     expect(removeEmailImageReferences(fencedDoc, "nonexistent")).toBe(fencedDoc);
     const token = formatEmailImageMarkdown("old", "old.png");
+    for (const marked of [
+      "**before after**",
+      "[before after](https://example.org)",
+      "`before after`",
+      "**before *nested after* end**",
+    ]) {
+      const inserted = insertEmailImageInMarkdown(
+        marked,
+        "new",
+        "new.png",
+        marked.indexOf("after"),
+      );
+      expect(inserted.body).toBe(`${marked}\n\n${formatEmailImageMarkdown("new", "new.png")}`);
+    }
     const nested = insertEmailImageInMarkdown(token, "new", "new.png", 6);
     expect(nested.body).toBe(`${token}\n\n${formatEmailImageMarkdown("new", "new.png")}`);
     expect(removeEmailImageReferences(`A\r\n\t  B  C ${token} D  \nE`, "old")).toBe(

@@ -48,6 +48,7 @@ export class Mailer extends Context.Service<
     /** Empty when this host has no aerc account that can send. */
     readonly accounts: Effect.Effect<ReadonlyArray<OrchestrationV2EmailAccount>>;
     readonly send: (
+      sender: OrchestrationV2EmailAccount,
       draft: OrchestrationV2EmailDraft,
       attachments?: ReadonlyArray<ResolvedEmailAttachment>,
     ) => Effect.Effect<{ readonly rejectedRecipients: readonly string[] }, EmailRequestError>;
@@ -259,10 +260,11 @@ const make = Effect.gen(function* () {
   });
 
   const send: Mailer["Service"]["send"] = Effect.fn("Mailer.send")(function* (
+    sender,
     draft,
     attachments = [],
   ) {
-    const account = findAercAccount(yield* loadAccounts, draft.account);
+    const account = findAercAccount(yield* loadAccounts, sender);
     if (account === undefined) return yield* new EmailRequestError({ reason: "unknown_account" });
     const transport = yield* transportFor(account);
     // A disconnect after DATA can hide an acceptance. Only explicit rejection or pre-DATA failure is retryable.

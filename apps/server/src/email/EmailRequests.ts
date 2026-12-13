@@ -1561,7 +1561,8 @@ const make = Effect.gen(function* () {
     if (incoming.to.length + incoming.cc.length + incoming.bcc.length === 0) {
       return yield* new EmailRequestError({ reason: "no_recipients" });
     }
-    if (findAercAccount(item.accounts, incoming.account) === undefined) {
+    const sender = findAercAccount(item.accounts, incoming.account);
+    if (sender === undefined) {
       return yield* new EmailRequestError({ reason: "unknown_account" });
     }
     if (!Mailer.hasValidRecipients(incoming)) {
@@ -1605,7 +1606,7 @@ const make = Effect.gen(function* () {
       .resolveAttachmentsForSend(input.threadId, deliveredAttachments)
       .pipe(Effect.tapError(() => attachmentOps.cleanupStagedFiles(claimedPaths)));
     const deliveryAttemptId = yield* random.uuidV4();
-    const from = findAercAccount(item.accounts, sent.account)?.from ?? sent.account;
+    const { from } = sender;
     const edited = diffDraftFields(baseline, sent);
     const changed = !draftsEqual(item.draft, editable);
     const nextRev = changed ? currentRev + 1 : currentRev;
@@ -1647,7 +1648,7 @@ const make = Effect.gen(function* () {
     }).pipe(
       Effect.mapError((cause) => new EmailRequestError({ reason: "draft_save_failed", cause })),
     );
-    const { rejectedRecipients } = yield* mailer.send(sent, resolvedAttachments).pipe(
+    const { rejectedRecipients } = yield* mailer.send(sender, sent, resolvedAttachments).pipe(
       Effect.tapError((error) =>
         error.reason === "delivery_unknown"
           ? Effect.void

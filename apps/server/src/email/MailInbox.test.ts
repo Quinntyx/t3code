@@ -11,11 +11,11 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ServerSettings from "../serverSettings.ts";
 import * as MailInbox from "./MailInbox.ts";
 import {
-  detectRasterImageMime,
   extractHtmlImageUrls,
   isPublicUnicastIp,
   RemoteEmailImageFetcher,
 } from "./remoteEmailImages.ts";
+import { detectRasterImageMime } from "./emailVision.ts";
 
 const VALID_PNG = new Uint8Array(
   Buffer.from(

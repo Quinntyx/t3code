@@ -39,7 +39,7 @@ import {
   visionImageMime,
   MAX_MCP_EMAIL_IMAGE_BYTES,
   type SupportedMcpImageMimeType,
-} from "./remoteEmailImages.ts";
+} from "./emailVision.ts";
 
 /** Generates a deterministic, collision-free, ASCII-safe Content-ID for an inline attachment ID. */
 function formatInlineCid(id: string): string {
@@ -224,7 +224,7 @@ async function readRegularFileRange(
         const full = new Uint8Array(head.byteLength + rest.byteLength);
         full.set(head, 0);
         full.set(rest, head.byteLength);
-        if (visionImageMime(full) !== null)
+        if ((await visionImageMime(full)) !== null)
           return { contentVersion, totalBytes, slice: full, fullImageMime: detected };
       }
     }
