@@ -1787,7 +1787,7 @@ it.effect("keeps the queue held when a steer fails after Stop and provider compl
             },
           ],
         });
-      });
+      }).pipe(Effect.orDie);
       yield* orchestrator.dispatch({
         type: "message.dispatch",
         commandId: CommandId.make("steer"),
