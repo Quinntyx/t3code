@@ -1724,6 +1724,92 @@ it.effect.each(declinedSteerTimings)(
     }),
 );
 
+it.effect("keeps the queue held when a steer fails after Stop and provider completion", () =>
+  Effect.gen(function* () {
+    let beforeFailure: Effect.Effect<void> = Effect.void;
+    const { started, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+      "steer-fails-after-stop-and-completion",
+      false,
+      true,
+      Effect.void,
+      true,
+      undefined,
+      (turn) =>
+        Effect.suspend(() => beforeFailure).pipe(
+          Effect.andThen(
+            Effect.fail(
+              new ProviderAdapter.ProviderAdapterSteerRunError({
+                driver,
+                providerThreadId: turn.providerThread.id,
+                providerTurnId: turn.providerTurnId,
+                cause: "turn already completed",
+              }),
+            ),
+          ),
+        ),
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const threadId = yield* startFirstTurn;
+      const first = started[0]!;
+      const queuedMessageId = MessageId.make("message:queued-later");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("queue-later"),
+        threadId,
+        messageId: queuedMessageId,
+        text: "later",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* worker.drain();
+      const turn = (yield* orchestrator.getThreadProjection(threadId)).providerTurns[0]!;
+      beforeFailure = Effect.gen(function* () {
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("stop"),
+          threadId,
+          runId: first.runId,
+          holdQueue: true,
+        });
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("event:turn-completed-before-steer-failure"),
+              type: "provider-turn.updated",
+              threadId,
+              occurredAt: yield* DateTime.now,
+              payload: { ...turn, status: "completed", completedAt: yield* DateTime.now },
+            },
+          ],
+        });
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("steer"),
+        threadId,
+        messageId: MessageId.make("message:redirect"),
+        text: "redirect",
+        attachments: [],
+        dispatchMode: { type: "steer_active", targetRunId: first.runId },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* worker.drain();
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      assert.lengthOf(started, 1);
+      const queued = projection.runs.find((run) => run.userMessageId === queuedMessageId);
+      assert.equal(queued?.status, "queued");
+      assert.isTrue(queued?.queueHeld);
+      assert.equal(projection.runs.filter((run) => run.status === "running").length, 0);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
 // regression: #41509 a declined steer of a delegated completion wake must still queue the wake
 it.effect("queues a delegated completion wake whose steer the provider declined", () =>
   Effect.gen(function* () {
