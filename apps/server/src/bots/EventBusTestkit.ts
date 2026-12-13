@@ -97,6 +97,7 @@ export const makeEventBusTestLayer = (options?: {
 }) => {
   const awaitedByThread = options?.awaitedByThread ?? new Map<string, Set<string>>();
   const mockThreadManagement = Layer.mock(ThreadManagementService)({
+    getThreadShell: () => Effect.succeed(null),
     getThreadRecords: Effect.fn("EventBusTestkit.getThreadRecords")(function* (threadId: string) {
       if (options?.onGetThreadRecords) {
         yield* options.onGetThreadRecords(threadId);

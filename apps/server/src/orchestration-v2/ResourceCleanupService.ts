@@ -123,10 +123,13 @@ export const retirePullRequestWatchBinding = Effect.fn(
     .pipe(Effect.ignore);
 });
 
-/**
- * Single authoritative Event Bus binding helper for thread-attached PR watches.
- * Canonicalizes `checksPending !== false` and preserves user-adjusted listener knobs across re-syncs.
- */
+export function pullRequestAwaitMode(watch: {
+  readonly until?: PullRequestWatchUntil | undefined;
+  readonly checksPending?: boolean | undefined;
+}) {
+  return watch.until === "merged" || watch.checksPending !== false ? "working" : "none";
+}
+
 export const syncPullRequestWatchBinding = Effect.fn(
   "ResourceCleanupService.syncPullRequestWatchBinding",
 )(function* (
@@ -147,7 +150,6 @@ export const syncPullRequestWatchBinding = Effect.fn(
   },
 ) {
   const until = input.until ?? "checks";
-  const awaitMode = until === "merged" || input.checksPending !== false ? "working" : "none";
   yield* eventBus.syncSystemSource({
     id: input.sourceId,
     name: `PR #${input.number} (${input.repository})`,
@@ -182,7 +184,7 @@ export const syncPullRequestWatchBinding = Effect.fn(
       name: `PR #${input.number}`,
       enabled: existingListener?.enabled ?? true,
       once: false,
-      awaitMode,
+      awaitMode: pullRequestAwaitMode(input),
       blocking: existingListener?.blocking ?? false,
       ...(existingListener?.pauseBehavior !== undefined
         ? { pauseBehavior: existingListener.pauseBehavior }
@@ -378,15 +380,15 @@ export const layer = Layer.effect(
           ? storedStateOpt.value.watchStartedAt
           : null;
 
+        // Fence delayed starts and retirements against a newer registration.
+        if (
+          input.watchStartedAt !== undefined &&
+          storedWatchStartedAt !== null &&
+          storedWatchStartedAt > input.watchStartedAt
+        ) {
+          return;
+        }
         if (!input.watching) {
-          // Fence delayed unwatch/settle effects against a newer watch registration.
-          if (
-            input.watchStartedAt !== undefined &&
-            storedWatchStartedAt !== null &&
-            storedWatchStartedAt > input.watchStartedAt
-          ) {
-            return;
-          }
           yield* retirePullRequestWatchBinding(eventBus, {
             threadId,
             sourceId,
@@ -399,14 +401,6 @@ export const layer = Layer.effect(
           return;
         }
 
-        // Ignore stale watch-start outbox replays if a newer registration already owns this PR.
-        if (
-          input.watchStartedAt !== undefined &&
-          storedWatchStartedAt !== null &&
-          storedWatchStartedAt > input.watchStartedAt
-        ) {
-          return;
-        }
         yield* syncPullRequestWatchBinding(eventBus, {
           threadId,
           sourceId,

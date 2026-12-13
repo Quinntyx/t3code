@@ -6174,35 +6174,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
         ]);
       }
-    } else if (command.type === "thread.pull-request.unlink" && updatedThread !== thread) {
-      const prKey = normalizeThreadPullRequestKey(command);
-      const removedLink = threadPullRequestsOf(thread).find((candidate) =>
-        threadPullRequestKeysEqual(candidate, prKey),
-      );
-      if (removedLink?.watch !== undefined) {
-        yield* Ref.update(effects, (existing) => [
-          ...existing,
-          {
-            id: `effect:${command.commandId}:pr-watch.event-bus.sync`,
-            commandId: command.commandId,
-            threadId: command.threadId,
-            request: {
-              type: "pr-watch.event-bus.sync" as const,
-              host: removedLink.host,
-              repository: removedLink.repository,
-              number: removedLink.number,
-              url: removedLink.url,
-              watching: false,
-              ...(removedLink.watch?.startedAt !== undefined
-                ? { watchStartedAt: removedLink.watch.startedAt }
-                : {}),
-            },
-          },
-        ]);
-      }
-    } else if (command.type === "thread.settle") {
+    } else if (updatedThread.pullRequests !== thread.pullRequests) {
+      const remaining = threadPullRequestsOf(updatedThread);
       const endedPrWatches = threadPullRequestsOf(thread).filter(
-        (link) => link.watch !== undefined,
+        (link) =>
+          link.watch !== undefined &&
+          !remaining.some(
+            (next) => next.watch !== undefined && threadPullRequestKeysEqual(next, link),
+          ),
       );
       if (endedPrWatches.length > 0) {
         yield* Ref.update(effects, (existing) => [

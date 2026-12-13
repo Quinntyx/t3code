@@ -1067,6 +1067,8 @@ export function makeEventBusSources(
               SELECT owner_kind, owner_id, listener_id FROM event_listeners
               WHERE enabled = 1
                 AND quarantined = 0
+                -- Worker deadlines keep running while archived, just like their expiry events.
+                AND listener_id NOT LIKE ${LIFETIME_LISTENER_PREFIX + "%"}
                 AND (
                   (owner_kind = 'thread' AND owner_id = ${threadId})
                   OR (scope_kind = 'thread' AND scope_id = ${threadId} AND source_environment_id IS NULL)
@@ -1086,16 +1088,16 @@ export function makeEventBusSources(
                       AND enabled = 1
                       AND quarantined = 0
                   `;
-                  yield* sql`
-                    UPDATE event_listeners
-                    SET enabled = 0, paused_by_archive = 1, revision = revision + 1, updated_at = ${now}
-                    WHERE enabled = 1
-                      AND quarantined = 0
-                      AND (
-                        (owner_kind = 'thread' AND owner_id = ${threadId})
-                        OR (scope_kind = 'thread' AND scope_id = ${threadId} AND source_environment_id IS NULL)
-                      )
-                  `;
+                  if (activeListeners.length > 0) {
+                    yield* sql`
+                      UPDATE event_listeners
+                      SET enabled = 0, paused_by_archive = 1, revision = revision + 1, updated_at = ${now}
+                      WHERE ${sql.in(
+                        "listener_id",
+                        activeListeners.map((row) => row.listener_id),
+                      )}
+                    `;
+                  }
                   yield* sql`
                     UPDATE event_stream
                     SET status = 'paused', paused_by_archive = 1, next_retry_at = NULL

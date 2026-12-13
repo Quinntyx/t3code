@@ -3345,7 +3345,7 @@ it.effect(
 );
 
 it.effect(
-  "time-snooze timer expiry survives secondary snoozed listener updates and PR unlink enqueues watch teardown",
+  "time-snooze timer expiry survives secondary snoozed listener updates and unlink and archive retire PR watches",
   () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -3423,46 +3423,40 @@ it.effect(
       );
       assert.isNotNull(afterMatching.thread.lastSnoozeWakeAt);
 
-      // Watching a PR with checksPending undefined preserves undefined (does not coerce to false),
-      // and unlinking the watched PR enqueues pr-watch.event-bus.sync with watching: false.
-      yield* orchestrator.dispatch({
-        type: "thread.pull-request.link",
-        commandId: CommandId.make("cmd:pr-link"),
-        threadId,
-        host: "github.com",
-        repository: "org/repo",
-        number: 77,
-        url: "https://github.com/org/repo/pull/77",
-        source: "manual",
-      });
-      yield* orchestrator.dispatch({
-        type: "thread.pull-request.watch",
-        commandId: CommandId.make("cmd:pr-watch"),
-        threadId,
-        host: "github.com",
-        repository: "org/repo",
-        number: 77,
-        watching: true,
-      });
-      yield* orchestrator.dispatch({
-        type: "thread.pull-request.unlink",
-        commandId: CommandId.make("cmd:pr-unlink"),
-        threadId,
-        host: "github.com",
-        repository: "org/repo",
-        number: 77,
-      });
-      const watchEffects = yield* outbox.listByCommandId(CommandId.make("cmd:pr-watch"));
-      const watchSync = watchEffects.find((e) => e.request.type === "pr-watch.event-bus.sync");
-      assert.isDefined(watchSync);
-      if (watchSync && watchSync.request.type === "pr-watch.event-bus.sync") {
-        assert.isUndefined(watchSync.request.checksPending);
-      }
-      const unlinkEffects = yield* outbox.listByCommandId(CommandId.make("cmd:pr-unlink"));
-      const unlinkSync = unlinkEffects.find((e) => e.request.type === "pr-watch.event-bus.sync");
-      assert.isDefined(unlinkSync);
-      if (unlinkSync && unlinkSync.request.type === "pr-watch.event-bus.sync") {
-        assert.equal(unlinkSync.request.watching, false);
+      const pr = { threadId, host: "github.com", repository: "org/repo", number: 77 };
+      for (const end of [
+        { type: "thread.pull-request.unlink", ...pr },
+        { type: "thread.archive", threadId },
+      ] as const) {
+        const watchId = CommandId.make(`cmd:watch-before:${end.type}`);
+        yield* orchestrator.dispatch({
+          ...pr,
+          type: "thread.pull-request.watch",
+          commandId: watchId,
+          watching: true,
+          link: { url: "https://github.com/org/repo/pull/77", source: "manual" },
+        });
+        const started = yield* outbox.listByCommandId(watchId);
+        assert.isTrue(
+          started.some(
+            ({ request }) =>
+              request.type === "pr-watch.event-bus.sync" &&
+              request.watching &&
+              request.checksPending === undefined,
+          ),
+        );
+        const commandId = CommandId.make(`cmd:${end.type}`);
+        yield* orchestrator.dispatch({ ...end, commandId });
+        const ended = yield* outbox.listByCommandId(commandId);
+        assert.isTrue(
+          ended.some(
+            ({ request }) =>
+              request.type === "pr-watch.event-bus.sync" &&
+              request.number === pr.number &&
+              !request.watching,
+          ),
+          end.type,
+        );
       }
     }).pipe(Effect.provide(layerTest)),
 );

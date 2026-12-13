@@ -662,9 +662,10 @@ it.effect(
       const listAfterSpoof = yield* bots.list();
       expect(listAfterSpoof.threadLifetimes[ownedThread]?.expiredAt).toBeNull();
 
-      // When the real 45m deadline arrives, the real once-listener STILL fires and marks expiredAt!
+      yield* bus.onThreadLifecycle(ownedThread, "archived");
       yield* TestClock.adjust(Duration.minutes(46));
       yield* bus.runDueWork();
+      yield* bus.onThreadLifecycle(ownedThread, "unarchived");
       const listAfterRealExpiry = yield* bots.list();
       expect(listAfterRealExpiry.threadLifetimes[ownedThread]?.expiredAt).not.toBeNull();
 

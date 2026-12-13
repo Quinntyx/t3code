@@ -543,10 +543,26 @@ describe("EventBus ANDed blocking gates, unsnooze, and lifecycle preservation", 
           sourceEnvironmentId: peerEnv,
           blocking: true,
         })).listener;
+        const remoteWatch = (yield* bus.listenForWake(
+          threadId,
+          "Remote run",
+          "thread.*",
+          {
+            scope: { kind: "thread", threadId: ThreadId.make("thread:remote") },
+            sourceEnvironmentId: peerEnv,
+            once: true,
+            awaitMode: "working",
+          },
+          { ...SYSTEM_AUTH, systemKind: "thread_watch" },
+        )).listener;
         yield* bus.pausePeerSubscriptions(peerEnv);
         expect((yield* bus.getListener(peerGate.id))?.enabled).toBe(false);
         expect((yield* bus.getListener(peerGate.id))?.blocking).toBe(true);
         yield* bus.resumePeerSubscriptions(peerEnv);
+        expect(yield* bus.getListener(remoteWatch.id)).toMatchObject({
+          enabled: false,
+          managedInactive: true,
+        });
         expect((yield* bus.getListener(peerGate.id))?.enabled).toBe(true);
         expect((yield* bus.getListener(peerGate.id))?.blocking).toBe(true);
       }).pipe(Effect.provide(makeEventBusTestLayer())),

@@ -489,31 +489,42 @@ export function makeEventBusPeer(
     const paused = yield* listenerMutationPermit.withPermits(1)(
       Effect.gen(function* () {
         const now = yield* nowIso;
-        const rows = yield* sql<{
-          readonly listener_id: string;
-          readonly owner_kind: string;
-          readonly owner_id: string;
-          readonly blocking: number;
-          readonly action_kind: string;
-          readonly action_thread_id: string | null;
-        }>`
-          SELECT listener_id, owner_kind, owner_id, blocking, action_kind,
-                 json_extract(action_config_json, '$.threadId') AS action_thread_id
-          FROM event_listeners
-          WHERE source_environment_id = ${environmentId}
-            AND enabled = 1
-            AND quarantined = 0
-        `.pipe(mapEventError("Could not load peer subscriptions."));
-        if (rows.length === 0) return [] as ReadonlyArray<(typeof rows)[number]>;
-        const ids = rows.map((row) => EventListenerId.make(row.listener_id));
-        // Pause via paused_by_unlink = 1 (preserving user_paused, await_mode, and user-created
-        // blocking gates so re-pairing cleanly restores the subscription without one-way loss).
-        yield* sql`
-          UPDATE event_listeners
-          SET enabled = 0, paused_by_unlink = 1, revision = revision + 1, updated_at = ${now}
-          WHERE ${sql.in("listener_id", ids)}
-        `.pipe(mapEventError("Could not pause peer subscriptions."));
-        yield* notifyChanged;
+        // Thread pull grants die with this session. Only a fresh authorized wait can rearm a watch.
+        const rows = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const paused = yield* sql<{
+                readonly listener_id: string;
+                readonly system_kind: string | null;
+                readonly owner_kind: string;
+                readonly owner_id: string;
+                readonly blocking: number;
+                readonly action_kind: string;
+                readonly action_thread_id: string | null;
+              }>`
+                UPDATE event_listeners
+                SET enabled = 0, revision = revision + 1, updated_at = ${now},
+                    paused_by_unlink = CASE WHEN system_kind = 'thread_watch' THEN 0 ELSE 1 END,
+                    await_mode = CASE WHEN system_kind = 'thread_watch' THEN 'none' ELSE await_mode END,
+                    paused_by_archive = 0, user_paused = 0
+                WHERE source_environment_id = ${environmentId}
+                  AND (enabled = 1 OR (system_kind = 'thread_watch' AND
+                       (paused_by_archive = 1 OR user_paused = 1 OR paused_by_unlink = 1)))
+                  AND quarantined = 0
+                RETURNING listener_id, system_kind, owner_kind, owner_id, blocking, action_kind,
+                          json_extract(action_config_json, '$.threadId') AS action_thread_id
+              `;
+              const retired = paused
+                .filter((row) => row.system_kind === "thread_watch")
+                .map((row) => row.listener_id);
+              if (retired.length > 0) {
+                yield* sql`DELETE FROM event_remote_buffered_deliveries WHERE ${sql.in("listener_id", retired)}`;
+              }
+              return paused;
+            }),
+          )
+          .pipe(mapEventError("Could not pause peer subscriptions."));
+        if (rows.length > 0) yield* notifyChanged;
         return rows;
       }),
     );

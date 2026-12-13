@@ -54,6 +54,7 @@ import { forkParked } from "../serverActivation.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import {
+  pullRequestAwaitMode,
   retirePullRequestWatchBinding,
   syncPullRequestWatchBinding,
 } from "./ResourceCleanupService.ts";
@@ -386,13 +387,11 @@ export const make = Effect.gen(function* () {
         });
         return;
       }
-      const until = next.until ?? "checks";
-      const awaitMode = until === "merged" || next.checksPending !== false ? "working" : "none";
       yield* eventBus
         .awaitListeners({
           threadId: target.thread.id,
           listenerIds: [listenerId],
-          awaitMode,
+          awaitMode: pullRequestAwaitMode(next),
         })
         .pipe(Effect.ignore);
     },
