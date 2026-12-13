@@ -6,6 +6,7 @@ import * as Ref from "effect/Ref";
 
 import {
   type BufferedThreadWakeEntry,
+  type RemoteBufferRow,
   type EventBusDeliveryState,
   buildEventGroup,
 } from "./EventBusDeliveryState.ts";
@@ -15,10 +16,7 @@ import {
   type EventListenerRow,
   MAX_EVENT_DELIVERY_ATTEMPTS,
   type StreamEventRow,
-  decodeEventGroupGapOption,
   decodeRawWebhookRequestOption,
-  decodeStreamEventOption,
-  eventMatchesListener,
 } from "./EventBusModel.ts";
 import type { DeliveryTrigger } from "./EventBusPolicies.ts";
 
@@ -47,10 +45,14 @@ export function makeEventBusFlush(
     deliveryClaim,
     consolidateWakes,
     decideForRow,
+    admitsEntry,
+    gapCarrier,
+    decodeRemoteEntries,
+    pinBufferedBatch,
     disarmEarlierBlocker,
     loadLocalBufferOverflowGap,
     clearLocalBufferOverflowGaps,
-    buildBufferedDeliveryKey,
+    bufferedAction,
     loadValidatedBufferedThreadWakeEntries,
     finalizeDeliveredListeners,
   } = state;
@@ -96,35 +98,87 @@ export function makeEventBusFlush(
                 : reason === "resumed"
                   ? "flush_resumed"
                   : "flush_retry";
+            const matchReasons =
+              reason === "debounce" ? (["debounce"] as const) : (["paused", "debounce"] as const);
+
+            const localBufferedRows = yield* sql<
+              StreamEventRow & { readonly retry_key: string | null }
+            >`
+              SELECT s.*, d.retry_key FROM event_deliveries d
+              JOIN event_stream s ON s.event_id = d.event_id
+              WHERE d.listener_id = ${listenerId} AND d.status = 'buffered'
+                AND (${sql.in("d.buffer_reason", matchReasons)} OR d.buffer_reason IS NULL)
+              ORDER BY s.created_at ASC, s.seq ASC
+            `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<never>));
+            const remoteBufferedRows = yield* sql<RemoteBufferRow>`
+              SELECT delivery_id, listener_id, remote_log_id, event_json, gap_json, retry_key
+              FROM event_remote_buffered_deliveries
+              WHERE listener_id = ${listenerId} AND ${sql.in("buffer_reason", matchReasons)}
+              ORDER BY buffered_at ASC, rowid ASC
+            `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<never>));
+            const rawEntries: Array<BufferedThreadWakeEntry> = localBufferedRows.map((row) => ({
+              event: decodeEventRow(row),
+              listenerId,
+              rawWebhookRequestJson: row.raw_webhook_request_json ?? null,
+              retryKey: row.retry_key,
+            }));
+            rawEntries.push(...decodeRemoteEntries(remoteBufferedRows));
+            const entries: BufferedThreadWakeEntry[] = [];
+            const mismatchedEntries: BufferedThreadWakeEntry[] = [];
+            const retryKey = rawEntries.find((entry) => entry.retryKey)?.retryKey;
+            for (const entry of rawEntries) {
+              if (retryKey && entry.retryKey !== retryKey) continue;
+              if (admitsEntry(liveListener, entry)) entries.push(entry);
+              else mismatchedEntries.push(entry);
+            }
+            if (mismatchedEntries.length)
+              yield* settleBufferedEntries(mismatchedEntries, "dropped", "ignored", now);
+
+            if (entries.length === 0) {
+              if (reason === "debounce") {
+                yield* sql`
+                  UPDATE event_listeners
+                  SET debounce_started_at = NULL, debounce_flush_at = NULL
+                  WHERE listener_id = ${listenerId}
+                    AND (debounce_flush_at IS NULL OR debounce_flush_at = ${liveRow.debounce_flush_at})
+                `.pipe(Effect.ignore);
+              }
+              if (reason === "retry") {
+                yield* sql`
+                  UPDATE event_listeners
+                  SET flush_retry_at = NULL, flush_attempts = 0
+                  WHERE listener_id = ${listenerId}
+                `.pipe(Effect.ignore);
+              }
+              return null;
+            }
             const preDecision = decideForRow({
               liveRow,
               liveListener,
               trigger: flushTrigger,
               otherBlockersActive,
-              hasMatchedEvents: true,
-              hasGap: false,
+              hasMatchedEvents: entries.some((entry) => !gapCarrier(entry)),
+              hasGap: entries.some((entry) => entry.gap !== undefined),
               nowMs: DateTime.toEpochMillis(nowDt),
               nowIso: now,
             });
             if (preDecision.kind === "drop") return null;
-            const matchReasons =
-              reason === "debounce" ? (["debounce"] as const) : (["paused", "debounce"] as const);
             // If another blocker is active on the target thread (whether flushing from pause OR
             // an expired debounce window), transition pending rows to buffer_reason='blocked',
             // clear debounce/retry timers so runDueWork never hot-loops, and disarm THIS gate.
             if (preDecision.kind === "buffer_blocked") {
               let reconcileThreadId: ThreadId | null = null;
               const local = yield* sql`
- UPDATE event_deliveries SET buffer_reason = 'blocked'
- WHERE listener_id = ${listenerId} AND status = 'buffered'
- AND (${sql.in("buffer_reason", matchReasons)} OR buffer_reason IS NULL)
- RETURNING event_id
-`.pipe(Effect.orElseSucceed(() => []));
+                UPDATE event_deliveries SET buffer_reason = 'blocked'
+                WHERE listener_id = ${listenerId} AND status = 'buffered'
+                  AND (${sql.in("buffer_reason", matchReasons)} OR buffer_reason IS NULL)
+                RETURNING event_id
+              `.pipe(Effect.orElseSucceed(() => []));
               const remote = yield* sql`
- UPDATE event_remote_buffered_deliveries SET buffer_reason = 'blocked'
- WHERE listener_id = ${listenerId} AND ${sql.in("buffer_reason", matchReasons)}
- RETURNING delivery_id
-`.pipe(Effect.orElseSucceed(() => []));
+                UPDATE event_remote_buffered_deliveries SET buffer_reason = 'blocked'
+                WHERE listener_id = ${listenerId} AND ${sql.in("buffer_reason", matchReasons)}
+                RETURNING delivery_id
+              `.pipe(Effect.orElseSucceed(() => []));
               if ((local.length || remote.length) && preDecision.disarmSelf) {
                 const disarmed = yield* disarmEarlierBlocker(
                   liveListener,
@@ -153,79 +207,6 @@ export function makeEventBusFlush(
               `.pipe(Effect.ignore);
               return { kind: "deferred_blocked" as const, reconcileThreadId };
             }
-
-            const localBufferedRows = yield* sql<StreamEventRow>`
- SELECT s.*
- FROM event_deliveries d JOIN event_stream s ON s.event_id = d.event_id
- WHERE d.listener_id = ${listenerId} AND d.status = 'buffered'
- AND (${sql.in("d.buffer_reason", matchReasons)} OR d.buffer_reason IS NULL)
- ORDER BY s.created_at ASC, s.seq ASC
-`.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<StreamEventRow>));
-            const remoteBufferedRows = yield* sql<{
-              readonly delivery_id: string;
-              readonly event_json: string;
-              readonly gap_json: string | null;
-            }>`
- SELECT delivery_id, event_json, gap_json FROM event_remote_buffered_deliveries
- WHERE listener_id = ${listenerId} AND ${sql.in("buffer_reason", matchReasons)}
- ORDER BY buffered_at ASC
-`.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<never>));
-            const rawEntries: Array<BufferedThreadWakeEntry> = localBufferedRows.map((row) => ({
-              event: decodeEventRow(row),
-              listenerId,
-              rawWebhookRequestJson: row.raw_webhook_request_json ?? null,
-            }));
-            for (const row of remoteBufferedRows) {
-              const decodedEvent = decodeStreamEventOption(row.event_json);
-              if (decodedEvent._tag !== "Some") continue;
-              const decodedGap =
-                typeof row.gap_json === "string" && row.gap_json.length > 0
-                  ? decodeEventGroupGapOption(row.gap_json)
-                  : { _tag: "None" as const };
-              rawEntries.push({
-                event: decodedEvent.value,
-                listenerId,
-                rawWebhookRequestJson: null,
-                remoteDeliveryId: row.delivery_id,
-                ...(decodedGap._tag === "Some" ? { gap: decodedGap.value } : {}),
-              });
-            }
-
-            // Re-validate buffered entries against the live listener binding so edits while paused
-            // or debouncing can never deliver stale-binding events under the new binding.
-            const entries: Array<BufferedThreadWakeEntry> = [];
-            const mismatchedEntries: Array<BufferedThreadWakeEntry> = [];
-            for (const entry of rawEntries) {
-              const isSyntheticGapCarrier =
-                entry.gap !== undefined && entry.event.id.startsWith("evt:gap:");
-              if (isSyntheticGapCarrier || eventMatchesListener(liveListener, entry.event)) {
-                entries.push(entry);
-              } else {
-                mismatchedEntries.push(entry);
-              }
-            }
-            if (mismatchedEntries.length)
-              yield* settleBufferedEntries(mismatchedEntries, "dropped", "ignored", now);
-
-            if (entries.length === 0) {
-              if (reason === "debounce") {
-                yield* sql`
-                  UPDATE event_listeners
-                  SET debounce_started_at = NULL, debounce_flush_at = NULL
-                  WHERE listener_id = ${listenerId}
-                    AND (debounce_flush_at IS NULL OR debounce_flush_at = ${liveRow.debounce_flush_at})
-                `.pipe(Effect.ignore);
-              }
-              if (reason === "retry") {
-                yield* sql`
-                  UPDATE event_listeners
-                  SET flush_retry_at = NULL, flush_attempts = 0
-                  WHERE listener_id = ${listenerId}
-                `.pipe(Effect.ignore);
-              }
-              return null;
-            }
-
             const dispatchAllowed = yield* validateActiveListener(liveListener, "default").pipe(
               Effect.result,
             );
@@ -249,8 +230,9 @@ export function makeEventBusFlush(
               now,
               preDecision.kind === "execute" && preDecision.consolidateThreadBlocked,
             );
-            const lastRawJson =
-              localBufferedRows[localBufferedRows.length - 1]?.raw_webhook_request_json;
+            const lastRawJson = entries.findLast(
+              (e) => e.rawWebhookRequestJson !== null,
+            )?.rawWebhookRequestJson;
             const rawWebhookDecoded =
               typeof lastRawJson === "string"
                 ? decodeRawWebhookRequestOption(lastRawJson)
@@ -258,6 +240,7 @@ export function makeEventBusFlush(
             return {
               kind: "ready" as const,
               liveListener,
+              isGapOnly: preDecision.kind === "execute" && preDecision.isGapOnly,
               entries,
               ...wakes,
               gap: gap ?? wakes.overflowGap,
@@ -295,14 +278,11 @@ export function makeEventBusFlush(
           reason === "debounce" && !consolidatedBuffered.length ? "debounce" : "resumed",
           { gap, fallbackNow: now },
         );
-        const primaryEvent = group.events[0]!;
-        const flushDeliveryKey = buildBufferedDeliveryKey(flushEntries);
+        const action = bufferedAction(flushEntries, group);
         const outcome = yield* executor({
-          event: primaryEvent,
-          group,
+          ...action,
           listener: liveListener,
           ...(rawWebhookRequest !== undefined ? { rawWebhookRequest } : {}),
-          ...(flushDeliveryKey !== undefined ? { deliveryKey: flushDeliveryKey } : {}),
         });
         if (outcome === "retry") {
           const nextAttempts = priorFlushAttempts + 1;
@@ -319,7 +299,7 @@ export function makeEventBusFlush(
                   "failed",
                   now,
                 );
-                const disarmBlocked = liveListener.blocking === true;
+                const disarmBlocked = !prepared.isGapOnly && liveListener.blocking === true;
                 const disarmOnce = liveListener.once === true;
                 const shouldDisarmWait = disarmBlocked || disarmOnce;
                 const updatedRows = yield* sql<{ readonly revision: number }>`
@@ -374,6 +354,7 @@ export function makeEventBusFlush(
                   unblockedThreadIds: [...unblocked],
                 };
               }
+              yield* pinBufferedBatch(entries, action.deliveryKey ?? action.event.id);
               const backoffSeconds = 30 * 2 ** (nextAttempts - 1);
               const retryAt = DateTime.formatIso(
                 DateTime.addDuration(nowDt, Duration.seconds(backoffSeconds)),
@@ -411,6 +392,7 @@ export function makeEventBusFlush(
                 claimedDbRevision,
                 clearDebounceIfMatch: claimedDebounceFlushAt,
                 clearFlushRetry: true,
+                isGapOnly: prepared.isGapOnly,
               },
               deliveredEntries: allDeliveredEntries,
               consolidatedSnapshots,
@@ -419,17 +401,12 @@ export function makeEventBusFlush(
             });
           }),
         );
-        for (const tid of settled.affectedThreadIds) {
-          yield* reconcileThreadWaitProjection(tid).pipe(Effect.ignore);
-        }
-        yield* notifyChanged;
-        const threadsToFlush = new Set<ThreadId>(settled.unblockedThreadIds);
-        if (hasRemainingSiblingGroups && liveListener.action.kind === "thread_wake") {
-          threadsToFlush.add(liveListener.action.threadId);
-        }
-        for (const tid of threadsToFlush) {
-          yield* flushBufferedForThread(tid, "resumed").pipe(Effect.ignore);
-        }
+        yield* afterSettlement(settled, {
+          siblingThread:
+            hasRemainingSiblingGroups && liveListener.action.kind === "thread_wake"
+              ? liveListener.action.threadId
+              : undefined,
+        });
       }),
       claim.release,
     );
@@ -500,17 +477,12 @@ export function makeEventBusFlush(
             gap: prepared.gap,
             fallbackNow: now,
           });
-          const primaryEvent = group.events[0]!;
-          const threadFlushDeliveryKey = buildBufferedDeliveryKey(prepared.entries);
+          const action = bufferedAction(prepared.entries, group);
           const outcome = yield* executor({
-            event: primaryEvent,
-            group,
+            ...action,
             listener: prepared.carrierListener,
             ...(prepared.rawWebhookRequest !== undefined
               ? { rawWebhookRequest: prepared.rawWebhookRequest }
-              : {}),
-            ...(threadFlushDeliveryKey !== undefined
-              ? { deliveryKey: threadFlushDeliveryKey }
               : {}),
           });
           if (outcome === "retry") {
@@ -535,6 +507,7 @@ export function makeEventBusFlush(
                   return drainedSettlement;
                 }
                 const backoffSeconds = 30 * 2 ** (nextAttempts - 1);
+                yield* pinBufferedBatch(prepared.entries, action.deliveryKey ?? action.event.id);
                 const retryAt = DateTime.formatIso(
                   DateTime.addDuration(nowDt, Duration.seconds(backoffSeconds)),
                 );
@@ -578,15 +551,7 @@ export function makeEventBusFlush(
               });
             }),
           );
-          for (const tid of settled.affectedThreadIds) {
-            yield* reconcileThreadWaitProjection(tid).pipe(Effect.ignore);
-          }
-          yield* notifyChanged;
-          for (const tid of settled.unblockedThreadIds) {
-            if (tid !== threadId) {
-              yield* flushBufferedForThread(tid, "resumed").pipe(Effect.ignore);
-            }
-          }
+          yield* afterSettlement(settled);
           if (!prepared.hasRemainingSiblingGroups) {
             return;
           }
@@ -597,9 +562,19 @@ export function makeEventBusFlush(
       }),
     );
   });
-
-  return {
-    flushBufferedForListener,
-    flushBufferedForThread,
-  };
+  const afterSettlement = Effect.fn("EventBusService.afterSettlement")(function* (
+    settled: Effect.Success<ReturnType<typeof finalizeDeliveredListeners>>,
+    options: {
+      readonly siblingThread?: ThreadId | undefined;
+      readonly batchNotification?: boolean;
+    } = {},
+  ) {
+    for (const tid of settled.affectedThreadIds)
+      yield* reconcileThreadWaitProjection(tid).pipe(Effect.ignore);
+    if (!options.batchNotification) yield* notifyChanged;
+    const unblocked = new Set(settled.unblockedThreadIds);
+    if (options.siblingThread) unblocked.add(options.siblingThread);
+    for (const tid of unblocked) yield* flushBufferedForThread(tid).pipe(Effect.ignore);
+  });
+  return { afterSettlement, flushBufferedForListener, flushBufferedForThread };
 }

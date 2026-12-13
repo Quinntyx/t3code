@@ -420,7 +420,6 @@ function BotProfileEditor(
         input: {
           listenerId,
           enabled,
-          syncExclusiveBotTimerSource: true,
           ...(options?.discardBuffered === true ? { discardBuffered: true } : {}),
         },
       });
@@ -952,7 +951,7 @@ function BotProfileEditor(
                 void (async () => {
                   const result = await deleteListener({
                     environmentId,
-                    input: { listenerId, syncExclusiveBotTimerSource: true },
+                    input: { listenerId },
                   });
                   unwrapBotCommandResult(result, gt("Could not delete listener"), m);
                 })().finally(() => setBusy(false));

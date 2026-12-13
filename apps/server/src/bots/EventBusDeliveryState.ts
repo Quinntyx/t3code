@@ -34,6 +34,25 @@ import {
   decideListenerDelivery,
 } from "./EventBusPolicies.ts";
 
+export const remoteGapEvent = (
+  listener: EventListener,
+  gap: EventGroupGap | undefined,
+  now: string,
+): StreamEvent => ({
+  id: StreamEventId.make(`evt:gap:${listener.id}:${now}`),
+  sourceId: listener.sourceId,
+  eventType: gap?.kind === "log_reset" ? "peer.event_log_reset" : "peer.event_retention_gap",
+  scope: listener.scope,
+  urgency: 3,
+  createdByEnvironmentId: listener.sourceEnvironmentId ?? null,
+  title: gap?.kind === "log_reset" ? "Remote peer event log reset" : "Remote peer retention gap",
+  payload: gap ? { ...gap } : {},
+  deliverAt: now,
+  status: "delivered",
+  createdAt: now,
+  deliveredAt: now,
+});
+
 export function buildEventGroup(
   buffered: ReadonlyArray<BufferedThreadWakeEntry>,
   reason: EventGroupReason,
@@ -47,20 +66,15 @@ export function buildEventGroup(
   // Remote rows may share an event id across log resets.
   const events = new Map<string, StreamEvent>();
   let gap = options.gap;
-  for (const { event, remoteDeliveryId, gap: entryGap } of buffered) {
-    events.set(
-      remoteDeliveryId === undefined ? `local:${event.id}` : `remote:${remoteDeliveryId}`,
-      event,
-    );
+  const key = (event: StreamEvent, logId?: string) =>
+    logId === undefined
+      ? `local:${event.id}`
+      : `remote:${event.createdByEnvironmentId ?? ""}:${logId}:${event.seq || event.id}`;
+  for (const { event, remoteLogId, gap: entryGap } of buffered) {
+    events.set(key(event, remoteLogId), event);
     gap ??= entryGap;
   }
-  for (const event of options.live ?? []) {
-    const key =
-      options.remoteLogId === undefined
-        ? `local:${event.id}`
-        : `live:${options.remoteLogId}:${event.seq ?? 0}:${event.id}`;
-    events.set(key, event);
-  }
+  for (const event of options.live ?? []) events.set(key(event, options.remoteLogId), event);
   const ordered = [...events.values()].sort((a, b) => {
     // Within the same environment's sequenced log, order by seq so remote clock skew cannot reorder events.
     if (
@@ -92,8 +106,41 @@ export interface BufferedThreadWakeEntry {
   readonly listenerId: EventListenerId;
   readonly rawWebhookRequestJson: string | null;
   readonly remoteDeliveryId?: string;
+  readonly remoteLogId?: string;
+  readonly retryKey?: string | null;
   readonly gap?: EventGroupGap;
 }
+export interface RemoteBufferRow {
+  readonly delivery_id: string;
+  readonly listener_id: string;
+  readonly remote_log_id: string;
+  readonly event_json: string;
+  readonly gap_json: string | null;
+  readonly retry_key: string | null;
+}
+function decodeRemoteEntries(rows: readonly RemoteBufferRow[]): BufferedThreadWakeEntry[] {
+  const remoteEntries: BufferedThreadWakeEntry[] = [];
+  for (const row of rows) {
+    const decodedEvent = decodeStreamEventOption(row.event_json);
+    if (decodedEvent._tag !== "Some") continue;
+    const decodedGap =
+      typeof row.gap_json === "string" && row.gap_json.length > 0
+        ? decodeEventGroupGapOption(row.gap_json)
+        : { _tag: "None" as const };
+    remoteEntries.push({
+      event: decodedEvent.value,
+      listenerId: EventListenerId.make(row.listener_id),
+      rawWebhookRequestJson: null,
+      remoteDeliveryId: row.delivery_id,
+      remoteLogId: row.remote_log_id,
+      retryKey: row.retry_key,
+      ...(decodedGap._tag === "Some" ? { gap: decodedGap.value } : {}),
+    });
+  }
+  return remoteEntries;
+}
+const gapCarrier = (entry: BufferedThreadWakeEntry) =>
+  entry.gap !== undefined && entry.event.id.startsWith("evt:gap:");
 
 interface BufferedWakeGroup {
   readonly consolidatedBuffered: ReadonlyArray<BufferedThreadWakeEntry>;
@@ -119,7 +166,6 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
     decodeEventRow,
     decodeListenerRow,
     cleanupDrainedEvents,
-    hasBufferedDeliveriesForEvent,
     validateActiveListener,
   } = guards;
 
@@ -137,6 +183,7 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
       },
       release: Effect.sync(() => {
         for (const id of held) inFlight.delete(id);
+        held.clear();
       }),
     };
   };
@@ -144,38 +191,32 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
   const hasOtherActiveBlockersForThread = Effect.fn(
     "EventBusService.hasOtherActiveBlockersForThread",
   )(function* (threadId: ThreadId, excludeListenerId?: EventListenerId) {
-    const rows =
-      excludeListenerId === undefined
-        ? yield* sql<{ readonly listener_id: string }>`
-            SELECT l.listener_id FROM event_listeners l
-            WHERE l.enabled = 1
-              AND l.quarantined = 0
-              AND l.paused_by_archive = 0
-              AND l.blocking = 1
-              AND ${activeListenerSourceSql("l")}
-              AND (
-                (l.owner_kind = 'thread' AND l.owner_id = ${threadId})
-                OR (l.action_kind = 'thread_wake' AND json_extract(l.action_config_json, '$.threadId') = ${threadId})
-              )
-            LIMIT 1
-          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly listener_id: string }>))
-        : yield* sql<{ readonly listener_id: string }>`
-            SELECT l.listener_id FROM event_listeners l
-            WHERE l.enabled = 1
-              AND l.quarantined = 0
-              AND l.paused_by_archive = 0
-              AND l.blocking = 1
-              AND ${activeListenerSourceSql("l")}
-              AND (
-                (l.owner_kind = 'thread' AND l.owner_id = ${threadId})
-                OR (l.action_kind = 'thread_wake' AND json_extract(l.action_config_json, '$.threadId') = ${threadId})
-              )
-              AND l.listener_id <> ${excludeListenerId}
-            LIMIT 1
-          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly listener_id: string }>));
+    const rows = yield* sql`
+      SELECT 1 FROM event_listeners l
+      WHERE l.enabled = 1 AND l.quarantined = 0 AND l.paused_by_archive = 0 AND l.blocking = 1
+        AND ${activeListenerSourceSql("l")}
+        AND ((l.owner_kind = 'thread' AND l.owner_id = ${threadId})
+          OR (l.action_kind = 'thread_wake' AND json_extract(l.action_config_json, '$.threadId') = ${threadId}))
+        AND l.listener_id IS NOT ${excludeListenerId ?? null}
+      LIMIT 1
+    `.pipe(Effect.orElseSucceed(() => []));
     return rows.length > 0;
   });
-
+  const webhookDenied = () =>
+    managedPolicyOption._tag === "Some" &&
+    ManagedPolicy.deniedBy(managedPolicyOption.value, "webhookTasks") !== undefined;
+  const admitsEntry = (listener: EventListener, entry: BufferedThreadWakeEntry) => {
+    const { event } = entry;
+    if (
+      !entry.remoteDeliveryId &&
+      (event.isWebhook ||
+        event.eventType.startsWith("webhook.") ||
+        entry.rawWebhookRequestJson !== null) &&
+      webhookDenied()
+    )
+      return false;
+    return gapCarrier(entry) || eventMatchesListener(listener, event);
+  };
   const verifyEventSourceLive = Effect.fn("EventBusService.verifyEventSourceLive")(function* (
     row: {
       readonly event_id: string;
@@ -187,9 +228,7 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
     scopeCols: { readonly scopeKind: string; readonly scopeId: string | null },
     now: string,
   ) {
-    const webhookPolicyDenied =
-      managedPolicyOption._tag === "Some" &&
-      ManagedPolicy.deniedBy(managedPolicyOption.value, "webhookTasks") !== undefined;
+    const webhookPolicyDenied = webhookDenied();
     const isWebhookEvent = row.is_webhook === 1 || row.event_type.startsWith("webhook.");
     const finalizeSkippedSourceEvent = () =>
       (row.seq ?? 0) === 0
@@ -424,7 +463,7 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
       const overflowRows = yield* sql<{ readonly event_id: string }>`
         SELECT event_id FROM event_deliveries
         WHERE listener_id = ${listenerId} AND status = 'buffered'
-        ORDER BY buffered_at DESC, rowid DESC
+        ORDER BY (retry_key IS NOT NULL) DESC, buffered_at DESC, rowid DESC
         LIMIT -1 OFFSET ${MAX_BUFFERED_DELIVERIES_PER_LISTENER}
       `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly event_id: string }>));
       if (overflowRows.length > 0) {
@@ -491,6 +530,7 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
       ? `${listener.action.freshContext === true ? "fresh" : "reuse"}:${listener.action.promptTemplate ?? ""}`
       : listener.action.kind;
 
+  const liveRemotePrefix = "remote:";
   const buildRemoteDeliveryKey = (input: {
     readonly sourceEnvironmentId: EnvironmentId | null;
     readonly remoteLogId: string | null;
@@ -505,23 +545,44 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
       );
       const first = seqs[0]!;
       const last = seqs[seqs.length - 1]!;
-      return `remote:${envPart}:${logPart}:${first === last ? first : `${first}-${last}`}:${seqs.length}`;
+      return `${liveRemotePrefix}${envPart}:${logPart}:${first === last ? first : `${first}-${last}`}:${seqs.length}`;
     }
     return `remote-gap:${envPart}:${logPart}:${input.gap?.kind ?? "gap"}:${input.gap?.missedBeforeSeq ?? 0}`;
   };
 
-  const buildBufferedDeliveryKey = (
-    entries: ReadonlyArray<{ readonly remoteDeliveryId?: string }>,
-  ): string | undefined => {
-    // Key on the oldest pending buffered remote delivery so newly arriving events during
-    // retry backoff never drift the dedupe key and duplicate actions.
-    for (const entry of entries) {
-      if (entry.remoteDeliveryId !== undefined) {
-        return `remote-buf:${entry.remoteDeliveryId}`;
-      }
-    }
-    return undefined;
+  const bufferedAction = (entries: readonly BufferedThreadWakeEntry[], group: EventGroup) => {
+    const first = entries.find((entry) => entry.remoteDeliveryId !== undefined);
+    const deliveryKey =
+      first?.retryKey ?? (first ? `remote-buf:${first.remoteDeliveryId}` : undefined);
+    // Live peer pulls use the newest event; a retry must keep that trigger after moving to the buffer.
+    const event = deliveryKey?.startsWith(liveRemotePrefix)
+      ? group.events.at(-1)!
+      : group.events[0]!;
+    return { event, group, ...(deliveryKey ? { deliveryKey } : {}) };
   };
+  // An action may already have stored the payload under its idempotency key before asking for a retry.
+  const pinBufferedBatch = Effect.fn("EventBusService.pinBufferedBatch")(function* (
+    entries: readonly BufferedThreadWakeEntry[],
+    key: string,
+  ) {
+    const local = entries.filter((entry) => !entry.remoteDeliveryId);
+    for (const [listenerId, rows] of Map.groupBy(local, (entry) => entry.listenerId)) {
+      const eventIds = rows.map((row) => row.event.id);
+      yield* sql`
+        UPDATE event_deliveries SET retry_key = ${key}
+        WHERE listener_id = ${listenerId} AND status = 'buffered' AND ${sql.in("event_id", eventIds)}
+      `.pipe(mapEventError("Could not preserve retry batch."));
+    }
+    const ids = entries.flatMap((entry) =>
+      entry.remoteDeliveryId ? [entry.remoteDeliveryId] : [],
+    );
+    if (ids.length) {
+      yield* sql`
+        UPDATE event_remote_buffered_deliveries SET retry_key = ${key}
+        WHERE ${sql.in("delivery_id", ids)}
+      `.pipe(mapEventError("Could not preserve retry batch."));
+    }
+  });
 
   const recordRemoteReceipts = Effect.fn("EventBusService.recordRemoteReceipts")(function* (input: {
     readonly sourceEnvironmentId: EnvironmentId | null;
@@ -559,33 +620,12 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
     bufferReason: "paused" | "blocked" | "debounce",
     now: string,
     remoteOrigin?: {
+      readonly retryKey?: string;
       readonly sourceEnvironmentId: EnvironmentId | null;
       readonly remoteLogId: string | null;
     },
   ) {
-    const eventsToBuffer: ReadonlyArray<StreamEvent> =
-      events.length > 0
-        ? events
-        : [
-            {
-              id: StreamEventId.make(`evt:gap:${listener.id}:${now}`),
-              sourceId: listener.sourceId,
-              eventType:
-                gap?.kind === "log_reset" ? "peer.event_log_reset" : "peer.event_retention_gap",
-              scope: listener.scope,
-              urgency: 3,
-              createdByEnvironmentId: listener.sourceEnvironmentId ?? null,
-              title:
-                gap?.kind === "log_reset"
-                  ? "Remote peer event log reset"
-                  : "Remote peer retention gap",
-              payload: gap ? { ...gap } : {},
-              deliverAt: now,
-              status: "delivered",
-              createdAt: now,
-              deliveredAt: now,
-            },
-          ];
+    const eventsToBuffer = events.length ? events : [remoteGapEvent(listener, gap, now)];
     const encodedGapOpt =
       gap !== undefined ? encodeEventGroupGapOption(gap) : { _tag: "None" as const };
     const gapJson = encodedGapOpt._tag === "Some" ? encodedGapOpt.value : null;
@@ -606,11 +646,11 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
             yield* sql`
               INSERT OR IGNORE INTO event_remote_buffered_deliveries (
                 delivery_id, listener_id, thread_id, source_environment_id, remote_log_id,
-                remote_seq, event_id, event_json, gap_json, buffer_reason, buffered_at
+                remote_seq, event_id, event_json, gap_json, buffer_reason, buffered_at, retry_key
               ) VALUES (
                 ${deliveryId}, ${listener.id}, ${targetThreadId}, ${sourceEnvKey}, ${remoteLogKey},
                 ${evtSeq}, ${evt.id}, ${encodedEvtOpt.value}, ${i === 0 ? gapJson : null},
-                ${bufferReason}, ${now}
+                ${bufferReason}, ${now}, ${remoteOrigin?.retryKey ?? null}
               )
             `;
           }
@@ -630,7 +670,7 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
             SELECT delivery_id, remote_seq
             FROM event_remote_buffered_deliveries
             WHERE listener_id = ${listener.id}
-            ORDER BY buffered_at DESC, rowid DESC
+            ORDER BY (retry_key IS NOT NULL) DESC, buffered_at DESC, rowid DESC
             LIMIT -1 OFFSET ${MAX_BUFFERED_DELIVERIES_PER_LISTENER}
           `;
           if (overflowRows.length > 0) {
@@ -652,6 +692,7 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
               SELECT delivery_id, gap_json
               FROM event_remote_buffered_deliveries
               WHERE listener_id = ${listener.id}
+                AND retry_key IS NULL
               ORDER BY buffered_at ASC, rowid ASC
               LIMIT 1
             `;
@@ -684,9 +725,10 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
       const rows = yield* sql<
         StreamEventRow & {
           readonly delivery_listener_id: string;
+          readonly retry_key: string | null;
         }
       >`
-        SELECT s.*, d.listener_id AS delivery_listener_id
+        SELECT s.*, d.listener_id AS delivery_listener_id, d.retry_key
         FROM event_deliveries d
         INNER JOIN event_stream s ON s.event_id = d.event_id
         INNER JOIN event_listeners l ON l.listener_id = d.listener_id
@@ -707,15 +749,11 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
         event: decodeEventRow(row),
         listenerId: EventListenerId.make(row.delivery_listener_id),
         rawWebhookRequestJson: row.raw_webhook_request_json ?? null,
+        retryKey: row.retry_key,
       }));
 
-      const remoteRows = yield* sql<{
-        readonly delivery_id: string;
-        readonly listener_id: string;
-        readonly event_json: string;
-        readonly gap_json: string | null;
-      }>`
-        SELECT r.delivery_id, r.listener_id, r.event_json, r.gap_json
+      const remoteRows = yield* sql<RemoteBufferRow>`
+        SELECT r.delivery_id, r.listener_id, r.remote_log_id, r.event_json, r.gap_json, r.retry_key
         FROM event_remote_buffered_deliveries r
         INNER JOIN event_listeners l ON l.listener_id = r.listener_id
         WHERE r.thread_id = ${threadId}
@@ -726,22 +764,7 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
           AND l.paused_by_unlink = 0
         ORDER BY r.buffered_at ASC
       `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<never>));
-      const remoteEntries: Array<BufferedThreadWakeEntry> = [];
-      for (const row of remoteRows) {
-        const decodedEvent = decodeStreamEventOption(row.event_json);
-        if (decodedEvent._tag !== "Some") continue;
-        const decodedGap =
-          typeof row.gap_json === "string" && row.gap_json.length > 0
-            ? decodeEventGroupGapOption(row.gap_json)
-            : { _tag: "None" as const };
-        remoteEntries.push({
-          event: decodedEvent.value,
-          listenerId: EventListenerId.make(row.listener_id),
-          rawWebhookRequestJson: null,
-          remoteDeliveryId: row.delivery_id,
-          ...(decodedGap._tag === "Some" ? { gap: decodedGap.value } : {}),
-        });
-      }
+      const remoteEntries = decodeRemoteEntries(remoteRows);
 
       return [...localEntries, ...remoteEntries].toSorted((a, b) =>
         a.event.createdAt.localeCompare(b.event.createdAt),
@@ -788,13 +811,7 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
         continue;
       }
       const listener = validListeners.get(entry.listenerId)?.listener;
-      if (!listener) {
-        droppedEntries.push(entry);
-        continue;
-      }
-      const isSyntheticGapCarrier =
-        entry.gap !== undefined && entry.event.id.startsWith("evt:gap:");
-      if (isSyntheticGapCarrier || eventMatchesListener(listener, entry.event)) {
+      if (listener && admitsEntry(listener, entry)) {
         matchedValidEntries.push(entry);
       } else {
         droppedEntries.push(entry);
@@ -807,8 +824,15 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
     const consolidatedSnapshots = new Map<EventListenerId, ListenerSettlementSnapshot>();
     const selectedEntries: BufferedThreadWakeEntry[] = [];
     let targetKey = primaryListener && threadWakeContractKey(primaryListener);
+    const retryKey = primaryListener
+      ? undefined
+      : matchedValidEntries.find((entry) => entry.retryKey)?.retryKey;
     let hasRemainingSiblingGroups = false;
     for (const entry of matchedValidEntries) {
+      if ((entry.retryKey ?? undefined) !== retryKey) {
+        hasRemainingSiblingGroups = true;
+        continue;
+      }
       const { listenerId } = entry;
       if (!claim.available(listenerId)) continue;
       const snapshot = validListeners.get(listenerId)!;
@@ -850,15 +874,15 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
     for (const { event, listenerId, remoteDeliveryId } of entries) {
       if (remoteDeliveryId !== undefined) {
         yield* sql`
- DELETE FROM event_remote_buffered_deliveries WHERE delivery_id = ${remoteDeliveryId}
- `.pipe(Effect.ignore);
+          DELETE FROM event_remote_buffered_deliveries WHERE delivery_id = ${remoteDeliveryId}
+        `.pipe(Effect.ignore);
       } else {
         localEventIds.push(event.id);
         yield* sql`
- UPDATE event_deliveries
- SET status = ${status}, outcome = ${outcome}, delivered_at = ${now}
- WHERE event_id = ${event.id} AND listener_id = ${listenerId} AND status = 'buffered'
- `.pipe(Effect.ignore);
+          UPDATE event_deliveries
+          SET status = ${status}, outcome = ${outcome}, delivered_at = ${now}
+          WHERE event_id = ${event.id} AND listener_id = ${listenerId} AND status = 'buffered'
+        `.pipe(Effect.ignore);
       }
     }
     return yield* cleanupDrainedEvents(localEventIds);
@@ -987,12 +1011,11 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
         }
 
         if (opts?.clearDebounceIfMatch !== undefined) {
-          if (opts.clearDebounceIfMatch === null) {
-            yield* sql`
+          yield* sql`
                 UPDATE event_listeners
                 SET debounce_started_at = NULL, debounce_flush_at = NULL
                 WHERE listener_id = ${listener.id}
-                  AND debounce_flush_at IS NULL
+                  AND debounce_flush_at IS ${opts.clearDebounceIfMatch}
                   AND NOT EXISTS (
                     SELECT 1 FROM event_deliveries d
                     WHERE d.listener_id = ${listener.id}
@@ -1005,25 +1028,6 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
                       AND r.buffer_reason = 'debounce'
                   )
               `.pipe(Effect.ignore);
-          } else {
-            yield* sql`
-                UPDATE event_listeners
-                SET debounce_started_at = NULL, debounce_flush_at = NULL
-                WHERE listener_id = ${listener.id}
-                  AND debounce_flush_at = ${opts.clearDebounceIfMatch}
-                  AND NOT EXISTS (
-                    SELECT 1 FROM event_deliveries d
-                    WHERE d.listener_id = ${listener.id}
-                      AND d.status = 'buffered'
-                      AND (d.buffer_reason = 'debounce' OR d.buffer_reason IS NULL)
-                  )
-                  AND NOT EXISTS (
-                    SELECT 1 FROM event_remote_buffered_deliveries r
-                    WHERE r.listener_id = ${listener.id}
-                      AND r.buffer_reason = 'debounce'
-                  )
-              `.pipe(Effect.ignore);
-          }
         }
       });
 
@@ -1045,7 +1049,12 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
 
       for (const [listenerId, snap] of input.consolidatedSnapshots) {
         if (listenerId === primaryId) continue;
-        yield* settleSnapshot(snap, { clearFlushRetry: true });
+        yield* settleSnapshot(snap, {
+          clearFlushRetry: true,
+          isGapOnly: !input.deliveredEntries.some(
+            (entry) => entry.listenerId === listenerId && !gapCarrier(entry),
+          ),
+        });
       }
 
       return { affectedThreadIds, unblockedThreadIds, primaryPostRevision };
@@ -1055,7 +1064,9 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
   return {
     deliveryClaim,
     hasOtherActiveBlockersForThread,
-    hasBufferedDeliveriesForEvent,
+    admitsEntry,
+    gapCarrier,
+    decodeRemoteEntries,
     verifyEventSourceLive,
     isOverriddenBySpecificBotListener,
     disablePairedRemoteThreadWatchSource,
@@ -1066,7 +1077,8 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
     loadLocalBufferOverflowGap,
     clearLocalBufferOverflowGaps,
     buildRemoteDeliveryKey,
-    buildBufferedDeliveryKey,
+    bufferedAction,
+    pinBufferedBatch,
     recordRemoteReceipts,
     insertRemoteBufferedDeliveries,
     loadValidatedBufferedThreadWakeEntries,

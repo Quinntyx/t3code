@@ -1856,13 +1856,15 @@ it.effect(
       expect(snapAfter.listeners.find((l) => l.id === recurring.id)?.enabled).toBe(false);
       expect(capturedRawAuthHeader).toBe("Bearer top-secret-token");
       expect(capturedRedactedAuthHeader).toBe("[redacted]");
-      yield* bus.handleWebhook({
-        sourceId: wh.source.id,
-        token,
-        method: "POST",
-        rawBody: new TextEncoder().encode("{}"),
-        headers: { authorization: "Bearer buffered" },
-      });
+      const bufferWebhook = () =>
+        bus.handleWebhook({
+          sourceId: wh.source.id,
+          token,
+          method: "POST",
+          rawBody: new TextEncoder().encode("{}"),
+          headers: { authorization: "Bearer buffered" },
+        });
+      yield* bufferWebhook();
       expect((yield* bus.getListener(recurring.id))?.bufferedCount).toBe(1);
       yield* bus.setListenerEnabled({
         listenerId: recurring.id,
@@ -1899,7 +1901,13 @@ it.effect(
       });
       expect(accepted.ok).toBe(true);
 
+      yield* bus.setListenerEnabled({ listenerId: recurring.id, enabled: false });
+      yield* bufferWebhook();
+      expect((yield* bus.getListener(recurring.id))?.bufferedCount).toBe(1);
       webhookPolicyAllowed = false;
+      yield* bus.setListenerEnabled({ listenerId: recurring.id, enabled: true });
+      expect(capturedRawAuthHeader).toBe("Bearer top-secret-token");
+      expect((yield* bus.getListener(recurring.id))?.bufferedCount).toBe(0);
       yield* TestClock.adjust(Duration.seconds(65));
       yield* bus.runDueWork();
       const policyRows = yield* botSql<{ readonly status: string }>`

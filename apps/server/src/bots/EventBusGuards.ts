@@ -526,17 +526,6 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
     },
   );
 
-  const hasBufferedDeliveriesForEvent = Effect.fn("EventBusService.hasBufferedDeliveriesForEvent")(
-    function* (eventId: StreamEventId) {
-      const rows = yield* sql<{ readonly event_id: string }>`
-      SELECT event_id FROM event_deliveries
-      WHERE event_id = ${eventId} AND status = 'buffered'
-      LIMIT 1
-    `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly event_id: string }>));
-      return rows.length > 0;
-    },
-  );
-
   const cleanupDrainedEvents = Effect.fn("EventBusService.cleanupDrainedEvents")(function* (
     eventIds: ReadonlyArray<StreamEventId>,
   ) {
@@ -544,12 +533,13 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
     const reconcileThreadIds = new Set<ThreadId>();
     const unblockedThreadIds = new Set<ThreadId>();
     for (const eventId of uniqueEventIds) {
-      if (yield* hasBufferedDeliveriesForEvent(eventId)) continue;
-      yield* sql`
-        UPDATE event_stream
-        SET raw_webhook_request_json = NULL
-        WHERE event_id = ${eventId} AND raw_webhook_request_json IS NOT NULL
-      `.pipe(Effect.ignore);
+      const drained = yield* sql`
+        UPDATE event_stream SET raw_webhook_request_json = NULL
+        WHERE event_id = ${eventId} AND status <> 'pending'
+          AND NOT EXISTS (SELECT 1 FROM event_deliveries WHERE event_id = ${eventId} AND status = 'buffered')
+        RETURNING event_id
+      `.pipe(Effect.orElseSucceed(() => []));
+      if (!drained.length) continue;
       const settlement = yield* cleanupPairedEventListeners(eventId, "disable");
       for (const tid of settlement.reconcileThreadIds) reconcileThreadIds.add(tid);
       for (const tid of settlement.unblockedThreadIds) unblockedThreadIds.add(tid);
@@ -1186,7 +1176,6 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
     releaseThreadWaitsForListeners,
     cleanupPairedEventListeners,
     cleanupDrainedEvents,
-    hasBufferedDeliveriesForEvent,
     enablePairedEventListeners,
     assertListenerScopeAllowed,
     assertDecodedListenerScopeAllowed,

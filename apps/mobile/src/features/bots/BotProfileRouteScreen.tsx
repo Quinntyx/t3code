@@ -336,7 +336,6 @@ function ListenersSection(props: {
                 debounce: (seconds) => gt("Debounce {seconds}s", { seconds }),
                 buffered: (count) => gt("{count} buffered", { count }),
               })}
-              syncExclusiveBotTimerSource
             />
           ))}
         </View>

@@ -14,7 +14,11 @@ import * as Effect from "effect/Effect";
 import * as Ref from "effect/Ref";
 
 import * as Metrics from "../observability/Metrics.ts";
-import { buildEventGroup, makeEventBusDeliveryState } from "./EventBusDeliveryState.ts";
+import {
+  buildEventGroup,
+  makeEventBusDeliveryState,
+  remoteGapEvent,
+} from "./EventBusDeliveryState.ts";
 import { makeEventBusFlush } from "./EventBusFlush.ts";
 import type { EventBusGuards } from "./EventBusGuards.ts";
 import {
@@ -46,14 +50,13 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
     decodeEventRow,
     decodeListenerRow,
     reconcileThreadWaitProjection,
-    cleanupPairedEventListeners,
+    cleanupDrainedEvents,
     validateActiveListener,
   } = guards;
 
   const state = makeEventBusDeliveryState(rt, guards);
   const {
     hasOtherActiveBlockersForThread,
-    hasBufferedDeliveriesForEvent,
     verifyEventSourceLive,
     isOverriddenBySpecificBotListener,
     deliveryClaim,
@@ -68,7 +71,11 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
     finalizeDeliveredListeners,
   } = state;
 
-  const { flushBufferedForListener, flushBufferedForThread } = makeEventBusFlush(rt, guards, state);
+  const { afterSettlement, flushBufferedForListener, flushBufferedForThread } = makeEventBusFlush(
+    rt,
+    guards,
+    state,
+  );
 
   const allocatePublishedEventSeqIfNeeded = Effect.fn(
     "EventBusService.allocatePublishedEventSeqIfNeeded",
@@ -134,8 +141,12 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
 
           const prepared = yield* listenerMutationPermit.withPermits(1)(
             Effect.gen(function* () {
-              const rows = yield* sql<EventListenerRow>`
-                  SELECT * FROM event_listeners WHERE listener_id = ${input.listenerId}
+              const rows = yield* sql<EventListenerRow & { readonly pending_retry: number }>`
+                SELECT l.*, EXISTS (
+                  SELECT 1 FROM event_remote_buffered_deliveries b
+                  WHERE b.listener_id = l.listener_id AND b.retry_key IS NOT NULL AND b.buffer_reason = 'paused'
+                ) AS pending_retry
+                FROM event_listeners l WHERE l.listener_id = ${input.listenerId}
                 `.pipe(mapEventError("Could not load remote listener."));
               const liveRow = rows[0];
               if (!liveRow || liveRow.quarantined === 1 || liveRow.paused_by_archive === 1) {
@@ -164,10 +175,13 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
               );
               // Filter out any remote events already durably receipted for this (peer, log, listener)
               // so a failed cursor write followed by new arrivals never replays delivered content.
-              const effectiveReceiptEnvId =
-                input.sourceEnvironmentId ?? liveListener.sourceEnvironmentId ?? null;
+              const remoteOrigin = {
+                sourceEnvironmentId:
+                  input.sourceEnvironmentId ?? liveListener.sourceEnvironmentId ?? null,
+                remoteLogId: input.remoteLogId ?? null,
+              };
               if (
-                effectiveReceiptEnvId !== null &&
+                remoteOrigin.sourceEnvironmentId !== null &&
                 input.remoteLogId != null &&
                 input.remoteLogId.length > 0 &&
                 rematchedEvents.length > 0
@@ -178,7 +192,7 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
                 if (candidateSeqs.length > 0) {
                   const receiptRows = yield* sql<{ readonly seq: number }>`
                     SELECT seq FROM event_remote_receipts
-                    WHERE source_environment_id = ${effectiveReceiptEnvId}
+                    WHERE source_environment_id = ${remoteOrigin.sourceEnvironmentId}
                       AND log_id = ${input.remoteLogId}
                       AND listener_id = ${liveListener.id}
                       AND ${sql.in("seq", candidateSeqs)}
@@ -190,6 +204,15 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
                     );
                   }
                 }
+              }
+              if (liveListener.enabled && liveRow.pending_retry) {
+                if (liveRow.flush_retry_at && liveRow.flush_retry_at > now)
+                  return { kind: "retry" as const };
+                return {
+                  kind: "resume_retry" as const,
+                  hasMore: rematchedEvents.length > 0,
+                  postRevision: claimedDbRevision,
+                };
               }
               const otherBlockersActive =
                 liveListener.action.kind === "thread_wake"
@@ -211,11 +234,6 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
               if (decision.kind === "drop") {
                 return { kind: "dropped" as const, postRevision: claimedDbRevision };
               }
-              const remoteOrigin = {
-                sourceEnvironmentId:
-                  input.sourceEnvironmentId ?? liveListener.sourceEnvironmentId ?? null,
-                remoteLogId: input.remoteLogId ?? null,
-              };
               if (decision.kind === "buffer_paused") {
                 yield* insertRemoteBufferedDeliveries(
                   liveListener,
@@ -295,6 +313,7 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
                 kind: "ready" as const,
                 liveListener,
                 rematchedEvents,
+                remoteOrigin,
                 claimedDbRevision,
                 isGapOnly: decision.isGapOnly,
                 ...(yield* consolidateWakes(
@@ -307,6 +326,18 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
             }),
           );
 
+          if (prepared.kind === "resume_retry") {
+            yield* claim.release;
+            yield* flushBufferedForListener(input.listenerId, "retry");
+            if (prepared.hasMore) return { status: "retry" as const };
+            const remaining = yield* sql`
+              SELECT 1 FROM event_remote_buffered_deliveries
+              WHERE listener_id = ${input.listenerId} AND retry_key IS NOT NULL LIMIT 1
+            `.pipe(mapEventError("Could not check pending peer deliveries."));
+            return remaining.length
+              ? { status: "retry" as const }
+              : { status: "delivered" as const, postRevision: prepared.postRevision };
+          }
           if (prepared.kind === "retry") return { status: "retry" as const };
           if (prepared.kind === "dropped") {
             return {
@@ -329,6 +360,7 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
           const {
             liveListener,
             rematchedEvents,
+            remoteOrigin,
             claimedDbRevision,
             isGapOnly,
             consolidatedBuffered,
@@ -346,29 +378,10 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
               remoteLogId: input.remoteLogId ?? "",
             },
           );
-          const carrierEvent: StreamEvent = group.events[group.events.length - 1] ?? {
-            id: StreamEventId.make(`evt:gap:${liveListener.id}:${now}`),
-            sourceId: liveListener.sourceId,
-            eventType:
-              group.gap?.kind === "log_reset" ? "peer.event_log_reset" : "peer.event_retention_gap",
-            scope: liveListener.scope,
-            urgency: 3,
-            createdByEnvironmentId: liveListener.sourceEnvironmentId ?? null,
-            title:
-              group.gap?.kind === "log_reset"
-                ? "Remote peer event log reset"
-                : "Remote peer retention gap",
-            payload: group.gap ? { ...group.gap } : {},
-            deliverAt: now,
-            status: "delivered",
-            createdAt: now,
-            deliveredAt: now,
-          };
+          const carrierEvent = group.events.at(-1) ?? remoteGapEvent(liveListener, group.gap, now);
 
           const remoteDeliveryKey = buildRemoteDeliveryKey({
-            sourceEnvironmentId:
-              input.sourceEnvironmentId ?? liveListener.sourceEnvironmentId ?? null,
-            remoteLogId: input.remoteLogId ?? null,
+            ...remoteOrigin,
             events: rematchedEvents,
             gap: group.gap,
           });
@@ -379,6 +392,28 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
             deliveryKey: remoteDeliveryKey,
           });
           if (outcome === "retry") {
+            if (rematchedEvents.length && input.remoteLogId) {
+              yield* listenerMutationPermit.withPermits(1)(
+                Effect.gen(function* () {
+                  const current = yield* sql`
+                    SELECT 1 FROM event_listeners
+                    WHERE listener_id = ${liveListener.id} AND revision = ${claimedDbRevision}
+                  `.pipe(mapEventError("Could not check remote listener revision."));
+                  if (current.length)
+                    yield* insertRemoteBufferedDeliveries(
+                      liveListener,
+                      rematchedEvents,
+                      input.gap,
+                      "paused",
+                      now,
+                      {
+                        ...remoteOrigin,
+                        retryKey: remoteDeliveryKey,
+                      },
+                    );
+                }),
+              );
+            }
             return { status: "retry" as const };
           }
 
@@ -402,9 +437,7 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
                     consolidatedBuffered.map((entry) => entry.listenerId),
                   );
                   yield* recordRemoteReceipts({
-                    sourceEnvironmentId:
-                      input.sourceEnvironmentId ?? liveListener.sourceEnvironmentId ?? null,
-                    remoteLogId: input.remoteLogId ?? null,
+                    ...remoteOrigin,
                     listenerId: liveListener.id,
                     events: rematchedEvents,
                     now,
@@ -422,17 +455,12 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
             return { status: "retry" as const };
           }
           const settled = settledResult.success;
-          for (const tid of settled.affectedThreadIds) {
-            yield* reconcileThreadWaitProjection(tid).pipe(Effect.ignore);
-          }
-          yield* notifyChanged;
-          const threadsToFlush = new Set<ThreadId>(settled.unblockedThreadIds);
-          if (hasRemainingSiblingGroups && liveListener.action.kind === "thread_wake") {
-            threadsToFlush.add(liveListener.action.threadId);
-          }
-          for (const tid of threadsToFlush) {
-            yield* flushBufferedForThread(tid, "resumed").pipe(Effect.ignore);
-          }
+          yield* afterSettlement(settled, {
+            siblingThread:
+              hasRemainingSiblingGroups && liveListener.action.kind === "thread_wake"
+                ? liveListener.action.threadId
+                : undefined,
+          });
           return {
             status: "delivered" as const,
             postRevision: settled.primaryPostRevision ?? claimedDbRevision,
@@ -737,16 +765,13 @@ AND scope_id IS ${scopeCols.scopeId}
                     });
                   }),
                 );
-                for (const tid of settled.affectedThreadIds) {
-                  yield* reconcileThreadWaitProjection(tid).pipe(Effect.ignore);
-                }
-                const threadsToFlush = new Set<ThreadId>(settled.unblockedThreadIds);
-                if (hasRemainingSiblingGroups && liveListener.action.kind === "thread_wake") {
-                  threadsToFlush.add(liveListener.action.threadId);
-                }
-                for (const tid of threadsToFlush) {
-                  yield* flushBufferedForThread(tid, "resumed").pipe(Effect.ignore);
-                }
+                yield* afterSettlement(settled, {
+                  batchNotification: true,
+                  siblingThread:
+                    hasRemainingSiblingGroups && liveListener.action.kind === "thread_wake"
+                      ? liveListener.action.threadId
+                      : undefined,
+                });
               }),
               claim.release,
             );
@@ -756,14 +781,11 @@ AND scope_id IS ${scopeCols.scopeId}
             const original = sourceRows.get(evt.id);
             if (!original) continue;
             if (!retryEventIds.has(evt.id)) {
-              const buffered = yield* hasBufferedDeliveriesForEvent(evt.id);
               yield* sql`
- UPDATE event_stream
- SET status = 'delivered', delivered_at = ${now}, next_retry_at = NULL,
-     raw_webhook_request_json = CASE WHEN ${buffered ? 1 : 0} THEN raw_webhook_request_json END
- WHERE event_id = ${evt.id} AND status = 'pending' AND deliver_at = ${original.deliver_at}
-`.pipe(Effect.ignore);
-              if (buffered) continue;
+                UPDATE event_stream
+                SET status = 'delivered', delivered_at = ${now}, next_retry_at = NULL
+                WHERE event_id = ${evt.id} AND status = 'pending' AND deliver_at = ${original.deliver_at}
+              `.pipe(Effect.ignore);
             } else {
               batchMutatedVisibleState = true;
               const nextAttempts = original.attempts + 1;
@@ -792,13 +814,12 @@ AND scope_id IS ${scopeCols.scopeId}
                   UPDATE event_stream
                   SET status = 'failed',
                       attempts = ${nextAttempts},
-                      next_retry_at = NULL,
-                      raw_webhook_request_json = NULL
+                      next_retry_at = NULL
                   WHERE event_id = ${evt.id} AND status = 'pending'
                 `.pipe(Effect.ignore);
             }
             const pairedSettlement = yield* listenerMutationPermit.withPermits(1)(
-              cleanupPairedEventListeners(evt.id, "disable"),
+              cleanupDrainedEvents([evt.id]),
             );
             if (
               pairedSettlement.reconcileThreadIds.length > 0 ||

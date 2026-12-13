@@ -24,6 +24,33 @@ import { makeEventBusTestLayer, userEventBus } from "./EventBusTestkit.ts";
 
 const USER_AUTH = { authority: { kind: "user" } as const };
 const SYSTEM_AUTH = { authority: { kind: "system" } as const };
+const remotePair = (peerEnv: EnvironmentId) =>
+  Effect.gen(function* () {
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    const evt1 = {
+      id: StreamEventId.make("evt:remote-receipt-1"),
+      seq: 10,
+      sourceId: null,
+      eventType: "remote.one",
+      scope: { kind: "global" as const },
+      urgency: 3 as const,
+      createdByEnvironmentId: peerEnv,
+      title: "One",
+      payload: {},
+      deliverAt: nowIso,
+      status: "delivered" as const,
+      createdAt: nowIso,
+      deliveredAt: nowIso,
+    };
+    const evt2 = {
+      ...evt1,
+      id: StreamEventId.make("evt:remote-receipt-2"),
+      seq: 11,
+      eventType: "remote.two",
+      title: "Two",
+    };
+    return [evt1, evt2] as const;
+  });
 
 describe("BotDatabase base-schema upgrade (30ce33c06f -> HEAD)", () => {
   it.effect(
@@ -453,6 +480,59 @@ describe("EventBusService hardening invariants", () => {
       }).pipe(Effect.provide(makeEventBusTestLayer())),
   );
 
+  it.effect.each([0, 1000])("keeps the remote retry batch stable with debounce %i", (debounceMs) =>
+    Effect.gen(function* () {
+      const bus = yield* userEventBus;
+      const peerEnv = EnvironmentId.make("env:peer-retry");
+      const { listener } = yield* bus.listenForSpawn("remote-retry", "remote.*", "Process", {
+        sourceEnvironmentId: peerEnv,
+        ...(debounceMs ? { debounceMs } : {}),
+      });
+      const attempts: Array<{ key: string | undefined; ids: readonly string[]; primary: string }> =
+        [];
+      yield* bus.registerActionExecutor(({ event, group, deliveryKey }) =>
+        Effect.sync(() => {
+          attempts.push({
+            key: deliveryKey,
+            ids: group.events.map((e) => e.id),
+            primary: event.id,
+          });
+          return attempts.length === 1 ? ("retry" as const) : ("handled" as const);
+        }),
+      );
+      const [evt1, evt2] = yield* remotePair(peerEnv);
+      const send = (events: readonly (typeof evt1)[]) =>
+        bus.deliverRemoteEventGroup({
+          listenerId: listener.id,
+          remoteLogId: "log",
+          reason: "immediate",
+          events,
+        });
+      const evt3 = { ...evt2, id: StreamEventId.make("evt:remote-receipt-3"), seq: 12 };
+      yield* send([evt1, evt2]);
+
+      if (debounceMs) {
+        yield* TestClock.adjust("2 seconds");
+        yield* bus.runDueWork();
+      }
+      yield* send([evt1, evt2, evt3]);
+      if (debounceMs) {
+        yield* TestClock.adjust("31 seconds");
+        yield* bus.runDueWork();
+        yield* bus.runDueWork();
+      } else {
+        yield* send([evt1, evt2, evt3]);
+      }
+      expect(attempts.map((a) => a.ids)).toEqual([
+        [evt1.id, evt2.id],
+        [evt1.id, evt2.id],
+        [evt3.id],
+      ]);
+      expect(attempts[1]).toEqual(attempts[0]);
+      expect(attempts[2]?.key).not.toBe(attempts[0]?.key);
+    }).pipe(Effect.provide(makeEventBusTestLayer())),
+  );
+
   it.effect(
     "deduplicates remote event deliveries across cursor write failures via event_remote_receipts",
     () =>
@@ -474,29 +554,7 @@ describe("EventBusService hardening invariants", () => {
           { sourceEnvironmentId: peerEnv },
         )).listener;
 
-        const nowIso = DateTime.formatIso(yield* DateTime.now);
-        const evt1 = {
-          id: StreamEventId.make("evt:remote-receipt-1"),
-          seq: 10,
-          sourceId: null,
-          eventType: "remote.one",
-          scope: { kind: "global" as const },
-          urgency: 3 as const,
-          createdByEnvironmentId: peerEnv,
-          title: "One",
-          payload: {},
-          deliverAt: nowIso,
-          status: "delivered" as const,
-          createdAt: nowIso,
-          deliveredAt: nowIso,
-        };
-        const evt2 = {
-          ...evt1,
-          id: StreamEventId.make("evt:remote-receipt-2"),
-          seq: 11,
-          eventType: "remote.two",
-          title: "Two",
-        };
+        const [evt1, evt2] = yield* remotePair(peerEnv);
 
         const first = yield* bus.deliverRemoteEventGroup({
           listenerId: lis.id,

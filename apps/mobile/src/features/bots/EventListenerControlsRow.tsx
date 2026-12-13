@@ -67,7 +67,6 @@ export function EventListenerControlsRow(props: {
   readonly listener: EventListener;
   readonly description: string;
   readonly disabled?: boolean;
-  readonly syncExclusiveBotTimerSource?: boolean;
 }) {
   const gt = useGT();
   const [expanded, setExpanded] = useState(false);
@@ -99,7 +98,6 @@ export function EventListenerControlsRow(props: {
   };
   const listenerInput = {
     listenerId: listener.id,
-    ...(props.syncExclusiveBotTimerSource ? { syncExclusiveBotTimerSource: true } : {}),
   };
   const toggle = (enabled: boolean) => {
     const applyToggle = (discardBuffered = false) => {

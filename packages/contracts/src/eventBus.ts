@@ -1029,14 +1029,14 @@ export const EventListenerSetEnabledInput = Schema.Struct({
   enabled: Schema.Boolean,
   /** When resuming a paused listener with buffered events, drop the backlog instead of flushing it. */
   discardBuffered: Schema.optional(Schema.Boolean),
-  /** When toggling a bot schedule from Bot Settings, atomically toggle its exclusive bot-scoped timer source. */
+  /** Set false to pause only the listener and leave its schedule running. */
   syncExclusiveBotTimerSource: Schema.optional(Schema.Boolean),
 });
 export type EventListenerSetEnabledInput = typeof EventListenerSetEnabledInput.Type;
 
 export const EventListenerDeleteInput = Schema.Struct({
   listenerId: EventListenerId,
-  /** When deleting a bot schedule from Bot Settings, atomically delete its exclusive bot-scoped timer source. */
+  /** Set false to keep the timer when deleting its schedule listener. */
   syncExclusiveBotTimerSource: Schema.optional(Schema.Boolean),
 });
 export type EventListenerDeleteInput = typeof EventListenerDeleteInput.Type;

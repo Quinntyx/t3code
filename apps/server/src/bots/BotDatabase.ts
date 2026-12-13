@@ -557,6 +557,7 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
       outcome TEXT NOT NULL DEFAULT 'handled',
       status TEXT NOT NULL DEFAULT 'delivered',
       buffer_reason TEXT,
+      retry_key TEXT,
       buffered_at TEXT,
       delivered_at TEXT NOT NULL,
       PRIMARY KEY (event_id, listener_id)
@@ -566,6 +567,7 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
     outcome: "TEXT NOT NULL DEFAULT 'handled'",
     status: "TEXT NOT NULL DEFAULT 'delivered'",
     buffer_reason: "TEXT",
+    retry_key: "TEXT",
     buffered_at: "TEXT",
   });
   yield* sql`
@@ -585,12 +587,14 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
       event_json TEXT NOT NULL,
       gap_json TEXT,
       buffer_reason TEXT NOT NULL DEFAULT 'blocked',
+      retry_key TEXT,
       buffered_at TEXT NOT NULL,
       UNIQUE(listener_id, source_environment_id, remote_log_id, remote_seq, event_id)
     )
   `;
   const bufferColumns = yield* upgradeColumns("event_remote_buffered_deliveries", {
     buffer_reason: "TEXT NOT NULL DEFAULT 'blocked'",
+    retry_key: "TEXT",
   });
   if (!bufferColumns.has("remote_log_id")) {
     yield* sql.withTransaction(
@@ -621,6 +625,7 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
             event_json TEXT NOT NULL,
             gap_json TEXT,
             buffer_reason TEXT NOT NULL DEFAULT 'blocked',
+            retry_key TEXT,
             buffered_at TEXT NOT NULL,
             UNIQUE(listener_id, source_environment_id, remote_log_id, remote_seq, event_id)
           )

@@ -600,6 +600,23 @@ export function makeEventBusListeners(
     return decoded;
   });
 
+  const exclusiveSchedule = (
+    listenerId: EventListenerId,
+    row: Pick<EventListenerRow, "owner_kind" | "owner_id" | "source_id" | "source_environment_id">,
+  ) =>
+    row.owner_kind === "bot" &&
+    row.source_id !== null &&
+    row.source_environment_id == null &&
+    listenerId === scheduleListenerId(row.source_id)
+      ? sql`
+          source_id = ${row.source_id} AND scope_kind = 'bot' AND scope_id = ${row.owner_id}
+          AND kind IN ('timer_interval', 'timer_fixed_time') AND quarantined = 0
+          AND NOT EXISTS (
+            SELECT 1 FROM event_listeners other WHERE other.source_id = event_sources.source_id
+              AND other.listener_id <> ${listenerId} AND other.quarantined = 0
+          )`
+      : null;
+
   const setListenerEnabled: EventBusService["Service"]["setListenerEnabled"] = Effect.fn(
     "EventBusService.setListenerEnabled",
   )(function* (input, options) {
@@ -718,57 +735,42 @@ export function makeEventBusListeners(
                     updated_at = ${now}
                 WHERE listener_id = ${input.listenerId}
               `;
+              const schedule = exclusiveSchedule(input.listenerId, existing);
+              if (
+                schedule &&
+                (input.syncExclusiveBotTimerSource ?? options.authority.kind === "user")
+              ) {
+                const exclusiveSourceRows = yield* sql<{
+                  readonly source_id: string;
+                  readonly config_json: string;
+                }>`
+                  SELECT source_id, config_json FROM event_sources WHERE ${schedule}
+                `.pipe(mapEventError("Could not check exclusive bot timer source."));
+                const exclusiveSource = exclusiveSourceRows[0];
+                if (exclusiveSource) {
+                  const parsedConfig = yield* decodeSourceConfig(exclusiveSource.config_json).pipe(
+                    Effect.orElseSucceed(() => null),
+                  );
+                  const nextFireAt =
+                    input.enabled && parsedConfig !== null
+                      ? computeNextFireAt(parsedConfig, DateTime.makeUnsafe(now))
+                      : null;
+                  yield* sql`
+                    UPDATE event_sources
+                    SET enabled = ${input.enabled ? 1 : 0},
+                        next_fire_at = ${nextFireAt},
+                        paused_by_archive = 0,
+                        updated_at = ${now}
+                    WHERE source_id = ${exclusiveSource.source_id}
+                  `.pipe(mapEventError("Could not toggle exclusive bot timer source."));
+                }
+              }
               return input.enabled && input.discardBuffered
                 ? yield* discardBacklog(input.listenerId, now)
                 : undefined;
             }),
           )
           .pipe(mapEventError("Could not toggle event listener."));
-        if (
-          input.syncExclusiveBotTimerSource === true &&
-          decoded.owner.kind === "bot" &&
-          decoded.sourceId !== null &&
-          input.listenerId === scheduleListenerId(decoded.sourceId) &&
-          decoded.sourceEnvironmentId === undefined
-        ) {
-          const exclusiveSourceRows = yield* sql<{
-            readonly source_id: string;
-            readonly kind: string;
-            readonly config_json: string;
-          }>`
-            SELECT source_id, kind, config_json
-            FROM event_sources
-            WHERE source_id = ${decoded.sourceId}
-              AND scope_kind = 'bot'
-              AND scope_id = ${decoded.owner.botId}
-              AND kind IN ('timer_interval', 'timer_fixed_time')
-              AND quarantined = 0
-              AND NOT EXISTS (
-                SELECT 1 FROM event_listeners other
-                WHERE other.source_id = event_sources.source_id
-                  AND other.listener_id <> ${input.listenerId}
-                  AND other.quarantined = 0
-              )
-          `.pipe(mapEventError("Could not check exclusive bot timer source."));
-          const exclusiveSource = exclusiveSourceRows[0];
-          if (exclusiveSource) {
-            const parsedConfig = yield* decodeSourceConfig(exclusiveSource.config_json).pipe(
-              Effect.orElseSucceed(() => null),
-            );
-            const nextFireAt =
-              input.enabled && parsedConfig !== null
-                ? computeNextFireAt(parsedConfig, DateTime.makeUnsafe(now))
-                : null;
-            yield* sql`
-              UPDATE event_sources
-              SET enabled = ${input.enabled ? 1 : 0},
-                  next_fire_at = ${nextFireAt},
-                  paused_by_archive = 0,
-                  updated_at = ${now}
-              WHERE source_id = ${exclusiveSource.source_id}
-            `.pipe(mapEventError("Could not toggle exclusive bot timer source."));
-          }
-        }
         if (decoded.owner.kind === "thread") {
           yield* reconcileThreadWaitProjection(decoded.owner.threadId);
         }
@@ -922,25 +924,9 @@ export function makeEventBusListeners(
         yield* sql`DELETE FROM event_listeners WHERE listener_id = ${input.listenerId}`.pipe(
           mapEventError("Could not delete event listener."),
         );
-        if (
-          input.syncExclusiveBotTimerSource === true &&
-          row?.owner_kind === "bot" &&
-          row.source_id !== null &&
-          input.listenerId === scheduleListenerId(row.source_id) &&
-          row.source_environment_id === null
-        ) {
-          yield* sql`
-            DELETE FROM event_sources
-            WHERE source_id = ${row.source_id}
-              AND scope_kind = 'bot'
-              AND scope_id = ${row.owner_id}
-              AND kind IN ('timer_interval', 'timer_fixed_time')
-              AND quarantined = 0
-              AND NOT EXISTS (
-                SELECT 1 FROM event_listeners other
-                WHERE other.source_id = event_sources.source_id
-                  AND other.quarantined = 0
-              )
+        const schedule = row && exclusiveSchedule(input.listenerId, row);
+        if (schedule && (input.syncExclusiveBotTimerSource ?? options.authority.kind === "user")) {
+          yield* sql`DELETE FROM event_sources WHERE ${schedule}
           `.pipe(mapEventError("Could not delete exclusive bot timer source."));
         }
         if (

@@ -159,6 +159,45 @@ describe("EventBus pause buffering, debounce, and retry backoff", () => {
       }).pipe(Effect.provide(makeEventBusTestLayer())),
   );
 
+  it.effect("keeps a paired action armed while its event is pending retry", () =>
+    Effect.gen(function* () {
+      const bus = yield* userEventBus;
+      const { event } = yield* bus.emitGlobal("retry.item", "Pending", {
+        deliverAt: DateTime.formatIso(
+          DateTime.addDuration(yield* DateTime.now, Duration.seconds(1)),
+        ),
+      });
+      const { listener } = yield* bus.listenForWake(
+        ThreadId.make("retry"),
+        "paired",
+        "retry.item",
+        { once: true, filters: [{ fieldPath: "eventId", equals: event.id }] },
+        { ...USER_AUTH, pairedEventId: event.id },
+      );
+      const paused = yield* bus.listenForSpawn("paused", "retry.item", "Later", {
+        enabled: false,
+        pauseBehavior: "buffer",
+      });
+      let attempts = 0;
+      yield* bus.registerActionExecutor(() =>
+        Effect.sync(() => (++attempts === 1 ? ("retry" as const) : ("handled" as const))),
+      );
+      yield* TestClock.adjust("2 seconds");
+      yield* bus.runDueWork();
+      expect((yield* bus.getListener(paused.listener.id))?.bufferedCount).toBe(1);
+      yield* bus.setListenerEnabled({
+        listenerId: paused.listener.id,
+        enabled: true,
+        discardBuffered: true,
+      });
+      expect((yield* bus.getListener(listener.id))?.enabled).toBe(true);
+      yield* TestClock.adjust("31 seconds");
+      yield* bus.runDueWork();
+      expect(attempts).toBe(2);
+      expect((yield* bus.getListener(listener.id))?.enabled).toBe(false);
+    }).pipe(Effect.provide(makeEventBusTestLayer())),
+  );
+
   it.effect(
     "batches bursts with debounceMs/maxWaitMs and preserves mid-flight arrivals via CAS",
     () =>
@@ -762,7 +801,47 @@ describe("EventBus sequencing, redaction, remote peer pulls, and source guards",
         });
         expect(delivered).toEqual([["remote.one", "remote.two"]]);
 
-        // Concurrent pause during remote recurring delivery sticks.
+        const remote = {
+          sourceEnvironmentId: peerEnv,
+          blocking: true,
+          awaitMode: "working" as const,
+        };
+        const overlap = makeRemote("evt:overlap", 10, null, "remote.overlap");
+        delivered.length = 0;
+        const overlapping = yield* Effect.forEach(["first", "second"], (name) =>
+          bus.listenForWake(threadId, name, "remote.overlap", { ...remote, once: true }),
+        );
+        for (const { listener } of overlapping) {
+          yield* bus.deliverRemoteEventGroup({
+            listenerId: listener.id,
+            remoteLogId: "same",
+            events: [overlap],
+            reason: "immediate",
+          });
+        }
+        expect(delivered).toEqual([["remote.overlap"]]);
+        const { listener: gapGate } = yield* bus.listenForWake(threadId, "gap", "remote.gap", {
+          ...remote,
+          once: false,
+          debounceMs: 1000,
+        });
+        yield* bus.deliverRemoteEventGroup({
+          listenerId: gapGate.id,
+          remoteLogId: "same",
+          events: [],
+          gap: {
+            kind: "retention_gap",
+            sourceEnvironmentId: peerEnv,
+            currentLogId: "same",
+            missedBeforeSeq: 4,
+          },
+          reason: "immediate",
+        });
+        yield* TestClock.adjust("2 seconds");
+        yield* bus.runDueWork();
+        expect((yield* bus.getListener(gapGate.id))?.blocking).toBe(true);
+        yield* bus.deleteListener({ listenerId: gapGate.id });
+
         const fiber = yield* Effect.forkChild(
           bus.deliverRemoteEventGroup({
             listenerId: remoteRec.id,
@@ -1404,8 +1483,7 @@ describe("EventBus sequencing, redaction, remote peer pulls, and source guards",
           ]),
         );
 
-        // 10. Atomic syncExclusiveBotTimerSource toggles/deletes exclusive bot timer sources
-        // in one server transaction and preserves shared timer sources.
+        // An exclusive schedule follows its listener from any entry point.
         const schedBotId = BotId.make("bot:atomic-sched");
         const nowStr = DateTime.formatIso(yield* DateTime.now);
         yield* sql`
@@ -1424,20 +1502,17 @@ describe("EventBus sequencing, redaction, remote peer pulls, and source guards",
         yield* bus.setListenerEnabled({
           listenerId: sched.listener.id,
           enabled: false,
-          syncExclusiveBotTimerSource: true,
         });
         const disabledSnap = yield* bus.snapshot({ botId: schedBotId });
         expect(disabledSnap.sources.find((s) => s.id === sched.source.id)?.enabled).toBe(false);
         yield* bus.setListenerEnabled({
           listenerId: sched.listener.id,
           enabled: true,
-          syncExclusiveBotTimerSource: true,
         });
         const reEnabledSnap = yield* bus.snapshot({ botId: schedBotId });
         expect(reEnabledSnap.sources.find((s) => s.id === sched.source.id)?.enabled).toBe(true);
         yield* bus.deleteListener({
           listenerId: sched.listener.id,
-          syncExclusiveBotTimerSource: true,
         });
         const deletedSnap = yield* bus.snapshot({ botId: schedBotId });
         expect(deletedSnap.sources.find((s) => s.id === sched.source.id)).toBeUndefined();
@@ -1679,11 +1754,11 @@ describe("EventBus sequencing, redaction, remote peer pulls, and source guards",
           "retry.stable",
           { scope: { kind: "thread", threadId: retryThread }, debounceMs: 5_000 },
         )).listener;
-        const observedPrimaryIds: Array<string> = [];
+        const observedBatches: Array<readonly string[]> = [];
         let retryOnce = true;
-        yield* bus.registerActionExecutor(({ event }) =>
+        yield* bus.registerActionExecutor(({ group }) =>
           Effect.sync(() => {
-            observedPrimaryIds.push(event.id);
+            observedBatches.push(group.events.map((e) => e.id));
             if (retryOnce) {
               retryOnce = false;
               return "retry" as const;
@@ -1699,14 +1774,15 @@ describe("EventBus sequencing, redaction, remote peer pulls, and source guards",
         yield* TestClock.adjust(Duration.seconds(6));
         yield* bus.runDueWork();
         // A second event buffers while the first flush is in retry backoff.
-        yield* bus.emit({
+        const secondEvt = yield* bus.emit({
           eventType: "retry.stable",
           scope: { kind: "thread", threadId: retryThread },
           title: "Second buffered during retry",
         });
         yield* TestClock.adjust(Duration.seconds(35));
         yield* bus.runDueWork();
-        expect(observedPrimaryIds).toEqual([firstEvt.id, firstEvt.id]);
+        yield* bus.runDueWork();
+        expect(observedBatches).toEqual([[firstEvt.id], [firstEvt.id], [secondEvt.event.id]]);
         expect(debouncedLis.id).toBeTruthy();
 
         // 16. Batch dispatch respects next_retry_at when replaying deterministic events.
@@ -1778,8 +1854,7 @@ describe("EventBus sequencing, redaction, remote peer pulls, and source guards",
         expect(yield* bus.getListener(timeSnoozeListenerId(manualMsgThread))).toBeNull();
         expect((yield* bus.getListener(workingLis.id))?.awaitMode).toBe("working");
 
-        // 18. Toggling or deleting a listener without syncExclusiveBotTimerSource: true leaves
-        // independently configured bot timer sources enabled and intact.
+        // Listener-only operations leave the timer available to independent subscriptions.
         const autoSyncBot = BotId.make("bot:auto-sync-schedule");
         const autoSyncNow = DateTime.formatIso(yield* DateTime.now);
         yield* sql`
@@ -1796,9 +1871,13 @@ describe("EventBus sequencing, redaction, remote peer pulls, and source guards",
           schedule: { kind: "timer_interval", everyMs: 600_000 },
           actionKind: "bot_inbox",
         });
-        yield* bus.setListenerEnabled({ listenerId: autoSched.listener.id, enabled: false });
+        const listenerOnly = {
+          listenerId: autoSched.listener.id,
+          syncExclusiveBotTimerSource: false,
+        };
+        yield* bus.setListenerEnabled({ ...listenerOnly, enabled: false });
         expect((yield* bus.getSource(autoSched.source.id))?.enabled).toBe(true);
-        yield* bus.deleteListener({ listenerId: autoSched.listener.id });
+        yield* bus.deleteListener(listenerOnly);
         expect((yield* bus.getSource(autoSched.source.id))?.id).toBe(autoSched.source.id);
 
         // A new listener attached to an existing timer doesn't own its lifecycle.
@@ -1810,7 +1889,7 @@ describe("EventBus sequencing, redaction, remote peer pulls, and source guards",
           sourceId: autoSched.source.id,
           eventTypePattern: autoSched.listener.eventTypePattern,
         });
-        const toggle = { listenerId: listener.id, syncExclusiveBotTimerSource: true };
+        const toggle = { listenerId: listener.id };
         yield* bus.setListenerEnabled({ ...toggle, enabled: false });
         expect((yield* bus.getSource(autoSched.source.id))?.enabled).toBe(true);
         yield* bus.deleteListener(toggle);
