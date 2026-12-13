@@ -1901,6 +1901,22 @@ it.effect("an unanswered Stop is flagged until Force stop ends the run with its 
         message: "Stopped by user",
       },
     });
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const steerEffectId = "effect:force-stop:steer";
+    yield* outbox.enqueue([
+      {
+        id: steerEffectId,
+        commandId: CommandId.make("force-stop:steer"),
+        threadId,
+        request: {
+          type: "provider-turn.steer",
+          providerSessionId: ProviderSessionId.make("provider-session:force-stop"),
+          providerThreadId,
+          providerTurnId,
+          messageId: MessageId.make("message:force-stop:steer"),
+        },
+      },
+    ]);
     const target = { threadId, providerThreadId, providerTurnId };
     const request = Effect.map(orchestrator.getThreadProjection(threadId), (projection) =>
       projection.turnItems.find((item) => item.type === "run_interrupt_request"),
@@ -1928,6 +1944,8 @@ it.effect("an unanswered Stop is flagged until Force stop ends the run with its 
       settled.runs.map((candidate) => candidate.status),
       ["interrupted"],
     );
+    const steer = yield* outbox.get(steerEffectId);
+    assert.equal(Option.getOrUndefined(steer)?.status, "cancelled");
     const result = settled.turnItems.find((item) => item.type === "run_interrupt_result");
     assert.equal(
       result?.type === "run_interrupt_result" ? result.message : undefined,

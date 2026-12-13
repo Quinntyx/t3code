@@ -3255,6 +3255,20 @@ it.effect("keeps a Stop that commits while a workspace handoff completes the run
   }),
 );
 
+it.effect("cancels unanswered steers when a failed run finalizes", () =>
+  Effect.gen(function* () {
+    const { cancelUnsettledEffects } = yield* captureRootRunTermination({
+      key: "failed-cancels-steer",
+      shouldFinalizeRun: () => Effect.succeed(true),
+      events: (ids) => Stream.make(rootTerminalEvent(ids, "failed")),
+    });
+    assert.deepEqual(cancelUnsettledEffects, {
+      effectTypes: ["provider-turn.steer"],
+      reason: "Run run:failed-cancels-steer failed during steer delivery.",
+    });
+  }),
+);
+
 it.effect("does not overwrite Stop when ownership changes after the finalization read", () =>
   Effect.gen(function* () {
     const { written, observed, submittedEffects, committedEffects } =
@@ -4269,6 +4283,12 @@ function captureRootRunTermination(input: {
     const observed = yield* Ref.make<ReadonlyArray<string>>([]);
     const submittedEffects = yield* Ref.make<ReadonlyArray<PendingOrchestrationEffectV2>>([]);
     const committedEffects = yield* Ref.make<ReadonlyArray<PendingOrchestrationEffectV2>>([]);
+    const cancelledEffects = yield* Ref.make<
+      | Parameters<
+          EventSink.EventSinkV2["Service"]["writeIfRunCurrent"]
+        >[0]["cancelUnsettledEffects"]
+      | undefined
+    >(undefined);
     const ingestionDone = yield* Deferred.make<void>();
     const captureTurnItem = (payload: OrchestrationV2TurnItem) =>
       Ref.update(writtenItems, (current) => [...current, payload]);
@@ -4312,6 +4332,7 @@ function captureRootRunTermination(input: {
             writeIfRunCurrent: (payload) =>
               Effect.gen(function* () {
                 const effects = payload.effects ?? [];
+                yield* Ref.set(cancelledEffects, payload.cancelUnsettledEffects);
                 yield* Ref.update(submittedEffects, (current) => [...current, ...effects]);
                 if (
                   input.rejectTerminalWrite === true ||
@@ -4485,6 +4506,7 @@ function captureRootRunTermination(input: {
       observed: yield* Ref.get(observed),
       submittedEffects: yield* Ref.get(submittedEffects),
       committedEffects: yield* Ref.get(committedEffects),
+      cancelUnsettledEffects: yield* Ref.get(cancelledEffects),
     };
   });
 }
