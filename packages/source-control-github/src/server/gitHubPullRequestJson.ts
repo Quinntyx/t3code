@@ -68,10 +68,12 @@ import type {
   PullRequestFilesViewed,
   PullRequestFileStats,
   PullRequestHeads,
+  PullRequestMergeRules,
   PullRequestPreview as PullRequestPreviewQuery,
   PullRequestSubject,
   RepositoryAuthors,
   RepositoryLabels,
+  RepositoryMergeMethods,
   RepositoryReferences,
   ReferenceCandidate,
   ReviewerCandidates,
@@ -1089,7 +1091,9 @@ export interface GitHubPullRequestCore extends Omit<GitHubPullRequestDetail, "st
   readonly mergeCommitSha?: string | null;
   readonly mergedBy?: PullRequestActor | null;
   readonly reviewRequestTeams: ReadonlyArray<PullRequestActor>;
-  readonly viewerAccess: GitHubViewerAccess & GitHubRepositoryAccess;
+  readonly viewerAccess: GitHubViewerAccess & {
+    readonly mergeCapabilities: PullRequestMergeCapabilities;
+  };
   readonly comparison: GitHubBaseComparison | null;
   readonly checksTruncated: boolean;
 }
@@ -1099,6 +1103,33 @@ type CoreRequestedReviewer = NonNullable<
     NonNullable<NonNullable<PullRequestCore.Result["repository"]>["pullRequest"]>["reviewRequests"]
   >["nodes"]
 >[number];
+
+export function applyPullRequestMergeRules(
+  capabilities: PullRequestMergeCapabilities,
+  rules: PullRequestMergeRules | null | undefined,
+): PullRequestMergeCapabilities {
+  let { merge, squash, rebase } = capabilities;
+  for (const { type, parameters } of nodesOf(rules)) {
+    if (type === "REQUIRED_LINEAR_HISTORY") merge = false;
+    if (parameters?.__typename !== "PullRequestParameters") continue;
+    const { allowedMergeMethods } = parameters;
+    if (allowedMergeMethods === null) continue;
+    merge &&= allowedMergeMethods.includes("MERGE");
+    squash &&= allowedMergeMethods.includes("SQUASH");
+    rebase &&= allowedMergeMethods.includes("REBASE");
+  }
+  return { merge, squash, rebase };
+}
+
+export function toRepositoryMergeCapabilities(
+  repository: RepositoryMergeMethods,
+): PullRequestMergeCapabilities {
+  return {
+    merge: repository.mergeCommitAllowed,
+    squash: repository.squashMergeAllowed,
+    rebase: repository.rebaseMergeAllowed,
+  };
+}
 
 export function toPullRequestCore(result: PullRequestCore.Result): GitHubPullRequestCore | null {
   const repository = result.repository;
@@ -1160,11 +1191,7 @@ export function toPullRequestCore(result: PullRequestCore.Result): GitHubPullReq
       canTriage: toCanTriage(repository.viewerPermission),
       ...toPullRequestViewerFields(pr),
       canMergeNow: IMMEDIATELY_MERGEABLE.has(pr.mergeStateStatus),
-      mergeCapabilities: {
-        merge: repository.mergeCommitAllowed,
-        squash: repository.squashMergeAllowed,
-        rebase: repository.rebaseMergeAllowed,
-      },
+      mergeCapabilities: toRepositoryMergeCapabilities(repository),
       autoMergeAllowed: repository.autoMergeAllowed,
     },
     comparison:
@@ -1581,12 +1608,6 @@ export function toReviewThreadCommentsPage(result: ReviewThreadComments.Result):
   };
 }
 
-export interface GitHubRepositoryAccess {
-  readonly mergeCapabilities: PullRequestMergeCapabilities;
-  readonly autoMergeAllowed: boolean;
-  readonly canWrite: boolean;
-}
-
 /** States in which `gh pr merge --auto` merges at once instead of arming auto-merge. */
 export const IMMEDIATELY_MERGEABLE: ReadonlySet<string> = new Set([
   "CLEAN",
@@ -1809,6 +1830,7 @@ export function buildLabelRequest(labels: ReadonlyArray<string>): {
 }
 
 export interface GitHubViewerAccess {
+  readonly autoMergeAllowed: boolean;
   readonly canWrite: boolean;
   readonly canDeleteBranch?: boolean;
   readonly canTriage: boolean;
@@ -1820,17 +1842,10 @@ export interface GitHubViewerAccess {
   readonly canMergeNow?: boolean;
 }
 
-export function toViewerPermissions(
-  result: ViewerPermissions.Result,
-): (GitHubViewerAccess & GitHubRepositoryAccess) | null {
+export function toViewerPermissions(result: ViewerPermissions.Result): GitHubViewerAccess | null {
   const repository = result.repository;
   if (repository == null) return null;
   return {
-    mergeCapabilities: {
-      merge: repository.mergeCommitAllowed,
-      squash: repository.squashMergeAllowed,
-      rebase: repository.rebaseMergeAllowed,
-    },
     autoMergeAllowed: repository.autoMergeAllowed,
     canWrite: toCanWrite(repository.viewerPermission),
     canDeleteBranch: toCanWrite(repository.pullRequest?.headRepository?.viewerPermission),
