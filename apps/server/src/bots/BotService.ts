@@ -3047,27 +3047,12 @@ export const layer = Layer.effect(
         if (emailRequests._tag === "None") {
           return yield* botError("Email requests service is unavailable.", { botId: input.botId });
         }
-        const turnItemId = TurnItemId.make(input.itemId);
-        const records = yield* threadManagement
-          .getThreadRecords(input.threadId, ["turnItems"], {
-            turnItemTypes: ["email_request"],
-            messageRoles: [],
-          })
-          .pipe(
-            Effect.mapError(
-              mapUnknownBotError("Could not load email draft on owned thread.", input.botId),
-            ),
-          );
-        const emailItem = records.turnItems.find(
-          (candidate) => candidate.type === "email_request" && candidate.id === turnItemId,
-        );
-        const baseRevision =
-          emailItem?.type === "email_request" ? (emailItem.draftRevision ?? 1) : 1;
         yield* emailRequests.value
           .answer({
             threadId: input.threadId,
-            turnItemId,
-            baseRevision,
+            turnItemId: TurnItemId.make(input.itemId),
+            // Bot notifications carry no revision, so they can decline only the original draft.
+            baseRevision: 1,
             answer: { type: "discard" },
           })
           .pipe(

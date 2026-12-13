@@ -22,6 +22,7 @@ import {
   type OrchestrationV2EmailEditedField,
   type OrchestrationV2Notification,
   type OrchestrationV2TurnItem,
+  type OrchestrationV2ServerCommand,
   type OrchestratorMcpComposeEmailInput,
   type OrchestratorMcpComposeEmailResult,
   type OrchestratorMcpEditEmailDraftInput,
@@ -36,14 +37,10 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { renderedEmailImageIds } from "@t3tools/shared/emailHtml";
-import {
-  extractEmailImageAttachmentIds,
-  insertEmailImageInMarkdown,
-  removeEmailImageReferences,
-} from "@t3tools/shared/emailText";
+import { insertEmailImageInMarkdown, removeEmailImageReferences } from "@t3tools/shared/emailText";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
-import * as Deferred from "effect/Deferred";
+import * as Semaphore from "effect/Semaphore";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -92,12 +89,12 @@ const appendMissingInlineImageTokens = (
   body: string,
   attachments: ReadonlyArray<OrchestrationV2EmailAttachment>,
 ): string => {
-  const referenced = new Set(extractEmailImageAttachmentIds(body));
+  if (!attachments.some((att) => att.disposition === "inline")) return body;
+  const referenced = renderedEmailImageIds(body);
   let nextBody = body;
   for (const att of attachments) {
     if (att.disposition === "inline" && !referenced.has(att.id)) {
       nextBody = insertEmailImageInMarkdown(nextBody, att.id, att.filename).body;
-      referenced.add(att.id);
     }
   }
   return nextBody;
@@ -280,15 +277,29 @@ const pendingResult = (
   revision,
 });
 
+const deliveryDetails = (card: EmailRequestItem) => ({
+  ...(card.emailStatus === "sent" && card.rejectedRecipients?.length
+    ? { rejectedRecipients: card.rejectedRecipients }
+    : {}),
+  ...(card.deliveryAttemptId && card.emailStatus !== "sent" ? { deliveryUnconfirmed: true } : {}),
+});
+
+const rejectionNotice = (recipients: readonly string[]) =>
+  `Rejected: ${recipients.join(", ")}. Do not resend.`;
+
 const resultOf = (card: EmailRequestItem): OrchestratorMcpComposeEmailResult => {
+  const details = deliveryDetails(card);
   switch (card.emailStatus) {
     case "pending":
-      return pendingResult(card.id, card.draftRevision ?? 1);
+      return { ...pendingResult(card.id, card.draftRevision ?? 1), ...details };
     case "sent":
       return {
         status: "sent",
         turnItemId: card.id,
-        message: "Email sent.",
+        ...details,
+        message: details.rejectedRecipients
+          ? `Email partially sent. ${rejectionNotice(details.rejectedRecipients)}`
+          : "Email sent.",
         from: findAercAccount(card.accounts, card.draft.account)?.from ?? card.draft.account,
         to: card.draft.to,
         cc: card.draft.cc,
@@ -298,7 +309,7 @@ const resultOf = (card: EmailRequestItem): OrchestratorMcpComposeEmailResult => 
       };
     case "discarded":
     case "cancelled":
-      return { status: card.emailStatus, turnItemId: card.id };
+      return { status: card.emailStatus, turnItemId: card.id, ...details };
   }
 };
 
@@ -350,7 +361,7 @@ const outcomeNotice = (
     ...(outcome.rejectedRecipients
       ? [
           `The mail server accepted "${subject}" (${outcome.turnItemId}) from ${outcome.from} for only some recipients.`,
-          `Rejected: ${outcome.rejectedRecipients.join(", ")}. Do not resend.`,
+          rejectionNotice(outcome.rejectedRecipients),
         ]
       : [
           `The user sent the email "${subject}" (${outcome.turnItemId}) from ${outcome.from}${
@@ -411,25 +422,24 @@ const make = Effect.gen(function* () {
   });
 
   // One mutation/send/discard per card at a time; the next one rereads the card after it.
-  const sending = new Map<string, Deferred.Deferred<void>>();
+  const gates = new Map<string, { semaphore: Semaphore.Semaphore; users: number }>();
   const exclusive = Effect.fn("EmailRequests.exclusive")(function* <A, E>(
     turnItemId: string,
     effect: Effect.Effect<A, E>,
   ) {
-    let earlier = sending.get(turnItemId);
-    while (earlier !== undefined) {
-      yield* Deferred.await(earlier);
-      earlier = sending.get(turnItemId);
-    }
-    const done = yield* Deferred.make<void>();
-    sending.set(turnItemId, done);
-    return yield* effect.pipe(
-      Effect.ensuring(
-        Effect.suspend(() => {
-          sending.delete(turnItemId);
-          return Deferred.succeed(done, undefined);
+    return yield* Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const gate = gates.get(turnItemId) ?? { semaphore: Semaphore.makeUnsafe(1), users: 0 };
+        gates.set(turnItemId, gate);
+        gate.users++;
+        return gate;
+      }),
+      (gate) => gate.semaphore.withPermit(effect),
+      (gate) =>
+        Effect.sync(() => {
+          gate.users--;
+          if (gate.users === 0) gates.delete(turnItemId);
         }),
-      ),
     );
   });
 
@@ -499,6 +509,20 @@ const make = Effect.gen(function* () {
   }
   const pendingSentFinalizations = new Map<TurnItemId, PendingSentFinalization>();
 
+  const effectiveCard = (card: EmailRequestItem): EmailRequestItem => {
+    const sent = pendingSentFinalizations.get(card.id);
+    return sent
+      ? {
+          ...card,
+          emailStatus: "sent",
+          draft: sent.draft,
+          draftRevision: sent.nextRev,
+          lastEditedBy: sent.lastEditedBy,
+          edited: sent.edited,
+          rejectedRecipients: sent.rejectedRecipients,
+        }
+      : card;
+  };
   const reclaimedCancelledCards = new Set<TurnItemId>();
 
   const loadEmailCards = (threadId: ThreadId) =>
@@ -544,6 +568,33 @@ const make = Effect.gen(function* () {
           }),
         ),
       );
+
+  const recordWithClaims = Effect.fn("EmailRequests.recordWithClaims")(function* (
+    paths: readonly string[],
+    command: Extract<OrchestrationV2ServerCommand, { type: "email_request.record" }>,
+  ) {
+    return yield* threadManagement.dispatch(command).pipe(
+      Effect.tapError(() => {
+        if (paths.length === 0) return Effect.void;
+        // A failed response can follow a successful commit. Keep all claims if ownership can't be checked.
+        return threadManagement
+          .getThreadRecords(command.threadId, ["turnItems"], {
+            turnItemTypes: ["email_request"],
+            messageRoles: [],
+          })
+          .pipe(
+            Effect.flatMap(({ turnItems }) => {
+              const owner = turnItems.find(
+                (candidate): candidate is EmailRequestItem =>
+                  candidate.type === "email_request" && candidate.id === command.turnItemId,
+              );
+              return attachmentOps.cleanupStagedFiles(paths, owner);
+            }),
+            Effect.ignore,
+          );
+      }),
+    );
+  });
 
   const loadCard = (threadId: ThreadId, turnItemId: string) =>
     loadEmailCards(threadId).pipe(
@@ -648,7 +699,7 @@ const make = Effect.gen(function* () {
           // Never advance `sessionSeenRevision` on an idempotent retry: `resultOf` returns only
           // metadata (`turnItemId`, `revision`), not the current edited contents.
           if (existing !== undefined) {
-            return resultOf(existing);
+            return resultOf(effectiveCard(existing));
           }
         }
         const derivedReply =
@@ -730,31 +781,28 @@ const make = Effect.gen(function* () {
           ...(derivedReply?.replyTo === undefined ? {} : { replyTo: derivedReply.replyTo }),
           ...(attachments.length > 0 ? { attachments } : {}),
         };
-        yield* threadManagement
-          .dispatch({
-            type: "email_request.record",
-            commandId: CommandId.make(
-              `command:mcp:${encodeURIComponent(requestNamespace)}:email-pending:${encodeURIComponent(key)}`,
-            ),
-            threadId,
-            runId,
-            nodeId,
-            turnItemId,
-            accounts,
-            draft: initial,
-            initialDraft: initial,
-            lastAgentDraft: initial,
-            draftRevision: 1,
-            agentSeenRevision: 1,
-            lastEditedBy: "agent",
-            emailStatus: "pending",
-          })
-          .pipe(
-            Effect.tapError(() => attachmentOps.cleanupStagedFiles(stagedPaths)),
-            Effect.mapError((error) =>
-              failure("orchestration_error", `Could not record the email: ${errorMessage(error)}`),
-            ),
-          );
+        yield* recordWithClaims(stagedPaths, {
+          type: "email_request.record",
+          commandId: CommandId.make(
+            `command:mcp:${encodeURIComponent(requestNamespace)}:email-pending:${encodeURIComponent(key)}`,
+          ),
+          threadId,
+          runId,
+          nodeId,
+          turnItemId,
+          accounts,
+          draft: initial,
+          initialDraft: initial,
+          lastAgentDraft: initial,
+          draftRevision: 1,
+          agentSeenRevision: 1,
+          lastEditedBy: "agent",
+          emailStatus: "pending",
+        }).pipe(
+          Effect.mapError((error) =>
+            failure("orchestration_error", `Could not record the email: ${errorMessage(error)}`),
+          ),
+        );
         recordSessionSeen(threadId, turnItemId, requestNamespace, 1);
         yield* Effect.annotateCurrentSpan({ "email_request.status": "pending" });
         return pendingResult(turnItemId, 1);
@@ -765,89 +813,67 @@ const make = Effect.gen(function* () {
   const readDraft: EmailRequests["Service"]["readDraft"] = Effect.fn("EmailRequests.readDraft")(
     function* ({ threadId, requestNamespace, request }) {
       const target = yield* resolveTargetDraft(threadId, request.turnItemId, false);
-      const { item, effectiveStatus, effectiveDraft, effectiveRevision, effectiveLastEditedBy } =
-        yield* exclusive(
-          target.item.id,
-          Effect.gen(function* () {
-            const fresh = yield* loadCard(threadId, target.item.id).pipe(
-              Effect.mapError((error) =>
-                failure(
-                  "orchestration_error",
-                  `Could not read email draft: ${errorMessage(error)}`,
+      const item = yield* exclusive(
+        target.item.id,
+        Effect.gen(function* () {
+          const fresh = yield* loadCard(threadId, target.item.id).pipe(
+            Effect.mapError((error) =>
+              failure("orchestration_error", `Could not read email draft: ${errorMessage(error)}`),
+            ),
+          );
+          if (fresh === undefined) {
+            return yield* failure("invalid_request", `Email draft "${target.item.id}" not found.`);
+          }
+          const current = effectiveCard(fresh);
+          if (current.emailStatus !== "pending") return current;
+          const currentRev = fresh.draftRevision ?? 1;
+          const seenRev = fresh.agentSeenRevision ?? currentRev;
+          if (
+            fresh.deliveryAttemptId === undefined &&
+            seenRev < currentRev &&
+            fresh.runId !== null &&
+            fresh.nodeId !== null
+          ) {
+            const readKey = yield* random.uuidV4();
+            yield* threadManagement
+              .dispatch({
+                type: "email_request.record",
+                commandId: CommandId.make(
+                  `command:mcp:${encodeURIComponent(requestNamespace)}:email-read:${encodeURIComponent(fresh.id)}:${currentRev}:${readKey}`,
                 ),
-              ),
-            );
-            if (fresh === undefined) {
-              return yield* failure(
-                "invalid_request",
-                `Email draft "${target.item.id}" not found.`,
+                threadId,
+                runId: fresh.runId,
+                nodeId: fresh.nodeId,
+                turnItemId: fresh.id,
+                accounts: fresh.accounts,
+                draft: fresh.draft,
+                initialDraft: fresh.initialDraft ?? fresh.draft,
+                draftRevision: currentRev,
+                agentSeenRevision: currentRev,
+                lastEditedBy: fresh.lastEditedBy ?? "user",
+                emailStatus: "pending",
+                expectedEmailStatus: "pending",
+                expectedDraftRevision: currentRev,
+              })
+              .pipe(
+                Effect.catchIf(
+                  (error) => parseOrchestratorGuardMismatch(error) !== null,
+                  () => Effect.void,
+                ),
+                Effect.mapError((error) =>
+                  failure(
+                    "orchestration_error",
+                    `Could not record draft read revision: ${errorMessage(error)}`,
+                  ),
+                ),
               );
-            }
-            const pendingSent = pendingSentFinalizations.get(fresh.id);
-            if (pendingSent !== undefined) {
-              return {
-                item: { ...fresh, rejectedRecipients: pendingSent.rejectedRecipients },
-                effectiveStatus: "sent" as const,
-                effectiveDraft: pendingSent.draft,
-                effectiveRevision: pendingSent.nextRev,
-                effectiveLastEditedBy: pendingSent.lastEditedBy,
-              };
-            }
-            const currentRev = fresh.draftRevision ?? 1;
-            const seenRev = fresh.agentSeenRevision ?? currentRev;
-            if (
-              fresh.emailStatus === "pending" &&
-              fresh.deliveryAttemptId === undefined &&
-              seenRev < currentRev &&
-              fresh.runId !== null &&
-              fresh.nodeId !== null
-            ) {
-              const readKey = yield* random.uuidV4();
-              yield* threadManagement
-                .dispatch({
-                  type: "email_request.record",
-                  commandId: CommandId.make(
-                    `command:mcp:${encodeURIComponent(requestNamespace)}:email-read:${encodeURIComponent(fresh.id)}:${currentRev}:${readKey}`,
-                  ),
-                  threadId,
-                  runId: fresh.runId,
-                  nodeId: fresh.nodeId,
-                  turnItemId: fresh.id,
-                  accounts: fresh.accounts,
-                  draft: fresh.draft,
-                  initialDraft: fresh.initialDraft ?? fresh.draft,
-                  draftRevision: currentRev,
-                  agentSeenRevision: currentRev,
-                  lastEditedBy: fresh.lastEditedBy ?? "user",
-                  emailStatus: "pending",
-                  expectedEmailStatus: "pending",
-                  expectedDraftRevision: currentRev,
-                })
-                .pipe(
-                  Effect.catchIf(
-                    (error) => parseOrchestratorGuardMismatch(error) !== null,
-                    () => Effect.void,
-                  ),
-                  Effect.mapError((error) =>
-                    failure(
-                      "orchestration_error",
-                      `Could not record draft read revision: ${errorMessage(error)}`,
-                    ),
-                  ),
-                );
-            }
-            recordSessionSeen(threadId, fresh.id, requestNamespace, currentRev);
-            return {
-              item: fresh,
-              effectiveStatus: fresh.emailStatus,
-              effectiveDraft: fresh.draft,
-              effectiveRevision: currentRev,
-              effectiveLastEditedBy: fresh.lastEditedBy ?? "agent",
-            };
-          }),
-        );
+          }
+          recordSessionSeen(threadId, fresh.id, requestNamespace, currentRev);
+          return fresh;
+        }),
+      );
       const baseline = item.lastAgentDraft ?? item.initialDraft ?? item.draft;
-      const editedFields = diffDraftFields(baseline, effectiveDraft);
+      const editedFields = diffDraftFields(baseline, item.draft);
       const otherPending = target.pendingItems
         .filter((candidate) => candidate.id !== item.id)
         .map((candidate) => ({
@@ -857,14 +883,11 @@ const make = Effect.gen(function* () {
         }));
       return {
         turnItemId: item.id,
-        status: effectiveStatus,
-        ...(item.rejectedRecipients ? { rejectedRecipients: item.rejectedRecipients } : {}),
-        ...(item.deliveryAttemptId && effectiveStatus !== "sent"
-          ? { deliveryUnconfirmed: true }
-          : {}),
-        revision: effectiveRevision,
-        lastEditedBy: effectiveLastEditedBy,
-        draft: toDraftView(effectiveDraft, item.accounts),
+        status: item.emailStatus,
+        ...deliveryDetails(item),
+        revision: item.draftRevision ?? 1,
+        lastEditedBy: item.lastEditedBy ?? "agent",
+        draft: toDraftView(item.draft, item.accounts),
         ...(editedFields.length > 0 ? { initialDraft: toDraftView(baseline, item.accounts) } : {}),
         editedFields,
         availableAccounts: item.accounts.map(({ name, from }) => ({ name, from })),
@@ -1085,9 +1108,12 @@ const make = Effect.gen(function* () {
           }
           nextBody = appendMissingInlineImageTokens(nextBody, addedResult.attachments);
           let finalAttachments = nextAttachments;
-          if (request.body !== undefined || request.edits !== undefined) {
-            const previouslyReferenced = new Set(extractEmailImageAttachmentIds(item.draft.body));
-            const nextReferenced = new Set(extractEmailImageAttachmentIds(nextBody));
+          if (
+            nextBody !== item.draft.body &&
+            nextAttachments.some((att) => att.disposition === "inline")
+          ) {
+            const previouslyReferenced = renderedEmailImageIds(item.draft.body);
+            const nextReferenced = renderedEmailImageIds(nextBody);
             const newlyAddedIds = new Set(addedResult.attachments.map((att) => att.id));
             finalAttachments = nextAttachments.filter(
               (att) =>
@@ -1121,49 +1147,46 @@ const make = Effect.gen(function* () {
           }
           const nextRev = currentRev + 1;
           const editKey = yield* random.uuidV4();
-          yield* threadManagement
-            .dispatch({
-              type: "email_request.record",
-              commandId: CommandId.make(
-                `command:mcp:${encodeURIComponent(requestNamespace)}:email-edit:${encodeURIComponent(item.id)}:${nextRev}:${editKey}`,
-              ),
-              threadId,
-              runId: item.runId,
-              nodeId: item.nodeId,
-              turnItemId: item.id,
-              accounts: item.accounts,
-              draft: nextDraft,
-              initialDraft: item.initialDraft ?? item.draft,
-              lastAgentDraft: nextDraft,
-              draftRevision: nextRev,
-              agentSeenRevision: nextRev,
-              lastEditedBy: "agent",
-              emailStatus: "pending",
-              expectedEmailStatus: "pending",
-              expectedDraftRevision: currentRev,
-            })
-            .pipe(
-              Effect.tapError(() => attachmentOps.cleanupStagedFiles(addedResult.stagedPaths)),
-              Effect.mapError((error) => {
-                const mismatch = parseOrchestratorGuardMismatch(error);
-                if (mismatch?.kind === "status") {
-                  return failure(
-                    "invalid_request",
-                    `Email draft "${item.id}" is already ${mismatch.actual} and cannot be edited.`,
-                  );
-                }
-                if (mismatch?.kind === "revision") {
-                  return failure(
-                    "conflict",
-                    `Draft revision mismatch (server is at revision ${mismatch.actual}). Call read_email_draft first and retry.`,
-                  );
-                }
+          yield* recordWithClaims(addedResult.stagedPaths, {
+            type: "email_request.record",
+            commandId: CommandId.make(
+              `command:mcp:${encodeURIComponent(requestNamespace)}:email-edit:${encodeURIComponent(item.id)}:${nextRev}:${editKey}`,
+            ),
+            threadId,
+            runId: item.runId,
+            nodeId: item.nodeId,
+            turnItemId: item.id,
+            accounts: item.accounts,
+            draft: nextDraft,
+            initialDraft: item.initialDraft ?? item.draft,
+            lastAgentDraft: nextDraft,
+            draftRevision: nextRev,
+            agentSeenRevision: nextRev,
+            lastEditedBy: "agent",
+            emailStatus: "pending",
+            expectedEmailStatus: "pending",
+            expectedDraftRevision: currentRev,
+          }).pipe(
+            Effect.mapError((error) => {
+              const mismatch = parseOrchestratorGuardMismatch(error);
+              if (mismatch?.kind === "status") {
                 return failure(
-                  "orchestration_error",
-                  `Could not save email draft edits: ${errorMessage(error)}`,
+                  "invalid_request",
+                  `Email draft "${item.id}" is already ${mismatch.actual} and cannot be edited.`,
                 );
-              }),
-            );
+              }
+              if (mismatch?.kind === "revision") {
+                return failure(
+                  "conflict",
+                  `Draft revision mismatch (server is at revision ${mismatch.actual}). Call read_email_draft first and retry.`,
+                );
+              }
+              return failure(
+                "orchestration_error",
+                `Could not save email draft edits: ${errorMessage(error)}`,
+              );
+            }),
+          );
           recordSessionSeen(threadId, item.id, requestNamespace, nextRev);
           return {
             status: "updated" as const,
@@ -1253,30 +1276,27 @@ const make = Effect.gen(function* () {
         }
         const nextRev = currentRev + 1;
         const updateKey = yield* random.uuidV4();
-        const dispatchError = yield* threadManagement
-          .dispatch({
-            type: "email_request.record",
-            commandId: CommandId.make(`email-request:${item.id}:update:${nextRev}:${updateKey}`),
-            threadId: input.threadId,
-            runId: item.runId,
-            nodeId: item.nodeId,
-            turnItemId: item.id,
-            accounts: item.accounts,
-            draft: nextDraft,
-            initialDraft: item.initialDraft ?? item.draft,
-            draftRevision: nextRev,
-            agentSeenRevision: seenRev,
-            lastEditedBy: "user",
-            emailStatus: "pending",
-            expectedEmailStatus: "pending",
-            expectedDraftRevision: currentRev,
-          })
-          .pipe(
-            Effect.as(null as unknown),
-            Effect.catch((cause) => Effect.succeed(cause)),
-          );
+        const dispatchError = yield* recordWithClaims(claimedPaths, {
+          type: "email_request.record",
+          commandId: CommandId.make(`email-request:${item.id}:update:${nextRev}:${updateKey}`),
+          threadId: input.threadId,
+          runId: item.runId,
+          nodeId: item.nodeId,
+          turnItemId: item.id,
+          accounts: item.accounts,
+          draft: nextDraft,
+          initialDraft: item.initialDraft ?? item.draft,
+          draftRevision: nextRev,
+          agentSeenRevision: seenRev,
+          lastEditedBy: "user",
+          emailStatus: "pending",
+          expectedEmailStatus: "pending",
+          expectedDraftRevision: currentRev,
+        }).pipe(
+          Effect.as(null as unknown),
+          Effect.catch((cause) => Effect.succeed(cause)),
+        );
         if (dispatchError !== null) {
-          yield* attachmentOps.cleanupStagedFiles(claimedPaths);
           const mismatch = parseOrchestratorGuardMismatch(dispatchError);
           if (mismatch?.kind === "status") {
             return yield* new EmailRequestError({ reason: "already_answered" });
@@ -1481,42 +1501,39 @@ const make = Effect.gen(function* () {
       }
       const edited = diffDraftFields(baseline, discardedDraft);
       const nextRev = draftsEqual(item.draft, discardedDraft) ? currentRev : currentRev + 1;
-      const discardError = yield* threadManagement
-        .dispatch({
-          type: "email_request.record",
-          commandId: CommandId.make(`email-request:${item.id}:discarded`),
-          threadId: input.threadId,
-          runId,
-          nodeId,
-          turnItemId: item.id,
-          accounts: item.accounts,
-          draft: discardedDraft,
-          initialDraft: item.initialDraft ?? item.draft,
-          draftRevision: nextRev,
-          agentSeenRevision: seenRev,
-          lastEditedBy: draftsEqual(item.draft, discardedDraft)
-            ? (item.lastEditedBy ?? "agent")
-            : "user",
-          emailStatus: "discarded",
-          expectedEmailStatus: "pending",
-          expectedDraftRevision: currentRev,
-          edited,
-          wake: {
-            messageId: MessageId.make(`message:email-request:${item.id}`),
-            ...outcomeNotice({
-              status: "discarded",
-              turnItemId: item.id,
-              draft: discardedDraft,
-              edited,
-            }),
-          },
-        })
-        .pipe(
-          Effect.as(null as unknown),
-          Effect.catch((cause) => Effect.succeed(cause)),
-        );
+      const discardError = yield* recordWithClaims(discardClaimedPaths, {
+        type: "email_request.record",
+        commandId: CommandId.make(`email-request:${item.id}:discarded`),
+        threadId: input.threadId,
+        runId,
+        nodeId,
+        turnItemId: item.id,
+        accounts: item.accounts,
+        draft: discardedDraft,
+        initialDraft: item.initialDraft ?? item.draft,
+        draftRevision: nextRev,
+        agentSeenRevision: seenRev,
+        lastEditedBy: draftsEqual(item.draft, discardedDraft)
+          ? (item.lastEditedBy ?? "agent")
+          : "user",
+        emailStatus: "discarded",
+        expectedEmailStatus: "pending",
+        expectedDraftRevision: currentRev,
+        edited,
+        wake: {
+          messageId: MessageId.make(`message:email-request:${item.id}`),
+          ...outcomeNotice({
+            status: "discarded",
+            turnItemId: item.id,
+            draft: discardedDraft,
+            edited,
+          }),
+        },
+      }).pipe(
+        Effect.as(null as unknown),
+        Effect.catch((cause) => Effect.succeed(cause)),
+      );
       if (discardError !== null) {
-        yield* attachmentOps.cleanupStagedFiles(discardClaimedPaths);
         const mismatch = parseOrchestratorGuardMismatch(discardError);
         if (mismatch?.kind === "status") {
           return yield* new EmailRequestError({ reason: "already_answered" });
@@ -1622,16 +1639,14 @@ const make = Effect.gen(function* () {
       expectedEmailStatus: "pending",
     } as const;
     // Only the live caller that committed this fresh attempt may enter SMTP. Never replay it on recovery.
-    yield* threadManagement
-      .dispatch({
-        ...attempt,
-        commandId: CommandId.make(`email-request:${item.id}:start:${deliveryAttemptId}`),
-        deliveryAttemptId,
-        expectedDraftRevision: currentRev,
-      })
-      .pipe(
-        Effect.mapError((cause) => new EmailRequestError({ reason: "draft_save_failed", cause })),
-      );
+    yield* recordWithClaims(claimedPaths, {
+      ...attempt,
+      commandId: CommandId.make(`email-request:${item.id}:start:${deliveryAttemptId}`),
+      deliveryAttemptId,
+      expectedDraftRevision: currentRev,
+    }).pipe(
+      Effect.mapError((cause) => new EmailRequestError({ reason: "draft_save_failed", cause })),
+    );
     const { rejectedRecipients } = yield* mailer.send(sent, resolvedAttachments).pipe(
       Effect.tapError((error) =>
         error.reason === "delivery_unknown"
@@ -1741,7 +1756,7 @@ const make = Effect.gen(function* () {
     "EmailRequests.readDraftAttachment",
   )(function* ({ threadId, request }) {
     const target = yield* resolveTargetDraft(threadId, request.turnItemId, false);
-    const { item, effectiveDraft } = yield* exclusive(
+    const item = yield* exclusive(
       target.item.id,
       Effect.gen(function* () {
         const fresh = yield* loadCard(threadId, target.item.id).pipe(
@@ -1752,14 +1767,10 @@ const make = Effect.gen(function* () {
         if (fresh === undefined) {
           return yield* failure("invalid_request", `Email draft "${target.item.id}" not found.`);
         }
-        const pendingSent = pendingSentFinalizations.get(fresh.id);
-        return {
-          item: fresh,
-          effectiveDraft: pendingSent !== undefined ? pendingSent.draft : fresh.draft,
-        };
+        return effectiveCard(fresh);
       }),
     );
-    const attachment = (effectiveDraft.attachments ?? []).find(
+    const attachment = (item.draft.attachments ?? []).find(
       (candidate) => candidate.id === request.attachmentId,
     );
     if (attachment === undefined) {

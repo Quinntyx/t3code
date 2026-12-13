@@ -310,6 +310,8 @@ export function isDefiniteRejection(cause: unknown): boolean {
     return true;
   // Nodemailer reports socket errors and timeouts as CONN even while waiting for the final DATA reply.
   if ("code" in cause && cause.code === "EDNS") return true;
+  if ("syscall" in cause && typeof cause.syscall === "string" && cause.syscall.startsWith("spawn "))
+    return true;
   if (
     "code" in cause &&
     cause.code === "EENVELOPE" &&

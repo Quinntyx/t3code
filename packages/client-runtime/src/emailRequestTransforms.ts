@@ -9,9 +9,9 @@ import type {
   OrchestrationV2EmailReplyContext,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
+import { renderedEmailImageIds } from "@t3tools/shared/emailHtml";
 import {
   extractEmailAddress,
-  extractEmailImageAttachmentIds,
   insertEmailImageInMarkdown,
   isInlineImageMimeType,
   parseEmailAddressList,
@@ -199,8 +199,7 @@ export function toggleEmailAttachmentInline(
   const target = fields.attachments.find((att) => att.id === attachmentId);
   if (target === undefined || !isInlineImageMimeType(target.mimeType)) return fields;
   const currentlyInline = target.disposition === "inline";
-  const existingRefs = new Set(extractEmailImageAttachmentIds(fields.body));
-  const referencedInBody = existingRefs.has(attachmentId);
+  const referencedInBody = renderedEmailImageIds(fields.body).has(attachmentId);
   const mode =
     options?.action === "inline" || options?.action === "attachment"
       ? options.action

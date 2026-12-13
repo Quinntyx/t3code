@@ -3,6 +3,7 @@ import { expect, it } from "@effect/vitest";
 import {
   BOT_MAX_MENTION_HOPS,
   BotId,
+  EmailRequestError,
   EventListenerId,
   EventSourceId,
   ProjectId,
@@ -18,6 +19,7 @@ import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
+import { EmailRequests } from "../email/EmailRequests.ts";
 import { ProjectService } from "../project/ProjectService.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
@@ -160,7 +162,7 @@ const makeTestLayer = () => {
             },
             runs: [],
             messages: [],
-            turnItems: [],
+            turnItems: [{ type: "email_request", id: "email:1", draftRevision: 2 }],
             pendingRequests: [],
             subagents: [],
           } as never;
@@ -235,6 +237,14 @@ const makeTestLayer = () => {
     Layer.provideMerge(eventBusLayer),
     Layer.provideMerge(dbLayer),
     Layer.provide(mockThreadManagement),
+    Layer.provide(
+      Layer.mock(EmailRequests)({
+        answer: ({ baseRevision }) =>
+          baseRevision === 2
+            ? Effect.void
+            : Effect.fail(new EmailRequestError({ reason: "draft_conflict" })),
+      }),
+    ),
     Layer.provide(mockThreadLaunch),
     Layer.provide(mockManagedFolders),
     Layer.provide(mockProjects),
@@ -460,6 +470,16 @@ it.effect(
         .pipe(Effect.flip);
       expect(badDecline._tag).toBe("BotError");
       expect(badDecline.message).toContain("does not own");
+
+      const staleDecline = yield* bots
+        .declineOwnedThreadRequest({
+          botId: ops.id,
+          threadId: ownedThread,
+          kind: "email_request",
+          itemId: "email:1",
+        })
+        .pipe(Effect.flip);
+      expect(staleDecline.message).toContain("Could not discard email draft");
 
       // listOwnedThreads finds the owned thread by query.
       const found = yield* bots.listOwnedThreads(ops.id, {

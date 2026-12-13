@@ -428,7 +428,7 @@ it.effect.each([
       const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
       const connected = yield* Deferred.make<void>();
       const png =
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGP4/x8AAwAB//wl3FEAAAAASUVORK5CYII=";
       const page = {
         url: "http://example.test/",
         loading: false,
@@ -530,7 +530,7 @@ it.effect("saves the uncapped screenshot while the agent sees the capped one", (
       const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
       const connected = yield* Deferred.make<void>();
       const capped =
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGP4/x8AAwAB//wl3FEAAAAASUVORK5CYII=";
       const full =
         "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAAAAABX3VL4AAAADklEQVR4nGNgYGBgYAAAAAYAAXKCmeoAAAAASUVORK5CYII=";
       const events = yield* broker.connect({ clientId: "mcp-save-client", environmentId });

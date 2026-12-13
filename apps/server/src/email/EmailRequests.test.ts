@@ -20,6 +20,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import { MaxOpsBeforeYield } from "effect/Scheduler";
 import * as TestClock from "effect/testing/TestClock";
 
 import {
@@ -66,6 +67,7 @@ const withService = <A, E>(
   options: {
     readonly runStatus?: string;
     readonly sendFails?: boolean;
+    readonly startFailure?: "before" | "after";
     readonly settingsUnavailable?: boolean;
     readonly rejectedRecipients?: readonly string[];
     /** Holds a send until it opens, and signals once a send is waiting on it. */
@@ -281,6 +283,13 @@ const withService = <A, E>(
                 message: `email_request_revision_mismatch:${cardRevision}`,
               } as never);
             }
+            const start = command.deliveryAttemptId && !command.expectedDeliveryAttemptId;
+            const failedStart = () =>
+              Effect.fail({
+                _tag: "OrchestratorDispatchError",
+                message: "storage failure",
+              } as never);
+            if (start && options.startFailure === "before") return failedStart();
             const pendingRevisionAdvances =
               emailStatus === "pending" &&
               command.emailStatus === "pending" &&
@@ -331,6 +340,7 @@ const withService = <A, E>(
               cardEdited = command.edited;
               rejectedRecipients = command.rejectedRecipients;
             }
+            if (start && options.startFailure === "after") return failedStart();
             return Effect.succeed({} as never);
           }),
       }),
@@ -384,6 +394,13 @@ it.effect("records partial SMTP acceptance without retrying accepted recipients"
   withService(
     ({ service, dispatched, sent }) =>
       Effect.gen(function* () {
+        const compose = {
+          ...draftInput,
+          request: { ...draftInput.request, clientRequestId: "partial" },
+        };
+        const created = yield* service.draft(compose);
+        if (created.status !== "pending") assert.fail("missing draft");
+        const turnItemId = created.turnItemId;
         const input = {
           threadId,
           turnItemId,
@@ -402,6 +419,10 @@ it.effect("records partial SMTP acceptance without retrying accepted recipients"
           request: { turnItemId },
         });
         assert.deepEqual(read.rejectedRecipients, ["rejected@example.org"]);
+        const retry = yield* service.draft(compose);
+        if (retry.status !== "sent") assert.fail("expected sent");
+        assert.deepEqual(retry.rejectedRecipients, read.rejectedRecipients);
+        assert.include(retry.message, "rejected@example.org");
         yield* service.answer(input).pipe(Effect.flip);
         assert.equal(sent.length, 1);
       }),
@@ -514,13 +535,20 @@ it.effect("a restarted service cannot resend or edit a draft with an unresolved 
     const started = yield* Deferred.make<void>();
     const open = yield* Deferred.make<void>();
     yield* withService(
-      ({ service, withRestartedService, sent }) =>
+      ({ service, withRestartedService, sent, dispatched }) =>
         Effect.gen(function* () {
+          const compose = {
+            ...draftInput,
+            request: { ...draftInput.request, clientRequestId: "unknown" },
+          };
+          const created = yield* service.draft(compose);
+          if (created.status !== "pending") assert.fail("missing draft");
+          const turnItemId = created.turnItemId;
           const input = {
             threadId,
             turnItemId,
             baseRevision: 1,
-            answer: { type: "send", draft: drafted },
+            answer: { type: "send", draft: { ...drafted, body: "Hi" } },
           } as const;
           const first = yield* service.answer(input).pipe(Effect.forkChild);
           yield* Deferred.await(started);
@@ -534,6 +562,13 @@ it.effect("a restarted service cannot resend or edit a draft with an unresolved 
                 request: { turnItemId },
               });
               assert.isTrue(read.deliveryUnconfirmed);
+              const attempt = dispatched.at(-1);
+              if (attempt?.type !== "email_request.record" || !attempt.deliveryAttemptId)
+                assert.fail("missing attempt");
+              assert.include(yield* restarted.draft(compose), {
+                status: "pending",
+                deliveryUnconfirmed: true,
+              });
               assert.equal(
                 (yield* restarted.answer(input).pipe(Effect.flip)).reason,
                 "delivery_unknown",
@@ -549,6 +584,15 @@ it.effect("a restarted service cannot resend or edit a draft with an unresolved 
                   .pipe(Effect.flip)).reason,
                 "delivery_unknown",
               );
+              yield* restarted.answer({
+                ...input,
+                baseRevision: read.revision,
+                answer: { type: "close_unconfirmed", deliveryAttemptId: attempt.deliveryAttemptId },
+              });
+              assert.include(yield* restarted.draft(compose), {
+                status: "cancelled",
+                deliveryUnconfirmed: true,
+              });
               assert.isEmpty(sent);
             }),
           );
@@ -891,6 +935,60 @@ it.effect("supports replyAll, inbox search, resolveReply, and inbox MIME part at
       );
     }).pipe(Effect.provide(NodeServices.layer)),
   ),
+);
+
+it.effect("retains a claimed upload only if the delivery attempt committed", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    for (const startFailure of ["before", "after"] as const) {
+      const attachmentsDir = yield* fs.makeTempDirectoryScoped();
+      const id = createPendingAttachmentId(".txt");
+      const file = {
+        type: "file",
+        id,
+        name: "notes.txt",
+        mimeType: "text/plain",
+        sizeBytes: 4,
+      } as const;
+      const pending = resolveAttachmentPath({ attachmentsDir, attachment: file })!;
+      yield* fs.writeFileString(pending, "note");
+      yield* withService(
+        ({ service, sent }) =>
+          Effect.gen(function* () {
+            const error = yield* service
+              .answer({
+                threadId,
+                turnItemId,
+                baseRevision: 1,
+                answer: {
+                  type: "send",
+                  draft: {
+                    ...drafted,
+                    attachments: [
+                      {
+                        id: "note",
+                        filename: file.name,
+                        mimeType: file.mimeType,
+                        sizeBytes: 4,
+                        source: { kind: "uploaded", attachmentId: id },
+                      },
+                    ],
+                  },
+                },
+              })
+              .pipe(Effect.flip);
+            assert.equal(error.reason, "draft_save_failed");
+            assert.isEmpty(sent);
+            assert.isTrue(yield* fs.exists(pending));
+            assert.lengthOf(
+              yield* fs.readDirectory(attachmentsDir),
+              startFailure === "before" ? 1 : 2,
+            );
+          }),
+        { startFailure, attachmentsDir, baseDir: attachmentsDir },
+      );
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect(
@@ -2142,7 +2240,7 @@ it.live(
                 });
               const [first, second] = yield* Effect.all([call(), call()], {
                 concurrency: "unbounded",
-              });
+              }).pipe(Effect.provideService(MaxOpsBeforeYield, 2));
               assert.equal(first.turnItemId, second.turnItemId);
               const stagedFiles = yield* fs.readDirectory(attachmentsDir);
               assert.equal(stagedFiles.length, 1);
@@ -2169,7 +2267,7 @@ it.live(
 
         const pngBytes = new Uint8Array(
           Buffer.from(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGP4/x8AAwAB//wl3FEAAAAASUVORK5CYII=",
             "base64",
           ),
         );
@@ -2736,7 +2834,7 @@ it.effect(
         );
         const validPng = new Uint8Array(
           Buffer.from(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGP4/x8AAwAB//wl3FEAAAAASUVORK5CYII=",
             "base64",
           ),
         );

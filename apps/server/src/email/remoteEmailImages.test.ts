@@ -18,7 +18,7 @@ import {
 
 const VALID_PNG = new Uint8Array(
   Buffer.from(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGP4/x8AAwAB//wl3FEAAAAASUVORK5CYII=",
     "base64",
   ),
 );
@@ -120,6 +120,12 @@ it("enforces strict IPv4/IPv6 SSRF allowlist, single-pass entity decoding, and s
 
   expect(extracted.allByUrl.has("https://cdn.example.com/21.png")).toBe(true);
   expect(detectRasterImageMime(VALID_PNG)).toBe("image/png");
+  expect(visionImageMime(VALID_PNG)).toBe("image/png");
+  const corruptPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+    "base64",
+  );
+  expect(visionImageMime(corruptPng)).toBeNull();
   const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64");
   const headerOnly = Buffer.from(
     "524946461600000057454250565038580a00000000000000000000000000",

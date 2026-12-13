@@ -1045,6 +1045,9 @@ export const OrchestratorMcpComposeEmailInput = Schema.Struct({
 });
 export type OrchestratorMcpComposeEmailInput = typeof OrchestratorMcpComposeEmailInput.Type;
 
+const deliveryUnconfirmed = Schema.optional(Schema.Boolean);
+const rejectedRecipients = Schema.optional(Schema.Array(TrimmedNonEmptyString));
+
 export const OrchestratorMcpComposeEmailResult = Schema.Union([
   Schema.Struct({
     status: Schema.Literal("pending").annotate({
@@ -1052,10 +1055,12 @@ export const OrchestratorMcpComposeEmailResult = Schema.Union([
         "The draft is mounted in the composer for the user to review, edit and send or discard. Their action arrives as a message in this thread.",
     }),
     turnItemId: TurnItemId,
+    deliveryUnconfirmed,
     revision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
   }),
   Schema.Struct({
     status: Schema.Literal("sent"),
+    rejectedRecipients,
     turnItemId: Schema.optional(TurnItemId),
     message: Schema.String,
     from: Schema.String,
@@ -1068,6 +1073,7 @@ export const OrchestratorMcpComposeEmailResult = Schema.Union([
     }),
   }),
   Schema.Struct({
+    deliveryUnconfirmed,
     status: Schema.Literals(["discarded", "cancelled"]).annotate({
       description:
         "discarded: user chose not to send. cancelled: draft closed unanswered when the thread was archived or settled. Do not retry unless the user asks.",
@@ -1086,8 +1092,8 @@ export const OrchestratorMcpReadEmailDraftInput = Schema.Struct({
 export type OrchestratorMcpReadEmailDraftInput = typeof OrchestratorMcpReadEmailDraftInput.Type;
 
 export const OrchestratorMcpReadEmailDraftResult = Schema.Struct({
-  deliveryUnconfirmed: Schema.optional(Schema.Boolean),
-  rejectedRecipients: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+  deliveryUnconfirmed,
+  rejectedRecipients,
   turnItemId: TurnItemId,
   status: Schema.Literals(["pending", "sent", "discarded", "cancelled"]),
   revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),

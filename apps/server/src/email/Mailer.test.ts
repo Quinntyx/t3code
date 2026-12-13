@@ -7,6 +7,10 @@ it("distinguishes SMTP refusals from socket failures that can follow acceptance"
   expect(isDefiniteRejection({ command: "DATA", responseCode: 550 })).toBe(true);
   expect(isDefiniteRejection({ command: "CONN", code: "EDNS" })).toBe(true);
   expect(isDefiniteRejection({ command: "API", code: "EENVELOPE" })).toBe(true);
+  for (const code of ["ENOENT", "EACCES"]) {
+    expect(isDefiniteRejection({ syscall: "spawn /usr/sbin/sendmail", code })).toBe(true);
+    expect(isDefiniteRejection({ syscall: "open", code })).toBe(false);
+  }
   for (const code of ["ETIMEDOUT", "ESOCKET", "ECONNECTION"]) {
     expect(isDefiniteRejection({ command: "CONN", code })).toBe(false);
   }
@@ -56,7 +60,7 @@ describe("Mailer MIME compilation", () => {
   it("embeds inline CID images in multipart/related HTML, replaces tokens in text/plain, and omits unreferenced inline images", async () => {
     const pngBytes = new Uint8Array(
       Buffer.from(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGP4/x8AAwAB//wl3FEAAAAASUVORK5CYII=",
         "base64",
       ),
     );

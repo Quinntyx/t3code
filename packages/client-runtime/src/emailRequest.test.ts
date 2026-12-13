@@ -1215,6 +1215,12 @@ describe("emailRequest client-runtime helpers", () => {
       attachments: [pdfAtt, imageAtt],
     };
 
+    const table = "| Price |\n|---|\n| $1 | ![photo](t3-email-image://img-1) |";
+    const reinserted = toggleEmailAttachmentInline({ ...inserted, body: table }, imageAtt.id, {
+      action: "inline",
+    });
+    expect(reinserted.body).toBe(`${table}\n\n![chart.png](t3-email-image://img-1)`);
+
     const toggledToAttachment = toggleEmailAttachmentInline(inserted, "img-1");
     expect(toggledToAttachment.body).toBe("Intro\n\nOutro");
     expect(

@@ -486,12 +486,25 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
     return segment !== null && segment === toSafeThreadAttachmentSegment(threadId);
   };
 
-  const cleanupStagedFiles = (paths: ReadonlyArray<string>) =>
-    Option.isNone(fileSystem) || paths.length === 0
-      ? Effect.void
-      : Effect.forEach(paths, (targetPath) =>
-          fileSystem.value.remove(targetPath).pipe(Effect.ignore),
-        ).pipe(Effect.asVoid);
+  const cleanupStagedFiles = (paths: ReadonlyArray<string>, owner?: EmailRequestItem) => {
+    if (Option.isNone(fileSystem) || paths.length === 0) return Effect.void;
+    const unclaimed = new Set(paths);
+    if (owner) {
+      if (Option.isNone(serverConfig)) return Effect.void;
+      for (const attachment of cardOwnedAttachments(owner)) {
+        const attachmentId = ownedDraftAttachmentId(attachment);
+        if (!attachmentId) continue;
+        const path = resolveAttachmentPathById({
+          attachmentsDir: serverConfig.value.attachmentsDir,
+          attachmentId,
+        });
+        if (path) unclaimed.delete(path);
+      }
+    }
+    return Effect.forEach(unclaimed, (path) => fileSystem.value.remove(path).pipe(Effect.ignore), {
+      discard: true,
+    });
+  };
 
   const reclaimRemovedDraftAttachments = Effect.fnUntraced(function* (
     threadId: ThreadId,

@@ -3,6 +3,7 @@ import * as NodeDnsPromises from "node:dns/promises";
 import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
 import * as NodeNet from "node:net";
+import * as NodeZlib from "node:zlib";
 import { readImageDimensions } from "@t3tools/shared/imageDimensions";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -156,8 +157,14 @@ export function visionImageMime(bytes: Uint8Array): SupportedMcpImageMimeType | 
       let hasData = false;
       for (let pos = 8; pos + 12 <= data.length;) {
         const length = data.readUInt32BE(pos);
+        const checksum = pos + 8 + length;
+        if (
+          checksum + 4 > data.length ||
+          NodeZlib.crc32(data.subarray(pos + 4, checksum)) !== data.readUInt32BE(checksum)
+        )
+          return null;
         const chunk = data.toString("latin1", pos + 4, pos + 8);
-        pos += length + 12;
+        pos = checksum + 4;
         if (chunk === "IDAT" && length > 0) hasData = true;
         if (chunk === "IEND") return hasData && length === 0 && pos === data.length ? mime : null;
       }
