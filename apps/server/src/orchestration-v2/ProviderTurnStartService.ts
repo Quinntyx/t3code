@@ -8,6 +8,7 @@ import {
   idleCompactionOf,
   isVerifiedHumanMessage,
   latestProviderTurnForAttempt,
+
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ConversationMessage,
@@ -72,6 +73,7 @@ import {
 import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { restartSteerPrompt } from "./restartSteerPrompt.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -1162,16 +1164,26 @@ export const layer: Layer.Layer<
           ? (yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null)))
               ?.proceduralPromptMaxChars
           : undefined;
+      const { promptText, promptAttachments, carriedSteerMessageIds } = yield* restartSteerPrompt({
+        attempt,
+        attempts: projection.attempts,
+        providerMessage,
+        manualResume,
+        supportsReceipts: session.supportsRestartSteerReceipts?.() === true,
+      }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
       // Part of the user text, so every way a turn starts carries it, after the user's own words.
-      const userText = yield* assembleProviderMessageText({
-        threadId: input.threadId,
-        message: providerMessage,
-        requiredSuffix,
-        maxChars,
-        attachmentsDir: serverConfig.attachmentsDir,
-        fileSystem,
-        path,
-      });
+      const userText =
+        carriedSteerMessageIds.length === 0
+          ? yield* assembleProviderMessageText({
+              threadId: input.threadId,
+              message: providerMessage,
+              requiredSuffix,
+              maxChars,
+              attachmentsDir: serverConfig.attachmentsDir,
+              fileSystem,
+              path,
+            })
+          : `${promptText}${requiredSuffix === undefined || requiredSuffix.length === 0 ? "" : `\n\n${requiredSuffix}`}`;
       // The provider turn marks cancellation work delivered; restart continuations use their own text or resume natively.
       const noteContinuation = isRestartNoteContinuation(
         run,
@@ -1379,7 +1391,7 @@ export const layer: Layer.Layer<
               tokenCap,
               modelContextWindow,
               userText: restartNote === "" ? userText : `${restartNote}\n\n${userText}`,
-              attachments: providerMessage.attachments,
+              attachments: promptAttachments,
               providerThread: budgetProviderThread,
               nativeContextEstimate:
                 budgetProviderThread.contextUsage?.usedTokens === undefined
@@ -2586,7 +2598,8 @@ export const layer: Layer.Layer<
         message: {
           messageId: message.id,
           text: userText,
-          attachments: providerMessage.attachments,
+          attachments: promptAttachments,
+          ...(carriedSteerMessageIds.length === 0 ? {} : { carriedSteerMessageIds }),
           createdBy: message.createdBy,
           creationSource: message.creationSource,
           ...(message.triggerEventId === undefined
