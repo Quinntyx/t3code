@@ -95,6 +95,37 @@ it("skips NixOS container and systemd-nspawn veths for a private-network pairing
   ).toBe("http://192.168.0.18:3773");
 });
 
+it("pairs over 198.18.0.0/15 TUN addresses only when no other external IPv4 exists", () => {
+  const interfaces = {
+    Mihomo: [ipv4("198.18.0.1")],
+    utun40: [ipv4("198.19.2.2")],
+    Ethernet: [ipv4("192.168.1.3")],
+  };
+
+  expect(resolveHeadlessConnectionString("0.0.0.0", 3773, { interfaces, platform: "win32" })).toBe(
+    "http://192.168.1.3:3773",
+  );
+  expect(
+    resolveHeadlessConnectionString("0.0.0.0", 3773, {
+      interfaces,
+      privateNetworkOnly: true,
+      platform: "win32",
+    }),
+  ).toBe("http://192.168.1.3:3773");
+  expect(
+    resolveHeadlessConnectionString("0.0.0.0", 3773, {
+      interfaces: { Mihomo: [ipv4("198.18.0.1")] },
+      platform: "win32",
+    }),
+  ).toBe("http://198.18.0.1:3773");
+  expect(
+    resolveHeadlessConnectionString("198.18.0.1", 3773, {
+      interfaces,
+      platform: "win32",
+    }),
+  ).toBe("http://198.18.0.1:3773");
+});
+
 it("targets the bound interface when the listener binds a specific address", () => {
   const hostFor = (ip: string) =>
     loopbackUrlHostForAddress(NetAddress.inetAddressFromIpStringUnsafe(ip, 3773));
