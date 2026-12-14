@@ -48,6 +48,7 @@ import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
+  codexViewedIdlePolicy,
   CodexProviderCapabilitiesV2,
   normalizeCodexThreadLoadModelSelection,
 } from "./Adapters/CodexAdapterV2.ts";
@@ -62,6 +63,7 @@ import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import * as ThreadViewers from "./ThreadViewers.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -519,6 +521,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: ProviderInstanceId.make("codex"),
     driver: CODEX_DRIVER,
+    viewedIdlePolicy: codexViewedIdlePolicy,
     getCapabilities: () => Effect.succeed(options.capabilities ?? CodexCapabilities),
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
     openSession: (input) =>
@@ -797,7 +800,10 @@ function layerTest(input: {
         ),
       ),
     ),
-  ).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+  ).pipe(
+    Layer.provideMerge(ThreadViewers.layer),
+    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
 }
 
 const fakeHttpServer = HttpServer.HttpServer.of({
@@ -2112,6 +2118,7 @@ it.effect(
 
 it.effect.each([
   { resume: "native resume", supportsNativeResume: true, minutes: 2 },
+  { resume: "native resume and a viewer", supportsNativeResume: true, viewed: true, minutes: 8 },
   { resume: "no native resume", supportsNativeResume: false, minutes: 30 },
   {
     resume: "restart resume but no turn resume",
@@ -2127,7 +2134,7 @@ it.effect.each([
   },
 ])(
   "ProviderSessionManagerV2 releases an idle session with $resume after $minutes minutes",
-  ({ supportsNativeResume, canResumeAfterRestart, minutes }) =>
+  ({ supportsNativeResume, canResumeAfterRestart, runtimeIdleTimeoutMs, viewed, minutes }) =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
       const capabilities = {
@@ -2148,9 +2155,28 @@ it.effect.each([
             yield* makeThreadCreatedEvent({ idAllocator, threadId, now: yield* DateTime.now }),
           ],
         });
-        yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        if (viewed) {
+          yield* (yield* ThreadViewers.ThreadViewers).view(threadId);
+          const thread = { idAllocator, threadId, providerSessionId, now: yield* DateTime.now };
+          const previous = makeProviderThread({ ...thread, nativeThreadId: "before-clear" });
+          yield* runtime.resumeThread({ providerThread: previous });
+          yield* manager.holdForTurnStart(
+            { providerSessionId, providerThreadId: previous.id, runOrdinal: 1 },
+            Effect.void,
+          );
+          yield* runtime.resumeThread({ providerThread: makeProviderThread(thread) });
+        }
         yield* TestClock.adjust(minutes * 60_000 - 1_000);
         assert.isTrue(yield* manager.isLive(providerSessionId));
+        if (viewed) {
+          assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, ["before-clear"]);
+        }
         yield* TestClock.adjust("1 second");
         assert.isFalse(yield* manager.isLive(providerSessionId));
       }).pipe(
@@ -5057,6 +5083,12 @@ it.effect.each([
           if (normalizeThreadLoadModelSelection === undefined && index > 0) resumeCount++;
           assert.equal((yield* Ref.get(state)).resumeCount, resumeCount, `${effort} effort reload`);
         }
+        // A viewed thread keeps the shared session warm past the default idle timeout.
+        yield* (yield* ThreadViewers.ThreadViewers).view(secondThreadId);
+        yield* TestClock.adjust("3 minutes");
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+        yield* resumeSecondThread;
+        assert.equal((yield* Ref.get(state)).resumeCount, resumeCount);
         yield* secondRuntime.resumeThread({
           providerThread: secondProviderThread,
           threadId: secondThreadId,
@@ -5144,8 +5176,7 @@ it.effect.each([
         ]);
 
         yield* manager.detach({ providerSessionId, threadId: secondThreadId });
-        yield* TestClock.adjust("1 second");
-        yield* Effect.yieldNow;
+        yield* TestClock.adjust("2 minutes");
         assert.equal((yield* Ref.get(state)).closeCount, 1);
       });
 
@@ -5153,7 +5184,6 @@ it.effect.each([
         Effect.provide(
           layerTest({
             state,
-            idleTimeoutMs: 1000,
             ...(normalizeThreadLoadModelSelection === undefined
               ? {}
               : { normalizeThreadLoadModelSelection }),
