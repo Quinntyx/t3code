@@ -47,6 +47,7 @@ import {
 } from "./thread-list-skeleton-state";
 import { useThreadSearch } from "../../state/queries";
 import { useThreadListV2ShelfPreferences } from "./use-thread-list-v2-shelf-preferences";
+import { showMoreOlderSettled } from "../../state/olderSettledShelf";
 import { useThreadListNow } from "./use-thread-list-now";
 import { usePendingThreadOrder } from "../../state/thread-order";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
@@ -314,6 +315,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     items: threadListV2Items,
     contentOnlyThreadKeys,
     olderSettledShelf,
+    olderSettledFailed,
   } = useThreadListV2({
     threads: launchingThreads,
     pendingTasks,
@@ -347,7 +349,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             hiddenCount: threadListV2Layout.hiddenSettledCount,
             ...(olderSettledShelf.loading
               ? { state: "loading" as const }
-              : olderSettledShelf.failed
+              : olderSettledFailed
                 ? { state: "failed" as const }
                 : {}),
           },
@@ -568,10 +570,9 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             pane="sidebar"
             hiddenCount={item.hiddenCount}
             {...(item.state === undefined ? {} : { state: item.state })}
-            onPress={() => {
-              olderSettledShelf.retry();
-              showMoreSettled();
-            }}
+            onPress={() =>
+              showMoreOlderSettled(olderSettledShelf, olderSettledFailed, showMoreSettled)
+            }
           />
         );
     }

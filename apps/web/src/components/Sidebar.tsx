@@ -617,7 +617,7 @@ function useSidebarThreads(input: {
     visibleCount: settledVisibleCount,
   });
   const listedSettledThreads = settledThreads.filter(olderSettledShelf.isListed);
-  useOlderSettledShelfGrowth(olderSettledShelf, listedSettledThreads);
+  const olderSettledFailed = useOlderSettledShelfGrowth(olderSettledShelf, listedSettledThreads);
   const settledCount = settledThreads.length + olderSettledShelf.unloadedCount();
   const visibleSettledThreads = (() => {
     const visible = listedSettledThreads.slice(0, settledVisibleCount);
@@ -710,6 +710,7 @@ function useSidebarThreads(input: {
     settledVisibleCount,
     settledCount,
     olderSettledShelf,
+    olderSettledFailed,
     hiddenSettledCount: Math.max(0, settledCount - visibleSettledThreads.length),
     showMoreSettled: () =>
       setSettledTail((current) => ({
@@ -1604,6 +1605,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     settledVisibleCount,
     settledCount,
     olderSettledShelf,
+    olderSettledFailed,
     hiddenSettledCount,
     showMoreSettled,
     settledShelfExpanded,
@@ -4299,7 +4301,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         onClick={() => {
                           if (olderSettledShelf.loading) return;
                           olderSettledShelf.retry();
-                          showMoreSettled();
+                          // A failed page was already counted when it was first asked for.
+                          if (!olderSettledFailed) showMoreSettled();
                         }}
                         className="flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground aria-disabled:cursor-default"
                       >
@@ -4307,7 +4310,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         <ChevronDownIcon aria-hidden className="size-4 shrink-0" />
                         {olderSettledShelf.loading
                           ? gt("Loading")
-                          : olderSettledShelf.failed
+                          : olderSettledFailed
                             ? gt("Could not load older threads. Retry")
                             : gt(
                                 "{count, plural, one {Show {count} more} other {Show {count} more}}",
@@ -4337,10 +4340,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         showMore={{
           count: Math.min(hiddenSettledCount, SETTLED_TAIL_PAGE_COUNT),
           loading: olderSettledShelf.loading,
-          failed: olderSettledShelf.failed,
+          failed: olderSettledFailed,
           run: () => {
             olderSettledShelf.retry();
-            showMoreSettled();
+            if (!olderSettledFailed) showMoreSettled();
           },
         }}
         onUnsettle={(thread) => {

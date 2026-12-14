@@ -26,7 +26,11 @@ import {
 } from "../../state/threads";
 import { filterFreshThreads } from "./thread-list-skeleton-state";
 import { sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
-import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../../state/olderSettledShelf";
+import {
+  showMoreOlderSettled,
+  useOlderSettledShelf,
+  useOlderSettledShelfGrowth,
+} from "../../state/olderSettledShelf";
 import {
   pendingThreadOrderAtom,
   threadDropBusyAtom,
@@ -239,7 +243,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     };
   }, [threads, configs, now, queuedThreadKeys, pendingOrder, workingShelfEnabled]);
   const listedSettled = sections.settled.filter(olderSettledShelf.isListed);
-  useOlderSettledShelfGrowth(olderSettledShelf, listedSettled);
+  const olderSettledFailed = useOlderSettledShelfGrowth(olderSettledShelf, listedSettled);
   const visibleSettled = listedSettled.slice(0, settledVisibleCount);
   const settledCount = sections.settled.length + olderSettledShelf.unloadedCount();
   const planners = useMemo(() => {
@@ -554,17 +558,18 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                           <Pressable
                             disabled={olderSettledShelf.loading}
                             className="flex-1 justify-center self-stretch"
-                            onPress={() => {
-                              olderSettledShelf.retry();
-                              setSettledVisibleCount(
-                                (count) => count + THREAD_LIST_V2_SETTLED_PAGE_COUNT,
-                              );
-                            }}
+                            onPress={() =>
+                              showMoreOlderSettled(olderSettledShelf, olderSettledFailed, () =>
+                                setSettledVisibleCount(
+                                  (count) => count + THREAD_LIST_V2_SETTLED_PAGE_COUNT,
+                                ),
+                              )
+                            }
                           >
                             <Text className="text-sm text-foreground-muted">
                               {olderSettledShelf.loading
                                 ? gt("Loading", { $context: "older threads are loading" })
-                                : olderSettledShelf.failed
+                                : olderSettledFailed
                                   ? gt("Could not load older threads. Retry")
                                   : gt(
                                       "{count, plural, one {Show more ({count} settled hidden)} other {Show more ({count} settled hidden)}}",
