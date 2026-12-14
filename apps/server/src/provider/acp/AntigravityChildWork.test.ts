@@ -216,7 +216,7 @@ const childAtWork = (profileDirectory: string) =>
       profileDirectory,
       rootSessionId: ROOT,
       toolCallIds: ["call_child"],
-    }),
+    }).pipe(Effect.map((report) => report.atWork)),
     readAntigravityDetachedChildrenAtWork({ profileDirectory, rootSessionId: ROOT }).pipe(
       Effect.map((children) => children.map((child) => child.nativeTaskId)),
     ),
@@ -713,7 +713,7 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           rootSessionId: ROOT,
           toolCallIds: ["call_alive", "call_killed"],
         }),
-      ).toEqual(["call_alive"]);
+      ).toEqual({ atWork: ["call_alive"], parked: [], ended: ["call_killed"] });
     }),
   );
 
@@ -763,7 +763,7 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           rootSessionId: ROOT,
           toolCallIds: ["call_idle"],
         }),
-      ).toEqual([]);
+      ).toEqual({ atWork: [], parked: [], ended: [] });
     }),
   );
 
@@ -1223,7 +1223,7 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
             rootSessionId: ROOT,
             toolCallIds: ["call_alive"],
           }),
-        ).toEqual(["call_alive"]);
+        ).toEqual({ atWork: ["call_alive"], parked: [], ended: [] });
         expect(
           yield* readAntigravityDetachedChildrenAtWork({
             profileDirectory: profile,
@@ -1235,6 +1235,7 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
             childSessionId: CHILD,
             title: LAUNCH.role,
             prompt: LAUNCH.prompt,
+            parked: false,
           },
         ]);
         const transcript = yield* readAntigravitySubagentTranscript({
@@ -1275,7 +1276,7 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
             rootSessionId: ROOT,
             toolCallIds: ["call_alive"],
           }),
-        ).toEqual([]);
+        ).toEqual({ atWork: [], parked: [], ended: [] });
         expect(
           yield* readAntigravityDetachedChildrenAtWork({
             profileDirectory: profile,
