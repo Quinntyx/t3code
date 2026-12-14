@@ -420,7 +420,12 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
   // lock key names the package manager location, so other drivers there keep their own package.
   const instancesSharingInstallation = Effect.fn(
     "ProviderMaintenanceRunner.instancesSharingInstallation",
-  )(function* (instanceId: ProviderInstanceId, provider: ProviderDriverKind, lockKey: string) {
+  )(function* (
+    instanceId: ProviderInstanceId,
+    provider: ProviderDriverKind,
+    lockKey: string,
+    installPath: string | undefined,
+  ) {
     const providers = yield* providerRegistry.getProviders;
     const shared = yield* Effect.forEach(
       providers.filter(
@@ -431,7 +436,10 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
           .getProviderMaintenanceCapabilitiesForInstance(candidate.instanceId, candidate.driver)
           .pipe(
             Effect.map((capabilities) =>
-              capabilities.update?.lockKey === lockKey ? [candidate.instanceId] : [],
+              capabilities.update?.lockKey === lockKey ||
+              (installPath !== undefined && capabilities.installPath === installPath)
+                ? [candidate.instanceId]
+                : [],
             ),
           ),
       { concurrency: "unbounded" },
@@ -679,7 +687,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               if (!alreadyCurrent) {
                 const result = yield* command
                   ? setRunningMessage("Waiting for running provider work to finish.").pipe(
-                      Effect.andThen(instancesSharingInstallation(instanceId, provider, lockKey)),
+                      Effect.andThen(instancesSharingInstallation(instanceId, provider, lockKey, fresh.installPath)),
                       Effect.flatMap((sharingInstances) =>
                         installationGate.update(
                           sharingInstances,
