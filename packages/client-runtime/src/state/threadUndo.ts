@@ -1,3 +1,8 @@
+import {
+  type OrchestrationV2AwaitedEventListener,
+  isTimeSnoozeListenerId,
+} from "@t3tools/contracts";
+
 // Shared across hook instances so sidebar, header and menu actions invalidate each other.
 const currentActions = new Map<string, symbol>();
 const listeners = new Set<() => void>();
@@ -51,7 +56,7 @@ export function planThreadUndo(
     readonly pinOrderKey?: string | null;
     readonly activeOrderKey?: string | null;
     readonly unsettledAt?: string | null;
-    readonly snoozedUntil?: string | null;
+    readonly snoozedEventListeners?: ReadonlyArray<OrchestrationV2AwaitedEventListener> | undefined;
   } | null,
 ): ThreadUndoPlan {
   if (action === "snooze") return [{ action: "unsnooze" }];
@@ -59,10 +64,16 @@ export function planThreadUndo(
     action: "pin",
     ...(thread?.pinOrderKey != null ? { orderKey: thread.pinOrderKey } : {}),
   };
+  const restoreSnoozeUntil =
+    thread?.snoozedEventListeners?.find(
+      (entry) =>
+        (entry.sourceKind === "timer" || isTimeSnoozeListenerId(entry.listenerId)) &&
+        typeof entry.nextFireAt === "string",
+    )?.nextFireAt ?? null;
   // Pinning clears snooze on the server; restore it after restoring pin placement.
   const snooze =
-    thread?.snoozedUntil != null
-      ? [{ action: "snooze" as const, snoozedUntil: thread.snoozedUntil }]
+    restoreSnoozeUntil != null
+      ? [{ action: "snooze" as const, snoozedUntil: restoreSnoozeUntil }]
       : [];
   if (action === "unpin") return [pin, ...snooze];
   // Settling clears a manual active position; pinned threads are placed by their pin instead.

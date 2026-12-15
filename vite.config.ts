@@ -311,6 +311,9 @@ export default defineConfig({
       // Test files only (the rule checks the filename).
       "t3code/no-polling-loop-in-tests": "error",
       "t3code/no-raw-mcp-registration": "error",
+      "t3code/no-raw-system-event-id-prefixes": "error",
+      "t3code/no-unyielded-effect-comparison": "error",
+      "t3code/require-event-bus-caller-authority": "error",
       "t3code/no-real-time-wait-in-tests": "error",
       "t3code/no-test-in-loop": "error",
       "t3code/no-test-timeout-or-unreasoned-skip": "error",

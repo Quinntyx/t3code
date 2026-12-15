@@ -10,7 +10,7 @@ import {
   ProviderThreadId,
   RunAttemptId,
   RunId,
-  ScheduledTaskId,
+  StreamEventId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2PlanArtifact,
@@ -794,7 +794,7 @@ describe("V2 session presentation", () => {
       attachments: [],
       createdBy: "agent" as const,
       creationSource: "mcp" as const,
-      scheduledTaskId: ScheduledTaskId.make("task-queued"),
+      triggerEventId: StreamEventId.make("event-queued"),
       senderThreadId: ThreadId.make("thread-agent-sender"),
     } satisfies OrchestrationV2TurnItem;
     for (const inputIntent of [
@@ -834,7 +834,7 @@ describe("V2 session presentation", () => {
     expect(promotedEntries[0]?.kind).toBe("message");
     if (promotedEntries[0]?.kind === "message") {
       expect(promotedEntries[0].message.inputIntent).toBe("turn_start");
-      expect(promotedEntries[0].message.scheduledTaskId).toBe("task-queued");
+      expect(promotedEntries[0].message.triggerEventId).toBe("event-queued");
       expect(promotedEntries[0].message.senderThreadId).toBe("thread-agent-sender");
     }
   });

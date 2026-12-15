@@ -2,7 +2,7 @@
 import { waitingOnAgents } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { threadRuntimeIsActive, type EnvironmentThreadShell } from "./models.ts";
 import { toSortableTimestamp } from "./threadSort.ts";
-import { effectiveSnoozed } from "./threadSettled.ts";
+import { effectiveSnoozed, threadSnoozeWakeAt } from "./threadSettled.ts";
 
 type ThreadKeyInput = Pick<EnvironmentThreadShell, "environmentId" | "id">;
 
@@ -175,7 +175,8 @@ type TrackedInboxThread = WorkingThreadInput &
       | "settledOverride"
       | "settledAt"
       | "snoozedAt"
-      | "snoozedUntil"
+      | "lastSnoozeWakeAt"
+      | "snoozedEventListeners"
       | "activeOrderKey"
       | "pendingGuestMessageCount"
     >
@@ -282,7 +283,7 @@ export function createInboxReturnTracker() {
                 thread.settledOverride,
                 thread.settledAt,
                 thread.snoozedAt,
-                thread.snoozedUntil,
+                threadSnoozeWakeAt(thread, { now: observedAt }),
                 thread.activeOrderKey,
               ])
             : null;

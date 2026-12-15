@@ -194,6 +194,11 @@ export function BotAvatarPickerModal({
     ? Math.max(CROP_VIEW_SIZE / loadedImage.width, CROP_VIEW_SIZE / loadedImage.height) * zoom
     : 1;
 
+  const goBack = () => {
+    if (mode === "crop") setLoadedImage(null);
+    setMode("choose");
+  };
+
   return (
     <Dialog
       open={open}
@@ -204,15 +209,30 @@ export function BotAvatarPickerModal({
     >
       <DialogPopup className="max-w-md">
         <DialogHeader>
-          <DialogTitle>
-            {mode === "crop" ? (
-              <T>Edit Image</T>
-            ) : mode === "emoji" ? (
-              <T>Choose Emoji</T>
-            ) : (
-              <T>Select an Image</T>
+          <div className="flex items-center gap-2">
+            {mode === "choose" ? null : (
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                aria-label={gt("Back")}
+                onClick={goBack}
+              >
+                <ArrowLeftIcon className="size-3.5" />
+              </Button>
             )}
-          </DialogTitle>
+            <DialogTitle>
+              <span>
+                {mode === "crop" ? (
+                  <T>Edit Image</T>
+                ) : mode === "emoji" ? (
+                  <T>Choose Emoji</T>
+                ) : (
+                  <T>Select an Image</T>
+                )}
+              </span>
+            </DialogTitle>
+          </div>
         </DialogHeader>
 
         <DialogPanel>
@@ -407,27 +427,8 @@ export function BotAvatarPickerModal({
 
         {mode === "crop" ? (
           <DialogFooter>
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                setMode("choose");
-                setLoadedImage(null);
-              }}
-            >
-              <ArrowLeftIcon className="mr-1 size-3.5" />
-              <T>Back</T>
-            </Button>
             <Button type="button" size="sm" onClick={handleApplyCrop}>
               <T>Apply</T>
-            </Button>
-          </DialogFooter>
-        ) : mode === "emoji" ? (
-          <DialogFooter>
-            <Button type="button" size="sm" variant="ghost" onClick={() => setMode("choose")}>
-              <ArrowLeftIcon className="mr-1 size-3.5" />
-              <T>Back</T>
             </Button>
           </DialogFooter>
         ) : null}

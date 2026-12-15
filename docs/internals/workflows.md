@@ -12,7 +12,7 @@ obvious from it.
 **The engine is Effect's, in the server's database.** `effect/workflow` on one runner journals
 runs in tables it creates itself. Runs, steps, waits and kept signals are rows of ours beside them,
 not orchestration events: the event store knows projects and threads, a run is neither, and its
-journal is the engine's to read. Clients follow runs the way they follow scheduled tasks, by a
+journal is the engine's to read. Clients follow runs the way they follow the event stream, by a
 list that is sent again when something changes.
 
 **Off until turned on, then until something is defined.** Workflows are a Labs setting,

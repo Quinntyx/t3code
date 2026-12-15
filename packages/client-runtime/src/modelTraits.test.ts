@@ -4,6 +4,24 @@ import { describe, expect, it } from "vite-plus/test";
 import { buildTraitsTriggerDisplay, getDescriptorStringValue } from "./modelTraits.ts";
 
 describe("buildTraitsTriggerDisplay", () => {
+  it.each(["fast", "priority"])("keeps the Fast indicator for disambiguated %s", (currentValue) => {
+    expect(
+      buildTraitsTriggerDisplay({
+        descriptors: [
+          {
+            id: "serviceTier",
+            type: "select",
+            label: "Speed",
+            currentValue,
+            options: ["fast", "priority"].map((id) => ({ id, label: `Fast (${id})` })),
+          },
+        ],
+        primarySelectDescriptorId: null,
+        ultrathinkPromptControlled: false,
+      }),
+    ).toMatchObject({ label: `Fast (${currentValue})`, speedLabel: "Fast" });
+  });
+
   it.each([
     { currentValue: undefined, defaultValue: undefined, value: null, label: "Thinking" },
     { currentValue: undefined, defaultValue: "high", value: "high", label: "High" },

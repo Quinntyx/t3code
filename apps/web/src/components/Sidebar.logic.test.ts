@@ -1006,7 +1006,17 @@ describe("getFallbackThreadIdAfterDelete", () => {
   it.each([
     [
       "snoozed",
-      { snoozedUntil: "2099-01-01T00:00:00.000Z", snoozedAt: "2026-03-09T10:06:00.000Z" },
+      {
+        snoozedEventListeners: [
+          {
+            listenerId: "evtlis:snooze:parked" as never,
+            label: "Snooze",
+            sourceKind: "timer" as const,
+            nextFireAt: "2099-01-01T00:00:00.000Z",
+          },
+        ],
+        snoozedAt: "2026-03-09T10:06:00.000Z",
+      },
     ],
     ["delegated", { id: ThreadId.make("thread-delegated") }],
     ["settled", { settledOverride: "settled", settledAt: "2026-03-09T10:06:00.000Z" }],
@@ -1288,7 +1298,18 @@ describe("navigation after parking a thread", () => {
           now: "2026-09-12T10:00:00.000Z",
           thread: {
             settledOverride,
-            snoozedUntil,
+            ...(snoozedUntil !== null
+              ? {
+                  snoozedEventListeners: [
+                    {
+                      listenerId: "evtlis:snooze:thread" as never,
+                      label: "Snooze",
+                      sourceKind: "timer" as const,
+                      nextFireAt: snoozedUntil,
+                    },
+                  ],
+                }
+              : {}),
             snoozedAt: null,
             session: null,
             latestTurn: null,

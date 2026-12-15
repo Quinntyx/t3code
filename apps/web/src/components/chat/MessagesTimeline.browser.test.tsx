@@ -14,7 +14,7 @@ import {
   RunId,
   RuntimeRequestId,
   TurnItemId,
-  ScheduledTaskId,
+  StreamEventId,
   ThreadId,
   type OrchestrationV2Subagent,
 } from "@t3tools/contracts";
@@ -221,12 +221,12 @@ async function click(element: HTMLElement) {
   await act(async () => element.click());
 }
 
-function setup({ scheduledTasks = [] as ReadonlyArray<{ id: string; title: string }> } = {}) {
+function setup({ events = [] as ReadonlyArray<{ id: string; title: string }> } = {}) {
   environmentQuery.error = "Pull request not found";
-  environmentQuery.data = { tasks: scheduledTasks };
+  environmentQuery.data = { upcomingEvents: events };
 }
 
-const TASK_ID = ScheduledTaskId.make("task-1");
+const EVENT_ID = StreamEventId.make("event-1");
 const AUTOMATION_PROMPT = "Triage the inbox\n\nLabel every new issue and close duplicates.";
 
 describe("MessagesTimeline work rows", () => {
@@ -551,7 +551,7 @@ describe("MessagesTimeline messages", () => {
     // Folded messages at both ends: their headings must not live inside the fold.
     const entries = Array.from({ length: 120 }, (_, index) =>
       index === 0
-        ? message("First turn", { scheduledTaskId: TASK_ID }, "turn-0")
+        ? message("First turn", { triggerEventId: EVENT_ID }, "turn-0")
         : index === 119
           ? message(
               "Last turn",
@@ -1421,13 +1421,13 @@ describe("MessagesTimeline citations", () => {
   });
 });
 
-describe("MessagesTimeline automation prompts", () => {
-  it("folds an automation prompt into a bubble titled by its task", async () => {
-    setup({ scheduledTasks: [{ id: TASK_ID, title: "Nightly triage" }] });
+describe("MessagesTimeline event-trigger prompts", () => {
+  it("folds an event-trigger prompt into a bubble titled by its event", async () => {
+    setup({ events: [{ id: EVENT_ID, title: "Nightly triage" }] });
     await using screen = await renderTimeline([
-      message(AUTOMATION_PROMPT, { scheduledTaskId: TASK_ID }),
+      message(AUTOMATION_PROMPT, { triggerEventId: EVENT_ID }),
     ]);
-    const row = screen.button(/^Automation/);
+    const row = screen.button(/^Event trigger/);
     expect(row.textContent).toContain("Nightly triage");
     expect(row.getAttribute("aria-expanded")).toBe("false");
     expect(screen.text()).not.toContain("close duplicates");
@@ -1435,37 +1435,37 @@ describe("MessagesTimeline automation prompts", () => {
     await click(row);
     expect(screen.text()).toContain("Label every new issue and close duplicates.");
     const link = [...screen.container.querySelectorAll("a")].find(
-      (anchor) => anchor.textContent === "Open automation",
+      (anchor) => anchor.textContent === "Open event",
     );
-    expect(link?.getAttribute("href")).toContain(`taskId=${TASK_ID}`);
+    expect(link?.getAttribute("href")).toContain(`eventId=${EVENT_ID}`);
     expect(screen.buttons(/copy/i)).not.toHaveLength(0);
   });
 
-  it("falls back to the prompt's first line without a task title", async () => {
+  it("falls back to the prompt's first line without an event title", async () => {
     setup();
     await using screen = await renderTimeline([
-      message(AUTOMATION_PROMPT, { scheduledTaskId: TASK_ID }),
+      message(AUTOMATION_PROMPT, { triggerEventId: EVENT_ID }),
     ]);
-    expect(screen.button(/^Automation/).textContent).toContain("Triage the inbox");
+    expect(screen.button(/^Event trigger/).textContent).toContain("Triage the inbox");
   });
 
   it("leaves ordinary user messages as full bubbles", async () => {
     setup();
     await using screen = await renderTimeline([message(AUTOMATION_PROMPT)]);
-    expect(screen.buttons(/^Automation/)).toHaveLength(0);
+    expect(screen.buttons(/^Event trigger/)).toHaveLength(0);
     expect(screen.text()).toContain("Label every new issue and close duplicates.");
   });
 
-  it("reveals a find match beyond the folded automation prompt's initial viewport", async () => {
+  it("reveals a find match beyond the folded event-trigger prompt's initial viewport", async () => {
     setup();
     const prompt = `${"Inspect the next item.\n\n".repeat(16)}Close duplicates.`;
-    await using screen = await renderTimeline([message(prompt, { scheduledTaskId: TASK_ID })], {
+    await using screen = await renderTimeline([message(prompt, { triggerEventId: EVENT_ID })], {
       findExpanded: true,
       findQuery: "duplicates",
       activeFindMatch: { entryId: "entry-message-1", runId: null, occurrence: 0 },
     });
     await vi.waitFor(() =>
-      expect(screen.button(/^Automation/).getAttribute("aria-expanded")).toBe("true"),
+      expect(screen.button(/^Event trigger/).getAttribute("aria-expanded")).toBe("true"),
     );
     const { range } = collectThreadFindRanges(screen.container, "duplicates")[0]!;
     const details = screen.container.querySelector("[data-thread-find-text]")!;
@@ -1477,14 +1477,14 @@ describe("MessagesTimeline automation prompts", () => {
     );
   });
 
-  it("shows edit-from-here once an automation prompt is expanded", async () => {
+  it("shows edit-from-here once an event-trigger prompt is expanded", async () => {
     setup();
     const runId = RunId.make("run-1");
     await using screen = await renderTimeline(
       [
         message(
           AUTOMATION_PROMPT,
-          { scheduledTaskId: TASK_ID, runId, inputIntent: "turn_start" },
+          { triggerEventId: EVENT_ID, runId, inputIntent: "turn_start" },
           "user-1",
         ),
         message("Done", { role: "assistant", runId }, "assistant-1"),
@@ -1506,7 +1506,7 @@ describe("MessagesTimeline automation prompts", () => {
       },
     );
     expect(screen.buttons("Edit from here")).toHaveLength(0);
-    await click(screen.button(/^Automation/));
+    await click(screen.button(/^Event trigger/));
     expect(screen.buttons("Edit from here")).toHaveLength(1);
   });
 });

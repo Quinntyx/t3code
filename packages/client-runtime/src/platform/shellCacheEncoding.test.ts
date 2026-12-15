@@ -156,7 +156,7 @@ describe("cooperative shell cache encoding", () => {
           : {
               ...base,
               id: ThreadId.make(`row-${index}`),
-              snoozedUntil: DateTime.add(NOW, { minutes: index }),
+              snoozedAt: DateTime.add(NOW, { minutes: index }),
               pinnedAt: index % 2 === 0 ? null : NOW,
             };
       const mixed = {
@@ -176,7 +176,7 @@ describe("cooperative shell cache encoding", () => {
       expect(parsed.snapshot.threads).toHaveLength(65);
       expect(parsed.snapshot.threads[63]).not.toHaveProperty("titleRegeneration");
       expect(parsed.snapshot.threads[63]).not.toHaveProperty("unsettledAt");
-      expect(parsed.snapshot.threads[64].snoozedUntil).toBe(
+      expect(parsed.snapshot.threads[64].snoozedAt).toBe(
         DateTime.formatIso(DateTime.add(NOW, { minutes: 64 })),
       );
       expect(parsed.snapshot.archivedThreads).toHaveLength(33);

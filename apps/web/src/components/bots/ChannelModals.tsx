@@ -10,21 +10,14 @@ import type {
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT, useMessages } from "gt-react";
-import {
-  BellIcon,
-  CheckIcon,
-  PauseIcon,
-  PlayIcon,
-  PlusIcon,
-  Trash2Icon,
-  UsersIcon,
-} from "lucide-react";
+import { BellIcon, CheckIcon, PlusIcon, Trash2Icon, UsersIcon } from "lucide-react";
 import { useState } from "react";
 
 import { cn } from "../../lib/utils";
 import { useEnvironmentEvents } from "../../state/bots";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { EventListenerControlsMenu, EventListenerToggleSwitch } from "./EventListenerControlsMenu";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -86,6 +79,7 @@ export function EditChannelModal({
               room={room}
               bots={bots}
               categories={categories}
+              allowEnvironmentSelection={false}
               onSaved={() => onOpenChange(false)}
               onDeleted={() => onOpenChange(false)}
               onCancel={() => onOpenChange(false)}
@@ -380,13 +374,11 @@ function ChannelListenersEditor(props: {
       (listener.action.kind === "room_message" && listener.action.roomId === room.id),
   );
 
-  // Sources restricted to "Specific bots" cannot publish directly into a shared channel.
+  // Bot-scoped sources cannot publish directly into a shared channel.
   const eligibleSources = sources.filter((source) => {
-    if (source.config.kind === "thread") return false;
     if (source.scope.kind === "bot") return false;
     if (source.scope.kind === "channel" && source.scope.roomId !== room.id) return false;
-    const targets = source.targetBotIds;
-    return targets === undefined || targets === null;
+    return true;
   });
   const selectedSource = eligibleSources.find((source) => source.id === sourceId) ?? null;
   const defaultPattern = defaultEventPatternForSource(selectedSource);
@@ -582,6 +574,7 @@ function ChannelListenersEditor(props: {
                   {!listener.enabled ? (
                     <span className="shrink-0 rounded border border-border px-1 text-3xs text-muted-foreground">
                       <T>Paused</T>
+                      {(listener.bufferedCount ?? 0) > 0 ? ` (${listener.bufferedCount})` : null}
                     </span>
                   ) : null}
                 </div>
@@ -595,30 +588,31 @@ function ChannelListenersEditor(props: {
                   ) : null}
                 </p>
               </div>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-micro"
-                aria-label={listener.enabled ? gt("Pause listener") : gt("Resume listener")}
+              <EventListenerControlsMenu
+                environmentId={environmentId}
+                listener={listener}
+                disabled={busy}
+              />
+              <EventListenerToggleSwitch
+                listener={listener}
+                variant="icon-button"
                 disabled={busy || !canManage}
-                onClick={() => {
+                onToggle={(enabled, options) => {
                   setBusy(true);
                   void setListenerEnabled({
                     environmentId,
-                    input: { listenerId: listener.id, enabled: !listener.enabled },
+                    input: {
+                      listenerId: listener.id,
+                      enabled,
+                      ...(options?.discardBuffered === true ? { discardBuffered: true } : {}),
+                    },
                   })
                     .then((result) =>
                       unwrapBotCommandResult(result, gt("Could not update listener"), m),
                     )
                     .finally(() => setBusy(false));
                 }}
-              >
-                {listener.enabled ? (
-                  <PauseIcon className="size-3" />
-                ) : (
-                  <PlayIcon className="size-3" />
-                )}
-              </Button>
+              />
               <Button
                 type="button"
                 variant="ghost"

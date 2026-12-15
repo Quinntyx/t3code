@@ -1404,6 +1404,15 @@ export const CloudSpeechCredentials = Schema.Struct({
   openrouter: CloudSpeechCredential,
 });
 
+export const DEFAULT_PROCEDURAL_PROMPT_MAX_CHARS = 32_000;
+export const MIN_PROCEDURAL_PROMPT_MAX_CHARS = 1_000;
+export const MAX_PROCEDURAL_PROMPT_MAX_CHARS = 500_000;
+
+export const ProceduralPromptMaxChars = Schema.Int.check(
+  Schema.isGreaterThanOrEqualTo(MIN_PROCEDURAL_PROMPT_MAX_CHARS),
+  Schema.isLessThanOrEqualTo(MAX_PROCEDURAL_PROMPT_MAX_CHARS),
+);
+
 export const ServerSettings = Schema.Struct({
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
@@ -1510,11 +1519,10 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
   idleCompaction: Schema.optionalKey(IdleCompactionMode),
-  snoozeLimitedThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   autoResumeLimitedThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  /** Resume limited threads that have a linked pull request before the rest. */
-  autoResumePullRequestThreadsFirst: Schema.Boolean.pipe(
-    Schema.withDecodingDefault(Effect.succeed(false)),
+  /** Max characters injected inline for server-generated procedural prompts before spilling to durable thread storage. */
+  proceduralPromptMaxChars: ProceduralPromptMaxChars.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_PROCEDURAL_PROMPT_MAX_CHARS)),
   ),
   snoozePresets: SnoozePresetSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SNOOZE_PRESETS)),
@@ -2008,8 +2016,7 @@ export const ServerSettingsPatch = Schema.Struct({
   sidebarAutoSettleKeepPullRequests: Schema.optionalKey(Schema.Boolean),
   sidebarAutoSettleOnMerge: Schema.optionalKey(Schema.Boolean),
   autoResumeLimitedThreads: Schema.optionalKey(Schema.Boolean),
-  autoResumePullRequestThreadsFirst: Schema.optionalKey(Schema.Boolean),
-  snoozeLimitedThreads: Schema.optionalKey(Schema.Boolean),
+  proceduralPromptMaxChars: Schema.optionalKey(ProceduralPromptMaxChars),
   snoozePresets: Schema.optionalKey(SnoozePresetSettings),
   hiddenThreadTags: Schema.optionalKey(Schema.Array(Schema.String)),
   hideTaggedThreads: Schema.optionalKey(Schema.Boolean),

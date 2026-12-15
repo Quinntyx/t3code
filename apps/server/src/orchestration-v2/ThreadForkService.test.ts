@@ -59,7 +59,14 @@ function makeSourceThread(): OrchestrationV2AppThread {
     settledOverride: null,
     settledAt: null,
     lastVisitedAt: null,
-    snoozedUntil,
+    snoozedEventListeners: [
+      {
+        listenerId: `evtlis:snooze:${sourceThreadId}` as never,
+        label: "Snooze",
+        sourceKind: "timer",
+        nextFireAt: DateTime.formatIso(snoozedUntil),
+      },
+    ],
     snoozedAt,
     deletedAt: null,
   };
@@ -159,7 +166,7 @@ it.effect("resets a fork's pin, snooze, settle and delegation state but keeps it
       thread: sourceThread,
     });
 
-    assert.isNull(result.targetThread.snoozedUntil);
+    assert.isEmpty(result.targetThread.snoozedEventListeners ?? []);
     assert.isNull(result.targetThread.snoozedAt);
     assert.isNull(result.targetThread.lastSnoozeWakeAt);
     assert.isNull(result.targetThread.pinnedAt);

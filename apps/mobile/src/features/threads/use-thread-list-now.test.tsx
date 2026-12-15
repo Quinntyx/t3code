@@ -11,7 +11,10 @@ const iso = (secondsIntoMinute: number) =>
 it("wakes for each snooze that expires within the same minute", async () => {
   using _timers = { [Symbol.dispose]: () => vi.useRealTimers() };
   vi.useFakeTimers({ now: MINUTE_MS + 10_000 });
-  const threads = [{ snoozedUntil: iso(30) }, { snoozedUntil: iso(40) }];
+  const threads = [
+    { snoozedEventListeners: [{ nextFireAt: iso(30) }] },
+    { snoozedEventListeners: [{ nextFireAt: iso(40) }] },
+  ];
   const seen: string[] = [];
   function Probe() {
     const now = useThreadListNow(threads);

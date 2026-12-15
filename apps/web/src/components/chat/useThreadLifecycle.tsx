@@ -30,6 +30,8 @@ import {
 import {
   effectiveSnoozed,
   snoozeWakeLabel,
+  threadSnoozeEventLabel,
+  threadSnoozeWakeAt,
   threadWokeAt,
 } from "@t3tools/client-runtime/state/thread-settled";
 import {
@@ -108,8 +110,6 @@ interface ThreadLifecycleInput {
   readonly threadDetailRef: ScopedThreadRef | null;
   readonly activeThreadKey: string | null;
   readonly activeThreadShell: EnvironmentThreadShell | null;
-  /** The usage-limit recovery banner shows this snooze and its Wake now. */
-  readonly limitRecoveryHoldsSnooze: boolean;
   readonly activeLatestRun: EnvironmentThreadShell["latestRun"];
   readonly activeProjectCwd: string | null;
   readonly serverConfig: EnvironmentServerConfig | null;
@@ -165,7 +165,6 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     activeThreadKey,
     activeThreadShell,
     activeLatestRun,
-    limitRecoveryHoldsSnooze,
     activeProjectCwd,
     serverConfig,
     runtimeMode,
@@ -214,9 +213,15 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   const activeThreadPinned = serverConfigLoaded && activeThreadShell?.pinnedAt != null;
   // A clock read in render would stay frozen in the compiler's cache, so the
   // snooze checks read a snapshot that moves when the wake time changes or passes.
-  const snoozeClock = new Date(
-    useNowAfter(Date.parse(activeThreadShell?.snoozedUntil ?? "") || null),
-  ).toISOString();
+  let nextWakeMs: number | null = null;
+  for (const listener of activeThreadShell?.snoozedEventListeners ?? []) {
+    if (listener.nextFireAt == null) continue;
+    const ms = Date.parse(listener.nextFireAt);
+    if (!Number.isNaN(ms) && (nextWakeMs === null || ms < nextWakeMs)) {
+      nextWakeMs = ms;
+    }
+  }
+  const snoozeClock = new Date(useNowAfter(nextWakeMs)).toISOString();
   const activeThreadSnoozed =
     activeThreadShell !== null &&
     serverConfigLoaded &&
@@ -291,24 +296,10 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     const threadKey = scopedThreadKey(activeThreadRef);
     setUnsnoozingThreadKey(threadKey);
     // Commands settle into a result, so this always runs.
-    const recovery = activeThreadShell?.limitRecovery;
-    const recoveryOwnsSnooze =
-      recovery?.snooze === true &&
-      recovery.runId === activeThreadShell?.latestRun?.runId &&
-      activeThreadShell?.snoozedUntil != null &&
-      Date.parse(activeThreadShell.snoozedUntil) === Date.parse(recovery.resetAt);
-    const result = recoveryOwnsSnooze
-      ? await updateThreadMetadata({
-          environmentId: activeThreadRef.environmentId,
-          input: {
-            threadId: activeThreadRef.threadId,
-            limitRecovery: { runId: recovery.runId, resetAt: recovery.resetAt, snooze: false },
-          },
-        })
-      : await unsnoozeThreadMutation({
-          environmentId: activeThreadRef.environmentId,
-          input: { threadId: activeThreadRef.threadId, reason: "user" },
-        });
+    const result = await unsnoozeThreadMutation({
+      environmentId: activeThreadRef.environmentId,
+      input: { threadId: activeThreadRef.threadId, reason: "user" },
+    });
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
       toastManager.add(
@@ -655,29 +646,37 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       )
     : null;
   // The relative times read the clock; nowMinute re-renders them on the minute.
-  const snoozedUntil = activeThreadShell?.snoozedUntil ?? null;
   const settledAt = activeThreadShell?.settledAt ?? null;
   // Same rounding as the sidebar's snoozed shelf, so both read the same hour.
   const snoozeNow = `${nowMinute}:00.000Z`;
+  const snoozeWakeAt = activeThreadShell
+    ? threadSnoozeWakeAt(activeThreadShell, { now: snoozeNow })
+    : null;
+  const snoozeEventLabel = activeThreadShell ? threadSnoozeEventLabel(activeThreadShell) : null;
   const snoozeWake =
-    snoozedUntil && Date.parse(snoozedUntil) > Date.parse(snoozeNow)
-      ? snoozeWakeLabel(snoozedUntil, { now: snoozeNow }, messages)
+    snoozeWakeAt && Date.parse(snoozeWakeAt) > Date.parse(snoozeNow)
+      ? snoozeWakeLabel(snoozeWakeAt, { now: snoozeNow }, messages)
       : null;
   const threadStatusLine = activeThreadSnoozed ? (
-    limitRecoveryHoldsSnooze ? null : (
-      <ThreadStatusLine
-        icon={<AlarmClockIcon />}
-        label={
-          snoozeWake
-            ? gt("Snoozed, {remaining} left", { remaining: snoozeWake })
-            : gt("Snoozed", { $context: "thread status" })
-        }
-        clockMinute={nowMinute}
-        actionLabel={isUnsnoozing ? gt("Waking...") : gt("Wake now")}
-        actionDisabled={!canOperateThread || isUnsnoozing}
-        onAction={() => void handleUnsnoozeActiveThreadStable()}
-      />
-    )
+    <ThreadStatusLine
+      icon={<AlarmClockIcon />}
+      label={
+        snoozeEventLabel && snoozeWake
+          ? gt("Snoozed on {event}, {remaining} left", {
+              event: snoozeEventLabel,
+              remaining: snoozeWake,
+            })
+          : snoozeEventLabel
+            ? gt("Snoozed on {event}", { event: snoozeEventLabel })
+            : snoozeWake
+              ? gt("Snoozed, {remaining} left", { remaining: snoozeWake })
+              : gt("Snoozed", { $context: "thread status" })
+      }
+      clockMinute={nowMinute}
+      actionLabel={isUnsnoozing ? gt("Waking...") : gt("Wake now")}
+      actionDisabled={!canOperateThread || isUnsnoozing}
+      onAction={() => void handleUnsnoozeActiveThreadStable()}
+    />
   ) : activeThreadSettled ? (
     <ThreadStatusLine
       icon={<CheckCircle2Icon />}

@@ -101,13 +101,13 @@ describe("searchSettings", () => {
   });
 
   it("finds the Event queue and Event sources pages under Bots", () => {
-    expect(searchSettings("scheduled tasks")[0]).toMatchObject({
-      id: "scheduled-tasks",
-      to: "/settings/scheduled-tasks",
+    expect(searchSettings("scheduled events")[0]).toMatchObject({
+      id: "event-queue",
+      to: "/settings/event-queue",
     });
     expect(searchSettings("event queue")[0]).toMatchObject({
-      id: "scheduled-tasks",
-      to: "/settings/scheduled-tasks",
+      id: "event-queue",
+      to: "/settings/event-queue",
     });
     expect(searchSettings("event sources")[0]).toMatchObject({
       id: "event-sources",

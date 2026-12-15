@@ -14,6 +14,7 @@ import {
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
+  timeSnoozeListenerId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -148,7 +149,16 @@ it.effect.each([["sql", layerSql]] as const)(
       const store = yield* ProjectionStore.ProjectionStoreV2;
       const threadId = yield* createThread("snoozed-question-approval", {
         snoozedAt: now,
-        snoozedUntil: DateTime.add(now, { days: 1 }),
+        snoozedEventListeners: [
+          {
+            listenerId: timeSnoozeListenerId(
+              ThreadId.make("thread:settlement:snoozed-question-approval"),
+            ),
+            label: "Snooze",
+            sourceKind: "timer",
+            nextFireAt: DateTime.formatIso(DateTime.add(now, { days: 1 })),
+          },
+        ],
       });
       const question: OrchestrationV2RuntimeRequest = {
         id: RuntimeRequestId.make("question"),
@@ -275,12 +285,26 @@ it.effect(
       });
       yield* createRun(
         yield* createThread("snoozed", {
-          snoozedUntil: DateTime.add(now, { days: 1 }),
+          snoozedEventListeners: [
+            {
+              listenerId: timeSnoozeListenerId(ThreadId.make("thread:settlement:snoozed")),
+              label: "Snooze",
+              sourceKind: "timer",
+              nextFireAt: DateTime.formatIso(DateTime.add(now, { days: 1 })),
+            },
+          ],
           snoozedAt: now,
         }),
       );
       const woke = yield* createThread("woke", {
-        snoozedUntil: DateTime.add(now, { days: 1 }),
+        snoozedEventListeners: [
+          {
+            listenerId: timeSnoozeListenerId(ThreadId.make("thread:settlement:woke")),
+            label: "Snooze",
+            sourceKind: "timer",
+            nextFireAt: DateTime.formatIso(DateTime.add(now, { days: 1 })),
+          },
+        ],
         snoozedAt: DateTime.subtract(old, { days: 1 }),
       });
       yield* createRun(woke, "failed");

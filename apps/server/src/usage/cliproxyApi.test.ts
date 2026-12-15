@@ -1000,15 +1000,60 @@ describe("CLIProxyAPI v8 provider discovery", () => {
   it.effect("reads the hub's exposed model catalog", () =>
     Effect.gen(function* () {
       const api = yield* fixture({ v8: { ...v8, models: v8Management.models } }).api;
-      expect(yield* api.readModels(config)).toEqual([
-        "deepseek-v4.1-flash:fast",
-        "explode-mid",
-        "hot-reloaded-alias",
-        "mid-stream-route",
-        "mimo-v2.6-pro",
-        "my-custom-model",
-        "my-custom-model:fast",
-        "z-ai/glm-5.3-flash",
+      expect(yield* api.readModels(config)).toEqual(
+        [
+          "deepseek-v4.1-flash:fast",
+          "explode-mid",
+          "hot-reloaded-alias",
+          "mid-stream-route",
+          "mimo-v2.6-pro",
+          "my-custom-model",
+          "my-custom-model:fast",
+          "z-ai/glm-5.3-flash",
+        ].map((id) => ({ id })),
+      );
+      const tiered = yield* fixture({
+        v8: {
+          ...v8,
+          models: {
+            data: [
+              {
+                id: "gpt-6.2-sol",
+                service_tiers: [
+                  { id: "priority", name: "Fast", description: "2x speed" },
+                  { id: "ultrafast", name: null, description: null },
+                  { id: "priority", name: "Duplicate" },
+                  { id: "default", name: "Standard" },
+                  { id: 7 },
+                  { id: " " },
+                  null,
+                ],
+              },
+              { id: "deepseek-v4.1-flash-1017" },
+              { id: "deepseek-v4.1-flash-1017", service_tiers: [{ id: " fast " }] },
+              { id: "mimo-v2.6-pro", service_tiers: [] },
+              { id: "explode-mid", service_tiers: null },
+              { id: "z-ai/glm-5.3-flash", service_tiers: "fast" },
+              { id: " padded-model " },
+              { id: " " },
+              { id: null },
+              "not a model",
+            ],
+          },
+        },
+      }).api;
+      expect(yield* tiered.readModels(config)).toEqual([
+        {
+          id: "gpt-6.2-sol",
+          serviceTiers: [
+            { id: "priority", name: "Fast", description: "2x speed" },
+            { id: "ultrafast", name: "Ultrafast" },
+          ],
+        },
+        { id: "deepseek-v4.1-flash-1017", serviceTiers: [{ id: "fast", name: "Fast" }] },
+        { id: "mimo-v2.6-pro" },
+        { id: "explode-mid" },
+        { id: "z-ai/glm-5.3-flash" },
       ]);
       const legacy = yield* fixture().api;
       expect((yield* Effect.flip(legacy.readModels(config))).detail).toBe(

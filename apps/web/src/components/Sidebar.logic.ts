@@ -35,7 +35,9 @@ import {
 import type { SidebarProjectSortOrder, SidebarThreadSortOrder } from "@t3tools/contracts/settings";
 import type { AsyncResult } from "effect/reactivity";
 import {
+  clearThreadSnoozeFields,
   effectiveSnoozed,
+  threadSnoozeWakeAt,
   hasUnseenRunFailure,
   type ThreadSnoozeShell,
 } from "@t3tools/client-runtime/state/thread-settled";
@@ -147,13 +149,26 @@ export function setFileDragActive(setActive: (active: boolean) => void, active: 
  * thread leaves the shelf on time without a per-second clock.
  */
 export function useSnoozeWakeClock(
-  threads: ReadonlyArray<{ readonly snoozedUntil?: string | null | undefined }>,
+  threads: ReadonlyArray<{
+    readonly snoozedEventListeners?:
+      | ReadonlyArray<{ readonly nextFireAt?: string | null | undefined }>
+      | undefined;
+  }>,
 ): number {
   const [clockMs, setClockMs] = React.useState(() => Date.now());
+  const nowIso = new Date(clockMs).toISOString();
   const wakeTimes: number[] = [];
   let nextWakeAt: number | null = null;
   for (const thread of threads) {
-    const wakeAt = thread.snoozedUntil == null ? Number.NaN : Date.parse(thread.snoozedUntil);
+    const wakeIso = threadSnoozeWakeAt(
+      {
+        snoozedEventListeners: thread.snoozedEventListeners as
+          | ReadonlyArray<import("@t3tools/contracts").OrchestrationV2AwaitedEventListener>
+          | undefined,
+      },
+      { now: nowIso },
+    );
+    const wakeAt = wakeIso == null ? Number.NaN : Date.parse(wakeIso);
     if (!(wakeAt > clockMs)) continue;
     wakeTimes.push(wakeAt);
     if (nextWakeAt === null || wakeAt < nextWakeAt) nextWakeAt = wakeAt;
@@ -537,14 +552,14 @@ export function applySidebarThreadDrop<
     | "pinOrderKey"
     | "activeOrderKey"
     | "snoozedAt"
-    | "snoozedUntil"
+    | "snoozedEventListeners"
     | "settledAt"
     | "settledOverride"
     | "unsettledAt"
   >,
 >(thread: T, section: "pinned" | "active" | "settled", now: string, orderKey?: string): T {
   const wasSettled = thread.settledOverride === "settled";
-  const awake = { ...thread, snoozedAt: null, snoozedUntil: null };
+  const awake = { ...thread, ...clearThreadSnoozeFields() };
   if (section === "settled") {
     return {
       ...awake,

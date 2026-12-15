@@ -1,3 +1,4 @@
+import { resolveTriggerEventTitle } from "@t3tools/client-runtime/event-bus";
 import { CollapsibleUserMessageBody } from "./CollapsibleUserMessageBody";
 import { msg, T, useGT, useLocale, useMessages } from "gt-react-native";
 import { m } from "../../i18n/messages";
@@ -92,6 +93,7 @@ import {
   type RunId,
   type ScheduledTaskId,
   type ScopedThreadRef,
+  type StreamEventId,
 } from "@t3tools/contracts";
 import type { ToolCallVisibility } from "@t3tools/contracts/settings";
 import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
@@ -1817,6 +1819,7 @@ function ThreadAutomationMessageRow(props: {
   readonly text: string;
   readonly context?: OrchestrationMessageContext;
   readonly scheduledTaskId: ScheduledTaskId | undefined;
+  readonly triggerEventId: StreamEventId | undefined;
   readonly timestampLabel: string;
   readonly expanded: boolean;
   readonly onToggle: () => void;
@@ -1833,12 +1836,16 @@ function ThreadAutomationMessageRow(props: {
   const gt = useGT();
   const navigation = useNavigation();
   const tasks = useEnvironmentQuery(
-    props.scheduledTaskId
-      ? serverEnvironment.scheduledTasksLive({ environmentId: props.environmentId, input: {} })
+    props.triggerEventId
+      ? serverEnvironment.eventsLive({ environmentId: props.environmentId, input: {} })
       : null,
   );
-  const taskTitle = tasks.data?.tasks.find((task) => task.id === props.scheduledTaskId)?.title;
-  const summary = taskTitle ?? props.text.trim().split(/\r?\n/, 1)[0] ?? "";
+  const eventTitle = resolveTriggerEventTitle(tasks.data, props.triggerEventId);
+  const summary =
+    eventTitle ??
+    (props.scheduledTaskId ? gt("Automation") : undefined) ??
+    props.text.trim().split(/\r?\n/, 1)[0] ??
+    "";
 
   return (
     <View className="mb-2 items-end">
@@ -1905,14 +1912,19 @@ function ThreadAutomationMessageRow(props: {
       </View>
       {props.expanded ? (
         <View className="mt-1 flex-row items-center justify-end gap-2 pr-0.5">
-          {props.scheduledTaskId ? (
+          {props.triggerEventId ? (
             <Pressable
               accessibilityRole="link"
               hitSlop={6}
-              onPress={() => openSettings(navigation, "SettingsScheduledTasks")}
+              onPress={() =>
+                openSettings(navigation, "SettingsEventQueue", {
+                  eventId: props.triggerEventId,
+                  environmentId: props.environmentId,
+                })
+              }
             >
               <Text className="font-t3-medium text-xs text-foreground-secondary">
-                <T>Open automation</T>
+                <T>Open event</T>
               </Text>
             </Pressable>
           ) : null}
@@ -2513,6 +2525,7 @@ function renderFeedEntry(
           text={presentation.text}
           context={message.context}
           scheduledTaskId={presentation.scheduledTaskId}
+          triggerEventId={presentation.triggerEventId}
           timestampLabel={timestampLabel}
           expanded={props.expandedWorkRows[rowId] ?? false}
           onToggle={() => props.onToggleWorkRow(rowId, entry.id)}

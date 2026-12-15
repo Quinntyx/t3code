@@ -6,6 +6,7 @@ import {
   BotId,
   BotMessageId,
   BotRoomId,
+  EnvironmentId,
   IsoDateTime,
   NonNegativeInt,
   PositiveInt,
@@ -22,7 +23,7 @@ const BOT_NAME_MAX_CHARS = 80;
 const BOT_HANDLE_MAX_CHARS = 32;
 const BOT_DESCRIPTION_MAX_CHARS = 400;
 const BOT_PERSONA_MAX_CHARS = 12_000;
-export const BOT_MEMORY_SECTION_MAX_CHARS = 8_000;
+export const BOT_MEMORY_MARKDOWN_MAX_CHARS = 36_000;
 export const BOT_MESSAGE_MAX_CHARS = 32_000;
 export const BOT_DEFAULT_CONTEXT_RELEASE_GRACE_MINUTES = 15;
 export const BOT_MAX_MENTION_HOPS = 3;
@@ -99,27 +100,13 @@ export const BotEventOrigin = Schema.Literals([
 export type BotEventOrigin = typeof BotEventOrigin.Type;
 
 export const BotMemory = Schema.Struct({
-  coreMemory: Schema.String.check(Schema.isMaxLength(BOT_MEMORY_SECTION_MAX_CHARS)),
-  openItches: Schema.String.check(Schema.isMaxLength(BOT_MEMORY_SECTION_MAX_CHARS)),
-  recentJournal: Schema.String.check(Schema.isMaxLength(BOT_MEMORY_SECTION_MAX_CHARS)),
-  threadIndex: Schema.String.check(Schema.isMaxLength(BOT_MEMORY_SECTION_MAX_CHARS)),
+  markdown: Schema.String.check(Schema.isMaxLength(BOT_MEMORY_MARKDOWN_MAX_CHARS)),
   updatedAt: Schema.NullOr(IsoDateTime),
 });
 export type BotMemory = typeof BotMemory.Type;
 
 export const BotMemoryPatch = Schema.Struct({
-  coreMemory: Schema.optional(
-    Schema.String.check(Schema.isMaxLength(BOT_MEMORY_SECTION_MAX_CHARS)),
-  ),
-  openItches: Schema.optional(
-    Schema.String.check(Schema.isMaxLength(BOT_MEMORY_SECTION_MAX_CHARS)),
-  ),
-  recentJournal: Schema.optional(
-    Schema.String.check(Schema.isMaxLength(BOT_MEMORY_SECTION_MAX_CHARS)),
-  ),
-  threadIndex: Schema.optional(
-    Schema.String.check(Schema.isMaxLength(BOT_MEMORY_SECTION_MAX_CHARS)),
-  ),
+  markdown: Schema.optional(Schema.String.check(Schema.isMaxLength(BOT_MEMORY_MARKDOWN_MAX_CHARS))),
 });
 export type BotMemoryPatch = typeof BotMemoryPatch.Type;
 
@@ -137,6 +124,7 @@ export type BotContextReleaseGraceMinutes = typeof BotContextReleaseGraceMinutes
 export const BotThreadLifetime = Schema.Struct({
   threadId: ThreadId,
   botId: BotId,
+  environmentId: Schema.optional(Schema.NullOr(EnvironmentId)),
   originRoomId: Schema.NullOr(BotRoomId),
   lifetimeMinutes: Schema.NullOr(BotThreadLifetimeMinutes),
   assignedAt: IsoDateTime,
@@ -164,11 +152,14 @@ export const BotRoom = Schema.Struct({
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(80)),
   description: Schema.String.check(Schema.isMaxLength(BOT_DESCRIPTION_MAX_CHARS)),
   categoryId: Schema.NullOr(BotCategoryId),
+  position: NonNegativeInt,
   projectId: Schema.NullOr(ProjectId),
   leadBotId: Schema.NullOr(BotId),
   memberBotIds: Schema.Array(BotId),
   /** Maps participating bot IDs to their live provider session thread IDs for Agent Trace inspection. */
   roomSessionThreadIds: Schema.optional(Schema.Record(Schema.String, ThreadId)),
+  /** Bot IDs with an explicit pending context reset in this room. */
+  resetScheduledBotIds: Schema.optional(Schema.Array(BotId)),
   unreadCount: NonNegativeInt,
   lastMessageAt: Schema.NullOr(IsoDateTime),
   lastReadAt: Schema.NullOr(IsoDateTime),
@@ -187,6 +178,7 @@ export const Bot = Schema.Struct({
   avatarImage: Schema.optional(Schema.NullOr(BotAvatarImage)),
   accentColor: BotAccentColor,
   categoryId: Schema.NullOr(BotCategoryId),
+  position: NonNegativeInt,
   modelSelection: ModelSelection,
   fallbackModelSelections: Schema.Array(ModelSelection),
   foldingModelSelection: Schema.NullOr(ModelSelection),
@@ -196,6 +188,7 @@ export const Bot = Schema.Struct({
   contextReleaseGraceMinutes: BotContextReleaseGraceMinutes,
   dmThreadId: Schema.NullOr(ThreadId),
   dmContextReleaseAfter: Schema.NullOr(IsoDateTime),
+  dmContextResetScheduled: Schema.Boolean,
   memory: BotMemory,
   presence: BotPresenceStatus,
   hasActiveHeartbeat: Schema.Boolean,
@@ -224,6 +217,7 @@ export const BotMessageKind = Schema.Literals([
   "bot_message",
   "inner_monologue",
   "heartbeat_noop",
+  "wakeup_silent",
   "thread_dispatch",
   "event_notice",
   "dream_summary",
@@ -255,6 +249,7 @@ export const BotChatMessage = Schema.Struct({
   text: Schema.String,
   runId: Schema.NullOr(RunId),
   threadId: Schema.NullOr(ThreadId),
+  environmentId: Schema.optional(Schema.NullOr(EnvironmentId)),
   actionRef: Schema.NullOr(BotMessageActionRef),
   createdAt: IsoDateTime,
 });
@@ -267,6 +262,7 @@ export const BotInboxEvent = Schema.Struct({
   source: BotEventOrigin,
   urgency: BotNotificationUrgency,
   threadId: Schema.NullOr(ThreadId),
+  environmentId: Schema.optional(Schema.NullOr(EnvironmentId)),
   projectId: Schema.NullOr(ProjectId),
   title: Schema.String,
   body: Schema.String,
@@ -294,6 +290,7 @@ export const BotListResult = Schema.Struct({
   rooms: Schema.Array(BotRoom),
   threadBotMap: Schema.Record(Schema.String, BotId),
   threadLifetimes: Schema.Record(Schema.String, BotThreadLifetime),
+  threadAssignments: Schema.optional(Schema.Array(BotThreadLifetime)),
   activeThinking: Schema.optional(Schema.Array(BotActiveThinking)),
 });
 export type BotListResult = typeof BotListResult.Type;
@@ -307,6 +304,7 @@ export const BotUpsertInput = Schema.Struct({
   avatarImage: Schema.optional(Schema.NullOr(BotAvatarImage)),
   accentColor: Schema.optional(BotAccentColor),
   categoryId: Schema.optional(Schema.NullOr(BotCategoryId)),
+  position: Schema.optional(NonNegativeInt),
   modelSelection: ModelSelection,
   fallbackModelSelections: Schema.optional(Schema.Array(ModelSelection)),
   foldingModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
@@ -362,6 +360,7 @@ export const BotRoomUpsertInput = Schema.Struct({
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(80)),
   description: Schema.optional(Schema.String.check(Schema.isMaxLength(BOT_DESCRIPTION_MAX_CHARS))),
   categoryId: Schema.optional(Schema.NullOr(BotCategoryId)),
+  position: Schema.optional(NonNegativeInt),
   projectId: Schema.optional(Schema.NullOr(ProjectId)),
   leadBotId: Schema.optional(Schema.NullOr(BotId)),
   memberBotIds: Schema.optional(Schema.Array(BotId)),
@@ -436,6 +435,54 @@ export const BotResetContextResult = Schema.Struct({
 });
 export type BotResetContextResult = typeof BotResetContextResult.Type;
 
+export const BotCancelContextResetInput = Schema.Struct({
+  botId: BotId,
+  roomId: Schema.optional(Schema.NullOr(BotRoomId)),
+});
+export type BotCancelContextResetInput = typeof BotCancelContextResetInput.Type;
+
+export const BotCancelContextResetResult = Schema.Struct({
+  botId: BotId,
+  roomId: Schema.NullOr(BotRoomId),
+  cancelled: Schema.Boolean,
+});
+export type BotCancelContextResetResult = typeof BotCancelContextResetResult.Type;
+
+export const BotReorderSidebarInput = Schema.Struct({
+  categoryOrders: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        id: BotCategoryId,
+        position: NonNegativeInt,
+      }),
+    ).check(Schema.isMaxLength(500)),
+  ),
+  botOrders: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        id: BotId,
+        categoryId: Schema.NullOr(BotCategoryId),
+        position: NonNegativeInt,
+      }),
+    ).check(Schema.isMaxLength(500)),
+  ),
+  roomOrders: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        id: BotRoomId,
+        categoryId: Schema.NullOr(BotCategoryId),
+        position: NonNegativeInt,
+      }),
+    ).check(Schema.isMaxLength(500)),
+  ),
+});
+export type BotReorderSidebarInput = typeof BotReorderSidebarInput.Type;
+
+export const BotReorderSidebarResult = Schema.Struct({
+  ok: Schema.Literal(true),
+});
+export type BotReorderSidebarResult = typeof BotReorderSidebarResult.Type;
+
 export const BotUpdateMemoryInput = Schema.Struct({
   botId: BotId,
   patch: BotMemoryPatch,
@@ -457,6 +504,7 @@ export type BotReflectNowResult = typeof BotReflectNowResult.Type;
 export const BotAssignThreadInput = Schema.Struct({
   threadId: ThreadId,
   botId: Schema.NullOr(BotId),
+  environmentId: Schema.optional(Schema.NullOr(EnvironmentId)),
   originRoomId: Schema.optional(Schema.NullOr(BotRoomId)),
   lifetimeMinutes: Schema.optional(Schema.NullOr(BotThreadLifetimeMinutes)),
 });
@@ -471,6 +519,7 @@ export type BotAssignThreadResult = typeof BotAssignThreadResult.Type;
 
 export const BotExtendThreadLifetimeInput = Schema.Struct({
   threadId: ThreadId,
+  environmentId: Schema.optional(Schema.NullOr(EnvironmentId)),
   additionalMinutes: BotThreadLifetimeMinutes,
 });
 export type BotExtendThreadLifetimeInput = typeof BotExtendThreadLifetimeInput.Type;
@@ -501,6 +550,7 @@ export const BotPushEventInput = Schema.Struct({
   source: Schema.optional(BotEventOrigin),
   urgency: Schema.optional(BotNotificationUrgency),
   threadId: Schema.optional(Schema.NullOr(ThreadId)),
+  environmentId: Schema.optional(Schema.NullOr(EnvironmentId)),
   projectId: Schema.optional(Schema.NullOr(ProjectId)),
   title: TrimmedNonEmptyString.check(Schema.isMaxLength(200)),
   body: Schema.String.check(Schema.isMaxLength(8_000)),

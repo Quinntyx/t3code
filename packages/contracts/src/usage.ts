@@ -226,6 +226,8 @@ export const ThreadUsage = Schema.Struct({
   compactedAt: Schema.Array(IsoDateTime),
   /** Groups missing usage a provider could not measure, so their totals are a floor. */
   incompleteGroups: Schema.optional(Schema.Array(ThreadUsageGroup)),
+  /** A hub's records for settled turns are still being imported; reading again soon gets them. */
+  pendingImport: Schema.optional(Schema.Boolean),
 });
 export type ThreadUsage = typeof ThreadUsage.Type;
 

@@ -23,10 +23,7 @@ import {
   threadErrorSummary,
   usageLimitRunPresentedAsLatest,
 } from "@t3tools/shared/orchestrationV2ThreadError";
-import {
-  threadPullRequestsOf,
-  visibleThreadPullRequests,
-} from "../sourceControl/threadPullRequests.ts";
+import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import {
   anchorsModelSwitch,
   isModelSwitchCandidate,
@@ -34,7 +31,6 @@ import {
 } from "./modelSwitch.ts";
 import type {
   OrchestrationV2AppThread,
-  OrchestrationV2ThreadWatch,
   OrchestrationV2Checkpoint,
   OrchestrationV2CheckpointScope,
   OrchestrationV2ExecutionNode,
@@ -244,36 +240,6 @@ export function hasLimitRecoveryBlockingWorkSql(
   )`;
 }
 
-export type ProjectionLimitRecoveryCandidate = Pick<
-  OrchestrationV2ThreadShell,
-  | "id"
-  | "status"
-  | "lastErrorClass"
-  | "latestRunId"
-  | "usageLimitResetAt"
-  | "archivedAt"
-  | "settledOverride"
-  | "pendingRuntimeRequest"
-  | "pendingBackgroundTasks"
-  | "latestRunCompletedAt"
-  | "updatedAt"
-  | "limitRecovery"
-  | "snoozedUntil"
-  | "providerInstanceId"
-> & {
-  /** A linked pull request, or one discovered on the thread's branch. */
-  readonly hasLinkedPullRequest: boolean;
-  readonly lastErrorCode?: string | null | undefined;
-  /** Provider instance of the failed run, so provider switches never borrow another instance's reset. */
-  readonly latestRunProviderInstanceId: ProviderInstanceId;
-  /** Model of the failed run, so observed limit resets match its quota pool. */
-  readonly latestRunModel: string | null;
-  /** Thread's currently selected model, which a limit-resume dispatch will run. */
-  readonly threadModel: string | null;
-  /** Set when the failed run was itself a usage-limit continuation of an earlier run. */
-  readonly latestRunUsageLimitContinuationOfRunId: RunId | null;
-};
-
 export type ProjectionStallRecoveryCandidate = Pick<
   OrchestrationV2ThreadShell,
   | "id"
@@ -296,10 +262,6 @@ export type ProjectionThreadPullRequests = Pick<
   "id" | "projectId" | "lineage" | "settledOverride" | "settledAt" | "pullRequests"
 >;
 
-export type ProjectionThreadWatcher = Pick<OrchestrationV2AppThread, "id"> & {
-  readonly threadWatches: ReadonlyArray<OrchestrationV2ThreadWatch>;
-};
-
 export type ProjectionSettlementCandidate = Pick<
   OrchestrationV2ThreadShell,
   | "id"
@@ -316,8 +278,9 @@ export type ProjectionSettlementCandidate = Pick<
   | "settledOverride"
   | "pinnedAt"
   | "autoSettleDisabledAt"
-  | "snoozedUntil"
   | "snoozedAt"
+  | "lastSnoozeWakeAt"
+  | "snoozedEventListeners"
   | "latestRunId"
   | "latestRunRequestedAt"
   | "latestRunStartedAt"
@@ -596,15 +559,10 @@ export interface ShellSnapshotOptions {
 /** What a shell subscriber's trims read from an active thread, without building its shell. */
 export interface ActiveShellIndexEntry extends Pick<
   OrchestrationV2ThreadShell,
-  | "id"
-  | "projectId"
-  | "lineage"
-  | "settledOverride"
-  | "settledAt"
-  | "pinnedAt"
-  | "pinOrderKey"
-  | "snoozedUntil"
+  "id" | "projectId" | "lineage" | "settledOverride" | "settledAt" | "pinnedAt" | "pinOrderKey"
 > {
+  /** Whether the thread currently has any snoozed event listener (time-based or event-based). */
+  readonly hasSnooze: boolean;
   /** False only when no run, request, work item, or watch can make the shell live. */
   readonly mayBeLive: boolean;
   /** Whether it delegated a task to a linked environment, whose clients nest that task under it. */
@@ -612,7 +570,7 @@ export interface ActiveShellIndexEntry extends Pick<
 }
 
 /** What thread listings filter and order an active thread by, without building its shell. */
-export type ActiveThreadListEntry = Pick<
+export interface ActiveThreadListEntry extends Pick<
   OrchestrationV2ThreadShell,
   | "id"
   | "projectId"
@@ -621,9 +579,10 @@ export type ActiveThreadListEntry = Pick<
   | "delegatedFrom"
   | "settledOverride"
   | "settledAt"
-  | "snoozedUntil"
   | "updatedAt"
->;
+> {
+  readonly hasSnooze: boolean;
+}
 
 export interface OlderSettledThreadsQuery {
   readonly before: OrchestrationV2OlderSettledCursor;
@@ -768,19 +727,6 @@ export interface ProjectionStoreV2Shape {
     }>,
     ProjectionStoreV2Error
   >;
-  readonly getLimitRecoveryCandidates: (options: {
-    readonly now: DateTime.Utc;
-    readonly autoResume: boolean;
-    readonly snooze: boolean;
-    /** Also return armed threads still waiting on their reset time, for a provider that just reset. */
-    readonly resetObserved?: boolean;
-  }) => Effect.Effect<ReadonlyArray<ProjectionLimitRecoveryCandidate>, ProjectionStoreV2Error>;
-  /** A pull-request thread is still working, so lower-priority resumes wait behind it. */
-  readonly hasActivePullRequestThread: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
-  /** Epoch ms of the next armed reset or snooze end after `now`, when a waiting thread becomes a candidate. */
-  readonly getLimitRecoveryWakeAt: (
-    now: DateTime.Utc,
-  ) => Effect.Effect<number | null, ProjectionStoreV2Error>;
   /**
    * Threads whose latest executed run ended on an upstream overload, with their armed recovery.
    * A thread with no armed recovery has not been retried yet.
@@ -802,10 +748,6 @@ export interface ProjectionStoreV2Shape {
     threadId?: ThreadId,
     options?: { readonly includeArchived?: boolean },
   ) => Effect.Effect<ReadonlyArray<ProjectionThreadPullRequests>, ProjectionStoreV2Error>;
-  readonly getThreadWatchers: () => Effect.Effect<
-    ReadonlyArray<ProjectionThreadWatcher>,
-    ProjectionStoreV2Error
-  >;
   /** Titles of the given threads that exist, archived ones included. */
   readonly getThreadLinkMetadata: (
     threadIds: ReadonlyArray<ThreadId>,
@@ -1192,6 +1134,7 @@ export function applyToProjection(
     case "thread.unsettled":
     case "thread.snoozed":
     case "thread.unsnoozed":
+    case "thread.stopped":
     case "thread.auto-settle-set":
     case "thread.pinned":
     case "thread.unpinned":
@@ -1380,8 +1323,8 @@ export type AgentAwarenessThread = ProjectThreadAwarenessV2Input["thread"] &
     | "creationSource"
     | "latestRunCompletedAt"
     | "archivedAt"
-    | "snoozedUntil"
     | "snoozedAt"
+    | "snoozedEventListeners"
     | "pendingGuestMessageCount"
     | "activeRunId"
     | "latestRunId"
@@ -2071,8 +2014,8 @@ export function threadShellFromProjection(
     activeProviderThreadId: projection.thread.activeProviderThreadId,
     runs,
     pullRequests: projection.thread.pullRequests,
-    awaitedScheduledTaskIds: projection.thread.awaitedScheduledTaskIds,
-    threadWatches: projection.thread.threadWatches,
+    awaitedEventListenerIds: projection.thread.awaitedEventListenerIds,
+    awaitedEventListeners: projection.thread.awaitedEventListeners,
   });
   return {
     createdBy: projection.thread.createdBy,
@@ -2162,8 +2105,11 @@ export function threadShellFromProjection(
     settledOverride: projection.thread.settledOverride,
     settledAt: projection.thread.settledAt,
     unsettledAt: projection.thread.unsettledAt ?? null,
-    snoozedUntil: projection.thread.snoozedUntil ?? null,
     snoozedAt: projection.thread.snoozedAt ?? null,
+    lastSnoozeWakeAt: projection.thread.lastSnoozeWakeAt ?? null,
+    ...(projection.thread.snoozedEventListeners?.length
+      ? { snoozedEventListeners: projection.thread.snoozedEventListeners }
+      : {}),
     pinnedAt: projection.thread.pinnedAt ?? null,
 
     autoSettleDisabledAt: projection.thread.autoSettleDisabledAt ?? null,
@@ -2471,8 +2417,11 @@ function shellFromState(input: {
     settledOverride: input.state.thread.settledOverride,
     settledAt: input.state.thread.settledAt,
     unsettledAt: input.state.thread.unsettledAt ?? null,
-    snoozedUntil: input.state.thread.snoozedUntil ?? null,
     snoozedAt: input.state.thread.snoozedAt ?? null,
+    lastSnoozeWakeAt: input.state.thread.lastSnoozeWakeAt ?? null,
+    ...(input.state.thread.snoozedEventListeners?.length
+      ? { snoozedEventListeners: input.state.thread.snoozedEventListeners }
+      : {}),
     pinnedAt: input.state.thread.pinnedAt ?? null,
 
     autoSettleDisabledAt: input.state.thread.autoSettleDisabledAt ?? null,
@@ -3531,6 +3480,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             event.type !== "thread.unsettled" &&
             event.type !== "thread.snoozed" &&
             event.type !== "thread.unsnoozed" &&
+            event.type !== "thread.stopped" &&
             event.type !== "thread.auto-settle-set" &&
             event.type !== "thread.pinned" &&
             event.type !== "thread.unpinned" &&
@@ -5188,222 +5138,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
-    const getLimitRecoveryCandidates = Effect.fn("ProjectionStore.getLimitRecoveryCandidates")(
-      function* (options: Parameters<ProjectionStoreV2Shape["getLimitRecoveryCandidates"]>[0]) {
-        const rows = yield* sql<{
-          readonly payload_json: string;
-          readonly run_id: string;
-          readonly provider_instance_id: string;
-          readonly completed_at: string | null;
-          readonly model: string | null;
-          readonly usage_limit_continuation_of_run_id: string | null;
-          readonly failure_payload_json: string;
-          readonly last_error: string | null;
-        }>`
-          SELECT t.payload_json, r.run_id, r.provider_instance_id, r.completed_at,
-            json_extract(r.payload_json, '$.modelSelection.model') AS model,
-            json_extract(r.payload_json, '$.usageLimitContinuationOfRunId') AS usage_limit_continuation_of_run_id,
-            item.payload_json AS failure_payload_json,
-            (
-              SELECT json_extract(session.payload_json, '$.lastError')
-              -- Keep bindings outermost: one provider instance can hold every session.
-              FROM orchestration_v2_projection_provider_session_bindings binding
-              CROSS JOIN orchestration_v2_projection_provider_sessions session
-                ON session.provider_session_id = binding.provider_session_id
-              WHERE binding.thread_id = t.thread_id
-                AND session.provider_instance_id = t.provider_instance_id
-              ORDER BY session.updated_at DESC, session.provider_session_id DESC
-              LIMIT 1
-            ) AS last_error
-          FROM orchestration_v2_projection_threads t
-          INNER JOIN orchestration_v2_projection_runs r ON r.run_id = (
-            SELECT latest.run_id FROM orchestration_v2_projection_runs latest
-            WHERE latest.thread_id = t.thread_id
-              AND latest.status <> 'queued'
-              AND NOT (
-                latest.status = 'cancelled'
-                AND json_extract(latest.payload_json, '$.startedAt') IS NULL
-              )
-            -- latestExecutedRun: the run that ended last (runRanAfter).
-            ORDER BY latest.completed_at IS NULL DESC, latest.completed_at DESC,
-              latest.ordinal DESC, latest.run_id DESC
-            LIMIT 1
-          ) AND r.status = 'failed'
-          INNER JOIN orchestration_v2_projection_turn_items item ON item.turn_item_id = (
-            SELECT error.turn_item_id FROM orchestration_v2_projection_turn_items error
-            WHERE error.thread_id = t.thread_id AND error.run_id = r.run_id
-              AND error.type = 'error' AND error.status = 'failed'
-              AND error.node_id IS json_extract(r.payload_json, '$.rootNodeId')
-            ORDER BY error.updated_at DESC, error.ordinal DESC, error.turn_item_id DESC
-            LIMIT 1
-          )
-          WHERE t.deleted_at IS NULL
-            -- The sweep runs every scheduler tick. Without this list the latest-run
-            -- lookup above sorts every run of every thread, tens of milliseconds
-            -- for one long thread; only threads with a usage-limit failure qualify.
-            AND t.thread_id IN (
-              SELECT failure.thread_id FROM orchestration_v2_projection_turn_items failure
-              -- Spelled as in 099_BackgroundRecoveryIndexes so the partial index serves it.
-              WHERE failure.type = 'error' AND failure.status = 'failed'
-                AND CASE WHEN json_valid(failure.payload_json) THEN
-                  json_extract(failure.payload_json, '$.failure.class') = 'usage_limit'
-                  ELSE 0 END
-            )
-            AND t.archived_at IS NULL
-            AND t.provider_instance_id = r.provider_instance_id
-            AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
-            AND json_valid(item.payload_json)
-            AND json_extract(item.payload_json, '$.failure.class') = 'usage_limit'
-            AND json_extract(item.payload_json, '$.failure.resetAt') IS NOT NULL
-            AND julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(COALESCE(r.completed_at, json_extract(t.payload_json, '$.updatedAt')))
-            AND (
-              (
-                json_extract(t.payload_json, '$.limitRecovery.runId') IS r.run_id
-                AND json_extract(t.payload_json, '$.limitRecovery.resetAt') IS json_extract(item.payload_json, '$.failure.resetAt')
-                AND json_extract(t.payload_json, '$.limitRecovery.autoResume') = 1
-                AND (
-                  ${booleanInt(options.resetObserved === true)} = 1
-                  OR julianday(json_extract(item.payload_json, '$.failure.resetAt')) <= julianday(${DateTime.formatIso(options.now)})
-                )
-                AND (
-                  json_extract(t.payload_json, '$.snoozedUntil') IS NULL
-                  OR julianday(json_extract(t.payload_json, '$.snoozedUntil')) <= julianday(${DateTime.formatIso(options.now)})
-                  OR (
-                    ${booleanInt(options.resetObserved === true)} = 1
-                    AND julianday(json_extract(t.payload_json, '$.snoozedUntil')) = julianday(json_extract(item.payload_json, '$.failure.resetAt'))
-                  )
-                )
-              )
-              OR (
-                (
-                  json_extract(t.payload_json, '$.limitRecovery.runId') IS NOT r.run_id
-                  OR json_extract(t.payload_json, '$.limitRecovery.resetAt') IS NOT json_extract(item.payload_json, '$.failure.resetAt')
-                )
-                AND (
-                  ${booleanInt(options.autoResume)}
-                  OR (${booleanInt(options.snooze)} AND julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(${DateTime.formatIso(options.now)}))
-                )
-                -- A subagent of a settled, archived or deleted parent is abandoned work.
-                AND NOT EXISTS (
-                  SELECT 1 FROM orchestration_v2_projection_threads parent
-                  WHERE json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                    AND parent.thread_id = json_extract(t.payload_json, '$.lineage.parentThreadId')
-                    AND (
-                      json_extract(parent.payload_json, '$.settledOverride') = 'settled'
-                      OR json_extract(parent.payload_json, '$.archivedAt') IS NOT NULL
-                      OR parent.deleted_at IS NOT NULL
-                    )
-                )
-              )
-            )
-            -- Pending runtime requests and active workflows, native subagents, or async delegates
-            -- keep the thread working (Delegating) even after a root turn hits a provider quota limit.
-            AND NOT ${hasLimitRecoveryBlockingWorkSql(sql)}
-          ORDER BY t.thread_id
-        `;
-        const candidates: Array<ProjectionLimitRecoveryCandidate> = [];
-        for (const row of rows) {
-          const thread = yield* decodeThreadPayload(row.payload_json);
-          const item = yield* decodeTurnItemPayload(row.failure_payload_json);
-          const summary = threadErrorSummary(
-            item.type === "error" ? item.failure : null,
-            row.last_error,
-          );
-          if (summary.lastErrorClass !== "usage_limit") continue;
-          candidates.push({
-            id: thread.id,
-            providerInstanceId: thread.providerInstanceId,
-            status: "failed",
-            lastErrorClass: summary.lastErrorClass,
-            usageLimitResetAt: summary.usageLimitResetAt,
-            latestRunId: RunId.make(row.run_id),
-            latestRunProviderInstanceId: ProviderInstanceId.make(row.provider_instance_id),
-            latestRunModel: row.model,
-            threadModel: thread.modelSelection.model,
-            latestRunUsageLimitContinuationOfRunId:
-              row.usage_limit_continuation_of_run_id === null
-                ? null
-                : RunId.make(row.usage_limit_continuation_of_run_id),
-            latestRunCompletedAt:
-              row.completed_at === null ? null : DateTime.makeUnsafe(row.completed_at),
-            updatedAt: thread.updatedAt,
-            archivedAt: thread.archivedAt,
-            settledOverride: thread.settledOverride,
-            pendingRuntimeRequest: null,
-            pendingBackgroundTasks: [],
-            limitRecovery: thread.limitRecovery ?? null,
-            snoozedUntil: thread.snoozedUntil ?? null,
-            hasLinkedPullRequest:
-              thread.branchPullRequest != null ||
-              visibleThreadPullRequests(threadPullRequestsOf(thread)).length > 0,
-          });
-        }
-        return candidates;
-      },
-      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
-    );
-
-    const hasActivePullRequestThread = Effect.fn("ProjectionStore.hasActivePullRequestThread")(
-      function* () {
-        const rows = yield* sql<{ readonly active: number }>`
-          SELECT EXISTS (
-            SELECT 1 FROM orchestration_v2_projection_threads t
-            WHERE t.deleted_at IS NULL
-              AND t.archived_at IS NULL
-              AND t.thread_id IN (
-                SELECT r.thread_id FROM orchestration_v2_projection_runs r
-                WHERE r.status IN ('preparing', 'starting', 'running', 'waiting')
-              )
-              AND json_valid(t.payload_json)
-              AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
-              AND json_extract(t.payload_json, '$.settledAt') IS NULL
-              AND (
-                json_extract(t.payload_json, '$.branchPullRequest') IS NOT NULL
-                OR (
-                  CASE WHEN json_type(t.payload_json, '$.pullRequests') IS NULL
-                    THEN json_extract(t.payload_json, '$.linkedPullRequest') IS NOT NULL
-                    ELSE EXISTS (
-                      SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') link
-                      WHERE json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
-                    )
-                  END
-                )
-              )
-          ) AS active
-        `;
-        return (rows[0]?.active ?? 0) === 1;
-      },
-      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
-    );
-
-    const getLimitRecoveryWakeAt = Effect.fn("ProjectionStore.getLimitRecoveryWakeAt")(
-      function* (now: DateTime.Utc) {
-        const nowIso = DateTime.formatIso(now);
-        const rows = yield* sql<{
-          readonly reset_ms: number | null;
-          readonly snooze_ms: number | null;
-        }>`
-          SELECT
-            MIN(CASE WHEN julianday(reset_at) > julianday(${nowIso})
-              THEN (julianday(reset_at) - 2440587.5) * 86400000 END) AS reset_ms,
-            MIN(CASE WHEN julianday(snoozed_until) > julianday(${nowIso})
-              THEN (julianday(snoozed_until) - 2440587.5) * 86400000 END) AS snooze_ms
-          FROM (
-            SELECT json_extract(payload_json, '$.limitRecovery.resetAt') AS reset_at,
-              json_extract(payload_json, '$.snoozedUntil') AS snoozed_until
-            FROM orchestration_v2_projection_threads
-            WHERE deleted_at IS NULL
-              AND json_extract(payload_json, '$.limitRecovery.autoResume') = 1
-          )
-        `;
-        const wakes = [rows[0]?.reset_ms, rows[0]?.snooze_ms].filter(
-          (value): value is number => value != null,
-        );
-        return wakes.length === 0 ? null : Math.round(Math.min(...wakes));
-      },
-      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
-    );
-
     // Narrowed like the limit-recovery query: shortlist threads holding an overload failure,
     // then resolve each one's latest executed run, rather than sorting every run of every thread.
     const stallRecoveryRows = Effect.fn("ProjectionStore.stallRecoveryRows")(function* () {
@@ -5523,7 +5257,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             WHERE deleted_at IS NULL
               AND archived_at IS NULL
               AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
-              -- Spelled as in 113_OverloadedFailureIndex so the partial index serves it.
+              -- Spelled as in 10002_OverloadedFailureIndex so the partial index serves it.
               AND CASE WHEN json_valid(payload_json) THEN
                 json_extract(payload_json, '$.stallRecovery.runId') IS NOT NULL
                 ELSE 0 END
@@ -5601,7 +5335,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   THEN json_type(payload_json, '$.delegatedCompletion.delivery') = 'object'
                   ELSE 0 END
                 UNION
-                -- Spelled as in 116_CohortPendingRecoveryIndex so the partial index serves it.
+                -- Spelled as in 10005_CohortPendingRecoveryIndex so the partial index serves it.
                 SELECT thread_id FROM orchestration_v2_projection_runs
                 WHERE CASE WHEN json_valid(payload_json)
                   THEN json_extract(payload_json, '$.delegatedCompletion.cohortPending') = 1
@@ -9614,8 +9348,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   pinnedAt: thread.pinnedAt ?? null,
 
                   autoSettleDisabledAt: thread.autoSettleDisabledAt ?? null,
-                  snoozedUntil: thread.snoozedUntil ?? null,
                   snoozedAt: thread.snoozedAt ?? null,
+                  lastSnoozeWakeAt: thread.lastSnoozeWakeAt ?? null,
                   status,
                   latestRunId,
                   latestRunRequestedAt:
@@ -9644,6 +9378,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   stallRecovery: thread.stallRecovery ?? null,
                   stalled: row.stalled === 1,
                   pendingGuestMessageCount: pendingGuestMessageCount(thread.guestShare),
+                  snoozedEventListeners: thread.snoozedEventListeners,
                   pendingBackgroundTasks: derivePendingBackgroundWork({
                     latestRun:
                       latestRunId === null || status === "idle"
@@ -9654,8 +9389,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     activeProviderThreadId: thread.activeProviderThreadId,
                     hasActiveRun: false,
                     pullRequests: thread.pullRequests,
-                    awaitedScheduledTaskIds: thread.awaitedScheduledTaskIds,
-                    threadWatches: thread.threadWatches,
+                    awaitedEventListenerIds: thread.awaitedEventListenerIds,
+                    awaitedEventListeners: thread.awaitedEventListeners,
                   }),
                 } satisfies ProjectionSettlementCandidate;
               }),
@@ -9716,32 +9451,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         },
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
-
-    const getThreadWatchers: ProjectionStoreV2Shape["getThreadWatchers"] = Effect.fn(
-      "ProjectionStore.getThreadWatchers",
-    )(
-      function* () {
-        const rows = yield* sql<PayloadRow>`
-          SELECT payload_json
-          FROM orchestration_v2_projection_threads
-          WHERE deleted_at IS NULL
-            -- Spelled as in 113_OverloadedFailureIndex so the partial index serves it.
-            AND CASE WHEN json_valid(payload_json) THEN
-              json_type(payload_json, '$.threadWatches[0]') IS NOT NULL
-              ELSE 0 END
-          ORDER BY updated_at ASC, thread_id ASC
-        `;
-        return yield* Effect.forEach(rows, (row) =>
-          decodeThreadPayload(row.payload_json).pipe(
-            Effect.map((thread): ProjectionThreadWatcher => ({
-              id: thread.id,
-              threadWatches: thread.threadWatches ?? [],
-            })),
-          ),
-        );
-      },
-      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
-    );
 
     const getThreadWorktreePaths: ProjectionStoreV2Shape["getThreadWorktreePaths"] = (options) =>
       sql<{ readonly thread_id: string; readonly worktree_path: string }>`
@@ -9899,8 +9608,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             activeProviderThreadId: thread.activeProviderThreadId,
             hasActiveRun: row.active_run_id !== null,
             pullRequests: thread.pullRequests,
-            awaitedScheduledTaskIds: thread.awaitedScheduledTaskIds,
-            threadWatches: thread.threadWatches,
+            awaitedEventListenerIds: thread.awaitedEventListenerIds,
+            awaitedEventListeners: thread.awaitedEventListeners,
           }),
         ];
         return {
@@ -10180,8 +9889,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               projectId: state.thread.projectId,
               creationSource: state.thread.creationSource,
               archivedAt: state.thread.archivedAt,
-              snoozedUntil: state.thread.snoozedUntil ?? null,
               snoozedAt: state.thread.snoozedAt ?? null,
+              ...(state.thread.snoozedEventListeners?.length
+                ? { snoozedEventListeners: state.thread.snoozedEventListeners }
+                : {}),
               pendingGuestMessageCount: pendingGuestMessageCount(state.thread.guestShare),
               activeRunId: state.activeRunId,
               latestRunId: state.latestRunId,
@@ -10255,7 +9966,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         readonly settled_at: string | null;
         readonly pinned_at: string | null;
         readonly pin_order_key: string | null;
-        readonly snoozed_until: string | null;
+        readonly has_snooze: number;
         readonly may_be_live: number;
         readonly has_remote_tasks: number;
       }>`
@@ -10270,7 +9981,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ${indexedField("$.settledAt")} AS settled_at,
           ${indexedField("$.pinnedAt")} AS pinned_at,
           ${indexedField("$.pinOrderKey")} AS pin_order_key,
-          ${indexedField("$.snoozedUntil")} AS snoozed_until,
+          (${indexedField("$.snoozedEventListeners[0]", "json_type")} IS NOT NULL) AS has_snooze,
           -- A superset of isLiveSubagentShell: the sources of its run status, pending request,
           -- and pending background work. Each source is one list for the whole read, found
           -- through its partial index, so finished threads cost no lookups.
@@ -10314,17 +10025,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               )
               ELSE 0 END
             OR t.thread_id IN (
-              SELECT w.thread_id FROM orchestration_v2_projection_threads w
-              WHERE w.deleted_at IS NULL AND w.archived_at IS NULL
-                AND CASE WHEN json_valid(w.payload_json) THEN
-                  json_type(w.payload_json, '$.threadWatches[0]') IS NOT NULL
-                  ELSE 0 END
-            )
-            OR t.thread_id IN (
-              SELECT a.thread_id FROM orchestration_v2_projection_threads a
-              WHERE a.deleted_at IS NULL AND a.archived_at IS NULL
-                AND CASE WHEN json_valid(a.payload_json) THEN
-                  json_type(a.payload_json, '$.awaitedScheduledTaskIds[0]') IS NOT NULL
+              SELECT el.thread_id FROM orchestration_v2_projection_threads el
+              WHERE el.deleted_at IS NULL AND el.archived_at IS NULL
+                AND CASE WHEN json_valid(el.payload_json) THEN
+                  json_type(el.payload_json, '$.awaitedEventListenerIds[0]') IS NOT NULL
                   ELSE 0 END
             )
             OR t.thread_id IN (
@@ -10383,7 +10087,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         settledAt: row.settled_at === null ? null : DateTime.makeUnsafe(row.settled_at),
         pinnedAt: row.pinned_at === null ? null : DateTime.makeUnsafe(row.pinned_at),
         pinOrderKey: row.pin_order_key,
-        snoozedUntil: row.snoozed_until === null ? null : DateTime.makeUnsafe(row.snoozed_until),
+        hasSnooze: row.has_snooze === 1,
         mayBeLive: row.may_be_live === 1,
         hasRemoteTasks: row.has_remote_tasks === 1,
       }));
@@ -10408,7 +10112,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         readonly delegated_from_title: string | null;
         readonly settled_override: string | null;
         readonly settled_at: string | null;
-        readonly snoozed_until: string | null;
+        readonly has_snooze: number;
       }>`
         SELECT
           t.thread_id,
@@ -10426,7 +10130,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           json_extract(t.payload_json, '$.delegatedFrom.title') AS delegated_from_title,
           json_extract(t.payload_json, '$.settledOverride') AS settled_override,
           json_extract(t.payload_json, '$.settledAt') AS settled_at,
-          json_extract(t.payload_json, '$.snoozedUntil') AS snoozed_until
+          CASE WHEN json_valid(t.payload_json)
+            THEN json_type(t.payload_json, '$.snoozedEventListeners[0]') IS NOT NULL
+            ELSE 0 END AS has_snooze
         FROM orchestration_v2_projection_threads t
         WHERE t.deleted_at IS NULL
           AND t.archived_at IS NULL${projectId === undefined ? sql`` : sql` AND t.project_id = ${projectId}`}
@@ -10454,7 +10160,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ? row.settled_override
             : null,
         settledAt: row.settled_at === null ? null : DateTime.makeUnsafe(row.settled_at),
-        snoozedUntil: row.snoozed_until === null ? null : DateTime.makeUnsafe(row.snoozed_until),
+        hasSnooze: row.has_snooze === 1,
         updatedAt: DateTime.makeUnsafe(row.updated_at),
       }));
     }, Effect.mapError(shellSnapshotReadError));
@@ -10751,7 +10457,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       findThread: readOnReader(findThread),
       getSettlementCandidates: readOnReader(getSettlementCandidates),
       getThreadsWithPullRequests: readOnReader(getThreadsWithPullRequests),
-      getThreadWatchers: readOnReader(getThreadWatchers),
       getThreadTitles: readOnReader(getThreadTitles),
       listPreviousAgents: readOnReader(listPreviousAgents),
       getThreadLinkMetadata: readOnReader(getThreadLinkMetadata),
@@ -10794,9 +10499,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getPlan: readOnReader(getPlan),
       getProviderControlContext: readOnReader(getProviderControlContext),
       getUsageLimitFailuresWithoutReset: readOnReader(getUsageLimitFailuresWithoutReset),
-      getLimitRecoveryCandidates: readOnReader(getLimitRecoveryCandidates),
-      hasActivePullRequestThread: readOnReader(hasActivePullRequestThread),
-      getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
       getStallRecoveryCandidates: readOnReader(getStallRecoveryCandidates),
       getStallRecoveryWakeAt: readOnReader(getStallRecoveryWakeAt),
       stallRunMadeProgress: readOnReader(stallRunMadeProgress),

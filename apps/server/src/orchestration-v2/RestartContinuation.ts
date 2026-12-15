@@ -52,11 +52,14 @@ export function restartContinuationBlocked(
   settled: boolean,
 ): boolean {
   const { thread } = projection;
+  const nowMs = DateTime.toEpochMillis(now);
   if (
     thread.archivedAt !== null ||
     thread.deletedAt !== null ||
     thread.settledOverride === "settled" ||
-    (thread.snoozedUntil != null && DateTime.isGreaterThan(thread.snoozedUntil, now))
+    (thread.snoozedEventListeners ?? []).some(
+      (listener) => listener.nextFireAt == null || Date.parse(listener.nextFireAt) > nowMs,
+    )
   )
     return true;
   const turn = latestProviderTurnForAttempt(projection.providerTurns, source.activeAttemptId);

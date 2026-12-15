@@ -1,10 +1,23 @@
 import {
   type ModelCapabilities,
+  type ModelSelection,
   type ProviderOptionChoice,
   type ProviderOptionDescriptor,
 } from "@t3tools/contracts";
-import { createModelCapabilities } from "@t3tools/shared/model";
+import {
+  type HubModelCatalog,
+  type HubServiceTier,
+  normalizeServiceTiers,
+  STANDARD_SERVICE_TIER,
+} from "@t3tools/provider-core/server/ProviderHost";
+import {
+  createModelCapabilities,
+  fastVariantDispatchModel,
+  getModelSelectionStringOptionValue,
+} from "@t3tools/shared/model";
 import * as Predicate from "effect/Predicate";
+
+import { piEndpoint } from "./discoverExtensionSource.ts";
 
 // xhigh/max require per-model thinkingLevelMap opt-in; global advertising makes set_thinking_level fail.
 const PI_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -29,16 +42,53 @@ export const EMPTY_PI_MODEL_CAPABILITIES: ModelCapabilities = createModelCapabil
   optionDescriptors: [],
 });
 
-/** Selecting Standard sends no `service_tier`, leaving the endpoint's default. */
-export const PI_STANDARD_SERVICE_TIER = "default";
+export function canPairPiModels(baseUrl: unknown, siblingUrl: unknown) {
+  const endpoint = piEndpoint(baseUrl);
+  return endpoint !== undefined && endpoint === piEndpoint(siblingUrl);
+}
+
+export const piModelSlug = (model: unknown) =>
+  `${recordField(model, "provider")}/${recordField(model, "id")}`;
+
+type HubEndpoints = ReadonlyMap<string, HubModelCatalog | null>;
+
+export function piDispatchModel(
+  selection: ModelSelection,
+  models: ReadonlyArray<unknown> | null,
+  session: {
+    readonly runningModel?: unknown;
+    readonly hubs: HubEndpoints;
+  },
+) {
+  if (getModelSelectionStringOptionValue(selection, "serviceTier") !== undefined)
+    return selection.model;
+  return fastVariantDispatchModel(selection, (slug) => {
+    const base = models?.find((entry) => piModelSlug(entry) === selection.model);
+    const sibling = models?.find((entry) => piModelSlug(entry) === slug);
+    if (!base || !sibling || recordField(base, "provider") !== recordField(sibling, "provider"))
+      return false;
+    const eligible = (model: unknown) =>
+      canPairPiModels(recordField(base, "baseUrl"), recordField(model, "baseUrl")) &&
+      piSpeedTiers(model, session.hubs).length === 0;
+    const running = session.runningModel;
+    return (
+      eligible(base) &&
+      eligible(sibling) &&
+      (!running ||
+        (piModelSlug(running) !== selection.model && piModelSlug(running) !== slug) ||
+        eligible(running))
+    );
+  });
+}
 
 export function piModelCapabilities(
   model: unknown,
   defaultThinkingLevel: unknown,
+  hubs: HubEndpoints = new Map(),
 ): ModelCapabilities {
   const optionDescriptors = [
     thinkingDescriptor(model, defaultThinkingLevel),
-    serviceTierDescriptor(model),
+    serviceTierDescriptor(piSpeedTiers(model, hubs)),
   ].filter(Predicate.isNotUndefined);
   return optionDescriptors.length === 0
     ? EMPTY_PI_MODEL_CAPABILITIES
@@ -64,32 +114,43 @@ function thinkingDescriptor(
   };
 }
 
-// Pi has no service tier concept; provider extensions advertise `serviceTiers` on a model,
-// and T3's injected extension sends the chosen id as the request's `service_tier`.
-function serviceTierDescriptor(model: unknown): ProviderOptionDescriptor | undefined {
-  const tiers = recordField(model, "serviceTiers");
-  if (!Array.isArray(tiers)) return undefined;
-  const seen = new Set<string>([PI_STANDARD_SERVICE_TIER]);
-  const options: Array<ProviderOptionChoice> = [];
-  for (const tier of tiers) {
-    const id = recordField(tier, "id");
-    if (typeof id !== "string" || id.trim() === "" || seen.has(id)) continue;
-    seen.add(id);
-    const name = recordField(tier, "name");
-    const description = recordField(tier, "description");
-    options.push({
-      id,
-      label: typeof name === "string" && name.trim() !== "" ? name : id,
-      ...(typeof description === "string" && description.trim() !== "" ? { description } : {}),
-    });
+/**
+ * The speed tiers T3 offers for a Pi model: its own `serviceTiers` (set by a provider extension)
+ * when they name any, else its hub's. The picker and the tier the adapter sends both read this.
+ */
+export function piSpeedTiers(model: unknown, hubs: HubEndpoints): ReadonlyArray<HubServiceTier> {
+  const own = normalizeServiceTiers(recordField(model, "serviceTiers"));
+  if (own.length || !hubs.size) return own;
+  const endpoint = piEndpoint(recordField(model, "baseUrl"));
+  if (!endpoint) return [];
+  const catalog = hubs.get(endpoint);
+  const id = recordField(model, "id");
+  return catalog?.models.find((entry) => entry.id === id)?.serviceTiers ?? [];
+}
+
+// T3's injected extension sends the chosen id as the request's `service_tier`.
+function serviceTierDescriptor(
+  tiers: ReadonlyArray<HubServiceTier>,
+): ProviderOptionDescriptor | undefined {
+  const labels = new Set(["Standard"]);
+  const duplicates = new Set<string>();
+  for (const { name } of tiers) {
+    if (labels.has(name)) duplicates.add(name);
+    labels.add(name);
   }
+  const options = tiers.map(({ id, name, description }): ProviderOptionChoice => ({
+    id,
+    label: duplicates.has(name) ? `${name} (${id})` : name,
+    ...(description === undefined ? {} : { description }),
+  }));
   if (options.length === 0) return undefined;
   return {
     id: "serviceTier",
     label: "Service Tier",
     type: "select",
-    options: [{ id: PI_STANDARD_SERVICE_TIER, label: "Standard", isDefault: true }, ...options],
-    currentValue: PI_STANDARD_SERVICE_TIER,
+    supportsTextGeneration: false,
+    options: [{ id: STANDARD_SERVICE_TIER, label: "Standard", isDefault: true }, ...options],
+    currentValue: STANDARD_SERVICE_TIER,
   };
 }
 

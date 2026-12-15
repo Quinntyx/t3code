@@ -8,7 +8,6 @@ import {
   idleCompactionOf,
   isVerifiedHumanMessage,
   latestProviderTurnForAttempt,
-  withMessageSenderNote,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ConversationMessage,
@@ -84,6 +83,10 @@ import {
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import {
+  assembleFinalProceduralPromptText,
+  assembleProviderMessageText,
+} from "./ProceduralPromptOverflow.ts";
 import {
   isRestartNoteContinuation,
   pendingRestartCancelledBackgroundWork,
@@ -409,6 +412,8 @@ export const layer: Layer.Layer<
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const serverConfig = yield* ServerConfig.ServerConfig;
+    const serverSettings = yield* ServerSettings.ServerSettingsService;
     const projects = yield* ProjectService.ProjectService;
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
@@ -877,6 +882,7 @@ export const layer: Layer.Layer<
                 // A scheduled delivery keeps its task author's createdBy.
                 sentByPerson:
                   providerMessage.createdBy === "user" &&
+                  providerMessage.triggerEventId === undefined &&
                   providerMessage.scheduledTaskId === undefined,
               }),
             );
@@ -1120,24 +1126,31 @@ export const layer: Layer.Layer<
       });
       let effectiveHandoffs = handoffs;
       let resumeFellBack = false;
-      const messageText = withMessageSenderNote(
-        providerMessage,
-        projectComposerContextForProvider({
-          text: providerMessage.text,
-          records: providerMessage.context?.records ?? [],
-        }),
-      );
       const slashCommand = isSlashCommandMessage(providerMessage);
       const goalDriver =
         session.driver === "codex" ||
         session.driver === "claudeAgent" ||
         session.providerSession.capabilities.turns.supportsNativeGoals === true;
       const goalCommand = goalDriver && parseGoalCommand(providerMessage) !== null;
-      // Part of the user text, so every way a turn starts carries it, after the user's own words.
-      const userText =
+      const requiredSuffix =
         run.outputSchema === undefined || goalCommand || isProviderCommand(providerMessage)
-          ? messageText
-          : `${messageText}\n\n${outputInstructions(run.outputSchema)}`;
+          ? undefined
+          : outputInstructions(run.outputSchema);
+      const maxChars =
+        providerMessage.creationSource === "server"
+          ? (yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null)))
+              ?.proceduralPromptMaxChars
+          : undefined;
+      // Part of the user text, so every way a turn starts carries it, after the user's own words.
+      const userText = yield* assembleProviderMessageText({
+        threadId: input.threadId,
+        message: providerMessage,
+        requiredSuffix,
+        maxChars,
+        attachmentsDir: serverConfig.attachmentsDir,
+        fileSystem,
+        path,
+      });
       // The provider turn marks cancellation work delivered; restart continuations use their own text or resume natively.
       const noteContinuation = isRestartNoteContinuation(
         run,
@@ -2263,7 +2276,21 @@ export const layer: Layer.Layer<
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
           const requestText =
             turnInput.resume && prompted && userText === "" ? RESUME_PROMPT : userText;
-          const text = slashCommand ? userText : withInlineContext(context, requestText);
+          const rawText = slashCommand ? userText : withInlineContext(context, requestText);
+          const text =
+            !slashCommand && providerMessage.creationSource === "server"
+              ? yield* assembleFinalProceduralPromptText({
+                  threadId: input.threadId,
+                  messageId: providerMessage.id,
+                  context,
+                  requestText,
+                  requiredSuffix,
+                  maxChars,
+                  attachmentsDir: serverConfig.attachmentsDir,
+                  fileSystem,
+                  path,
+                })
+              : rawText;
           const operation =
             turnInput.resume && !prompted
               ? (session.resumeTurn?.({ ...resumeInput, messageId: resumeMessage.messageId }) ??
@@ -2284,7 +2311,7 @@ export const layer: Layer.Layer<
                   },
                   ...(text === userText
                     ? {}
-                    : { inlineContextLength: text.length - userText.length }),
+                    : { inlineContextLength: Math.max(0, text.length - userText.length) }),
                 });
           yield* operation.pipe(
             // Clear pending handoff markers for refused prompts so the next turn retains the native session.
@@ -2478,6 +2505,9 @@ export const layer: Layer.Layer<
           attachments: providerMessage.attachments,
           createdBy: message.createdBy,
           creationSource: message.creationSource,
+          ...(message.triggerEventId === undefined
+            ? {}
+            : { triggerEventId: message.triggerEventId }),
           ...(message.scheduledTaskId === undefined
             ? {}
             : { scheduledTaskId: message.scheduledTaskId }),

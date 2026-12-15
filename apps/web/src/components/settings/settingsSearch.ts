@@ -35,7 +35,7 @@ export type SettingsPath =
   | "/settings/capabilities"
   | "/settings/bots"
   | "/settings/event-sources"
-  | "/settings/scheduled-tasks"
+  | "/settings/event-queue"
   | "/settings/source-control"
   | "/settings/worktrees"
   | "/settings/connections"
@@ -117,7 +117,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/capabilities": msg("General"),
   "/settings/bots": msg("Bots"),
   "/settings/event-sources": msg("Event sources"),
-  "/settings/scheduled-tasks": msg("Event queue"),
+  "/settings/event-queue": msg("Event queue"),
   "/settings/source-control": msg("Source control & issues"),
   "/settings/worktrees": msg("Worktrees"),
   "/settings/connections": msg("Environments"),
@@ -166,7 +166,7 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
   },
   {
     heading: msg("Bots"),
-    paths: ["/settings/bots", "/settings/event-sources", "/settings/scheduled-tasks"],
+    paths: ["/settings/bots", "/settings/event-sources", "/settings/event-queue"],
   },
   {
     heading: msg("Capabilities"),
@@ -509,26 +509,16 @@ export const SETTINGS_SEARCH_ITEMS = [
     scope: "environment-defaults",
   },
   {
-    id: "snooze-limited-threads",
-    title: msg("Snooze until limits reset"),
-    to: "/settings/threads",
-    searchTerms: [msg("usage quota rate limit reset wake recover continue")],
-  },
-  {
     id: "auto-resume-limited-threads",
     title: msg("Resume after usage limits"),
     to: "/settings/threads",
-    searchTerms: [msg("usage quota rate limit reset recover continue")],
+    searchTerms: [msg("usage quota rate limit reset recover continue snooze")],
   },
   {
-    id: "auto-resume-pull-request-threads-first",
-    title: msg("Resume threads with pull requests first"),
+    id: "procedural-prompt-max-chars",
+    title: msg("Procedural prompt spill threshold"),
     to: "/settings/threads",
-    searchTerms: [
-      msg(
-        "usage quota rate limit reset recover continue priority linked pull request review ready",
-      ),
-    ],
+    searchTerms: [msg("prompt overflow truncate spill characters attachments event batch")],
   },
   {
     id: "working-shelf",
@@ -1194,10 +1184,10 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("heartbeat timer webhook mcp push recurring schedule")],
   },
   {
-    id: "scheduled-tasks",
+    id: "event-queue",
     title: msg("Event queue"),
-    to: "/settings/scheduled-tasks",
-    searchTerms: [msg("scheduled tasks automations timers upcoming timeline queue")],
+    to: "/settings/event-queue",
+    searchTerms: [msg("scheduled events timers upcoming timeline queue urgency")],
   },
   {
     id: "agent-browser-access",
@@ -1716,7 +1706,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/secrets": null,
   "/settings/bots": null,
   "/settings/event-sources": null,
-  "/settings/scheduled-tasks": null,
+  "/settings/event-queue": null,
   "/settings/maintenance": null,
   "/settings/labs": null,
   "/settings/about": null,
@@ -1727,6 +1717,7 @@ const RENAMED_SETTINGS_PATHS: Readonly<Record<string, SettingsPath>> = {
   "/settings/integrations": "/settings/browser",
   "/settings/storage": "/settings/maintenance",
   "/settings/beta": "/settings/labs",
+  "/settings/scheduled-tasks": "/settings/event-queue",
 };
 const SPLIT_SETTINGS_PATHS: ReadonlySet<string> = new Set([
   "/settings/general",

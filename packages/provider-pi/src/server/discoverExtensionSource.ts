@@ -3,19 +3,45 @@
  * provider. The variables are the whole configuration: whatever T3 sets on this instance shows up
  * in Pi's model picker without touching the user's `models.json`.
  */
+import type { HubModelCatalog } from "@t3tools/provider-core/server/ProviderHost";
+
 export const PI_T3_DISCOVER_EXTENSION_FILENAME = "pi-t3-discover-extension.ts";
 
-/** JSON `[{ url, models }]`: each usage hub's catalog, read by T3 with the hub's management key. */
+export function piEndpoint(value: unknown) {
+  if (typeof value !== "string") return undefined;
+  const url = URL.parse(value);
+  if (!url || url.origin === "null") return undefined;
+  return url.origin + url.pathname.replace(/\/$/, "");
+}
+
+// A nested mount can itself be named /v1. Never infer which hub owns an ambiguous URL.
+export function hubEndpoints(catalogs: ReadonlyArray<HubModelCatalog>) {
+  const endpoints = new Map<string, HubModelCatalog | null>();
+  for (const catalog of catalogs) {
+    const mount = piEndpoint(catalog.url)?.replace(/\/management\.html$/i, "");
+    if (!mount) continue;
+    for (const suffix of ["", "/v1", "/v1beta", "/backend-api"]) {
+      const endpoint = mount + suffix;
+      endpoints.set(endpoint, endpoints.has(endpoint) ? null : catalog);
+    }
+  }
+  return endpoints;
+}
+
 const PI_T3_HUB_MODELS_ENV = "T3_HUB_MODELS";
 
+// Speed tiers stay in T3 (see `piSpeedTiers`), so Pi only needs the ids.
 export function withHubModelsEnvironment(
   environment: NodeJS.ProcessEnv,
-  catalogs: ReadonlyArray<{ readonly url: string; readonly models: ReadonlyArray<string> }>,
+  catalogs: ReadonlyArray<HubModelCatalog>,
 ): NodeJS.ProcessEnv {
   const { [PI_T3_HUB_MODELS_ENV]: _stale, ...rest } = environment;
-  return catalogs.length === 0
-    ? rest
-    : { ...rest, [PI_T3_HUB_MODELS_ENV]: JSON.stringify(catalogs) };
+  const endpoints = hubEndpoints(catalogs);
+  const ids = catalogs.map((catalog) => ({
+    endpoints: [...endpoints].flatMap(([url, owner]) => (owner === catalog ? [url] : [])),
+    models: catalog.models.map((model) => model.id),
+  }));
+  return catalogs.length === 0 ? rest : { ...rest, [PI_T3_HUB_MODELS_ENV]: JSON.stringify(ids) };
 }
 
 export const PI_T3_DISCOVER_EXTENSION_SOURCE = `\
@@ -84,7 +110,7 @@ function toPiModel(model: HubModel) {
   };
 }
 
-type HubCatalog = { readonly url: string; readonly models: ReadonlyArray<string> };
+type HubCatalog = { readonly endpoints: ReadonlyArray<string>; readonly models: ReadonlyArray<string> };
 
 function hubCatalogs(): HubCatalog[] {
   try {
@@ -92,7 +118,7 @@ function hubCatalogs(): HubCatalog[] {
     return Array.isArray(parsed)
       ? parsed.filter(
           (entry): entry is HubCatalog =>
-            typeof entry?.url === "string" && Array.isArray(entry.models),
+            Array.isArray(entry?.endpoints) && Array.isArray(entry.models),
         )
       : [];
   } catch {
@@ -100,49 +126,43 @@ function hubCatalogs(): HubCatalog[] {
   }
 }
 
-function originOf(url: string | undefined): string | undefined {
-  try {
-    return url ? new URL(url).origin : undefined;
-  } catch {
-    return undefined;
-  }
+function endpointOf(baseUrl: string): string {
+  const url = URL.parse(baseUrl);
+  return url && url.origin !== "null" ? url.origin + url.pathname.replace(/\\/$/, "") : "";
 }
 
 type RegistryModel = ReturnType<ExtensionContext["modelRegistry"]["getAll"]>[number];
 
-// A provider in models.json whose base URL is on a hub's host gains the hub's other models. Each
-// added model copies the shape of one the user configured there; listing it keeps its own.
+// Each added model copies the shape of one configured on the same hub.
 function addHubModels(pi: ExtensionAPI, models: ReadonlyArray<RegistryModel>) {
-  const catalogs = new Map<string, HubCatalog>();
-  for (const catalog of hubCatalogs()) {
-    const origin = originOf(catalog.url);
-    if (origin) catalogs.set(origin, catalog);
-  }
-  if (catalogs.size === 0) return;
+  const catalogs = hubCatalogs();
+  if (catalogs.length === 0) return;
   const byProvider = new Map<string, RegistryModel[]>();
+  // Virtual models have no baseUrl and fail registration; Pi keeps them apart and re-adds them.
   for (const model of models) {
+    if (!model.baseUrl) continue;
     byProvider.set(model.provider, [...(byProvider.get(model.provider) ?? []), model]);
   }
   for (const [provider, existing] of byProvider) {
-    const catalog = existing
-      .map((model) => catalogs.get(originOf(model.baseUrl) ?? ""))
-      .find((entry) => entry !== undefined);
-    const template = existing[0];
-    if (!catalog || !template) continue;
     const known = new Set(existing.map((model) => model.id));
-    const added = catalog.models.filter((id) => !known.has(id));
-    if (added.length === 0) continue;
-    pi.registerProvider(provider, {
-      models: [
-        ...existing,
-        ...added.map((id) => ({
-          ...template,
-          id,
-          name: id,
+    const combined = [...existing];
+    for (const catalog of catalogs) {
+      const source = existing.find((model) => catalog.endpoints.includes(endpointOf(model.baseUrl)));
+      if (!source) continue;
+      // Another model's speed tiers must not reach the hub's models through the template.
+      const { serviceTiers: _templateTiers, ...template } = source as RegistryModel & {
+        readonly serviceTiers?: unknown;
+      };
+      for (const id of catalog.models) {
+        if (known.has(id)) continue;
+        known.add(id);
+        combined.push({
+          ...template, id, name: id,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        })),
-      ],
-    });
+        });
+      }
+    }
+    if (combined.length > existing.length) pi.registerProvider(provider, { models: combined });
   }
 }
 

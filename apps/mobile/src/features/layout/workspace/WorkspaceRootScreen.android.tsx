@@ -17,6 +17,7 @@ import { HomeRouteScreen } from "../../home/HomeRouteScreen";
 import { PullRequestsScreen } from "../../pull-requests/PullRequestsScreen";
 import { ListSearchToolbar } from "./ListSearchToolbar.android";
 import { IssuesScreen } from "../../issues/IssuesScreen";
+import { BotsWorkspaceScreen } from "../../bots/BotsWorkspaceScreen";
 import { useAdaptiveWorkspaceLayout } from "../AdaptiveWorkspaceLayout";
 import { WorkspaceSettledContentWidthContext } from "../workspace-content-width";
 import { AndroidWorkspaceNavigation, FloatingWorkspaceTabs } from "./AndroidWorkspaceNavigation";
@@ -99,9 +100,9 @@ function WorkspaceRoot() {
                   renderTab={(tab) =>
                     tab === "threads" ? (
                       <HomeRouteScreen />
-                    ) : tab === "usage" || tab === "workflows" ? (
+                    ) : tab === "usage" || tab === "workflows" || tab === "bots" ? (
                       <WorkspacePageFrame width={workspacePageWidth ?? null}>
-                        <WorkspaceExtraTab tab={tab} />
+                        {tab === "bots" ? <BotsWorkspaceScreen /> : <WorkspaceExtraTab tab={tab} />}
                       </WorkspacePageFrame>
                     ) : layout.usesSplitView ? (
                       <>

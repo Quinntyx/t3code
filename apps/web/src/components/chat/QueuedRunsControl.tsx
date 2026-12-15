@@ -49,7 +49,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { GuestMessageName } from "./guestMessageStyle";
 import { TimelineRowTimestamp } from "./TimelineRowParts";
-import { FoldedMessageHeader, useScheduledTaskTitle } from "./TimelineUserMessageRow";
+import { FoldedMessageHeader, useTriggerEventTitle } from "./TimelineUserMessageRow";
 import { unsentMessageBubbleClassName } from "./unsentMessageStyle";
 import { buildExpandedImagePreview, type ExpandedImagePreview } from "./ExpandedImagePreview";
 
@@ -482,14 +482,14 @@ function QueuedMessage(props: {
   const gt = useGT();
   const presentation = props.message ? resolveUserMessagePresentation(props.message) : null;
   const attribution = presentation?.attribution ?? null;
-  const scheduledTaskId = presentation?.scheduledTaskId;
+  const triggerEventId = presentation?.triggerEventId;
   const senderThreadId = props.message?.senderThreadId;
   // A linked environment's agent sent it from a thread there.
   const senderRef =
     props.message?.linkedSender ??
     (senderThreadId === undefined ? null : scopeThreadRef(props.environmentId, senderThreadId));
   const [expanded, setExpanded] = useState(false);
-  const taskTitle = useScheduledTaskTitle(props.environmentId, scheduledTaskId);
+  const eventTitle = useTriggerEventTitle(props.environmentId, triggerEventId);
   const senderShell = useQuietThreadShell(attribution === "agent" ? senderRef : null);
   const linkedSenderEnvironment = useEnvironment(
     props.message?.linkedSender?.environmentId ?? null,
@@ -499,9 +499,9 @@ function QueuedMessage(props: {
     attribution === "automation"
       ? {
           icon: CalendarClockIcon,
-          label: gt("Automation"),
+          label: gt("Event trigger"),
           fitLabel: true,
-          summary: taskTitle ?? props.previewText.split(/\r?\n/, 1)[0] ?? "",
+          summary: eventTitle ?? props.previewText.split(/\r?\n/, 1)[0] ?? "",
         }
       : attribution === "agent"
         ? {
@@ -605,17 +605,17 @@ function QueuedMessage(props: {
                 <T>Open thread</T>
               </InlineButton>
             ) : null}
-            {scheduledTaskId ? (
+            {triggerEventId ? (
               <InlineButton
                 tone="muted"
                 render={
                   <Link
-                    to="/settings/scheduled-tasks"
-                    search={{ environmentId: props.environmentId, taskId: scheduledTaskId }}
+                    to="/settings/event-queue"
+                    search={{ environmentId: props.environmentId, eventId: triggerEventId }}
                   />
                 }
               >
-                <T>Open automation</T>
+                <T>Open event</T>
               </InlineButton>
             ) : null}
             <TimelineRowTimestamp

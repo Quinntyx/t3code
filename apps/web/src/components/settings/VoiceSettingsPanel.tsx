@@ -82,6 +82,7 @@ import { updateClientSettings, useClientSettings } from "../../hooks/useSettings
 import { runEnvironmentSpeech } from "../../speech/runEnvironmentSpeech";
 import {
   getTextGenerationModelOptionsByInstance,
+  textGenerationModels,
   resolveAppModelSelectionState,
 } from "../../modelSelection";
 import { useTextGenerationTargets } from "../../textGenerators";
@@ -643,7 +644,7 @@ function CleanupModelRow() {
                 />
                 <TraitsPicker
                   provider={instanceEntry.driverKind}
-                  models={instanceEntry.models}
+                  models={textGenerationModels(instanceEntry)}
                   model={selection.model}
                   modelOptions={selection.options ?? []}
                   allowPromptInjectedEffort={false}

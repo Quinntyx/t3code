@@ -18,6 +18,7 @@ export function renderBotMentionReference(
   return (
     <button
       type="button"
+      data-bot-profile-trigger={mentioned.id}
       onClick={(event) => {
         const rect = event.currentTarget.getBoundingClientRect();
         onOpenBotProfile?.(mentioned.id, { rect, preferredSide: "right" });

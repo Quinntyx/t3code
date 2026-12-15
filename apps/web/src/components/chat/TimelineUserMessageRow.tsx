@@ -7,11 +7,12 @@ import { findRevealRef } from "./markdownFindContext";
 import {
   type EnvironmentId,
   type MessageId,
-  type ScheduledTaskId,
   type ServerProviderSkill,
+  type StreamEventId,
   ThreadId,
 } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { resolveTriggerEventTitle } from "@t3tools/client-runtime/event-bus";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import { Link } from "@tanstack/react-router";
 import { useQuietThreadShell } from "../../state/entities";
@@ -314,9 +315,9 @@ function AutomationMessageRow({
   const m = useMessages();
   const [expanded, setExpanded] = useState(false);
   const revealRef = findRevealRef(() => setExpanded(true));
-  const { text, scheduledTaskId } = resolveUserMessagePresentation(row.message);
+  const { text, triggerEventId } = resolveUserMessagePresentation(row.message);
   const summary =
-    useScheduledTaskTitle(ctx.activeThreadEnvironmentId, scheduledTaskId) ??
+    useTriggerEventTitle(ctx.activeThreadEnvironmentId, triggerEventId) ??
     text.trim().split(/\r?\n/, 1)[0] ??
     "";
 
@@ -337,11 +338,11 @@ function AutomationMessageRow({
         )}
         data-user-message-bubble=""
       >
-        <MessageAuthorHeading>{gt("Automation")}</MessageAuthorHeading>
+        <MessageAuthorHeading>{gt("Event trigger")}</MessageAuthorHeading>
         {unsent ? <span className="sr-only">{m(UNSENT_MESSAGE_ANNOUNCEMENT)}</span> : null}
         <FoldedMessageHeader
           icon={CalendarClockIcon}
-          label={gt("Automation")}
+          label={gt("Event trigger")}
           fitLabel
           summary={summary}
           expanded={expanded}
@@ -363,13 +364,13 @@ function AutomationMessageRow({
       {expanded ? (
         <div className="flex w-full max-w-[80%] items-center justify-end pe-1 text-xs tabular-nums opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover:opacity-100">
           <div className="flex shrink-0 items-center gap-2">
-            {scheduledTaskId ? (
+            {triggerEventId ? (
               <Link
-                to="/settings/scheduled-tasks"
-                search={{ environmentId: ctx.activeThreadEnvironmentId, taskId: scheduledTaskId }}
+                to="/settings/event-queue"
+                search={{ environmentId: ctx.activeThreadEnvironmentId, eventId: triggerEventId }}
                 className="rounded-sm text-xs text-muted-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring"
               >
-                <T>Open automation</T>
+                <T>Open event</T>
               </Link>
             ) : null}
             <TimelineRowTimestamp
@@ -398,14 +399,14 @@ function AutomationMessageRow({
   );
 }
 
-export function useScheduledTaskTitle(
+export function useTriggerEventTitle(
   environmentId: EnvironmentId,
-  scheduledTaskId: ScheduledTaskId | undefined,
+  triggerEventId: StreamEventId | undefined,
 ): string | undefined {
-  const tasksQuery = useEnvironmentQuery(
-    scheduledTaskId ? serverEnvironment.scheduledTasksLive({ environmentId, input: {} }) : null,
+  const eventsQuery = useEnvironmentQuery(
+    triggerEventId ? serverEnvironment.eventsLive({ environmentId, input: {} }) : null,
   );
-  return tasksQuery.data?.tasks.find((task) => task.id === scheduledTaskId)?.title;
+  return resolveTriggerEventTitle(eventsQuery.data, triggerEventId);
 }
 
 export function FoldedMessageHeader(props: {

@@ -10,6 +10,7 @@ import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
+import * as PeerThreadCache from "./peer/PeerThreadCache.ts";
 import * as DiscoveryHost from "./discover/DiscoveryHost.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 
@@ -38,7 +39,6 @@ import {
   AuthProvidersManageScope,
   type AuthEnvironmentScope,
   type EventBusSnapshot,
-  type ScheduledTaskListResult,
   WorkflowRequestError,
   AuthSessionId,
   type DiscoveredLocalServerList,
@@ -132,7 +132,6 @@ import * as MachineHandoffService from "./orchestration-v2/MachineHandoffService
 import { MachineHandoffError } from "@t3tools/contracts";
 import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
-import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as BotService from "./bots/BotService.ts";
 import * as EventBusService from "./bots/EventBusService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
@@ -746,16 +745,35 @@ const SPLIT_WS_RPC_PREFIXES = [
   "provider",
   "orchestration",
 ] as const;
+const SECOND_SPLIT_WS_RPC_PREFIXES = [
+  "bots",
+  "events",
+  "peerLinks",
+  "peerThreads",
+  "workflows",
+  "preview",
+  "device",
+] as const;
 type SplitWsRpc = Extract<
   ServerWsRpc,
   { readonly _tag: `${(typeof SPLIT_WS_RPC_PREFIXES)[number]}.${string}` }
 >;
+type SecondSplitWsRpc = Extract<
+  Exclude<ServerWsRpc, SplitWsRpc>,
+  { readonly _tag: `${(typeof SECOND_SPLIT_WS_RPC_PREFIXES)[number]}.${string}` }
+>;
 const isSplitWsRpc = (rpc: ServerWsRpc): rpc is SplitWsRpc =>
   SPLIT_WS_RPC_PREFIXES.some((prefix) => rpc._tag.startsWith(`${prefix}.`));
-const isOtherWsRpc = (rpc: ServerWsRpc): rpc is Exclude<ServerWsRpc, SplitWsRpc> =>
-  !isSplitWsRpc(rpc);
+const isSecondSplitWsRpc = (rpc: ServerWsRpc): rpc is SecondSplitWsRpc =>
+  !isSplitWsRpc(rpc) &&
+  SECOND_SPLIT_WS_RPC_PREFIXES.some((prefix) => rpc._tag.startsWith(`${prefix}.`));
+const isOtherWsRpc = (
+  rpc: ServerWsRpc,
+): rpc is Exclude<ServerWsRpc, SplitWsRpc | SecondSplitWsRpc> =>
+  !isSplitWsRpc(rpc) && !isSecondSplitWsRpc(rpc);
 const serverWsRpcs = Array.from(ServerWsRpcGroup.requests.values());
 const SplitWsRpcGroup = RpcGroup.make(...serverWsRpcs.filter(isSplitWsRpc));
+const SecondSplitWsRpcGroup = RpcGroup.make(...serverWsRpcs.filter(isSecondSplitWsRpc));
 const OtherWsRpcGroup = RpcGroup.make(...serverWsRpcs.filter(isOtherWsRpc));
 function toAuthAccessStreamEvent(
   change: Exclude<
@@ -1408,7 +1426,6 @@ export const layerWsRpc = (
       const commandOutputHub = yield* CommandOutputHub.CommandOutputHub;
       const threadViewers = yield* ThreadViewers.ThreadViewers;
       const providerSessionManager = yield* ProviderSessionManager.ProviderSessionManagerV2;
-      const scheduledTasks = yield* ScheduledTasks.ScheduledTaskService;
       const bots = yield* BotService.BotService;
       const eventBus = yield* EventBusService.EventBusService;
       const workflows = yield* Workflows.Workflows;
@@ -1504,6 +1521,7 @@ export const layerWsRpc = (
       const serverSettings = yield* ServerSettings.ServerSettingsService;
       const secretResolver = yield* SecretResolver.SecretResolver;
       const peerLinks = yield* PeerLinks.PeerLinks;
+      const peerThreadCache = yield* PeerThreadCache.PeerThreadCache;
       const discoveryHost = yield* DiscoveryHost.DiscoveryHost;
       const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
       const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
@@ -1549,21 +1567,11 @@ export const layerWsRpc = (
       const processResourceMonitor = yield* ProcessResourceMonitor.ProcessResourceMonitor;
       const resourceTelemetry = yield* ResourceTelemetry.ResourceTelemetry;
       const relayClient = yield* RelayClient.RelayClient;
-      // Webhook URLs start agents; expose them only to operate-scoped sessions while keeping tasks readable.
-      const withVisibleWebhookUrls = (result: ScheduledTaskListResult): ScheduledTaskListResult =>
-        currentSession.scopes.includes(AuthOrchestrationOperateScope)
-          ? result
-          : {
-              ...result,
-              tasks: result.tasks.map(({ webhook: _webhook, ...task }) => task),
-            };
-      const withVisibleEventSourceWebhookUrls = (snapshot: EventBusSnapshot): EventBusSnapshot =>
+      // Webhook URLs and webhook request bodies require operate scope; redact both for read-only sessions.
+      const redactEventBusSnapshotForSession = (snapshot: EventBusSnapshot): EventBusSnapshot =>
         currentSession.scopes.includes(AuthOrchestrationOperateScope)
           ? snapshot
-          : {
-              ...snapshot,
-              sources: snapshot.sources.map(({ webhookUrl: _webhookUrl, ...source }) => source),
-            };
+          : EventBusService.redactEventBusSnapshotForReadOnly(snapshot);
       const authorizeEffect = <A, E, R>(
         requiredScope: AuthEnvironmentScope,
         effect: Effect.Effect<A, E, R>,
@@ -2328,25 +2336,6 @@ export const layerWsRpc = (
         [WS_METHODS.workflowsSaveDefinition]: (input) =>
           workflowDefinitions.save(input.name, input.source),
         [WS_METHODS.workflowsDeleteDefinition]: (input) => workflowDefinitions.remove(input.name),
-        [WS_METHODS.scheduledTasksSubscribe]: (_input) =>
-          scheduledTasks.subscribeList().pipe(Stream.map(withVisibleWebhookUrls)),
-        [WS_METHODS.scheduledTasksUpsert]: (input) => scheduledTasks.upsert(input),
-        [WS_METHODS.scheduledTasksSetEnabled]: (input) =>
-          Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
-            Effect.andThen(scheduledTasks.setEnabled(input)),
-          ),
-        [WS_METHODS.scheduledTasksDelete]: (input) =>
-          Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
-            Effect.andThen(scheduledTasks.delete(input)),
-          ),
-        [WS_METHODS.scheduledTasksRunNow]: (input) =>
-          Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
-            Effect.andThen(scheduledTasks.runNow(input)),
-          ),
-        [WS_METHODS.scheduledTasksRotateWebhookToken]: (input) =>
-          Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
-            Effect.andThen(scheduledTasks.rotateWebhookToken(input)),
-          ),
         [WS_METHODS.guestShareCreate]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(guestShares.create(input)),
@@ -2361,14 +2350,6 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.emailListAccounts]: () => mailer.report,
         [WS_METHODS.agentFeedbackAnswerRequest]: (input) => feedbackStore.answer(input),
-        [WS_METHODS.scheduledTasksListWebhookDeliveries]: (input) =>
-          Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
-            Effect.andThen(scheduledTasks.listWebhookDeliveries(input)),
-          ),
-        [WS_METHODS.scheduledTasksGetWebhookDelivery]: (input) =>
-          Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
-            Effect.andThen(scheduledTasks.getWebhookDelivery(input)),
-          ),
         [WS_METHODS.botsSubscribe]: (input) => bots.subscribeList(input),
         [WS_METHODS.botsUpsert]: (input) => bots.upsert(input),
         [WS_METHODS.botsDelete]: (input) => bots.delete(input),
@@ -2381,6 +2362,8 @@ export const layerWsRpc = (
         [WS_METHODS.botsSendMessage]: (input) => bots.sendMessage(input),
         [WS_METHODS.botsMarkRead]: (input) => bots.markRead(input),
         [WS_METHODS.botsResetContext]: (input) => bots.resetContext(input),
+        [WS_METHODS.botsCancelContextReset]: (input) => bots.cancelContextReset(input),
+        [WS_METHODS.botsReorderSidebar]: (input) => bots.reorderSidebar(input),
         [WS_METHODS.botsUpdateMemory]: (input) => bots.updateMemory(input),
         [WS_METHODS.botsReflectNow]: (input) => bots.reflectNow(input),
         [WS_METHODS.botsAssignThread]: (input) => bots.assignThread(input),
@@ -2388,18 +2371,36 @@ export const layerWsRpc = (
         [WS_METHODS.botsListInbox]: (input) => bots.listInbox(input),
         [WS_METHODS.botsPushEvent]: (input) => bots.pushEvent(input),
         [WS_METHODS.eventsSubscribe]: (input) =>
-          eventBus.subscribe(input).pipe(Stream.map(withVisibleEventSourceWebhookUrls)),
-        [WS_METHODS.eventsSourcesUpsert]: (input) => eventBus.upsertSource(input),
-        [WS_METHODS.eventsSourcesSetEnabled]: (input) => eventBus.setSourceEnabled(input),
-        [WS_METHODS.eventsSourcesDelete]: (input) => eventBus.deleteSource(input),
-        [WS_METHODS.eventsSourcesRotateWebhookToken]: (input) => eventBus.rotateWebhookToken(input),
-        [WS_METHODS.eventsListenersUpsert]: (input) => eventBus.upsertListener(input),
-        [WS_METHODS.eventsListenersSetEnabled]: (input) => eventBus.setListenerEnabled(input),
-        [WS_METHODS.eventsListenersDelete]: (input) => eventBus.deleteListener(input),
-        [WS_METHODS.eventsEmit]: (input) => eventBus.emit(input),
-        [WS_METHODS.eventsCancel]: (input) => eventBus.cancelEvent(input),
-        [WS_METHODS.eventsAttachHeartbeatPreset]: (input) => eventBus.attachHeartbeatPreset(input),
-        [WS_METHODS.eventsAttachDreamingPreset]: (input) => eventBus.attachDreamingPreset(input),
+          eventBus.subscribe(input).pipe(Stream.map(redactEventBusSnapshotForSession)),
+        [WS_METHODS.eventsSourcesUpsert]: (input) =>
+          eventBus.upsertSource(input, { authority: { kind: "user" } }),
+        [WS_METHODS.eventsSourcesSetEnabled]: (input) =>
+          eventBus.setSourceEnabled(input, { authority: { kind: "user" } }),
+        [WS_METHODS.eventsSourcesDelete]: (input) =>
+          eventBus.deleteSource(input, { authority: { kind: "user" } }),
+        [WS_METHODS.eventsSourcesRotateWebhookToken]: (input) =>
+          eventBus.rotateWebhookToken(input, { authority: { kind: "user" } }),
+        [WS_METHODS.eventsSourcesTriggerNow]: (input) =>
+          eventBus.triggerSourceNow(input, { authority: { kind: "user" } }),
+        [WS_METHODS.eventsListenersUpsert]: (input) =>
+          eventBus.upsertListener(input, { authority: { kind: "user" } }),
+        [WS_METHODS.eventsListenersSetEnabled]: (input) =>
+          eventBus.setListenerEnabled(input, { authority: { kind: "user" } }),
+        [WS_METHODS.eventsListenersDelete]: (input) =>
+          eventBus.deleteListener(input, { authority: { kind: "user" } }),
+        [WS_METHODS.eventsEmit]: (input) => eventBus.emit(input, { authority: { kind: "user" } }),
+        [WS_METHODS.eventsEdit]: (input) => eventBus.editEvent(input, undefined, { kind: "user" }),
+        [WS_METHODS.eventsCancel]: (input) =>
+          eventBus.cancelEvent(input, { authority: { kind: "user" } }),
+        [WS_METHODS.eventsAttachHeartbeatPreset]: (input) =>
+          eventBus.attachHeartbeatPreset(input, { authority: { kind: "user" } }),
+        [WS_METHODS.eventsAttachDreamingPreset]: (input) =>
+          eventBus.attachDreamingPreset(input, { authority: { kind: "user" } }),
+        [WS_METHODS.eventsCreateBotSchedule]: (input) =>
+          eventBus.createBotSchedule(input, { authority: { kind: "user" } }),
+        [WS_METHODS.peerThreadsWarm]: (input) => peerThreadCache.warm(input),
+        [WS_METHODS.peerThreadsSeed]: (input) => peerThreadCache.seed(input),
+        [WS_METHODS.peerThreadsRead]: (input) => peerThreadCache.read(input),
         [WS_METHODS.serverProbe]: (_input) =>
           Effect.map(DateTime.now, (now) => ({ serverTime: DateTime.formatIso(now) })),
         [WS_METHODS.serverGetConfig]: (_input) =>
@@ -3774,10 +3775,16 @@ export const layerWsRpc = (
           ),
       });
       const splitHandlers: Pick<typeof handlers, SplitWsRpc["_tag"]> = handlers;
-      const otherHandlers: Pick<typeof handlers, Exclude<ServerWsRpc, SplitWsRpc>["_tag"]> =
-        handlers;
+      const secondSplitHandlers: Pick<typeof handlers, SecondSplitWsRpc["_tag"]> = handlers;
+      const otherHandlers: Pick<
+        typeof handlers,
+        Exclude<ServerWsRpc, SplitWsRpc | SecondSplitWsRpc>["_tag"]
+      > = handlers;
       return Context.merge(
-        yield* SplitWsRpcGroup.toHandlers(splitHandlers),
+        Context.merge(
+          yield* SplitWsRpcGroup.toHandlers(splitHandlers),
+          yield* SecondSplitWsRpcGroup.toHandlers(secondSplitHandlers),
+        ),
         yield* OtherWsRpcGroup.toHandlers(otherHandlers),
       );
     }),
@@ -3801,6 +3808,7 @@ export const layer = Layer.unwrap(
     const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
     const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
     const peerLinks = yield* PeerLinks.PeerLinks;
+    const peerThreadCache = yield* PeerThreadCache.PeerThreadCache;
     const discoveryHost = yield* DiscoveryHost.DiscoveryHost;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
@@ -3880,11 +3888,16 @@ export const layer = Layer.unwrap(
                   reviewGuides,
                 ),
               ),
-              Layer.provide(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
-              Layer.provide(Layer.succeed(DiscoveryHost.DiscoveryHost, discoveryHost)),
-              Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
-              Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
-              Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(PeerLinks.PeerLinks, peerLinks),
+                  Layer.succeed(PeerThreadCache.PeerThreadCache, peerThreadCache),
+                  Layer.succeed(DiscoveryHost.DiscoveryHost, discoveryHost),
+                  Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests),
+                  Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay),
+                  Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing),
+                ),
+              ),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(

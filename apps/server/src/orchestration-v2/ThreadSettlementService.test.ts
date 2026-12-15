@@ -3,6 +3,7 @@ import { assert, describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import {
   DEFAULT_SERVER_SETTINGS,
+  EventListenerId,
   GitManagerError,
   ProjectId,
   EventId,
@@ -109,8 +110,8 @@ function shell(overrides: Partial<SettlementShell> = {}): SettlementShell {
     archivedAt: null,
     settledOverride: null,
     settledAt: null,
-    snoozedUntil: null,
     snoozedAt: null,
+    lastSnoozeWakeAt: null,
     pinnedAt: null,
     ...overrides,
   };
@@ -177,12 +178,56 @@ describe("isAutoSettlementCandidate", () => {
         NOW_MS,
       ),
     ).toBe(true);
-    // A pull request watch whose checks finished holds nothing, yet still keeps the thread.
+    // An active event-listener monitor (e.g. pull_request or thread_watch) keeps the thread unsettled.
     expect(
       ThreadSettlementService.isAutoSettlementCandidate(
         shell({
           pendingBackgroundTasks: [
-            { taskId: "pull-request-watch:github.com/acme/app#1", kind: "monitor" },
+            { taskId: "event-listener:evtlis:pr:github.com/acme/app#1", kind: "monitor" },
+          ],
+        }),
+        NOW_MS,
+      ),
+    ).toBe(false);
+
+    // A quota-snoozed event listener keeps the thread unsettled even when snoozedUntil is null.
+    expect(
+      ThreadSettlementService.isAutoSettlementCandidate(
+        shell({
+          snoozedEventListeners: [
+            {
+              listenerId: EventListenerId.make("evtlis:quota_resume:thread-1"),
+              label: "Claude quota refill",
+              sourceKind: "quota_refill",
+              nextFireAt: "2026-04-10T14:00:00.000Z",
+            },
+          ],
+        }),
+        NOW_MS,
+      ),
+    ).toBe(false);
+
+    // An active pull-request watch (default `until: "checks"` after checks finish and awaitMode becomes "none")
+    // keeps the thread unsettled so incoming reviews/merges are not dropped.
+    expect(
+      ThreadSettlementService.isAutoSettlementCandidate(
+        shell({
+          pullRequests: [
+            {
+              ...persistedLink("open", at(-5 * DAY_MS)),
+              watch: {
+                startedAt: DateTime.formatIso(at(-2 * DAY_MS)),
+                checksPending: false,
+                headSha: "abc123",
+                failedChecks: [],
+                passed: true,
+                passedChecks: ["ci"],
+                conflicting: false,
+                remarksThrough: DateTime.formatIso(at(-2 * DAY_MS)),
+                remarkIds: [],
+                wakes: 1,
+              },
+            },
           ],
         }),
         NOW_MS,
@@ -198,7 +243,14 @@ describe("isAutoSettlementCandidate", () => {
       ),
     ).toBe(false);
     const snoozed = shell({
-      snoozedUntil: at(60 * 60 * 1_000),
+      snoozedEventListeners: [
+        {
+          listenerId: "evtlis:snooze:t" as never,
+          label: "Snooze",
+          sourceKind: "timer",
+          nextFireAt: DateTime.formatIso(at(60 * 60 * 1_000)),
+        },
+      ],
       snoozedAt: at(-60 * 60 * 1_000),
       pendingGuestMessageCount: 1,
     });
@@ -207,7 +259,14 @@ describe("isAutoSettlementCandidate", () => {
 
   it("keeps snoozed threads parked until a fresh failure or timer wake", () => {
     const snoozed = shell({
-      snoozedUntil: at(60 * 60 * 1_000),
+      snoozedEventListeners: [
+        {
+          listenerId: "evtlis:snooze:t" as never,
+          label: "Snooze",
+          sourceKind: "timer",
+          nextFireAt: DateTime.formatIso(at(60 * 60 * 1_000)),
+        },
+      ],
       snoozedAt: at(-60 * 60 * 1_000),
     });
     expect(ThreadSettlementService.isAutoSettlementCandidate(snoozed, NOW_MS)).toBe(false);
@@ -237,7 +296,17 @@ describe("isAutoSettlementCandidate", () => {
     ).toBe(false);
     expect(
       ThreadSettlementService.isAutoSettlementCandidate(
-        shell({ ...snoozed, snoozedUntil: at(-1) }),
+        shell({
+          ...snoozed,
+          snoozedEventListeners: [
+            {
+              listenerId: "evtlis:snooze:t" as never,
+              label: "Snooze",
+              sourceKind: "timer",
+              nextFireAt: DateTime.formatIso(at(-1)),
+            },
+          ],
+        }),
         NOW_MS,
       ),
     ).toBe(true);
@@ -373,7 +442,17 @@ describe("resolveAutoSettlementAt", () => {
       ...shell({ latestRunCompletedAt: at(-4 * DAY_MS) }),
       ...(wake === "manual"
         ? { lastSnoozeWakeAt: at(-1_000) }
-        : { snoozedAt: at(-3 * DAY_MS), snoozedUntil: at(-1_000) }),
+        : {
+            snoozedAt: at(-3 * DAY_MS),
+            snoozedEventListeners: [
+              {
+                listenerId: "evtlis:snooze:t" as never,
+                label: "Snooze",
+                sourceKind: "timer" as const,
+                nextFireAt: DateTime.formatIso(at(-1_000)),
+              },
+            ],
+          }),
     };
     const input = {
       thread,
@@ -3035,7 +3114,17 @@ describe("ThreadSettlementServiceV2 settled previews", () => {
 });
 
 describe("isSnoozed", () => {
-  const snoozed = { snoozedAt: at(-2 * DAY_MS), snoozedUntil: at(DAY_MS) };
+  const snoozed = {
+    snoozedAt: at(-2 * DAY_MS),
+    snoozedEventListeners: [
+      {
+        listenerId: "evtlis:snooze:t" as never,
+        label: "Snooze",
+        sourceKind: "timer" as const,
+        nextFireAt: DateTime.formatIso(at(DAY_MS)),
+      },
+    ],
+  };
   it("defers existing input while new questions and approvals wake the thread", () => {
     const request = {
       id: RuntimeRequestId.make("question"),
@@ -3087,5 +3176,45 @@ describe("isSnoozed", () => {
         autoSettleOnMerge: true,
       }),
     ).toBeNull();
+  });
+
+  it("matches client effectiveSnoozed when an event-snoozed thread is running or awaiting working tasks", () => {
+    const eventOnlySnooze = {
+      snoozedAt: at(-2 * DAY_MS),
+      snoozedEventListeners: [
+        {
+          listenerId: "evtlis:custom-wait" as never,
+          label: "Custom wait",
+          sourceKind: "timer" as const,
+        },
+      ],
+    };
+    expect(
+      ThreadSettlementService.isSnoozed(shell({ ...eventOnlySnooze, status: "completed" }), NOW_MS),
+    ).toBe(true);
+    expect(
+      ThreadSettlementService.isSnoozed(shell({ ...eventOnlySnooze, status: "running" }), NOW_MS),
+    ).toBe(false);
+    expect(
+      ThreadSettlementService.isSnoozed(
+        shell({
+          ...eventOnlySnooze,
+          status: "completed",
+          pendingBackgroundTasks: [
+            {
+              taskId: "evtlis:working-wait",
+              kind: "background_task" as const,
+              description: "Working wait",
+              awaited: true,
+            },
+          ],
+        }),
+        NOW_MS,
+      ),
+    ).toBe(false);
+    // Manual time_snooze stays snoozed even while a run is active.
+    expect(
+      ThreadSettlementService.isSnoozed(shell({ ...snoozed, status: "running" }), NOW_MS),
+    ).toBe(true);
   });
 });

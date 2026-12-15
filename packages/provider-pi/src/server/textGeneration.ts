@@ -6,15 +6,13 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { ProviderDriverKind, TextGenerationError } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import {
-  fastVariantDispatchModel,
-  getModelSelectionStringOptionValue,
-} from "@t3tools/shared/model";
+import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import {
   brokenVersionDetail,
   noCompatibilityPolicy,
   type ProviderCompatibilityLookup,
 } from "@t3tools/provider-core/server/compatibility";
+import type { HubModelCatalog } from "@t3tools/provider-core/server/ProviderHost";
 import { parseGenericCliVersion } from "@t3tools/provider-core/server/snapshotProbe";
 import { buildStructuredOutputRepairPrompt } from "@t3tools/provider-core/server/textGenerationPrompts";
 import type { PiSettings } from "../settings.ts";
@@ -22,7 +20,8 @@ import type { PiSettings } from "../settings.ts";
 import { makePiRpcConnection, piRecordField, piRecordString, resolvePiModelSlug } from "./rpc.ts";
 import { buildPiRpcLaunch, resolvePiLaunchArgs } from "./mcpInjection.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
-import { isPiThinkingLevel } from "./modelCapabilities.ts";
+import { hubEndpoints } from "./discoverExtensionSource.ts";
+import { isPiThinkingLevel, piDispatchModel } from "./modelCapabilities.ts";
 import { runPiVersionCommand } from "./status.ts";
 
 const PI_TIMEOUT_MS = 180_000;
@@ -42,6 +41,7 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
   piSettings: PiSettings,
   environment?: NodeJS.ProcessEnv,
   compatibility: ProviderCompatibilityLookup = noCompatibilityPolicy,
+  cachedHubModels: Effect.Effect<ReadonlyArray<HubModelCatalog>> = Effect.succeed([]),
 ) {
   const resolvedEnvironment = environment ?? (yield* HostProcess.Environment);
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -97,13 +97,16 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
         env: launch.env,
       }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 
-      const model = fastVariantDispatchModel(modelSelection);
-      if (model !== "default") {
+      if (modelSelection.model !== "default") {
         // Reject unusable custom slugs; silently using Pi's default would misreport the requested model.
         const inventory = yield* connection
           .request({ type: "get_available_models" })
           .pipe(Effect.orElseSucceed(() => undefined));
-        const parsed = resolvePiModelSlug(model, piRecordField(inventory, "models"));
+        const models = piRecordField(inventory, "models");
+        const model = piDispatchModel(modelSelection, Array.isArray(models) ? models : null, {
+          hubs: hubEndpoints(yield* cachedHubModels),
+        });
+        const parsed = resolvePiModelSlug(model, models);
         if (parsed === null) {
           return yield* new TextGenerationError({
             operation,

@@ -1,4 +1,4 @@
-import { EnvironmentId, ProviderInstanceId, ScheduledTaskId } from "@t3tools/contracts";
+import { EnvironmentId, ProviderInstanceId, StreamEventId } from "@t3tools/contracts";
 import {
   createMemoryHistory,
   createRootRoute,
@@ -11,7 +11,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { resolveSettingsScope } from "./settingsScope";
 import { retainSettingsScope, validateSettingsRouteSearch } from "./settingsScopeNavigation";
 
-import { validateScheduledTasksSearch } from "./scheduledTasksSettings.logic";
+import { validateEventSettingsSearch } from "./eventSettingsSearch";
 
 const checkoutSearch = {
   project: "repository:t3code",
@@ -48,10 +48,10 @@ function createSettingsRouter(initialEntry = "/settings/general") {
         : {}),
     }),
   });
-  const scheduledTasks = createRoute({
+  const eventQueue = createRoute({
     getParentRoute: () => settings,
-    path: "scheduled-tasks",
-    validateSearch: validateScheduledTasksSearch,
+    path: "event-queue",
+    validateSearch: validateEventSettingsSearch,
   });
   const legacyProject = createRoute({
     getParentRoute: () => root,
@@ -66,14 +66,7 @@ function createSettingsRouter(initialEntry = "/settings/general") {
   });
   return createRouter({
     routeTree: root.addChildren([
-      settings.addChildren([
-        general,
-        projects,
-        integrations,
-        sourceControl,
-        providers,
-        scheduledTasks,
-      ]),
+      settings.addChildren([general, projects, integrations, sourceControl, providers, eventQueue]),
       legacyProject,
     ]),
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
@@ -106,7 +99,7 @@ describe("settings scope navigation", () => {
     expect(router.state.location.search).toEqual(checkoutSearch);
   });
 
-  it.each(["/settings/projects", "/settings/scheduled-tasks"] as const)(
+  it.each(["/settings/projects", "/settings/event-queue"] as const)(
     "keeps %s when regrouping or selecting a target from the shared settings layout",
     async (to) => {
       const router = createSettingsRouter();
@@ -236,20 +229,20 @@ describe("settings scope navigation", () => {
   });
 });
 
-describe("scheduled task scope navigation", () => {
-  it("opens a task link on its owning environment, then clears the task when changing filters", async () => {
+describe("event queue scope navigation", () => {
+  it("opens an event link on its owning environment, then clears the event when changing filters", async () => {
     const router = createSettingsRouter();
     await router.navigate({
-      to: "/settings/scheduled-tasks",
+      to: "/settings/event-queue",
       search: {
         environmentId: EnvironmentId.make("remote-server"),
-        taskId: ScheduledTaskId.make("task-1"),
+        eventId: StreamEventId.make("event-1"),
       },
     });
     expect(router.state.matches.at(-1)?.search).toEqual({
       machine: "remote-server",
       environmentId: "remote-server",
-      taskId: "task-1",
+      eventId: "event-1",
     });
     await router.navigate({
       from: "/settings",

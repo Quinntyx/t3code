@@ -19,8 +19,8 @@ import {
   AuthSourceControlWriteScope,
   ThreadId,
   EnvironmentId,
+  EventSourceId,
   ORCHESTRATION_V2_WS_METHODS,
-  ScheduledTaskId,
   WS_METHODS,
   type AuthSessionState,
   type PeerLinkSummary,
@@ -61,7 +61,7 @@ const runtime = Atom.runtime(
     run: (_id: EnvironmentId, effect: Effect.Effect<unknown>) => effect,
   } as unknown as EnvironmentRegistry["Service"]),
 );
-const permissions = createCommandPermissions(runtime, WS_METHODS.scheduledTasksDelete);
+const permissions = createCommandPermissions(runtime, WS_METHODS.eventsSourcesDelete);
 const setup = Effect.gen(function* () {
   const registry = AtomRegistry.make();
   registry.mount(sessions(env));
@@ -253,7 +253,7 @@ describe("command permissions", () => {
   );
 
   it.effect.each([
-    WS_METHODS.scheduledTasksDelete,
+    WS_METHODS.eventsSourcesDelete,
     ORCHESTRATION_V2_WS_METHODS.stopWorkflow,
     WS_METHODS.emailAnswerRequest,
     WS_METHODS.workflowsAnswer,
@@ -332,17 +332,20 @@ describe("command permissions", () => {
     let calls = 0;
     const command = createEnvironmentRpcCommand(runtime, {
       label: "test.delete",
-      tag: WS_METHODS.scheduledTasksDelete,
+      tag: WS_METHODS.eventsSourcesDelete,
       concurrency: { mode: "serial", key: () => "target" },
       execute: () =>
         Effect.promise(async () => {
           calls++;
           started();
           await gate;
-          return { id: ScheduledTaskId.make("task") };
+          return { sourceId: EventSourceId.make("evtsrc:task") };
         }),
     });
-    const target = { environmentId: env, input: { id: ScheduledTaskId.make("task") } };
+    const target = {
+      environmentId: env,
+      input: { sourceId: EventSourceId.make("evtsrc:task") },
+    };
     try {
       const quiet = { reportFailure: false, reportDefect: false };
       const first = runAtomCommand(registry, command, target, quiet);
@@ -630,10 +633,10 @@ it.effect("rejects protected unary and streamed RPCs outside a guarded command",
     let writes = 0;
     const session = {
       client: {
-        [WS_METHODS.scheduledTasksDelete]: () =>
+        [WS_METHODS.eventsSourcesDelete]: () =>
           Effect.sync(() => {
             writes++;
-            return { id: ScheduledTaskId.make("task") };
+            return { sourceId: EventSourceId.make("evtsrc:task") };
           }),
         [WS_METHODS.gitRunStackedAction]: () =>
           Stream.fromEffect(
@@ -647,8 +650,8 @@ it.effect("rejects protected unary and streamed RPCs outside a guarded command",
       target: { environmentId: env, label: "target" },
       session: yield* SubscriptionRef.make(Option.some(session)),
     } as unknown as EnvironmentSupervisor["Service"];
-    const unary = yield* requestGuarded(WS_METHODS.scheduledTasksDelete, {
-      id: ScheduledTaskId.make("task"),
+    const unary = yield* requestGuarded(WS_METHODS.eventsSourcesDelete, {
+      sourceId: EventSourceId.make("evtsrc:task"),
     }).pipe(Effect.provideService(EnvironmentSupervisor, supervisor), Effect.flip);
     expect(unary._tag).toBe("EnvironmentAuthorizationError");
     const streamed = yield* runStreamGuarded(WS_METHODS.gitRunStackedAction, {

@@ -62,6 +62,7 @@ import {
   readInstanceCustomModels,
   resolveAppModelSelection,
   resolveAppModelSelectionForInstance,
+  resolvePairedModelOptions,
 } from "./modelSelection";
 import {
   DEFAULT_INTERACTION_MODE,
@@ -813,13 +814,15 @@ function selectionsByInstance(
 
 function modelSelectionByProviderToOptions(
   map: Partial<Record<string, ModelSelection>> | null | undefined,
+  model: string,
+  providers: ReadonlyArray<ServerProvider>,
 ): ProviderOptionSelectionsByProvider | null {
   if (!map) return null;
   const result: ProviderOptionSelectionsByProvider = {};
   for (const [provider, selection] of Object.entries(map)) {
-    if (selection?.options && selection.options.length > 0) {
-      result[provider] = selection.options;
-    }
+    if (!selection) continue;
+    const options = resolvePairedModelOptions(selection, model, providers);
+    if (options?.length) result[provider] = options;
   }
   return Object.keys(result).length > 0 ? result : null;
 }
@@ -1377,7 +1380,11 @@ export function deriveEffectiveComposerModelState(input: {
   const optionsFrom = (optionSelections: Partial<Record<string, ModelSelection>> | null) =>
     withFallbackInstanceOptions({
       ...input,
-      modelOptions: modelSelectionByProviderToOptions(optionSelections),
+      modelOptions: modelSelectionByProviderToOptions(
+        optionSelections,
+        selectedModel,
+        input.providers,
+      ),
       optionSelections,
       selectedModel,
     });

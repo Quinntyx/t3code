@@ -244,8 +244,9 @@ function importedThread(row: LegacyThreadRow, importedAt: DateTime.Utc): Orchest
     settledOverride: settledOverrideFor(row.settled_override),
     settledAt: nullableDateTime(row.settled_at, updatedAt),
     unsettledAt: nullableDateTime(row.unsettled_at, updatedAt),
-    snoozedUntil: nullableDateTime(row.snoozed_until, updatedAt),
-    snoozedAt: nullableDateTime(row.snoozed_at, updatedAt),
+    // V1 timestamp-only snoozes have no backing Event Bus timer or listener; import without a phantom wait.
+    snoozedAt: null,
+    snoozedEventListeners: [],
     pinnedAt: nullableDateTime(row.pinned_at, updatedAt),
     autoSettleDisabledAt: nullableDateTime(row.auto_settle_disabled_at, updatedAt),
     pinOrderKey: row.pin_order_key?.trim() || null,
@@ -475,7 +476,7 @@ const make = Effect.gen(function* () {
         ON projection.thread_id = legacy_import.thread_id
       WHERE json_type(projection.payload_json, '$.pinnedAt') IS NULL
          OR json_type(projection.payload_json, '$.pinOrderKey') IS NULL
-         OR json_type(projection.payload_json, '$.snoozedUntil') IS NULL
+         OR json_type(projection.payload_json, '$.snoozedEventListeners') IS NULL
          OR json_type(projection.payload_json, '$.snoozedAt') IS NULL
          OR json_type(projection.payload_json, '$.unsettledAt') IS NULL
          OR json_type(projection.payload_json, '$.linkedPullRequest') IS NULL
@@ -499,8 +500,10 @@ const make = Effect.gen(function* () {
             ? legacy.autoSettleDisabledAt
             : current.autoSettleDisabledAt,
         pinOrderKey: current.pinOrderKey === undefined ? legacy.pinOrderKey : current.pinOrderKey,
-        snoozedUntil:
-          current.snoozedUntil === undefined ? legacy.snoozedUntil : current.snoozedUntil,
+        snoozedEventListeners:
+          current.snoozedEventListeners === undefined
+            ? legacy.snoozedEventListeners
+            : current.snoozedEventListeners,
         snoozedAt: current.snoozedAt === undefined ? legacy.snoozedAt : current.snoozedAt,
         unsettledAt: current.unsettledAt === undefined ? legacy.unsettledAt : current.unsettledAt,
         linkedPullRequest:

@@ -77,6 +77,20 @@ replaced by the exact figure when the turn finishes. An interrupted or failed tu
 per-turn usage show nothing here, and other providers' native subagents may count toward the main
 agent or not appear at all.
 
+When Claude Code's `ANTHROPIC_BASE_URL` is the address of a
+[CLIProxyAPI hub](#connect-a-cliproxyapi-hub) you connected, and the hub has its request ledger on
+(`observability.usage.request-ledger.enabled: true` in its config), T3 labels Claude's requests
+with their thread when it starts Claude. Those turns then count what the hub metered for every
+request, including compaction and helper calls Claude never reports, each at the time it ran. T3
+imports the hub's records in the background, every 20 seconds or so while a labelled turn runs and
+the card is open. Until a finished turn's records are imported, both totals end in **+**; a
+background subagent that finishes after its turn shows up at a later import. Turning the hub's
+ledger off or removing the hub while Claude is running leaves that session's later turns as a
+floor. T3 does not label requests when Claude might send them elsewhere: through another provider
+such as Bedrock or Vertex, a Unix socket, `--setting-sources`, or where an organization policy could
+change the endpoint, which includes every Windows machine. A Claude session that was already running
+when the ledger was turned on keeps Claude's own figures until T3 starts it again.
+
 Choose whether the card shows it under **Consumption** in Settings → Appearance → Thread details,
 or by right-clicking the card. The sidebar hover on a thread shows how long it worked and its
 estimated cost.

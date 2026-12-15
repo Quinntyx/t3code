@@ -149,7 +149,6 @@ export interface VisitThreadInput extends ThreadCommandInput {
 export type MarkThreadUnreadInput = ThreadCommandInput;
 
 export interface UpdateThreadMetadataInput extends ThreadCommandInput {
-  readonly limitRecovery?: import("@t3tools/contracts").OrchestrationV2LimitRecoveryUpdate | null;
   /** Null stops the server's retries of a stalled thread. */
   readonly stallRecovery?: null;
   /** Retries a stalled thread now, on the server's clock. */
@@ -727,13 +726,11 @@ export const updateThreadMetadata = Effect.fn("EnvironmentCommands.updateThreadM
       input.worktreePath !== undefined ||
       input.regenerateTitle !== undefined ||
       input.linkedPullRequest !== undefined ||
-      input.limitRecovery !== undefined ||
       input.stallRecovery !== undefined ||
       input.stallRetryNow !== undefined
     ) {
       result = yield* dispatch({
         type: "thread.metadata.update",
-        ...(input.limitRecovery === undefined ? {} : { limitRecovery: input.limitRecovery }),
         ...(input.stallRecovery === undefined ? {} : { stallRecovery: input.stallRecovery }),
         ...(input.stallRetryNow === undefined ? {} : { stallRetryNow: input.stallRetryNow }),
         commandId,
