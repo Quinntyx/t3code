@@ -9144,6 +9144,86 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
+  // regression: #56610 a rollout archived before this session opened is refused once, not per pass
+  it.effect("stops archiving a thread whose rollout Codex no longer finds", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "archive-rollout-gone-thread";
+      const nativeTurnId = "archive-rollout-gone-turn";
+      const archiveMethods: Array<string> = [];
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "codex-archive-rollout-gone",
+          entries: [
+            ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "Finish." }),
+            {
+              type: "emit_inbound",
+              label: "turn/completed",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                },
+              },
+            },
+            {
+              type: "expect_outbound",
+              label: "archive",
+              frame: { id: 4, method: "thread/archive", params: { threadId: nativeThreadId } },
+            },
+            {
+              type: "emit_inbound",
+              label: "archive-result",
+              frame: {
+                id: 4,
+                error: {
+                  code: -32600,
+                  message: `no rollout found for thread id ${nativeThreadId}`,
+                },
+              },
+            },
+          ],
+        }),
+        undefined,
+        (method) =>
+          Effect.sync(() => {
+            archiveMethods.push(method);
+          }),
+      );
+      yield* harness.runtime.startTurn(
+        makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-codex-archive-rollout-gone"),
+          text: "Finish.",
+        }),
+      );
+      yield* harness.firstTerminal;
+      const archive = harness.runtime.unloadThread!({
+        providerThread: harness.providerThread,
+        archive: true,
+      });
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(archive)));
+      assert.isTrue(harness.runtime.isThreadArchived!(harness.providerThread));
+      yield* archive;
+      assert.deepEqual(
+        archiveMethods.filter((method) => method === "thread/archive"),
+        ["thread/archive"],
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   it.effect.each([
     { name: "waits for an idle unsubscribe's native close", subscribed: true },
     { name: "discards a close waiter when the thread was already unsubscribed", subscribed: false },
