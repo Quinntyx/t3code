@@ -6252,6 +6252,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   it.effect.each([
     "recover",
     "late-interrupt",
+    "late-progress",
+    "late-no-progress",
     "stalled-interrupt",
     "repeated-interrupt",
     "completion-only",
@@ -6274,6 +6276,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       // Interleave capacity failures so each kind must keep its own count.
       const isInterrupt = (attempt: number) =>
         outcome === "late-interrupt" ||
+        outcome === "late-progress" ||
+        outcome === "late-no-progress" ||
         outcome === "stalled-interrupt" ||
         (outcome === "repeated-interrupt" && (attempt === 1 || attempt === 3));
       const turnError = (attempt: number) =>
@@ -6384,9 +6388,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ? 5
           : outcome === "repeated-interrupt"
             ? 3
-            : outcome === "stop"
-              ? 0
-              : 1;
+            : outcome === "late-progress"
+              ? 2
+              : outcome === "stop"
+                ? 0
+                : 1;
       const steeredText = "Use the smaller change.";
       for (let attempt = 1; attempt <= retries; attempt++) {
         const startId = 3 + attempt + (renamedBeforeRetry || changedTier !== undefined ? 1 : 0);
@@ -6497,11 +6503,46 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             }
           }
         }
-        if (outcome === "exhaust" || outcome === "repeated-interrupt")
+        if (
+          outcome === "late-progress" &&
+          attempt === 1
+        ) {
+          entries.push({
+            type: "emit_inbound",
+            frame: {
+              method: "item/started",
+              params: {
+                threadId: nativeThreadId,
+                turnId: nativeTurnId(attempt),
+                startedAtMs: 1782622445000,
+                item: {
+                  type: "commandExecution",
+                  id: `retry-progress-${attempt}`,
+                  command: "pwd",
+                  cwd: "/workspace",
+                  processId: "42",
+                  source: "unifiedExecStartup",
+                  status: "inProgress",
+                  commandActions: [{ type: "unknown", command: "pwd" }],
+                  aggregatedOutput: null,
+                  exitCode: null,
+                  durationMs: null,
+                },
+              },
+            },
+          });
+        }
+        if (
+          outcome === "exhaust" ||
+          outcome === "repeated-interrupt" ||
+          (outcome === "late-progress" && attempt < retries) ||
+          outcome === "late-no-progress"
+        )
           entries.push(...failureEntries(attempt));
         if (
           outcome === "recover" ||
           outcome === "late-interrupt" ||
+          (outcome === "late-progress" && attempt === retries) ||
           outcome === "keep-changed-tier" ||
           outcome === "completion-only" ||
           outcome === "started-first" ||
@@ -6623,7 +6664,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         const retryDelayMs = Math.min(2_000 * 2 ** (retryAttempt - 1), 30_000);
         assert.deepEqual(milestone.turnItem.retry, {
           attempt: retryAttempt,
-          maxAttempts: isInterrupt(attempt - 1) ? 1 : 5,
+          maxAttempts: isInterrupt(attempt - 1) ? 2 : 5,
           retryDelayMs,
         });
         assert.isEmpty(harness.terminalEvents());
@@ -6702,6 +6743,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         terminal?.status,
         outcome === "recover" ||
           outcome === "late-interrupt" ||
+          outcome === "late-progress" ||
           outcome === "keep-changed-tier" ||
           outcome === "completion-only" ||
           outcome === "steer" ||
@@ -6735,7 +6777,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       assert.isTrue(
         ["completed", "failed", "interrupted"].includes(retryItems.at(-1)?.status ?? ""),
       );
-      assert.lengthOf(new Set(retryItems.map((item) => item.id)), 1);
+      assert.lengthOf(
+        new Set(retryItems.map((item) => item.id)),
+        outcome === "late-progress" ? 2 : 1,
+      );
 
       if (outcome === "recover" || outcome === "late-interrupt") {
         const fs = yield* FileSystem.FileSystem;
