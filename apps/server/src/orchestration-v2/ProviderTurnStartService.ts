@@ -1,4 +1,4 @@
-import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
+import { classifyCodexManagedError, isCodexRejectedAudioInput } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
@@ -1878,7 +1878,8 @@ export const layer: Layer.Layer<
               item.nodeId === previous.rootNodeId &&
               (item.failure.code === "invalid_encrypted_content" ||
                 classifyCodexManagedError(item.failure.message)?.code ===
-                  "invalid_encrypted_content"),
+                  "invalid_encrypted_content" ||
+                isCodexRejectedAudioInput(item.failure)),
           );
         });
         // A fresh session would orphan background work still running on the native thread.
