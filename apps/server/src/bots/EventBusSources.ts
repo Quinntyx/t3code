@@ -180,18 +180,19 @@ export function makeEventBusSources(
     if (existing !== null && existing.quarantined === 1) {
       return yield* eventBusError("Quarantined legacy event source cannot be modified.");
     }
-    if (existing !== null && guard?.authority?.kind !== "system") {
-      const existingConfig = yield* decodeSourceConfig(existing.config_json).pipe(
-        Effect.orElseSucceed(() => null),
+    const existingConfig =
+      existing !== null
+        ? yield* decodeSourceConfig(existing.config_json).pipe(Effect.orElseSucceed(() => null))
+        : null;
+    if (
+      existing !== null &&
+      guard?.authority?.kind !== "system" &&
+      existingConfig !== null &&
+      !eventSourceCapabilities({ id: existing.source_id, config: existingConfig }).canEdit
+    ) {
+      return yield* eventBusError(
+        `Event source kind '${existingConfig.kind}' cannot be edited directly.`,
       );
-      if (
-        existingConfig !== null &&
-        !eventSourceCapabilities({ id: existing.source_id, config: existingConfig }).canEdit
-      ) {
-        return yield* eventBusError(
-          `Event source kind '${existingConfig.kind}' cannot be edited directly.`,
-        );
-      }
     }
     if (guard?.authority !== undefined) {
       yield* assertEventCallerAuthority(
@@ -277,7 +278,29 @@ export function makeEventBusSources(
     ) {
       return { result: { source: yield* decodeSourceRow(existing) }, settlement: null };
     }
-    const nextFireAt = enabled ? computeNextFireAt(input.config, nowDt) : null;
+    const hasSameScheduleTiming = (a: EventSourceConfig, b: EventSourceConfig): boolean => {
+      if (a.kind !== b.kind) return false;
+      if (a.kind === "timer_interval" && b.kind === "timer_interval") {
+        return a.everyMs === b.everyMs;
+      }
+      if (a.kind === "timer_fixed_time" && b.kind === "timer_fixed_time") {
+        if (a.timeOfDay !== b.timeOfDay || (a.timeZone ?? null) !== (b.timeZone ?? null)) {
+          return false;
+        }
+        const aDays = [...(a.weekdays ?? [])].toSorted((x, y) => x - y);
+        const bDays = [...(b.weekdays ?? [])].toSorted((x, y) => x - y);
+        return aDays.length === bDays.length && aDays.every((d, i) => d === bDays[i]);
+      }
+      return true;
+    };
+    const nextFireAt = enabled
+      ? existing?.enabled === 1 &&
+        existing.next_fire_at !== null &&
+        existingConfig !== null &&
+        hasSameScheduleTiming(existingConfig, input.config)
+        ? existing.next_fire_at
+        : computeNextFireAt(input.config, nowDt)
+      : null;
 
     let webhookTokenHash =
       input.config.kind === "webhook" ? (existing?.webhook_token_hash ?? null) : null;
@@ -338,6 +361,34 @@ export function makeEventBusSources(
             updated_at = ${now}
         WHERE source_id = ${sourceId}
       `.pipe(mapEventError("Could not update event source."));
+      // Keep an existing generated schedule listener connected if the source's eventType changed.
+      const prevTimerEventType =
+        existingConfig?.kind === "timer_interval"
+          ? (existingConfig.eventType ?? "timer.interval")
+          : existingConfig?.kind === "timer_fixed_time"
+            ? (existingConfig.eventType ?? "timer.fixed_time")
+            : null;
+      const nextTimerEventType =
+        input.config.kind === "timer_interval"
+          ? (input.config.eventType ?? "timer.interval")
+          : input.config.kind === "timer_fixed_time"
+            ? (input.config.eventType ?? "timer.fixed_time")
+            : null;
+      if (
+        prevTimerEventType !== null &&
+        nextTimerEventType !== null &&
+        prevTimerEventType !== nextTimerEventType
+      ) {
+        yield* sql`
+          UPDATE event_listeners
+          SET event_type_pattern = ${nextTimerEventType},
+              revision = revision + 1,
+              updated_at = ${now}
+          WHERE listener_id = ${scheduleListenerId(sourceId)}
+            AND source_id = ${sourceId}
+            AND event_type_pattern = ${prevTimerEventType}
+        `.pipe(mapEventError("Could not sync generated schedule listener event type."));
+      }
     }
 
     const settlement =
@@ -883,7 +934,7 @@ export function makeEventBusSources(
         owner,
         scope,
         sourceId: source.id,
-        eventTypePattern: eventType,
+        eventTypePattern: preset ? eventType : "*",
         filters: [],
         action:
           input.actionKind === "bot_dream"

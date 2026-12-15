@@ -20,6 +20,7 @@ import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as BotDatabase from "./BotDatabase.ts";
+import { renderEventGroupPrompt } from "./BotModel.ts";
 import { redactEventBusSnapshotForReadOnly } from "./EventBusModel.ts";
 import { makeEventBusTestLayer, tokenFromWebhookUrl, userEventBus } from "./EventBusTestkit.ts";
 
@@ -866,15 +867,31 @@ describe("EventBus sequencing, redaction, remote peer pulls, and source guards",
           readonly listenerId: string;
           readonly eventTypes: ReadonlyArray<string>;
           readonly hasRawWebhook: boolean;
+          readonly rawWebhookCount: number;
+          readonly renderedWebhookPrompt?: string;
         }> = [];
-        yield* bus.registerActionExecutor(({ listener, group, rawWebhookRequest }) => {
-          delivered.push({
-            listenerId: listener.id,
-            eventTypes: group.events.map((e) => e.eventType),
-            hasRawWebhook: rawWebhookRequest !== undefined,
-          });
-          return Effect.succeed("handled" as const);
-        });
+        yield* bus.registerActionExecutor(
+          ({ listener, group, rawWebhookRequest, rawWebhookRequests }) => {
+            delivered.push({
+              listenerId: listener.id,
+              eventTypes: group.events.map((e) => e.eventType),
+              hasRawWebhook: rawWebhookRequest !== undefined,
+              rawWebhookCount: rawWebhookRequests?.size ?? 0,
+              ...(rawWebhookRequests && rawWebhookRequests.size > 0
+                ? {
+                    renderedWebhookPrompt: renderEventGroupPrompt(
+                      "Handle {{body.action}}",
+                      group,
+                      "trigger_event",
+                      rawWebhookRequest,
+                      rawWebhookRequests,
+                    ),
+                  }
+                : {}),
+            });
+            return Effect.succeed("handled" as const);
+          },
+        );
 
         // 1. System source capabilities & overwrite/spoof guards.
         const prThreadId = ThreadId.make("thread:pr-guard");
@@ -922,25 +939,46 @@ describe("EventBus sequencing, redaction, remote peer pulls, and source guards",
             .pipe(Effect.result))._tag,
         ).toBe("Failure");
 
-        // 2. Buffered webhook delivery preserves rawWebhookRequest until resumed flush.
+        // 2. Buffered webhook delivery preserves per-event rawWebhookRequests and expands templates on grouped flush.
         const wh = yield* bus.globalSource("Buffered webhook", {
           kind: "webhook",
           eventType: "webhook.buf",
         });
-        const whLis = (yield* bus.listenForSpawn("Paused wh", "webhook.*", "Run", {
-          enabled: false,
-          pauseBehavior: "buffer",
-          sourceId: wh.source.id,
-        })).listener;
+        const whLis = (yield* bus.listenForSpawn(
+          "Paused wh",
+          "webhook.*",
+          "Handle {{body.action}}",
+          {
+            enabled: false,
+            pauseBehavior: "buffer",
+            sourceId: wh.source.id,
+          },
+        )).listener;
         yield* bus.handleWebhook({
           sourceId: wh.source.id,
           token: tokenFromWebhookUrl(wh.webhookUrl),
           method: "POST",
           headers: { "content-type": "application/json" },
-          rawBody: new TextEncoder().encode(JSON.stringify({ hello: "world" })),
+          rawBody: new TextEncoder().encode(JSON.stringify({ action: "opened" })),
+        });
+        yield* bus.handleWebhook({
+          sourceId: wh.source.id,
+          token: tokenFromWebhookUrl(wh.webhookUrl),
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          rawBody: new TextEncoder().encode(JSON.stringify({ action: "closed" })),
         });
         yield* bus.setListenerEnabled({ listenerId: whLis.id, enabled: true });
-        expect(delivered.find((d) => d.listenerId === whLis.id)?.hasRawWebhook).toBe(true);
+        const whDelivery = delivered.find((d) => d.listenerId === whLis.id);
+        expect(whDelivery?.hasRawWebhook).toBe(true);
+        expect(whDelivery?.rawWebhookCount).toBe(2);
+        expect(whDelivery?.renderedWebhookPrompt).toMatch(
+          /Handle <webhook-data-[^>]+>opened<\/webhook-data-[^>]+>/,
+        );
+        expect(whDelivery?.renderedWebhookPrompt).toMatch(
+          /Handle <webhook-data-[^>]+>closed<\/webhook-data-[^>]+>/,
+        );
+        expect(whDelivery?.renderedWebhookPrompt).not.toContain("{{body.action}}");
 
         // 3. emitBatch delivers exact PR listeners AND consolidates wildcard pr.* listeners.
         const prExact = (yield* bus.listenForWake(prThreadId, "pr-exact", "pr.review_received", {

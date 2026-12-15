@@ -569,9 +569,11 @@ function SourceSheet(props: {
                   onChangeText={setTimeOfDay}
                 />
                 <Text className="px-1 text-sm text-foreground-muted">
-                  {serverTimeZone
-                    ? `${gt("Server local time (HH:MM)")} (${serverTimeZone})`
-                    : gt("Server local time (HH:MM)")}
+                  {existing?.config.kind === "timer_fixed_time" && existing.config.timeZone
+                    ? gt("Time ({timeZone})", { timeZone: existing.config.timeZone })
+                    : serverTimeZone
+                      ? `${gt("Server local time (HH:MM)")} (${serverTimeZone})`
+                      : gt("Server local time (HH:MM)")}
                 </Text>
               </View>
               <Field label={gt("Days")}>

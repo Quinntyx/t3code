@@ -16,7 +16,6 @@ import {
   type EventListenerRow,
   MAX_EVENT_DELIVERY_ATTEMPTS,
   type StreamEventRow,
-  decodeRawWebhookRequestOption,
 } from "./EventBusModel.ts";
 import type { DeliveryTrigger } from "./EventBusPolicies.ts";
 
@@ -230,13 +229,6 @@ export function makeEventBusFlush(
               now,
               preDecision.kind === "execute" && preDecision.consolidateThreadBlocked,
             );
-            const lastRawJson = entries.findLast(
-              (e) => e.rawWebhookRequestJson !== null,
-            )?.rawWebhookRequestJson;
-            const rawWebhookDecoded =
-              typeof lastRawJson === "string"
-                ? decodeRawWebhookRequestOption(lastRawJson)
-                : { _tag: "None" as const };
             return {
               kind: "ready" as const,
               liveListener,
@@ -244,8 +236,6 @@ export function makeEventBusFlush(
               entries,
               ...wakes,
               gap: gap ?? wakes.overflowGap,
-              rawWebhookRequest:
-                rawWebhookDecoded._tag === "Some" ? rawWebhookDecoded.value : undefined,
               claimedDbRevision,
               claimedDebounceFlushAt: liveRow.debounce_flush_at ?? null,
               priorFlushAttempts: liveRow.flush_attempts ?? 0,
@@ -267,7 +257,6 @@ export function makeEventBusFlush(
           consolidatedSnapshots,
           hasRemainingSiblingGroups,
           gap,
-          rawWebhookRequest,
           claimedDbRevision,
           claimedDebounceFlushAt,
           priorFlushAttempts,
@@ -282,7 +271,6 @@ export function makeEventBusFlush(
         const outcome = yield* executor({
           ...action,
           listener: liveListener,
-          ...(rawWebhookRequest !== undefined ? { rawWebhookRequest } : {}),
         });
         if (outcome === "retry") {
           const nextAttempts = priorFlushAttempts + 1;
@@ -452,13 +440,6 @@ export function makeEventBusFlush(
               `.pipe(
                 Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly attempts: number }>),
               );
-              const lastRawWebhookJson =
-                validEntries.findLast((entry) => entry.rawWebhookRequestJson !== null)
-                  ?.rawWebhookRequestJson ?? null;
-              const rawWebhookDecoded =
-                lastRawWebhookJson !== null
-                  ? decodeRawWebhookRequestOption(lastRawWebhookJson)
-                  : { _tag: "None" as const };
               return {
                 entries: validEntries,
                 gap: overflowGap,
@@ -466,8 +447,6 @@ export function makeEventBusFlush(
                 touchedSnapshots,
                 hasRemainingSiblingGroups,
                 priorAttempts: retryRows[0]?.attempts ?? 0,
-                rawWebhookRequest:
-                  rawWebhookDecoded._tag === "Some" ? rawWebhookDecoded.value : undefined,
               };
             }),
           );
@@ -481,9 +460,6 @@ export function makeEventBusFlush(
           const outcome = yield* executor({
             ...action,
             listener: prepared.carrierListener,
-            ...(prepared.rawWebhookRequest !== undefined
-              ? { rawWebhookRequest: prepared.rawWebhookRequest }
-              : {}),
           });
           if (outcome === "retry") {
             const nextAttempts = prepared.priorAttempts + 1;

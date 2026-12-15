@@ -249,6 +249,16 @@ export interface EventEmitOrigin {
   readonly requireFutureDeliverAt?: boolean;
 }
 
+export function isSystemLiveModeListenerKind(
+  systemKind: EventListenerSystemKind | null | undefined,
+): boolean {
+  return (
+    systemKind === "quota_resume" ||
+    systemKind === "pull_request_watch" ||
+    systemKind === "thread_watch"
+  );
+}
+
 export interface EventBusActionExecution {
   /** Primary (latest) event in the delivery batch. */
   readonly event: StreamEvent;
@@ -257,6 +267,8 @@ export interface EventBusActionExecution {
   readonly listener: EventListener;
   /** Original unredacted webhook request kept server-side for faithful template rendering until terminal state. */
   readonly rawWebhookRequest?: WebhookRequest | undefined;
+  /** Per-event unredacted webhook requests for grouped buffered deliveries. */
+  readonly rawWebhookRequests?: ReadonlyMap<StreamEventId, WebhookRequest> | undefined;
   /**
    * Optional idempotency key overriding `event.id` for downstream actions (such as remote peer
    * deliveries keyed by `(sourceEnvironmentId, remoteLogId, seq)` across peer log resets).

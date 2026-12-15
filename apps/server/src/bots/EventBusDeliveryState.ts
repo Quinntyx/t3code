@@ -13,6 +13,7 @@ import {
 import * as Effect from "effect/Effect";
 
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import type { WebhookRequest } from "../webhooks/webhookTemplate.ts";
 import { matchesEventFilters, matchesEventPattern } from "./BotPrompts.ts";
 import type { EventBusGuards } from "./EventBusGuards.ts";
 import {
@@ -22,6 +23,7 @@ import {
   type StreamEventRow,
   buildEventFilterContext,
   decodeEventGroupGapOption,
+  decodeRawWebhookRequestOption,
   decodeStreamEventOption,
   encodeEventGroupGapOption,
   encodeStreamEventOption,
@@ -558,7 +560,23 @@ export function makeEventBusDeliveryState(rt: EventBusRuntime, guards: EventBusG
     const event = deliveryKey?.startsWith(liveRemotePrefix)
       ? group.events.at(-1)!
       : group.events[0]!;
-    return { event, group, ...(deliveryKey ? { deliveryKey } : {}) };
+    const rawWebhookRequests = new Map<StreamEventId, WebhookRequest>();
+    let rawWebhookRequest: WebhookRequest | undefined;
+    for (const entry of entries) {
+      if (entry.rawWebhookRequestJson === null) continue;
+      const decoded = decodeRawWebhookRequestOption(entry.rawWebhookRequestJson);
+      if (decoded._tag === "Some") {
+        rawWebhookRequests.set(entry.event.id, decoded.value);
+        rawWebhookRequest = decoded.value;
+      }
+    }
+    return {
+      event,
+      group,
+      ...(deliveryKey ? { deliveryKey } : {}),
+      ...(rawWebhookRequest !== undefined ? { rawWebhookRequest } : {}),
+      ...(rawWebhookRequests.size > 0 ? { rawWebhookRequests } : {}),
+    };
   };
   // An action may already have stored the payload under its idempotency key before asking for a retry.
   const pinBufferedBatch = Effect.fn("EventBusService.pinBufferedBatch")(function* (

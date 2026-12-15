@@ -508,15 +508,48 @@ export function renderEventGroupPrompt(
   group: EventGroup,
   tagName: "trigger_event" | "event",
   rawWebhookRequest?: WebhookRequest,
+  rawWebhookRequests?: ReadonlyMap<StreamEventId, WebhookRequest>,
 ): string {
   const gapNotice = formatEventGroupGapNotice(group);
   if (group.events.length <= 1 && !gapNotice) {
     const single = group.events[0];
     if (!single) return promptTemplate ?? "";
-    return renderEventActionPrompt(promptTemplate, single, tagName, rawWebhookRequest);
+    return renderEventActionPrompt(
+      promptTemplate,
+      single,
+      tagName,
+      rawWebhookRequests?.get(single.id) ?? rawWebhookRequest,
+    );
   }
+  const hasWebhookTemplateData = (item: EventGroup["events"][number]): boolean => {
+    if (!promptTemplate) return false;
+    if (rawWebhookRequests?.has(item.id)) return true;
+    const resolvedBodyText =
+      typeof item.payload.bodyText === "string"
+        ? item.payload.bodyText
+        : typeof item.payload.rawBody === "string"
+          ? item.payload.rawBody
+          : undefined;
+    return (
+      (promptTemplate.includes("{{") || item.eventType.startsWith("webhook.")) &&
+      typeof item.payload.method === "string" &&
+      resolvedBodyText !== undefined
+    );
+  };
+  const expandPerEventWebhook =
+    promptTemplate !== undefined && group.events.some(hasWebhookTemplateData);
   const itemsXml = group.events
     .map((item) => {
+      if (expandPerEventWebhook) {
+        const rendered = renderEventActionPrompt(
+          promptTemplate,
+          item,
+          tagName,
+          rawWebhookRequests?.get(item.id) ??
+            (group.events.length === 1 ? rawWebhookRequest : undefined),
+        );
+        return `<item at="${item.createdAt}" type="${item.eventType}" title="${item.title}">\n${rendered}\n</item>`;
+      }
       const encoded = encodeUnknownJson(item.payload);
       const payloadJson = encoded._tag === "Some" ? encoded.value : "{}";
       return `<item at="${item.createdAt}" type="${item.eventType}" title="${item.title}">\n${payloadJson}\n</item>`;
@@ -524,7 +557,9 @@ export function renderEventGroupPrompt(
     .join("\n");
   const gapBlock = gapNotice ? `\n<gap>${gapNotice}</gap>` : "";
   const batchBlock = `<${tagName}_group count="${group.totalCount}" reason="${group.reason}" windowStart="${group.windowStart}" windowEnd="${group.windowEnd}">${gapBlock}${itemsXml ? `\n${itemsXml}` : ""}\n</${tagName}_group>`;
-  return promptTemplate ? `${promptTemplate}\n\n${batchBlock}` : batchBlock;
+  return promptTemplate && !expandPerEventWebhook
+    ? `${promptTemplate}\n\n${batchBlock}`
+    : batchBlock;
 }
 
 export const safeJsonPreview = (value: unknown, maxChars: number): string => {

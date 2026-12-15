@@ -1382,12 +1382,23 @@ export function EventSourcesSettingsPanel(target: {
                     </div>
                   </div>
                   <p className="text-2xs text-muted-foreground sm:col-span-2">
-                    <T>Runs in the server&apos;s local timezone.</T>
                     {(() => {
+                      const configuredTimeZone =
+                        editing?.source.config.kind === "timer_fixed_time"
+                          ? editing.source.config.timeZone
+                          : undefined;
+                      if (configuredTimeZone) {
+                        return gt("Time ({timeZone})", { timeZone: configuredTimeZone });
+                      }
                       const tz = eventEntries.find(
                         (entry) => entry.environmentId === dialogEnvironmentId,
                       )?.serverTimeZone;
-                      return tz ? ` (${tz})` : null;
+                      return (
+                        <>
+                          <T>Runs in the server&apos;s local timezone.</T>
+                          {tz ? ` (${tz})` : null}
+                        </>
+                      );
                     })()}
                   </p>
                 </div>

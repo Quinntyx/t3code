@@ -1013,6 +1013,37 @@ describe("EventBusService hardening invariants", () => {
         });
         expect(created.listener.sourceId).toBe(created.source.id);
         expect(created.listener.owner).toEqual({ kind: "bot", botId: activeBotId });
+        expect(created.listener.eventTypePattern).toBe("*");
+
+        // Editing a bot schedule's eventType keeps its generated listener matching, and
+        // metadata-only edits on an enabled interval source preserve its nextFireAt.
+        const intervalSched = yield* bus.createBotSchedule({
+          botId: activeBotId,
+          name: "Weekly digest",
+          schedule: {
+            kind: "timer_interval",
+            everyMs: 600_000,
+            eventType: "timer.digest",
+          },
+          actionKind: "bot_inbox",
+        });
+        const initialNextFireAt = intervalSched.source.nextFireAt;
+        expect(initialNextFireAt).not.toBeNull();
+        yield* TestClock.adjust(Duration.minutes(5));
+        const renamedInterval = (yield* bus.upsertSource({
+          id: intervalSched.source.id,
+          name: "Weekly digest renamed",
+          scope: intervalSched.source.scope,
+          config: {
+            kind: "timer_interval",
+            everyMs: 600_000,
+            eventType: "timer.digest_v2",
+          },
+        })).source;
+        expect(renamedInterval.nextFireAt).toBe(initialNextFireAt);
+        yield* TestClock.adjust(Duration.minutes(6));
+        yield* bus.runDueWork();
+        expect(deliveredTypes).toContain("timer.digest_v2");
 
         // 4. runDueWork self-heals a stranded paused delivery on an already-enabled listener.
         const strandedLis = (yield* bus.listenForSpawn(

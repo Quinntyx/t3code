@@ -2488,6 +2488,60 @@ it.effect(
           (d) => d.kind === "send" && d.threadId === targetThread,
         );
         expect(sendsAfterDrain).toHaveLength(1);
+
+        // A mixed debounced batch containing a routine timer tick followed by a non-timer event
+        // must NOT be suppressed while a previous wake for the same wildcard listener is queued.
+        const mixedThread = ThreadId.make("thread:busy-mixed-batch");
+        const mixedTimer = (yield* bus.upsertSource({
+          name: "Mixed timer",
+          scope: { kind: "thread", threadId: mixedThread },
+          config: { kind: "timer_interval", everyMs: 60_000, eventType: "timer.tick" },
+        })).source;
+        const mixedLis = (yield* bus.upsertListener({
+          name: "Wildcard debounced wake",
+          owner: { kind: "thread", threadId: mixedThread },
+          scope: { kind: "thread", threadId: mixedThread },
+          eventTypePattern: "*",
+          debounceMs: 5_000,
+          action: { kind: "thread_wake", threadId: mixedThread, promptTemplate: "Handle batch" },
+        })).listener;
+        yield* Ref.update(threadsRef, (map) => {
+          const next = new Map(map);
+          next.set(mixedThread, {
+            id: mixedThread,
+            projectId: scratchProjectId,
+            title: "Busy mixed thread",
+            activeRunId: RunId.make("run:active-mixed"),
+            deletedAt: null,
+            settledAt: null,
+            updatedAt: now,
+            createdAt: now,
+            status: "running",
+            runs: [
+              {
+                status: "queued",
+                userMessageId: `evt-wake-msg:evt:prev-mixed:${mixedLis.id}`,
+              },
+            ],
+          });
+          return next;
+        });
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* bus.runDueWork();
+        yield* bus.emit({
+          eventType: "deploy.failed",
+          scope: { kind: "thread", threadId: mixedThread },
+          urgency: 3,
+          title: "Deploy failed",
+        });
+        yield* TestClock.adjust(Duration.seconds(6));
+        yield* bus.runDueWork();
+        const mixedSends = (yield* Ref.get(dispatchedRef)).filter(
+          (d) => d.kind === "send" && d.threadId === mixedThread,
+        );
+        expect(mixedSends).toHaveLength(1);
+        expect(mixedSends[0]?.text).toContain("deploy.failed");
+        expect(mixedTimer.id).toBeTruthy();
       }).pipe(Effect.provide(botLayer));
     }),
 );

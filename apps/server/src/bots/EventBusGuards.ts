@@ -50,6 +50,7 @@ import {
   decodeUrgencyTier,
   encodeScopeColumns,
   eventBusError,
+  isSystemLiveModeListenerKind,
   mapEventError,
   listenerSettings,
   persistedRuntimeMode,
@@ -887,11 +888,7 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
             const threadMode = records.thread.runtimeMode;
             // System-attached watch and quota-resume listeners follow the thread's live mode
             // so raising a thread's runtime/interaction mode mid-wait never silently drops the wake.
-            const isSystemWake =
-              options?.systemKind === "quota_resume" ||
-              options?.systemKind === "pull_request_watch" ||
-              options?.systemKind === "thread_watch";
-            if (!isSystemWake) {
+            if (!isSystemLiveModeListenerKind(options?.systemKind)) {
               if (isRuntimeModeAbove(threadMode, ceiling)) {
                 return yield* eventBusError(
                   `Thread ${action.threadId} runs in ${threadMode} mode, above this listener's ${ceiling} ceiling.`,
