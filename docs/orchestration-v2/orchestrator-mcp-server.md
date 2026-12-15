@@ -506,21 +506,25 @@ Without `runId`, it selects the newest interruptible run. A terminal run is
 returned unchanged, and a thread with no active provider turn returns
 `no_active_run`.
 
-### Scheduled tasks
+### Event stream and recurring sources
 
-`schedule_task`, `list_scheduled_tasks`, and `delete_scheduled_task` manage
-recurring work in the app scheduler; `schedule_task` with a `scheduledTaskId`
-updates an existing task. A schedule
-runs its prompt on an interval, at a fixed time in the server's local time
-zone, or on each qualifying webhook request, even when no turn is active.
-Without a signature, anyone with the webhook URL can trigger a run.
-Signature checks, filters, and dedupe can skip a webhook request.
-`bindToCurrentThread` defaults to `true` only when the caller has a thread in
-the task's project; otherwise it defaults to `false`. Bound runs post into
-that thread; unbound runs each launch a fresh thread in the task's project.
-Explicit `bindToCurrentThread: true` without a caller thread in that project
-is rejected. Pausing uses `schedule_task` with `scheduledTaskId` and `enabled: false`;
-deletion is permanent.
+Agents schedule future work and recurring check-ins through the Global Event Stream
+tools rather than a separate scheduler:
+
+- `event_emit` emits an immediate event (`urgency: 1..5`) onto the caller's scope.
+- `event_schedule` schedules a future one-shot event (`deliverAt` or `delaySeconds`),
+  optionally cloning an earlier event (`copyFromEventId`) or attaching a one-shot
+  action. Past timestamps are rejected.
+- `event_edit` reschedules, pulls forward (`pullForward: true`), edits, or cancels a
+  pending event the caller owns.
+- `event_listen` registers a listener with `minUrgency` and (for bot inbox listeners)
+  `whenIdleMinUrgency` / `interruptMinUrgency` threshold cutoffs, or `await: true` on
+  thread listeners.
+- `event_source_upsert`, `event_source_list`, `event_source_delete`, and
+  `event_source_trigger` manage recurring interval, fixed-time, and webhook sources.
+  Thread-scoped sources (`scopeKind: "self"`) with `autoListen: true` create a
+  deterministic wake listener and are cleaned up when the thread settles, archives, or
+  deletes.
 
 ## Delegated Task Lifecycle
 

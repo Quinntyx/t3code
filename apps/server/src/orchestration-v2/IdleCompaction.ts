@@ -1,7 +1,6 @@
 import { isListedThreadLineage, type OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import { COMPACTION_SUGGESTION_MIN_TOKENS } from "@t3tools/shared/claudeCompaction";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import * as DateTime from "effect/DateTime";
 
 // Claude Code's idleCompaction defaults to 200K and won't go below 100K. Below
 // that a cold re-read is cheap, so compacting mostly loses context for little
@@ -48,8 +47,13 @@ export function idleCompactionWindow(
 } | null {
   if (thread.deletedAt !== null || thread.archivedAt !== null) return null;
   if (thread.settledAt !== null || thread.settledOverride === "settled") return null;
-  if (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs)
+  if (
+    (thread.snoozedEventListeners ?? []).some(
+      (listener) => listener.nextFireAt == null || Date.parse(listener.nextFireAt) > nowMs,
+    )
+  ) {
     return null;
+  }
   if (!isListedThreadLineage(thread.lineage)) return null;
   // A removed or steered queued message leaves a cancelled run that never started.
   const latestRun = runs
@@ -81,8 +85,8 @@ export function idleCompactionWindow(
         (item) => item.type !== "subagent" || item.origin !== "app_owned",
       ),
       activeProviderThreadId: thread.activeProviderThreadId,
-      awaitedScheduledTaskIds: thread.awaitedScheduledTaskIds,
-      threadWatches: thread.threadWatches,
+      awaitedEventListenerIds: thread.awaitedEventListenerIds,
+      awaitedEventListeners: thread.awaitedEventListeners,
     }).length > 0
   )
     return null;

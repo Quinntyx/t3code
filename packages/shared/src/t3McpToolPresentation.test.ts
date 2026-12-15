@@ -65,7 +65,7 @@ describe("resolveT3McpSummaryAction", () => {
       "thread-transfers",
     );
     expect(resolveT3McpSummaryAction("t3_thread_configure", {})).toBe("thread-configuration");
-    expect(resolveT3McpSummaryAction("schedule_task", { scheduledTaskId: "task-1" })).toBe(
+    expect(resolveT3McpSummaryAction("event_source_upsert", { id: "evtsrc:1" })).toBe(
       "schedule-update",
     );
     expect(resolveT3McpSummaryAction("delegate_task", { task: "x" })).toBe("delegate");

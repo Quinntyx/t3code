@@ -1,9 +1,9 @@
 import {
-  CommandId,
-  type EnvironmentId,
-  type OrchestratorMcpFailure,
+  type EventSource,
+  type EventSourceId,
   type OrchestrationV2DomainEvent,
-  type OrchestrationV2ThreadWatch,
+  type RunId,
+  StreamEventId,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -15,47 +15,26 @@ import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
-import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import * as EventBusService from "../bots/EventBusService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { runOutcome } from "./RestartBackgroundNote.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
-import { sameThreadWatchTarget, threadWatchWake, type ThreadWatchOutcome } from "./threadWatch.ts";
+import {
+  threadWatchOutcomeEventType,
+  threadWatchWake,
+  type ThreadWatchOutcome,
+} from "./threadWatch.ts";
 
-/** How long one follow of a thread in a linked environment waits there before looking again. */
-const FOLLOW_WAIT_MS = 10 * 60 * 1_000;
-const FOLLOW_MAX_BACKOFF = Duration.minutes(5);
-/** How a follower retries an unreachable environment. */
-const FollowRetrySchedule = Context.Reference<Schedule.Schedule<unknown>>(
-  "t3/orchestration-v2/ThreadWatchReactor/FollowRetrySchedule",
-  {
-    defaultValue: () =>
-      Schedule.exponential(Duration.seconds(2)).pipe(
-        Schedule.modifyDelay(({ duration }) =>
-          Effect.succeed(Duration.min(duration, FOLLOW_MAX_BACKOFF)),
-        ),
-      ),
-  },
-);
+type LocalThreadWatchSource = EventSource & {
+  readonly config: Extract<EventSource["config"], { readonly kind: "thread_watch" }>;
+};
 
 /**
- * Gone there, or no link left to reach it by (a forgotten link reads as a bad request):
- * following again cannot change that.
- */
-const isFinal = (error: OrchestratorMcpFailure) =>
-  error.code === "capability_denied" ||
-  error.code === "invalid_request" ||
-  error.code === "runtime_mode_escalation_denied" ||
-  error.code === "interaction_mode_escalation_denied" ||
-  error.code === "thread_not_found" ||
-  error.code === "run_not_found";
-
-/**
- * Wakes a thread once when a thread it watches ends its run, stops to ask for input, or is
- * deleted, then ends the watch. Threads in linked environments are followed over the link.
+ * Observes local `thread_watch` Event Sources and emits lifecycle events onto each source's scope.
+ * Remote thread watches are served directly by `PeerEventSync` over `(logId, seq)` cursor-pull.
  */
 export class ThreadWatchReactor extends Context.Service<
   ThreadWatchReactor,
@@ -70,62 +49,46 @@ const make = Effect.gen(function* () {
   const eventSink = yield* EventSink.EventSinkV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const threads = yield* ThreadManagement.ThreadManagementService;
-  const forwarding = yield* PeerForwarding.PeerForwarding;
-  const followRetry = yield* FollowRetrySchedule;
-  const hereId = yield* ServerEnvironment.ServerEnvironment.pipe(
-    Effect.flatMap((environment) => environment.getEnvironmentId),
-  );
-  // Followers live as long as this service, so shutting down stops them.
+  const eventBus = yield* EventBusService.EventBusService;
   const followers = yield* Scope.Scope;
-  const following = new Set<string>();
+  const seenSourceRevisions = new Set<string>();
+  const inFlightSources = new Set<string>();
+  const pendingRecheckSources = new Set<EventSourceId>();
+  const pendingRetrySources = new Set<EventSourceId>();
 
-  // A watch already ended, by an earlier check or a Stop, rejects the end; nothing is lost.
-  const end = (
-    watcherThreadId: ThreadId,
-    watch: OrchestrationV2ThreadWatch,
-    outcome: ThreadWatchOutcome,
-  ) => {
-    const wake = threadWatchWake(watcherThreadId, watch, outcome);
-    return engine
-      .dispatch({
-        type: "thread.thread-watch.sync",
-        commandId: CommandId.make(`server:${wake.messageId}`),
-        threadId: watcherThreadId,
-        watch,
-        watching: false,
-        wake,
-      })
-      .pipe(Effect.catchTags({ OrchestratorDispatchError: () => Effect.void }));
-  };
+  const watchGenerationOf = (source: LocalThreadWatchSource): string =>
+    source.config.waitStartedAt ?? source.createdAt;
 
-  const outcomeHere = Effect.fn("ThreadWatchReactor.outcomeHere")(function* (
-    watch: OrchestrationV2ThreadWatch,
-  ) {
+  const watchRegistrationKey = (source: LocalThreadWatchSource): string =>
+    `${source.id}:${source.config.targetRunId ?? "any"}:${watchGenerationOf(source)}`;
+
+  const isSameWatchRegistration = (
+    expected: LocalThreadWatchSource,
+    live: EventSource | null,
+  ): boolean =>
+    live !== null &&
+    live.enabled &&
+    live.config.kind === "thread_watch" &&
+    live.config.targetThreadId === expected.config.targetThreadId &&
+    live.config.targetRunId === expected.config.targetRunId &&
+    (live.config.waitStartedAt ?? live.createdAt) === watchGenerationOf(expected);
+
+  const outcomeHere = Effect.fn("ThreadWatchReactor.outcomeHere")(function* (input: {
+    readonly targetThreadId: ThreadId;
+    readonly targetRunId?: RunId | undefined;
+    readonly startedAt: string;
+  }) {
     const target = yield* projections
-      .getThreadRecords(watch.threadId, ["runtimeRequests"])
+      .getThreadRecords(input.targetThreadId, ["runtimeRequests", "nodes"])
       .pipe(Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.undefined }));
     if (target === undefined || target.thread.deletedAt !== null) {
       return { kind: "gone" } as const;
     }
-    // Only a question asked since the wait began: one the watcher was already woken for
-    // would wake it again each time it waits.
-    const startedAt = Date.parse(watch.startedAt);
-    if (
-      target.runtimeRequests.some(
-        (request) =>
-          request.status === "pending" &&
-          request.kind !== "auth_refresh" &&
-          request.responseCapability.type === "live" &&
-          DateTime.toEpochMillis(request.createdAt) >= startedAt,
-      )
-    ) {
-      return { kind: "needs_input" } as const;
-    }
     const waited = yield* threads
       .waitForThread({
         projectId: target.thread.projectId,
-        threadId: watch.threadId,
-        runId: watch.runId,
+        threadId: input.targetThreadId,
+        ...(input.targetRunId !== undefined ? { runId: input.targetRunId } : {}),
         timeoutMs: 0,
       })
       .pipe(
@@ -133,131 +96,217 @@ const make = Effect.gen(function* () {
           ThreadManagementRunNotFoundError: () => Effect.succeed({ run: null, timedOut: false }),
         }),
       );
-    if (waited.timedOut) return undefined;
-    return waited.run === null
-      ? ({ kind: "gone" } as const)
-      : ({ kind: "ended", status: runOutcome(waited.run) } as const);
-  });
-
-  /** The watcher's provider, while it still has this watch. */
-  const watcherOf = (watcherThreadId: ThreadId, watch: OrchestrationV2ThreadWatch) =>
-    projections.getThread(watcherThreadId).pipe(
-      Effect.map((thread) =>
-        thread.deletedAt === null &&
-        (thread.threadWatches ?? []).some(
-          (candidate) =>
-            sameThreadWatchTarget(candidate, watch) && candidate.startedAt === watch.startedAt,
-        )
-          ? thread
-          : undefined,
-      ),
-      Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.undefined }),
-    );
-
-  /** One wait there; true once the watch has ended. */
-  const followOnce = Effect.fn("ThreadWatchReactor.followOnce")(function* (
-    watcherThreadId: ThreadId,
-    watch: OrchestrationV2ThreadWatch & { readonly environmentId: EnvironmentId },
-  ) {
-    const watcher = yield* watcherOf(watcherThreadId, watch);
-    if (watcher === undefined) return true;
-    const scope = {
-      environmentId: hereId,
-      requestNamespace: `thread-watch:${watcherThreadId}`,
-      thread: {
-        threadId: watcherThreadId,
-        providerSessionId: `thread-watch:${watch.threadId}`,
-        providerInstanceId: watcher.providerInstanceId,
-      },
-      client: undefined,
-      capabilities: new Set(["orchestration"] as const),
-      issuedAt: 0,
-    };
-    const waited = yield* forwarding
-      .waitForThread(scope, watch.environmentId, {
-        threadId: watch.threadId,
-        runId: watch.runId,
-        timeoutMs: FOLLOW_WAIT_MS,
-      })
-      .pipe(Effect.catchIf(isFinal, () => Effect.undefined));
-    if (waited === undefined || waited.status === "idle") {
-      yield* end(watcherThreadId, watch, { kind: "gone" });
-      return true;
+    // Check whether the watched run already ended BEFORE matching live input requests so a newer
+    // run's approval/question can never consume an older run's watch as `needs_input`.
+    if (!waited.timedOut) {
+      return waited.run === null
+        ? ({ kind: "gone" } as const)
+        : ({ kind: "ended", status: runOutcome(waited.run) } as const);
     }
-    if (waited.timedOut) return false;
-    yield* end(watcherThreadId, watch, { kind: "ended", status: waited.status });
-    return true;
+    const startedAt = Date.parse(input.startedAt);
+    const nodeRunIdByNodeId = new Map(target.nodes.map((node) => [node.id, node.runId] as const));
+    if (
+      target.runtimeRequests.some((request) => {
+        if (
+          request.status !== "pending" ||
+          request.kind === "auth_refresh" ||
+          request.responseCapability.type !== "live" ||
+          DateTime.toEpochMillis(request.createdAt) < startedAt
+        ) {
+          return false;
+        }
+        if (input.targetRunId !== undefined) {
+          return nodeRunIdByNodeId.get(request.nodeId) === input.targetRunId;
+        }
+        return true;
+      })
+    ) {
+      return { kind: "needs_input" } as const;
+    }
+    return undefined;
   });
 
-  const follow = (watcherThreadId: ThreadId, watch: OrchestrationV2ThreadWatch) =>
-    Effect.suspend(() => {
-      const { environmentId } = watch;
-      const key = `${watcherThreadId}|${environmentId}|${watch.threadId}|${watch.startedAt}`;
-      if (environmentId === undefined || following.has(key)) return Effect.void;
-      following.add(key);
-      return followOnce(watcherThreadId, { ...watch, environmentId }).pipe(
-        // Anything short of final, there or here, is worth another look after a pause.
-        Effect.retry({ schedule: followRetry }),
-        Effect.repeat({ while: (done) => !done }),
-        Effect.ignoreCause({ log: true }),
-        Effect.ensuring(Effect.sync(() => following.delete(key))),
-        Effect.forkIn(followers),
-        Effect.asVoid,
-      );
-    });
-
-  const check = Effect.fn("ThreadWatchReactor.check")(function* (
-    watcherThreadId: ThreadId,
-    watch: OrchestrationV2ThreadWatch,
+  const emitAndDisableSource = Effect.fn("ThreadWatchReactor.emitAndDisableSource")(function* (
+    source: LocalThreadWatchSource,
+    outcome: ThreadWatchOutcome,
   ) {
-    if (watch.environmentId !== undefined) return yield* follow(watcherThreadId, watch);
-    const outcome = yield* outcomeHere(watch);
-    if (outcome !== undefined) yield* end(watcherThreadId, watch, outcome);
+    // Re-read the live registration before emitting so an in-flight check for an older run
+    // can never consume a newly re-armed watch listener or disable the newer registration.
+    const liveBeforeEmit = yield* eventBus
+      .getSource(source.id)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (!isSameWatchRegistration(source, liveBeforeEmit)) {
+      pendingRetrySources.delete(source.id);
+      return;
+    }
+
+    const cfg = source.config;
+    const eventType = threadWatchOutcomeEventType(outcome);
+    const watcherThreadId =
+      source.scope.kind === "thread" ? source.scope.threadId : cfg.targetThreadId;
+    const wake = threadWatchWake(
+      watcherThreadId,
+      {
+        threadId: cfg.targetThreadId,
+        runId: cfg.targetRunId ?? ("run:unknown" as RunId),
+        ...(cfg.targetTitle !== undefined && cfg.targetTitle !== null
+          ? { title: cfg.targetTitle }
+          : {}),
+        startedAt: source.createdAt,
+      },
+      outcome,
+    );
+    const generation = watchGenerationOf(source);
+    const deterministicEventId = StreamEventId.make(
+      `evt:thread_watch:${source.id}:${cfg.targetRunId ?? "any"}:${generation}:${eventType}`,
+    );
+    const emitResult = yield* eventBus
+      .emit(
+        {
+          sourceId: source.id,
+          eventType,
+          scope: source.scope,
+          urgency: eventType === "thread.failed" || eventType === "thread.needs_input" ? 4 : 3,
+          title: wake.notification.summary,
+          payload: {
+            threadId: cfg.targetThreadId,
+            ...(cfg.targetRunId !== undefined ? { runId: cfg.targetRunId } : {}),
+            outcome: outcome.kind,
+            ...(outcome.kind === "ended" ? { status: outcome.status } : {}),
+            summary: wake.notification.summary,
+            message: wake.text,
+          },
+        },
+        { authority: { kind: "system" }, eventId: deterministicEventId },
+      )
+      .pipe(Effect.result);
+    if (emitResult._tag === "Failure") {
+      // Never disable the watch source before durable publication succeeds; queue for automatic
+      // retry sweep so transient append errors recover without another domain notification.
+      seenSourceRevisions.delete(watchRegistrationKey(source));
+      pendingRetrySources.add(source.id);
+      yield* Effect.logWarning("thread watch event publication failed; queuing automatic retry", {
+        sourceId: source.id,
+        targetThreadId: cfg.targetThreadId,
+        error: emitResult.failure.message,
+      });
+      return;
+    }
+    pendingRetrySources.delete(source.id);
+    // Atomically verify inside EventBusSources's write lock that this watch registration has not
+    // been replaced by a newer re-arm before disabling it.
+    yield* eventBus
+      .syncSystemSource({
+        id: source.id,
+        name: source.name,
+        ...(source.icon ? { icon: source.icon } : {}),
+        enabled: false,
+        scope: source.scope,
+        config: cfg,
+        defaultUrgency: source.defaultUrgency,
+        nextFireAt: null,
+        onlyIf: (live) => isSameWatchRegistration(source, live),
+      })
+      .pipe(Effect.ignore);
   });
 
-  // Every thread's watches, kept from the events that carry them, so a run ending reads nothing.
-  const watchesByWatcher = new Map<ThreadId, ReadonlyArray<OrchestrationV2ThreadWatch>>();
-  const remember = (
-    watcherThreadId: ThreadId,
-    watches: ReadonlyArray<OrchestrationV2ThreadWatch>,
-  ) =>
-    watches.length === 0
-      ? watchesByWatcher.delete(watcherThreadId)
-      : watchesByWatcher.set(watcherThreadId, watches);
+  const checkSource = Effect.fn("ThreadWatchReactor.checkSource")(function* (
+    initialSource: LocalThreadWatchSource,
+  ) {
+    if (inFlightSources.has(initialSource.id)) {
+      pendingRecheckSources.add(initialSource.id);
+      return;
+    }
+    inFlightSources.add(initialSource.id);
+    yield* Effect.ensuring(
+      Effect.gen(function* () {
+        let current: LocalThreadWatchSource | null = initialSource;
+        while (current !== null) {
+          const cfg = current.config;
+          const outcome = yield* outcomeHere({
+            targetThreadId: cfg.targetThreadId,
+            ...(cfg.targetRunId !== undefined ? { targetRunId: cfg.targetRunId } : {}),
+            startedAt: watchGenerationOf(current),
+          });
+          if (outcome !== undefined) {
+            yield* emitAndDisableSource(current, outcome);
+          }
+          if (!pendingRecheckSources.delete(initialSource.id)) {
+            break;
+          }
+          const latest = yield* eventBus
+            .getSource(initialSource.id)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (
+            latest !== null &&
+            latest.enabled &&
+            latest.config.kind === "thread_watch" &&
+            latest.config.targetEnvironmentId === undefined
+          ) {
+            current = latest as LocalThreadWatchSource;
+          } else {
+            break;
+          }
+        }
+      }),
+      Effect.sync(() => {
+        inFlightSources.delete(initialSource.id);
+      }),
+    );
+  });
 
-  const checkWatches = (
-    watcherThreadId: ThreadId,
-    watches: ReadonlyArray<OrchestrationV2ThreadWatch>,
-  ) =>
-    Effect.forEach(
-      watches,
-      (watch) =>
-        check(watcherThreadId, watch).pipe(
-          // A wake missed to a passing failure would wait for the next restart.
-          Effect.retry({ schedule: followRetry, times: 5 }),
-          Effect.catchCause((cause) =>
-            Effect.logWarning("checking a thread watch failed", {
-              watcherThreadId,
-              threadId: watch.threadId,
-              cause,
-            }),
-          ),
+  const listLocalThreadWatchSources = (targetThreadId?: ThreadId) =>
+    eventBus.listSourcesByKind("thread_watch", { enabledOnly: true }).pipe(
+      Effect.map((sources) =>
+        sources.filter(
+          (source): source is LocalThreadWatchSource =>
+            source.config.kind === "thread_watch" &&
+            source.config.targetEnvironmentId === undefined &&
+            (targetThreadId === undefined || source.config.targetThreadId === targetThreadId),
         ),
-      { discard: true },
+      ),
+      Effect.orElseSucceed((): ReadonlyArray<LocalThreadWatchSource> => []),
     );
 
-  const checkWatchersOf = (targetThreadId: ThreadId) =>
-    Effect.forEach(
-      Array.from(watchesByWatcher),
-      ([watcherThreadId, watches]) =>
-        checkWatches(
-          watcherThreadId,
-          watches.filter(
-            (watch) => watch.threadId === targetThreadId && watch.environmentId === undefined,
-          ),
+  const checkLocalWatchersOf = (targetThreadId?: ThreadId) =>
+    listLocalThreadWatchSources(targetThreadId).pipe(
+      Effect.flatMap((sources) =>
+        Effect.forEach(
+          sources,
+          (source) =>
+            checkSource(source).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("checking a thread watch source failed", {
+                  sourceId: source.id,
+                  targetThreadId: source.config.targetThreadId,
+                  cause,
+                }),
+              ),
+            ),
+          { discard: true },
         ),
-      { discard: true },
+      ),
     );
+
+  const checkNewSources = Effect.fn("ThreadWatchReactor.checkNewSources")(function* () {
+    const sources = yield* listLocalThreadWatchSources();
+    const activeKeys = new Set<string>();
+    const unseen: Array<LocalThreadWatchSource> = [];
+    for (const source of sources) {
+      const revKey = watchRegistrationKey(source);
+      activeKeys.add(revKey);
+      if (!seenSourceRevisions.has(revKey)) {
+        seenSourceRevisions.add(revKey);
+        unseen.push(source);
+      }
+    }
+    for (const key of seenSourceRevisions) {
+      if (!activeKeys.has(key)) seenSourceRevisions.delete(key);
+    }
+    if (unseen.length > 0) {
+      yield* Effect.forEach(unseen, checkSource, { discard: true });
+    }
+  });
 
   // Runs for every domain event; most return before any read.
   const handle: ThreadWatchReactor["Service"]["handle"] = Effect.fnUntraced(
@@ -265,39 +314,23 @@ const make = Effect.gen(function* () {
       switch (event.type) {
         case "run.updated":
           if (ThreadManagement.isTerminalRunStatus(event.payload.status)) {
-            yield* checkWatchersOf(event.threadId);
+            yield* checkLocalWatchersOf(event.threadId);
           }
           return;
         case "runtime-request.updated":
-          if (event.payload.status === "pending") yield* checkWatchersOf(event.threadId);
+          if (event.payload.status === "pending") {
+            yield* checkLocalWatchersOf(event.threadId);
+          }
           return;
         case "turn-item.updated":
           // A Stop on a stalled thread ends it with no further run event.
           if (event.payload.type === "run_interrupt_request") {
-            yield* checkWatchersOf(event.threadId);
+            yield* checkLocalWatchersOf(event.threadId);
           }
           return;
         case "thread.deleted":
-          watchesByWatcher.delete(event.threadId);
-          yield* checkWatchersOf(event.threadId);
+          yield* checkLocalWatchersOf(event.threadId);
           return;
-        case "thread.metadata-updated": {
-          const watches = event.payload.threadWatches ?? [];
-          const known = watchesByWatcher.get(event.threadId) ?? [];
-          remember(event.threadId, watches);
-          // A new watch: its thread may have ended before it was recorded.
-          yield* checkWatches(
-            event.threadId,
-            watches.filter(
-              (watch) =>
-                !known.some(
-                  (seen) =>
-                    sameThreadWatchTarget(seen, watch) && seen.startedAt === watch.startedAt,
-                ),
-            ),
-          );
-          return;
-        }
         default:
           return;
       }
@@ -310,23 +343,45 @@ const make = Effect.gen(function* () {
       ),
   );
 
+  const retryPendingFailedPublishes = Effect.fn("ThreadWatchReactor.retryPendingFailedPublishes")(
+    function* () {
+      if (pendingRetrySources.size === 0) return;
+      const retryIds = [...pendingRetrySources];
+      for (const sourceId of retryIds) {
+        const live = yield* eventBus.getSource(sourceId).pipe(Effect.orElseSucceed(() => null));
+        if (
+          live === null ||
+          !live.enabled ||
+          live.config.kind !== "thread_watch" ||
+          live.config.targetEnvironmentId !== undefined
+        ) {
+          pendingRetrySources.delete(sourceId);
+          continue;
+        }
+        yield* checkSource(live as LocalThreadWatchSource).pipe(Effect.ignoreCause({ log: true }));
+      }
+    },
+  );
+
   const start: ThreadWatchReactor["Service"]["start"] = () =>
     forkParked(
       Effect.gen(function* () {
-        // Events from before the sweep replay after it, so a run that ends during it is seen.
+        // Events from before the startup sweep replay after it, so a run that ends during it is seen.
         const afterSequence = yield* eventSink.latestSequence();
         yield* Stream.runForEach(engine.streamStoredEventsFrom({ afterSequence }), (stored) =>
           handle(stored.event),
         ).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(followers));
-        const watchers = yield* projections.getThreadWatchers();
-        for (const watcher of watchers) {
-          if (!watchesByWatcher.has(watcher.id)) remember(watcher.id, watcher.threadWatches);
-        }
-        yield* Effect.forEach(
-          watchers,
-          (watcher) => checkWatches(watcher.id, watcher.threadWatches),
-          { discard: true },
+        // A newly-created local thread_watch source may target a run that just finished before registration.
+        yield* Stream.runForEach(eventBus.onChange, () =>
+          checkNewSources().pipe(Effect.ignoreCause({ log: true })),
+        ).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(followers));
+        // Automatically retry watch sources whose terminal publication failed transiently.
+        yield* retryPendingFailedPublishes().pipe(
+          Effect.ignoreCause({ log: true }),
+          Effect.repeat(Schedule.spaced(Duration.seconds(5))),
+          Effect.forkIn(followers),
         );
+        yield* checkLocalWatchersOf();
       }).pipe(Effect.ignoreCause({ log: true })),
     );
 

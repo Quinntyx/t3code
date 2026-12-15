@@ -21,6 +21,7 @@ import * as Sqlite from "./persistence/Sqlite.ts";
 import { checkpointRefForScopeOrdinal } from "./orchestration-v2/CheckpointService.ts";
 import {
   DEFAULT_SERVER_SETTINGS,
+  EventListenerId,
   type WorktreeKeepWhen,
   type StorageCleanupSettings,
   type TerminalMetadataStreamEvent,
@@ -28,6 +29,7 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerConfig from "./config.ts";
+import * as EventBusService from "./bots/EventBusService.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
@@ -115,8 +117,8 @@ function shell(overrides: Partial<OrchestrationV2ThreadShell> = {}): Orchestrati
     archivedAt: null,
     settledOverride: null,
     settledAt: null,
-    snoozedUntil: null,
     snoozedAt: null,
+    lastSnoozeWakeAt: null,
     pinnedAt: null,
     ...overrides,
   };
@@ -213,52 +215,40 @@ describe("V2 storage cleanup eligibility", () => {
   });
 
   it.each([
-    { name: "snoozed until a future reset", snooze: true, resetIn: DAY_MS, idle: false },
-    { name: "set to auto-resume", autoResume: true, resetIn: DAY_MS, idle: false },
-    { name: "with recovery turned off", resetIn: DAY_MS, idle: true },
-    { name: "auto-resuming after the reset", autoResume: true, resetIn: -1_000, idle: false },
-    { name: "snoozed past its reset", snooze: true, resetIn: -1_000, idle: true },
     {
-      name: "settled with an auto-resume pending",
-      autoResume: true,
+      name: "with snoozed event listeners",
+      hasSnoozedListener: true,
+      resetIn: DAY_MS,
+      idle: false,
+    },
+    {
+      name: "settled with snoozed event listeners",
+      hasSnoozedListener: true,
       settled: true,
-      resetIn: -1_000,
+      resetIn: DAY_MS,
       idle: true,
     },
-    { name: "not yet armed by the recovery worker", armed: false, resetIn: DAY_MS, idle: false },
     {
-      name: "not yet armed, auto-resume after reset",
-      armed: false,
+      name: "not yet armed, auto-resume enabled",
       autoResumeSetting: true,
       resetIn: -1_000,
       idle: false,
     },
     {
       name: "never armed because its reset is days overdue",
-      armed: false,
       autoResumeSetting: true,
       resetIn: -5 * DAY_MS,
       idle: true,
     },
     {
-      name: "not armed with recovery settings off",
-      armed: false,
-      settingsOff: true,
+      name: "with auto-resume turned off",
+      autoResumeSetting: false,
       resetIn: DAY_MS,
       idle: true,
     },
   ])(
     "treats a usage-limited thread $name as idle: $idle",
-    ({
-      autoResume = false,
-      snooze = false,
-      armed = true,
-      autoResumeSetting = false,
-      settled,
-      settingsOff,
-      resetIn,
-      idle,
-    }) => {
+    ({ hasSnoozedListener = false, autoResumeSetting = false, settled, resetIn, idle }) => {
       const runId = RunId.make("run-1");
       const resetAt = DateTime.formatIso(at(resetIn));
       expect(
@@ -269,10 +259,21 @@ describe("V2 storage cleanup eligibility", () => {
             lastErrorClass: "usage_limit",
             usageLimitResetAt: resetAt,
             settledOverride: settled ? "settled" : null,
-            limitRecovery: armed ? { runId, resetAt, autoResume, snooze } : null,
+            ...(hasSnoozedListener
+              ? {
+                  snoozedEventListeners: [
+                    {
+                      listenerId: EventListenerId.make("listener:quota-1"),
+                      label: "Quota refill",
+                      sourceKind: "quota_refill",
+                      nextFireAt: resetAt,
+                    },
+                  ],
+                }
+              : {}),
           },
           NOW_MS,
-          { autoResumeLimitedThreads: autoResumeSetting, snoozeLimitedThreads: !settingsOff },
+          { autoResumeLimitedThreads: autoResumeSetting },
         ),
       ).toBe(idle);
     },
@@ -535,11 +536,13 @@ const cleanupFixture = (
                             ...threads.flatMap((thread) => thread.worktreePath ?? []),
                             ...storedWorktreePaths,
                           ].map((worktreePath) => ({ worktreePath }))
-                        : strings.join("").includes("scheduled_tasks")
-                          ? scheduledThreadIds.map((threadId) => ({ threadId }))
-                          : [],
+                        : [],
             )) as unknown as SqlClient.SqlClient),
       ),
+      Effect.provideService(EventBusService.EventBusService, {
+        hasActiveThreadSchedule: (threadIds: ReadonlyArray<string>) =>
+          Effect.sync(() => threadIds.some((id) => scheduledThreadIds.includes(id))),
+      } as unknown as EventBusService.EventBusService["Service"]),
       Effect.provideService(GitManager.GitManager, {
         invalidateStatus: () => Effect.void,
       } as unknown as GitManager.GitManager["Service"]),
@@ -2908,10 +2911,10 @@ describe("storage cleanup reports and local file policies", () => {
     },
     { name: "files under the default keep rule", reason: "Has local files (notes.md)" },
     {
-      name: "a scheduled task",
+      name: "an active event schedule",
       policy: "tracked-changes",
       scheduled: true,
-      reason: "Thread has a scheduled task",
+      reason: "Thread has an active event schedule",
     },
   ] as const)(
     "keeps an idle No project thread's scratch folder with $name",
@@ -4064,14 +4067,14 @@ describe("storage cleanup reports and local file policies", () => {
 });
 
 describe("settled worktree rechecks", () => {
-  it.effect.each(["autoResumeLimitedThreads", "snoozeLimitedThreads"] as const)(
-    "keeps a usage-limited checkout when %s is enabled during measurement",
-    (preference) =>
+  it.effect(
+    "keeps a usage-limited checkout when autoResumeLimitedThreads is enabled during measurement",
+    () =>
       runCleanupTest(
         Effect.gen(function* () {
           yield* TestClock.setTime(NOW_MS);
           const fixture = yield* pausedMeasurementFixture();
-          fixture.setSettings({ autoResumeLimitedThreads: false, snoozeLimitedThreads: false });
+          fixture.setSettings({ autoResumeLimitedThreads: false });
           fixture.setThreads([
             shell({
               branch: "feature",
@@ -4084,7 +4087,7 @@ describe("settled worktree rechecks", () => {
           ]);
           const run = yield* fixture.service.runNow.pipe(Effect.forkChild);
           yield* Deferred.await(fixture.measuring);
-          fixture.setSettings({ [preference]: true });
+          fixture.setSettings({ autoResumeLimitedThreads: true });
           yield* Deferred.succeed(fixture.resume, undefined);
           const report = yield* Fiber.join(run);
           expect(report.entries[0]).toMatchObject({

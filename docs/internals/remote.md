@@ -138,7 +138,7 @@ shared access declarations, not tool by tool:
 
 - linked work may change only threads with the same origin, not the user's own
   threads and not another link's;
-- it cannot change projects, settings or scheduled tasks, nor use the receiving
+- it cannot change projects, settings, or global event sources/listeners, nor use the receiving
   environment's own links;
 - its project setup scripts are skipped
   ([`ProjectSetupScriptRunner`](../../apps/server/src/project/ProjectSetupScriptRunner.ts)

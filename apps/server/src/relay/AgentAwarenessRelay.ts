@@ -111,6 +111,7 @@ function shouldPublishAgentAwarenessEvent(
     case "thread.guest-share-updated":
     case "thread.snoozed":
     case "thread.unsnoozed":
+    case "thread.stopped":
     case "thread.auto-settle-set":
     case "thread.pinned":
     case "thread.unpinned":

@@ -18,11 +18,16 @@ import {
   turnItemOutputText,
 } from "@t3tools/client-runtime/work-log/item-detail";
 import {
+  AuthOrchestrationOperateScope,
   AuthTerminalOperateScope,
   type EnvironmentId,
+  type EventSource,
+  type StreamEvent,
   type ThreadId,
-  type ThreadPullRequestLink,
+  eventSourceCapabilities,
+  streamEventCapabilities,
 } from "@t3tools/contracts";
+import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import { nextTerminalId } from "@t3tools/shared/terminalLabels";
 import * as Haptics from "expo-haptics";
@@ -31,21 +36,24 @@ import { useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import * as Dialog from "../../components/ui/Dialog";
+import { ListToggleRow } from "../../components/ui/ListToggleRow";
 import { SheetHeader } from "../../components/ui/SheetHeader";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
-import * as Dialog from "../../components/ui/Dialog";
 import { ScreenContent } from "../../components/ui/ScreenContent";
-import { cn } from "../../lib/cn";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { m as i18nMessages } from "../../i18n/messages";
 import { uuidv4 } from "../../lib/uuid";
 import { useProject, useQuietThreadShell } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
+import { serverEnvironment } from "../../state/server";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { useQuietThreadStructure } from "../../state/use-thread-detail";
-import { pullRequestChecksStatus, pullRequestStatus } from "../pull-requests/pullRequestStatus";
+import { formatCommandError, formatEventTime } from "../bots/botsUi";
+import { EventListenerControlsRow } from "../bots/EventListenerControlsRow";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { stageCommandTerminalLaunch } from "../terminal/terminalLaunchContext";
 import { ThreadCommandOutput, useCommandOutputStreaming } from "./thread-command-output";
@@ -73,6 +81,123 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
     thread ? { environmentId: target.environmentId, projectId: thread.projectId } : null,
   );
   const canOperateTerminal = useEnvironmentScope(target.environmentId, AuthTerminalOperateScope);
+  const canOperateEvents = useEnvironmentScope(target.environmentId, AuthOrchestrationOperateScope);
+  const threadEvents = useEnvironmentQuery(
+    serverEnvironment.eventsLive({
+      environmentId: target.environmentId,
+      input: { threadId: target.threadId },
+    }),
+  );
+  const editEvent = useAtomCommand(serverEnvironment.editEvent, {
+    label: "thread event pull forward",
+    reportFailure: false,
+  });
+  const cancelEvent = useAtomCommand(serverEnvironment.cancelEvent, {
+    label: "thread event cancel",
+    reportFailure: false,
+  });
+  const setSourceEnabled = useAtomCommand(serverEnvironment.setEventSourceEnabled, {
+    label: "thread source toggle",
+    reportFailure: false,
+  });
+  const triggerSourceNow = useAtomCommand(serverEnvironment.triggerEventSourceNow, {
+    label: "thread source trigger",
+    reportFailure: false,
+  });
+  const deleteSource = useAtomCommand(serverEnvironment.deleteEventSource, {
+    label: "thread source delete",
+    reportFailure: false,
+  });
+  const ownedListeners = (threadEvents.data?.listeners ?? []).filter(
+    (listener) => listener.owner.kind === "thread" && listener.owner.threadId === target.threadId,
+  );
+  const threadSources = (threadEvents.data?.sources ?? []).filter(
+    (source) => source.scope.kind === "thread" && source.scope.threadId === target.threadId,
+  );
+  const pendingEvents = (threadEvents.data?.upcomingEvents ?? []).filter(
+    (event) =>
+      (event.status === "pending" || event.status === "paused") &&
+      ((event.scope.kind === "thread" && event.scope.threadId === target.threadId) ||
+        event.createdByThreadId === target.threadId),
+  );
+  const toggleThreadSource = (source: EventSource, enabled: boolean) => {
+    if (!readEnvironmentScope(target.environmentId, AuthOrchestrationOperateScope)) return;
+    void setSourceEnabled({
+      environmentId: target.environmentId,
+      input: { sourceId: source.id, enabled },
+    }).then((result) => {
+      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+        Dialog.alert(
+          gt("Could not update source"),
+          formatCommandError(result, i18nMessages, gt("An error occurred.")),
+        );
+      }
+    });
+  };
+  const runThreadSourceNow = (source: EventSource) => {
+    if (!readEnvironmentScope(target.environmentId, AuthOrchestrationOperateScope)) return;
+    void triggerSourceNow({
+      environmentId: target.environmentId,
+      input: { sourceId: source.id },
+    }).then((result) => {
+      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+        Dialog.alert(
+          gt("Could not trigger source"),
+          formatCommandError(result, i18nMessages, gt("An error occurred.")),
+        );
+      }
+    });
+  };
+  const removeThreadSource = (source: EventSource) => {
+    Dialog.confirm({
+      title: gt("Delete source"),
+      message: gt("Delete {name}?", { name: source.name }),
+      confirmText: gt("Delete"),
+      destructive: true,
+      onConfirm: () => {
+        if (!readEnvironmentScope(target.environmentId, AuthOrchestrationOperateScope)) return;
+        void deleteSource({
+          environmentId: target.environmentId,
+          input: { sourceId: source.id },
+        }).then((result) => {
+          if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+            Dialog.alert(
+              gt("Could not delete source"),
+              formatCommandError(result, i18nMessages, gt("An error occurred.")),
+            );
+          }
+        });
+      },
+    });
+  };
+  const pullForwardEvent = (event: StreamEvent) => {
+    if (!readEnvironmentScope(target.environmentId, AuthOrchestrationOperateScope)) return;
+    void editEvent({
+      environmentId: target.environmentId,
+      input: { eventId: event.id, pullForward: true },
+    }).then((result) => {
+      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+        Dialog.alert(
+          gt("Could not deliver event"),
+          formatCommandError(result, i18nMessages, gt("An error occurred.")),
+        );
+      }
+    });
+  };
+  const cancelPendingEvent = (event: StreamEvent) => {
+    if (!readEnvironmentScope(target.environmentId, AuthOrchestrationOperateScope)) return;
+    void cancelEvent({
+      environmentId: target.environmentId,
+      input: { eventId: event.id },
+    }).then((result) => {
+      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+        Dialog.alert(
+          gt("Could not cancel event"),
+          formatCommandError(result, i18nMessages, gt("An error occurred.")),
+        );
+      }
+    });
+  };
   const work = deriveBackgroundWorkDetails({
     tasks: thread?.pendingBackgroundTasks ?? [],
     turnItems: structure?.projection.turnItems ?? [],
@@ -115,19 +240,16 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
       contentContainerClassName="px-5 pb-6"
       contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 16) + 8 }}
     >
-      {work === null ? (
+      {work === null &&
+      ownedListeners.length === 0 &&
+      threadSources.length === 0 &&
+      pendingEvents.length === 0 ? (
         <Text className="pt-6 text-center text-sm text-foreground-muted">
           <T>Nothing running in the background.</T>
         </Text>
       ) : (
-        work.details.map((detail) =>
-          detail.pullRequest ? (
-            <PullRequestMonitorRow
-              key={detail.item.taskId}
-              link={detail.pullRequest}
-              startedAtMs={detail.startedAtMs}
-            />
-          ) : (
+        <>
+          {work?.details.map((detail) => (
             <BackgroundWorkRow
               key={detail.item.taskId}
               detail={detail}
@@ -135,8 +257,131 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
               onOpen={openThread}
               onFollow={canOperateTerminal && project?.workspaceRoot ? followOutput : undefined}
             />
-          ),
-        )
+          ))}
+          {ownedListeners.length > 0 ? (
+            <View className="mt-4 gap-2">
+              <Text className="text-xs font-medium uppercase tracking-wide text-foreground-muted">
+                <T>Event listeners</T>
+              </Text>
+              {ownedListeners.map((listener) => {
+                const badges: Array<string> = [listener.eventTypePattern];
+                if (listener.awaitMode === "snoozed") badges.push(gt("Snoozed"));
+                else if (listener.awaitMode === "working") badges.push(gt("Working"));
+                if (listener.blocking) badges.push(gt("Blocking"));
+                if (listener.pauseBehavior === "drop") badges.push(gt("Drop paused"));
+                if ((listener.bufferedCount ?? 0) > 0) {
+                  badges.push(gt("{count} buffered", { count: listener.bufferedCount ?? 0 }));
+                }
+                if (listener.debounceMs && listener.debounceMs > 0) {
+                  badges.push(gt("Debounce {ms}ms", { ms: listener.debounceMs }));
+                }
+                return (
+                  <EventListenerControlsRow
+                    key={listener.id}
+                    environmentId={target.environmentId}
+                    listener={listener}
+                    description={badges.join(" · ")}
+                    disabled={!canOperateEvents}
+                  />
+                );
+              })}
+            </View>
+          ) : null}
+          {threadSources.length > 0 ? (
+            <View className="mt-4 gap-2">
+              <Text className="text-xs font-medium uppercase tracking-wide text-foreground-muted">
+                <T>Event sources</T>
+              </Text>
+              {threadSources.map((source) => {
+                const caps = eventSourceCapabilities(source);
+                const details: Array<string> = [source.config.kind];
+                if (source.nextFireAt) details.push(formatEventTime(source.nextFireAt));
+                return (
+                  <View key={source.id} className="gap-2 border-t border-border/60 py-2.5">
+                    {caps.canToggle ? (
+                      <ListToggleRow
+                        label={source.name}
+                        description={details.join(" · ")}
+                        value={source.enabled}
+                        disabled={!canOperateEvents}
+                        onValueChange={(enabled) => toggleThreadSource(source, enabled)}
+                      />
+                    ) : (
+                      <View className="gap-0.5">
+                        <Text className="font-t3-medium text-sm text-foreground">
+                          {source.name}
+                        </Text>
+                        <Text className="text-xs text-foreground-muted">{details.join(" · ")}</Text>
+                      </View>
+                    )}
+                    {caps.canTrigger || caps.canDelete ? (
+                      <View className="flex-row justify-end gap-2">
+                        {caps.canTrigger ? (
+                          <Button
+                            label={gt("Run now")}
+                            size="compact"
+                            disabled={!canOperateEvents || !source.enabled}
+                            onPress={() => runThreadSourceNow(source)}
+                          />
+                        ) : null}
+                        {caps.canDelete ? (
+                          <Button
+                            label={gt("Delete")}
+                            tone="danger"
+                            size="compact"
+                            disabled={!canOperateEvents}
+                            onPress={() => removeThreadSource(source)}
+                          />
+                        ) : null}
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+          ) : null}
+          {pendingEvents.length > 0 ? (
+            <View className="mt-4 gap-2">
+              <Text className="text-xs font-medium uppercase tracking-wide text-foreground-muted">
+                <T>Upcoming events</T>
+              </Text>
+              {pendingEvents.map((event) => {
+                const eventCaps = streamEventCapabilities(event);
+                return (
+                  <View key={event.id} className="gap-2 border-b border-border py-3">
+                    <Text className="font-t3-medium text-sm text-foreground">
+                      {event.title.trim() || event.eventType}
+                    </Text>
+                    <Text className="text-xs text-foreground-muted">
+                      {`${event.eventType} · ${formatEventTime(event.deliverAt)}`}
+                    </Text>
+                    {eventCaps.canPullForward || eventCaps.canCancel ? (
+                      <View className="flex-row justify-end gap-2">
+                        {eventCaps.canPullForward ? (
+                          <Button
+                            label={gt("Deliver now")}
+                            size="compact"
+                            disabled={!canOperateEvents}
+                            onPress={() => pullForwardEvent(event)}
+                          />
+                        ) : null}
+                        {eventCaps.canCancel ? (
+                          <Button
+                            label={gt("Cancel")}
+                            tone="danger"
+                            size="compact"
+                            disabled={!canOperateEvents}
+                            onPress={() => cancelPendingEvent(event)}
+                          />
+                        ) : null}
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+          ) : null}
+        </>
       )}
     </ScrollView>
   );
@@ -148,86 +393,12 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
   );
 }
 
-const CHECKS_LABELS = {
-  passing: msg("checks passing"),
-  pending: msg("checks pending"),
-  failing: msg("checks failing"),
-} as const;
-
 function BackgroundWorkElapsed({ startedAtMs }: { readonly startedAtMs: number | null }) {
   const nowMs = useVisibleSecondClock(startedAtMs !== null);
   return startedAtMs === null ? null : (
     <Text className="text-xs text-foreground-muted">
       {` · ${formatDuration(Math.max(0, nowMs - startedAtMs))}`}
     </Text>
-  );
-}
-
-function PullRequestMonitorRow(props: {
-  readonly link: ThreadPullRequestLink;
-  readonly startedAtMs: number | null;
-}) {
-  const { link } = props;
-  const gt = useGT();
-  const m = useMessages();
-  // The snapshot arrives from the host after the link, so the row must stay tappable without it.
-  const snapshot = link.snapshot;
-  const status = snapshot ? pullRequestStatus(snapshot, m) : null;
-  const checksState = snapshot?.state === "open" ? snapshot.checksState : undefined;
-  const checks = checksState ? pullRequestChecksStatus(checksState) : null;
-  const checksLabel = checksState ? m(CHECKS_LABELS[checksState]) : undefined;
-  const title = snapshot?.title ?? gt("Pull request #{number}", { number: link.number });
-  const baseLabel = gt("Watching pull request {number}, {title}", {
-    number: link.number,
-    title,
-  });
-  return (
-    <Pressable
-      accessibilityRole="link"
-      accessibilityLabel={`${baseLabel}${status ? `, ${status.label}` : ""}${checksLabel ? `, ${checksLabel}` : ""}`}
-      accessibilityHint={gt("Opens this pull request externally")}
-      onPress={() => {
-        void Haptics.selectionAsync();
-        void tryOpenExternalUrl(link.url, "pull-request").then((opened) => {
-          if (!opened) {
-            Dialog.alert(gt("Unable to open PR"), gt("The pull request could not be opened."));
-          }
-        });
-      }}
-      className="active:opacity-70"
-    >
-      <View className="flex-row items-center gap-3 border-b border-border py-3.5">
-        <SymbolView
-          name={{ ios: "bolt", android: "bolt" }}
-          size={15}
-          tintColorClassName="accent-foreground-muted"
-          type="monochrome"
-        />
-        <View className="min-w-0 flex-1 gap-0.5">
-          <Text className="font-t3-medium text-sm text-foreground" numberOfLines={2}>
-            {title}
-          </Text>
-          <View className="flex-row flex-wrap items-center gap-x-1.5 gap-y-0.5">
-            <Text className={cn("font-t3-medium text-xs", status?.text ?? "text-foreground-muted")}>
-              #{link.number}
-            </Text>
-            <Text className="text-xs text-foreground-muted">
-              {status
-                ? gt("Monitor · Watching · {status}", { status: status.label })
-                : gt("Monitor · Watching")}
-              <BackgroundWorkElapsed startedAtMs={props.startedAtMs} />
-            </Text>
-            {checks ? (
-              <View className="flex-row items-center gap-1">
-                <SymbolView name={checks.icon} size={12} tintColorClassName={checks.tint} />
-                <Text className="text-xs text-foreground-muted">{checksLabel}</Text>
-              </View>
-            ) : null}
-          </View>
-        </View>
-        <SymbolView name="arrow.up.right" size={12} tintColorClassName="accent-icon-subtle" />
-      </View>
-    </Pressable>
   );
 }
 

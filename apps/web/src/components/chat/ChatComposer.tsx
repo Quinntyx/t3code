@@ -210,7 +210,13 @@ import type {
   OrchestrationV2Run,
   ThreadPullRequestLink,
 } from "@t3tools/contracts";
-import { threadContextAttachment } from "~/lib/threadContextAttachment";
+import {
+  buildPeerThreadSeedInput,
+  peerThreadSnapshotAttachment,
+  threadContextAttachment,
+} from "~/lib/threadContextAttachment";
+import { serverEnvironment } from "~/state/server";
+import { useAtomCommand } from "~/state/use-atom-command";
 import {
   type ComposerCommandItem,
   ComposerCommandMenu,
@@ -1520,6 +1526,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     removedQueuedAttachments: activeRemovedEditingQueuedAttachments,
     onRestoreQueuedAttachment: onRestoreEditingQueuedAttachment,
   });
+  const warmPeerThread = useAtomCommand(serverEnvironment.warmPeerThread, {
+    reportFailure: false,
+  });
+  const seedPeerThread = useAtomCommand(serverEnvironment.seedPeerThread, {
+    reportFailure: false,
+  });
+  const readPeerThread = useAtomCommand(serverEnvironment.readPeerThread, {
+    reportFailure: false,
+  });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the shared prompt ref in step with the committed draft prompt for imperative handlers
   useEffect(() => {
@@ -2222,6 +2237,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         addComposerDraftThreadContexts(attachmentDraftTarget, [record], {
           appendReference: false,
         });
+        if (item.thread.environmentId !== environmentId) {
+          void warmPeerThread({
+            environmentId,
+            input: {
+              environmentId: item.thread.environmentId,
+              threadId: item.thread.threadId,
+              reason: "mention",
+            },
+          });
+        }
         setComposerHighlightedItemId(null);
       }
       return;
@@ -3165,10 +3190,27 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               environmentId: ref.environmentId,
               input: { threadId: ref.threadId },
             });
-            if (result._tag !== "Success") {
-              throw squashAtomCommandFailure(result);
+            if (result._tag === "Success") {
+              if (ref.environmentId !== environmentId) {
+                void seedPeerThread({
+                  environmentId,
+                  input: buildPeerThreadSeedInput(ref.environmentId, result.value),
+                });
+              }
+              return threadContextAttachment(ref.environmentId, result.value);
             }
-            return threadContextAttachment(ref.environmentId, result.value);
+            // A linked machine can drop offline after warm-up, so fall back to what this
+            // machine already cached for it instead of failing the whole import.
+            if (ref.environmentId !== environmentId) {
+              const cached = await readPeerThread({
+                environmentId,
+                input: { environmentId: ref.environmentId, threadId: ref.threadId },
+              });
+              if (cached._tag === "Success" && cached.value.snapshot !== null) {
+                return peerThreadSnapshotAttachment(cached.value.snapshot);
+              }
+            }
+            throw squashAtomCommandFailure(result);
           },
           isActive,
           attach: attachDroppedThreadFile,
@@ -3214,6 +3256,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           () => isActive() && attachmentTargetKeyRef.current === attachmentTargetKey,
         );
         return [];
+      }
+      if (ref.environmentId !== environmentId) {
+        void warmPeerThread({
+          environmentId,
+          input: {
+            environmentId: ref.environmentId,
+            threadId: ref.threadId,
+            reason: "drag",
+          },
+        });
       }
       const record = droppedThreadContextRecord(ref, readThreadShell(ref));
       return record ? [record] : [];

@@ -8,6 +8,7 @@ import {
   RunId,
   RuntimeRequestId,
   TurnItemId,
+  timeSnoozeListenerId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
@@ -27,7 +28,14 @@ describe("V2 client presentation", () => {
     const running = {
       ...v2ThreadShell,
       snoozedAt: DateTime.makeUnsafe("2026-06-19T23:59:00.000Z"),
-      snoozedUntil: DateTime.makeUnsafe("2026-06-20T01:00:00.000Z"),
+      snoozedEventListeners: [
+        {
+          listenerId: timeSnoozeListenerId(v2ThreadShell.id),
+          label: "Snooze",
+          sourceKind: "timer" as const,
+          nextFireAt: "2026-06-20T01:00:00.000Z",
+        },
+      ],
       latestRunId: runId,
       activeRunId: runId,
       status: "running" as const,

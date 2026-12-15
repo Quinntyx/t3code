@@ -533,10 +533,8 @@ it.layer(layerTest)("LegacyV1ThreadImporter", (it) => {
         DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
       );
       assert.equal(shellProjection.thread.pinOrderKey, "m");
-      assert.deepEqual(
-        shellProjection.thread.snoozedUntil,
-        DateTime.makeUnsafe("2026-02-01T00:00:00.000Z"),
-      );
+      assert.isNull(shellProjection.thread.snoozedAt);
+      assert.deepStrictEqual(shellProjection.thread.snoozedEventListeners, []);
       assert.deepEqual(
         shellProjection.thread.unsettledAt,
         DateTime.makeUnsafe("2026-01-03T12:00:00.000Z"),
@@ -679,10 +677,8 @@ it.layer(layerTest)("LegacyV1ThreadImporter", (it) => {
       const repaired = yield* projections.getThreadProjection(threadId);
       assert.isNull(repaired.thread.pinnedAt);
       assert.isNull(repaired.thread.pinOrderKey);
-      assert.deepEqual(
-        repaired.thread.snoozedUntil,
-        DateTime.makeUnsafe("2026-02-01T00:00:00.000Z"),
-      );
+      assert.isNull(repaired.thread.snoozedAt);
+      assert.deepStrictEqual(repaired.thread.snoozedEventListeners, []);
       assert.deepEqual(
         repaired.thread.unsettledAt,
         DateTime.makeUnsafe("2026-01-03T12:00:00.000Z"),

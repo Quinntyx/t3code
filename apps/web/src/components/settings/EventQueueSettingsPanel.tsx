@@ -1,23 +1,29 @@
 import { useAtomValue } from "@effect/atom-react";
-import type {
-  BotNotificationUrgency,
-  EnvironmentId,
-  EventSourceId,
-  ScheduledTaskId,
+import {
+  type Bot,
+  type BotRoom,
+  type EnvironmentId,
+  type EventSource,
+  type EventSourceId,
+  type StreamEvent,
+  type StreamEventId,
+  streamEventCapabilities,
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { Atom } from "effect/reactivity";
 import { T, useGT, useMessages } from "gt-react";
 import {
   ArrowUpRightIcon,
-  BellOffIcon,
-  CalendarClockIcon,
   CircleDashedIcon,
-  ClockIcon,
+  CopyIcon,
   FilterIcon,
+  MonitorIcon,
+  PauseIcon,
+  PencilIcon,
+  PlayIcon,
+  PlusIcon,
   RadioIcon,
   XIcon,
-  ZapIcon,
   ZoomInIcon,
   ZoomOutIcon,
 } from "lucide-react";
@@ -26,8 +32,10 @@ import { createElement, useEffect, useLayoutEffect, useRef, useState } from "rea
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { lucideIconByName } from "../../lib/lucideIconByName";
 import { cn } from "../../lib/utils";
-import { useEnvironmentBots, useEnvironmentEvents } from "../../state/bots";
-import { useEnvironmentQuery } from "../../state/query";
+import { environmentIdsKey } from "../../state/environmentAtomList";
+import { useAllEnvironmentsBots, useAllEnvironmentsEvents } from "../../state/bots";
+import { useThreadShell } from "../../state/entities";
+import { useOpenEnvironmentThread } from "../../state/linkedThreadView";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
@@ -59,6 +67,7 @@ import {
   unwrapBotCommandResult,
 } from "../bots/bots.logic";
 import { BotInfoTooltip } from "../bots/BotInfoTooltip";
+import { BotAvatar } from "../bots/BotRightPanel";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -71,12 +80,53 @@ import {
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { ScheduledTasksSettings } from "./ScheduledTasksSettings";
+import {
+  EventEditDialog,
+  EventScheduleDialog,
+  type EventScheduleCopy,
+} from "./EventScheduleDialog";
+import { EventUrgencyBadge } from "../EventUrgencyBadge";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsScopeSentence } from "./SettingsScopeSentence";
+import { settingsScopeEnvironmentLabel } from "./settingsScopeAxis";
 import { useSearchableSetting } from "./settingsSearch";
 
+/** Cancel permission is granted per environment, so every listed machine gets its own answer. */
+const cancelEventPermissionsAtom = Atom.family((key: string) =>
+  Atom.make((get) => {
+    const permissions = new Map<EnvironmentId, boolean>();
+    const environmentIds = key === "" ? [] : (key.split("\n") as EnvironmentId[]);
+    for (const environmentId of environmentIds) {
+      permissions.set(
+        environmentId,
+        get(serverEnvironment.cancelEvent.permissionAtom(environmentId)),
+      );
+    }
+    return permissions;
+  }).pipe(Atom.withLabel(`web-cancel-event-permissions:${key}`)),
+);
+
+/** Edit permission is granted per environment, same as cancel. */
+const editEventPermissionsAtom = Atom.family((key: string) =>
+  Atom.make((get) => {
+    const permissions = new Map<EnvironmentId, boolean>();
+    const environmentIds = key === "" ? [] : (key.split("\n") as EnvironmentId[]);
+    for (const environmentId of environmentIds) {
+      permissions.set(
+        environmentId,
+        get(serverEnvironment.editEvent.permissionAtom(environmentId)),
+      );
+    }
+    return permissions;
+  }).pipe(Atom.withLabel(`web-edit-event-permissions:${key}`)),
+);
+
 const FALSE_ATOM = Atom.make(false);
+
+/** Connected machines reuse ids, so bots, rooms, and sources are looked up per machine. */
+function envEntityKey(environmentId: EnvironmentId, id: string): string {
+  return `${environmentId}\0${id}`;
+}
 
 function QueueEventIcon({
   iconName,
@@ -89,80 +139,66 @@ function QueueEventIcon({
   return Icon ? createElement(Icon, { className }) : <RadioIcon className={className} />;
 }
 
-function UrgencyIcon({
-  urgency,
-  className = "size-3.5",
-}: {
-  readonly urgency: BotNotificationUrgency;
-  readonly className?: string | undefined;
-}) {
-  const gt = useGT();
-  const label =
-    urgency === "interrupt"
-      ? gt("Interrupts active turns")
-      : urgency === "when_idle"
-        ? gt("Queues until idle")
-        : gt("Silent background delivery");
-  const icon =
-    urgency === "interrupt" ? (
-      <ZapIcon className={cn(className, "text-warning")} />
-    ) : urgency === "when_idle" ? (
-      <ClockIcon className={cn(className, "text-info")} />
-    ) : (
-      <BellOffIcon className={cn(className, "text-muted-foreground")} />
-    );
-  return (
-    <Tooltip>
-      <TooltipTrigger render={<span className="inline-flex shrink-0 items-center" tabIndex={0} />}>
-        {icon}
-      </TooltipTrigger>
-      <TooltipPopup side="top">{label}</TooltipPopup>
-    </Tooltip>
-  );
-}
-
 /**
  * Full-height zoomable real-time Event Queue with infinite forward scroll over time,
  * a single DSL filter combo bar, generous hour spacing, and click-to-inspect detail cards.
  */
 export function EventQueueSettingsPanel(target: {
   readonly environmentId?: EnvironmentId | undefined;
-  readonly taskId?: ScheduledTaskId | undefined;
+  readonly eventId?: StreamEventId | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
   const navigate = useNavigate();
   const setting = useSearchableSetting();
   const nowMs = parseNowMinuteMs(useNowMinute());
-  const { environment, connectedEnvironments } = useSettingsScope();
-  const activeEnvironment = environment ?? connectedEnvironments[0] ?? null;
-  const activeEnvironmentId = target.environmentId ?? activeEnvironment?.environmentId ?? null;
+  const { scope, environments, connectedEnvironments } = useSettingsScope();
+  const scopedEnvironmentIds =
+    scope.environmentIds.length > 0
+      ? scope.environmentIds
+      : connectedEnvironments.map((entry) => entry.environmentId);
+  const environmentIds = (
+    target.environmentId !== undefined ? [target.environmentId] : scopedEnvironmentIds
+  ).filter((environmentId, index, all) => all.indexOf(environmentId) === index);
+  const showMachine = environmentIds.length > 1;
+  const activeEnvironmentId = environmentIds[0] ?? null;
 
-  const { bots, rooms } = useEnvironmentBots(activeEnvironmentId);
-  const { sources, listeners, upcomingEvents } = useEnvironmentEvents(activeEnvironmentId);
-  const scheduledTasksQuery = useEnvironmentQuery(
-    activeEnvironmentId
-      ? serverEnvironment.scheduledTasksLive({ environmentId: activeEnvironmentId, input: {} })
-      : null,
-  );
-  const scheduledTasks = scheduledTasksQuery.data?.tasks ?? [];
+  const botEntries = useAllEnvironmentsBots(environmentIds);
+  const eventEntries = useAllEnvironmentsEvents(environmentIds);
+  const bots = botEntries.flatMap((entry) => entry.bots);
+  const rooms = botEntries.flatMap((entry) => entry.rooms);
 
+  const machineLabel = (environmentId: EnvironmentId | null | undefined): string | null => {
+    if (!showMachine || !environmentId) return null;
+    const entry = environments.find((candidate) => candidate.environmentId === environmentId);
+    return entry ? settingsScopeEnvironmentLabel(entry, environments) : null;
+  };
   const cancelEvent = useAtomCommand(serverEnvironment.cancelEvent);
-  const canCancelEvents = useAtomValue(
+  const editEvent = useAtomCommand(serverEnvironment.editEvent);
+  const canEmitEvents = useAtomValue(
     activeEnvironmentId
-      ? serverEnvironment.cancelEvent.permissionAtom(activeEnvironmentId)
+      ? serverEnvironment.emitEvent.permissionAtom(activeEnvironmentId)
       : FALSE_ATOM,
+  );
+  const canEditEventPermissions = useAtomValue(
+    editEventPermissionsAtom(environmentIdsKey(environmentIds)),
+  );
+  const canCancelEventsByEnvironment = useAtomValue(
+    cancelEventPermissionsAtom(environmentIdsKey(environmentIds)),
   );
 
   const [filterTokens, setFilterTokens] = useState<ReadonlyArray<string>>([]);
   const [filterInput, setFilterInput] = useState("");
   const [filterMenuOpen, setFilterMenuOpen] = useState(false);
-  const [selectedItem, setSelectedItem] = useState<EventQueueTimelineItem | null>(null);
+  const [manualSelectedItem, setManualSelectedItem] = useState<EventQueueTimelineItem | null>(null);
+  const [dismissedTargetEventId, setDismissedTargetEventId] = useState<StreamEventId | null>(null);
   const [selectedGroup, setSelectedGroup] = useState<ReadonlyArray<EventQueueTimelineItem> | null>(
     null,
   );
-  const [automationsOpen, setAutomationsOpen] = useState(target.taskId !== undefined);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [scheduleDialogOpen, setScheduleDialogOpen] = useState(false);
+  const [cloneSource, setCloneSource] = useState<EventScheduleCopy | null>(null);
+  const [editingItem, setEditingItem] = useState<EventQueueTimelineItem | null>(null);
 
   const [originNowMs] = useState<number>(() => nowMs);
   const [pixelsPerHour, setPixelsPerHour] = useState<number>(TIMELINE_DEFAULT_PIXELS_PER_HOUR);
@@ -206,8 +242,6 @@ export function EventQueueSettingsPanel(target: {
     timelineEndMs,
     timelineStartMs + Math.ceil((windowEndPx / pixelsPerHour) * 3_600_000),
   );
-
-  const isAutomationsDialogOpen = automationsOpen || target.taskId !== undefined;
 
   const zoomToPixelsPerHour = (nextPx: number) => {
     const scroller = scrollContainerRef.current;
@@ -315,30 +349,72 @@ export function EventQueueSettingsPanel(target: {
     return () => scroller.removeEventListener("wheel", handleWheel);
   }, [timelineStartMs, originNowMs]);
 
-  const botsById = new Map(bots.map((b) => [b.id, b]));
-  const roomsById = new Map(rooms.map((r) => [r.id, r]));
-  const sourcesById = new Map(sources.map((s) => [s.id, s]));
-
-  const inferSourceUrgency = (sourceId: EventSourceId): BotNotificationUrgency => {
-    let best: BotNotificationUrgency = "silent";
-    for (const listener of listeners) {
-      if (!listener.enabled || listener.sourceId !== sourceId) continue;
-      if (listener.action.kind === "thread_interrupt") return "interrupt";
-      if (listener.action.kind === "bot_inbox") {
-        if (listener.action.urgency === "interrupt") return "interrupt";
-        if (listener.action.urgency === "when_idle") best = "when_idle";
-      } else if (listener.action.kind === "thread_wake") {
-        if (listener.action.urgency === "interrupt") return "interrupt";
-        if (listener.action.urgency !== "silent") best = "when_idle";
-      } else if (listener.action.kind === "room_message") {
-        best = "when_idle";
-      }
+  const botsByEnvKey = new Map<string, Bot>();
+  const roomsByEnvKey = new Map<string, BotRoom>();
+  const sourcesByEnvKey = new Map<string, EventSource>();
+  for (const entry of botEntries) {
+    for (const bot of entry.bots) botsByEnvKey.set(envEntityKey(entry.environmentId, bot.id), bot);
+    for (const room of entry.rooms) {
+      roomsByEnvKey.set(envEntityKey(entry.environmentId, room.id), room);
     }
-    return best;
+  }
+  for (const entry of eventEntries) {
+    for (const source of entry.sources) {
+      sourcesByEnvKey.set(envEntityKey(entry.environmentId, source.id), source);
+    }
+  }
+
+  const botInEnvironment = (
+    environmentId: EnvironmentId | null | undefined,
+    botId: string | null | undefined,
+  ): Bot | null =>
+    environmentId && botId ? (botsByEnvKey.get(envEntityKey(environmentId, botId)) ?? null) : null;
+  const roomInEnvironment = (
+    environmentId: EnvironmentId | null | undefined,
+    roomId: string | null | undefined,
+  ): BotRoom | null =>
+    environmentId && roomId
+      ? (roomsByEnvKey.get(envEntityKey(environmentId, roomId)) ?? null)
+      : null;
+  const sourceInEnvironment = (
+    environmentId: EnvironmentId | null | undefined,
+    sourceId: string | null | undefined,
+  ): EventSource | null =>
+    environmentId && sourceId
+      ? (sourcesByEnvKey.get(envEntityKey(environmentId, sourceId)) ?? null)
+      : null;
+  const sourceListeners = (environmentId: EnvironmentId | undefined, sourceId: EventSourceId) =>
+    eventEntries
+      .filter((entry) => entry.environmentId === environmentId)
+      .flatMap((entry) => entry.listeners)
+      .filter((listener) => listener.enabled && listener.sourceId === sourceId);
+
+  const ephemeralProvenance = (item: EventQueueTimelineItem): string | null => {
+    if (item.sourceId !== undefined) return null;
+    const parts: string[] = [];
+    if (item.createdByBotId) {
+      const bot = botInEnvironment(
+        item.createdByEnvironmentId ?? item.environmentId,
+        item.createdByBotId,
+      );
+      parts.push(
+        bot
+          ? gt("From @{handle}", { handle: bot.handle })
+          : gt("From bot {id}", { id: item.createdByBotId.slice(0, 8) }),
+      );
+    }
+    if (item.createdByThreadId) {
+      parts.push(gt("From thread {id}", { id: item.createdByThreadId.slice(0, 8) }));
+    }
+    return parts.length > 0 ? parts.join(" · ") : null;
   };
 
-  const inferSourceContentSummary = (sourceId: EventSourceId, fallback: string): string => {
-    for (const listener of listeners) {
+  const inferSourceContentSummary = (
+    sourceId: EventSourceId,
+    fallback: string,
+    environmentId: EnvironmentId | undefined,
+  ): string => {
+    for (const listener of sourceListeners(environmentId, sourceId)) {
       if (!listener.enabled || listener.sourceId !== sourceId) continue;
       if (listener.action.kind === "bot_inbox" && listener.action.promptPrefix?.trim()) {
         return listener.action.promptPrefix.trim();
@@ -350,7 +426,7 @@ export function EventQueueSettingsPanel(target: {
         return listener.action.messageTemplate.trim();
       }
       if (listener.action.kind === "bot_dream") {
-        return gt("Reflect on recent memory and open itches");
+        return gt("Reflect on recent memory and open notes");
       }
     }
     return fallback;
@@ -359,16 +435,17 @@ export function EventQueueSettingsPanel(target: {
   const resolveScopeDisplay = (
     scopeKind: "global" | "bot" | "channel" | "thread",
     scopeId: string | null,
+    environmentId: EnvironmentId | undefined,
   ): { readonly token: string; readonly label: string } => {
     if (scopeKind === "global") return { token: "global", label: gt("Global") };
     if (scopeKind === "bot") {
-      const bot = scopeId ? botsById.get(scopeId as never) : undefined;
+      const bot = botInEnvironment(environmentId, scopeId);
       return bot
         ? { token: bot.handle, label: `@${bot.handle}` }
         : { token: "bot", label: gt("Bot") };
     }
     if (scopeKind === "channel") {
-      const room = scopeId ? roomsById.get(scopeId as never) : undefined;
+      const room = roomInEnvironment(environmentId, scopeId);
       return room
         ? { token: `#${room.slug}`, label: `#${room.slug}` }
         : { token: "channel", label: gt("Channel") };
@@ -376,14 +453,12 @@ export function EventQueueSettingsPanel(target: {
     return { token: "thread", label: gt("Thread") };
   };
 
-  const rawItems: Array<EventQueueTimelineItem> = [];
-
-  for (const evt of upcomingEvents) {
-    const fireAtMs = Date.parse(evt.deliverAt);
-    if (!Number.isFinite(fireAtMs)) continue;
-    const clampedMs = Math.max(nowMs, fireAtMs);
-    if (clampedMs < windowStartMs || clampedMs > windowEndMs) continue;
-    const source = evt.sourceId ? (sourcesById.get(evt.sourceId) ?? null) : null;
+  const buildTimelineItemForEvent = (
+    evt: StreamEvent,
+    eventEnvironmentId: EnvironmentId,
+    fireAtMs: number,
+  ): EventQueueTimelineItem => {
+    const source = sourceInEnvironment(eventEnvironmentId, evt.sourceId);
     const sourceLabel = source?.name.trim() ? source.name.trim() : null;
     const sourceDisplayName = source ? formatEventSourceDisplayName(source, m) : null;
     const isHeartbeat = isHeartbeatEventType(evt.eventType, sourceLabel ?? undefined);
@@ -395,17 +470,14 @@ export function EventQueueSettingsPanel(target: {
           : evt.scope.kind === "thread"
             ? evt.scope.threadId
             : null;
-    const scopeInfo = resolveScopeDisplay(evt.scope.kind, scopeId);
-    const targetHandles = source?.targetBotIds
-      ?.map((id) => botsById.get(id)?.handle)
-      .filter((h): h is string => Boolean(h));
+    const scopeInfo = resolveScopeDisplay(evt.scope.kind, scopeId, eventEnvironmentId);
     const content = summarizeEventContent(evt, sourceLabel);
     const displayTitle = isSourceDerivedEventTitle(evt.title, evt.eventType, sourceLabel)
       ? evt.eventType
       : evt.title.trim();
 
-    rawItems.push({
-      id: `evt:${evt.id}`,
+    return {
+      id: `evt:${envEntityKey(eventEnvironmentId, evt.id)}`,
       kind: "queued_event",
       eventCategory: isHeartbeat
         ? "heartbeat"
@@ -425,122 +497,179 @@ export function EventQueueSettingsPanel(target: {
       scopeLabel: scopeInfo.label,
       sourceName: sourceLabel,
       sourceDisplayName,
-      urgency: evt.urgency ?? (source ? inferSourceUrgency(source.id) : "when_idle"),
+      urgency: evt.urgency,
       eventId: evt.id,
       sourceId: evt.sourceId ?? undefined,
-      targetBotIds: source?.targetBotIds ?? null,
-      targetBotHandles: targetHandles,
+      environmentId: eventEnvironmentId,
+      createdByThreadId: evt.createdByThreadId ?? null,
+      createdByBotId: evt.createdByBotId ?? null,
+      createdByEnvironmentId: evt.createdByEnvironmentId ?? null,
       payload: evt.payload,
-    });
+    };
+  };
+
+  const pendingEventKeys = new Set<string>();
+  const pausedEventKeys = new Set<string>();
+  const eventsByEnvKey = new Map<string, StreamEvent>();
+  const rawItems: Array<EventQueueTimelineItem> = [];
+  const pausedItems: Array<EventQueueTimelineItem> = [];
+  let targetEventItem: EventQueueTimelineItem | null = null;
+
+  for (const entry of eventEntries) {
+    for (const evt of entry.upcomingEvents) {
+      const eventKey = envEntityKey(entry.environmentId, evt.id);
+      pendingEventKeys.add(eventKey);
+      if (evt.status === "paused") {
+        pausedEventKeys.add(eventKey);
+      }
+      eventsByEnvKey.set(eventKey, evt);
+      const fireAtMs = Date.parse(evt.deliverAt);
+      if (!Number.isFinite(fireAtMs)) continue;
+      const item = buildTimelineItemForEvent(evt, entry.environmentId, fireAtMs);
+      if (
+        target.eventId !== undefined &&
+        evt.id === target.eventId &&
+        (target.environmentId === undefined || entry.environmentId === target.environmentId)
+      ) {
+        targetEventItem = item;
+      }
+      if (evt.status === "paused") {
+        pausedItems.push(item);
+        continue;
+      }
+      const clampedMs = Math.max(nowMs, fireAtMs);
+      if (clampedMs < windowStartMs || clampedMs > windowEndMs) continue;
+      rawItems.push(item);
+    }
+    for (const evt of entry.recentEvents) {
+      const eventKey = envEntityKey(entry.environmentId, evt.id);
+      if (!eventsByEnvKey.has(eventKey)) {
+        eventsByEnvKey.set(eventKey, evt);
+      }
+      if (
+        targetEventItem === null &&
+        target.eventId !== undefined &&
+        evt.id === target.eventId &&
+        (target.environmentId === undefined || entry.environmentId === target.environmentId)
+      ) {
+        const tsMs = Date.parse(evt.deliveredAt ?? evt.deliverAt);
+        targetEventItem = buildTimelineItemForEvent(
+          evt,
+          entry.environmentId,
+          Number.isFinite(tsMs) ? tsMs : nowMs,
+        );
+      }
+    }
   }
+
+  const selectedItem: EventQueueTimelineItem | null =
+    manualSelectedItem ??
+    (target.eventId !== undefined && dismissedTargetEventId !== target.eventId
+      ? targetEventItem
+      : null);
+  const setSelectedItem = (next: EventQueueTimelineItem | null) => {
+    setManualSelectedItem(next);
+    if (next === null && target.eventId !== undefined) {
+      setDismissedTargetEventId(target.eventId);
+    }
+  };
+  const openEnvironmentThread = useOpenEnvironmentThread(selectedItem?.environmentId ?? null);
+
+  const createdByThreadRef =
+    selectedItem?.createdByThreadId &&
+    (selectedItem.createdByEnvironmentId ?? selectedItem.environmentId)
+      ? {
+          environmentId: (selectedItem.createdByEnvironmentId ??
+            selectedItem.environmentId) as EnvironmentId,
+          threadId: selectedItem.createdByThreadId,
+        }
+      : null;
+  const createdByThreadShell = useThreadShell(createdByThreadRef);
+  const createdByBot = botInEnvironment(
+    selectedItem?.createdByEnvironmentId ?? selectedItem?.environmentId,
+    selectedItem?.createdByBotId,
+  );
 
   // Expand recurring timer sources within the bounded visible time window with schedule-anchored
   // analytical bucketing aligned to the layout slot grid.
   const { fullSlotMs, compactSlotMs } = timelineSlotDurationsMs(pixelsPerHour);
   const compactBucketMs = compactSlotMs;
   const fullBucketMs = fullSlotMs;
-  for (const source of sources) {
-    if (!source.enabled || !source.nextFireAt) continue;
-    const eventType =
-      source.config.kind === "timer_interval" || source.config.kind === "timer_fixed_time"
-        ? (source.config.eventType ?? source.config.kind)
-        : source.config.kind;
-    const sourceLabel = source.name.trim() ? source.name.trim() : null;
-    const sourceDisplayName = formatEventSourceDisplayName(source, m);
-    const isHeartbeat = isHeartbeatEventType(eventType, sourceLabel ?? undefined);
-    const occurrences = expandSourceOccurrences(
-      source,
-      windowStartMs,
-      windowEndMs,
-      isHeartbeat ? compactBucketMs : fullBucketMs,
-    );
-    if (occurrences.length === 0) continue;
-    const scopeId =
-      source.scope.kind === "bot"
-        ? source.scope.botId
-        : source.scope.kind === "channel"
-          ? source.scope.roomId
-          : null;
-    const scopeInfo = resolveScopeDisplay(source.scope.kind, scopeId);
-    const targetHandles = source.targetBotIds
-      ?.map((id) => botsById.get(id)?.handle)
-      .filter((h): h is string => Boolean(h));
-    const content = inferSourceContentSummary(
-      source.id,
-      isHeartbeat ? gt("Check inbox and open threads") : eventType,
-    );
-    const iconName = defaultEventSourceIconName(source);
-    const urgency = inferSourceUrgency(source.id);
+  for (const entry of eventEntries) {
+    for (const source of entry.sources) {
+      if (!source.enabled || !source.nextFireAt) continue;
+      const sourceEnvironmentId = entry.environmentId;
+      const eventType =
+        source.config.kind === "timer_interval" || source.config.kind === "timer_fixed_time"
+          ? (source.config.eventType ?? source.config.kind)
+          : source.config.kind;
+      const sourceLabel = source.name.trim() ? source.name.trim() : null;
+      const sourceDisplayName = formatEventSourceDisplayName(source, m);
+      const isHeartbeat = isHeartbeatEventType(eventType, sourceLabel ?? undefined);
+      const occurrences = expandSourceOccurrences(
+        source,
+        windowStartMs,
+        windowEndMs,
+        isHeartbeat ? compactBucketMs : fullBucketMs,
+      );
+      if (occurrences.length === 0) continue;
+      const scopeId =
+        source.scope.kind === "bot"
+          ? source.scope.botId
+          : source.scope.kind === "channel"
+            ? source.scope.roomId
+            : null;
+      const scopeInfo = resolveScopeDisplay(source.scope.kind, scopeId, sourceEnvironmentId);
+      const content = inferSourceContentSummary(
+        source.id,
+        isHeartbeat ? gt("Check inbox and open threads") : eventType,
+        sourceEnvironmentId,
+      );
+      const iconName = defaultEventSourceIconName(source);
+      const urgency = source.defaultUrgency;
 
-    for (const occurrence of occurrences) {
-      const { fireAtMs, count, stepMs } = occurrence;
-      rawItems.push({
-        id: `src:${source.id}:${fireAtMs}`,
-        kind: "timer_source",
-        eventCategory: isHeartbeat ? "heartbeat" : "timer",
-        fireAtIso: new Date(fireAtMs).toISOString(),
-        fireAtMs,
-        title: eventType,
-        contentSummary: content,
-        subtitle: eventType,
-        iconName,
-        compact: isHeartbeat,
-        scopeKind: source.scope.kind,
-        scopeId,
-        scopeToken: scopeInfo.token,
-        scopeLabel: scopeInfo.label,
-        sourceName: sourceLabel,
-        sourceDisplayName,
-        urgency,
-        sourceId: source.id,
-        targetBotIds: source.targetBotIds ?? null,
-        targetBotHandles: targetHandles,
-        ...(count > 1 ? { occurrenceCount: count, occurrenceStepMs: stepMs } : {}),
-      });
+      for (const occurrence of occurrences) {
+        const { fireAtMs, count, stepMs } = occurrence;
+        rawItems.push({
+          id: `src:${envEntityKey(sourceEnvironmentId, source.id)}:${fireAtMs}`,
+          kind: "timer_source",
+          eventCategory: isHeartbeat ? "heartbeat" : "timer",
+          fireAtIso: new Date(fireAtMs).toISOString(),
+          fireAtMs,
+          title: eventType,
+          contentSummary: content,
+          subtitle: eventType,
+          iconName,
+          compact: isHeartbeat,
+          scopeKind: source.scope.kind,
+          scopeId,
+          scopeToken: scopeInfo.token,
+          scopeLabel: scopeInfo.label,
+          sourceName: sourceLabel,
+          sourceDisplayName,
+          urgency,
+          sourceId: source.id,
+          environmentId: sourceEnvironmentId,
+          ...(count > 1 ? { occurrenceCount: count, occurrenceStepMs: stepMs } : {}),
+        });
+      }
     }
-  }
-
-  for (const task of scheduledTasks) {
-    if (!task.enabled || !task.nextRunAt) continue;
-    const fireAtMs = Date.parse(task.nextRunAt);
-    if (!Number.isFinite(fireAtMs)) continue;
-    const clampedMs = Math.max(nowMs, fireAtMs);
-    if (clampedMs < windowStartMs || clampedMs > windowEndMs) continue;
-    const scopeKind = task.threadId ? "thread" : "global";
-    const scopeInfo = resolveScopeDisplay(scopeKind, task.threadId);
-    rawItems.push({
-      id: `task:${task.id}`,
-      kind: "scheduled_task",
-      eventCategory: "scheduled",
-      fireAtIso: task.nextRunAt,
-      fireAtMs,
-      title: task.title,
-      contentSummary: task.prompt.trim() || task.title,
-      subtitle: task.title,
-      iconName: "calendar-clock",
-      compact: false,
-      scopeKind,
-      scopeId: task.threadId,
-      scopeToken: scopeInfo.token,
-      scopeLabel: scopeInfo.label,
-      sourceName: null,
-      urgency: "when_idle",
-      taskId: task.id,
-    });
   }
 
   const combinedQuery = [...filterTokens, filterInput].join(" ").trim();
   const parsedFilters = parseEventQueueFilterDsl(combinedQuery);
   const filteredItems = rawItems.filter((item) => matchesEventQueueFilterDsl(item, parsedFilters));
-  const inferSourceSubscriberHandles = (sourceId: EventSourceId): ReadonlyArray<string> => {
+  const inferSourceSubscriberHandles = (
+    sourceId: EventSourceId,
+    environmentId: EnvironmentId | undefined,
+  ): ReadonlyArray<string> => {
     const handles: Array<string> = [];
-    for (const listener of listeners) {
-      if (!listener.enabled || listener.sourceId !== sourceId) continue;
+    for (const listener of sourceListeners(environmentId, sourceId)) {
       if (listener.owner.kind === "bot") {
-        const handle = botsById.get(listener.owner.botId)?.handle;
+        const handle = botInEnvironment(environmentId, listener.owner.botId)?.handle;
         if (handle && !handles.includes(`@${handle}`)) handles.push(`@${handle}`);
       } else if (listener.owner.kind === "room") {
-        const slug = roomsById.get(listener.owner.roomId)?.slug;
+        const slug = roomInEnvironment(environmentId, listener.owner.roomId)?.slug;
         if (slug && !handles.includes(`#${slug}`)) handles.push(`#${slug}`);
       }
     }
@@ -584,21 +713,24 @@ export function EventQueueSettingsPanel(target: {
   };
 
   const jumpToSource = (sourceId: EventSourceId) => {
+    const machine = selectedItem?.environmentId;
     setSelectedItem(null);
     void navigate({
       to: "/settings/event-sources",
       search: (prev) => ({
         ...prev,
         sourceId,
+        ...(machine ? { machine } : {}),
       }),
     });
   };
 
   const handleCancelQueuedEvent = (item: EventQueueTimelineItem) => {
-    if (!activeEnvironmentId || !item.eventId || !canCancelEvents) return;
+    const eventEnvironmentId = item.environmentId ?? activeEnvironmentId;
+    if (!eventEnvironmentId || !item.eventId) return;
     setCancellingId(item.id);
     void cancelEvent({
-      environmentId: activeEnvironmentId,
+      environmentId: eventEnvironmentId,
       input: { eventId: item.eventId },
     })
       .then((result) => {
@@ -610,6 +742,119 @@ export function EventQueueSettingsPanel(target: {
         }
       })
       .finally(() => setCancellingId(null));
+  };
+
+  const selectedStreamEvent =
+    selectedItem?.eventId && selectedItem.environmentId
+      ? (eventsByEnvKey.get(envEntityKey(selectedItem.environmentId, selectedItem.eventId)) ?? null)
+      : null;
+  const selectedEventCaps =
+    selectedStreamEvent !== null
+      ? streamEventCapabilities(selectedStreamEvent)
+      : selectedItem !== null
+        ? streamEventCapabilities({ eventType: selectedItem.subtitle })
+        : null;
+
+  const canEditSelectedEvent =
+    selectedItem?.environmentId !== undefined &&
+    selectedItem.environmentId !== null &&
+    canEditEventPermissions.get(selectedItem.environmentId) === true &&
+    selectedEventCaps?.canEdit !== false;
+  const canCancelSelectedEvent =
+    selectedItem?.environmentId !== undefined &&
+    selectedItem.environmentId !== null &&
+    canCancelEventsByEnvironment.get(selectedItem.environmentId) === true &&
+    selectedEventCaps?.canCancel !== false;
+
+  const handlePullForward = (item: EventQueueTimelineItem) => {
+    const eventEnvironmentId = item.environmentId ?? activeEnvironmentId;
+    if (!eventEnvironmentId || !item.eventId) return;
+    setCancellingId(item.id);
+    void editEvent({
+      environmentId: eventEnvironmentId,
+      input: { eventId: item.eventId, pullForward: true },
+    })
+      .then((result) => {
+        if (unwrapBotCommandResult(result, gt("Could not deliver event"), m) !== null) {
+          toastManager.add(stackedThreadToast({ type: "success", title: gt("Event delivered") }));
+          if (selectedItem?.id === item.id) setSelectedItem(null);
+        }
+      })
+      .finally(() => setCancellingId(null));
+  };
+
+  const handleSetPaused = (item: EventQueueTimelineItem, paused: boolean) => {
+    const eventEnvironmentId = item.environmentId ?? activeEnvironmentId;
+    if (!eventEnvironmentId || !item.eventId) return;
+    setCancellingId(item.id);
+    void editEvent({
+      environmentId: eventEnvironmentId,
+      input: { eventId: item.eventId, paused },
+    })
+      .then((result) => {
+        if (
+          unwrapBotCommandResult(
+            result,
+            paused ? gt("Could not pause event") : gt("Could not resume event"),
+            m,
+          ) !== null
+        ) {
+          toastManager.add(
+            stackedThreadToast({
+              type: "success",
+              title: paused ? gt("Event paused") : gt("Event resumed"),
+            }),
+          );
+          if (selectedItem?.id === item.id) setSelectedItem(null);
+        }
+      })
+      .finally(() => setCancellingId(null));
+  };
+
+  const selectedEventIsPaused =
+    selectedItem?.eventId !== undefined &&
+    selectedItem.environmentId !== undefined &&
+    selectedItem.environmentId !== null &&
+    pausedEventKeys.has(envEntityKey(selectedItem.environmentId, selectedItem.eventId));
+
+  const editingItemEvent = (() => {
+    if (!editingItem?.eventId) return null;
+    const environmentId = editingItem.environmentId;
+    const source = eventEntries.find((entry) => entry.environmentId === environmentId);
+    const event = source?.upcomingEvents.find((candidate) => candidate.id === editingItem.eventId);
+    return event ?? null;
+  })();
+
+  const scheduleCopyOf = (item: EventQueueTimelineItem): EventScheduleCopy => {
+    const pairedAction = item.eventId
+      ? (eventEntries
+          .find((entry) => entry.environmentId === item.environmentId)
+          ?.listeners.find(
+            (listener) =>
+              listener.once &&
+              listener.filters.some(
+                (filter) => filter.fieldPath === "eventId" && filter.equals === item.eventId,
+              ),
+          )?.action ?? null)
+      : null;
+    const originalEvent =
+      item.eventId && item.environmentId
+        ? (eventsByEnvKey.get(envEntityKey(item.environmentId, item.eventId)) ?? null)
+        : null;
+    return {
+      ...(item.eventId ? { eventId: item.eventId } : {}),
+      ...(item.environmentId ? { environmentId: item.environmentId } : {}),
+      eventType: item.subtitle,
+      title: item.title,
+      urgency: item.urgency,
+      scopeKind: item.scopeKind,
+      scopeId: item.scopeId,
+      ...(originalEvent?.scope.kind === "thread" && originalEvent.scope.environmentId !== undefined
+        ? { scopeEnvironmentId: originalEvent.scope.environmentId }
+        : {}),
+      payload: item.payload,
+      oneShotAction: pairedAction,
+    };
   };
 
   const handleTimelineScroll = () => {
@@ -632,24 +877,20 @@ export function EventQueueSettingsPanel(target: {
     scrollContainerRef.current?.scrollTo({ top: nowScrollTop, behavior: "smooth" });
   };
 
-  const suggestedScopeTokens = [
-    "scope:global",
-    ...bots.map((bot) => `scope:${bot.handle}`),
-    ...rooms.filter((r) => !r.archived).map((room) => `scope:#${room.slug}`),
-    "scope:thread",
-  ];
-  const suggestedTypeTokens = [
-    "type:queued",
-    "type:timer",
-    "type:heartbeat",
-    "type:webhook",
-    "type:scheduled",
-  ];
-  const suggestedUrgencyTokens = ["urgency:interrupt", "urgency:when_idle", "urgency:silent"];
+  const suggestedScopeTokens = Array.from(
+    new Set([
+      "scope:global",
+      ...bots.map((bot) => `scope:${bot.handle}`),
+      ...rooms.filter((r) => !r.archived).map((room) => `scope:#${room.slug}`),
+      "scope:thread",
+    ]),
+  );
+  const suggestedTypeTokens = ["type:queued", "type:timer", "type:heartbeat", "type:webhook"];
+  const suggestedUrgencyTokens = ["urgency:5", "urgency:4", "urgency:3", "urgency:2", "urgency:1"];
 
   return (
     <div
-      {...setting("scheduled-tasks")}
+      {...setting("event-queue")}
       className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background"
     >
       {/* Pinned top controls: never changes viewport box height on zoom */}
@@ -669,7 +910,7 @@ export function EventQueueSettingsPanel(target: {
             />
           </div>
 
-          {/* Zoom resolution primitive + Now + Automations */}
+          {/* Zoom resolution primitive + Now + Schedule event */}
           <div className="flex flex-wrap items-center gap-1.5">
             <div
               role="group"
@@ -725,15 +966,14 @@ export function EventQueueSettingsPanel(target: {
               type="button"
               size="xs"
               variant="outline"
-              onClick={() => setAutomationsOpen(true)}
+              disabled={activeEnvironmentId === null || !canEmitEvents}
+              onClick={() => {
+                setCloneSource(null);
+                setScheduleDialogOpen(true);
+              }}
             >
-              <CalendarClockIcon className="mr-1 size-3.5" />
-              <T>Automations</T>
-              {scheduledTasks.length > 0 ? (
-                <span className="ml-1 rounded-full bg-muted px-1.5 font-mono text-3xs text-muted-foreground">
-                  {scheduledTasks.length}
-                </span>
-              ) : null}
+              <PlusIcon className="mr-1 size-3.5" />
+              <T>Schedule event</T>
             </Button>
           </div>
         </div>
@@ -772,7 +1012,7 @@ export function EventQueueSettingsPanel(target: {
               }}
               placeholder={
                 filterTokens.length === 0
-                  ? gt("Filter: scope:ops type:heartbeat urgency:interrupt…")
+                  ? gt("Filter: scope:ops type:heartbeat urgency:4…")
                   : gt("Add filter…")
               }
               className="h-6 min-w-36 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
@@ -880,6 +1120,30 @@ export function EventQueueSettingsPanel(target: {
         </div>
       </div>
 
+      {pausedItems.length > 0 ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border/70 bg-muted/35 px-4 py-1.5 text-2xs">
+          <span className="inline-flex items-center gap-1 font-medium text-muted-foreground">
+            <PauseIcon aria-hidden="true" className="size-3" />
+            <T>Paused</T>
+          </span>
+          {pausedItems.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setSelectedItem(item)}
+              className="inline-flex max-w-60 items-center gap-1.5 rounded-md border border-border/80 bg-background/80 px-2 py-0.5 text-2xs text-foreground transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+            >
+              <span className="truncate">
+                {item.title !== item.subtitle ? item.title : (item.sourceName ?? item.title)}
+              </span>
+              <span className="shrink-0 font-mono text-3xs text-muted-foreground">
+                {item.scopeLabel}
+              </span>
+            </button>
+          ))}
+        </div>
+      ) : null}
+
       {/* Fixed "Now" status strip above scroll viewport so scrollTop maps 1:1 to canvas pixels */}
       <div className="flex shrink-0 items-center gap-2 border-b border-primary/40 bg-background/95 px-4 py-1 text-2xs font-medium text-primary backdrop-blur-xs">
         <span aria-hidden="true" className="size-1.5 rounded-full bg-primary" />
@@ -892,14 +1156,22 @@ export function EventQueueSettingsPanel(target: {
             minute: "2-digit",
           })}
         </span>
-        <span className="ml-auto font-mono text-3xs text-muted-foreground tabular-nums">
-          {gt("{hours}h window · {resolution} grid", {
-            hours: effectiveHorizonHours,
-            resolution: ruleScale.label,
-          })}
-          {Math.abs(pixelsPerHour - TIMELINE_DEFAULT_PIXELS_PER_HOUR) > 4
-            ? ` · ${(pixelsPerHour / TIMELINE_DEFAULT_PIXELS_PER_HOUR).toFixed(1)}×`
-            : ""}
+        <span className="ml-auto flex items-center gap-2">
+          {showMachine ? (
+            <span className="inline-flex items-center gap-1 font-mono text-3xs text-muted-foreground">
+              <MonitorIcon aria-hidden="true" className="size-3" />
+              {gt("{count} machines", { count: environmentIds.length })}
+            </span>
+          ) : null}
+          <span className="font-mono text-3xs text-muted-foreground tabular-nums">
+            {gt("{hours}h window · {resolution} grid", {
+              hours: effectiveHorizonHours,
+              resolution: ruleScale.label,
+            })}
+            {Math.abs(pixelsPerHour - TIMELINE_DEFAULT_PIXELS_PER_HOUR) > 4
+              ? ` · ${(pixelsPerHour / TIMELINE_DEFAULT_PIXELS_PER_HOUR).toFixed(1)}×`
+              : ""}
+          </span>
         </span>
       </div>
 
@@ -1008,7 +1280,7 @@ export function EventQueueSettingsPanel(target: {
                   0,
                 );
                 const subscribers = first.sourceId
-                  ? inferSourceSubscriberHandles(first.sourceId)
+                  ? inferSourceSubscriberHandles(first.sourceId, first.environmentId)
                   : [];
                 const subscriberLabel =
                   subscribers.length > 0 ? subscribers.join(", ") : first.scopeLabel;
@@ -1034,34 +1306,22 @@ export function EventQueueSettingsPanel(target: {
                           }
                           className="group/hb absolute inset-x-0 z-10 flex h-4 -translate-y-1/2 cursor-pointer items-center px-2 text-info/60 transition-colors hover:text-info focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
                         >
-                          <span
-                            aria-hidden="true"
-                            className="h-px w-3 shrink-0 bg-info/35 transition-colors group-hover/hb:bg-info/80"
-                          />
-                          <svg
-                            aria-hidden="true"
-                            viewBox="0 0 48 16"
-                            className="h-4 w-12 shrink-0 overflow-visible"
-                          >
+                          <svg aria-hidden="true" className="h-4 w-full" fill="none">
                             <path
-                              d="M 0 8 L 8 8 L 11 8 L 13.5 4.5 L 16 11 L 19 1.5 L 22.5 14.5 L 25.5 5.5 L 28 8 L 48 8"
-                              fill="none"
+                              d="M 0 8 H 14 l 2.5 -4 l 3 7.5 l 3 -10 l 3.5 12.5 l 3 -10 l 2.5 4 H 4000"
                               stroke="currentColor"
-                              strokeWidth="1.5"
+                              strokeWidth={1.25}
                               strokeLinecap="round"
                               strokeLinejoin="round"
+                              vectorEffect="non-scaling-stroke"
                             />
                           </svg>
                           {totalPulses > 1 ? (
-                            <span className="ml-1 shrink-0 font-mono text-3xs text-info/75 tabular-nums group-hover/hb:text-info">
+                            <span className="pointer-events-none absolute start-11 rounded bg-background px-1 font-mono text-3xs leading-none tabular-nums opacity-85">
                               {totalPulses}×
                             </span>
                           ) : null}
-                          <span
-                            aria-hidden="true"
-                            className="ml-1.5 h-px flex-1 bg-gradient-to-r from-info/35 via-info/20 to-transparent transition-colors group-hover/hb:from-info/80 group-hover/hb:via-info/45"
-                          />
-                          <span className="ml-2 hidden shrink-0 truncate font-mono text-3xs text-info/75 opacity-0 transition-opacity group-hover/hb:opacity-100 sm:inline">
+                          <span className="pointer-events-none absolute end-2 hidden rounded bg-background px-1 font-mono text-3xs leading-none opacity-0 transition-opacity duration-150 group-hover/hb:opacity-80 sm:inline">
                             {subscriberLabel}
                           </span>
                         </button>
@@ -1134,7 +1394,7 @@ export function EventQueueSettingsPanel(target: {
                                 <span className="hidden shrink-0 truncate text-2xs text-muted-foreground sm:inline max-w-28">
                                   {item.scopeLabel}
                                 </span>
-                                <UrgencyIcon urgency={item.urgency} className="size-3 shrink-0" />
+                                <EventUrgencyBadge urgency={item.urgency} className="shrink-0" />
                               </button>
                             }
                           />
@@ -1147,6 +1407,17 @@ export function EventQueueSettingsPanel(target: {
                               <p className="text-3xs text-muted-foreground">
                                 {item.sourceName ?? gt("Ephemeral event")} · {item.scopeLabel}
                               </p>
+                              {machineLabel(item.environmentId) ? (
+                                <p className="inline-flex items-center gap-1 text-3xs text-muted-foreground">
+                                  <MonitorIcon aria-hidden="true" className="size-3" />
+                                  {machineLabel(item.environmentId)}
+                                </p>
+                              ) : null}
+                              {ephemeralProvenance(item) ? (
+                                <p className="truncate text-3xs text-muted-foreground">
+                                  {ephemeralProvenance(item)}
+                                </p>
+                              ) : null}
                             </div>
                           </TooltipPopup>
                         </Tooltip>
@@ -1169,42 +1440,6 @@ export function EventQueueSettingsPanel(target: {
           </div>
         </div>
       </div>
-
-      {/* Scheduled Automations Dialog (keeps main Event Queue 100% full-height) */}
-      <Dialog
-        open={isAutomationsDialogOpen}
-        onOpenChange={(open) => {
-          setAutomationsOpen(open);
-          if (!open && target.taskId !== undefined) {
-            void navigate({
-              to: "/settings/scheduled-tasks",
-              search: (prev) => {
-                const { taskId: _removed, ...rest } = prev;
-                return rest;
-              },
-              replace: true,
-            });
-          }
-        }}
-      >
-        <DialogPopup className="max-w-3xl">
-          <DialogHeader>
-            <DialogTitle>
-              <T>Scheduled automations</T>
-            </DialogTitle>
-          </DialogHeader>
-          <DialogPanel>
-            <div className="max-h-[70vh] overflow-y-auto">
-              <ScheduledTasksSettings
-                {...(target.environmentId !== undefined
-                  ? { environmentId: target.environmentId }
-                  : {})}
-                taskId={target.taskId}
-              />
-            </div>
-          </DialogPanel>
-        </DialogPopup>
-      </Dialog>
 
       {/* Clean Flat Stack / Occurrence Picker Dialog */}
       <Dialog
@@ -1257,7 +1492,7 @@ export function EventQueueSettingsPanel(target: {
                             minute: "2-digit",
                           })}
                         </span>
-                        <UrgencyIcon urgency={item.urgency} className="size-3 shrink-0" />
+                        <EventUrgencyBadge urgency={item.urgency} className="shrink-0" />
                       </button>
                     </li>
                   ))}
@@ -1292,7 +1527,14 @@ export function EventQueueSettingsPanel(target: {
                     </span>
                   </span>
                 </DialogTitle>
-                <p className="font-mono text-3xs text-muted-foreground">{selectedItem.subtitle}</p>
+                <p className="flex items-center gap-2 font-mono text-3xs text-muted-foreground">
+                  <span>{selectedItem.subtitle}</span>
+                  {selectedEventIsPaused ? (
+                    <span className="rounded bg-muted px-1.5 py-0.5 font-sans text-3xs font-medium text-foreground">
+                      <T>Paused</T>
+                    </span>
+                  ) : null}
+                </p>
               </DialogHeader>
               <DialogPanel>
                 <div className="space-y-3 text-xs">
@@ -1321,20 +1563,88 @@ export function EventQueueSettingsPanel(target: {
                         <T>Delivery</T>
                       </dt>
                       <dd className="flex items-center gap-1.5 text-foreground">
-                        <UrgencyIcon urgency={selectedItem.urgency} className="size-3" />
-                        <span>
-                          {selectedItem.urgency === "interrupt" ? (
-                            <T>Interrupt</T>
-                          ) : selectedItem.urgency === "when_idle" ? (
-                            <T>When idle</T>
-                          ) : (
-                            <T>Silent</T>
-                          )}
-                        </span>
+                        <EventUrgencyBadge urgency={selectedItem.urgency} showLabel />
                         <span className="text-muted-foreground">·</span>
                         <span>{selectedItem.scopeLabel}</span>
                       </dd>
                     </div>
+                    {showMachine ? (
+                      <div className="flex items-center justify-between gap-3 py-2">
+                        <dt className="text-muted-foreground">
+                          <T>Machine</T>
+                        </dt>
+                        <dd className="inline-flex items-center gap-1.5 text-foreground">
+                          <MonitorIcon
+                            aria-hidden="true"
+                            className="size-3 text-muted-foreground"
+                          />
+                          <span>{machineLabel(selectedItem.environmentId) ?? gt("Unknown")}</span>
+                        </dd>
+                      </div>
+                    ) : null}
+                    {selectedItem.createdByThreadId || selectedItem.createdByBotId ? (
+                      <div className="flex items-center justify-between gap-3 py-2">
+                        <dt className="text-muted-foreground">
+                          <T>Created by</T>
+                        </dt>
+                        <dd className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+                          {createdByThreadRef ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const targetRef = createdByThreadRef;
+                                const title = createdByThreadShell?.title?.trim() || null;
+                                setSelectedItem(null);
+                                openEnvironmentThread({
+                                  environmentId: targetRef.environmentId,
+                                  threadId: targetRef.threadId,
+                                  title,
+                                });
+                              }}
+                              className="inline-flex max-w-52 items-center gap-1 text-foreground underline-offset-2 transition-colors hover:text-primary hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                            >
+                              <span className="truncate">
+                                {createdByThreadShell?.title?.trim() ||
+                                  createdByThreadRef.threadId.slice(0, 8)}
+                              </span>
+                              <ArrowUpRightIcon className="size-3 shrink-0" />
+                            </button>
+                          ) : null}
+                          {selectedItem.createdByBotId ? (
+                            createdByBot ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const botEnvironmentId =
+                                    selectedItem.createdByEnvironmentId ??
+                                    selectedItem.environmentId;
+                                  setSelectedItem(null);
+                                  void navigate({
+                                    to: "/bots",
+                                    search: {
+                                      ...(selectedItem.createdByBotId
+                                        ? { botId: selectedItem.createdByBotId }
+                                        : {}),
+                                      ...(botEnvironmentId
+                                        ? { environmentId: botEnvironmentId }
+                                        : {}),
+                                    },
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1.5 text-foreground transition-colors hover:text-primary focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                              >
+                                <BotAvatar bot={createdByBot} size="sm" />
+                                <span className="truncate">{createdByBot.name}</span>
+                              </button>
+                            ) : (
+                              <span className="font-mono text-2xs text-muted-foreground">
+                                {selectedItem.createdByBotId}
+                              </span>
+                            )
+                          ) : null}
+                        </dd>
+                      </div>
+                    ) : null}
                     <div className="flex items-center justify-between gap-3 py-2">
                       <dt className="text-muted-foreground">
                         <T>Source</T>
@@ -1366,38 +1676,120 @@ export function EventQueueSettingsPanel(target: {
                   ) : null}
                 </div>
               </DialogPanel>
-              {(selectedItem.kind === "queued_event" && selectedItem.eventId) ||
-              selectedItem.kind === "scheduled_task" ? (
-                <DialogFooter>
-                  {selectedItem.kind === "queued_event" && selectedItem.eventId ? (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="destructive-outline"
-                      disabled={!canCancelEvents || cancellingId === selectedItem.id}
-                      onClick={() => handleCancelQueuedEvent(selectedItem)}
-                    >
-                      <T>Cancel event</T>
-                    </Button>
-                  ) : (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      onClick={() => {
-                        setSelectedItem(null);
-                        setAutomationsOpen(true);
-                      }}
-                    >
-                      <T>Manage automation</T>
-                    </Button>
-                  )}
-                </DialogFooter>
-              ) : null}
+              <DialogFooter className="flex-wrap">
+                {selectedItem.kind === "queued_event" &&
+                selectedItem.eventId &&
+                selectedItem.environmentId &&
+                pendingEventKeys.has(
+                  envEntityKey(selectedItem.environmentId, selectedItem.eventId),
+                ) ? (
+                  <>
+                    {selectedEventCaps?.canEdit !== false ? (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={!canEditSelectedEvent || cancellingId === selectedItem.id}
+                        onClick={() => handleSetPaused(selectedItem, !selectedEventIsPaused)}
+                      >
+                        {selectedEventIsPaused ? (
+                          <>
+                            <PlayIcon className="mr-1 size-3" />
+                            <T>Resume</T>
+                          </>
+                        ) : (
+                          <>
+                            <PauseIcon className="mr-1 size-3" />
+                            <T>Pause</T>
+                          </>
+                        )}
+                      </Button>
+                    ) : null}
+                    {selectedEventCaps?.canPullForward !== false ? (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={!canEditSelectedEvent || cancellingId === selectedItem.id}
+                        onClick={() => handlePullForward(selectedItem)}
+                      >
+                        <T>Pull forward</T>
+                      </Button>
+                    ) : null}
+                    {selectedEventCaps?.canEdit !== false ? (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={!canEditSelectedEvent}
+                        onClick={() => setEditingItem(selectedItem)}
+                      >
+                        <PencilIcon className="mr-1 size-3" />
+                        <T>Edit</T>
+                      </Button>
+                    ) : null}
+                    {selectedEventCaps?.canCancel !== false ? (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="destructive-outline"
+                        disabled={!canCancelSelectedEvent || cancellingId === selectedItem.id}
+                        onClick={() => handleCancelQueuedEvent(selectedItem)}
+                      >
+                        <T>Cancel event</T>
+                      </Button>
+                    ) : null}
+                  </>
+                ) : null}
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={!canEmitEvents || activeEnvironmentId === null}
+                  onClick={() => {
+                    setCloneSource(scheduleCopyOf(selectedItem));
+                    setSelectedItem(null);
+                    setScheduleDialogOpen(true);
+                  }}
+                >
+                  <CopyIcon className="mr-1 size-3" />
+                  <T>Schedule again</T>
+                </Button>
+              </DialogFooter>
             </>
           ) : null}
         </DialogPopup>
       </Dialog>
+
+      {/* Remounted per open/copy so "Schedule again" prefills cleanly and the default time stays fresh. */}
+      <EventScheduleDialog
+        key={
+          scheduleDialogOpen
+            ? cloneSource
+              ? `copy:${cloneSource.eventId ?? cloneSource.eventType}:${cloneSource.title}`
+              : "open"
+            : "closed"
+        }
+        open={scheduleDialogOpen}
+        onOpenChange={(open) => {
+          setScheduleDialogOpen(open);
+          if (!open) setCloneSource(null);
+        }}
+        environmentIds={environmentIds}
+        environments={environments}
+        botEntries={botEntries}
+        roomEntries={botEntries}
+        activeEnvironmentId={activeEnvironmentId}
+        showMachine={showMachine}
+        copyFrom={cloneSource}
+      />
+
+      <EventEditDialog
+        key={editingItem?.eventId ?? "none"}
+        event={editingItemEvent}
+        environmentId={editingItem?.environmentId ?? null}
+        onClose={() => setEditingItem(null)}
+      />
     </div>
   );
 }

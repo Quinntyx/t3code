@@ -189,7 +189,7 @@ A few settings need care:
 
 `maxRuntimeMode` is the broadest [permission mode](./permission-modes.md) any thread may use:
 `approval-required` (Supervised), `auto-accept-edits`, `auto`, or `full-access`. It covers threads
-that users start, agents start, and scheduled tasks start. A thread already above the limit cannot
+that users start, agents start, and events start. A thread already above the limit cannot
 run another turn until someone lowers its mode; its queued messages send once that happens. New
 threads start at the limit when the user's default is above it.
 
@@ -247,9 +247,8 @@ so restart T3 Code after that.
 
 ### Other capabilities
 
-- `webhookTasks: false`: scheduled tasks cannot use webhook triggers. Existing webhook tasks stay
-  but do not run, and cannot be turned back on. Users can still edit or delete them.
-  Workflow webhooks are refused too.
+- `webhookTasks: false`: webhook event sources and workflow webhooks are refused. Existing webhook
+  sources cannot deliver events until policy permits them.
 - `browserCookieImport: false`: users cannot import cookies from another browser into T3 Code's
   browser.
 - `previewTunnel: false`: other devices cannot load this machine's `localhost` pages themselves.

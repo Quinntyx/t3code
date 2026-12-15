@@ -14,6 +14,7 @@ import {
   buildModelOptions,
   buildMachineHandoffModelOptions,
   describeUnavailableModelSelection,
+  eventModelOptions,
   groupByProvider,
   isModelSelectionUnavailable,
   resolveDefaultableModelSelection,
@@ -55,6 +56,8 @@ describe("mobile model options", () => {
       { selection: expected },
     ]);
     expect(resolveSelectableModelSelection(config, saved, null)).toEqual(expected);
+    expect(eventModelOptions(config, null, saved).effectiveModel).toEqual(expected);
+    expect(eventModelOptions(config, null, null, saved).effectiveModel).toEqual(expected);
   });
 
   it("distinguishes same-name OpenCode models without changing their routing", () => {

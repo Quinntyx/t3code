@@ -282,7 +282,9 @@ function omitOlderSettledShellsWith(
     (thread) =>
       !isOlderSettledThreadShell(thread, beforeMs) ||
       thread.pinnedAt != null ||
-      (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs) ||
+      (thread.snoozedEventListeners ?? []).some(
+        (listener) => listener.nextFireAt == null || Date.parse(listener.nextFireAt) > nowMs,
+      ) ||
       isLiveSubagentShell(thread) ||
       ancestorIds.has(thread.id) ||
       facts.remoteTaskParentIds.has(thread.id),
@@ -397,7 +399,7 @@ function shellSubscriberThreadIds(
           beforeMs === undefined ||
           !isOlderSettledThreadShell(entry, beforeMs) ||
           entry.pinnedAt != null ||
-          entry.snoozedUntil != null ||
+          entry.hasSnooze ||
           entry.mayBeLive ||
           entry.hasRemoteTasks ||
           ancestorIds.has(entry.id)

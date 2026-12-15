@@ -2,7 +2,7 @@
 
 A workflow is a TypeScript script that chains agents, plain code, schedules, webhooks, issue and pull request events, and questions to you into one durable run that survives server restarts. Each step's result is saved when it succeeds, so restarts pick up where the run left off and failures do not lose earlier work. Workflows are an early feature: start runs from the `t3` CLI or a trigger, and follow them in the app.
 
-For one prompt on a timer or webhook, use a scheduled task. Use a workflow when work has stages — such as triage, a fix, your approval, and a release.
+For a single prompt on a timer or webhook, use an event source or scheduled event in **Settings → Event sources** / **Event queue**. Use a workflow when work has stages — such as triage, a fix, your approval, and a release.
 
 ## Turn on workflows
 

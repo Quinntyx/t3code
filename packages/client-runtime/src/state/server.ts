@@ -1640,14 +1640,6 @@ export function createServerEnvironmentAtoms<R, E>(
       refreshIntervalMs: 5_000,
       idleTtlMs: 0,
     }),
-    scheduledTaskWebhookDeliveries: createEnvironmentRpcQueryAtomFamily(runtime, {
-      label: "environment-data:server:scheduled-task:webhook-deliveries",
-      tag: WS_METHODS.scheduledTasksListWebhookDeliveries,
-    }),
-    scheduledTaskWebhookDelivery: createEnvironmentRpcQueryAtomFamily(runtime, {
-      label: "environment-data:server:scheduled-task:webhook-delivery",
-      tag: WS_METHODS.scheduledTasksGetWebhookDelivery,
-    }),
     workflowsLive,
     workflowsLiveAcross,
     workflowRun: createEnvironmentRpcQueryAtomFamily(runtime, {
@@ -1667,10 +1659,6 @@ export function createServerEnvironmentAtoms<R, E>(
         const snapshot = liveWorkflowSnapshot(environmentId);
         return Atom.make((get) => snapshot(get)?.definition?.revision);
       },
-    }),
-    scheduledTasksLive: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
-      label: "environment-data:server:scheduled-tasks:live",
-      tag: WS_METHODS.scheduledTasksSubscribe,
     }),
     botsLive: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:server:bots:live",
@@ -1969,37 +1957,6 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:signal-process",
       tag: WS_METHODS.serverSignalProcess,
     }),
-    upsertScheduledTask: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:server:scheduled-task:upsert",
-      tag: WS_METHODS.scheduledTasksUpsert,
-      scheduler: configScheduler,
-      concurrency: configConcurrency,
-    }),
-    setScheduledTaskEnabled: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:server:scheduled-task:set-enabled",
-      tag: WS_METHODS.scheduledTasksSetEnabled,
-      scheduler: configScheduler,
-      concurrency: configConcurrency,
-    }),
-    deleteScheduledTask: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:server:scheduled-task:delete",
-      tag: WS_METHODS.scheduledTasksDelete,
-      scheduler: configScheduler,
-      concurrency: configConcurrency,
-    }),
-    // Deliberately not on the config lane: run-now blocks until the run is
-    // dispatched, and a slow run must not stall settings/keybinding/provider
-    // mutations (or other scheduled-task edits) queued behind it.
-    runScheduledTaskNow: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:server:scheduled-task:run-now",
-      tag: WS_METHODS.scheduledTasksRunNow,
-    }),
-    rotateScheduledTaskWebhookToken: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:server:scheduled-task:rotate-webhook-token",
-      tag: WS_METHODS.scheduledTasksRotateWebhookToken,
-      scheduler: configScheduler,
-      concurrency: configConcurrency,
-    }),
     upsertBot: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:bots:upsert",
       tag: WS_METHODS.botsUpsert,
@@ -2048,6 +2005,16 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:bots:reset-context",
       tag: WS_METHODS.botsResetContext,
     }),
+    cancelBotContextReset: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:bots:cancel-context-reset",
+      tag: WS_METHODS.botsCancelContextReset,
+    }),
+    reorderBotSidebar: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:bots:reorder-sidebar",
+      tag: WS_METHODS.botsReorderSidebar,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
     updateBotMemory: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:bots:update-memory",
       tag: WS_METHODS.botsUpdateMemory,
@@ -2092,6 +2059,10 @@ export function createServerEnvironmentAtoms<R, E>(
       scheduler: configScheduler,
       concurrency: configConcurrency,
     }),
+    triggerEventSourceNow: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:events:sources:trigger-now",
+      tag: WS_METHODS.eventsSourcesTriggerNow,
+    }),
     upsertEventListener: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:events:listeners:upsert",
       tag: WS_METHODS.eventsListenersUpsert,
@@ -2114,6 +2085,10 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:events:emit",
       tag: WS_METHODS.eventsEmit,
     }),
+    editEvent: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:events:edit",
+      tag: WS_METHODS.eventsEdit,
+    }),
     cancelEvent: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:events:cancel",
       tag: WS_METHODS.eventsCancel,
@@ -2125,6 +2100,22 @@ export function createServerEnvironmentAtoms<R, E>(
     attachBotDreamingPreset: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:events:attach-dreaming-preset",
       tag: WS_METHODS.eventsAttachDreamingPreset,
+    }),
+    createBotSchedule: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:events:create-bot-schedule",
+      tag: WS_METHODS.eventsCreateBotSchedule,
+    }),
+    readPeerThread: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:peer-threads:read-command",
+      tag: WS_METHODS.peerThreadsRead,
+    }),
+    warmPeerThread: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:peer-threads:warm",
+      tag: WS_METHODS.peerThreadsWarm,
+    }),
+    seedPeerThread: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:peer-threads:seed",
+      tag: WS_METHODS.peerThreadsSeed,
     }),
     answerWorkflowQuestion: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:workflows:answer",

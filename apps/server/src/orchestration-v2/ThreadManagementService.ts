@@ -40,7 +40,8 @@ import {
   type ProviderSessionId,
   resolveProjectProviderInstanceEnabled,
   RunId,
-  type ScheduledTaskId,
+  type StreamEventId,
+  type OrchestrationV2Notification,
   ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
@@ -162,7 +163,8 @@ export interface ThreadManagementSendInput {
   readonly commandId: CommandId;
   readonly threadId: ThreadId;
   readonly messageId: MessageId;
-  readonly scheduledTaskId?: ScheduledTaskId;
+  readonly triggerEventId?: StreamEventId;
+  readonly notification?: OrchestrationV2Notification;
   readonly senderThreadId?: ThreadId;
   readonly linkedSender?: OrchestrationV2LinkedSender;
   readonly text: string;
@@ -948,9 +950,7 @@ const make = Effect.gen(function* () {
         threads
           .filter((thread) =>
             input.includeSubagents
-              ? thread.lineage.sideChat !== true &&
-                thread.lineage.workflowStep !== true &&
-                thread.lineage.botSession !== true
+              ? thread.lineage.sideChat !== true && thread.lineage.botSession !== true
               : isListedThreadLineage(thread.lineage) && !isDelegatedAppThread(thread),
           )
           .toSorted(
@@ -1035,7 +1035,8 @@ const make = Effect.gen(function* () {
       commandId: input.commandId,
       threadId: input.threadId,
       messageId: input.messageId,
-      ...(input.scheduledTaskId === undefined ? {} : { scheduledTaskId: input.scheduledTaskId }),
+      ...(input.notification === undefined ? {} : { notification: input.notification }),
+      ...(input.triggerEventId === undefined ? {} : { triggerEventId: input.triggerEventId }),
       ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
       ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
       text: input.text,

@@ -7,6 +7,10 @@
       "types": "./src/pullRequestDiffFold.ts",
       "default": "./src/pullRequestDiffFold.ts"
     },
+    "./event-listener-controls": {
+      "types": "./src/eventListenerControls.ts",
+      "default": "./src/eventListenerControls.ts"
+    },
     "./assembly-highlighting": {
       "types": "./src/assemblyHighlighting.ts",
       "default": "./src/assemblyHighlighting.ts"
@@ -127,18 +131,6 @@
       "types": "./src/sideThread.ts",
       "default": "./src/sideThread.ts"
     },
-    "./scheduled-task-webhook": {
-      "types": "./src/scheduledTaskWebhook.ts",
-      "default": "./src/scheduledTaskWebhook.ts"
-    },
-    "./scheduled-task-time-zone": {
-      "types": "./src/scheduledTaskTimeZone.ts",
-      "default": "./src/scheduledTaskTimeZone.ts"
-    },
-    "./scheduled-task-worktree": {
-      "types": "./src/scheduledTaskWorktree.ts",
-      "default": "./src/scheduledTaskWorktree.ts"
-    },
     "./connection": {
       "types": "./src/connection/index.ts",
       "default": "./src/connection/index.ts"
@@ -230,10 +222,6 @@
     "./text-paste": {
       "types": "./src/textPaste.ts",
       "default": "./src/textPaste.ts"
-    },
-    "./webhook-address": {
-      "types": "./src/webhookAddress.ts",
-      "default": "./src/webhookAddress.ts"
     },
     "./queued-run-edit": {
       "types": "./src/queuedRunEdit.ts",
@@ -738,6 +726,10 @@
     "./state/scratch-key": {
       "types": "./src/state/scratchKey.ts",
       "default": "./src/state/scratchKey.ts"
+    },
+    "./event-bus": {
+      "types": "./src/eventBus.ts",
+      "default": "./src/eventBus.ts"
     }
   },
   "scripts": {

@@ -17,9 +17,11 @@ import {
   type BotThreadLifetime,
   type EventListenerAction,
   type EventSource,
+  type EventUrgency,
   type ModelSelection,
   type OrchestrationV2TurnItem,
   type StreamEvent,
+  resolveBotWakeBehavior,
 } from "@t3tools/contracts";
 import { botSentMessageFromToolItem } from "@t3tools/shared/toolOutput";
 import { msg } from "gt-react";
@@ -90,14 +92,42 @@ function hexToRgbTuple(hex: string): readonly [number, number, number] {
   return [(numeric >> 16) & 255, (numeric >> 8) & 255, numeric & 255];
 }
 
+const TEXT_HEX_BY_COLOR_NAME: Record<
+  BotAccentColorName,
+  { readonly light: string; readonly dark: string }
+> = {
+  gray: { light: "#3f3f46", dark: "#a1a1aa" },
+  red: { light: "#b91c1c", dark: "#f87171" },
+  orange: { light: "#c2410c", dark: "#fb923c" },
+  amber: { light: "#a16207", dark: "#fbbf24" },
+  yellow: { light: "#854d0e", dark: "#facc15" },
+  lime: { light: "#4d7c0f", dark: "#a3e635" },
+  green: { light: "#15803d", dark: "#4ade80" },
+  emerald: { light: "#047857", dark: "#34d399" },
+  teal: { light: "#0f766e", dark: "#2dd4bf" },
+  cyan: { light: "#0e7490", dark: "#22d3ee" },
+  sky: { light: "#0369a1", dark: "#38bdf8" },
+  blue: { light: "#1d4ed8", dark: "#60a5fa" },
+  indigo: { light: "#4338ca", dark: "#818cf8" },
+  violet: { light: "#6d28d9", dark: "#a78bfa" },
+  purple: { light: "#7e22ce", dark: "#c084fc" },
+  fuchsia: { light: "#a21caf", dark: "#e879f9" },
+  pink: { light: "#be185d", dark: "#f472b6" },
+  rose: { light: "#be123c", dark: "#fb7185" },
+};
+
 export function botAccentInlineStyles(color: BotAccentColor) {
   const hex = resolveBotAccentHex(color);
   const [r, g, b] = hexToRgbTuple(hex);
   const rgba = (alpha: number) => `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  const textHex = TEXT_HEX_BY_COLOR_NAME[color as BotAccentColorName];
   return {
     hex,
     dotStyle: { backgroundColor: hex },
-    textStyle: { color: hex },
+    // Named accents darken in light mode so names stay legible; custom hexes keep their own color.
+    textStyle: {
+      color: textHex ? `light-dark(${textHex.light}, ${textHex.dark})` : hex,
+    },
     bannerSolidStyle: {
       backgroundImage: `linear-gradient(135deg, ${rgba(0.62)} 0%, ${rgba(0.36)} 55%, ${rgba(0.18)} 100%)`,
     },
@@ -106,7 +136,7 @@ export function botAccentInlineStyles(color: BotAccentColor) {
     },
     mentionPillStyle: {
       backgroundColor: rgba(0.18),
-      color: hex,
+      color: textHex ? `light-dark(${textHex.light}, ${textHex.dark})` : hex,
     },
   };
 }
@@ -240,17 +270,25 @@ export function selectNextMissingTraceMessageIds(
   knownIds: ReadonlySet<string>,
   attemptedIds: ReadonlySet<string>,
   batchSize = 200,
+  maxWindowIds = 400,
 ): ReadonlyArray<BotMessageId> {
-  if (!turnItems || turnItems.length === 0 || batchSize <= 0) return [];
-  const missing = new Set<string>();
-  for (const item of turnItems) {
+  if (!turnItems || turnItems.length === 0 || batchSize <= 0 || maxWindowIds <= 0) return [];
+  // Bound hydration to the most recent unique message refs (newest first) so the eligible
+  // set never exceeds the per-bot cache/attempted capacity and cannot rotate indefinitely.
+  const seenWindow = new Set<string>();
+  const missing: Array<string> = [];
+  for (let index = turnItems.length - 1; index >= 0; index -= 1) {
+    const item = turnItems[index]!;
     if (item.type !== "dynamic_tool" || item.status !== "completed") continue;
     const ref = botSentMessageFromToolItem(item);
-    if (ref && !knownIds.has(ref.messageId) && !attemptedIds.has(ref.messageId)) {
-      missing.add(ref.messageId);
+    if (!ref || seenWindow.has(ref.messageId)) continue;
+    seenWindow.add(ref.messageId);
+    if (!knownIds.has(ref.messageId) && !attemptedIds.has(ref.messageId)) {
+      missing.push(ref.messageId);
     }
+    if (seenWindow.size >= maxWindowIds) break;
   }
-  return [...missing]
+  return missing
     .sort()
     .slice(0, batchSize)
     .map((id) => BotMessageId.make(id));
@@ -259,7 +297,6 @@ export function selectNextMissingTraceMessageIds(
 /** Default listener event-type pattern matching what an event source actually emits. */
 export function defaultEventPatternForSource(source: EventSource | null): string {
   if (source === null) return "*";
-  if (source.config.kind === "thread") return "thread.*";
   const custom = source.config.eventType?.trim();
   if (custom) return custom;
   switch (source.config.kind) {
@@ -271,6 +308,14 @@ export function defaultEventPatternForSource(source: EventSource | null): string
       return "timer.fixed_time";
     case "mcp_push":
       return "mcp.push.*";
+    case "quota_refill":
+      return "quota.refilled";
+    case "peer_link":
+      return "peer.*";
+    case "pull_request":
+      return "pr.*";
+    case "thread_watch":
+      return "thread.*";
   }
 }
 
@@ -300,20 +345,58 @@ function formatListenerUrgencyLabel(
   }
 }
 
+/**
+ * Renders the bot inbox cutoffs as the tier bands they produce, e.g.
+ * "1–2 silent · 3–4 when idle · 5 interrupt". Null cutoffs leave their band closed.
+ */
+export function formatBotInboxThresholds(
+  action: {
+    readonly whenIdleMinUrgency?: EventUrgency | null | undefined;
+    readonly interruptMinUrgency?: EventUrgency | null | undefined;
+    readonly urgency?: BotNotificationUrgency | undefined;
+  },
+  resolve: MessageResolver = m,
+): string {
+  const bands: Array<{
+    readonly from: EventUrgency;
+    readonly to: EventUrgency;
+    readonly behavior: BotNotificationUrgency;
+  }> = [];
+  for (const tier of [1, 2, 3, 4, 5] as const) {
+    const behavior = resolveBotWakeBehavior(tier, action);
+    const last = bands.at(-1);
+    if (last !== undefined && last.behavior === behavior && last.to === tier - 1) {
+      bands[bands.length - 1] = { ...last, to: tier };
+    } else {
+      bands.push({ from: tier, to: tier, behavior });
+    }
+  }
+  return bands
+    .map(
+      (band) =>
+        `${band.from === band.to ? band.from : `${band.from}–${band.to}`} ${formatListenerUrgencyLabel(band.behavior, resolve)}`,
+    )
+    .join(" · ");
+}
+
 export function formatListenerActionLabel(
   action: EventListenerAction,
   resolve: MessageResolver = m,
 ): string {
   switch (action.kind) {
     case "bot_inbox":
-      return `${resolve(msg("Wake bot"))} · ${formatListenerUrgencyLabel(action.urgency, resolve)}`;
+      return `${resolve(msg("Wake bot"))} · ${formatBotInboxThresholds(action, resolve)}`;
     case "bot_dream":
       return resolve(msg("Dream memory"));
     case "bot_spawn_thread":
       return resolve(msg("Spawn worker thread"));
+    case "spawn_thread":
+      return resolve(msg("Spawn thread"));
     case "room_message":
       return resolve(msg("Posts to channel"));
     case "thread_wake":
+      return resolve(msg("Wake thread"));
+    case "thread_unsnooze":
       return resolve(msg("Wake thread"));
     case "thread_interrupt":
       return resolve(msg("Interrupt thread"));
@@ -412,10 +495,7 @@ export function deriveBotInlineStatus(
   }
   if (bot.pendingSilentCount > 0) {
     return {
-      label:
-        bot.pendingSilentCount === 1
-          ? resolve(msg("{count} queued update", { count: bot.pendingSilentCount }))
-          : resolve(msg("{count} queued updates", { count: bot.pendingSilentCount })),
+      label: formatQueuedUpdateCount(bot.pendingSilentCount, resolve),
       tone: "active",
     };
   }
@@ -429,6 +509,102 @@ export function deriveBotInlineStatus(
     };
   }
   return { label: resolve(msg("Idle")), tone: "idle" };
+}
+
+export function formatQueuedUpdateCount(count: number, resolve: MessageResolver = m): string {
+  return count === 1
+    ? resolve(msg("{count} queued update"), { count })
+    : resolve(msg("{count} queued updates"), { count });
+}
+
+export function sanitizeChannelSlugInput(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/\s+/g, "-")
+    .replace(/[^a-z0-9-_]/g, "")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[-_]+/, "")
+    .slice(0, 48);
+}
+
+export interface GroupedBotMessage<
+  T extends Pick<BotChatMessage, "id" | "role" | "botId" | "kind" | "createdAt">,
+> {
+  readonly message: T;
+  readonly isGroupStart: boolean;
+  readonly isGroupEnd: boolean;
+}
+
+const MESSAGE_GROUP_WINDOW_MS = 5 * 60_000;
+
+function isGroupableMessageKind(kind: BotChatMessage["kind"]): boolean {
+  return kind === "user_message" || kind === "bot_message";
+}
+
+export function groupBotMessages<
+  T extends Pick<BotChatMessage, "id" | "role" | "botId" | "kind" | "createdAt">,
+>(
+  messages: ReadonlyArray<T>,
+  windowMs = MESSAGE_GROUP_WINDOW_MS,
+): ReadonlyArray<GroupedBotMessage<T>> {
+  return messages.map((message, index) => {
+    const prev = index > 0 ? messages[index - 1]! : null;
+    const next = index < messages.length - 1 ? messages[index + 1]! : null;
+    const canJoin = (a: T, b: T): boolean => {
+      if (!isGroupableMessageKind(a.kind) || !isGroupableMessageKind(b.kind)) return false;
+      if (a.role !== b.role) return false;
+      if (a.role === "bot" && a.botId !== b.botId) return false;
+      const aMs = Date.parse(a.createdAt);
+      const bMs = Date.parse(b.createdAt);
+      if (!Number.isFinite(aMs) || !Number.isFinite(bMs)) return false;
+      return Math.abs(bMs - aMs) <= windowMs;
+    };
+    const continuesPrev = prev !== null && canJoin(prev, message);
+    const continuedByNext = next !== null && canJoin(message, next);
+    return {
+      message,
+      isGroupStart: !continuesPrev,
+      isGroupEnd: !continuedByNext,
+    };
+  });
+}
+
+export function formatBotModelDisplayName(
+  modelSelection: { readonly instanceId?: string | null; readonly model: string },
+  providers?: ReadonlyArray<{
+    readonly instanceId?: string;
+    readonly provider?: string;
+    readonly models?: ReadonlyArray<{ readonly slug: string; readonly name: string }>;
+  }>,
+): string {
+  const slug = modelSelection.model.trim();
+  if (providers && providers.length > 0) {
+    const byInstance = modelSelection.instanceId
+      ? providers.find((p) => p.instanceId === modelSelection.instanceId)
+      : undefined;
+    const matchedInInstance = byInstance?.models?.find((entry) => entry.slug === slug);
+    if (matchedInInstance?.name) return matchedInInstance.name;
+    for (const provider of providers) {
+      const matched = provider.models?.find((entry) => entry.slug === slug);
+      if (matched?.name) return matched.name;
+    }
+  }
+  const bare = slug.includes("/") ? (slug.split("/").pop() ?? slug) : slug;
+  const cleaned = bare
+    .replace(/^(claude|anthropic|openai|google)-/i, "")
+    .replace(/-(\d+)-(\d+)(?=-|$)/g, " $1.$2")
+    .replace(/[-_]+/g, " ")
+    .trim();
+  if (!cleaned) return slug;
+  return cleaned
+    .split(/\s+/)
+    .map((word) => {
+      if (/^gpt$/i.test(word)) return "GPT";
+      if (/^o\d/i.test(word)) return word.toLowerCase();
+      if (/^\d/.test(word)) return word;
+      return `${word.slice(0, 1).toUpperCase()}${word.slice(1)}`;
+    })
+    .join(" ");
 }
 
 export interface BotLifetimeDisplay {
@@ -518,6 +694,26 @@ export function detectActiveMentionQuery(
   };
 }
 
+/**
+ * Detects an active `%title` thread mention being typed immediately before the caret. Thread
+ * queries may contain spaces so titles stay typeable.
+ */
+export function detectActiveThreadMentionQuery(
+  text: string,
+  caretIndex: number,
+): ActiveMentionQuery | null {
+  const safeCaret = Math.max(0, Math.min(caretIndex, text.length));
+  const before = text.slice(0, safeCaret);
+  const match = /(^|[\s([{-])%([\p{L}\p{N}_ :.-]{0,48})$/u.exec(before);
+  if (!match) return null;
+  const query = match[2] ?? "";
+  return {
+    query: query.toLowerCase(),
+    startIndex: safeCaret - query.length - 1,
+    endIndex: safeCaret,
+  };
+}
+
 export function insertMentionHandle(
   text: string,
   active: ActiveMentionQuery,
@@ -562,44 +758,9 @@ export function groupBotsAndRoomsByCategory(input: {
   const visibleRooms = input.rooms.filter((room) => !room.archived && matchesRoom(room));
 
   const sortedCategories = [...input.categories].toSorted((a, b) => a.position - b.position);
-  if (sortedCategories.length === 0) {
-    const fallbackGroups: Array<SidebarCategoryGroup> = [];
-    if (visibleBots.length > 0) {
-      fallbackGroups.push({
-        category: {
-          id: "cat:dms" as BotCategory["id"],
-          name: "DMs",
-          position: 0,
-          collapsed: false,
-          createdAt: "",
-          updatedAt: "",
-        },
-        bots: visibleBots,
-        rooms: [],
-      });
-    }
-    if (visibleRooms.length > 0) {
-      fallbackGroups.push({
-        category: {
-          id: "cat:channels" as BotCategory["id"],
-          name: "Channels",
-          position: 1,
-          collapsed: false,
-          createdAt: "",
-          updatedAt: "",
-        },
-        bots: [],
-        rooms: visibleRooms,
-      });
-    }
-    return fallbackGroups;
-  }
-  const defaultDmCategoryId =
-    sortedCategories.find((c) => c.id === "cat:dms")?.id ?? sortedCategories[0]?.id ?? null;
-  const defaultChannelsCategoryId =
-    sortedCategories.find((c) => c.id === "cat:channels")?.id ??
-    sortedCategories[1]?.id ??
-    defaultDmCategoryId;
+  if (sortedCategories.length === 0) return [];
+  const defaultDmCategoryId = sortedCategories[0]?.id ?? null;
+  const defaultChannelsCategoryId = sortedCategories[1]?.id ?? defaultDmCategoryId;
 
   const botsByCategory = new Map<string, Array<Bot>>();
   const roomsByCategory = new Map<string, Array<BotRoom>>();
@@ -655,6 +816,76 @@ export function reorderFallbackModels(
   return next;
 }
 
+export interface SidebarReorderRow {
+  readonly key: string;
+  readonly categoryId: string | null;
+}
+
+/** Map key for rows with no category; mirrors the sidebar's uncategorized section key. */
+export const UNCATEGORIZED_SIDEBAR_KEY = "none";
+
+/**
+ * Computes the new per-category row order for a sidebar drag. Same-category moves use
+ * remove-then-insert semantics so dragging down lands where the user aimed instead of a
+ * spliced-index no-op, while cross-category moves insert at the hovered row (or append to
+ * an empty section).
+ */
+export function reorderSidebarRows<Row extends SidebarReorderRow>(input: {
+  readonly rows: ReadonlyArray<Row>;
+  readonly activeKey: string;
+  readonly overKey: string | null;
+  readonly targetCategoryId: string | null | undefined;
+  readonly compare?: ((a: Row, b: Row) => number) | undefined;
+}): ReadonlyMap<string, ReadonlyArray<Row>> | null {
+  const { rows, activeKey, overKey, targetCategoryId, compare } = input;
+  if (targetCategoryId === undefined) return null;
+  const activeRow = rows.find((row) => row.key === activeKey);
+  if (activeRow === undefined) return null;
+
+  const lists = new Map<string, Array<Row>>();
+  for (const row of rows) {
+    const key = row.categoryId ?? UNCATEGORIZED_SIDEBAR_KEY;
+    const list = lists.get(key) ?? [];
+    list.push(row);
+    lists.set(key, list);
+  }
+  if (compare !== undefined) {
+    for (const list of lists.values()) list.sort(compare);
+  }
+
+  const sourceKey = activeRow.categoryId ?? UNCATEGORIZED_SIDEBAR_KEY;
+  const targetKey = targetCategoryId ?? UNCATEGORIZED_SIDEBAR_KEY;
+  const sourceList = lists.get(sourceKey);
+  if (sourceList === undefined) return null;
+  let targetList = lists.get(targetKey);
+  if (targetList === undefined) {
+    // An empty category still needs a drop slot, so it appears only when rows land in it.
+    targetList = [];
+    lists.set(targetKey, targetList);
+  }
+  const sourceIndex = sourceList.findIndex((row) => row.key === activeKey);
+  if (sourceIndex === -1) return null;
+  const overIndex = overKey === null ? -1 : targetList.findIndex((row) => row.key === overKey);
+  if (sourceKey === targetKey && (overIndex === -1 || overIndex === sourceIndex)) return lists;
+
+  const [moved] = sourceList.splice(sourceIndex, 1);
+  if (moved !== undefined) {
+    targetList.splice(overIndex === -1 ? targetList.length : overIndex, 0, moved);
+  }
+  return lists;
+}
+
+/**
+ * Assignments arrive as a list so equal thread IDs on different machines stay distinct; the
+ * per-thread map is only a fallback for older snapshots.
+ */
+export function resolveThreadAssignments(
+  threadAssignments: ReadonlyArray<BotThreadLifetime> | undefined,
+  threadLifetimes: Readonly<Record<string, BotThreadLifetime>>,
+): ReadonlyArray<BotThreadLifetime> {
+  return threadAssignments ?? Object.values(threadLifetimes);
+}
+
 export interface BotProfileAnchor {
   readonly rect: {
     readonly top: number;
@@ -665,42 +896,6 @@ export interface BotProfileAnchor {
     readonly height: number;
   };
   readonly preferredSide?: "left" | "right";
-}
-
-export function computePopoverPosition(
-  anchor: BotProfileAnchor,
-  cardWidth: number,
-  cardHeight: number,
-  viewportWidth: number,
-  viewportHeight: number,
-  gap = 10,
-  margin = 12,
-): { readonly left: number; readonly top: number } {
-  const preferred = anchor.preferredSide ?? "right";
-  const rightX = anchor.rect.right + gap;
-  const leftX = anchor.rect.left - cardWidth - gap;
-  const fitsRight = rightX + cardWidth <= viewportWidth - margin;
-  const fitsLeft = leftX >= margin;
-
-  let left: number;
-  if (preferred === "left") {
-    left = fitsLeft
-      ? leftX
-      : fitsRight
-        ? rightX
-        : Math.max(margin, viewportWidth - cardWidth - margin);
-  } else {
-    left = fitsRight
-      ? rightX
-      : fitsLeft
-        ? leftX
-        : Math.max(margin, viewportWidth - cardWidth - margin);
-  }
-  left = Math.min(Math.max(margin, left), Math.max(margin, viewportWidth - cardWidth - margin));
-
-  const maxTop = Math.max(margin, viewportHeight - cardHeight - margin);
-  const top = Math.min(Math.max(margin, anchor.rect.top - 12), maxTop);
-  return { left, top };
 }
 
 export function formatThinkingIndicatorLabel(
@@ -800,7 +995,7 @@ export function formatBotThoughtBubble(
     return resolve(msg("{count} worker threads"), { count: bot.activeThreadCount });
   }
   if (bot.pendingSilentCount > 0) {
-    return resolve(msg("{count} queued updates"), { count: bot.pendingSilentCount });
+    return formatQueuedUpdateCount(bot.pendingSilentCount, resolve);
   }
   if (activeListenerCount > 0) {
     return activeListenerCount === 1
@@ -817,7 +1012,7 @@ export type EventQueueScopeFilter =
   | { readonly kind: "channel"; readonly roomId?: string | undefined }
   | { readonly kind: "thread" };
 
-export type EventQueueItemKind = "queued_event" | "timer_source" | "scheduled_task";
+export type EventQueueItemKind = "queued_event" | "timer_source";
 
 export const EVENT_SOURCE_ICON_PRESETS = [
   "heart-pulse",
@@ -853,14 +1048,30 @@ export function formatEventSourceDisplayName(
   if (source.config.kind === "webhook") {
     return source.config.eventType?.trim() || resolve(msg("Webhook"));
   }
-  if (source.config.kind === "mcp_push") {
-    return source.config.eventType?.trim() || source.config.methodPattern;
+  if (source.config.kind === "quota_refill") {
+    return source.config.eventType?.trim() || resolve(msg("Quota refill"));
   }
-  return source.config.eventType?.trim() || resolve(msg("Worker thread"));
+  if (source.config.kind === "peer_link") {
+    return source.config.eventType?.trim() || resolve(msg("Peer link"));
+  }
+  if (source.config.kind === "pull_request") {
+    return (
+      source.config.eventType?.trim() ||
+      resolve(msg("PR #{number}"), { number: source.config.number })
+    );
+  }
+  if (source.config.kind === "thread_watch") {
+    return (
+      source.config.eventType?.trim() ||
+      source.config.targetTitle?.trim() ||
+      resolve(msg("Thread watch"))
+    );
+  }
+  return source.config.eventType?.trim() || source.config.methodPattern;
 }
 
 function buildBaseEventSourceOptionLabel(
-  source: Pick<EventSource, "name" | "config" | "scope" | "targetBotIds">,
+  source: Pick<EventSource, "name" | "config" | "scope">,
   bots: ReadonlyArray<Pick<Bot, "id" | "handle">>,
   rooms: ReadonlyArray<Pick<BotRoom, "id" | "slug">>,
   resolve: MessageResolver = m,
@@ -890,32 +1101,19 @@ function buildBaseEventSourceOptionLabel(
   } else {
     details.push(resolve(msg("Global")));
   }
-  if (source.targetBotIds && source.targetBotIds.length > 0) {
-    const handles = source.targetBotIds
-      .map((id) => bots.find((candidate) => candidate.id === id)?.handle)
-      .filter((handle): handle is string => Boolean(handle))
-      .map((handle) => `@${handle}`);
-    if (handles.length > 0) {
-      details.push(handles.join(", "));
-    } else {
-      details.push(resolve(msg("{count} bots"), { count: source.targetBotIds.length }));
-    }
-  }
   return details.length > 0 ? `${base} (${details.join(" · ")})` : base;
 }
 
 /**
  * Formats an unambiguous label for source dropdowns so multiple unnamed sources
- * (including same-scope webhooks targeting different bots or identical configs) stay distinguishable.
+ * stay distinguishable.
  */
 export function formatEventSourceOptionLabel(
-  source: Pick<EventSource, "id" | "name" | "config" | "scope" | "targetBotIds">,
+  source: Pick<EventSource, "id" | "name" | "config" | "scope">,
   bots: ReadonlyArray<Pick<Bot, "id" | "handle">>,
   rooms: ReadonlyArray<Pick<BotRoom, "id" | "slug">>,
   resolve: MessageResolver = m,
-  allSources?: ReadonlyArray<
-    Pick<EventSource, "id" | "name" | "config" | "scope" | "targetBotIds">
-  >,
+  allSources?: ReadonlyArray<Pick<EventSource, "id" | "name" | "config" | "scope">>,
 ): string {
   const label = buildBaseEventSourceOptionLabel(source, bots, rooms, resolve);
   if (!allSources || allSources.length <= 1) return label;
@@ -942,7 +1140,10 @@ export function defaultEventSourceIconName(source: Pick<EventSource, "icon" | "c
     return "calendar-clock";
   }
   if (source.config.kind === "webhook") return "webhook";
-  if (source.config.kind === "thread") return "git-branch";
+  if (source.config.kind === "quota_refill") return "gauge";
+  if (source.config.kind === "peer_link") return "link-2";
+  if (source.config.kind === "pull_request") return "git-pull-request";
+  if (source.config.kind === "thread_watch") return "eye";
   return "radio";
 }
 
@@ -1011,7 +1212,7 @@ export function summarizeEventContent(
 export interface EventQueueTimelineItem {
   readonly id: string;
   readonly kind: EventQueueItemKind;
-  readonly eventCategory: "heartbeat" | "timer" | "queued" | "scheduled" | "webhook";
+  readonly eventCategory: "heartbeat" | "timer" | "queued" | "webhook";
   readonly fireAtIso: string;
   readonly fireAtMs: number;
   readonly title: string;
@@ -1025,12 +1226,13 @@ export interface EventQueueTimelineItem {
   readonly scopeLabel: string;
   readonly sourceName: string | null;
   readonly sourceDisplayName?: string | null | undefined;
-  readonly urgency: BotNotificationUrgency;
+  readonly urgency: EventUrgency;
   readonly eventId?: import("@t3tools/contracts").StreamEventId | undefined;
   readonly sourceId?: import("@t3tools/contracts").EventSourceId | undefined;
-  readonly taskId?: import("@t3tools/contracts").ScheduledTaskId | undefined;
-  readonly targetBotIds?: ReadonlyArray<string> | null | undefined;
-  readonly targetBotHandles?: ReadonlyArray<string> | undefined;
+  readonly environmentId?: import("@t3tools/contracts").EnvironmentId | undefined;
+  readonly createdByThreadId?: import("@t3tools/contracts").ThreadId | null | undefined;
+  readonly createdByBotId?: import("@t3tools/contracts").BotId | null | undefined;
+  readonly createdByEnvironmentId?: import("@t3tools/contracts").EnvironmentId | null | undefined;
   readonly payload?: Readonly<Record<string, unknown>> | undefined;
   readonly occurrenceCount?: number | undefined;
   readonly occurrenceStepMs?: number | undefined;
@@ -1044,7 +1246,7 @@ export interface EventQueueFilterToken {
 
 /**
  * Parses a GitHub/Linear-style search filter query such as
- * `scope:ops type:heartbeat urgency:interrupt source:"GitHub Deploy" staging`.
+ * `scope:ops type:heartbeat urgency:4 source:"GitHub Deploy" staging`.
  */
 export function parseEventQueueFilterDsl(query: string): ReadonlyArray<EventQueueFilterToken> {
   const tokens: Array<EventQueueFilterToken> = [];
@@ -1076,7 +1278,6 @@ export function matchesEventQueueFilterDsl(
     | "sourceDisplayName"
     | "title"
     | "contentSummary"
-    | "targetBotHandles"
   >,
   tokens: ReadonlyArray<EventQueueFilterToken>,
 ): boolean {
@@ -1085,15 +1286,12 @@ export function matchesEventQueueFilterDsl(
       const want = token.value.replace(/^@/, "");
       const itemScopeToken = item.scopeToken.toLowerCase().replace(/^@/, "");
       const itemScopeLabel = item.scopeLabel.toLowerCase().replace(/^@/, "");
-      const matchesTargetBot =
-        item.targetBotHandles?.some((h) => h.toLowerCase() === want) ?? false;
       const matchesKind =
         (want === "global" && item.scopeKind === "global") ||
-        (want === "bot" &&
-          (item.scopeKind === "bot" || (item.targetBotHandles?.length ?? 0) > 0)) ||
+        (want === "bot" && item.scopeKind === "bot") ||
         (want === "channel" && item.scopeKind === "channel") ||
         (want === "thread" && item.scopeKind === "thread");
-      if (!matchesKind && itemScopeToken !== want && itemScopeLabel !== want && !matchesTargetBot) {
+      if (!matchesKind && itemScopeToken !== want && itemScopeLabel !== want) {
         return false;
       }
       continue;
@@ -1103,13 +1301,13 @@ export function matchesEventQueueFilterDsl(
       const matches =
         want === item.eventCategory ||
         (want === "queued" && item.kind === "queued_event") ||
-        (want === "timer" && item.kind === "timer_source") ||
-        (want === "scheduled" && item.kind === "scheduled_task");
+        (want === "timer" && item.kind === "timer_source");
       if (!matches) return false;
       continue;
     }
     if (token.key === "urgency") {
-      if (item.urgency !== token.value) return false;
+      const tier = Number(token.value);
+      if (!Number.isInteger(tier) || tier < 1 || tier > 5 || item.urgency !== tier) return false;
       continue;
     }
     if (token.key === "source") {
@@ -1797,22 +1995,15 @@ export function formatRelativeFutureTime(
 }
 
 export function matchesEventQueueScope(
-  item: Pick<EventQueueTimelineItem, "scopeKind" | "scopeId" | "targetBotIds">,
+  item: Pick<EventQueueTimelineItem, "scopeKind" | "scopeId">,
   filter: EventQueueScopeFilter,
 ): boolean {
   if (filter.kind === "all") return true;
   if (filter.kind === "global") return item.scopeKind === "global";
   if (filter.kind === "thread") return item.scopeKind === "thread";
   if (filter.kind === "bot") {
-    if (!filter.botId) {
-      return (
-        item.scopeKind === "bot" ||
-        (Array.isArray(item.targetBotIds) && item.targetBotIds.length > 0)
-      );
-    }
-    if (item.scopeKind === "bot" && item.scopeId === filter.botId) return true;
-    if (Array.isArray(item.targetBotIds) && item.targetBotIds.includes(filter.botId)) return true;
-    return false;
+    if (!filter.botId) return item.scopeKind === "bot";
+    return item.scopeKind === "bot" && item.scopeId === filter.botId;
   }
   if (!filter.roomId) return item.scopeKind === "channel";
   return item.scopeKind === "channel" && item.scopeId === filter.roomId;

@@ -17,7 +17,7 @@ import {
   GitBranchIcon,
   SendHorizontalIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { cn } from "../../lib/utils";
 import { useHydratedBotMessages } from "../../state/bots";
@@ -34,6 +34,7 @@ import { BotBubbledActionCard } from "./BotBubbledActionCard";
 import { renderBotMentionReference } from "./BotMentionPill";
 import {
   botAccentClasses,
+  botAccentInlineStyles,
   botMentionMarkdownExtensions,
   type BotProfileAnchor,
   selectNextMissingTraceMessageIds,
@@ -81,6 +82,71 @@ function resolveTraceBot(
     members[0] ??
     null
   );
+}
+
+interface TraceHydrationCache {
+  readonly loaded: ReadonlyMap<string, BotChatMessage>;
+  readonly attempted: ReadonlySet<string>;
+}
+
+/** Switching back to a bot keeps what was already hydrated, for this many bots. */
+const TRACE_HYDRATION_CACHE_LIMIT = 12;
+/** One bot's trace keeps at most this many hydrated messages, oldest evicted first. */
+const TRACE_HYDRATION_MESSAGES_PER_BOT_LIMIT = 400;
+const TRACE_HYDRATION_ATTEMPTED_PER_BOT_LIMIT = 800;
+const EMPTY_TRACE_LOADED: ReadonlyMap<string, BotChatMessage> = new Map();
+const EMPTY_TRACE_ATTEMPTED: ReadonlySet<string> = new Set();
+
+// Outside React so the hydration fetch can fold its batch in without a render-phase setState.
+// Keyed by `${environmentId}\0${botId}`: equal bot ids on different machines must not share a cache.
+let traceHydrationCaches: ReadonlyMap<string, TraceHydrationCache> = new Map();
+const traceHydrationListeners = new Set<() => void>();
+
+function subscribeTraceHydration(listener: () => void): () => void {
+  traceHydrationListeners.add(listener);
+  return () => {
+    traceHydrationListeners.delete(listener);
+  };
+}
+
+function getTraceHydrationCache(): ReadonlyMap<string, TraceHydrationCache> {
+  return traceHydrationCaches;
+}
+
+function mergeTraceHydrationBatch(
+  cacheKey: string,
+  requestedIds: ReadonlyArray<string>,
+  batch: ReadonlyArray<BotChatMessage>,
+): void {
+  const cached = traceHydrationCaches.get(cacheKey);
+  const freshMessages = batch.filter((msg) => cached?.loaded.get(msg.id) !== msg);
+  const freshIds = requestedIds.filter((id) => !cached?.attempted.has(id));
+  // Nothing new means nothing to announce: skip the copies so an idle trace stays cheap.
+  if (freshMessages.length === 0 && freshIds.length === 0) return;
+  const loaded = new Map(cached?.loaded);
+  for (const msg of freshMessages) loaded.set(msg.id, msg);
+  while (loaded.size > TRACE_HYDRATION_MESSAGES_PER_BOT_LIMIT) {
+    const oldestId = loaded.keys().next().value;
+    if (oldestId === undefined) break;
+    loaded.delete(oldestId);
+  }
+  const attempted = new Set(cached?.attempted);
+  for (const id of freshIds) attempted.add(id);
+  while (attempted.size > TRACE_HYDRATION_ATTEMPTED_PER_BOT_LIMIT) {
+    const oldestId = attempted.values().next().value;
+    if (oldestId === undefined) break;
+    attempted.delete(oldestId);
+  }
+  // Replacing the map keeps the snapshot reference stable-by-change and insertion order oldest first.
+  const next = new Map(traceHydrationCaches);
+  next.set(cacheKey, { loaded, attempted });
+  while (next.size > TRACE_HYDRATION_CACHE_LIMIT) {
+    const oldestKey = next.keys().next().value;
+    if (oldestKey === undefined) break;
+    next.delete(oldestKey);
+  }
+  traceHydrationCaches = next;
+  for (const listener of traceHydrationListeners) listener();
 }
 
 export function BotThreadTraceView(props: BotThreadTraceViewProps) {
@@ -136,24 +202,16 @@ export function BotThreadTraceView(props: BotThreadTraceViewProps) {
   const mentionExtensions = botMentionMarkdownExtensions(allBots);
 
   const traceBotId = traceBot?.id ?? null;
-  const [hydrationCache, setHydrationCache] = useState<{
-    readonly botId: BotId | null;
-    readonly loaded: ReadonlyMap<string, BotChatMessage>;
-    readonly attempted: ReadonlySet<string>;
-    readonly lastBatchKey: string;
-    readonly lastData: ReadonlyArray<BotChatMessage> | undefined;
-  }>(() => ({
-    botId: null,
-    loaded: new Map(),
-    attempted: new Set(),
-    lastBatchKey: "",
-    lastData: undefined,
-  }));
+  const traceCacheKey = traceBotId === null ? null : `${environmentId}\0${traceBotId}`;
+  const hydrationCache = useSyncExternalStore(
+    subscribeTraceHydration,
+    getTraceHydrationCache,
+    getTraceHydrationCache,
+  );
 
-  const activeLoaded =
-    hydrationCache.botId === traceBotId ? hydrationCache.loaded : new Map<string, BotChatMessage>();
-  const activeAttempted =
-    hydrationCache.botId === traceBotId ? hydrationCache.attempted : new Set<string>();
+  const activeCache = traceCacheKey === null ? undefined : hydrationCache.get(traceCacheKey);
+  const activeLoaded = activeCache?.loaded ?? EMPTY_TRACE_LOADED;
+  const activeAttempted = activeCache?.attempted ?? EMPTY_TRACE_ATTEMPTED;
 
   const knownMessageIds = new Set<string>();
   for (const msg of messages) knownMessageIds.add(msg.id);
@@ -164,37 +222,19 @@ export function BotThreadTraceView(props: BotThreadTraceViewProps) {
     knownMessageIds,
     activeAttempted,
     200,
+    TRACE_HYDRATION_MESSAGES_PER_BOT_LIMIT,
   );
   const missingBatchKey = missingBatchIds.join(",");
 
   const hydratedQuery = useHydratedBotMessages(environmentId, traceBotId, missingBatchIds);
   const hydratedBatchMessages = hydratedQuery.data?.messages;
 
-  if (
-    traceBotId !== null &&
-    missingBatchIds.length > 0 &&
-    hydratedBatchMessages !== undefined &&
-    (hydrationCache.botId !== traceBotId ||
-      hydrationCache.lastBatchKey !== missingBatchKey ||
-      hydrationCache.lastData !== hydratedBatchMessages)
-  ) {
-    const sameBot = hydrationCache.botId === traceBotId;
-    const nextLoaded = new Map(sameBot ? hydrationCache.loaded : undefined);
-    const nextAttempted = new Set(sameBot ? hydrationCache.attempted : undefined);
-    for (const msg of hydratedBatchMessages) {
-      nextLoaded.set(msg.id, msg);
-    }
-    for (const id of missingBatchIds) {
-      nextAttempted.add(id);
-    }
-    setHydrationCache({
-      botId: traceBotId,
-      loaded: nextLoaded,
-      attempted: nextAttempted,
-      lastBatchKey: missingBatchKey,
-      lastData: hydratedBatchMessages,
-    });
-  }
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the module-level trace cache (requested ids + hydrated messages) in step with a fetched hydration batch
+  useEffect(() => {
+    if (traceCacheKey === null || missingBatchKey.length === 0) return;
+    if (hydratedBatchMessages === undefined) return;
+    mergeTraceHydrationBatch(traceCacheKey, missingBatchKey.split(","), hydratedBatchMessages);
+  }, [traceCacheKey, missingBatchKey, hydratedBatchMessages]);
 
   const messagesById = new Map<string, BotChatMessage>();
   for (const [id, msg] of activeLoaded) {
@@ -222,17 +262,31 @@ export function BotThreadTraceView(props: BotThreadTraceViewProps) {
         (persisted?.botId ? botsById.get(persisted.botId) : undefined) ??
         (ref.botId ? botsById.get(ref.botId as BotId) : undefined) ??
         traceBot;
-      const accent = senderBot ? botAccentClasses(senderBot.accentColor) : null;
+      const accent = senderBot ? botAccentInlineStyles(senderBot.accentColor) : null;
       return (
         <div className="flex justify-start gap-2.5 py-0.5">
           {senderBot ? (
             <button
               type="button"
+              data-bot-profile-trigger={senderBot.id}
               aria-label={gt("Open {name}'s profile", { name: senderBot.name })}
-              onClick={() => props.onOpenBotProfile?.(senderBot.id)}
-              className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+              onClick={(event) =>
+                props.onOpenBotProfile?.(senderBot.id, {
+                  rect: event.currentTarget.getBoundingClientRect(),
+                  preferredSide: "right",
+                })
+              }
+              className="mt-0.5 flex size-7 shrink-0 items-center justify-center overflow-hidden rounded-full border border-border/60 bg-muted text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
             >
-              {senderBot.avatarEmoji ?? "🤖"}
+              {senderBot.avatarImage ? (
+                <img
+                  src={senderBot.avatarImage}
+                  alt=""
+                  className="size-full rounded-full object-cover"
+                />
+              ) : (
+                (senderBot.avatarEmoji ?? "🤖")
+              )}
             </button>
           ) : null}
           <div className="min-w-0 max-w-[85%] rounded-xl border border-border/70 bg-card px-3.5 py-2.5 text-sm text-foreground">
@@ -240,8 +294,15 @@ export function BotThreadTraceView(props: BotThreadTraceViewProps) {
               {senderBot ? (
                 <button
                   type="button"
-                  onClick={() => props.onOpenBotProfile?.(senderBot.id)}
-                  className={cn("font-semibold hover:underline", accent?.text)}
+                  data-bot-profile-trigger={senderBot.id}
+                  onClick={(event) =>
+                    props.onOpenBotProfile?.(senderBot.id, {
+                      rect: event.currentTarget.getBoundingClientRect(),
+                      preferredSide: "right",
+                    })
+                  }
+                  style={accent?.textStyle}
+                  className="font-semibold hover:underline"
                 >
                   {senderBot.name}
                 </button>
@@ -268,7 +329,10 @@ export function BotThreadTraceView(props: BotThreadTraceViewProps) {
               lineBreaks
             />
             {persisted?.actionRef ? (
-              <BotBubbledActionCard environmentId={environmentId} actionRef={persisted.actionRef} />
+              <BotBubbledActionCard
+                environmentId={persisted.environmentId ?? environmentId}
+                actionRef={persisted.actionRef}
+              />
             ) : null}
           </div>
         </div>
@@ -535,7 +599,12 @@ function RecordedTraceFallback(props: {
                 <button
                   type="button"
                   aria-label={gt("Open {name}", { name: traceBot.name })}
-                  onClick={() => props.onOpenBotProfile?.(traceBot.id)}
+                  onClick={(event) =>
+                    props.onOpenBotProfile?.(traceBot.id, {
+                      rect: event.currentTarget.getBoundingClientRect(),
+                      preferredSide: "right",
+                    })
+                  }
                   className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-border/60 bg-muted text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
                 >
                   {traceBot.avatarEmoji ?? "🤖"}

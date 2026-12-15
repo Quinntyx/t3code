@@ -49,7 +49,7 @@ vi.mock(import("../../state/environments"), async (importOriginal) => ({
 vi.mock(import("../../state/query"), async (importOriginal) => ({
   ...(await importOriginal()),
   useEnvironmentQuery: (() => ({
-    data: { tasks: [{ id: "task:webhook", title: "PR dispatcher" }] },
+    data: { upcomingEvents: [{ id: "event:webhook", title: "PR dispatcher" }] },
   })) as never,
 }));
 
@@ -240,7 +240,7 @@ it("previews assistant quotes as readable text and preserves the citation when e
   );
 });
 
-it("shows who sent a queued message and folds automation and agent prompts", async () => {
+it("shows who sent a queued message and folds event-trigger and agent prompts", async () => {
   setup();
   const message = (id: string, fields: Record<string, unknown>) => ({
     id,
@@ -253,11 +253,11 @@ it("shows who sent a queued message and folds automation and agent prompts", asy
     canPromoteToSteer: true,
     queuedRuns: [
       [
-        "run:automation",
+        "run:event-trigger",
         "GitHub labeled a pull request.\nFollow the runbook.",
         {
           createdBy: "agent",
-          scheduledTaskId: "task:webhook",
+          triggerEventId: "event:webhook",
         },
       ],
       [
@@ -302,12 +302,12 @@ it("shows who sent a queued message and folds automation and agent prompts", asy
   // Four rows collapse the queue.
   await page.getByRole("button", { name: "Show all 4 queued" }).click();
 
-  const automation = page.getByRole("button", { name: /PR dispatcher/ });
-  await expect.element(automation).toHaveAttribute("aria-expanded", "false");
+  const eventTrigger = page.getByRole("button", { name: /PR dispatcher/ });
+  await expect.element(eventTrigger).toHaveAttribute("aria-expanded", "false");
   await expect.element(page.getByText(/Follow the runbook/)).not.toBeInTheDocument();
-  await automation.click();
+  await eventTrigger.click();
   await expect.element(page.getByText(/Follow the runbook/)).toBeVisible();
-  await expect.element(page.getByRole("link", { name: "Open automation" })).toBeInTheDocument();
+  await expect.element(page.getByRole("link", { name: "Open event" })).toBeInTheDocument();
 
   await expect.element(page.getByRole("button", { name: /Release lead/ })).toBeVisible();
   await page.getByRole("button", { name: "Open thread" }).nth(0).click({ force: true });

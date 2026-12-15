@@ -26,19 +26,11 @@ import {
   type OrchestratorMcpCreatedThread,
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpDelegateTaskResult,
-  type OrchestratorMcpDeleteScheduledTaskInput,
   type OrchestratorMcpRequestSecretInput,
   type OrchestratorMcpRequestSecretResult,
-  type OrchestratorMcpDeleteScheduledTaskResult,
-  type OrchestratorMcpListScheduledTasksResult,
-  type OrchestratorMcpScheduledTask,
-  type OrchestratorMcpScheduleTaskInput,
-  type OrchestratorMcpScheduleTaskResult,
   type OrchestratorMcpTarget,
   type OrchestratorMcpTaskCancelInput,
   type OrchestratorMcpTaskCancelResult,
-  type OrchestratorMcpUpdateScheduledTaskInput,
-  type OrchestratorMcpListScheduledTasksInput,
   type ProjectId,
   type OrchestratorMcpThreadDetail,
   type OrchestratorMcpThreadInterruptInput,
@@ -55,14 +47,10 @@ import {
   type OrchestratorMcpThreadWaitInput,
   type OrchestratorMcpThreadWaitResult,
   type ProviderInstanceId,
-  type ProviderInteractionMode,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
   ProviderRequestKind,
   type RuntimeMode,
-  type ScheduledTask,
-  type ScheduledTaskUpsertInput,
-  scheduledTaskThreadMode,
   type ServerProvider,
   type UsageLimitSourceSnapshot,
   type ServerProviderModel,
@@ -78,7 +66,6 @@ import {
   withLegacyUltracodeEffort,
 } from "@t3tools/shared/model";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import {
   exhaustedUsageWindow,
@@ -129,7 +116,6 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
-import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as BotService from "../bots/BotService.ts";
 import * as EventBusService from "../bots/EventBusService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -152,18 +138,15 @@ import {
   threadStatus,
 } from "./threadListItem.ts";
 import * as Metrics from "../observability/Metrics.ts";
-import {
-  interactionModeRank,
-  resolveInteractionMode,
-  resolveRuntimeMode,
-  runtimeModeRank,
-  taskPrompt,
-} from "./delegatedTaskModes.ts";
+import { resolveInteractionMode, resolveRuntimeMode, taskPrompt } from "./delegatedTaskModes.ts";
 import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
-import { AGENT_THREAD_WAIT_MS, threadWatchStartCommand } from "../orchestration-v2/threadWatch.ts";
+import {
+  AGENT_THREAD_WAIT_MS,
+  registerThreadWatchOnEventBus,
+} from "../orchestration-v2/threadWatch.ts";
 
 // Return recoverable handles before common MCP client timeouts expire.
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
@@ -226,22 +209,6 @@ export interface OrchestratorMcpServiceShape {
     { readonly matched: ReadonlyArray<string>; readonly unmatched: ReadonlyArray<string> },
     OrchestratorMcpFailure
   >;
-  readonly scheduleTask: (
-    scope: McpInvocationScope,
-    input: OrchestratorMcpScheduleTaskInput,
-  ) => Effect.Effect<OrchestratorMcpScheduleTaskResult, OrchestratorMcpFailure>;
-  readonly listScheduledTasks: (
-    scope: McpInvocationScope,
-    input: OrchestratorMcpListScheduledTasksInput,
-  ) => Effect.Effect<OrchestratorMcpListScheduledTasksResult, OrchestratorMcpFailure>;
-  readonly updateScheduledTask: (
-    scope: McpInvocationScope,
-    input: OrchestratorMcpUpdateScheduledTaskInput,
-  ) => Effect.Effect<OrchestratorMcpScheduleTaskResult, OrchestratorMcpFailure>;
-  readonly deleteScheduledTask: (
-    scope: McpInvocationScope,
-    input: OrchestratorMcpDeleteScheduledTaskInput,
-  ) => Effect.Effect<OrchestratorMcpDeleteScheduledTaskResult, OrchestratorMcpFailure>;
   /** Only status reaches the agent, never this value. */
   readonly requestSecret: (
     scope: McpInvocationScope,
@@ -317,28 +284,6 @@ function agentStopReason(reason: string | undefined): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function scheduledTaskSummary(task: ScheduledTask, mayRun: boolean): OrchestratorMcpScheduledTask {
-  return {
-    scheduledTaskId: task.id,
-    title: task.title,
-    prompt: task.prompt,
-    enabled: task.enabled,
-    projectId: task.projectId,
-    boundThreadId: task.threadId,
-    freshSession: scheduledTaskThreadMode(task) === "fresh_session",
-    schedule: task.schedule,
-    nextRunAt: task.nextRunAt,
-    lastRunStatus: task.lastRunStatus,
-    ...(task.webhook?.url == null || !mayRun || task.blockedByPolicy !== undefined
-      ? {}
-      : { webhookUrl: task.webhook.url }),
-    ...(task.webhook === undefined
-      ? {}
-      : { webhookSignature: task.webhook.hasSecret ? "set" : "none" }),
-    ...(task.blockedByPolicy === undefined ? {} : { blockedByPolicy: task.blockedByPolicy }),
-  };
 }
 
 /**
@@ -1331,16 +1276,15 @@ function timelineItemsWithinBudget(
 const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+  const eventBusOption = yield* Effect.serviceOption(EventBusService.EventBusService);
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
-  const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
   const projects = yield* ProjectService.ProjectService;
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
   const botServiceOption = yield* Effect.serviceOption(BotService.BotService);
-  const eventBusOption = yield* Effect.serviceOption(EventBusService.EventBusService);
   const usageLimitSources = Option.getOrUndefined(
     yield* Effect.serviceOption(UsageLimitSources.UsageLimitSources),
   );
@@ -1359,21 +1303,6 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const projectDefaultModelSelection = Effect.fn(
-    "OrchestratorMcpService.projectDefaultModelSelection",
-  )(function* (project: Effect.Success<ReturnType<typeof requireProject>>) {
-    const settings = yield* serverSettings.getSettings.pipe(
-      Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
-    );
-    const selection = resolveProjectSettings(settings, project.id, project).settings
-      .defaultModelSelection;
-    if (selection === null)
-      return yield* failure(
-        "invalid_request",
-        `Project ${project.id} has no default model, so this caller cannot pick one for it.`,
-      );
-    return selection;
-  });
   const secretRequests = yield* SecretRequests.SecretRequests;
 
   const requireCapability = (scope: McpInvocationScope) =>
@@ -1499,15 +1428,6 @@ const make = Effect.gen(function* () {
     target: Pick<OrchestrationV2ThreadProjection, "thread">,
   ) =>
     parent === undefined || target.thread.id === parent.thread.id
-      ? Effect.void
-      : assertLiveCaller(scope, parent);
-
-  const assertLiveCallerForOtherProject = (
-    scope: McpInvocationScope,
-    parent: Pick<OrchestrationV2ThreadProjection, "thread" | "runs"> | undefined,
-    projectId: ProjectId,
-  ) =>
-    parent === undefined || projectId === parent.thread.projectId
       ? Effect.void
       : assertLiveCaller(scope, parent);
 
@@ -2303,346 +2223,24 @@ const make = Effect.gen(function* () {
       effect.pipe(Effect.timeoutOption(Duration.millis(timeoutMs)), Effect.map(Option.flatten)),
   );
 
-  const refExists = (cwd: string, revision: string) =>
-    gitDriver.resolveCommit({ cwd, revision }).pipe(
-      Effect.as(true),
-      Effect.orElseSucceed(() => false),
-    );
-
-  const resolveScheduledTaskBaseRef = Effect.fn(
-    "OrchestratorMcpService.resolveScheduledTaskBaseRef",
-  )(function* (cwd: string) {
-    const remoteName = yield* gitDriver
-      .resolvePrimaryRemoteName(cwd)
-      .pipe(Effect.orElseSucceed(() => null));
-    const conventional = ["main", "master"];
-    if (remoteName !== null) {
-      const remoteDefault = yield* gitDriver
-        .resolveDefaultBranchName(cwd, remoteName)
-        .pipe(Effect.orElseSucceed(() => null));
-      // Fetch does not update a recorded HEAD, so it can outlive the branch it names.
-      for (const branch of remoteDefault === null
-        ? conventional
-        : [remoteDefault, ...conventional]) {
-        // Launch resolves a bare name through a local branch's upstream, or else assumes `origin`.
-        if (yield* refExists(cwd, `refs/remotes/${remoteName}/${branch}`)) {
-          return `${remoteName}/${branch}`;
-        }
-      }
-    }
-    // Local-only repositories, or a remote with neither a usable HEAD nor a conventional branch.
-    for (const branch of conventional) {
-      if (yield* refExists(cwd, `refs/heads/${branch}`)) return branch;
-    }
-    return "main";
-  });
-
-  const scheduledTaskWorkspaceStrategy = Effect.fn(
-    "OrchestratorMcpService.scheduledTaskWorkspaceStrategy",
-  )(function* (boundToThread: boolean, projectId: ProjectId) {
-    if (boundToThread) return { type: "root" as const };
-    const { workspaceRoot } = yield* requireProject(projectId);
-    return {
-      type: "worktree" as const,
-      baseRef: yield* resolveScheduledTaskBaseRef(workspaceRoot),
-      startFromOrigin: true,
-    };
-  });
-
-  const scheduledTaskRunModes = Effect.fn("OrchestratorMcpService.scheduledTaskRunModes")(
-    function* (task: ScheduledTask) {
-      const modes = [{ runtimeMode: task.runtimeMode, interactionMode: task.interactionMode }];
-      if (task.threadId === null) return modes;
-      const bound = yield* threadManagement
-        .getThreadShell(task.threadId)
-        .pipe(Effect.mapError(threadManagementFailure));
-      return bound === null || bound.deletedAt !== null ? modes : [...modes, bound];
-    },
-  );
-
-  const withinLimits = (
-    limits: {
-      readonly runtimeMode: RuntimeMode;
-      readonly interactionMode: ProviderInteractionMode;
-    },
-    modes: { readonly runtimeMode: RuntimeMode; readonly interactionMode: ProviderInteractionMode },
-  ) =>
-    runtimeModeRank(modes.runtimeMode) <= runtimeModeRank(limits.runtimeMode) &&
-    interactionModeRank(modes.interactionMode) <= interactionModeRank(limits.interactionMode);
-
-  /**
-   * Creation returns a webhook URL only to callers allowed to start its runs: never a read-only
-   * client, and a thread caller only with a live turn at modes covering every mode the task runs at.
-   */
-  const summarizeScheduledTask = Effect.fn("OrchestratorMcpService.summarizeScheduledTask")(
-    function* (
-      scope: McpInvocationScope,
-      caller: {
-        readonly parent: Pick<OrchestrationV2ThreadProjection, "thread" | "runs"> | undefined;
-        readonly limits: {
-          readonly runtimeMode: RuntimeMode;
-          readonly interactionMode: ProviderInteractionMode;
-        };
-      },
-      task: ScheduledTask,
-    ) {
-      const live =
-        caller.parent === undefined
-          ? scope.client?.access !== "read-only"
-          : Exit.isSuccess(yield* Effect.exit(assertLiveCaller(scope, caller.parent)));
-      const modes = yield* scheduledTaskRunModes(task).pipe(Effect.option);
-      return scheduledTaskSummary(
-        task,
-        live &&
-          Option.isSome(modes) &&
-          modes.value.every((mode) => withinLimits(caller.limits, mode)),
-      );
-    },
-  );
-
-  /**
-   * A scheduled task the caller may change: one whose runs execute at modes no
-   * broader than the caller's own, so editing its prompt cannot run work above
-   * the caller's limits.
-   */
-  const loadScheduledTask = Effect.fn("OrchestratorMcpService.loadScheduledTask")(function* (
-    scheduledTaskId: ScheduledTask["id"],
-    limits: {
-      readonly runtimeMode: RuntimeMode;
-      readonly interactionMode: ProviderInteractionMode;
-    },
-  ): Effect.fn.Return<ScheduledTask, OrchestratorMcpFailure> {
-    const { tasks } = yield* scheduledTasks
-      .list()
-      .pipe(
-        Effect.mapError((error) =>
-          failure("orchestration_error", `Could not load scheduled task: ${error.message}`),
-        ),
-      );
-    const task = tasks.find((candidate) => candidate.id === scheduledTaskId);
-    if (task === undefined) {
-      return yield* failure("task_not_found", `Scheduled task ${scheduledTaskId} was not found.`);
-    }
-    for (const modes of yield* scheduledTaskRunModes(task)) {
-      yield* resolveRuntimeMode(limits.runtimeMode, modes.runtimeMode);
-      yield* resolveInteractionMode(limits.interactionMode, modes.interactionMode);
-    }
-    return task;
-  });
-
   return OrchestratorMcpService.of({
     awaitBackgroundTasks: Effect.fn("OrchestratorMcpService.awaitBackgroundTasks")(
       function* (scope, input) {
         const caller = yield* requireThreadScope(scope, "t3_background_wait");
         const threadId = caller.thread.threadId;
         const awaited = input.waiting ?? true;
-        const scheduled = yield* scheduledTasks
-          .awaitTasks({ threadId, taskIds: input.taskIds, awaited })
-          .pipe(Effect.mapError((cause) => failure("orchestration_error", cause.message)));
-        let matched = [...scheduled.matched];
-        let remaining = [...scheduled.unmatched];
-        if (remaining.length > 0 && eventBusOption._tag === "Some") {
-          const eventMatched = yield* eventBusOption.value
-            .awaitListeners({ threadId, listenerIds: remaining, awaited })
-            .pipe(Effect.mapError((cause) => failure("orchestration_error", cause.message)));
-          matched = [...matched, ...eventMatched.matched];
-          remaining = [...eventMatched.unmatched];
-        }
-        if (remaining.length === 0) return { matched, unmatched: [] };
-        const native = yield* threadManagement
-          .awaitBackgroundTasks({ threadId, taskIds: remaining, awaited })
+        return yield* threadManagement
+          .awaitBackgroundTasks({ threadId, taskIds: input.taskIds, awaited })
           .pipe(
-            Effect.catch((cause) =>
-              matched.length > 0 &&
-              (cause.reason === "unsupported" || cause.reason === "unavailable")
-                ? Effect.succeed({ matched: [], unmatched: remaining })
-                : Effect.fail(
-                    failure(
-                      cause.reason === "unsupported" || cause.reason === "unmatched"
-                        ? "invalid_request"
-                        : "orchestration_error",
-                      cause.message,
-                    ),
-                  ),
+            Effect.mapError((cause) =>
+              failure(
+                cause.reason === "unsupported" || cause.reason === "unmatched"
+                  ? "invalid_request"
+                  : "orchestration_error",
+                cause.message,
+              ),
             ),
           );
-        return { matched: [...matched, ...native.matched], unmatched: native.unmatched };
-      },
-    ),
-    scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
-      const { parent, limits } = yield* loadCaller(scope, ["runs"]);
-      const projectId = yield* resolveProjectTarget(parent, input.projectId);
-      yield* assertLiveCallerForOtherProject(scope, parent, projectId);
-      const project = yield* requireProject(projectId);
-      const bindToCurrentThread =
-        input.bindToCurrentThread ??
-        (parent !== undefined && parent.thread.projectId === projectId);
-      if (bindToCurrentThread && (parent === undefined || parent.thread.projectId !== projectId)) {
-        return yield* failure(
-          "invalid_request",
-          parent === undefined
-            ? "bindToCurrentThread needs an agent running inside a T3 thread."
-            : "bindToCurrentThread binds to this thread, which belongs to a different project.",
-        );
-      }
-      const modelSelection =
-        parent?.thread.modelSelection ?? (yield* projectDefaultModelSelection(project));
-      // Never end on a lone high surrogate, which renders as a broken character.
-      const derivedTitle = (input.prompt.split("\n")[0]?.trim() ?? "")
-        .slice(0, 80)
-        .replace(/[\uD800-\uDBFF]$/, "");
-      const title = input.title ?? (derivedTitle.length > 0 ? derivedTitle : "Scheduled task");
-      const upsertInput: ScheduledTaskUpsertInput = {
-        title,
-        prompt: input.prompt,
-        enabled: input.enabled ?? true,
-        schedule: input.schedule,
-        projectId,
-        threadId: bindToCurrentThread && parent !== undefined ? parent.thread.id : null,
-        threadMode: input.freshSession
-          ? "fresh_session"
-          : bindToCurrentThread
-            ? "continue"
-            : "new_thread",
-        workspaceStrategy: yield* scheduledTaskWorkspaceStrategy(bindToCurrentThread, projectId),
-        modelSelection,
-        runtimeMode: limits.runtimeMode,
-        interactionMode: limits.interactionMode,
-        createdBy: "agent",
-        creationSource: "mcp",
-        // Scope the idempotency key by provider session so two callers
-        // reusing the same clientRequestId cannot collide on one task row.
-        ...(input.clientRequestId === undefined
-          ? {}
-          : {
-              commandId: stableCommandId({
-                scope,
-                requestKey: input.clientRequestId,
-                operation: "schedule-task",
-              }),
-            }),
-      };
-      const { task } = yield* scheduledTasks
-        .upsert(upsertInput)
-        .pipe(
-          Effect.mapError((error) =>
-            failure("orchestration_error", `Could not schedule task: ${error.message}`),
-          ),
-        );
-      return yield* summarizeScheduledTask(scope, { parent, limits }, task);
-    }),
-    listScheduledTasks: Effect.fn("OrchestratorMcpService.listScheduledTasks")(
-      function* (scope, input) {
-        const { parent } = yield* loadCaller(scope, []);
-        const projectId = input.projectId ?? parent?.thread.projectId;
-        const { tasks } = yield* scheduledTasks
-          .list()
-          .pipe(
-            Effect.mapError((error) =>
-              failure("orchestration_error", `Could not list scheduled tasks: ${error.message}`),
-            ),
-          );
-        return {
-          tasks: tasks
-            .filter(
-              (task) =>
-                (projectId === undefined || task.projectId === projectId) &&
-                (input.scheduledTaskId === undefined || task.id === input.scheduledTaskId),
-            )
-            .map((task) => scheduledTaskSummary(task, false)),
-        };
-      },
-    ),
-    updateScheduledTask: Effect.fn("OrchestratorMcpService.updateScheduledTask")(
-      function* (scope, input) {
-        const { parent, limits } = yield* loadCaller(scope, ["runs"]);
-        const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
-        yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
-        if (
-          input.bindToCurrentThread === true &&
-          (parent === undefined || parent.thread.projectId !== existing.projectId)
-        ) {
-          return yield* failure(
-            "invalid_request",
-            parent === undefined
-              ? "bindToCurrentThread needs an agent running inside a T3 thread."
-              : "bindToCurrentThread binds to this thread, which belongs to a different project.",
-          );
-        }
-        // A save keeps a bound thread unless the task goes back to new threads, so this pair
-        // would leave runs in the old thread.
-        if (
-          input.bindToCurrentThread === false &&
-          input.freshSession === true &&
-          existing.threadId !== null
-        ) {
-          return yield* failure(
-            "invalid_request",
-            "To move this task to a new thread with fresh sessions, first unbind it with bindToCurrentThread: false, then set freshSession: true in a second call.",
-          );
-        }
-        const threadId =
-          input.bindToCurrentThread === undefined
-            ? existing.threadId
-            : input.bindToCurrentThread && parent !== undefined
-              ? parent.thread.id
-              : null;
-        // Reset the workspace only when the binding flips, so unbinding cannot leave runs in the shared checkout.
-        const workspaceStrategy =
-          (threadId === null) === (existing.threadId === null)
-            ? existing.workspaceStrategy
-            : yield* scheduledTaskWorkspaceStrategy(threadId !== null, existing.projectId);
-        const upsertInput: ScheduledTaskUpsertInput = {
-          id: existing.id,
-          requireExisting: true,
-          title: input.title ?? existing.title,
-          prompt: input.prompt ?? existing.prompt,
-          enabled: input.enabled ?? existing.enabled,
-          schedule: input.schedule ?? existing.schedule,
-          projectId: existing.projectId,
-          threadId,
-          threadMode:
-            input.freshSession === undefined && input.bindToCurrentThread === undefined
-              ? scheduledTaskThreadMode(existing)
-              : (input.freshSession ??
-                  (input.bindToCurrentThread !== false &&
-                    scheduledTaskThreadMode(existing) === "fresh_session"))
-                ? "fresh_session"
-                : threadId === null &&
-                    (input.bindToCurrentThread === false ||
-                      scheduledTaskThreadMode(existing) === "new_thread")
-                  ? "new_thread"
-                  : "continue",
-          workspaceStrategy,
-          modelSelection: existing.modelSelection,
-          runtimeMode: existing.runtimeMode,
-          interactionMode: existing.interactionMode,
-          createdBy: existing.createdBy,
-          creationSource: existing.creationSource,
-        };
-        const { task } = yield* scheduledTasks
-          .upsert(upsertInput)
-          .pipe(
-            Effect.mapError((error) =>
-              failure("orchestration_error", `Could not update scheduled task: ${error.message}`),
-            ),
-          );
-        return scheduledTaskSummary(task, false);
-      },
-    ),
-    deleteScheduledTask: Effect.fn("OrchestratorMcpService.deleteScheduledTask")(
-      function* (scope, input) {
-        const { parent, limits } = yield* loadCaller(scope, ["runs"]);
-        const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
-        yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
-        yield* scheduledTasks
-          .delete({ id: existing.id })
-          .pipe(
-            Effect.mapError((error) =>
-              failure("orchestration_error", `Could not delete scheduled task: ${error.message}`),
-            ),
-          );
-        return { scheduledTaskId: existing.id, deleted: true };
       },
     ),
     requestSecret: Effect.fn("OrchestratorMcpService.requestSecret")(function* (scope, input) {
@@ -2930,7 +2528,7 @@ const make = Effect.gen(function* () {
           batchThreadCreation: true,
           threadManagement: true,
           incrementalThreadRead: true,
-          scheduledTasks: true,
+          events: true,
           maxBatchThreads: 20,
         },
       };
@@ -3602,12 +3200,8 @@ const make = Effect.gen(function* () {
           (thread) =>
             titleContains === undefined || thread.title.toLocaleLowerCase().includes(titleContains),
         )
-        // Only a snooze that ends later can hold, so the rest skip building a shell.
-        .filter(
-          (thread) =>
-            input.snoozed !== true ||
-            (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs),
-        );
+        // Only a snoozed thread can match; exact wake/hand-raise semantics are resolved on the shell.
+        .filter((thread) => input.snoozed !== true || thread.hasSnooze);
       // Shells are the costly part, so build them only for the threads the page needs.
       const shellsOf = (threads: ReadonlyArray<{ readonly id: ThreadId }>) =>
         threads.length === 0
@@ -3853,6 +3447,16 @@ const make = Effect.gen(function* () {
           ? parent
           : null;
       const waitStartedAt = DateTime.formatIso(yield* DateTime.now);
+      // Read the thread-scoped lifecycle frontier (matching pullEventsForPeer's authorized view)
+      // so fenced linked peers never observe global Event Bus activity sequence numbers.
+      const preWaitFrontier = Option.isSome(eventBusOption)
+        ? yield* eventBusOption.value
+            .getScopedStreamFrontier(
+              { kind: "thread", threadId: input.threadId },
+              { systemLifecycleOnly: true },
+            )
+            .pipe(Effect.orElseSucceed(() => null))
+        : null;
       const result = yield* threadManagement
         .waitForThread({
           projectId: target.thread.projectId,
@@ -3901,18 +3505,59 @@ const make = Effect.gen(function* () {
           (request) => request.status === "pending" && request.responseCapability.type === "live",
         );
       // Its delegated task's completion already wakes the caller.
-      const watches = result.timedOut && !ownedTask && watcher !== null && result.run !== null;
-      if (watches) {
-        yield* threadManagement
-          .dispatch(
-            threadWatchStartCommand(watcher.thread.id, {
+      const watches =
+        result.timedOut &&
+        !ownedTask &&
+        watcher !== null &&
+        result.run !== null &&
+        Option.isSome(eventBusOption);
+      let remotePullGrantReady = scope.client?.linked !== true;
+      if (
+        scope.client?.linked === true &&
+        Option.isSome(eventBusOption) &&
+        result.timedOut &&
+        !ownedTask &&
+        result.run !== null &&
+        input.untilDelegatedWorkSettled !== true &&
+        input.untilOutput !== true
+      ) {
+        if (preWaitFrontier !== null) {
+          // Persist a thread-scoped, frontier-bounded lifecycle pull grant ONLY when a linked
+          // peer's wait transitions to watching an unowned active run with a valid frontier.
+          const granted = yield* eventBusOption.value
+            .grantPeerThreadPullAccess(
+              scope.client.sessionId,
+              input.threadId,
+              preWaitFrontier.latestSeq,
+              preWaitFrontier.logId,
+            )
+            .pipe(Effect.result);
+          if (granted._tag === "Success") {
+            remotePullGrantReady = true;
+          } else {
+            yield* Effect.logWarning("orchestrator.mcp.wait.grant-persist-failed", {
               threadId: input.threadId,
-              runId: result.run.id,
-              title: target.thread.title,
-              startedAt: waitStartedAt,
-            }),
-          )
-          .pipe(Effect.mapError(threadManagementFailure));
+              sessionId: scope.client.sessionId,
+              message: granted.failure.message,
+            });
+          }
+        } else {
+          yield* Effect.logWarning("orchestrator.mcp.wait.missing-pre-wait-frontier", {
+            threadId: input.threadId,
+            sessionId: scope.client.sessionId,
+          });
+        }
+      }
+      if (watches && Option.isSome(eventBusOption)) {
+        yield* registerThreadWatchOnEventBus(eventBusOption.value, {
+          watcherThreadId: watcher.thread.id,
+          targetThreadId: input.threadId,
+          targetRunId: result.run.id,
+          targetTitle: target.thread.title,
+          waitStartedAt,
+          runtimeMode: watcher.thread.runtimeMode,
+          interactionMode: watcher.thread.interactionMode,
+        }).pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
       }
       return {
         threadId: input.threadId,
@@ -3927,6 +3572,9 @@ const make = Effect.gen(function* () {
               resultRun: { runId: result.resultRun.id, status: runOutcome(result.resultRun) },
             }),
         ...(result.run?.output === undefined ? {} : { output: result.run.output.value }),
+        ...(result.timedOut && preWaitFrontier !== null && remotePullGrantReady
+          ? { eventLogId: preWaitFrontier.logId, eventSeq: preWaitFrontier.latestSeq }
+          : {}),
       } satisfies OrchestratorMcpThreadWaitResult;
     }),
     interruptThread: Effect.fn("OrchestratorMcpService.interruptThread")(function* (scope, input) {
@@ -4027,7 +3675,6 @@ export const layer: Layer.Layer<
   | GitVcsDriver.GitVcsDriver
   | ProviderRegistry.ProviderRegistry
   | ProviderAdapterRegistry.ProviderAdapterRegistryV2
-  | ScheduledTaskService.ScheduledTaskService
   | ProjectService.ProjectService
   | SecretRequests.SecretRequests
   | ServerSettings.ServerSettingsService

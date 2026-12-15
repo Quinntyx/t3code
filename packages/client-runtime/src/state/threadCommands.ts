@@ -1,4 +1,10 @@
-import { CommandId, type ModelSelection, type ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  isTimeSnoozeListenerId,
+  timeSnoozeListenerId,
+  type ModelSelection,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -560,7 +566,7 @@ export function createThreadEnvironmentAtoms<R, E>(
             pinnedAt: null,
             pinOrderKey: null,
             snoozedAt: null,
-            snoozedUntil: null,
+            snoozedEventListeners: [],
           },
     ),
     unsettle: optimistic.wrap(commands.unsettle, (thread, input, now) => ({
@@ -585,14 +591,24 @@ export function createThreadEnvironmentAtoms<R, E>(
         ? thread
         : {
             ...thread,
-            snoozedUntil: DateTime.makeUnsafe(input.snoozedUntil),
             snoozedAt: now,
+            snoozedEventListeners: [
+              ...(thread.snoozedEventListeners ?? []).filter(
+                (entry) => !isTimeSnoozeListenerId(entry.listenerId),
+              ),
+              {
+                listenerId: timeSnoozeListenerId(thread.id),
+                label: "",
+                sourceKind: "timer",
+                nextFireAt: input.snoozedUntil,
+              },
+            ],
           },
     ),
     unsnooze: optimistic.wrap(commands.unsnooze, (thread) => ({
       ...thread,
-      snoozedUntil: null,
       snoozedAt: null,
+      snoozedEventListeners: [],
     })),
     setAutoSettle: optimistic.wrap(commands.setAutoSettle, (thread, input, now) => ({
       ...thread,
@@ -609,8 +625,8 @@ export function createThreadEnvironmentAtoms<R, E>(
             unsettledAt: now,
           }
         : {}),
-      snoozedUntil: null,
       snoozedAt: null,
+      snoozedEventListeners: [],
     })),
     unpin: optimistic.wrap(commands.unpin, (thread) => ({
       ...thread,

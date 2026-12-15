@@ -133,7 +133,14 @@ describe("shared mobile pending move", () => {
         id: ThreadId.make("c"),
         environmentId: EnvironmentId.make("env"),
         createdAt: "2026-06-01T00:00:00.000Z",
-        snoozedUntil: "2026-06-01T03:00:05.000Z",
+        snoozedEventListeners: [
+          {
+            listenerId: "evtlis:snooze:c" as never,
+            label: "Snooze",
+            sourceKind: "timer",
+            nextFireAt: "2026-06-01T03:00:05.000Z",
+          },
+        ],
       });
       appAtomRegistry.set(shellsAtom, [...rows, snoozed]);
       start();
@@ -156,7 +163,14 @@ describe("shared mobile pending move", () => {
         id: ThreadId.make("c"),
         environmentId: EnvironmentId.make("env"),
         createdAt: "2026-06-01T00:00:00.000Z",
-        snoozedUntil: "2026-06-01T04:00:00.000Z",
+        snoozedEventListeners: [
+          {
+            listenerId: "evtlis:snooze:c" as never,
+            label: "Snooze",
+            sourceKind: "timer",
+            nextFireAt: "2026-06-01T04:00:00.000Z",
+          },
+        ],
       });
       appAtomRegistry.set(shellsAtom, [...rows, snoozed]);
       start();

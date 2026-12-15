@@ -80,12 +80,25 @@ const SETTINGS_SEARCH_TERMS = {
     msg("microphone order", { $context: "settings search keyword" }),
     msg("bluetooth", { $context: "settings search keyword" }),
   ],
-  SettingsScheduledTasks: [
-    msg("automations", { $context: "settings search keyword" }),
+  SettingsBots: [
+    msg("bots", { $context: "settings search keyword" }),
     msg("schedule", { $context: "settings search keyword" }),
-    "cron",
-    msg("recurring", { $context: "settings search keyword" }),
+    msg("timer", { $context: "settings search keyword" }),
+    msg("events", { $context: "settings search keyword" }),
+  ],
+  SettingsEventQueue: [
+    msg("events", { $context: "settings search keyword" }),
+    msg("schedule", { $context: "settings search keyword" }),
+    msg("timeline", { $context: "settings search keyword" }),
+    msg("urgency", { $context: "settings search keyword" }),
+    msg("pending", { $context: "settings search keyword" }),
+  ],
+  SettingsEventSources: [
+    msg("events", { $context: "settings search keyword" }),
+    msg("timer", { $context: "settings search keyword" }),
     msg("webhook", { $context: "settings search keyword" }),
+    msg("interval", { $context: "settings search keyword" }),
+    msg("recurring", { $context: "settings search keyword" }),
   ],
   SettingsProjectOverview: [
     msg("project", { $context: "settings search keyword" }),

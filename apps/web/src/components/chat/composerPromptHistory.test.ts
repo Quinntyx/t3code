@@ -1,4 +1,4 @@
-import { EnvironmentId, ScheduledTaskId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, StreamEventId, ThreadId } from "@t3tools/contracts";
 import {
   formatComposerContextReference,
   threadContextRecord,
@@ -144,12 +144,12 @@ describe("buildComposerPromptHistoryEntries", () => {
     });
   });
 
-  it("skips messages sent by automations, agents, and T3 Code", () => {
+  it("skips messages sent by events, agents, and T3 Code", () => {
     const typed = buildComposerPromptHistoryEntries([
       { id: "m1", role: "user", text: "typed" },
-      { id: "m2", role: "user", text: "scheduled", scheduledTaskId: ScheduledTaskId.make("task") },
+      { id: "m2", role: "user", text: "scheduled", triggerEventId: StreamEventId.make("event") },
       {
-        id: "scheduled-task-message:task:1:scheduled",
+        id: "scheduled-task-message:event:1:scheduled",
         role: "user",
         text: "[Triggered by schedule task: Daily]\n\nlegacy scheduled",
       },

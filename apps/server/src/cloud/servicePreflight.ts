@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 
 import packageJson from "../../package.json" with { type: "json" };
 import { BUILD_MIGRATION_HEAD, recordedMigrations } from "../persistence/databaseMigrationHead.ts";
+import { forkMigrationManifest } from "../persistence/ForkMigrations.ts";
 import { skippedV2Migrations } from "../persistence/Migrations.ts";
 import {
   classifyLegacyForkTail,
@@ -70,9 +71,12 @@ export function runServicePreflight(input: {
       reason: `Could not read this database to confirm t3@${version} supports it.`,
     };
   }
-  const newer = recorded
-    .filter(({ id }) => id > BUILD_MIGRATION_HEAD)
-    .map(({ id, name }) => `${id}_${name}`);
+  const previewReconciled = reconciledV2PreviewHistory(recorded.upstream);
+  const upstream = previewReconciled && reconciledForkHistory(previewReconciled);
+  const newer = [
+    ...(upstream ?? []).filter(({ id }) => id > BUILD_MIGRATION_HEAD),
+    ...recorded.fork.filter(({ id }) => id > forkMigrationManifest.at(-1)![0]),
+  ].map(({ id, name }) => `${id}_${name}`);
   if (newer.length > 0) {
     return {
       status: "blocked",
@@ -82,7 +86,7 @@ export function runServicePreflight(input: {
   }
 
   // Startup reconciles V2 preview and legacy fork ids before checking history, so check what it will see.
-  const previewReconciled = reconciledV2PreviewHistory(recorded);
+
   let incompatible: ReadonlyArray<string>;
   if (previewReconciled === null) {
     incompatible = ["an unexpected V2 preview history"];
@@ -92,12 +96,16 @@ export function runServicePreflight(input: {
       incompatible = [
         `an unexpected legacy fork migration tail (${forkClassification.offending.join(", ")})`,
       ];
+    } else if (
+      upstream === null ||
+      (forkClassification.kind === "legacy" && recorded.fork.length > 0)
+    ) {
+      incompatible = ["an unexpected legacy fork history"];
     } else {
-      const reconciled = reconciledForkHistory(previewReconciled);
-      incompatible =
-        reconciled === null
-          ? ["an unexpected legacy fork history"]
-          : skippedV2Migrations(reconciled);
+      incompatible = [
+        ...skippedV2Migrations(upstream),
+        ...skippedV2Migrations(recorded.fork, undefined, forkMigrationManifest),
+      ];
     }
   }
   if (incompatible.length > 0) {

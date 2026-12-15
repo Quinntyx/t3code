@@ -16,6 +16,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
@@ -945,3 +946,49 @@ it("reads Node's TLS verification code from anywhere in a cause chain", () => {
   expect(PeerLinks.certificateErrorCode({ cause: { code: "ECONNREFUSED" } })).toBeUndefined();
   expect(PeerLinks.certificateErrorCode(new Error("timed out"))).toBeUndefined();
 });
+
+it.effect("emits reached only on recovery from a degraded state and emits unlinked on unlink", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(box);
+      const a = yield* makeA(laptop);
+      const collected = yield* Queue.unbounded<PeerLinks.PeerLinkLifecycleEvent>();
+      yield* a.links.events.pipe(
+        Stream.runForEach((event) => Queue.offer(collected, event).pipe(Effect.asVoid)),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+
+      const pairing = yield* b.auth.issuePairingCredential({
+        access: "auto",
+        purpose: "peer-link",
+      });
+      yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
+
+      // Initial link emits reached once; subsequent steady-state healthy resolves do NOT spam reached events.
+      expect(yield* Queue.take(collected)).toEqual({
+        kind: "reached",
+        environmentId: box.environmentId,
+      });
+      yield* a.links.resolve(box.environmentId);
+      yield* a.links.resolve(box.environmentId);
+      yield* a.links.recordOutcome(box.environmentId, { error: null });
+
+      // Degrade the peer via an error outcome, then recover via resolve -> emits reached once.
+      yield* a.links.recordOutcome(box.environmentId, { error: "unreachable" });
+      yield* a.links.resolve(box.environmentId);
+      expect(yield* Queue.take(collected)).toEqual({
+        kind: "reached",
+        environmentId: box.environmentId,
+      });
+      // Another healthy resolve does not emit a duplicate reached event.
+      yield* a.links.resolve(box.environmentId);
+
+      // Unlinking emits unlinked immediately next in sequence (proving steady-state resolves emitted nothing).
+      yield* a.links.unlink(box.environmentId);
+      expect(yield* Queue.take(collected)).toEqual({
+        kind: "unlinked",
+        environmentId: box.environmentId,
+      });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);

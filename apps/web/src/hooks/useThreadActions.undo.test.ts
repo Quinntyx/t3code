@@ -1,4 +1,9 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ThreadId,
+  timeSnoozeListenerId,
+  type OrchestrationV2AwaitedEventListener,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -70,7 +75,7 @@ const threadShell = vi.hoisted(() => ({
   pinnedAt: null as string | null,
   activeOrderKey: null as string | null,
   unsettledAt: null as string | null,
-  snoozedUntil: null as string | null,
+  snoozedEventListeners: [] as Array<OrchestrationV2AwaitedEventListener>,
   projectId: "project",
   environmentId: "undo-env",
   session: null,
@@ -132,7 +137,7 @@ beforeEach(() => {
   threadShell.pinnedAt = null;
   threadShell.activeOrderKey = null;
   threadShell.unsettledAt = null;
-  threadShell.snoozedUntil = null;
+  threadShell.snoozedEventListeners = [];
   shellLoaded.current = true;
 });
 afterEach(() => {
@@ -174,8 +179,16 @@ describe("pin", () => {
 
 describe("unpin Undo", () => {
   it("restores the original snooze after restoring the pin", async () => {
+    const wakeAt = "2030-01-01T09:00:00.000Z";
     threadShell.pinnedAt = "2026-01-01T00:00:00.000Z";
-    threadShell.snoozedUntil = "2030-01-01T09:00:00.000Z";
+    threadShell.snoozedEventListeners = [
+      {
+        listenerId: timeSnoozeListenerId(target.threadId),
+        label: "Snooze",
+        sourceKind: "timer",
+        nextFireAt: wakeAt,
+      },
+    ];
     await useThreadActions().unpinThread(target);
     vi.mocked(announce).mockClear();
     await currentUndo()();
@@ -186,7 +199,7 @@ describe("unpin Undo", () => {
     });
     expect(commands.snooze).toHaveBeenCalledExactlyOnceWith({
       environmentId: target.environmentId,
-      input: { threadId: target.threadId, snoozedUntil: threadShell.snoozedUntil },
+      input: { threadId: target.threadId, snoozedUntil: wakeAt },
     });
     expect(commands.pin.mock.invocationCallOrder[0]).toBeLessThan(
       commands.snooze.mock.invocationCallOrder[0]!,
@@ -195,7 +208,14 @@ describe("unpin Undo", () => {
 
   it("restores the pin without an already expired snooze", async () => {
     threadShell.pinnedAt = "2026-01-01T00:00:00.000Z";
-    threadShell.snoozedUntil = "2000-01-01T09:00:00.000Z";
+    threadShell.snoozedEventListeners = [
+      {
+        listenerId: timeSnoozeListenerId(target.threadId),
+        label: "Snooze",
+        sourceKind: "timer",
+        nextFireAt: "2000-01-01T09:00:00.000Z",
+      },
+    ];
     await useThreadActions().unpinThread(target);
     await currentUndo()();
     expect(commands.pin).toHaveBeenCalledOnce();
@@ -309,7 +329,14 @@ describe("settle and snooze Undo", () => {
   it("re-pins and re-snoozes a thread that settling had cleared", async () => {
     const snoozedUntil = "2030-01-01T09:00:00.000Z";
     threadShell.pinnedAt = "2026-01-01T00:00:00.000Z";
-    threadShell.snoozedUntil = snoozedUntil;
+    threadShell.snoozedEventListeners = [
+      {
+        listenerId: timeSnoozeListenerId(target.threadId),
+        label: "Snooze",
+        sourceKind: "timer",
+        nextFireAt: snoozedUntil,
+      },
+    ];
     const actions = useThreadActions();
     await actions.settleThread(target);
     await currentUndo()();
@@ -355,7 +382,14 @@ describe("settle and snooze Undo", () => {
 
   it("stops settle restoration if restoring the pin fails", async () => {
     threadShell.pinnedAt = "2026-01-01T00:00:00.000Z";
-    threadShell.snoozedUntil = "2030-01-01T09:00:00.000Z";
+    threadShell.snoozedEventListeners = [
+      {
+        listenerId: timeSnoozeListenerId(target.threadId),
+        label: "Snooze",
+        sourceKind: "timer",
+        nextFireAt: "2030-01-01T09:00:00.000Z",
+      },
+    ];
     commands.pin.mockResolvedValue({ _tag: "Failure", cause: Cause.fail(new Error("Pin failed")) });
     vi.spyOn(toastManager, "add").mockReturnValue("toast");
     await useThreadActions().settleThread(target);

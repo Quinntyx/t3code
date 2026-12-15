@@ -326,6 +326,33 @@ export function resolveDefaultableModelSelection(
   return provider?.driver !== "antigravity" && model?.isLegacy === true ? null : usable;
 }
 
+export function eventModelOptions(
+  config: T3ServerConfig | null | undefined,
+  projectId: ProjectId | null,
+  projectDefaultSelection: ModelSelection | null,
+  modelSelection: ModelSelection | null = null,
+) {
+  const modelOptions = buildModelOptions(config, null, undefined, projectId);
+  const preferred =
+    projectDefaultSelection &&
+    resolvePairedModelSelection(projectDefaultSelection, config?.providers);
+  const effectiveModel = resolveNewTaskModelSelection({
+    draftSelection:
+      modelSelection && resolvePairedModelSelection(modelSelection, config?.providers),
+    projectDefaultSelection:
+      preferred &&
+      modelOptions.some(
+        ({ selection }) =>
+          selection.instanceId === preferred.instanceId && selection.model === preferred.model,
+      )
+        ? preferred
+        : null,
+    stickySelection: null,
+    modelOptions,
+  });
+  return { modelOptions, effectiveModel };
+}
+
 export function resolveNewTaskModelSelection(input: {
   readonly draftSelection: ModelSelection | null;
   readonly projectDefaultSelection: ModelSelection | null;

@@ -1,10 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
 
 import { EventSourcesSettingsPanel } from "../components/settings/EventSourcesSettingsPanel";
-import { validateScheduledTasksSearch } from "../components/settings/scheduledTasksSettings.logic";
+import { validateEventSettingsSearch } from "../components/settings/eventSettingsSearch";
 
 function validateEventSourcesSearch(search: Record<string, unknown>) {
-  const base = validateScheduledTasksSearch(search);
+  const base = validateEventSettingsSearch(search);
   const rawSourceId = typeof search.sourceId === "string" ? search.sourceId.trim() : "";
   return {
     ...base,

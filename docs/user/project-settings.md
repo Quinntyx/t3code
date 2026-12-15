@@ -103,57 +103,31 @@ to override its environment defaults. Worktree directories keep their original n
 If generation fails, or a custom name is invalid or already taken, the temporary
 branch name remains.
 
-## Scheduled tasks on mobile
+## Event queue and sources
 
-Open **Settings → Scheduled tasks** to create scheduled tasks or manage existing
-ones across your connected environments. Use the settings filter to narrow the
-list by environment or project. Each task runs on the environment you choose,
-using its project, model, and workspace settings. Fixed-time schedules use that
-environment's time zone, which may differ from your phone's. Choose **Once**
-to run a task a single time at a date and time in your own time zone. If the
-environment is offline then, the task runs when it is back.
+Open **Settings → Event queue** to inspect upcoming and past events across your
+connected environments, schedule one-off future events, pull pending events forward,
+edit or cancel them, or clone a past event onto a new time. Open **Settings → Event sources**
+to configure recurring interval, fixed-time, or webhook sources and manage global
+listeners that start standalone threads.
 
-Under **Destination**, choose where runs go. **New thread each run** keeps every
-run separate. The two one-thread choices start a thread on the first run and post
-later runs there: one continues the same conversation, the other starts each run
-in a fresh session that doesn't see earlier runs, so the thread stays readable
-without the agent's context growing. To move a one-thread task, pick another
-thread in its project under **Destination**. Moving such a task to another
-project starts a new thread there on its next run.
+Events carry an urgency from 1 (Ambient) to 5 (Critical). Listeners can filter by
+minimum urgency, and bot inbox listeners map event urgency to silent, when-idle, or
+interrupt delivery using two threshold cutoffs. Thread-scoped event sources and
+pending timers are removed automatically when their thread is settled, archived, or
+deleted.
 
-Deleting a thread also deletes tasks that post into that thread. Tasks that start
-a new thread on each run survive deletion of their previous threads.
+## Webhook event sources
 
-You can edit, pause, resume, run immediately, or delete a task from the list.
-Webhook tasks only run when their URL is called, so they can't be run
-immediately.
-Leaving an edited form asks before discarding unsaved changes.
+In **Settings → Event sources**, choose **Webhook** as a source's trigger to emit an
+event whenever another service calls its URL, such as GitHub on a new pull request or
+a failed CI job. A public URL needs a [T3 Connect](remote-access.md) managed tunnel;
+after saving the source, copy its URL from the editor. Without one, the editor shows
+only the URL's path. **Rotate** replaces the URL and invalidates the old token.
 
-## Webhook automations
-
-In **Settings → Scheduled tasks**, choose **On webhook**
-as a task's schedule to run it whenever another service calls its URL, such as
-GitHub on a new pull request or a CI job that failed. A public URL needs a
-[T3 Connect](remote-access.md) managed tunnel; after you save the task, copy
-its URL from the editor. Without one, the editor shows only the URL's path.
-**Rotate** replaces the URL and the old one stops working.
-
-The prompt decides what the agent sees. Placeholders pull values out of the
-request: `{{body.path}}` for a JSON or form field, `{{headers.name}}`,
-`{{query.name}}`, `{{body}}` for the raw body, and `{{request}}` for everything.
-For example, `Review this PR: {{body.pull_request.html_url}}` sends only the
-pull request link. A placeholder with no value is left empty.
-
-Each value reaches the agent wrapped in `<webhook-data-…>` tags and marked as
-untrusted request data. This helps the agent tell it apart from your
-instructions, but it doesn't guarantee the agent ignores what the text says.
-Inside a value, every `$`, other currency sign and `@`, and a `/` that starts
-a lone word, gets an invisible character after it, so mentions like `$skill`,
-`@file` and `/command` don't act. Text copied from a value, such as an email
-address or a command, carries that character too. Without a signature, anyone
-with the URL can start a run with any content. A signature only proves which
-service sent the request: a GitHub payload still carries text written by any
-GitHub user.
+Without a signature, anyone with the URL can emit events to that source. A signature
+only proves which service sent the request: a GitHub payload still carries text
+written by any GitHub user.
 
 For GitHub, turn on **Require signature**, keep the header
 `x-hub-signature-256`, hex encoding and the `sha256=` prefix, and enter the
@@ -298,7 +272,7 @@ The inactive and settled retention periods also apply to the folders of
 [threads without a project](./thread-sidebar.md#start-without-a-project). Those folders are not
 Git repositories, so their files are deleted with them and cannot be recovered; the thread stays,
 and its next turn starts in a new, empty folder. A folder is kept when it has a Git repository
-anywhere inside it or when its thread has an enabled scheduled task. Every file in such a folder
+anywhere inside it or when its thread has an active event source or pending timer. Every file in such a folder
 counts as untracked, so only **Edited tracked files** removes a folder that holds anything other
 than `node_modules`; the other two rules remove only empty folders. Folders that no thread uses
 are listed here too.

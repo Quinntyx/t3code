@@ -28,8 +28,8 @@ import * as Stream from "effect/Stream";
 import { DurableDeferred, WorkflowEngine } from "effect/workflow";
 
 import { checkOutput, rejectionText } from "../orchestration-v2/runOutput.ts";
-import { isMissedFixedTimeRun, nextScheduledRunAt } from "../scheduledTasks/Schedule.ts";
-import { constantTimeEquals } from "../scheduledTasks/webhookVerification.ts";
+import { isMissedFixedTimeRun, nextScheduledRunAt } from "../events/Schedule.ts";
+import { constantTimeEquals } from "../webhooks/webhookVerification.ts";
 import {
   END_STEP,
   type EngineWorkflow,
