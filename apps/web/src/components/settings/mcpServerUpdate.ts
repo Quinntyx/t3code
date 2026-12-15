@@ -1,8 +1,6 @@
 import {
   AuthSettingsWriteScope,
   type EnvironmentId,
-  type McpCatalogSource,
-  type McpInstallOption,
   type McpServerUpdate,
   type McpServerUpdates,
 } from "@t3tools/contracts";
@@ -14,24 +12,21 @@ import { useState } from "react";
 import { formatEnvironmentQueryError } from "../../state/query";
 import { useEnvironments } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
-import { readEnvironmentScope } from "../../state/session";
+import { readEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { toastManager } from "../ui/toast";
 import { machineOf } from "./CapabilitiesSettings.logic";
+import { useSettingsScope } from "./SettingsScopeContext";
 
-/** One page of a directory, keyed as `[environmentId, source, query, cursor]` in JSON. */
-export const catalogPageAtom = (key: string) => {
-  const [environmentId, source, query, cursor] = JSON.parse(key) as [
-    EnvironmentId,
-    McpCatalogSource,
-    string,
-    string | null,
-  ];
-  return serverEnvironment.searchMcpCatalog({
-    environmentId,
-    input: { source, query, ...(cursor === null ? {} : { cursor }) },
-  });
-};
+export function useMcpTargets() {
+  const { scope, targets } = useSettingsScope();
+  const allowed = useEnvironmentsWithScope(targets, AuthSettingsWriteScope);
+  return {
+    scope,
+    targets,
+    writable: targets.filter(({ environmentId }) => allowed.has(environmentId)),
+  };
+}
 
 /** Each environment's machine as Node names it, for judging which bundles run there. */
 export function useMachineOf() {
@@ -49,10 +44,10 @@ const NO_UPDATES_ATOM = Atom.make(AsyncResult.success<McpServerUpdates>({ update
 );
 
 /** The later versions an environment found for the servers it installed, by server id. */
-export function useMcpServerUpdates(environmentId: EnvironmentId) {
+export function useMcpServerUpdates(environmentId: EnvironmentId | undefined) {
   // Listing updates takes settings-write, so a session without it never asks.
   const result = useAtomValue(
-    readEnvironmentScope(environmentId, AuthSettingsWriteScope)
+    environmentId !== undefined && readEnvironmentScope(environmentId, AuthSettingsWriteScope)
       ? serverEnvironment.mcpServerUpdates({ environmentId, input: {} })
       : NO_UPDATES_ATOM,
   );
@@ -62,54 +57,46 @@ export function useMcpServerUpdates(environmentId: EnvironmentId) {
     : new Map(updates.map((update) => [update.id, update] as const));
 }
 
-/** Moves each server in `targets` to the option its update names, reporting each as a toast. */
-export function useMcpServerUpdate() {
+export function useMcpServerUpdate(
+  environmentId: EnvironmentId,
+  name: string,
+  available: McpServerUpdate | undefined,
+) {
   const gt = useGT();
   const update = useAtomCommand(serverEnvironment.updateMcpServer, { reportFailure: false });
   const [busy, setBusy] = useState(false);
-  const run = async (
-    targets: ReadonlyArray<{
-      readonly environmentId: EnvironmentId;
-      readonly id: string;
-      readonly name: string;
-      readonly version: string;
-      readonly option: McpInstallOption;
-    }>,
-  ) => {
+  const run = async () => {
+    if (!available?.continues) return;
+    const {
+      id,
+      version,
+      continues: { artifact, variant },
+    } = available;
     setBusy(true);
-    await Promise.all(
-      targets.map(async ({ environmentId, id, name, version, option }) => {
-        const result = await update({
-          environmentId,
-          input: {
-            id,
-            artifact: option.artifact,
-            ...(option.variant === undefined ? {} : { variant: option.variant }),
-          },
-        });
-        if (result._tag === "Failure") {
-          toastManager.add({
-            type: "error",
-            title: gt("{name} was not updated", { name }),
-            description: formatEnvironmentQueryError(result.cause),
-          });
-        } else if (result.value.missing.length > 0) {
-          toastManager.add({
-            type: "warning",
-            title: gt("{name} updated to {version}", { name, version }),
-            description: gt("It starts once you set {settings}.", {
-              settings: result.value.missing.join(", "),
-            }),
-          });
-        } else {
-          toastManager.add({
-            type: "success",
-            title: gt("{name} updated to {version}", { name, version }),
-          });
-        }
-      }),
-    );
+    const result = await update({
+      environmentId,
+      input: { id, artifact, ...(variant === undefined ? {} : { variant }) },
+    });
     setBusy(false);
+    if (result._tag === "Failure") {
+      toastManager.add({
+        type: "error",
+        title: gt("{name} was not updated", { name }),
+        description: formatEnvironmentQueryError(result.cause),
+      });
+      return;
+    }
+    const title = gt("{name} updated to {version}", { name, version });
+    const { missing } = result.value;
+    toastManager.add(
+      missing.length === 0
+        ? { type: "success", title }
+        : {
+            type: "warning",
+            title,
+            description: gt("It starts once you set {settings}.", { settings: missing.join(", ") }),
+          },
+    );
   };
   return { run, busy };
 }

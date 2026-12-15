@@ -983,10 +983,14 @@ export function createServerEnvironmentAtoms<R, E>(
     tag: WS_METHODS.serverListMcpServerUpdates,
     staleTimeMs: 5 * 60_000,
   });
-  // An install, update or removal changes which servers have updates, so the list is read again.
+  const mcpServerConcurrency = {
+    mode: "singleFlight" as const,
+    key: ({ environmentId, input }: { environmentId: EnvironmentId; input: { id: string } }) =>
+      `${environmentId}:${input.id}`,
+  };
   const refreshMcpServerUpdates = (
+    { environmentId }: { environmentId: EnvironmentId },
     registry: AtomRegistry.AtomRegistry,
-    environmentId: EnvironmentId,
   ) => Effect.sync(() => registry.refresh(mcpServerUpdates({ environmentId, input: {} })));
 
   const configProjectionFamily = Atom.family((environmentId: EnvironmentId) =>
@@ -1928,61 +1932,40 @@ export function createServerEnvironmentAtoms<R, E>(
     installMcpServer: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:mcp-catalog:install",
       tag: WS_METHODS.serverInstallMcpServer,
-      onSuccess: ({ environmentId }, registry) => refreshMcpServerUpdates(registry, environmentId),
-      concurrency: {
-        mode: "singleFlight",
-        key: ({ environmentId, input }) => `${environmentId}:${input.id}`,
-      },
+      onSuccess: refreshMcpServerUpdates,
+      concurrency: mcpServerConcurrency,
     }),
     updateMcpServer: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:mcp-catalog:update",
       tag: WS_METHODS.serverUpdateMcpServer,
-      onSuccess: ({ environmentId }, registry) => refreshMcpServerUpdates(registry, environmentId),
-      concurrency: {
-        mode: "singleFlight",
-        key: ({ environmentId, input }) => `${environmentId}:${input.id}`,
-      },
+      onSuccess: refreshMcpServerUpdates,
+      concurrency: mcpServerConcurrency,
     }),
     removeMcpServer: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:mcp-catalog:remove",
       tag: WS_METHODS.serverRemoveMcpServer,
-      onSuccess: ({ environmentId }, registry) => refreshMcpServerUpdates(registry, environmentId),
-      concurrency: {
-        mode: "singleFlight",
-        key: ({ environmentId, input }) => `${environmentId}:${input.id}`,
-      },
+      onSuccess: refreshMcpServerUpdates,
+      concurrency: mcpServerConcurrency,
     }),
     restartMcpServer: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:mcp-servers:restart",
       tag: WS_METHODS.serverRestartMcpServer,
-      concurrency: {
-        mode: "singleFlight",
-        key: ({ environmentId, input }) => `${environmentId}:${input.id}`,
-      },
+      concurrency: mcpServerConcurrency,
     }),
     mcpServerSignInStart: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:mcp-servers:sign-in-start",
       tag: WS_METHODS.serverMcpServerSignInStart,
-      concurrency: {
-        mode: "singleFlight",
-        key: ({ environmentId, input }) => `${environmentId}:${input.id}`,
-      },
+      concurrency: mcpServerConcurrency,
     }),
     mcpServerSignInComplete: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:mcp-servers:sign-in-complete",
       tag: WS_METHODS.serverMcpServerSignInComplete,
-      concurrency: {
-        mode: "singleFlight",
-        key: ({ environmentId, input }) => `${environmentId}:${input.id}`,
-      },
+      concurrency: mcpServerConcurrency,
     }),
     mcpServerSignOut: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:mcp-servers:sign-out",
       tag: WS_METHODS.serverMcpServerSignOut,
-      concurrency: {
-        mode: "singleFlight",
-        key: ({ environmentId, input }) => `${environmentId}:${input.id}`,
-      },
+      concurrency: mcpServerConcurrency,
     }),
     listAcpRegistrySessions: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:acp-registry:list-sessions",

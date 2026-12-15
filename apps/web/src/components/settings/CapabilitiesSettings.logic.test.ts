@@ -29,21 +29,25 @@ const entry = (
   ...overrides,
 });
 
-const remote = (unsupported?: string) => ({
-  artifact: { kind: "registry" as const, version: "1.0.0" },
-  key: "remote acme",
-  variant: { kind: "remote" as const, index: 0 },
-  kind: "remote" as const,
-  label: "https://mcp.acme.dev",
-  fields: [],
-  ...(unsupported === undefined ? {} : { unsupported }),
-});
-
-const catalogItem = (name: string, registry: "official" | "github"): McpCatalogItem => ({
+const catalogItem = (
+  name: string,
+  registry: "official" | "github",
+  unsupported?: string,
+): McpCatalogItem => ({
   listing: { kind: "registry", registry, name },
   name,
   displayName: name,
-  options: [remote()],
+  options: [
+    {
+      artifact: { kind: "registry", version: "1.0.0" },
+      key: "remote acme",
+      variant: { kind: "remote", index: 0 },
+      kind: "remote",
+      label: "https://mcp.acme.dev",
+      fields: [],
+      ...(unsupported === undefined ? {} : { unsupported }),
+    },
+  ],
 });
 
 describe("newServerId", () => {
@@ -126,66 +130,56 @@ describe("readCustomServer", () => {
 });
 
 describe("mergeCatalogItems", () => {
+  const github = catalogItem("b", "github");
+  const official = catalogItem("b", "official");
+  const listings = [github.listing, official.listing];
+
   it.each([
     { lists: [[], []], expected: [] },
-    { lists: [[catalogItem("a", "github")], [catalogItem("b", "official")]], expected: ["a", "b"] },
+    { lists: [[catalogItem("a", "github")], [official]], expected: ["a", "b"] },
     {
       lists: [
-        [catalogItem("a", "github"), catalogItem("b", "github")],
-        [catalogItem("b", "official"), catalogItem("c", "official")],
+        [catalogItem("a", "github"), github],
+        [official, catalogItem("c", "official")],
       ],
       expected: ["a", "b", "c"],
     },
   ])("shows a server both registries list alike once", ({ lists, expected }) => {
     const merged = mergeCatalogItems(lists);
     expect(merged.map(({ item }) => item.name)).toEqual(expected);
-    if (merged.length === 3) {
-      // The row stands for both registries' listings, so an install from either counts.
-      expect(merged[1]?.listings).toEqual([
-        expect.objectContaining({ registry: "github" }),
-        expect.objectContaining({ registry: "official" }),
-      ]);
-    }
+    if (expected.length === 3) expect(merged[1]?.listings).toEqual(listings);
   });
 
   it("shows both listings of a name when they offer different things", () => {
-    const merged = mergeCatalogItems([
-      [{ ...catalogItem("a", "github"), options: [remote("This remote uses sse.")] }],
-      [catalogItem("a", "official")],
-    ]);
-    expect(merged.map(({ item }) => item.listing)).toEqual([
-      expect.objectContaining({ registry: "github" }),
-      expect.objectContaining({ registry: "official" }),
-    ]);
+    const alternate = catalogItem("b", "github", "This remote uses sse.");
+    const merged = mergeCatalogItems([[alternate], [official]]);
+    expect(merged.map(({ item }) => item.listing)).toEqual(listings);
   });
 });
 
 describe("groupInstalledServers", () => {
+  const installed = (id: string, ...entries: RegisteredMcpServerEntry[]) => ({
+    environmentId: EnvironmentId.make(id),
+    entries,
+  });
+  const notes = entry("notes");
+  const both = { id: notes.id, environments: ["one", "two"] };
   it.each([
     { perEnvironment: [], expected: [] },
     {
-      perEnvironment: [
-        { environmentId: EnvironmentId.make("one"), entries: [entry("notes"), entry("docs")] },
-        { environmentId: EnvironmentId.make("two"), entries: [entry("notes")] },
-      ],
-      expected: [
-        { id: "notes", environments: ["one", "two"] },
-        { id: "docs", environments: ["one"] },
-      ],
+      perEnvironment: [installed("one", notes, entry("docs")), installed("two", notes)],
+      expected: [both, { id: "docs", environments: ["one"] }],
     },
     {
-      perEnvironment: [
-        { environmentId: EnvironmentId.make("one"), entries: [entry("notes", { name: "Notes" })] },
-        { environmentId: EnvironmentId.make("two"), entries: [entry("notes")] },
-      ],
-      expected: [{ id: "notes", environments: ["one", "two"] }],
+      perEnvironment: [installed("one", { ...notes, name: "Notes" }), installed("two", notes)],
+      expected: [both],
     },
   ])("groups $expected across environments", ({ perEnvironment, expected }) => {
     const rows = groupInstalledServers(perEnvironment);
     expect(
-      rows.map((row) => ({
-        id: row.id,
-        environments: row.environments.map((member) => member.environmentId),
+      rows.map(({ id, environments }) => ({
+        id,
+        environments: environments.map((member) => member.environmentId),
       })),
     ).toEqual(expected);
   });

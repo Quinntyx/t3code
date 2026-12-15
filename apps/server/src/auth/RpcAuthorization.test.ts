@@ -853,45 +853,33 @@ it("requires read scope for scratch queries and operate scope for scratch writes
   );
 });
 
-describe("MCP directory search authorization", () => {
-  const group = WsRpcGroup.omit(
-    ...[...WsRpcGroup.requests.keys()].filter(
-      (
-        tag,
-      ): tag is Exclude<
-        keyof typeof RPC_REQUIRED_SCOPES,
-        typeof WS_METHODS.serverSearchMcpCatalog
-      > => tag !== WS_METHODS.serverSearchMcpCatalog,
-    ),
-  );
-
-  it.effect(
-    "lets readers browse registries but lists linked repositories only with settings write",
-    () =>
-      Effect.gen(function* () {
-        let handled = 0;
-        const client = yield* RpcTest.makeClient(group).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              group.toLayerHandler(WS_METHODS.serverSearchMcpCatalog, () =>
-                Effect.sync(() => {
-                  handled++;
-                  return { items: [], nextCursor: null, unavailable: [] };
-                }),
-              ),
-              RpcAuthorization.layer([AuthOrchestrationReadScope]),
+it.effect(
+  "lets readers browse public MCP registries but requires settings write for linked repositories",
+  () =>
+    Effect.gen(function* () {
+      const search = WS_METHODS.serverSearchMcpCatalog;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof search> => tag !== search,
+        ),
+      );
+      const handled: string[] = [];
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            group.toLayerHandler(search, ({ source }) =>
+              Effect.sync(() => {
+                handled.push(source);
+                return { items: [], nextCursor: null, unavailable: [] };
+              }),
             ),
+            RpcAuthorization.layer([AuthOrchestrationReadScope]),
           ),
-        );
-        yield* client[WS_METHODS.serverSearchMcpCatalog]({ source: "official", query: "" });
-        expect(handled).toBe(1);
-        // Linked repositories are read with this environment's forge credentials.
-        expect(
-          yield* client[WS_METHODS.serverSearchMcpCatalog]({ source: "linked", query: "" }).pipe(
-            Effect.flip,
-          ),
-        ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
-        expect(handled).toBe(1);
-      }),
-  );
-});
+        ),
+      );
+      yield* client[search]({ source: "official", query: "" });
+      const denied = yield* Effect.flip(client[search]({ source: "linked", query: "" }));
+      expect(denied).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
+      expect(handled).toEqual(["official"]);
+    }),
+);

@@ -1,15 +1,20 @@
+import {
+  names,
+  fileReply,
+  mockHttp,
+  json,
+  serverJson,
+  mcpbManifest,
+  type Sent,
+  type Reply,
+} from "@t3tools/source-control-testing/mcpDiscovery";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
-import { FetchHttpClient } from "effect/http";
-import { ChildProcessSpawner } from "effect/process";
-import * as Schema from "effect/Schema";
 
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
-import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
@@ -19,33 +24,6 @@ import * as GitHubCredentials from "./GitHubCredentials.ts";
 import * as gitHubMcpDiscovery from "./gitHubMcpDiscovery.ts";
 import * as GitHubQuota from "./GitHubQuota.ts";
 import * as GitHubRest from "./GitHubRest.ts";
-
-interface Reply {
-  readonly status?: number;
-  readonly headers?: Record<string, string>;
-  readonly body: string;
-}
-
-interface Sent {
-  readonly url: string;
-  readonly method: string;
-  readonly authorization: string | undefined;
-  readonly accept: string | undefined;
-  readonly query: unknown;
-}
-
-const serverJson = {
-  name: "tools",
-  version: "1.0.0",
-  packages: [{ registryType: "npm", identifier: "tools-mcp", version: "1.0.0" }],
-};
-
-const mcpbManifest = {
-  manifest_version: "0.3",
-  name: "notes-mcp",
-  version: "1.0.0",
-  server: { type: "node", mcp_config: { command: "node", args: ["server/index.js"] } },
-};
 
 const blob = (value: unknown) => ({
   byteSize: JSON.stringify(value).length,
@@ -64,25 +42,11 @@ const repository = (nameWithOwner: string, overrides: Record<string, unknown> = 
   ...overrides,
 });
 
-const page = (nodes: ReadonlyArray<unknown>, next: string | null = null) =>
-  JSON.stringify({
-    data: {
-      viewer: {
-        repositories: {
-          pageInfo: { hasNextPage: next !== null, endCursor: next },
-          nodes,
-        },
-      },
-    },
-  });
-
-const parseJson = Schema.decodeOption(Schema.fromJsonString(Schema.Unknown));
-
-const variablesOf = (sent: Sent) => {
-  const query = sent.query;
-  if (query === null || typeof query !== "object" || !("variables" in query)) return undefined;
-  return (query as { readonly variables?: { readonly cursor?: unknown } }).variables;
+const page = (nodes: ReadonlyArray<unknown>, next: string | null = null) => {
+  const pageInfo = { hasNextPage: next !== null, endCursor: next };
+  return json({ data: { viewer: { repositories: { pageInfo, nodes } } } });
 };
+const tool = (name: string) => repository(`acme/${name}`, { serverJson: blob(serverJson) });
 
 const settingsFor = (hosts: ReadonlyArray<string>) =>
   applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
@@ -91,61 +55,16 @@ const settingsFor = (hosts: ReadonlyArray<string>) =>
     },
   });
 
-function harness(
-  answer: (sent: Sent) => Reply,
-  options: { readonly hosts?: ReadonlyArray<string> } = {},
-) {
-  const requests: Array<Sent> = [];
-  const fake = async (input: string | URL | Request, init?: RequestInit) => {
-    const headers = Object.fromEntries(new Headers(init?.headers));
-    const body = init?.body;
-    const text =
-      body instanceof Uint8Array
-        ? new TextDecoder().decode(body)
-        : typeof body === "string"
-          ? body
-          : null;
-    const sent: Sent = {
-      url: String(input),
-      method: init?.method ?? "GET",
-      authorization: headers["authorization"],
-      accept: headers["accept"],
-      query: text === null ? null : (parseJson(text).pipe(Option.getOrUndefined) ?? null),
-    };
-    requests.push(sent);
-    const reply = answer(sent);
-    return new Response(reply.body, {
-      status: reply.status ?? 200,
-      headers: { "content-type": "application/json", ...reply.headers },
-    });
-  };
-  const transport = Layer.mergeAll(
-    FetchHttpClient.layer,
-    Layer.succeed(FetchHttpClient.Fetch, fake as typeof globalThis.fetch),
-  );
-  const run: SourceControlHost.SourceControlHost["Service"]["process"]["run"] = () =>
-    Effect.succeed({
-      exitCode: ChildProcessSpawner.ExitCode(0),
-      stdout: "",
-      stderr: "",
-      stdoutTruncated: false,
-      stderrTruncated: false,
-    });
+function harness(answer: (sent: Sent) => Reply, hosts = ["github.com"]) {
+  const { requests, transport } = mockHttp(answer);
+  const credential = {
+    token: Redacted.make("ghp_test"),
+    source: "settings",
+    fingerprint: "fingerprint",
+  } as const;
   const credentials = Layer.mock(GitHubCredentials.GitHubCredentials)({
-    saved: () =>
-      Effect.succeedSome({
-        host: "github.com",
-        token: Redacted.make("ghp_test"),
-        source: "settings",
-        fingerprint: "fingerprint",
-      }),
-    get: (host) =>
-      Effect.succeed({
-        host,
-        token: Redacted.make("ghp_test"),
-        source: "settings",
-        fingerprint: "fingerprint",
-      }),
+    saved: () => Effect.succeedSome({ ...credential, host: "github.com" }),
+    get: (host) => Effect.succeed({ ...credential, host }),
     fingerprint: () => Effect.succeed("fingerprint"),
     invalidate: () => Effect.void,
   });
@@ -163,25 +82,25 @@ function harness(
   const layer = Layer.mergeAll(
     rest,
     TestSourceControlHost.layer({
-      settings: settingsFor(options.hosts ?? ["github.com"]),
-      process: { run },
+      settings: settingsFor(hosts),
+      process: { run: () => Effect.succeed(TestSourceControlHost.processOutput("")) },
     }),
     transport,
     NodeServices.layer,
   );
-  return { layer, requests };
+  const list = (query = "", cursor?: string) =>
+    gitHubMcpDiscovery.make.pipe(
+      Effect.flatMap((driver) => driver.listRepositories({ query, cursor })),
+      Effect.provide(layer),
+    );
+  return { layer, requests, list };
 }
-
-const list = (query = "", cursor?: string) =>
-  gitHubMcpDiscovery.make.pipe(
-    Effect.flatMap((made) => made.listRepositories({ query, ...(cursor ? { cursor } : {}) })),
-  );
 
 describe("GitHub MCP discovery", () => {
   it.effect("keeps only repositories carrying a server.json, MCPB manifest, or .mcpb asset", () => {
-    const { layer, requests } = harness(() => ({
-      body: page([
-        repository("acme/tools", { serverJson: blob(serverJson) }),
+    const { list, requests } = harness(() =>
+      page([
+        tool("tools"),
         repository("acme/notes", { manifestJson: blob(mcpbManifest) }),
         repository("acme/bundle", {
           latestRelease: {
@@ -205,19 +124,14 @@ describe("GitHub MCP discovery", () => {
         }),
         repository("acme/plain"),
       ]),
-    }));
+    );
 
     return Effect.gen(function* () {
-      const result = yield* list().pipe(Effect.provide(layer));
+      const result = yield* list();
       expect(requests.map((sent) => sent.url)).toEqual(["https://api.github.com/graphql"]);
       expect(requests[0]!.method).toBe("POST");
       expect(requests[0]!.authorization).toBe("Bearer ghp_test");
-      expect(result.repositories.map((repo) => repo.repository)).toEqual([
-        "acme/tools",
-        "acme/notes",
-        "acme/bundle",
-        "acme/docs",
-      ]);
+      expect(names(result)).toEqual(["acme/tools", "acme/notes", "acme/bundle", "acme/docs"]);
       expect(result.unavailable).toEqual([]);
       expect(result.nextCursor).toBeNull();
       expect(result.repositories[0]).toMatchObject({
@@ -231,34 +145,23 @@ describe("GitHub MCP discovery", () => {
         tag: "v1.2.0",
         assetNames: ["notes.mcpb", "other.mcpb"],
       });
-      const byPath = yield* list("bundle").pipe(Effect.provide(layer));
-      expect(byPath.repositories.map((repo) => repo.repository)).toEqual(["acme/bundle"]);
-      const byDescription = yield* list("notebooks").pipe(Effect.provide(layer));
-      expect(byDescription.repositories.map((repo) => repo.repository)).toEqual(["acme/docs"]);
+      const byPath = yield* list("bundle");
+      expect(names(byPath)).toEqual(["acme/bundle"]);
+      const byDescription = yield* list("notebooks");
+      expect(names(byDescription)).toEqual(["acme/docs"]);
     });
   });
 
   it.effect("reads one repository with the same fields a listing reads", () => {
-    const { layer, requests } = harness((sent) => {
-      const variables = (sent.query as { readonly variables?: { readonly name?: unknown } } | null)
-        ?.variables;
-      return {
-        body: JSON.stringify({
-          data: {
-            repository:
-              variables?.name === "tool"
-                ? repository("acme/tool", { serverJson: blob(serverJson) })
-                : null,
-          },
-        }),
-      };
-    });
+    const { layer, requests } = harness(({ variables }) =>
+      json({ data: { repository: variables?.["name"] === "tool" ? tool("tool") : null } }),
+    );
 
     return Effect.gen(function* () {
       const made = yield* gitHubMcpDiscovery.make;
       const found = yield* made.readRepository({ host: "github.com", repository: "acme/tool" });
       expect(found).toMatchObject({ repository: "acme/tool", commit: "c0ffee", serverJson });
-      expect(requests[0]?.query).toMatchObject({ variables: { owner: "acme", name: "tool" } });
+      expect(requests[0]?.variables).toMatchObject({ owner: "acme", name: "tool" });
       expect(
         yield* made.readRepository({ host: "github.com", repository: "acme/gone" }),
       ).toBeUndefined();
@@ -266,50 +169,37 @@ describe("GitHub MCP discovery", () => {
   });
 
   it.effect("finds a repository whose only match is on a later page", () => {
-    const { layer, requests } = harness((sent) =>
-      variablesOf(sent)?.cursor === "page-2"
-        ? { body: page([repository("acme/needle", { serverJson: blob(serverJson) })]) }
-        : {
-            body: page(
-              Array.from({ length: 50 }, (_, index) =>
-                repository(`acme/filler-${index}`, { description: "Filler" }),
-              ),
-              "page-2",
-            ),
-          },
+    const filler = Array.from({ length: 50 }, (_, i) =>
+      repository(`acme/filler-${i}`, { description: "Filler" }),
+    );
+    const { list, requests } = harness(({ variables }) =>
+      variables?.["cursor"] === "page-2" ? page([tool("needle")]) : page(filler, "page-2"),
     );
 
     return Effect.gen(function* () {
-      const result = yield* list("needle").pipe(Effect.provide(layer));
-      expect(result.repositories.map((repo) => repo.repository)).toEqual(["acme/needle"]);
+      const result = yield* list("needle");
+      expect(names(result)).toEqual(["acme/needle"]);
       expect(result.nextCursor).toBeNull();
-      expect(requests.map((sent) => variablesOf(sent)?.cursor ?? null)).toEqual([null, "page-2"]);
+      expect(requests.map((sent) => sent.variables?.["cursor"] ?? null)).toEqual([null, "page-2"]);
     });
   });
 
   it.effect("resumes after the repository where the page limit stopped it", () => {
-    const qualifying = Array.from({ length: 21 }, (_, index) =>
-      repository(`acme/gen${index}`, { serverJson: blob(serverJson) }),
-    );
-    const { layer, requests } = harness((sent) =>
-      variablesOf(sent)?.cursor === "page-2"
-        ? { body: page([repository("acme/last", { serverJson: blob(serverJson) })]) }
-        : { body: page(qualifying, "page-2") },
+    const qualifying = Array.from({ length: 21 }, (_, i) => tool(`gen${i}`));
+    const { list, requests } = harness(({ variables }) =>
+      variables?.["cursor"] === "page-2" ? page([tool("last")]) : page(qualifying, "page-2"),
     );
 
     return Effect.gen(function* () {
-      const initial = yield* list().pipe(Effect.provide(layer));
+      const initial = yield* list();
       expect(initial.repositories).toHaveLength(20);
       expect(initial.repositories.at(-1)?.repository).toBe("acme/gen19");
       expect(initial.nextCursor).not.toBeNull();
 
-      const continued = yield* list("", initial.nextCursor ?? "").pipe(Effect.provide(layer));
-      expect(continued.repositories.map((repo) => repo.repository)).toEqual([
-        "acme/gen20",
-        "acme/last",
-      ]);
+      const continued = yield* list("", initial.nextCursor ?? "");
+      expect(names(continued)).toEqual(["acme/gen20", "acme/last"]);
       expect(continued.nextCursor).toBeNull();
-      expect(requests.map((sent) => variablesOf(sent)?.cursor ?? null)).toEqual([
+      expect(requests.map((sent) => sent.variables?.["cursor"] ?? null)).toEqual([
         null,
         null,
         "page-2",
@@ -318,159 +208,78 @@ describe("GitHub MCP discovery", () => {
   });
 
   it.effect("reports a host that failed while the others still list", () => {
-    const { layer } = harness(
-      (sent) =>
-        sent.url.startsWith("https://ghe.example.com")
+    const { list } = harness(
+      ({ url }) =>
+        url.startsWith("https://ghe.example.com")
           ? { status: 500, body: "{}" }
-          : { body: page([repository("acme/tools", { serverJson: blob(serverJson) })]) },
-      { hosts: ["github.com", "ghe.example.com"] },
+          : page([tool("tools")]),
+      ["github.com", "ghe.example.com"],
     );
 
     return Effect.gen(function* () {
-      const result = yield* list().pipe(Effect.provide(layer));
-      expect(result.repositories.map((repo) => repo.repository)).toEqual(["acme/tools"]);
+      const result = yield* list();
+      expect(names(result)).toEqual(["acme/tools"]);
       expect(result.unavailable).toHaveLength(1);
       expect(result.unavailable[0]!.host).toBe("ghe.example.com");
       expect(result.unavailable[0]!.message).not.toContain("ghp_test");
     });
   });
 
-  it.effect("downloads a release asset through its REST asset URL", () => {
-    const { layer, requests } = harness((sent) => {
-      if (sent.url.endsWith("/releases/tags/v1.2.0")) {
-        return { body: JSON.stringify({ assets: [{ id: 7, name: "notes.mcpb" }] }) };
-      }
-      return { body: "bundle-bytes", headers: { "content-type": "application/octet-stream" } };
-    });
-
-    return Effect.gen(function* () {
-      const bytes = yield* gitHubMcpDiscovery.make.pipe(
-        Effect.flatMap((made) =>
-          made.download({
-            host: "github.com",
-            repository: "acme/bundle",
-            artifact: { kind: "release-asset", tag: "v1.2.0", assetName: "notes.mcpb" },
-            maxBytes: 1_024,
-          }),
-        ),
-        Effect.provide(layer),
+  const releases = "https://api.github.com/repos/acme/bundle/releases";
+  const asset = [`${releases}/tags/v1.2.0`, `${releases}/assets/7`];
+  const external = [
+    "https://cdn.example.com/notes.mcpb",
+    "https://github.com/acme/other/releases/download/v1.2.0/notes.mcpb",
+  ];
+  it.effect.each([
+    { artifact: { kind: "release-asset", tag: "v1.2.0", assetName: "notes.mcpb" }, urls: asset },
+    {
+      artifact: {
+        kind: "url",
+        url: "https://github.com/acme/bundle/releases/download/v1.2.0/notes.mcpb",
+      },
+      urls: asset,
+    },
+    {
+      artifact: { kind: "archive", commit: "c0ffee" },
+      urls: ["https://api.github.com/repos/acme/bundle/zipball/c0ffee"],
+    },
+    ...external.map((url) => ({ artifact: { kind: "url" as const, url }, urls: [url] })),
+  ] as const)(
+    "downloads $artifact with credentials only on its own API paths",
+    ({ artifact, urls }) => {
+      const { layer, requests } = harness(({ url }) =>
+        url === asset[0] ? json({ assets: [{ id: 7, name: "notes.mcpb" }] }) : fileReply(artifact),
       );
-      expect(new TextDecoder().decode(bytes)).toBe("bundle-bytes");
-      expect(requests.map((sent) => sent.url)).toEqual([
-        "https://api.github.com/repos/acme/bundle/releases/tags/v1.2.0",
-        "https://api.github.com/repos/acme/bundle/releases/assets/7",
-      ]);
-      expect(requests[1]!.authorization).toBe("Bearer ghp_test");
-      expect(requests[1]!.accept).toBe("application/octet-stream");
-    });
-  });
-
-  it.effect("downloads the archive of a repository at a commit", () => {
-    const { layer, requests } = harness(() => ({
-      body: "zip-bytes",
-      headers: { "content-type": "application/zip" },
-    }));
-
-    return Effect.gen(function* () {
-      const bytes = yield* gitHubMcpDiscovery.make.pipe(
-        Effect.flatMap((made) =>
-          made.download({
-            host: "github.com",
-            repository: "acme/tools",
-            artifact: { kind: "archive", commit: "c0ffee" },
-            maxBytes: 1_024,
-          }),
-        ),
-        Effect.provide(layer),
-      );
-      expect(new TextDecoder().decode(bytes)).toBe("zip-bytes");
-      expect(requests.map((sent) => sent.url)).toEqual([
-        "https://api.github.com/repos/acme/tools/zipball/c0ffee",
-      ]);
-      expect(requests[0]!.authorization).toBe("Bearer ghp_test");
-    });
-  });
+      return Effect.gen(function* () {
+        const driver = yield* gitHubMcpDiscovery.make;
+        const bytes = yield* driver.download({
+          host: "github.com",
+          repository: "acme/bundle",
+          artifact,
+          maxBytes: 1024,
+        });
+        expect(new TextDecoder().decode(bytes)).toBe("file-bytes");
+        expect(requests.map((r) => [r.url, r.authorization])).toEqual(
+          urls.map((url) => [url, external.includes(url) ? undefined : "Bearer ghp_test"]),
+        );
+        if (urls.length === 2) expect(requests[1]?.accept).toBe("application/octet-stream");
+      }).pipe(Effect.provide(layer));
+    },
+  );
 
   it.effect("reads a whole listing page in one request, since its root files come with it", () => {
-    const nodes = Array.from({ length: 50 }, (_, index) =>
-      repository(
-        `acme/repo${index}`,
-        index === 24 || index === 45 ? { serverJson: blob(serverJson) } : {},
-      ),
-    );
-    const { layer, requests } = harness(() => ({ body: page(nodes) }));
+    const nodes = Array.from({ length: 50 }, (_, index) => {
+      const name = `repo${index}`;
+      return index === 24 || index === 45 ? tool(name) : repository(`acme/${name}`);
+    });
+    const { list, requests } = harness(() => page(nodes));
 
     return Effect.gen(function* () {
-      const listed = yield* list().pipe(Effect.provide(layer));
-      expect(listed.repositories.map((repo) => repo.repository)).toEqual([
-        "acme/repo24",
-        "acme/repo45",
-      ]);
+      const listed = yield* list();
+      expect(names(listed)).toEqual(["acme/repo24", "acme/repo45"]);
       expect(listed.nextCursor).toBeNull();
       expect(requests).toHaveLength(1);
     });
   });
-
-  it.effect("downloads the url artifact of the repository's own release download", () => {
-    const { layer, requests } = harness((sent) => {
-      if (sent.url.endsWith("/releases/tags/v1.2.0")) {
-        return { body: JSON.stringify({ assets: [{ id: 7, name: "notes.mcpb" }] }) };
-      }
-      return { body: "bundle-bytes", headers: { "content-type": "application/octet-stream" } };
-    });
-
-    return Effect.gen(function* () {
-      const bytes = yield* gitHubMcpDiscovery.make.pipe(
-        Effect.flatMap((made) =>
-          made.download({
-            host: "github.com",
-            repository: "acme/bundle",
-            artifact: {
-              kind: "url",
-              url: "https://github.com/acme/bundle/releases/download/v1.2.0/notes.mcpb",
-            },
-            maxBytes: 1_024,
-          }),
-        ),
-        Effect.provide(layer),
-      );
-      expect(new TextDecoder().decode(bytes)).toBe("bundle-bytes");
-      expect(requests.map((sent) => [sent.url, sent.authorization])).toEqual([
-        ["https://api.github.com/repos/acme/bundle/releases/tags/v1.2.0", "Bearer ghp_test"],
-        ["https://api.github.com/repos/acme/bundle/releases/assets/7", "Bearer ghp_test"],
-      ]);
-    });
-  });
-
-  it.effect(
-    "downloads a url artifact that is not this repository's release without credentials",
-    () => {
-      const { layer, requests } = harness(() => ({
-        body: "bundle-bytes",
-        headers: { "content-type": "application/octet-stream" },
-      }));
-
-      return Effect.gen(function* () {
-        const made = yield* gitHubMcpDiscovery.make.pipe(Effect.provide(layer));
-        for (const url of [
-          "https://cdn.example.com/notes.mcpb",
-          "https://github.com/acme/other/releases/download/v1.2.0/notes.mcpb",
-        ]) {
-          const bytes = yield* made
-            .download({
-              host: "github.com",
-              repository: "acme/bundle",
-              artifact: { kind: "url", url },
-              maxBytes: 1_024,
-            })
-            .pipe(Effect.provide(layer));
-          expect(new TextDecoder().decode(bytes)).toBe("bundle-bytes");
-        }
-        expect(requests.map((sent) => [sent.url, sent.authorization])).toEqual([
-          ["https://cdn.example.com/notes.mcpb", undefined],
-          ["https://github.com/acme/other/releases/download/v1.2.0/notes.mcpb", undefined],
-        ]);
-      });
-    },
-  );
 });

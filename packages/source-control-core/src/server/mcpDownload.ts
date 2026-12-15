@@ -3,14 +3,30 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import { type HttpClient } from "effect/http";
 import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { type CredentialBinding, withCredential } from "./credentialedFetch.ts";
 
 const DOWNLOAD_TIMEOUT = Duration.seconds(60);
 
-const isMcpCatalogError = Schema.is(McpCatalogError);
+/** Stop at the first chunk beyond the budget. Never return a truncated manifest or bundle. */
+export const readMcpBytes = Effect.fn("McpDownload.readMcpBytes")(function* <E>(
+  stream: Stream.Stream<Uint8Array, E>,
+  maxBytes: number,
+) {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  yield* Stream.runForEachWhile(stream, (chunk) =>
+    Effect.sync(() => {
+      size += chunk.byteLength;
+      if (size > maxBytes) return false;
+      chunks.push(chunk);
+      return true;
+    }),
+  );
+  return size > maxBytes ? undefined : Buffer.concat(chunks, size);
+});
+
 const failed = (message: string) => new McpCatalogError({ reason: "unavailable", message });
 
 /** Downloads at most `maxBytes` from `url`, with `credential` sent only inside its binding. */
@@ -32,32 +48,15 @@ export const downloadMcpArtifact = Effect.fn("McpDownload.downloadMcpArtifact")(
   if (response.status < 200 || response.status >= 300) {
     return yield* failed(`${input.label} answered ${response.status} for the download.`);
   }
-  const chunks: Array<Uint8Array> = [];
-  let total = 0;
-  const read = yield* response.stream.pipe(
-    Stream.runForEach((chunk) =>
-      Effect.suspend(() => {
-        total += chunk.byteLength;
-        if (total > input.maxBytes) {
-          return Effect.fail(
-            failed(`The download is larger than ${Math.round(input.maxBytes / 2 ** 20)} MiB.`),
-          );
-        }
-        chunks.push(chunk);
-        return Effect.void;
-      }),
-    ),
-    Effect.mapError((error) =>
-      isMcpCatalogError(error) ? error : failed(`The download from ${input.label} broke off.`),
-    ),
+  const read = yield* readMcpBytes(response.stream, input.maxBytes).pipe(
+    Effect.mapError(() => failed(`The download from ${input.label} broke off.`)),
     Effect.timeoutOption(DOWNLOAD_TIMEOUT),
   );
   if (Option.isNone(read)) return yield* failed(`The download from ${input.label} timed out.`);
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
+  if (read.value === undefined) {
+    return yield* failed(
+      `The download is larger than ${Math.round(input.maxBytes / 2 ** 20)} MiB.`,
+    );
   }
-  return bytes;
+  return read.value;
 });

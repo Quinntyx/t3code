@@ -4,7 +4,6 @@ import type {
   McpInstallOption,
   McpListingId,
   McpServerUpdate,
-  McpVariantRef,
   RegisteredMcpServerMetadata,
   SourceControlProviderKind,
 } from "@t3tools/contracts";
@@ -16,17 +15,13 @@ import {
   parseMcpRegistration,
 } from "@t3tools/shared/mcpRegistration";
 import type { SourceControlMcpRepository } from "@t3tools/source-control-core/server/driver";
-import { isMcpbManifest } from "@t3tools/source-control-core/server/mcpDiscovery";
+import {
+  asArray,
+  asRecord,
+  isMcpbManifest,
+} from "@t3tools/source-control-core/server/mcpDiscovery";
+import { isReadonlyArrayNonEmpty } from "effect/Array";
 
-/**
- * What a directory listing offers, read from a registry entry or a repository: the same for every
- * environment that reads it. Whether an option runs on one machine is judged by that machine.
- */
-
-export const asRecord = (value: unknown): Readonly<Record<string, unknown>> | undefined =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Readonly<Record<string, unknown>>)
-    : undefined;
 export const asString = (value: unknown) => (typeof value === "string" ? value : undefined);
 const webUrl = (value: unknown) => {
   const parsed = URL.parse(asString(value) ?? "");
@@ -37,8 +32,6 @@ const webUrl = (value: unknown) => {
 
 export const same = (left: unknown, right: unknown) =>
   JSON.stringify(left) === JSON.stringify(right);
-
-export const listingKey = (listing: McpListingId) => JSON.stringify(listing);
 
 /** A registry entry wraps its `server.json` as `server`, beside registry metadata. */
 export const serverOf = (entry: unknown) => {
@@ -73,9 +66,6 @@ export const registryItem = (
   };
 };
 
-export const asArray = (value: unknown): ReadonlyArray<unknown> =>
-  Array.isArray(value) ? value : [];
-
 /**
  * The version `artifact` installs, as a label: the registry's; a release's tag; a `server.json`'s
  * own `version`; or a repository's files at a commit, after their manifest's `version`, since
@@ -104,20 +94,13 @@ export const versionOf = (
 /** Whether a registration was installed from exactly this listing, content and entry. */
 export const selects = (
   metadata: RegisteredMcpServerMetadata | undefined,
-  listing: McpListingId,
-  artifact: McpArtifact,
-  variant: McpVariantRef | undefined,
+  { listing, artifact, variant }: RegisteredMcpServerMetadata,
 ) =>
   same(metadata?.listing, listing) &&
   same(metadata?.artifact, artifact) &&
   same(metadata?.variant, variant);
 
-/**
- * Whether `artifact` is later content of the same kind than what `metadata` installed: a higher
- * semver for a registry version, a release tag or a `server.json`, whose packages are what runs;
- * another commit for a repository's files. Anything else, a version that is not semver included,
- * is not an update.
- */
+// Registry, release and file installs follow semver. Source archives follow the commit.
 export const isLater = (
   artifact: McpArtifact,
   version: string | undefined,
@@ -125,29 +108,16 @@ export const isLater = (
 ) => {
   const installed = metadata?.artifact;
   if (installed === undefined || installed.kind !== artifact.kind) return false;
-  switch (artifact.kind) {
-    case "registry":
-    case "release":
-    case "file":
-      return (
-        version !== undefined &&
-        metadata?.version !== undefined &&
-        isNewerMcpVersion(version, metadata.version)
-      );
-    case "archive":
-      return installed.kind === "archive" && installed.commit !== artifact.commit;
-  }
+  if (artifact.kind === "archive")
+    return installed.kind === "archive" && installed.commit !== artifact.commit;
+  return (
+    version !== undefined &&
+    metadata?.version !== undefined &&
+    isNewerMcpVersion(version, metadata.version)
+  );
 };
 
-const sameVariant = (option: McpInstallOption, metadata: RegisteredMcpServerMetadata) =>
-  same(option.variant, metadata.variant);
-
-/**
- * The update a listing's current `options` hold for what `metadata` installed, on a machine named
- * as Node names it: later content of the kind installed that runs there. It continues the install
- * when exactly one such option runs the same thing; otherwise it only reports the later version.
- * An install that recorded no key is not followed.
- */
+// A different package or endpoint is advertised but cannot replace the installed one.
 export const updateOf = (
   metadata: RegisteredMcpServerMetadata | undefined,
   options: ReadonlyArray<McpInstallOption>,
@@ -160,64 +130,47 @@ export const updateOf = (
       mcpOptionProblem(option, platform, arch) === undefined &&
       isLater(option.artifact, option.version, metadata),
   );
-  const same = later.filter((option) => option.key === metadata.key);
-  // Of several running the same thing, the entry installed continues; otherwise none can say.
+  const matches = later.filter((option) => option.key === metadata.key);
   const continues =
-    same.length === 1 ? same[0] : same.find((option) => sameVariant(option, metadata));
-  const target = continues ?? later[0];
-  if (target?.version === undefined) return undefined;
-  return continues === undefined
-    ? { version: target.version }
-    : { version: target.version, continues };
+    matches.length === 1
+      ? matches[0]
+      : matches.find((option) => same(option.variant, metadata.variant));
+  const version = (continues ?? later[0])?.version;
+  return version === undefined ? undefined : { version, ...(continues && { continues }) };
 };
 
-/**
- * A repository's row, with every way it can be installed side by side: each entry of its root
- * `server.json`, its latest release's bundles, and its source files with their MCPB manifest.
- */
 export const repositoryItem = (
   provider: SourceControlProviderKind,
   repo: SourceControlMcpRepository,
 ): McpCatalogItem | undefined => {
   const manifest = isMcpbManifest(repo.manifest) ? repo.manifest : undefined;
-  const fromFile: McpArtifact = { kind: "file", commit: repo.commit };
-  const fromArchive: McpArtifact = { kind: "archive", commit: repo.commit };
-  const release = repo.release;
-  const fromRelease: McpArtifact | undefined =
-    release === undefined || release.assetNames.length === 0
-      ? undefined
-      : {
-          kind: "release",
-          tag: release.tag,
-          assetNames: release.assetNames as readonly [string, ...Array<string>],
-        };
-  const options: ReadonlyArray<McpInstallOption> = [
-    ...(repo.serverJson === undefined
-      ? []
-      : mcpDocumentOptions(
-          repo.serverJson,
-          fromFile,
-          versionOf(provider, fromFile, repo.serverJson),
-        )),
-    ...(fromRelease === undefined
-      ? []
-      : [
-          {
-            artifact: fromRelease,
-            key: mcpBundleKey(fromRelease),
-            kind: "bundle" as const,
-            label: fromRelease.tag,
-            files: fromRelease.assetNames,
-            ...(versionOf(provider, fromRelease, undefined) === undefined
-              ? {}
-              : { version: versionOf(provider, fromRelease, undefined)! }),
-          },
-        ]),
-    // Last: the files run only when the repository commits what its manifest starts.
-    ...(manifest === undefined
-      ? []
-      : mcpDocumentOptions(manifest, fromArchive, versionOf(provider, fromArchive, manifest))),
-  ];
+  const options: McpInstallOption[] = [];
+  const addDocument = (kind: "file" | "archive", document: unknown) => {
+    const artifact: McpArtifact = { kind, commit: repo.commit };
+    options.push(
+      ...mcpDocumentOptions(document, artifact, versionOf(provider, artifact, document)),
+    );
+  };
+  if (repo.serverJson !== undefined) addDocument("file", repo.serverJson);
+  const { release } = repo;
+  if (release && isReadonlyArrayNonEmpty(release.assetNames)) {
+    const artifact: McpArtifact = {
+      kind: "release",
+      tag: release.tag,
+      assetNames: release.assetNames,
+    };
+    const version = versionOf(provider, artifact, undefined);
+    options.push({
+      artifact,
+      key: mcpBundleKey(artifact),
+      kind: "bundle",
+      label: release.tag,
+      files: release.assetNames,
+      ...(version === undefined ? {} : { version }),
+    });
+  }
+  // Last: the files run only when the repository commits what its manifest starts.
+  if (manifest !== undefined) addDocument("archive", manifest);
   if (options.length === 0) return undefined;
   const named = parseMcpRegistration(repo.serverJson ?? manifest);
   return {

@@ -56,7 +56,6 @@ export const MCP_DISCOVERY_SCAN_LIMIT = 500;
 /** Inspecting a repository costs requests of its own, so a call inspects at most this many. */
 export const MCP_DISCOVERY_INSPECT_LIMIT = 25;
 
-/** A repository with an MCP server that the environment's own forge account can read. */
 export interface SourceControlMcpRepository {
   readonly host: string;
   /** `owner/name`, or the forge's own full path. */
@@ -66,9 +65,7 @@ export interface SourceControlMcpRepository {
   readonly isPrivate: boolean;
   /** The default branch's head commit, which the root files were read at. */
   readonly commit: string;
-  /** Root `server.json`, parsed, when present. */
   readonly serverJson?: unknown;
-  /** Root `manifest.json`, parsed, when present. */
   readonly manifest?: unknown;
   /** The latest release, when it has `.mcpb` assets. */
   readonly release?:
@@ -78,19 +75,12 @@ export interface SourceControlMcpRepository {
 
 export type SourceControlMcpArtifact =
   | { readonly kind: "release-asset"; readonly tag: string; readonly assetName: string }
-  /** The repository's files at a commit, as a zip archive. */
   | { readonly kind: "archive"; readonly commit: string }
   /** A bundle the repository's own `server.json` names by address, such as its release download. */
   | { readonly kind: "url"; readonly url: string };
 
-/** Finds and fetches MCP servers in repositories, with this environment's forge credentials. */
 export interface SourceControlMcpDiscovery {
-  /**
-   * Repositories matching `query` with a root `server.json`, MCPB `manifest.json` or `.mcpb` release
-   * assets. Scans in order, inspecting only matches, until `MCP_DISCOVERY_PAGE_SIZE` are found,
-   * `MCP_DISCOVERY_INSPECT_LIMIT` inspected or `MCP_DISCOVERY_SCAN_LIMIT` examined; `nextCursor`
-   * resumes. Unreadable hosts go in `unavailable`.
-   */
+  /** Bound scans and inspections separately. Resume via nextCursor even on an empty page. */
   readonly listRepositories: (input: {
     readonly query: string;
     readonly cursor?: string | undefined;
@@ -102,15 +92,11 @@ export interface SourceControlMcpDiscovery {
     },
     McpCatalogError
   >;
-  /**
-   * `repository` described as `listRepositories` would describe it, read now at its default
-   * branch's head; undefined when it has no MCP files or the account cannot read it.
-   */
+  /** Read the current default branch. Missing or inaccessible repositories return undefined. */
   readonly readRepository: (input: {
     readonly host: string;
     readonly repository: string;
   }) => Effect.Effect<SourceControlMcpRepository | undefined, McpCatalogError>;
-  /** A root file of `repository` at `commit`, parsed as JSON. */
   readonly readRootFile: (input: {
     readonly host: string;
     readonly repository: string;
@@ -133,7 +119,6 @@ export interface SourceControlDriverInstance {
   readonly pullRequests: PullRequestProviderApi | null;
   /** Absent for a host whose issues this build cannot read. */
   readonly issues?: IssueTrackerApi;
-  /** Absent for a forge whose repositories this build does not search for MCP servers. */
   readonly mcpDiscovery?: SourceControlMcpDiscovery;
   /**
    * Fetches media the definition's `mediaUrl` claimed, with the credential the host serves it

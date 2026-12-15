@@ -1,7 +1,6 @@
 import {
   maxMcpToolPrefixLength,
   type EnvironmentId,
-  type McpServerRuntimeState,
   type RegisteredMcpServerEdit,
   type RegisteredMcpServerEntry,
 } from "@t3tools/contracts";
@@ -15,7 +14,7 @@ import { useState } from "react";
 import { serverEnvironment } from "../../state/server";
 import { formatEnvironmentQueryError } from "../../state/query";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { Badge } from "../ui/badge";
+import { McpServerStatus } from "./McpServerStatus";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
@@ -33,7 +32,6 @@ export function McpServerSettingsPanel() {
   const gt = useGT();
   const { serverId } = useParams({ from: "/_chat/settings/mcp/$serverId" });
   const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
   const { environment, scope } = useSettingsScope();
   const entry = settings.registeredMcpServers.find((server) => server.id === serverId);
 
@@ -67,10 +65,10 @@ export function McpServerSettingsPanel() {
 
   return (
     <ServerDetail
+      key={`${environment.environmentId}:${entry.id}`}
       entry={entry}
       others={settings.registeredMcpServers.filter((server) => server.id !== entry.id)}
       environmentId={environment.environmentId}
-      onSave={(edit) => updateSettings({ registeredMcpServers: { [entry.id]: edit } })}
     />
   );
 }
@@ -79,17 +77,19 @@ function ServerDetail({
   entry,
   others,
   environmentId,
-  onSave,
 }: {
   readonly entry: RegisteredMcpServerEntry;
   readonly others: ReadonlyArray<RegisteredMcpServerEntry>;
   readonly environmentId: EnvironmentId;
-  readonly onSave: (edit: RegisteredMcpServerEdit) => void;
 }) {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
-  const restart = useAtomCommand(serverEnvironment.restartMcpServer, { reportFailure: true });
-  const signOut = useAtomCommand(serverEnvironment.mcpServerSignOut, { reportFailure: true });
+  const updateSettings = useUpdateScopedSettings();
+  const save = (edit: RegisteredMcpServerEdit) =>
+    updateSettings({ registeredMcpServers: { [entry.id]: edit } });
+  const target = { environmentId, input: { id: entry.id } };
+  const restart = useAtomCommand(serverEnvironment.restartMcpServer);
+  const signOut = useAtomCommand(serverEnvironment.mcpServerSignOut);
   const signInStart = useAtomCommand(serverEnvironment.mcpServerSignInStart, {
     reportFailure: false,
   });
@@ -101,9 +101,20 @@ function ServerDetail({
   const canSignOut = useAtomValue(serverEnvironment.mcpServerSignOut.permissionAtom(environmentId));
   const canUpdate = useAtomValue(serverEnvironment.updateMcpServer.permissionAtom(environmentId));
   const available = useMcpServerUpdates(environmentId).get(entry.id);
-  const updater = useMcpServerUpdate();
-  // The approval page, once the server hands one out.
+  const updater = useMcpServerUpdate(environmentId, entry.name, available);
   const [authorizationUrl, setAuthorizationUrl] = useState<string | null>(null);
+  const signIn = async () => {
+    const result = await signInStart(target);
+    if (result._tag === "Failure") {
+      toastManager.add({
+        type: "error",
+        title: gt("Sign-in did not start"),
+        description: formatEnvironmentQueryError(result.cause),
+      });
+      return;
+    }
+    setAuthorizationUrl(result.value.authorizationUrl);
+  };
   const runtime = AsyncResult.getOrElse(states, () => ({ servers: [] })).servers.find(
     (state) => state.id === entry.id,
   );
@@ -118,13 +129,19 @@ function ServerDetail({
           serverScoped
           settingKeys={["registeredMcpServers"]}
           title={gt("Status")}
-          description={<RuntimeStatus enabled={entry.enabled} state={runtime} />}
+          description={
+            entry.enabled ? (
+              <McpServerStatus phase={runtime?.phase ?? "starting"} state={runtime} detail />
+            ) : (
+              <T>Off. Turn it on to run it.</T>
+            )
+          }
           control={
             <Button
               size="sm"
               variant="outline"
               disabled={!canRestart}
-              onClick={() => void restart({ environmentId, input: { id: entry.id } })}
+              onClick={() => void restart(target)}
             >
               <T>Restart</T>
             </Button>
@@ -140,7 +157,7 @@ function ServerDetail({
           control={
             <Switch
               checked={entry.enabled}
-              onCheckedChange={(next) => onSave({ enabled: Boolean(next) })}
+              onCheckedChange={(next) => save({ enabled: Boolean(next) })}
               aria-label={gt("Run this MCP server")}
             />
           }
@@ -159,7 +176,7 @@ function ServerDetail({
               key={`${entry.id}:${entry.toolName}`}
               value={entry.toolName}
               others={others}
-              onCommit={(toolName) => onSave({ toolName })}
+              onCommit={(toolName) => save({ toolName })}
             />
           }
         />
@@ -182,19 +199,7 @@ function ServerDetail({
                   size="sm"
                   variant="secondary"
                   disabled={!canUpdate || updater.busy}
-                  onClick={() => {
-                    const continues = available.continues;
-                    if (continues === undefined) return;
-                    void updater.run([
-                      {
-                        environmentId,
-                        id: entry.id,
-                        name: entry.name,
-                        version: available.version,
-                        option: continues,
-                      },
-                    ]);
-                  }}
+                  onClick={() => void updater.run()}
                 >
                   {gt("Update to {version}", { version: available.version })}
                 </Button>
@@ -219,7 +224,7 @@ function ServerDetail({
                     size="sm"
                     variant="outline"
                     disabled={!canSignOut}
-                    onClick={() => void signOut({ environmentId, input: { id: entry.id } })}
+                    onClick={() => void signOut(target)}
                   >
                     <T>Sign out</T>
                   </Button>
@@ -230,23 +235,7 @@ function ServerDetail({
                     size="sm"
                     variant="secondary"
                     disabled={!canSignIn}
-                    onClick={() => {
-                      void (async () => {
-                        const result = await signInStart({
-                          environmentId,
-                          input: { id: entry.id },
-                        });
-                        if (result._tag === "Failure") {
-                          toastManager.add({
-                            type: "error",
-                            title: gt("Sign-in did not start"),
-                            description: formatEnvironmentQueryError(result.cause),
-                          });
-                          return;
-                        }
-                        setAuthorizationUrl(result.value.authorizationUrl);
-                      })();
-                    }}
+                    onClick={() => void signIn()}
                   >
                     <T>Sign in</T>
                   </Button>
@@ -263,7 +252,7 @@ function ServerDetail({
             fields={fields}
             values={entry.config}
             layout="rows"
-            onChange={(key, value) => onSave({ config: { [key]: value ?? null } })}
+            onChange={(key, value) => save({ config: { [key]: value ?? null } })}
           />
         </SettingsSection>
       )}
@@ -278,47 +267,6 @@ function ServerDetail({
         />
       )}
     </SettingsPageContainer>
-  );
-}
-
-function RuntimeStatus({
-  enabled,
-  state,
-}: {
-  readonly enabled: boolean;
-  readonly state: McpServerRuntimeState | undefined;
-}) {
-  const gt = useGT();
-  if (!enabled) return <T>Off. Turn it on to run it.</T>;
-  const phase = state?.phase ?? "starting";
-  return (
-    <span className="flex flex-wrap items-center gap-2">
-      <Badge
-        size="sm"
-        variant={
-          phase === "running"
-            ? "success"
-            : phase === "error"
-              ? "error"
-              : phase === "needs-sign-in"
-                ? "warning"
-                : phase === "stopped"
-                  ? "outline"
-                  : "info"
-        }
-      >
-        {phase === "running"
-          ? gt("Running")
-          : phase === "error"
-            ? gt("Error")
-            : phase === "needs-sign-in"
-              ? gt("Needs sign-in")
-              : phase === "stopped"
-                ? gt("Stopped")
-                : gt("Starting")}
-      </Badge>
-      {state?.error === undefined ? null : <span>{state.error}</span>}
-    </span>
   );
 }
 

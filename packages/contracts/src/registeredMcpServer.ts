@@ -13,7 +13,6 @@ export const RegisteredMcpServerConfigValue = Schema.Union([
 ]);
 export type RegisteredMcpServerConfigValue = typeof RegisteredMcpServerConfigValue.Type;
 
-/** Which server a listing is, whatever its version or commit. */
 export const McpListingId = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("registry"),
@@ -29,11 +28,7 @@ export const McpListingId = Schema.Union([
 ]);
 export type McpListingId = typeof McpListingId.Type;
 
-/**
- * The content a listing installs from, pinned so every environment that reads it gets the same
- * document: a registry version, a repository's root `server.json` or its files at a commit, or a
- * release, whose bundle each environment picks for its own platform.
- */
+/** Pin one revision across environments. Each machine selects its own platform build. */
 export const McpArtifact = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("registry"), version: TrimmedNonEmptyString }),
   Schema.Struct({ kind: Schema.Literal("file"), commit: TrimmedNonEmptyString }),
@@ -46,7 +41,6 @@ export const McpArtifact = Schema.Union([
 ]);
 export type McpArtifact = typeof McpArtifact.Type;
 
-/** One way to run a `server.json` server: an entry in its `packages` or its `remotes`. */
 export const McpVariantRef = Schema.Struct({
   kind: Schema.Literals(["package", "bundle", "remote"]),
   index: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
@@ -57,19 +51,14 @@ export type McpVariantRef = typeof McpVariantRef.Type;
 export const RegisteredMcpServerMetadata = Schema.Struct({
   listing: Schema.optionalKey(McpListingId),
   artifact: Schema.optionalKey(McpArtifact),
-  /** The `server.json` entry installed, which with `artifact` is exactly what was chosen. */
   variant: Schema.optionalKey(McpVariantRef),
-  /** The version installed, as its listing names it. */
   version: Schema.optionalKey(TrimmedNonEmptyString),
   /** What it runs whatever its version, as `McpInstallOption.key`; an update keeps this. */
   key: Schema.optionalKey(Schema.String),
 });
 export type RegisteredMcpServerMetadata = typeof RegisteredMcpServerMetadata.Type;
 
-/**
- * The document verbatim, so the launch command can be re-derived without the registry. The server
- * keeps it in the secret store, since a document can carry a key anywhere; clients never get it.
- */
+/** Keep the original document in the secret store for offline launch. Any field can hide a key. */
 export const RegisteredMcpServerSource = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("server.json"),
@@ -85,7 +74,6 @@ export const RegisteredMcpServerSource = Schema.Union([
 ]);
 export type RegisteredMcpServerSource = typeof RegisteredMcpServerSource.Type;
 
-/** A setting a server asks for, as clients see it: never a value that could be a credential. */
 export const McpConfigFieldView = Schema.Struct({
   key: Schema.String,
   label: Schema.String,
@@ -106,7 +94,6 @@ export const McpConfigFieldView = Schema.Struct({
 });
 export type McpConfigFieldView = typeof McpConfigFieldView.Type;
 
-/** One way to install a listing: its pinned content and, in a `server.json`, the entry it runs. */
 export const McpInstallOption = Schema.Struct({
   artifact: McpArtifact,
   /** What it runs whatever its version: a package without its version, an endpoint, or a bundle's source. */
@@ -117,7 +104,6 @@ export const McpInstallOption = Schema.Struct({
   /** A package name, or a remote's origin; never a remote's path or query, which can carry a key. */
   label: Schema.String,
   version: Schema.optionalKey(TrimmedNonEmptyString),
-  /** Why T3 cannot run it; absent when it can. */
   unsupported: Schema.optionalKey(Schema.String),
   /** A bundle's file names, one per platform, of which each environment installs its own. */
   files: Schema.optionalKey(Schema.Array(Schema.String)),
@@ -126,12 +112,9 @@ export const McpInstallOption = Schema.Struct({
 });
 export type McpInstallOption = typeof McpInstallOption.Type;
 
-/** What clients are shown of a registered server's source in place of the document. */
 export const RegisteredMcpServerView = Schema.Struct({
   fields: Schema.Array(McpConfigFieldView),
-  /** A remote server's endpoint origin. */
   remoteOrigin: Schema.optionalKey(Schema.String),
-  /** Why the source cannot be read or run. */
   error: Schema.optionalKey(Schema.String),
 });
 export type RegisteredMcpServerView = typeof RegisteredMcpServerView.Type;
@@ -155,10 +138,7 @@ export const RegisteredMcpServerEntry = Schema.Struct({
 });
 export type RegisteredMcpServerEntry = typeof RegisteredMcpServerEntry.Type;
 
-/**
- * A client's change to an existing entry: only the fields it names, so two edits cannot undo each
- * other. Adding, updating and removing a server go through `McpCatalogService` instead.
- */
+/** Patch only the edited fields. The catalog owns installs, updates and removals. */
 export const RegisteredMcpServerEdit = Schema.Struct({
   enabled: Schema.optionalKey(Schema.Boolean),
   toolName: Schema.optionalKey(TrimmedNonEmptyString),

@@ -1,18 +1,18 @@
 import {
-  AuthSettingsWriteScope,
   type EnvironmentId,
   type McpCatalogItem,
   type McpCatalogSource,
+  type McpListingId,
   type McpCatalogUnavailable,
 } from "@t3tools/contracts";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { AsyncResult, Atom } from "effect/reactivity";
 import * as Cause from "effect/Cause";
+import * as Predicate from "effect/Predicate";
 import { T, useGT } from "gt-react";
 import { SearchIcon, ServerIcon } from "lucide-react";
 import { useContext, useState, type ReactNode } from "react";
 
-import { readEnvironmentScope } from "../../state/session";
 import { formatEnvironmentQueryError } from "../../state/query";
 import { useDebouncedValue } from "../../state/queries";
 import { Badge } from "../ui/badge";
@@ -21,227 +21,122 @@ import { DiscoveryList } from "../ui/discovery-list";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
 import { installable, mergeCatalogItems, optionProblemOn } from "./CapabilitiesSettings.logic";
 import { McpInstallDialog } from "./McpInstallDialog";
-import { catalogPageAtom, useMachineOf } from "./mcpServerUpdate";
-import { useSettingsScope } from "./SettingsScopeContext";
+import { serverEnvironment } from "../../state/server";
+import { useMachineOf, useMcpTargets } from "./mcpServerUpdate";
 import { SettingsSection } from "./settingsLayout";
 
 const SEARCH_DEBOUNCE_MS = 300;
 
-const isAuthorizationError = (error: unknown): boolean =>
-  typeof error === "object" &&
-  error !== null &&
-  (error as { _tag?: unknown })._tag === "EnvironmentAuthorizationError";
-
-const EMPTY_CATALOG_PAGES_ATOM = Atom.make<
-  ReadonlyArray<Atom.Type<ReturnType<typeof catalogPageAtom>>>
->([]).pipe(Atom.withLabel("web:mcp-catalog-pages:empty"));
+type Cursors = Readonly<Record<string, ReadonlyArray<string | null>>>;
 
 const catalogPagesAtom = Atom.family((key: string) => {
-  const [environmentId, source, query, cursors] = JSON.parse(key) as [
-    EnvironmentId,
+  const [ids, source, query, cursors] = JSON.parse(key) as [
+    EnvironmentId[],
     McpCatalogSource,
     string,
-    ReadonlyArray<string | null>,
+    Cursors,
   ];
-  const pages = cursors.map((cursor) =>
-    catalogPageAtom(JSON.stringify([environmentId, source, query, cursor])),
-  );
-  return Atom.make((get) => pages.map((page) => get(page))).pipe(
-    Atom.withLabel("web:mcp-catalog-pages"),
-  );
+  const rows = ids.map((environmentId) => ({
+    environmentId,
+    pages: (cursors[environmentId] ?? [null]).map((cursor) =>
+      serverEnvironment.searchMcpCatalog({
+        environmentId,
+        input: { source, query, ...(cursor === null ? {} : { cursor }) },
+      }),
+    ),
+  }));
+  return Atom.make((get) =>
+    rows.map(({ environmentId, pages }) => ({
+      environmentId,
+      results: pages.map((page) => ({ page, result: get(page) })),
+    })),
+  ).pipe(Atom.withLabel("web:mcp-catalog-pages"));
 });
 
-/** One registry's results, page by page, so a later page never replaces an earlier one. */
+// Public registries page on one environment. Linked accounts page independently on each host.
 function useCatalogPages(
-  environmentId: EnvironmentId | null,
+  ids: ReadonlyArray<EnvironmentId>,
   source: McpCatalogSource,
   query: string,
 ) {
-  // Mismatched state is discarded rather than reset from an effect, so a new query searches at once.
-  const [pagination, setPagination] = useState<{
-    readonly key: string | null;
-    readonly cursors: ReadonlyArray<string | null>;
-  }>({ key: null, cursors: [null] });
-  const key = environmentId === null ? null : JSON.stringify([environmentId, source, query]);
-  const cursors = pagination.key === key ? pagination.cursors : [null];
-  const results = useAtomValue(
-    key === null
-      ? EMPTY_CATALOG_PAGES_ATOM
-      : catalogPagesAtom(JSON.stringify([environmentId, source, query, cursors])),
-  );
-  const settled = results.flatMap((result) => {
-    const value = AsyncResult.getOrElse(result, () => null);
-    return value === null ? [] : [value];
-  });
+  const key = JSON.stringify([ids, source, query]);
+  const [pagination, setPagination] = useState<{ key: string; cursors: Cursors }>();
+  const cursors: Cursors = pagination?.key === key ? pagination.cursors : {};
+  const rows = useAtomValue(catalogPagesAtom(JSON.stringify([ids, source, query, cursors])));
   const registry = useContext(RegistryContext);
-  const failedAt = results.findIndex((result) => result._tag === "Failure");
-  const failed = results[failedAt];
-  const last = settled.at(-1) ?? null;
-  const next = last?.nextCursor ?? null;
-  return {
-    items: settled.flatMap((page) => page.items),
-    unavailable: settled.flatMap((page) => page.unavailable),
-    // A page that failed is asked for again in place; otherwise the next one is.
-    canLoadMore: failed !== undefined || (next !== null && !cursors.includes(next)),
-    loading: results.some((result) => result.waiting),
-    error: failed?._tag === "Failure" ? formatEnvironmentQueryError(failed.cause) : null,
-    loadMore: () => {
-      if (key === null) return;
-      if (failed !== undefined) {
-        registry.refresh(
-          catalogPageAtom(JSON.stringify([environmentId, source, query, cursors[failedAt]])),
-        );
-        return;
+  const items: McpCatalogItem[] = [];
+  const repositories = new Map<string, CatalogListing>();
+  const unavailable = new Map<string, McpCatalogUnavailable>();
+  const retries: Array<() => void> = [];
+  const next = { ...cursors };
+  let more = false;
+  let loading = false;
+  let error: string | null = null;
+  const denied = new Set<EnvironmentId>();
+  for (const { environmentId, results } of rows) {
+    let cursor: string | null = null;
+    for (const { page, result } of results) {
+      if (result.waiting) loading = true;
+      if (result._tag === "Failure") {
+        const failure = Cause.findErrorOption(result.cause);
+        if (
+          source === "linked" &&
+          failure._tag === "Some" &&
+          Predicate.isTagged(failure.value, "EnvironmentAuthorizationError")
+        ) {
+          denied.add(environmentId);
+        } else {
+          if (error === null) error = formatEnvironmentQueryError(result.cause);
+          retries.push(() => registry.refresh(page));
+        }
       }
-      if (next === null || cursors.includes(next)) return;
-      setPagination({ key, cursors: [...cursors, next] });
+      const value = AsyncResult.getOrElse(result, () => null);
+      if (!value) continue;
+      cursor = value.nextCursor;
+      if (source !== "linked") {
+        items.push(...value.items);
+        continue;
+      }
+      for (const entry of value.unavailable) {
+        const host = JSON.stringify([entry.provider, entry.host]);
+        if (!unavailable.has(host)) unavailable.set(host, entry);
+      }
+      for (const item of value.items) {
+        const id = JSON.stringify(item.listing);
+        const previous = repositories.get(id);
+        const found = previous?.found ?? new Map<EnvironmentId, McpCatalogItem>();
+        found.set(environmentId, item);
+        // Keep each environment's exact revision but display an installable copy when possible.
+        if (!previous || (!installable(previous.item) && installable(item)))
+          repositories.set(id, { item, found });
+      }
+    }
+    const loaded = cursors[environmentId] ?? [null];
+    if (cursor !== null && !loaded.includes(cursor)) {
+      more = true;
+      next[environmentId] = [...loaded, cursor];
+    }
+  }
+  return {
+    items,
+    repositories: [...repositories.values()],
+    unavailable: [...unavailable.values()],
+    denied: denied.size === rows.length,
+    loading,
+    error,
+    canLoadMore: more || retries.length > 0,
+    loadMore: () => {
+      for (const retry of retries) retry();
+      if (more && (source === "linked" || retries.length === 0))
+        setPagination({ key, cursors: next });
     },
   };
 }
 
-const linkedCatalogAtom = Atom.family((key: string) => {
-  const [environmentIds, query, cursors] = JSON.parse(key) as [
-    ReadonlyArray<EnvironmentId>,
-    string,
-    Readonly<Record<string, ReadonlyArray<string | null>>>,
-  ];
-  const searched = environmentIds.map((environmentId) => ({
-    environmentId,
-    pages: (cursors[environmentId] ?? [null]).map((cursor) =>
-      catalogPageAtom(JSON.stringify([environmentId, "linked", query, cursor])),
-    ),
-  }));
-  return Atom.make((get) =>
-    searched.map(({ environmentId, pages }) => ({
-      environmentId,
-      results: pages.map((page) => get(page)),
-    })),
-  ).pipe(Atom.withLabel("web:mcp-linked-catalog"));
-});
-
-const EMPTY_LINKED_CATALOG_ATOM = Atom.make<
-  ReadonlyArray<{
-    readonly environmentId: EnvironmentId;
-    readonly results: ReadonlyArray<Atom.Type<ReturnType<typeof catalogPageAtom>>>;
-  }>
->([]).pipe(Atom.withLabel("web:mcp-linked-catalog:empty"));
-
-const NO_CURSORS: Readonly<Record<string, ReadonlyArray<string | null>>> = {};
-
-/**
- * Each environment's own forge listings, page by page and de-duplicated by the repository they
- * resolve to.
- */
-function useLinkedCatalog(environmentIds: ReadonlyArray<EnvironmentId>, query: string) {
-  // Mismatched state is discarded rather than reset from an effect, so a new query pages from the top.
-  const [pagination, setPagination] = useState<{
-    readonly key: string | null;
-    readonly cursors: Readonly<Record<string, ReadonlyArray<string | null>>>;
-  }>({ key: null, cursors: NO_CURSORS });
-  const key = JSON.stringify([environmentIds, query]);
-  const cursors = pagination.key === key ? pagination.cursors : NO_CURSORS;
-  const rows = useAtomValue(
-    environmentIds.length === 0
-      ? EMPTY_LINKED_CATALOG_ATOM
-      : linkedCatalogAtom(JSON.stringify([environmentIds, query, cursors])),
-  );
-  const registry = useContext(RegistryContext);
-  // A row per repository. Its options pin their content, so one environment's copy installs the
-  // same thing on every environment that can read the repository.
-  const items = new Map<
-    string,
-    {
-      item: McpCatalogItem;
-      readonly environmentIds: EnvironmentId[];
-      /** What each environment found, which is what each installs. */
-      readonly found: Map<EnvironmentId, McpCatalogItem>;
-    }
-  >();
-  const unavailable: McpCatalogUnavailable[] = [];
-  const nextCursors: Record<string, string> = {};
-  const errors: string[] = [];
-  // Pages that failed for a reason other than access, which Load more asks for again in place.
-  const failedPages: Array<{
-    readonly environmentId: EnvironmentId;
-    readonly cursor: string | null;
-  }> = [];
-  let loading = false;
-  // Hidden only when no environment may list forges; one without the grant hides only its own.
-  let deniedEnvironments = 0;
-  for (const { environmentId, results } of rows) {
-    let nextCursor: string | null = null;
-    for (const [index, result] of results.entries()) {
-      if (result.waiting) loading = true;
-      if (result._tag === "Failure") {
-        const failure = Cause.findErrorOption(result.cause);
-        // A connection without the write grant cannot list forges; that is not an error to show.
-        if (failure._tag === "Some" && isAuthorizationError(failure.value)) {
-          deniedEnvironments += 1;
-        } else {
-          errors.push(formatEnvironmentQueryError(result.cause));
-          failedPages.push({
-            environmentId,
-            cursor: (cursors[environmentId] ?? [null])[index] ?? null,
-          });
-        }
-      }
-      const value = AsyncResult.getOrElse(result, () => null);
-      if (value === null) continue;
-      nextCursor = value.nextCursor;
-      // Each environment, and each page, reports the same unreadable forge again; it shows once.
-      for (const entry of value.unavailable) {
-        if (
-          !unavailable.some((seen) => seen.provider === entry.provider && seen.host === entry.host)
-        ) {
-          unavailable.push(entry);
-        }
-      }
-      for (const item of value.items) {
-        const key = JSON.stringify(item.listing);
-        const existing = items.get(key);
-        if (existing === undefined) {
-          items.set(key, {
-            item,
-            environmentIds: [environmentId],
-            found: new Map([[environmentId, item]]),
-          });
-          continue;
-        }
-        if (!existing.environmentIds.includes(environmentId)) {
-          existing.environmentIds.push(environmentId);
-        }
-        existing.found.set(environmentId, item);
-        // The row shows a copy T3 can install whenever any environment found one.
-        if (!installable(existing.item) && installable(item)) existing.item = item;
-      }
-    }
-    if (nextCursor !== null) nextCursors[environmentId] = nextCursor;
-  }
-  // Only an environment whose last page offered a cursor this list has not asked for can page on.
-  const pending = Object.entries(nextCursors).flatMap(([environmentId, cursor]) =>
-    (cursors[environmentId] ?? [null]).includes(cursor) ? [] : [{ environmentId, cursor }],
-  );
-  return {
-    items: [...items.values()],
-    unavailable,
-    loading,
-    // With nowhere to list from, as on a connection that can change no settings, there is no
-    // section to show rather than an empty one.
-    denied: deniedEnvironments === rows.length,
-    error: errors[0] ?? null,
-    canLoadMore: pending.length > 0 || failedPages.length > 0,
-    loadMore: () => {
-      for (const { environmentId, cursor } of failedPages) {
-        registry.refresh(catalogPageAtom(JSON.stringify([environmentId, "linked", query, cursor])));
-      }
-      if (pending.length === 0) return;
-      const next: Record<string, ReadonlyArray<string | null>> = { ...cursors };
-      for (const { environmentId, cursor } of pending) {
-        next[environmentId] = [...(next[environmentId] ?? [null]), cursor];
-      }
-      setPagination({ key, cursors: next });
-    },
-  };
+interface CatalogListing {
+  readonly item: McpCatalogItem;
+  readonly listings?: ReadonlyArray<McpListingId>;
+  readonly found?: Map<EnvironmentId, McpCatalogItem>;
 }
 
 // Product names stay as they are in every language.
@@ -261,62 +156,34 @@ const sourceLabel = (item: McpCatalogItem, gt: ReturnType<typeof useGT>) =>
 
 export function McpDirectory() {
   const gt = useGT();
-  const { targets } = useSettingsScope();
+  const { targets, writable } = useMcpTargets();
   const [query, setQuery] = useState("");
-  const [installing, setInstalling] = useState<{
-    readonly item: McpCatalogItem;
-    readonly environmentIds: ReadonlyArray<EnvironmentId>;
-    readonly found?: ReadonlyMap<EnvironmentId, McpCatalogItem> | undefined;
-  } | null>(null);
+  const [installing, setInstalling] = useState<CatalogListing | null>(null);
   const machine = useMachineOf();
   const debounced = useDebouncedValue(query.trim(), SEARCH_DEBOUNCE_MS);
-  const writable = targets.filter((target) =>
-    readEnvironmentScope(target.environmentId, AuthSettingsWriteScope),
-  );
   // Public directories are the same everywhere, so one environment asks: one that can install the
   // results if there is one, else any, since browsing needs no write access.
   const publicEnvironmentId = writable[0] ?? targets[0] ?? null;
-  const github = useCatalogPages(publicEnvironmentId?.environmentId ?? null, "github", debounced);
-  const official = useCatalogPages(
-    publicEnvironmentId?.environmentId ?? null,
-    "official",
-    debounced,
-  );
-  const linked = useLinkedCatalog(
-    writable.map((target) => target.environmentId),
-    debounced,
-  );
-  const publicItems = mergeCatalogItems([github.items, official.items]);
+  const ids = publicEnvironmentId ? [publicEnvironmentId.environmentId] : [];
   const writableIds = writable.map((target) => target.environmentId);
+  const github = useCatalogPages(ids, "github", debounced);
+  const official = useCatalogPages(ids, "official", debounced);
+  const linked = useCatalogPages(writableIds, "linked", debounced);
+  const publicItems = mergeCatalogItems([github.items, official.items]);
   const entriesByEnvironment = new Map(
     targets.map((target) => [target.environmentId, target.settings.registeredMcpServers]),
   );
-  // A row counts an install from exactly the listings it stands for.
-  const listingsOf = new Map(
-    publicItems.map(({ item, listings }) => [JSON.stringify(item.listing), listings] as const),
-  );
-  const hasListing = (environmentId: EnvironmentId, item: McpCatalogItem) => {
-    const listings = (listingsOf.get(JSON.stringify(item.listing)) ?? [item.listing]).map(
-      (listing) => JSON.stringify(listing),
-    );
+  const hasListing = (environmentId: EnvironmentId, row: CatalogListing) => {
+    const listings = (row.listings ?? [row.item.listing]).map((listing) => JSON.stringify(listing));
     return (entriesByEnvironment.get(environmentId) ?? []).some((entry) =>
       listings.includes(JSON.stringify(entry.metadata?.listing)),
     );
   };
 
-  /**
-   * Installed only when every environment the listing can reach already has it; a partial install
-   * keeps the button and says how far it got. `linked` is empty for a public listing.
-   */
-  const listingAction = (
-    item: McpCatalogItem,
-    installOn: ReadonlyArray<EnvironmentId>,
-    linked: ReadonlyArray<EnvironmentId> = [],
-    found?: ReadonlyMap<EnvironmentId, McpCatalogItem>,
-  ) => {
+  const listingAction = (row: CatalogListing, installOn: ReadonlyArray<EnvironmentId>) => {
     // An environment this connection cannot change is browsed, not installed to.
     if (installOn.length === 0) return null;
-    const installed = installOn.filter((environmentId) => hasListing(environmentId, item)).length;
+    const installed = installOn.filter((environmentId) => hasListing(environmentId, row)).length;
     const everywhere = installed > 0 && installed === installOn.length;
     // Updates show on each installed server, where its environment reports them.
     if (everywhere) {
@@ -328,11 +195,7 @@ export function McpDirectory() {
     }
     return (
       <div className="flex flex-col items-end gap-1">
-        <Button
-          size="sm"
-          variant="secondary"
-          onClick={() => setInstalling({ item, environmentIds: linked, found })}
-        >
+        <Button size="sm" variant="secondary" onClick={() => setInstalling(row)}>
           <T>Install</T>
         </Button>
         {installed === 0 ? null : (
@@ -347,16 +210,9 @@ export function McpDirectory() {
     );
   };
 
-  /**
-   * A listing's row: its install action, or why it cannot be installed, judged for each
-   * environment it would go to, with what that environment found.
-   */
-  const row = (
-    item: McpCatalogItem,
-    environmentIds: ReadonlyArray<EnvironmentId>,
-    linkedEnvironmentIds?: ReadonlyArray<EnvironmentId>,
-    found?: ReadonlyMap<EnvironmentId, McpCatalogItem>,
-  ) => {
+  const row = (listing: CatalogListing) => {
+    const { item, found } = listing;
+    const environmentIds = found ? [...found.keys()] : writableIds;
     const problems =
       environmentIds.length === 0
         ? item.options.map((option) => option.unsupported)
@@ -374,7 +230,7 @@ export function McpDirectory() {
         item={item}
         action={
           unsupported === null ? (
-            listingAction(item, environmentIds, linkedEnvironmentIds, found)
+            listingAction(listing, environmentIds)
           ) : (
             <p className="max-w-40 text-right text-xs text-muted-foreground">
               {gt("Can't install: {reason}", { reason: unsupported })}
@@ -421,9 +277,7 @@ export function McpDirectory() {
                 </p>
               ) : null}
               {publicItems.length > 0 ? (
-                <DiscoveryList>
-                  {publicItems.map(({ item }) => row(item, writableIds))}
-                </DiscoveryList>
+                <DiscoveryList>{publicItems.map(row)}</DiscoveryList>
               ) : publicLoading ? null : (
                 <p className="py-4 text-sm text-muted-foreground">
                   <T>No servers match that search.</T>
@@ -435,18 +289,8 @@ export function McpDirectory() {
                 </p>
               ))}
               <div className="flex flex-wrap gap-2">
-                <LoadMore
-                  label={gt("Load more from GitHub")}
-                  shown={github.canLoadMore}
-                  loading={github.loading}
-                  onLoadMore={github.loadMore}
-                />
-                <LoadMore
-                  label={gt("Load more from the official registry")}
-                  shown={official.canLoadMore}
-                  loading={official.loading}
-                  onLoadMore={official.loadMore}
-                />
+                <LoadMore label={gt("Load more from GitHub")} pages={github} />
+                <LoadMore label={gt("Load more from the official registry")} pages={official} />
               </div>
             </>
           )}
@@ -459,12 +303,8 @@ export function McpDirectory() {
             {linked.error === null ? null : (
               <p className="text-xs text-destructive-foreground">{linked.error}</p>
             )}
-            {linked.items.length > 0 ? (
-              <DiscoveryList>
-                {linked.items.map(({ item, environmentIds, found }) =>
-                  row(item, environmentIds, environmentIds, found),
-                )}
-              </DiscoveryList>
+            {linked.repositories.length > 0 ? (
+              <DiscoveryList>{linked.repositories.map(row)}</DiscoveryList>
             ) : linked.loading ? (
               <p className="py-2 text-sm text-muted-foreground">
                 <T>Loading repositories…</T>
@@ -474,12 +314,7 @@ export function McpDirectory() {
                 <T>No MCP servers found in your repositories.</T>
               </p>
             )}
-            <LoadMore
-              label={gt("Load more from your repositories")}
-              shown={linked.canLoadMore}
-              loading={linked.loading}
-              onLoadMore={linked.loadMore}
-            />
+            <LoadMore label={gt("Load more from your repositories")} pages={linked} />
             {linked.unavailable.map((entry) => (
               <p key={`${entry.provider}:${entry.host}`} className="text-xs text-muted-foreground">
                 {gt("{host} is unavailable: {message}", {
@@ -495,8 +330,7 @@ export function McpDirectory() {
       {installing === null ? null : (
         <McpInstallDialog
           item={installing.item}
-          installedOn={(environmentId) => hasListing(environmentId, installing.item)}
-          linkedEnvironmentIds={installing.environmentIds}
+          installedOn={(environmentId) => hasListing(environmentId, installing)}
           found={installing.found}
           onClose={() => setInstalling(null)}
         />
@@ -505,18 +339,9 @@ export function McpDirectory() {
   );
 }
 
-function LoadMore({
-  label,
-  shown,
-  loading,
-  onLoadMore,
-}: {
-  readonly label: string;
-  readonly shown: boolean;
-  readonly loading: boolean;
-  readonly onLoadMore: () => void;
-}) {
-  if (!shown) return null;
+function LoadMore({ label, pages }: { label: string; pages: ReturnType<typeof useCatalogPages> }) {
+  const { canLoadMore, loading, loadMore: onLoadMore } = pages;
+  if (!canLoadMore) return null;
   return (
     <Button variant="outline" size="sm" disabled={loading} onClick={onLoadMore}>
       {label}

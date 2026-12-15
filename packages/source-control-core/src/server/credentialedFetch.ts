@@ -1,21 +1,12 @@
 import * as Effect from "effect/Effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 
-/**
- * Where a credential may go: one origin, one exact path on it, or the paths under some prefixes,
- * as one repository's on a forge. Every credentialed request T3 makes for MCP servers goes
- * through {@link credentialedFetch}, so call sites never set these headers themselves and no
- * request path, redirects included, can carry them elsewhere.
- */
+/** Bind credentials to an origin and optionally a path. Recheck on every redirect. */
 export interface CredentialBinding {
-  /** Scheme, host and port, such as `https://api.github.com`. */
   readonly origin: string;
   /** Only this exact path, as for an MCP endpoint; the whole origin when absent. */
   readonly pathname?: string | undefined;
-  /**
-   * Only paths starting with one of these, compared as sent and without case, and whose rest has
-   * no encoded separator or dot segment that a server could route elsewhere.
-   */
+  /** Match prefixes case-insensitively and reject encoded separators or traversal in the suffix. */
   readonly pathPrefixes?: ReadonlyArray<string> | undefined;
   /** Read for each request, so a credential that is renewed meanwhile goes out current. */
   readonly headers:
@@ -34,11 +25,9 @@ const isRedirect = (status: number) =>
 const isLoopback = (url: URL) =>
   url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
 
-/** HTTPS, or plain HTTP to this machine: where a credential or a sign-in may go unbound. */
 export const isSecureAddress = (url: URL) =>
   url.protocol === "https:" || (url.protocol === "http:" && isLoopback(url));
 
-/** Plain HTTP reaches only this machine, or the binding's own origin when the user serves it so. */
 const allowedScheme = (binding: CredentialBinding, url: URL) =>
   url.protocol === "https:" ||
   (url.protocol === "http:" && (isLoopback(url) || url.origin === binding.origin));
@@ -57,12 +46,7 @@ const within = (binding: CredentialBinding, url: URL) =>
   (binding.pathname === undefined || url.pathname === binding.pathname) &&
   (binding.pathPrefixes === undefined || underPrefix(url.pathname, binding.pathPrefixes));
 
-/**
- * `fetch` that adds `binding.headers` only to requests inside the binding and follows redirects
- * itself, judging every hop again. The caller's own headers go only to the first address's
- * origin. Every hop must use HTTPS, except to this machine or the binding's own plain-HTTP
- * origin; a redirect from HTTPS to HTTP, or of a request other than GET or HEAD, is refused.
- */
+/** Only GET and HEAD follow redirects. Caller headers stay on the initial origin. */
 export const credentialedFetch =
   (binding: CredentialBinding, base: typeof globalThis.fetch = globalThis.fetch) =>
   async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -103,11 +87,7 @@ export const credentialedFetch =
     throw new RefusedRequest("The server redirects too many times.");
   };
 
-/**
- * Runs `effect` with the fetch-based HTTP client sending `binding` through
- * {@link credentialedFetch}, and with no request URLs in traces, since a signed redirect address
- * is a credential too. Any other HTTP client gets no credential at all.
- */
+/** Signed redirect URLs are credentials too, so suppress request traces. */
 export const withCredential =
   (binding: CredentialBinding | undefined) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>

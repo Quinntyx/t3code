@@ -16,7 +16,6 @@ const MCP_CATALOG_QUERY_MAX_LENGTH = 200;
 export const McpCatalogSource = Schema.Literals(["official", "github", "linked"]);
 export type McpCatalogSource = typeof McpCatalogSource.Type;
 
-/** A directory row: which server it is, how it reads, and every way to install it. */
 export const McpCatalogItem = Schema.Struct({
   listing: McpListingId,
   /** The server's registry name, or the repository path; the same server shares it across sources. */
@@ -37,7 +36,6 @@ export const McpCatalogSearchInput = Schema.Struct({
 });
 export type McpCatalogSearchInput = typeof McpCatalogSearchInput.Type;
 
-/** A forge whose listing failed, so the rest still show. */
 export const McpCatalogUnavailable = Schema.Struct({
   provider: SourceControlProviderKind,
   host: Schema.String,
@@ -62,7 +60,6 @@ export const McpInstallSource = Schema.Union([
   }),
   Schema.Struct({
     kind: Schema.Literal("document"),
-    /** A `server.json` or an MCPB manifest, as pasted. */
     document: Schema.Unknown,
     /** Where a pasted MCPB manifest's files are on the destination machine. */
     bundleDir: Schema.optionalKey(TrimmedNonEmptyString),
@@ -79,10 +76,7 @@ export const McpCatalogInstallInput = Schema.Struct({
 });
 export type McpCatalogInstallInput = typeof McpCatalogInstallInput.Type;
 
-/**
- * Moves an installed server to a later version of what it runs, from the listing it came from,
- * keeping its id, tool name, switch, sign-in and every value the new version still takes.
- */
+/** An update keeps the installed identity and compatible settings. */
 export const McpServerUpdateInput = Schema.Struct({
   id: TrimmedNonEmptyString,
   artifact: McpArtifact,
@@ -90,11 +84,7 @@ export const McpServerUpdateInput = Schema.Struct({
 });
 export type McpServerUpdateInput = typeof McpServerUpdateInput.Type;
 
-/**
- * A later version of the listing an installed server came from, found by the environment itself.
- * `continues` is the option that runs the same package or endpoint, when exactly one does; without
- * it the later version runs something else, which only removing and installing again switches to.
- */
+/** Only one matching option can continue an install. Otherwise the user must reinstall. */
 export const McpServerUpdate = Schema.Struct({
   id: TrimmedNonEmptyString,
   version: TrimmedNonEmptyString,
@@ -130,7 +120,6 @@ export const McpServerRuntimeState = Schema.Struct({
   phase: Schema.Literals(["running", "starting", "stopped", "error", "needs-sign-in"]),
   tools: Schema.Array(Schema.String),
   error: Schema.optionalKey(Schema.String),
-  /** Whether the server holds a sign-in that `signOut` would clear. */
   signedIn: Schema.Boolean,
 });
 export type McpServerRuntimeState = typeof McpServerRuntimeState.Type;
@@ -144,7 +133,6 @@ export const McpServerIdInput = Schema.Struct({ id: TrimmedNonEmptyString });
 export type McpServerIdInput = typeof McpServerIdInput.Type;
 
 export const McpServerSignInStartResult = Schema.Struct({
-  /** The page to approve the sign-in on. */
   authorizationUrl: TrimmedNonEmptyString,
 });
 export type McpServerSignInStartResult = typeof McpServerSignInStartResult.Type;

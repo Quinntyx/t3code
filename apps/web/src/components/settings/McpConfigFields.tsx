@@ -12,9 +12,6 @@ import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
 import { SettingsRow } from "./settingsLayout";
 
-const valueOf = (values: Readonly<Record<string, McpConfigValue>>, field: McpConfigField) =>
-  values[field.key] ?? field.default;
-
 const parseLines = (text: string): McpConfigValue | undefined => {
   const lines = text
     .split("\n")
@@ -39,53 +36,45 @@ export function McpConfigFields({
   readonly layout: "rows" | "stacked";
 }) {
   const gt = useGT();
-  const live = layout === "stacked";
-  return (
-    <>
-      {fields.map((field) => {
-        const control = (
-          <FieldControl
-            field={field}
-            value={valueOf(values, field)}
-            live={live}
-            onChange={(next) => onChange(field.key, next)}
-          />
-        );
-        if (layout === "rows") {
-          return (
-            <SettingsRow
-              key={field.key}
-              serverScoped
-              settingKeys={["registeredMcpServers"]}
-              title={field.label}
-              description={
-                field.required
-                  ? gt("Required. {description}", {
-                      description: field.description ?? field.key,
-                    })
-                  : (field.description ?? field.key)
-              }
-              control={control}
-            />
-          );
-        }
-        return (
-          <div key={field.key} className="grid gap-1.5">
-            <div className="flex items-center gap-1">
-              <Label>{field.label}</Label>
-              {field.required ? (
-                <span className="text-xs text-muted-foreground">{gt("Required")}</span>
-              ) : null}
-            </div>
-            {control}
-            {field.description === undefined ? null : (
-              <p className="text-xs text-muted-foreground">{field.description}</p>
-            )}
-          </div>
-        );
-      })}
-    </>
-  );
+  return fields.map((field) => {
+    const control = (
+      <FieldControl
+        field={field}
+        value={values[field.key] ?? field.default}
+        live={layout === "stacked"}
+        onChange={(next) => onChange(field.key, next)}
+      />
+    );
+    if (layout === "rows") {
+      const description = field.description ?? field.key;
+      return (
+        <SettingsRow
+          key={field.key}
+          serverScoped
+          settingKeys={["registeredMcpServers"]}
+          title={field.label}
+          description={
+            field.required ? gt("Required. {description}", { description }) : description
+          }
+          control={control}
+        />
+      );
+    }
+    return (
+      <div key={field.key} className="grid gap-1.5">
+        <div className="flex items-center gap-1">
+          <Label>{field.label}</Label>
+          {field.required ? (
+            <span className="text-xs text-muted-foreground">{gt("Required")}</span>
+          ) : null}
+        </div>
+        {control}
+        {field.description === undefined ? null : (
+          <p className="text-xs text-muted-foreground">{field.description}</p>
+        )}
+      </div>
+    );
+  });
 }
 
 /** A list field edits as plain lines, so a value never has to be typed as JSON. */
@@ -140,66 +129,38 @@ function FieldControl({
       ? gt("Uses its default when empty")
       : gt("Optional");
 
-  // The server keeps every saved text value to itself, so a saved one can be replaced or cleared,
-  // never shown. Secrets are also typed masked.
-  if (field.secret || (!live && !field.readable)) {
-    const type = field.secret ? "password" : "text";
-    if (live) {
-      return (
-        <Input
-          size="sm"
-          type="password"
-          autoComplete="off"
-          spellCheck={false}
-          className="w-full max-w-72"
-          aria-label={field.label}
-          placeholder={emptyHint}
-          value={typeof value === "string" ? value : ""}
-          onChange={(event) =>
-            onChange(event.currentTarget.value === "" ? undefined : event.currentTarget.value)
-          }
-        />
-      );
-    }
-    // Typing replaces the stored value, and clearing removes it.
+  const text = typeof value === "string" ? value : "";
+  const props = { size: "sm", "aria-label": field.label } as const;
+  // Saved values that aren't readable are only replaced or explicitly cleared.
+  if (!live && (field.secret || !field.readable)) {
+    const saved = isSaved(value);
+    const replace = (next: McpConfigValue | undefined) => {
+      if (next !== undefined && next !== "") onChange(next);
+    };
+    const edit = {
+      ...props,
+      value: "",
+      placeholder: saved ? gt("Saved, type to replace") : gt("Not set"),
+      spellCheck: false,
+      className: "min-w-0 flex-1",
+    };
     return (
       <div className="flex w-full max-w-72 items-center gap-2">
-        {field.multiple === true ? (
-          <MultiValueTextarea
-            size="sm"
-            rows={2}
-            spellCheck={false}
-            className="min-w-0 flex-1"
-            aria-label={field.label}
-            placeholder={isSaved(value) ? gt("Saved, type to replace") : gt("Not set")}
-            value=""
-            live={false}
-            onChange={(next) => {
-              if (next !== undefined) onChange(next);
-            }}
-          />
+        {field.multiple ? (
+          <MultiValueTextarea {...edit} rows={2} live={false} onChange={replace} />
         ) : (
           <DraftInput
-            size="sm"
-            type={type}
+            {...edit}
+            type={field.secret ? "password" : "text"}
             autoComplete="off"
-            spellCheck={false}
-            className="min-w-0 flex-1"
-            aria-label={field.label}
-            value=""
-            placeholder={isSaved(value) ? gt("Saved, type to replace") : gt("Not set")}
-            onCommit={(next) => {
-              if (next === "") return;
-              onChange(next);
-            }}
+            onCommit={replace}
           />
         )}
-        {isSaved(value) ? (
+        {saved ? (
           <Button
             size="sm"
             variant="ghost"
             aria-label={gt("Clear {label}", { label: field.label })}
-            // Cleared, the field falls back to the document's default and the stored value goes.
             onClick={() => onChange(undefined)}
           >
             {gt("Clear")}
@@ -208,37 +169,39 @@ function FieldControl({
       </div>
     );
   }
-
-  if (field.type === "boolean") {
+  const input = { ...props, className: "w-full max-w-72", spellCheck: false };
+  const plain = {
+    ...input,
+    spellCheck: !field.secret && field.type !== "path",
+    placeholder: emptyHint,
+    value: text,
+  };
+  if (field.secret)
     return (
-      <Switch
-        checked={value === true}
-        onCheckedChange={(next) => onChange(Boolean(next))}
-        aria-label={field.label}
+      <Input
+        {...plain}
+        type="password"
+        autoComplete="off"
+        onChange={(event) => onChange(event.currentTarget.value || undefined)}
       />
     );
-  }
-
-  if (field.multiple === true) {
+  if (field.type === "boolean")
+    return <Switch checked={value === true} onCheckedChange={onChange} aria-label={field.label} />;
+  if (field.multiple)
     return (
       <MultiValueTextarea
-        size="sm"
+        {...input}
         rows={3}
-        spellCheck={false}
-        className="w-full max-w-72"
-        aria-label={field.label}
         placeholder={field.required ? gt("Required") : gt("One value per line")}
-        value={Array.isArray(value) ? value.join("\n") : typeof value === "string" ? value : ""}
+        value={Array.isArray(value) ? value.join("\n") : text}
         live={live}
         onChange={onChange}
       />
     );
-  }
-
   if (field.type === "choice" && field.choices !== undefined) {
     return (
       <Select
-        value={typeof value === "string" ? value : ""}
+        value={text}
         onValueChange={(next) => {
           if (next !== null) onChange(next);
         }}
@@ -259,72 +222,37 @@ function FieldControl({
   }
 
   if (field.type === "number") {
-    const parse = (next: string) => {
-      const parsed = Number(next);
-      return next.trim() === "" || Number.isNaN(parsed) ? undefined : parsed;
+    const numeric = {
+      ...props,
+      type: "number",
+      className: "w-28",
+      min: field.min,
+      max: field.max,
+      value: typeof value === "number" ? String(value) : "",
     };
-    const commit = (next: string) => {
-      const parsed = parse(next);
-      onChange(
-        parsed === undefined
-          ? undefined
-          : Math.min(field.max ?? Infinity, Math.max(field.min ?? -Infinity, parsed)),
-      );
+    const parse = (text: string, clamp = false) => {
+      const value = Number(text);
+      if (!text.trim() || Number.isNaN(value)) return undefined;
+      return clamp
+        ? Math.min(field.max ?? Infinity, Math.max(field.min ?? -Infinity, value))
+        : value;
     };
-    const text = typeof value === "number" ? String(value) : "";
-    if (live) {
-      // Bounds apply on leaving the field: a minimum of 1024 must not swallow the 8 of 8080.
-      return (
-        <Input
-          size="sm"
-          type="number"
-          className="w-28"
-          aria-label={field.label}
-          min={field.min}
-          max={field.max}
-          value={text}
-          onChange={(event) => onChange(parse(event.currentTarget.value))}
-          onBlur={(event) => commit(event.currentTarget.value)}
-        />
-      );
-    }
-    return (
-      <DraftInput
-        size="sm"
-        type="number"
-        className="w-28"
-        aria-label={field.label}
-        min={field.min}
-        max={field.max}
-        value={text}
-        onCommit={commit}
-      />
-    );
-  }
+    const commit = (text: string) => onChange(parse(text, true));
 
-  const text = typeof value === "string" ? value : "";
-  if (live) {
-    return (
+    // Bounds apply on blur: a minimum of 1024 must not swallow the 8 of 8080.
+    return live ? (
       <Input
-        size="sm"
-        className="w-full max-w-72"
-        spellCheck={field.type !== "path"}
-        aria-label={field.label}
-        placeholder={emptyHint}
-        value={text}
-        onChange={(event) => onChange(event.currentTarget.value)}
+        {...numeric}
+        onChange={(event) => onChange(parse(event.currentTarget.value))}
+        onBlur={(event) => commit(event.currentTarget.value)}
       />
+    ) : (
+      <DraftInput {...numeric} onCommit={commit} />
     );
   }
-  return (
-    <DraftInput
-      size="sm"
-      className="w-full max-w-72"
-      spellCheck={field.type !== "path"}
-      aria-label={field.label}
-      placeholder={emptyHint}
-      value={text}
-      onCommit={(next) => onChange(next === "" ? undefined : next)}
-    />
+  return live ? (
+    <Input {...plain} onChange={(event) => onChange(event.currentTarget.value)} />
+  ) : (
+    <DraftInput {...plain} onCommit={(next) => onChange(next || undefined)} />
   );
 }

@@ -1,115 +1,88 @@
 // @effect-diagnostics nodeBuiltinImport:off -- The fixture is a real Streamable HTTP MCP endpoint.
-import * as NodeHttp from "node:http";
 import * as NodeCrypto from "node:crypto";
-import type * as NodeNet from "node:net";
 import { expect, it } from "@effect/vitest";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import * as Effect from "effect/Effect";
 
 import { connectRemote } from "./RemoteMcpConnection.ts";
+import { echo, serve } from "./fixtures/remoteEndpoint.ts";
 
-/**
- * A stateful MCP endpoint that wants an API key header. `restart` forgets every session, as a
- * server process that was redeployed does, so the next request with an old session gets 404;
- * `goDown` also refuses new sessions, as a host that went offline does. It also takes a bearer
- * token, and `rotate` makes it accept only a new one, as an expired access token is refused.
- */
-const startEndpoint = Effect.acquireRelease(
-  Effect.promise(
-    () =>
-      new Promise<{
-        readonly url: string;
-        readonly keysSeen: Array<string | undefined>;
-        readonly restart: () => void;
-        readonly goDown: () => void;
-        readonly rotate: (token: string) => void;
-        readonly requireScope: (scope: string) => void;
-        readonly server: NodeHttp.Server;
-      }>((resolve) => {
-        const sessions = new Map<string, StreamableHTTPServerTransport>();
-        const keysSeen: Array<string | undefined> = [];
-        let down = false;
-        let bearer = "t1";
-        let scopeNeeded: string | undefined;
-        const server = NodeHttp.createServer((req, res) => {
-          const key = req.headers["x-api-key"];
-          keysSeen.push(typeof key === "string" ? key : undefined);
-          // A wrong key is refused plainly, as by an endpoint that takes only keys.
-          if (typeof key === "string" && key !== "k") {
-            res.writeHead(401);
-            return res.end();
-          }
-          if (key !== "k" && req.headers.authorization !== `Bearer ${bearer}`) {
-            res.writeHead(401, {
-              "www-authenticate": 'Bearer resource_metadata="https://auth.example/meta"',
-            });
-            return res.end();
-          }
-          if (scopeNeeded !== undefined && key !== "k") {
-            res.writeHead(403, {
-              "www-authenticate": `Bearer error="insufficient_scope", scope="${scopeNeeded}"`,
-            });
-            return res.end();
-          }
-          const session = req.headers["mcp-session-id"];
-          if (typeof session === "string") {
-            const transport = sessions.get(session);
-            if (transport === undefined) {
-              res.writeHead(404);
-              return res.end();
-            }
-            return void transport.handleRequest(req, res);
-          }
-          if (down) {
-            res.writeHead(503);
-            return res.end();
-          }
-          const transport = new StreamableHTTPServerTransport({
-            sessionIdGenerator: () => NodeCrypto.randomUUID(),
-            onsessioninitialized: (id) => void sessions.set(id, transport),
-          });
-          const mcp = new McpServer({ name: "fixture", version: "1" });
-          mcp.registerTool("echo", { description: "Echoes." }, () => ({
-            content: [{ type: "text", text: "echoed" }],
-          }));
-          void mcp.connect(transport).then(() => transport.handleRequest(req, res));
-        });
-        server.listen(0, "127.0.0.1", () => {
-          const port = (server.address() as NodeNet.AddressInfo).port;
-          resolve({
-            url: `http://127.0.0.1:${port}/mcp`,
-            keysSeen,
-            restart: () => sessions.clear(),
-            requireScope: (scope) => {
-              scopeNeeded = scope;
-            },
-            rotate: (token) => {
-              bearer = token;
-            },
-            goDown: () => {
-              down = true;
-              sessions.clear();
-            },
-            server,
-          });
-        });
-      }),
-  ),
-  ({ server }) => Effect.promise(() => new Promise<void>((done) => server.close(() => done()))),
-);
+const startEndpoint = Effect.gen(function* () {
+  const sessions = new Map<string, StreamableHTTPServerTransport>();
+  const keysSeen: Array<string | undefined> = [];
+  let down = false;
+  let bearer = "t1";
+  let scopeNeeded: string | undefined;
+  const { origin } = yield* serve((req, res) => {
+    const key = req.headers["x-api-key"];
+    keysSeen.push(typeof key === "string" ? key : undefined);
+    // A wrong key is refused plainly, as by an endpoint that takes only keys.
+    if (typeof key === "string" && key !== "k") {
+      res.writeHead(401);
+      return res.end();
+    }
+    if (key !== "k" && req.headers.authorization !== `Bearer ${bearer}`) {
+      res.writeHead(401, {
+        "www-authenticate": 'Bearer resource_metadata="https://auth.example/meta"',
+      });
+      return res.end();
+    }
+    if (scopeNeeded !== undefined && key !== "k") {
+      res.writeHead(403, {
+        "www-authenticate": `Bearer error="insufficient_scope", scope="${scopeNeeded}"`,
+      });
+      return res.end();
+    }
+    const session = req.headers["mcp-session-id"];
+    if (typeof session === "string") {
+      const transport = sessions.get(session);
+      if (transport === undefined) {
+        res.writeHead(404);
+        return res.end();
+      }
+      return void transport.handleRequest(req, res);
+    }
+    if (down) {
+      res.writeHead(503);
+      return res.end();
+    }
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => NodeCrypto.randomUUID(),
+      onsessioninitialized: (id) => void sessions.set(id, transport),
+    });
+    echo(req, res, transport);
+  });
+  return {
+    url: `${origin}/mcp`,
+    keysSeen,
+    restart: () => sessions.clear(),
+    requireScope: (scope: string) => {
+      scopeNeeded = scope;
+    },
+    rotate: (token: string) => {
+      bearer = token;
+    },
+    goDown: () => {
+      down = true;
+      sessions.clear();
+    },
+  };
+});
 
 it.live(
   "sends the server's key to its endpoint and opens a new session when the old one is gone",
   () =>
     Effect.gen(function* () {
       const endpoint = yield* startEndpoint;
-      const connection = yield* connectRemote({
-        url: endpoint.url,
-        headers: { "x-api-key": "k" },
-        signIn: { accessToken: () => undefined, refresh: async () => {}, refused: () => {} },
-        onNotification: () => Effect.void,
-      });
+      const connect = (headers: Record<string, string>, keyed = false) =>
+        connectRemote({
+          url: endpoint.url,
+          headers,
+          keyed,
+          signIn: { accessToken: () => undefined, refresh: async () => {}, refused: () => {} },
+          onNotification: () => Effect.void,
+        });
+      const connection = yield* connect({ "x-api-key": "k" });
       const [echo] = yield* connection.listTools;
       expect(echo?.name).toBe("echo");
       expect(endpoint.keysSeen.every((key) => key === "k")).toBe(true);
@@ -124,30 +97,13 @@ it.live(
       expect((yield* connection.ended).needsSignIn).toBe(false);
 
       // A key the user set that the server refuses is reported as the key, not as a sign-in.
-      endpoint.restart();
-      const refused = yield* Effect.flip(
-        connectRemote({
-          url: endpoint.url,
-          headers: { "x-api-key": "wrong" },
-          keyed: true,
-          signIn: { accessToken: () => undefined, refresh: async () => {}, refused: () => {} },
-          onNotification: () => Effect.void,
-        }),
-      );
+      const refused = yield* Effect.flip(connect({ "x-api-key": "wrong" }, true));
       expect(refused).toMatchObject({
         needsSignIn: false,
         message: expect.stringContaining("key"),
       });
       // A keyed request answered with a sign-in challenge still asks to sign in.
-      const challenged = yield* Effect.flip(
-        connectRemote({
-          url: endpoint.url,
-          headers: { Authorization: "Bearer stale" },
-          keyed: true,
-          signIn: { accessToken: () => undefined, refresh: async () => {}, refused: () => {} },
-          onNotification: () => Effect.void,
-        }),
-      );
+      const challenged = yield* Effect.flip(connect({ Authorization: "Bearer stale" }, true));
       expect(challenged.needsSignIn).toBe(true);
     }).pipe(Effect.scoped),
 );

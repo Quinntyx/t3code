@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Effect has no incremental digest for a bundle's SHA-256.
 import { McpCatalogError } from "@t3tools/contracts";
+import { readMcpBytes } from "@t3tools/source-control-core/server/mcpDownload";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -46,33 +47,6 @@ const safeEntryPath = Effect.fn("McpBundleInstaller.safeEntryPath")(function* (
   return segments.join("/");
 });
 
-type WriteCounters = { total: number };
-
-/** Reads one archive member, refusing to hold more than the uncompressed caps allow. */
-const readEntryBytes = Effect.fn("McpBundleInstaller.readEntryBytes")(function* (
-  readable: AsyncIterable<Uint8Array>,
-  counters: WriteCounters,
-) {
-  const chunks: Array<Uint8Array> = [];
-  let size = 0;
-  yield* Stream.fromAsyncIterable(readable, () =>
-    failure("unsupported", "An archive member could not be read."),
-  ).pipe(
-    Stream.runForEach((chunk) =>
-      Effect.suspend(() => {
-        size += chunk.byteLength;
-        counters.total += chunk.byteLength;
-        if (size > MAX_ENTRY_BYTES || counters.total > MAX_UNCOMPRESSED_BYTES) {
-          return failure("unsupported", "The archive expands past its size limit.");
-        }
-        chunks.push(chunk);
-        return Effect.void;
-      }),
-    ),
-  );
-  return Buffer.concat(chunks);
-});
-
 const extractArchiveInto = Effect.fn("McpBundleInstaller.extractArchive")(function* (input: {
   readonly archivePath: string;
   readonly stagingDir: string;
@@ -88,7 +62,7 @@ const extractArchiveInto = Effect.fn("McpBundleInstaller.extractArchive")(functi
         failure("unsupported", detail),
       );
       const root = path.resolve(input.stagingDir);
-      const counters: WriteCounters = { total: 0 };
+      let remaining = MAX_UNCOMPRESSED_BYTES;
       let entries = 0;
       for (;;) {
         const entry = yield* archive.next;
@@ -118,13 +92,22 @@ const extractArchiveInto = Effect.fn("McpBundleInstaller.extractArchive")(functi
         }
         yield* fs.makeDirectory(path.dirname(target), { recursive: true });
         const bytes = yield* Effect.scoped(
-          archive
-            .streamEntry(entry)
-            .pipe(Effect.flatMap((stream) => readEntryBytes(stream, counters))),
+          archive.streamEntry(entry).pipe(
+            Effect.flatMap((stream) =>
+              readMcpBytes(
+                Stream.fromAsyncIterable(stream, () =>
+                  failure("unsupported", "An archive member could not be read."),
+                ),
+                Math.min(remaining, MAX_ENTRY_BYTES),
+              ),
+            ),
+          ),
         );
+        if (bytes === undefined)
+          return yield* failure("unsupported", "The archive expands past its size limit.");
+        remaining -= bytes.byteLength;
         yield* fs.writeFile(target, bytes, { mode: 0o644 });
         const mode = (entry.externalFileAttributes >>> 16) & 0o777;
-        // setuid, setgid and sticky bits never survive an install.
         yield* fs.chmod(target, (mode & 0o111) !== 0 ? 0o755 : 0o644);
       }
     }),
@@ -144,7 +127,6 @@ const readManifestJson = (file: string, fs: FileSystem.FileSystem) =>
     }),
   );
 
-/** The bundle root, allowing a zip that wraps everything in one top-level directory. */
 const findManifest = Effect.fn("McpBundleInstaller.findManifest")(function* (
   stagingDir: string,
   fs: FileSystem.FileSystem,
@@ -171,27 +153,23 @@ const findManifest = Effect.fn("McpBundleInstaller.findManifest")(function* (
   return { manifest: yield* readManifestJson(nested, fs), rootDir: path.join(stagingDir, only) };
 });
 
-/**
- * Unpacks MCPB bundles into `<stateDir>/mcp-bundles/<sha256 of the archive>`, so the same bundle
- * always lands in the same directory and an update unpacks beside the one still running. Which
- * directories are still in use is for `McpCatalogService`, the only caller, to say.
- */
+export interface Bundle {
+  readonly bytes: Uint8Array;
+  readonly sha256?: string | undefined;
+}
+
+export interface InstalledBundle {
+  readonly bundleDir: string;
+  readonly manifest: unknown;
+  /** False when the directory was already there, so another registration may use it. */
+  readonly created: boolean;
+}
+
+/** Address bundles by digest so an update can unpack beside the running version. */
 export class McpBundleInstaller extends Context.Service<
   McpBundleInstaller,
   {
-    /** Verifies and unpacks a bundle or repository zip, or finds it already unpacked. */
-    readonly install: (input: {
-      readonly bytes: Uint8Array;
-      readonly sha256?: string | undefined;
-    }) => Effect.Effect<
-      {
-        readonly bundleDir: string;
-        readonly manifest: unknown;
-        /** False when the directory was already there, so another registration may use it. */
-        readonly created: boolean;
-      },
-      McpCatalogError
-    >;
+    readonly install: (input: Bundle) => Effect.Effect<InstalledBundle, McpCatalogError>;
     /** Deletes a directory `install` made; any other path is left alone. */
     readonly release: (bundleDir: string) => Effect.Effect<void>;
   }
@@ -209,10 +187,7 @@ const make = Effect.gen(function* () {
     }
   }
 
-  const install = Effect.fn("McpBundleInstaller.install")(function* (input: {
-    readonly bytes: Uint8Array;
-    readonly sha256?: string | undefined;
-  }) {
+  const install = Effect.fn("McpBundleInstaller.install")(function* (input: Bundle) {
     const digest = NodeCrypto.createHash("sha256").update(input.bytes).digest("hex");
     if (input.sha256 !== undefined && digest !== input.sha256.trim().toLowerCase()) {
       return yield* failure("unsupported", "The bundle does not match its published SHA-256.");
@@ -280,8 +255,4 @@ const make = Effect.gen(function* () {
 
 const isMcpCatalogError = Schema.is(McpCatalogError);
 
-export const layer: Layer.Layer<
-  McpBundleInstaller,
-  never,
-  FileSystem.FileSystem | Path.Path | ServerConfig.ServerConfig
-> = Layer.effect(McpBundleInstaller, make);
+export const layer = Layer.effect(McpBundleInstaller, make);
