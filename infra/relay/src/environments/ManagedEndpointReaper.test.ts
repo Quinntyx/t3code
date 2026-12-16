@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
@@ -78,6 +79,9 @@ function harness(input?: {
   readonly legacyTunnelGraceMinutes?: number;
   readonly releaseDelayMs?: number;
   readonly listDelayMs?: number;
+  readonly onList?: (
+    request: ManagedEndpointProvider.ManagedEndpointTunnelListRequest,
+  ) => Effect.Effect<void>;
 }) {
   const listRequests: ManagedEndpointProvider.ManagedEndpointTunnelListRequest[] = [];
   const deleted: string[] = [];
@@ -127,6 +131,7 @@ function harness(input?: {
           yield* TestClock.adjust(input.listDelayMs);
         }
         listRequests.push(request);
+        if (input?.onList !== undefined) yield* input.onList(request);
         const matching = remaining.filter((entry) => entry.status === request.status);
         const start = ((request.page ?? 1) - 1) * (request.perPage ?? 100);
         return {
@@ -733,4 +738,47 @@ describe("ManagedEndpointReaper", () => {
       expect(state.deleted.every((id) => !id.startsWith(`${firstStatus}-`))).toBe(true);
     }).pipe(Effect.provide(state.layer));
   });
+
+  it.effect("lists tunnel pages concurrently without exceeding the Worker connection limit", () =>
+    Effect.gen(function* () {
+      const release = yield* Deferred.make<void>();
+      let activePages = 0;
+      let peakPages = 0;
+      const entries = Array.from({ length: 500 }, (_, index) =>
+        tunnel({
+          id: `tunnel-${index}`,
+          suffix: index.toString(16).padStart(16, "0"),
+          status: "down",
+          timestamp: "2026-08-25T11:00:00.000Z",
+        }),
+      );
+      const state = harness({
+        tunnels: entries,
+        onList: (request) =>
+          Effect.gen(function* () {
+            if ((request.page ?? 1) === 1) return;
+            activePages += 1;
+            peakPages = Math.max(peakPages, activePages);
+            if (activePages === 4) yield* Deferred.succeed(release, undefined);
+            yield* Deferred.await(release);
+            activePages -= 1;
+          }),
+      });
+
+      yield* Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MILLIS);
+        const reaper = yield* ManagedEndpointReaper.ManagedEndpointReaper;
+        expect(yield* reaper.sweep).toMatchObject({
+          listRequests: 6,
+          scanned: 500,
+          skippedOrphan: 500,
+          truncated: false,
+        });
+        expect(peakPages).toBe(4);
+        expect(
+          state.listRequests.map((request) => request.page).sort((a, b) => (a ?? 0) - (b ?? 0)),
+        ).toEqual([1, 1, 2, 3, 4, 5]);
+      }).pipe(Effect.provide(state.layer));
+    }),
+  );
 });
