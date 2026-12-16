@@ -3103,6 +3103,124 @@ describe("ClaudeAdapterV2 attachments", () => {
         ),
       ),
   );
+
+  it.effect("sends a leading path as literal text without disabling slash commands", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const path = yield* Path.Path;
+      const claudeHome = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-claude-v2-path-home-",
+      });
+      const attachmentsDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-claude-v2-path-attachments-",
+      });
+      const offeredMessages: Array<SDKUserMessage> = [];
+      const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+        settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: claudeHome },
+        environment: {},
+        attachmentsDir,
+        fileSystem,
+        path,
+        random: yield* SecureRandom.SecureRandom,
+        idAllocator,
+        queryRunner: {
+          allocateSessionId: Effect.succeed("native-thread-claude-leading-path"),
+          open: () =>
+            Effect.gen(function* () {
+              const messages = yield* Queue.unbounded<SDKMessage>();
+              return {
+                messages: Stream.fromQueue(messages),
+                offer: (message, onQueued) =>
+                  Effect.sync(() => {
+                    offeredMessages.push(message);
+                    onQueued?.();
+                  }),
+                setModel: () => Effect.void,
+                applyFlagSettings: () => Effect.void,
+                setPermissionMode: () => Effect.void,
+                renameSession: () => Effect.void,
+                backgroundTasks: () => Effect.succeed(false),
+                mcpServerStatus: Effect.succeed([]),
+                readMcpResource: () => Effect.die("unexpected MCP resource read"),
+                callMcpTool: () => Effect.die("unexpected MCP tool call"),
+                mcpAuthenticate: () => Effect.die("unexpected MCP sign-in"),
+                mcpSubmitOAuthCallbackUrl: () => Effect.die("unexpected MCP sign-in"),
+                reconnectMcpServer: () => Effect.die("unexpected MCP reconnect"),
+                listPermissionRules: Effect.die("unexpected permission rules read"),
+                stopTask: () => Effect.void,
+                interrupt: Effect.void,
+                close: Queue.shutdown(messages),
+              };
+            }),
+          forkSession: () => Effect.die("unused forkSession"),
+          subagentLaunchToolUseId: () => Effect.succeed(null),
+          subagentModel: () => Effect.succeed(null),
+          assertComplete: Effect.void,
+        },
+      });
+      const modelSelection = { ...CLAUDE_TEST_MODEL_SELECTION, options: [] };
+      const threadId = ThreadId.make("thread-claude-leading-path");
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-claude-leading-path"),
+        modelSelection,
+        runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+      });
+      const attemptId = RunAttemptId.make("attempt-claude-leading-path");
+      const turnInput = makeClaudeTestTurnInput({
+        threadId,
+        providerThread,
+        now: yield* DateTime.now,
+        attemptId,
+        modelSelection,
+        text: "Find the trace files.",
+        attachments: [],
+      });
+      yield* runtime.startTurn(turnInput);
+      const providerTurnId = idAllocator.derive.providerTurn({
+        driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+        nativeTurnId: `turn:${attemptId}`,
+      });
+      const steer = (text: string, id: string) =>
+        runtime.steerTurn({
+          threadId,
+          runId: turnInput.runId,
+          providerThread,
+          providerTurnId,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make(id),
+            text,
+            attachments: [],
+          },
+        });
+      const tracePath = "/private/var/tmp/traces";
+      yield* steer(tracePath, "message-claude-leading-path-1");
+      yield* steer(`/review ${tracePath}`, "message-claude-leading-path-2");
+      assert.equal(offeredMessages[1]?.message.content, tracePath);
+      assert.equal(offeredMessages[1]?.priority, "next");
+      assert.isTrue(offeredMessages[1]?.client_composed);
+      assert.isUndefined(offeredMessages[2]?.client_composed);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
 });
 
 describe("ClaudeAdapterV2 native fork", () => {
