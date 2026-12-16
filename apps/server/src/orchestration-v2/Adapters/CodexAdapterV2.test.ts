@@ -1176,6 +1176,7 @@ describe("CodexAdapterV2 session initialize", () => {
     transcript: CodexReplay.CodexAppServerReplayTranscript,
     beforeEmitInbound?: CodexReplay.CodexAppServerReplayDriver["beforeEmitInbound"],
     compatibility?: CodexAdapterV2.CodexAdapterV2Options["compatibility"],
+    appsAuthFile?: string,
   ) =>
     Effect.gen(function* () {
       const driver = yield* CodexReplay.makeReplayDriver(
@@ -1187,6 +1188,7 @@ describe("CodexAdapterV2 session initialize", () => {
         instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CODEX_SETTINGS,
         environment: {},
+        ...(appsAuthFile ? { appsAuthFile } : {}),
         ...(compatibility === undefined ? {} : { compatibility }),
         clientFactory: {
           open: (openInput) =>
@@ -1242,6 +1244,155 @@ describe("CodexAdapterV2 session initialize", () => {
 
   const replayPreamble = (nativeThreadId: string) =>
     codexReplayPreamble({ nativeThreadId, nativeTurnId: "unused", prompt: "unused" });
+
+  const proxyConfig = {
+    cli_auth_credentials_store: "ephemeral",
+    model_provider: "cliproxyapi",
+    chatgpt_base_url: "https://chatgpt.com/backend-api/",
+    model_providers: { cliproxyapi: { requires_openai_auth: false } },
+  };
+  const configRead = (id: number, config: object): CodexReplay.CodexAppServerReplayEntry[] => [
+    {
+      type: "expect_outbound",
+      label: "config/read",
+      frame: { id, method: "config/read", params: { includeLayers: false } },
+    },
+    { type: "emit_inbound", label: "config/read", frame: { id, result: { origins: {}, config } } },
+  ];
+  const appsCredential = {
+    type: "codex",
+    account_id: "account",
+    plan_type: "plus",
+    expired: "2099-01-01T00:00:00Z",
+    access_token: "initial",
+    refresh_token: "never-send",
+  };
+
+  it.effect.each([
+    { reason: "disabled account", credential: { disabled: true }, route: {} },
+    { reason: "expired credential", credential: { expired: "1969-01-01T00:00:00Z" }, route: {} },
+    {
+      reason: "another Apps backend",
+      credential: {},
+      route: { chatgpt_base_url: "https://example.com" },
+    },
+    {
+      reason: "proxy uses ChatGPT authentication",
+      credential: {},
+      route: { model_providers: { cliproxyapi: { requires_openai_auth: true } } },
+    },
+  ])("opens the thread without sending an Apps token for $reason", ({ credential, route }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const file = yield* fs.makeTempFileScoped();
+      yield* fs.writeFileString(file, JSON.stringify({ ...appsCredential, ...credential }));
+      const preamble = replayPreamble("no-apps");
+      const session = yield* openReplaySession(
+        makeCodexReplayTranscript({
+          scenario: "no-apps",
+          entries: [
+            ...preamble.slice(0, 3),
+            ...configRead(2, { ...proxyConfig, ...route }),
+            ...configRead(3, {}),
+            ...preamble.slice(3, 5).map((entry) => withReplayRequestId(entry, 4)),
+          ],
+        }),
+        undefined,
+        undefined,
+        file,
+      );
+      const thread = yield* session.ensureThread("no-apps");
+      assert.equal(thread.nativeThreadRef?.nativeId, "no-apps");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect(
+    "logs into Codex Apps before opening a proxy thread and refreshes from the same file",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const file = yield* fs.makeTempFileScoped();
+        yield* fs.writeFileString(file, JSON.stringify(appsCredential));
+        const tokens = (accessToken: string) => ({
+          accessToken,
+          chatgptAccountId: "account",
+          chatgptPlanType: "plus",
+        });
+        const preamble = replayPreamble("proxy-apps");
+        const session = yield* openReplaySession(
+          makeCodexReplayTranscript({
+            scenario: "proxy-apps",
+            entries: [
+              ...preamble.slice(0, 3),
+              ...configRead(2, proxyConfig),
+              {
+                type: "expect_outbound",
+                label: "account/login/start",
+                frame: {
+                  id: 3,
+                  method: "account/login/start",
+                  params: { type: "chatgptAuthTokens", ...tokens("initial") },
+                },
+              },
+              {
+                type: "emit_inbound",
+                label: "refresh",
+                frame: {
+                  id: 42,
+                  method: "account/chatgptAuthTokens/refresh",
+                  params: { reason: "unauthorized", previousAccountId: "account" },
+                },
+              },
+              {
+                type: "expect_outbound",
+                label: "refresh response",
+                frame: { id: 42, result: tokens("rotated") },
+              },
+              {
+                type: "emit_inbound",
+                label: "account/login/start",
+                frame: { id: 3, result: { type: "chatgptAuthTokens" } },
+              },
+              ...configRead(4, {}),
+              ...preamble.slice(3, 5).map((entry) => withReplayRequestId(entry, 5)),
+            ],
+          }),
+          (entry) =>
+            entry.label === "refresh"
+              ? fs
+                  .writeFileString(
+                    file,
+                    JSON.stringify({ ...appsCredential, access_token: "rotated" }),
+                  )
+                  .pipe(Effect.orDie)
+              : Effect.void,
+          undefined,
+          file,
+        );
+        const thread = yield* session.ensureThread("proxy-apps");
+        assert.equal(thread.nativeThreadRef?.nativeId, "proxy-apps");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
 
   it.effect("sends one initialize when two threads start on a fresh session at once", () =>
     Effect.gen(function* () {

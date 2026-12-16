@@ -33,6 +33,28 @@ Running `codex login` does not change a managed ChatGPT connection. In
 and complete the wizard. Then select that instance from the thread's model
 picker. See [Use multiple accounts](#use-multiple-accounts).
 
+## Use Codex Apps with CLIProxyAPI
+
+If CLIProxyAPI routes model requests, you can use one ChatGPT account for Codex
+Apps across the threads of a manually configured Codex instance. This gives
+those threads access to the account's available apps, including Video
+Understanding when the account supports it.
+
+1. Use the standard Codex binary. In its Codex configuration, select the
+   `cliproxyapi` model provider with `requires_openai_auth = false` and leave
+   the ChatGPT backend at its default.
+2. Under **Settings → Providers**, edit that instance's environment variables.
+   Set `T3CODE_CODEX_APPS_AUTH_FILE` to the path of its Codex credential file
+   on the server, for example `~/.local/share/cliproxyapi/auths/codex-plus-3.json`.
+   Enter only the path. Keep the file private.
+3. Start a fresh session. T3 signs into Apps in memory and reads the file
+   again when Codex requests a new access token. CLIProxyAPI handles token
+   renewal and continues to select the inference account.
+
+If the file is unavailable, disabled, or expired at startup, you can still use
+the proxy without Apps. Start a fresh session after changing accounts or
+removing the variable.
+
 ## Allow more time for provider checks
 
 If an authenticated Codex installation reports “Timed out while checking Codex
