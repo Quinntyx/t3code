@@ -16449,6 +16449,76 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
     );
 
+    it.effect("sends the restart continuation prompt to Codex when no goal is active", () =>
+      Effect.gen(function* () {
+        const restartText =
+          "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running.";
+        const resume = request(
+          3,
+          "thread/resume",
+          {
+            threadId: nativeThreadId,
+            excludeTurns: true,
+            config: CodexAdapterV2.CODEX_THREAD_CONFIG,
+            approvalPolicy: "untrusted",
+            approvalsReviewer: "user",
+            sandbox: "read-only",
+          },
+          { thread: { id: nativeThreadId, updatedAt: 1782622450 } },
+        );
+        const goalRead = request(4, "thread/goal/get", { threadId: nativeThreadId }, { goal: null });
+        const turnStart = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId,
+          codexInput: [{ type: "text", text: restartText }],
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+        });
+        const transcript = makeCodexReplayTranscript({
+          scenario: "restart-continuation-without-goal",
+          entries: [
+            ...sessionStart,
+            ...resume,
+            ...goalRead,
+            ...request(5, "turn/start", turnStart, {
+              turn: makeCodexReplayTurn({ id: "restart-turn", status: "inProgress" }),
+            }),
+            notification("turn started", "turn/started", {
+              threadId: nativeThreadId,
+              turn: makeCodexReplayTurn({ id: "restart-turn", status: "inProgress" }),
+            }),
+            notification("turn done", "turn/completed", {
+              threadId: nativeThreadId,
+              turn: makeCodexReplayTurn({ id: "restart-turn", status: "completed" }),
+            }),
+          ],
+        });
+        const harness = yield* makeCodexReplayHarness(transcript);
+        const runId = RunId.make("run-restart-continuation");
+        yield* harness.runtime.resumeThread({
+          providerThread: harness.providerThread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: { ...CODEX_TEST_RUNTIME_POLICY, runtimeMode: "approval-required" },
+          restartContinuationRunId: runId,
+        });
+        yield* harness.runtime.startTurn({
+          ...(yield* goalTurnInput(harness, restartText)),
+          runId,
+          restartContinuationOfRunId: RunId.make("run-before-restart"),
+        });
+        yield* harness.awaitTerminal(1);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    );
+
     // The states a restart load can pass through before its run's turn starts.
     it.effect.each([
       // Codex answers an interrupt before the turn ends, so only the turn's end opens the start.
