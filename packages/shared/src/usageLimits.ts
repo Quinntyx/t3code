@@ -180,8 +180,13 @@ function exhaustedUsageWindows(
   model?: string | null,
 ) {
   const applicable = usageWindowsForModel(provider, model);
+  // Claude's monthly spend cap covers extra usage when the account has plan windows.
+  const hasClaudePlanWindows =
+    (provider?.usageLimits?.ownerDriver ?? provider?.driver) === "claudeAgent" &&
+    applicable.some((window) => window.id === "five_hour" || window.id === "seven_day");
   const exhausted = applicable.filter(
     (window) =>
+      !(hasClaudePlanWindows && window.id === "monthly_spend") &&
       (window.usedPercent ?? 0) >= 100 &&
       (!window.resetsAt ||
         !Number.isFinite(Date.parse(window.resetsAt)) ||
