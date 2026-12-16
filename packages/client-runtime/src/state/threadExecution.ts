@@ -427,13 +427,16 @@ export function deriveThreadRuntime(
 export function deriveThreadStructureRuntime(
   projection: ThreadStructure,
 ): ThreadStructureRuntime | null {
-  const latestRun = deriveLatestThreadRun(projection);
   const providerSession = projection.providerSessions.findLast(
     (session) => session.providerInstanceId === projection.thread.providerInstanceId,
   );
-  const usageLimitedRun = presentedUsageLimitRun(projection);
-  const latestRunProjection = presentedLatestRun(projection);
-  const activityRun = deriveThreadActivityRun(projection);
+  const sessionError = providerSession?.lastError ?? null;
+  const usageLimitedRun = usageLimitRunPresentedAsLatest(
+    projection.runs,
+    projection.turnItems,
+    sessionError,
+  );
+  const latestRunProjection = usageLimitedRun ?? latestUnheldRun(projection.runs);
   const liveActivityRun = latestMatchingRun(projection, (run) =>
     ACTIVITY_RUN_STATUSES.has(run.status),
   );
@@ -450,17 +453,17 @@ export function deriveThreadStructureRuntime(
   const backgroundWorkHoldsRun = backgroundWorkHoldsCompletion(pendingBackgroundTasks);
   const agentsHoldRun = waitingOnAgents({ pendingBackgroundTasks });
   // A pull request watch can hold a thread that never ran.
-  if (latestRun === null && !backgroundWorkHoldsRun) return null;
+  if (latestRunProjection === null && !backgroundWorkHoldsRun) return null;
   const activeRunId =
     latestMatchingRun(projection, (run) => INTERRUPTIBLE_RUN_STATUSES.has(run.status))?.id ?? null;
   const failureItem = latestRootProviderFailureItem(latestRunProjection, projection.turnItems);
-  const sessionError = providerSession?.lastError ?? null;
   const stalledRunId = stalledRun(projection.runs, projection.turnItems)?.id ?? null;
   const stalled = presentThreadStall({
     stalled: stalledRunId !== null,
     runId: stalledRunId,
     recovery: projection.thread.stallRecovery,
   });
+  const activityStatus = (liveActivityRun ?? latestRunProjection)?.status ?? "idle";
   return {
     // Active subagents/workflows keep the thread parked in Working (Delegating) and intentionally
     // defer the usage-limit recovery notice until delegated work settles.
@@ -470,7 +473,7 @@ export function deriveThreadStructureRuntime(
         ? "failed"
         : backgroundWorkHoldsRun && latestRunProjection?.status !== "failed"
           ? "idle"
-          : (activityRun?.status ?? "idle"),
+          : activityStatus,
     activeRunId,
     activityStartedAt:
       liveActivityRun === null
@@ -536,10 +539,11 @@ const PROVIDER_LIMIT_NOTICE =
  */
 export function deriveUsageLimitNoticeRows(projection: ThreadStructure): NoticeRows | null {
   const runtime = deriveThreadStructureRuntime(projection);
-  const run = presentedLatestRun(projection);
-  if (runtime?.status !== "failed" || runtime.lastErrorClass !== "usage_limit" || run === null) {
+  if (runtime?.status !== "failed" || runtime.lastErrorClass !== "usage_limit") {
     return null;
   }
+  const run = presentedLatestRun(projection);
+  if (run === null) return null;
   const failure = latestRootProviderFailure(run, projection.turnItems);
   const itemIds = new Set<ThreadStructureTurnItem["id"]>();
   let failedProviderTurnId: ThreadStructureTurnItem["providerTurnId"] = null;
