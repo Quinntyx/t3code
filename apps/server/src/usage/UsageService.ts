@@ -206,6 +206,18 @@ export const make = Effect.gen(function* () {
   const readerContext = yield* Effect.context<BuiltInUsageReadersEnv>();
 
   const fileCache: ScanCache = new Map();
+  // Uncached reads that other windows' scans can join until their owner publishes.
+  const coldReads = new Map<
+    string,
+    {
+      readonly owner: object;
+      readonly provider: UsageProviderKind;
+      readonly format: TranscriptUsageFormat<unknown>;
+      readonly size: number;
+      readonly mtimeMs: number;
+      readonly parsed: ReturnType<typeof readTranscriptRecords>;
+    }
+  >();
   // Reads from concurrent windows can still hold the original record after it is corrected.
   const resolvedRecords = new WeakMap<UsageRecord, UsageRecord>();
   const correctedRecord = (record: UsageRecord) => resolvedRecords.get(record) ?? record;
@@ -640,10 +652,13 @@ export const make = Effect.gen(function* () {
     mtimeMs: number,
     provider: UsageProviderKind,
     format: TranscriptUsageFormat<unknown>,
+    coldReadOwner: { readonly token: object; readonly paths: string[] },
   ): Effect.fn.Return<{
     readonly records: readonly UsageRecord[];
     readonly malformedRecords: readonly number[];
+    readonly cached?: CachedFile;
     readonly failed?: true;
+    readonly joined?: true;
     readonly update?: { readonly entry: CachedFile; readonly replaces: CachedFile | undefined };
   }> {
     const cached = fileCache.get(filePath);
@@ -661,6 +676,7 @@ export const make = Effect.gen(function* () {
             ? cached.records
             : [...cached.records, ...cached.tailRecords],
         malformedRecords: cached.malformedRecords,
+        cached,
       };
     }
 
@@ -671,7 +687,49 @@ export const make = Effect.gen(function* () {
         ? cached.position
         : undefined;
 
-    const parsed = yield* Effect.promise(() => readTranscriptRecords(filePath, format, resumeFrom));
+    let joined = false;
+    let parsed: Awaited<ReturnType<typeof readTranscriptRecords>>;
+    if (cached === undefined) {
+      const staged = coldReads.get(filePath);
+      if (
+        staged !== undefined &&
+        staged.provider === provider &&
+        staged.format === format &&
+        staged.size === size &&
+        staged.mtimeMs === mtimeMs
+      ) {
+        const shared = yield* Effect.promise(() => staged.parsed.catch(() => null));
+        if (shared !== null) {
+          parsed = shared;
+          joined = true;
+        } else {
+          // A failed shared read is retried as this scan's own read.
+          parsed = yield* Effect.promise(() => readTranscriptRecords(filePath, format));
+        }
+      } else {
+        const promise = readTranscriptRecords(filePath, format);
+        if (staged === undefined) {
+          const evict = () => {
+            if (coldReads.get(filePath)?.parsed === promise) coldReads.delete(filePath);
+          };
+          void promise.then((result) => {
+            if (result === null) evict();
+          }, evict);
+          coldReads.set(filePath, {
+            owner: coldReadOwner.token,
+            provider,
+            format,
+            size,
+            mtimeMs,
+            parsed: promise,
+          });
+          coldReadOwner.paths.push(filePath);
+        }
+        parsed = yield* Effect.promise(() => promise);
+      }
+    } else {
+      parsed = yield* Effect.promise(() => readTranscriptRecords(filePath, format, resumeFrom));
+    }
     // A read failure is not an empty transcript: caching it under this
     // (size, mtime) would silently drop the file's usage until it changes.
     if (parsed === null)
@@ -738,6 +796,7 @@ export const make = Effect.gen(function* () {
     return {
       records: tailRecords.length === 0 ? records : [...records, ...tailRecords],
       malformedRecords: parsed.malformedRecords,
+      ...(joined ? { joined: true as const } : {}),
       update: {
         entry: {
           size,
@@ -812,48 +871,85 @@ export const make = Effect.gen(function* () {
     const files = listings.flatMap((listing) => listing.files);
     const walked = listings.flatMap((listing) => listing.walked);
     const failedPaths = listings.reduce((sum, listing) => sum + listing.failedPaths, 0);
-    const read = yield* Effect.forEach(
-      files,
-      (file) =>
-        readFileRecords(file.path, file.size, file.mtimeMs, provider, format).pipe(
-          Effect.map((result) => ({ path: file.path, ...result })),
-        ),
-      { concurrency: TRANSCRIPT_READ_CONCURRENCY },
-    );
-    const parsedFiles = read.map(({ path, records, malformedRecords, update }) => {
-      if (update === undefined) return { path, records, malformedRecords };
-      // A scan of another window may have cached its own read of this file
-      // meanwhile. Then keep whichever read saw the later file, so a slower
-      // scan never replaces newer usage with older.
-      const current = fileCache.get(path);
-      if (
-        current === update.replaces ||
-        current === undefined ||
-        isLaterRead(update.entry, current)
-      ) {
-        fileCache.set(path, {
-          ...update.entry,
-          records: correctedBatch(update.entry.records),
-          tailRecords: correctedBatch(update.entry.tailRecords),
-        });
-        cacheDirty = true;
+    const coldReadOwner = { token: {}, paths: [] as string[] };
+    const releaseColdReads = () => {
+      for (const filePath of coldReadOwner.paths) {
+        if (coldReads.get(filePath)?.owner === coldReadOwner.token) coldReads.delete(filePath);
       }
-      return { path, records, malformedRecords };
-    });
-    const livePaths = new Set(files.map((file) => file.path));
-    for (const file of read) {
-      if (file.failed || !file.path.endsWith(".jsonl.zst")) continue;
-      const originalPath = file.path.slice(0, -4);
-      // A successfully read archive replaces the original's saved records and diagnostics.
-      if (!livePaths.has(originalPath) && fileCache.delete(originalPath)) cacheDirty = true;
-    }
+    };
+    const { read, parsedFiles } = yield* Effect.gen(function* () {
+      const read = yield* Effect.forEach(
+        files,
+        (file) =>
+          readFileRecords(file.path, file.size, file.mtimeMs, provider, format, coldReadOwner).pipe(
+            Effect.map((result) => ({ path: file.path, ...result })),
+          ),
+        { concurrency: TRANSCRIPT_READ_CONCURRENCY },
+      );
+      const parsedFiles = read.map(({ path, records, malformedRecords, cached, update }) => {
+        if (update === undefined) {
+          return cached === undefined
+            ? { path, records, malformedRecords }
+            : { path, records, malformedRecords, cached };
+        }
+        // A scan of another window may have cached its own read of this file
+        // meanwhile. Then keep whichever read saw the later file, so a slower
+        // scan never replaces newer usage with older.
+        const current = fileCache.get(path);
+        if (
+          current === update.replaces ||
+          current === undefined ||
+          isLaterRead(update.entry, current)
+        ) {
+          const stored: CachedFile = {
+            ...update.entry,
+            records: correctedBatch(update.entry.records),
+            tailRecords: correctedBatch(update.entry.tailRecords),
+          };
+          coldReads.delete(path);
+          fileCache.set(path, stored);
+          cacheDirty = true;
+          return { path, records, malformedRecords, cached: stored };
+        }
+        // Another scan already cached the same cold snapshot; reuse it so
+        // rollups and settled summaries stay valid without overwriting newer state.
+        if (
+          update.replaces === undefined &&
+          current.provider === update.entry.provider &&
+          current.size === update.entry.size &&
+          current.mtimeMs === update.entry.mtimeMs
+        ) {
+          return {
+            path,
+            records:
+              current.tailRecords.length === 0
+                ? current.records
+                : [...current.records, ...current.tailRecords],
+            malformedRecords: current.malformedRecords,
+            cached: current,
+          };
+        }
+        return { path, records, malformedRecords };
+      });
+      const livePaths = new Set(files.map((file) => file.path));
+      for (const file of read) {
+        if (file.failed || !file.path.endsWith(".jsonl.zst")) continue;
+        const originalPath = file.path.slice(0, -4);
+        // A successfully read archive replaces the original's saved records and diagnostics.
+        if (!livePaths.has(originalPath) && fileCache.delete(originalPath)) {
+          coldReads.delete(originalPath);
+          cacheDirty = true;
+        }
+      }
+      return { read, parsedFiles };
+    }).pipe(Effect.ensuring(Effect.sync(releaseColdReads)));
     const unread = failedPaths + read.filter((file) => file.failed).length;
     // The first root holds active transcripts; without it, other roots alone are not complete.
     const primaryMissing = rootPresence[0]?.exists === false;
     if (unread === 0 && !primaryMissing) cover(source, windowStartMs);
     yield* Effect.annotateCurrentSpan({
       "usage.files": files.length,
-      "usage.files_parsed": read.filter((file) => file.update !== undefined).length,
+      "usage.files_parsed": read.filter((file) => file.update !== undefined && !file.joined).length,
     });
     return {
       ...identity,
