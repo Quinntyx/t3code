@@ -40,6 +40,7 @@ import {
   type ProjectId,
   SourceControlProviderError,
   type SourceControlWritingStyleSettings,
+  trimAsciiWhitespace,
   type ThreadId,
   type ThreadPullRequestKey,
   type VcsCreateWorktreeInput,
