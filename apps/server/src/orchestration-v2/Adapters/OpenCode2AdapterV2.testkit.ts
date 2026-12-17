@@ -274,6 +274,7 @@ export const replayServer = (
                 }),
             ),
       forget: Effect.void,
+      isRunning: Effect.succeed(true),
     });
   });
 

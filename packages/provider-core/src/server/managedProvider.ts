@@ -77,6 +77,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   readonly initialSnapshot: (settings: Settings) => Effect.Effect<ServerProvider>;
   readonly checkProvider: Effect.Effect<ServerProvider, ServerSettingsError>;
   readonly checkUsageLimits?: Effect.Effect<ServerProvider["usageLimits"]>;
+  /** Rereads shown usage windows on the interval; an undefined result keeps the current reading. */
+  readonly refreshUsageOnInterval?: Effect.Effect<ServerProvider["usageLimits"]>;
   readonly invalidateUsageCache?: Effect.Effect<void>;
   readonly enrichSnapshot?: (input: {
     readonly settings: Settings;
@@ -361,12 +363,17 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     );
   });
 
-  const needsUsageRecovery = (snapshot: ServerProvider) =>
-    input.checkUsageLimits !== undefined &&
-    snapshot.installed &&
-    snapshot.status === "ready" &&
-    snapshot.auth.status === "authenticated" &&
-    snapshot.usageLimits?.unavailable?.reason === "probeFailed";
+  const intervalUsageRead = (snapshot: ServerProvider) => {
+    if (!snapshot.installed || snapshot.status !== "ready") return undefined;
+    if (snapshot.auth.status !== "authenticated") return undefined;
+    if (
+      input.checkUsageLimits !== undefined &&
+      snapshot.usageLimits?.unavailable?.reason === "probeFailed"
+    ) {
+      return input.checkUsageLimits;
+    }
+    return snapshot.usageLimits?.windows.length ? input.refreshUsageOnInterval : undefined;
+  };
 
   const needsProviderRefresh = (snapshot: ServerProvider) =>
     input.refreshOnInterval !== false &&
@@ -377,13 +384,14 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   ) {
     const { snapshot } = yield* Ref.get(snapshotStateRef);
     if (!snapshot.enabled) return;
-    if (!needsUsageRecovery(snapshot) || !input.checkUsageLimits) {
+    const usageRead = intervalUsageRead(snapshot);
+    if (!usageRead) {
       if (needsProviderRefresh(snapshot)) {
         yield* applySnapshotBase(yield* input.getSettings, { forceRefresh: true, deferFailure });
       }
       return;
     }
-    const probed = yield* input.checkUsageLimits;
+    const probed = yield* usageRead;
     const next = yield* Ref.modify(snapshotStateRef, (state) => {
       const usageLimits = resolveUsageLimitsAfterProbe({
         published: state.snapshot.usageLimits,
@@ -401,7 +409,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     // republish a snapshot that differs in checkedAt.
     if (
       !state.snapshot.enabled ||
-      (!needsUsageRecovery(state.snapshot) && !needsProviderRefresh(state.snapshot))
+      (!intervalUsageRead(state.snapshot) && !needsProviderRefresh(state.snapshot))
     ) {
       return false;
     }
