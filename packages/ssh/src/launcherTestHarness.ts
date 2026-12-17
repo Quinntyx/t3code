@@ -80,6 +80,8 @@ export function runLauncher(
     readonly allowFailure?: boolean;
     // The desktop publishes runtime and removes the marker right after the first runtime read.
     readonly publishAfterFirstRuntimeRead?: boolean;
+    // Writing a lock owner fails after the file is created (a full disk) until this clock time.
+    readonly lockWritesFailUntil?: number;
   },
 ) {
   const root = NodeURL.fileURLToPath(new URL("../../../", import.meta.url));
@@ -220,6 +222,12 @@ esac
     return 1
   fi
 }
+printf() {
+  if [ "$#" -eq 2 ] && [ "$1" = '%s\\n' ] && [ "$2" = "$$" ] && [ "$(cat "$HOME/clock")" -lt "$TEST_LOCK_WRITES_FAIL_UNTIL" ]; then
+    return 1
+  fi
+  command printf "$@"
+}
 ${script}`,
       encoding: "utf8",
       timeout: 30_000,
@@ -234,6 +242,7 @@ ${script}`,
         TEST_READY_AT: String(options.readyAt ?? 1_000_000),
         TEST_INITIAL_PORT: options.initialPort === undefined ? "" : String(options.initialPort),
         TEST_PUBLISH_AFTER_FIRST_READ: options.publishAfterFirstRuntimeRead ? "1" : "0",
+        TEST_LOCK_WRITES_FAIL_UNTIL: String(options.lockWritesFailUntil ?? 0),
       },
     });
     if (result.error || (result.status !== 0 && !options.allowFailure))

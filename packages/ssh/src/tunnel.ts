@@ -88,13 +88,13 @@ const REMOTE_UPDATE_WAIT_MS =
 // last poll adds a reuse probe.
 const REMOTE_OWNER_WAIT_MS =
   REMOTE_READY_TIMEOUT_MS + REMOTE_REUSE_READY_TIMEOUT_MS + SSH_READY_PROBE_TIMEOUT_MS;
-// A launch holds the home lock through up to two reuse probes, readiness, two
+// A launch holds the home lock through up to two reuse probes, readiness, three
 // server exit waits, the runtime record wait, the update wait, and the owner
 // wait; each probe may overrun its deadline by one request.
 const REMOTE_LAUNCH_LOCK_WAIT_SECONDS = Math.ceil(
   (REMOTE_READY_TIMEOUT_MS +
     2 * REMOTE_REUSE_READY_TIMEOUT_MS +
-    2 * REMOTE_PID_EXIT_WAIT_MS +
+    3 * REMOTE_PID_EXIT_WAIT_MS +
     REMOTE_RUNTIME_RECORD_WAIT_SECONDS * 1000 +
     4 * SSH_READY_PROBE_TIMEOUT_MS +
     REMOTE_UPDATE_WAIT_MS +
@@ -653,12 +653,17 @@ elif ! ensure_remote_node_path; then
   fi
   exit 1
 fi
+# Writing the owner runs only once noclobber has created the file, so a failed
+# write (a full disk) removes this launch's own empty lock and never another's.
+claim_launch_lock() {
+  (set -C; { printf '%s\\n' "$$" || { rm -f "$1"; exit 1; }; } >"$1") 2>/dev/null
+}
 # Recovery runs under its own lock and re-reads the owner there, so a waiter
 # that judged an earlier lock stale cannot remove its successor's lock. No
 # launch removes another's recovery lock: only SIGKILL inside these lines
 # leaves one behind, and the wait below then fails naming it.
 discard_stale_launch_lock() {
-  (set -C; printf '%s\\n' "$$" >"$LAUNCH_BREAK_LOCK") 2>/dev/null || return 1
+  claim_launch_lock "$LAUNCH_BREAK_LOCK" || return 1
   if [ "$(cat "$LAUNCH_LOCK" 2>/dev/null || true)" = "$1" ]; then
     rm -f "$LAUNCH_LOCK"
   fi
@@ -670,7 +675,7 @@ discard_stale_launch_lock() {
 # replacing one.
 LAUNCH_LOCK_WAITED=0
 LAUNCH_LOCK_UNOWNED=0
-while ! (set -C; printf '%s\\n' "$$" >"$LAUNCH_LOCK") 2>/dev/null; do
+while ! claim_launch_lock "$LAUNCH_LOCK"; do
   LAUNCH_LOCK_OWNER="$(cat "$LAUNCH_LOCK" 2>/dev/null || true)"
   if [ -n "$LAUNCH_LOCK_OWNER" ]; then
     LAUNCH_LOCK_UNOWNED=0
@@ -923,6 +928,11 @@ elif [ -n "$REMOTE_PORT" ] && managed_server_running "$REMOTE_PID"; then
     REMOTE_MANAGED=""
   elif managed_server_stopping; then
     wait_for_pid_exit "$REMOTE_PID"
+    # A server already in its teardown ignores another SIGTERM and has no exit deadline.
+    if managed_server_running "$REMOTE_PID"; then
+      kill -9 "$REMOTE_PID" 2>/dev/null || true
+      wait_for_pid_exit "$REMOTE_PID"
+    fi
     if managed_server_running "$REMOTE_PID"; then
       printf 'The previous remote T3 server (PID %s) is still shutting down. Retry once it has exited.\\n' "$REMOTE_PID" >&2
       exit 1
@@ -1085,11 +1095,12 @@ REMOTE_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
 if [ "$REMOTE_MANAGED" != "external" ] && managed_server_running "$REMOTE_PID"; then
   kill "$REMOTE_PID" 2>/dev/null || true
   WAIT_COUNT=0
-  while kill -0 "$REMOTE_PID" 2>/dev/null && [ "$WAIT_COUNT" -lt 20 ]; do
+  # An exited server that nobody reaps still passes kill -0.
+  while managed_server_running "$REMOTE_PID" && [ "$WAIT_COUNT" -lt 20 ]; do
     WAIT_COUNT=$((WAIT_COUNT + 1))
     sleep 0.1
   done
-  if kill -0 "$REMOTE_PID" 2>/dev/null; then
+  if managed_server_running "$REMOTE_PID"; then
     printf 'Remote T3 server with PID %s did not stop within 2 seconds. Its ownership files were kept.\\n' "$REMOTE_PID" >&2
     exit 1
   fi
