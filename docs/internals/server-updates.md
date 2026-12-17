@@ -84,9 +84,19 @@ migrations. The snapshot is made once per update and survives launcher restarts;
 replacing it during a retry could capture changes from the failed trial.
 
 Rollback stops the trial before restoring. A durable restore marker makes an
-interrupted restore finish before either version boots. Keep the snapshot until
-commit, or until both restoration and the terminal rollback state are durable.
-Attachments and other files outside SQLite are outside this rollback boundary.
+interrupted restore finish before either version boots. Another process, such as a
+CLI command, a duplicate server, or a `sqlite3` session, can have the database
+open, and copying over files it holds corrupts the restore. Copy in place under
+SQLite's exclusive lock, which it grants only when no other connection holds state
+for the database; a connection that opens or first reads later waits. That needs a
+copy into the same file, because macOS `cp -c` replaces the file and a connection
+opened earlier keeps the old one. If a process keeps the database open, restore
+into a new file and rename it into place, so that process keeps the old files. Copy
+in place without the lock only when nothing shows another process: SQLite cannot
+lock the file at all (a full disk, not a database), or on Windows, where the lock
+is untested. Keep the snapshot until commit, or until both restoration and the
+terminal rollback state are durable. Attachments and other files outside SQLite
+are outside this rollback boundary.
 
 ## Client acknowledgement
 
