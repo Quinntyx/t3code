@@ -1,6 +1,11 @@
 import type { DraftId } from "~/composerDraftStore";
-import { composerDraftHasUserContent, useComposerDraftStore } from "~/composerDraftStore";
+import {
+  composerDraftHasUserContent,
+  composerTargetKey,
+  useComposerDraftStore,
+} from "~/composerDraftStore";
 import { pastedSecretReferenceFiles } from "@t3tools/client-runtime/secret-request";
+import { hasPendingKeys } from "./pendingKeys";
 import { resolveEnvironmentMachineKind, type ScopedProjectRef } from "@t3tools/contracts";
 import { scopedProjectKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
@@ -190,7 +195,7 @@ export function DraftHeroHeadline({
       void openProjectDraft(projectRef);
       return;
     }
-    if (!composerDraftHasUserContent(draft)) {
+    if (!composerDraftHasUserContent(draft) && !hasPendingKeys(composerTargetKey(draftId))) {
       void openProjectDraft(projectRef);
       return;
     }
