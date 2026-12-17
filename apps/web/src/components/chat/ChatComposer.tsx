@@ -14,7 +14,11 @@ import {
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useRightPanelStore } from "~/rightPanelStore";
-import { importPastedComposerText, readPastedComposerContext } from "../composerInlineTokenPaste";
+import {
+  importPastedComposerText,
+  readPastedComposerContext,
+  readPastedPlainText,
+} from "../composerInlineTokenPaste";
 import {
   questionAttachmentDraftId,
   trackOpenQuestionAttachmentDraft,
@@ -55,6 +59,11 @@ import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/contex
 import * as Schema from "effect/Schema";
 import { formatComposerModelMention } from "@t3tools/client-runtime/composer-model-mentions";
 import { isPasteAsTextShortcut } from "@t3tools/client-runtime/text-paste";
+import {
+  detectPastedSecrets,
+  pastedSecretReference,
+  pastedSecretReferenceFiles,
+} from "@t3tools/client-runtime/secret-request";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 import { type FolderDropTarget, folderDropTarget, resolveDroppedFolderPath } from "./folderDrop";
@@ -218,6 +227,10 @@ import {
 } from "~/lib/threadContextAttachment";
 import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
+import { useAtomValue } from "@effect/atom-react";
+import { fillPendingSecretRequest } from "./SecretRequestCard";
+import { appendPendingKeys, hasPendingKeys, isPendingKey, usePendingKeys } from "./pendingKeys";
+import { PastedSecretChips } from "./PastedSecretChips";
 import {
   type ComposerCommandItem,
   ComposerCommandMenu,
@@ -340,7 +353,10 @@ export interface ChatComposerHandle {
     text: string,
     options?: { ensureLeadingBoundary?: boolean; clipboardData?: DataTransfer },
   ) => boolean;
-  pasteTextAtEnd: (text: string, options?: { bypassAutoAttachment?: boolean }) => boolean;
+  pasteTextAtEnd: (
+    text: string,
+    options?: { bypassAutoAttachment?: boolean; clipboardData?: DataTransfer },
+  ) => boolean;
   citeAssistantText: (
     citation: AssistantCitation,
     sourceAnchor: AssistantCitationSourceAnchor,
@@ -762,6 +778,29 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   }, []);
   const questionPreparations = useQuestionAttachmentPreparation((state) => state.counts);
   const prompt = composerDraft.prompt;
+  const [keys, setPendingKeys] = usePendingKeys(composerDraftTargetKey, attachmentTargetKey);
+  const savedNames = keys.length
+    ? pastedSecretReferenceFiles(activePendingProgress?.customAnswer ?? prompt).map(
+        (ref) => ref.name,
+      )
+    : [];
+  const names = new Set(savedNames);
+  const duplicateNames = keys.some((key) => {
+    if (names.has(key.name)) return true;
+    names.add(key.name);
+    return false;
+  });
+  const config = useAtomValue(serverEnvironment.configValueAtom(environmentId));
+  const permitted = useAtomValue(serverEnvironment.storePastedSecret.permissionAtom(environmentId));
+  const canStorePastedSecrets = canOperateThread && permitted && config?.pastedSecretFiles === true;
+  const storeKey = useAtomCommand(serverEnvironment.storePastedSecret, {
+    label: "store pasted secret",
+    // Failure causes can contain the key.
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const [savingKeys, setSavingKeys] = useState(false);
+  const savingRef = useRef(false);
   const composerImages = attachmentDraft.images;
   const composerFiles = attachmentDraft.files;
   const inlineFileIdSet = (() => {
@@ -898,6 +937,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     m,
   );
   const attachmentBlockReason =
+    (keys.length
+      ? duplicateNames
+        ? gt("Resolve duplicate key names before sending.")
+        : gt("Secure or remove pending keys before sending.")
+      : null) ??
     (questionAttachmentTarget &&
     !supportsQuestionAttachments &&
     (composerImages.length > 0 || composerFiles.length > 0)
@@ -1155,6 +1199,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // so collapsing would leave the surface empty and squashed beneath it.
   const isComposerCollapsedMobile =
     isMobileViewport &&
+    keys.length === 0 &&
     !forceExpandedOnMobile &&
     !isComposerFocused &&
     !hasMultilinePrompt &&
@@ -2401,9 +2446,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           submitComposerRef.current(dispatchMode, submissionIntent, { afterDictation: true });
           return;
         }
+        if (!capturedDetachedSend || !capturedSendContext) return;
+        if (hasPendingKeys(queuedOwnerKey)) {
+          toastManager.add({
+            type: "info",
+            title: gt(
+              "Dictation wasn’t sent. Secure or remove the keys in the original draft, then send again.",
+            ),
+          });
+          return;
+        }
         if (
-          !capturedDetachedSend ||
-          !capturedSendContext ||
           pendingDraftWork.has(queuedOwnerKey) ||
           countPreparingComposerImages(queuedOwnerKey) > 0
         ) {
@@ -2712,6 +2765,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerReviewComments,
     composerThreadContexts,
     attachmentTargetKey,
+    hasPendingKeys: keys.length > 0,
     isComposerDraftTargetOpen: (key) => composerDraftTargetKeyRef.current === key,
     composerEditorRef,
     isRevertingCheckpoint: () => isRevertingCheckpointRef.current,
@@ -3105,6 +3159,124 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   };
   const addComposerFoldersStable = useStableCallback(addComposerFolders);
 
+  const offerToStorePastedSecret = (
+    clipboardData: DataTransfer,
+    selectionOverride?: { readonly start: number; readonly end: number } | null,
+  ): boolean => {
+    const plain = readPastedPlainText(clipboardData);
+    const paste = detectPastedSecrets(plain, plain);
+    if (!paste) return false;
+    const [first] = paste.secrets;
+    if (
+      canOperateThread &&
+      first &&
+      paste.secrets.length === 1 &&
+      !paste.text &&
+      fillPendingSecretRequest(
+        environmentId,
+        activeThreadId ?? routeThreadRef.threadId,
+        first.value,
+      )
+    ) {
+      return true;
+    }
+    if (!canStorePastedSecrets) return false;
+    setPendingKeys((current) => appendPendingKeys(current, paste.secrets), attachmentTargetKey);
+    const selection =
+      selectionOverride === undefined
+        ? (composerEditorRef.current?.readSelectionRange() ?? null)
+        : selectionOverride;
+    if (selection && (paste.text || selection.start !== selection.end)) {
+      applyPromptReplacement(selection.start, selection.end, paste.text);
+    } else if (paste.text) {
+      insertComposerTextAtEnd(paste.text);
+    } else {
+      focusComposer();
+    }
+    return true;
+  };
+  const removeKey = useStableCallback((id: number) =>
+    setPendingKeys((current) => current.filter((key) => key.id !== id)),
+  );
+  const pastePlainKey = useStableCallback((id: number) => {
+    const item = keys.find((key) => key.id === id);
+    if (item && insertComposerTextAtEnd(item.text, { ensureLeadingBoundary: true })) removeKey(id);
+  });
+  const renameKey = useStableCallback((id: number, name: string) => {
+    setPendingKeys((current) => current.map((key) => (key.id === id ? { ...key, name } : key)));
+  });
+  const replaceKey = useStableCallback((id: number) => {
+    const item = keys.find((key) => key.id === id);
+    if (!item) return;
+    const saved = pastedSecretReferenceFiles(
+      activePendingProgress?.customAnswer ?? promptRef.current,
+    ).find((ref) => ref.name === item.name);
+    if (saved) applyPromptReplacement(saved.start, saved.end, "");
+    else {
+      const original = keys.find((key) => key.name === item.name);
+      if (original && original.id !== id) removeKey(original.id);
+    }
+  });
+  const saveKeys = async () => {
+    try {
+      const saved = [];
+      for (const key of keys) {
+        const result = await storeKey({
+          environmentId,
+          input: { threadId: activeThreadId ?? routeThreadRef.threadId, value: key.value },
+        });
+        if (
+          !composerMountedRef.current ||
+          attachmentTargetKey !== attachmentTargetKeyRef.current ||
+          !isPendingKey(attachmentTargetKey, key) ||
+          (draftId &&
+            useComposerDraftStore.getState().getDraftSession(draftId)?.environmentId !==
+              environmentId)
+        )
+          return;
+        if (result._tag !== "Success") {
+          toastManager.add({
+            type: "error",
+            title: gt("Could not secure all keys. Try again."),
+          });
+          break;
+        }
+        saved.push({ key, file: result.value.file });
+      }
+      const liveNames = new Set(
+        pastedSecretReferenceFiles(promptRef.current).map((ref) => ref.name),
+      );
+      const ready = saved.filter(({ key }) => !liveNames.has(key.name));
+      const references = ready.map(({ key, file }) => pastedSecretReference(key.name, file));
+      if (
+        references.length &&
+        insertComposerTextAtEndStable(references.join(" ") + " ", {
+          ensureLeadingBoundary: true,
+        })
+      ) {
+        const inserted = new Set(ready.map(({ key }) => key));
+        setPendingKeys((current) => current.filter((key) => !inserted.has(key)));
+      }
+    } catch {
+      toastManager.add({
+        type: "error",
+        title: gt("Could not secure all keys. Try again."),
+      });
+    }
+  };
+  const secureKeys = () => {
+    if (!canStorePastedSecrets || duplicateNames || savingRef.current) return;
+    savingRef.current = true;
+    setSavingKeys(true);
+    pendingDraftWork.begin(attachmentTargetKey);
+    void saveKeys().finally(() => {
+      pendingDraftWork.end(attachmentTargetKey);
+      savingRef.current = false;
+      setSavingKeys(false);
+    });
+  };
+  const secureKeysStable = useStableCallback(secureKeys);
+
   const onComposerPaste = (event: React.ClipboardEvent<HTMLElement>) => {
     const { files, folders } = splitTransferredFiles(event.clipboardData);
     const plainText = event.clipboardData.getData("text/plain");
@@ -3133,6 +3305,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       if (files.length > 0) {
         void addComposerAttachments(files, { skipImageInlineChip: bypassAutoAttachment });
       }
+      return;
+    }
+
+    if (!bypassAutoAttachment && offerToStorePastedSecret(event.clipboardData)) {
+      event.preventDefault();
+      event.stopPropagation();
       return;
     }
 
@@ -3457,6 +3635,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         if (speechInput.freezesEditor) return false;
         const shortcutArmed = consumePasteAsTextShortcut(pasteAsTextShortcutUntilRef);
         const bypassAutoAttachment = options?.bypassAutoAttachment === true || shortcutArmed;
+        if (
+          !bypassAutoAttachment &&
+          options?.clipboardData &&
+          offerToStorePastedSecret(options.clipboardData, null)
+        ) {
+          focusComposer();
+          return true;
+        }
         const promptLength = promptRef.current.length;
         if (
           !foldPastedText(text, bypassAutoAttachment, {
@@ -3760,6 +3946,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const composerAttachButton = showComposerAttachAction ? (
     <ComposerAttachButton onOpenPicker={() => composerAttachInputRef.current?.click()} />
   ) : null;
+  const composerSecureKeysButton =
+    keys.length > 0 ? (
+      <Button
+        type="button"
+        size="xs"
+        disabled={duplicateNames || !canStorePastedSecrets || savingKeys}
+        onClick={secureKeysStable}
+      >
+        {keys.length === 1
+          ? gt("Secure key")
+          : gt("Secure all ({count})", { count: keys.length })}
+      </Button>
+    ) : null;
   const composerEditorContents = (
     <>
       {previewFile ? (
@@ -3977,7 +4176,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }
       className={cn(
         "flex shrink-0 items-center gap-2 pb-(--chat-composer-send-inset)",
-        showMobilePendingAnswerActions && speechInput.state.phase === "idle" && "hidden sm:flex",
+        showMobilePendingAnswerActions &&
+          keys.length === 0 &&
+          speechInput.state.phase === "idle" &&
+          "hidden sm:flex",
       )}
     >
       {renderComposerPrimaryActions(composerVoiceInputSetup)}
@@ -4330,6 +4532,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               )}
             </div>
 
+            {keys.length > 0 ? (
+              <div className="px-3 pb-2">
+                <PastedSecretChips
+                  items={keys}
+                  savedNames={savedNames}
+                  busy={savingKeys}
+                  onRemove={removeKey}
+                  onPlain={pastePlainKey}
+                  onRename={renameKey}
+                  onReplace={replaceKey}
+                />
+              </div>
+            ) : null}
+
             <ComposerPromptLengthValidation
               message={providerInputSubmissionError ?? composerSubmissionError}
             />
@@ -4355,12 +4571,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   "flex min-w-0 flex-nowrap items-center justify-between gap-2 overflow-visible px-(--chat-composer-action-inset) pb-(--chat-composer-action-inset)",
                   pendingUserInputs.length > 0 && "pt-2",
                   showMobilePendingAnswerActions &&
+                    keys.length === 0 &&
                     speechInput.state.phase === "idle" &&
                     "hidden sm:flex",
                 )}
               >
                 {composerAttachButton && !dictationTakesFooter && !props.scratchArmedBar ? (
                   <div className="me-2">{composerAttachButton}</div>
+                ) : null}
+                {composerSecureKeysButton ? (
+                  <div className="me-2">{composerSecureKeysButton}</div>
                 ) : null}
                 {props.runContextChip}
                 <div
@@ -4420,6 +4640,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             className="relative flex min-w-0 items-center gap-0.5 ps-(--chat-composer-row-ps) pe-(--chat-composer-row-pe) pt-1.5"
           >
             {composerAttachButton && !dictationTakesFooter ? composerAttachButton : null}
+            {composerSecureKeysButton}
             {props.runContextChip}
             <div
               ref={attachExpandedComposerControls}

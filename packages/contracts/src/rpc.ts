@@ -554,7 +554,12 @@ import {
   WorkflowRunsSnapshot,
   WorkflowRunsSubscribeInput,
 } from "./workflow.ts";
-import { SecretRequestAnswerInput, SecretRequestError } from "./secretRequest.ts";
+import {
+  SecretRequestAnswerInput,
+  SecretRequestError,
+  SecretStorePastedInput,
+  SecretStorePastedResult,
+} from "./secretRequest.ts";
 import {
   EmailAccountsReport,
   EmailInboxSearchRpcInput,
@@ -771,6 +776,7 @@ export const WS_METHODS = {
   workflowsDeleteDefinition: "workflows.deleteDefinition",
 
   secretsAnswerRequest: "secrets.answerRequest",
+  secretsStorePasted: "secrets.storePasted",
   emailAnswerRequest: "email.answerRequest",
   emailUpdateDraft: "email.updateDraft",
   emailSearchInbox: "email.searchInbox",
@@ -2661,6 +2667,12 @@ const WsSecretsAnswerRequestRpc = Rpc.make(WS_METHODS.secretsAnswerRequest, {
   error: Schema.Union([SecretRequestError, EnvironmentAuthorizationError]),
 });
 
+const WsSecretsStorePastedRpc = Rpc.make(WS_METHODS.secretsStorePasted, {
+  payload: SecretStorePastedInput,
+  success: SecretStorePastedResult,
+  error: Schema.Union([SecretRequestError, EnvironmentAuthorizationError]),
+});
+
 const WsEmailAnswerRequestRpc = Rpc.make(WS_METHODS.emailAnswerRequest, {
   payload: EmailRequestAnswerInput,
   error: Schema.Union([EmailRequestError, EnvironmentAuthorizationError]),
@@ -3044,6 +3056,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsWorkflowsSaveDefinitionRpc,
   WsWorkflowsDeleteDefinitionRpc,
   WsSecretsAnswerRequestRpc,
+  WsSecretsStorePastedRpc,
   WsEmailAnswerRequestRpc,
   WsEmailUpdateDraftRpc,
   WsEmailSearchInboxRpc,

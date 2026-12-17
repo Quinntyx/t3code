@@ -1,5 +1,6 @@
 import type { DraftId } from "~/composerDraftStore";
 import { composerDraftHasUserContent, useComposerDraftStore } from "~/composerDraftStore";
+import { pastedSecretReferenceFiles } from "@t3tools/client-runtime/secret-request";
 import { resolveEnvironmentMachineKind, type ScopedProjectRef } from "@t3tools/contracts";
 import { scopedProjectKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
@@ -179,7 +180,17 @@ export function DraftHeroHeadline({
     }
     pendingScratchRef.current = null;
     const projectRef = scopeProjectRef(project.environmentId, project.id);
-    if (!composerDraftHasUserContent(getComposerDraft(draftId))) {
+    const session = useComposerDraftStore.getState().getDraftSession(draftId);
+    const draft = getComposerDraft(draftId);
+    if (
+      session !== null &&
+      session.environmentId !== project.environmentId &&
+      pastedSecretReferenceFiles(draft?.prompt ?? "").length > 0
+    ) {
+      void openProjectDraft(projectRef);
+      return;
+    }
+    if (!composerDraftHasUserContent(draft)) {
       void openProjectDraft(projectRef);
       return;
     }
