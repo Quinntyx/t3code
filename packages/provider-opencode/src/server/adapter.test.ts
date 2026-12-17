@@ -4553,6 +4553,7 @@ describe("OpenCodeAdapterV2", () => {
             response: { status: 404 },
             error: { name: "NotFoundError" },
           }),
+          messages: async () => ({ data: [] }),
           children: async () => ({ data: [] }),
           abort: async () => {
             abortCalls += 1;
