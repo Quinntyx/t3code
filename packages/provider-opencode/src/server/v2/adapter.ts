@@ -3001,7 +3001,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           turn.usage.output += tokens.output + tokens.reasoning;
           turn.usage.reasoning += tokens.reasoning;
           // A long turn, like a subagent's only one, would otherwise show no context usage until it ends.
-          return yield* emitProviderTurn(turn, {
+          return yield* emitProviderTurn(state, turn, {
             ...turn.providerTurn,
             tokenUsage: stepTokenUsage(
               tokens,
