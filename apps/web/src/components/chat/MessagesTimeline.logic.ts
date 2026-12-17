@@ -1186,7 +1186,9 @@ function deriveTurnFolds(input: {
   for (const [runId, group] of groupsByRunId) {
     if (
       input.unfoldedRunIds.has(runId) ||
-      interruptedRunIds.has(runId) ||
+      // A stopped run stays itemized only until a newer run starts.
+      (interruptedRunIds.has(runId) &&
+        (input.latestRun === null || input.latestRun.runId === runId)) ||
       runlessFailedKeys.has(runId) ||
       (input.runlessWorkActive && runId === runlessKey)
     ) {
@@ -1247,8 +1249,9 @@ function deriveTurnFolds(input: {
       continue;
     }
 
-    const isLatestInterruptedTurn =
-      input.latestRun?.runId === runId && input.latestRun.status === "interrupted";
+    const isStoppedTurn =
+      interruptedRunIds.has(runId) ||
+      (input.latestRun?.runId === runId && input.latestRun.status === "interrupted");
     // A turn cut short by a steer leaves trailing work entries behind its
     // terminal message — take whichever ended last. A subagent card after it was
     // spawned by background work once the turn settled, so it adds no turn time.
@@ -1274,7 +1277,7 @@ function deriveTurnFolds(input: {
           );
     const { resolve } = input;
     const duration = elapsedMs !== null ? formatDuration(elapsedMs, resolve) : null;
-    const label = isLatestInterruptedTurn
+    const label = isStoppedTurn
       ? duration
         ? resolve(msg("You stopped after {duration}", { duration }))
         : resolve(msg("You stopped this response"))
@@ -1534,6 +1537,15 @@ function runningSubagentsAtRunTail(entries: ReadonlyArray<TimelineEntry>, runId:
   let running = 0;
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index]!;
+    // The run's own finished reply is the parent parking on the children, not new work.
+    if (
+      entry.kind === "message" &&
+      entry.message.role === "assistant" &&
+      !entry.message.streaming &&
+      entry.message.runId === runId
+    ) {
+      continue;
+    }
     if (entry.kind !== "event") break;
     const { item } = entry.projectedItem;
     if (item.type !== "subagent" || item.runId !== runId) break;
@@ -1960,18 +1972,6 @@ export function deriveMessagesTimelineRows(
       appendActiveWorkRows();
     }
 
-    // A stopped compaction's own divider already says it stopped.
-    if (
-      timelineEntry.kind === "event" &&
-      (timelineEntry.projectedItem.item.type === "run_interrupt_request" ||
-        (timelineEntry.projectedItem.item.type === "run_interrupt_result" &&
-          timelineEntry.projectedItem.item.runId !== null &&
-          compactionRuns.has(timelineEntry.projectedItem.item.runId) &&
-          compactedRunIds.has(timelineEntry.projectedItem.item.runId)))
-    ) {
-      continue;
-    }
-
     const turnFold = foldsByAnchorEntryId.get(timelineEntry.id);
     if (turnFold) {
       const deferredWorkItemIds = [...turnFold.entryIds].flatMap((entryId) => {
@@ -1992,6 +1992,18 @@ export function deriveMessagesTimelineRows(
         trajectory: turnFold.trajectory,
         expanded: input.expandedRunIds?.has(turnFold.runId) ?? false,
       });
+    }
+
+    // A stopped compaction's own divider already says it stopped.
+    if (
+      timelineEntry.kind === "event" &&
+      (timelineEntry.projectedItem.item.type === "run_interrupt_request" ||
+        (timelineEntry.projectedItem.item.type === "run_interrupt_result" &&
+          timelineEntry.projectedItem.item.runId !== null &&
+          compactionRuns.has(timelineEntry.projectedItem.item.runId) &&
+          compactedRunIds.has(timelineEntry.projectedItem.item.runId)))
+    ) {
+      continue;
     }
 
     if (collapsedEntryIds.has(timelineEntry.id)) {
@@ -2434,7 +2446,10 @@ export function deriveMessagesTimelineRows(
       const waitingOn =
         unsettledRunId === null
           ? 0
-          : runningSubagentsAtRunTail(input.timelineEntries, unsettledRunId);
+          : runningSubagentsAtRunTail(
+              withoutSubagentDelegationRows(input.timelineEntries),
+              unsettledRunId,
+            );
       nextRows.push({
         kind: "thinking",
         id: LIVE_ACTIVITY_ROW_ID,
