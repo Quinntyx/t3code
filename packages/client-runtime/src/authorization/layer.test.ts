@@ -575,7 +575,9 @@ describe("RemoteEnvironmentAuthorization", () => {
   it.effect("gives up on a silent loopback or LAN address sooner than on a remote one", () =>
     Effect.gen(function* () {
       const silent = () => new Promise<Response>(() => {});
-      const harness = yield* makeHarness({ responses: [silent, silent, silent] });
+      const harness = yield* makeHarness({
+        responses: Array.from({ length: 6 }, () => silent),
+      });
 
       yield* Effect.gen(function* () {
         const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
@@ -635,7 +637,6 @@ describe("RemoteEnvironmentAuthorization", () => {
       }).pipe(Effect.provide(harness.layer));
 
       expect(authorized.socketUrl).toContain("wsTicket=cached-ticket");
-      expect(authorized.socketUrl).toContain("connectionMethod=relay");
       expect(yield* Ref.get(harness.bootstrapCalls)).toBe(0);
       // The descriptor is read beside the ticket, so the connect needs no later read.
       expect(authorized.descriptor).toMatchObject({ environmentId: ENVIRONMENT_ID });

@@ -284,6 +284,54 @@ describe("environment RPC", () => {
     }),
   );
 
+  it.effect("keeps durable subscriptions alive when a closed client interrupts its stream", () =>
+    Effect.gen(function* () {
+      const subscriptions: string[] = [];
+      const subscriptionChanges = yield* Queue.make<void>();
+      // A closing RpcClient fails its open stream queues with an interrupt.
+      const closingStream = yield* Queue.unbounded<never, Cause.NoSuchElementError>();
+      const closingClient = {
+        [WS_METHODS.subscribeTerminalMetadata]: () => {
+          subscriptions.push("closing");
+          Queue.offerUnsafe(subscriptionChanges, undefined);
+          return Stream.fromQueue(closingStream);
+        },
+      } as unknown as WsRpcProtocolClient;
+      const replacementClient = {
+        [WS_METHODS.subscribeTerminalMetadata]: () => {
+          subscriptions.push("replacement");
+          Queue.offerUnsafe(subscriptionChanges, undefined);
+          return Stream.never;
+        },
+      } as unknown as WsRpcProtocolClient;
+      const { activeSession, supervisor } = yield* makeHarness();
+
+      const subscriptionFiber = yield* subscribe(WS_METHODS.subscribeTerminalMetadata, {}).pipe(
+        Stream.runDrain,
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.forkChild,
+      );
+      yield* SubscriptionRef.set(activeSession, Option.some(session(closingClient)));
+      while (subscriptions.length < 1) {
+        yield* Queue.take(subscriptionChanges);
+      }
+      yield* Queue.failCause(closingStream, Cause.interrupt(1));
+      yield* Effect.yieldNow;
+
+      expect(
+        subscriptionFiber.pollUnsafe(),
+        "durable subscription ended when the closed client's stream interrupted",
+      ).toBeUndefined();
+      yield* SubscriptionRef.set(activeSession, Option.none());
+      yield* SubscriptionRef.set(activeSession, Option.some(session(replacementClient)));
+      while (subscriptions.length < 2) {
+        yield* Queue.take(subscriptionChanges);
+      }
+      expect(subscriptions).toEqual(["closing", "replacement"]);
+      yield* Fiber.interrupt(subscriptionFiber);
+    }),
+  );
+
   // The session stays healthy (`closed` never resolves), as when one stream chunk fails to decode,
   // so the supervisor will not replace it and only resubscribing restores delivery.
   const resumesOnTheSameSession = Effect.fn("TestEnvironmentRpc.resumesOnTheSameSession")(
