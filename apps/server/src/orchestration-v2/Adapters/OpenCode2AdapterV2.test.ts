@@ -924,7 +924,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       });
       yield* Deferred.succeed(release, undefined);
       yield* Fiber.join(started);
-      assert.equal((yield* Fiber.join(terminal))?.status, "interrupted");
+      assert.include(yield* Fiber.join(terminal), { status: "interrupted", promptDropped: true });
       assert.lengthOf(prompts, 0);
     }),
   );
@@ -3703,37 +3703,82 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }),
   );
 
-  it.effect("finishes a workspace command that never starts an execution", () =>
+  it.effect.each([200, 503])(
+    "finishes a workspace command with no execution after an HTTP %s status check",
+    (status) =>
+      Effect.gen(function* () {
+        // A plugin command whose handler skips the model returns 204 and emits no execution events.
+        const { runtime, thread } = yield* resumed([
+          out("command.list", "<any>"),
+          reply("command.list", { location: { directory: WORK }, data: [{ name: "noop" }] }),
+          out("message.list", { sessionID: SESSION, order: "desc", limit: "1" }),
+          reply("message.list", {
+            data: [
+              { id: "msg_idle_before", time: { created: 1 }, type: "idle", outcome: "succeeded" },
+            ],
+            cursor: {},
+          }),
+          out("session.command", { sessionID: SESSION, name: "noop", text: "" }),
+          reply("session.command", null),
+          out("session.active"),
+          ...(status === 200
+            ? [
+                replyData("session.active", {}),
+                out("message.list", { sessionID: SESSION, order: "desc", limit: "1" }),
+                reply("message.list", {
+                  data: [
+                    {
+                      id: "msg_idle_before",
+                      time: { created: 1 },
+                      type: "idle",
+                      outcome: "succeeded",
+                    },
+                  ],
+                  cursor: {},
+                }),
+              ]
+            : [reply("session.active", { status, body: { message: "Temporarily unavailable" } })]),
+        ]);
+        const terminal = yield* terminalOf(runtime).pipe(Effect.forkScoped);
+        yield* runtime.startTurn({
+          ...turnInput(thread),
+          message: { ...turnInput(thread).message, text: "/noop" },
+        });
+        assert.notEqual(runtime.providerSession.status, "running");
+        const ended = yield* Fiber.join(terminal);
+        assert.equal(ended?.status, status === 200 ? "completed" : "failed");
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("returns from a plugin command that waits on its own question", () =>
     Effect.gen(function* () {
-      // A plugin command whose handler skips the model returns 204 and emits no execution events.
+      // A plugin command that prompts and waits holds the session.command reply until its question is answered.
       const { runtime, thread } = yield* resumed([
         out("command.list", "<any>"),
-        reply("command.list", { location: { directory: WORK }, data: [{ name: "noop" }] }),
+        reply("command.list", { location: { directory: WORK }, data: [{ name: "askwait" }] }),
         out("message.list", { sessionID: SESSION, order: "desc", limit: "1" }),
-        reply("message.list", {
-          data: [
-            { id: "msg_idle_before", time: { created: 1 }, type: "idle", outcome: "succeeded" },
-          ],
-          cursor: {},
-        }),
-        out("session.command", { sessionID: SESSION, name: "noop", text: "" }),
-        reply("session.command", null),
-        out("session.active"),
-        replyData("session.active", {}),
-        out("message.list", { sessionID: SESSION, order: "desc", limit: "1" }),
-        reply("message.list", {
-          data: [
-            { id: "msg_idle_before", time: { created: 1 }, type: "idle", outcome: "succeeded" },
-          ],
-          cursor: {},
-        }),
+        reply("message.list", { data: [], cursor: {} }),
+        out("session.command", { sessionID: SESSION, name: "askwait", text: "" }),
+        event("session.execution.started", { sessionID: SESSION }),
+        event("form.created", { form: colorForm }),
       ]);
-      const terminal = yield* terminalOf(runtime).pipe(Effect.forkScoped);
-      yield* runtime.startTurn({
-        ...turnInput(thread),
-        message: { ...turnInput(thread).message, text: "/noop" },
-      });
-      assert.equal((yield* Fiber.join(terminal))?.status, "completed");
+      const requested = yield* requestOf(runtime).pipe(Effect.forkScoped);
+      const started = yield* runtime
+        .startTurn({
+          ...turnInput(thread),
+          message: { ...turnInput(thread).message, text: "/askwait" },
+        })
+        .pipe(Effect.forkScoped);
+      assert.isDefined(yield* Fiber.join(requested));
+      const returned = yield* Fiber.join(started).pipe(
+        Effect.timeoutOption("10 seconds"),
+        Effect.forkScoped,
+      );
+      yield* TestClock.adjust("10 seconds");
+      assert.isTrue(
+        Option.isSome(yield* Fiber.join(returned)),
+        "startTurn must return once the command is admitted, or the answer queues behind it",
+      );
     }).pipe(Effect.scoped),
   );
 

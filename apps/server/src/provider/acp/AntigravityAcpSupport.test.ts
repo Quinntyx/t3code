@@ -87,6 +87,29 @@ describe("Antigravity release gates", () => {
       expect(antigravityClientInfo(version).name).toBe(ownName ? "t3-code" : "zed");
     },
   );
+
+  it("names eager MCP servers from agy 1.5.26", () => {
+    const initialize = (version?: string, append = false) => ({
+      protocolVersion: 1,
+      ...(version === undefined ? {} : { agentInfo: { name: "agy", version } }),
+      ...(append
+        ? { agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } }
+        : {}),
+    });
+    const eager = ["t3-code"];
+    expect(antigravitySessionMeta(initialize(), undefined, eager)).toBeUndefined();
+    expect(antigravitySessionMeta(initialize("1.5.25"), undefined, eager)).toBeUndefined();
+    expect(antigravitySessionMeta(initialize("1.5.25", true), "<x/>", eager)).toEqual({
+      antigravity: { systemPrompt: { append: "<x/>" } },
+    });
+    expect(antigravitySessionMeta(initialize("1.5.26"))).toBeUndefined();
+    expect(antigravitySessionMeta(initialize("1.5.26"), undefined, eager)).toEqual({
+      antigravity: { eagerMcpServers: ["t3-code"] },
+    });
+    expect(antigravitySessionMeta(initialize("1.5.30", true), "<x/>", eager)).toEqual({
+      antigravity: { systemPrompt: { append: "<x/>" }, eagerMcpServers: ["t3-code"] },
+    });
+  });
 });
 
 describe("Antigravity Auto", () => {

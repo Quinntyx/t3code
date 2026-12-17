@@ -173,10 +173,13 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
       });
 
       const reply = yield* ask(prompt);
+      if (reply.turnError !== undefined) {
+        return yield* new TextGenerationError({ operation, detail: reply.turnError });
+      }
       if (!reply.text) {
         return yield* new TextGenerationError({
           operation,
-          detail: reply.turnError ?? "Pi returned empty output.",
+          detail: "Pi returned empty output.",
         });
       }
 
@@ -199,12 +202,13 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
           outputSchema: request.outputSchema,
         }),
       );
+      if (repaired.turnError !== undefined) {
+        return yield* new TextGenerationError({ operation, detail: repaired.turnError });
+      }
       if (!repaired.text) {
         return yield* new TextGenerationError({
           operation,
-          detail:
-            repaired.turnError ??
-            `Pi returned invalid structured output: ${first.failure.reason} (the repair reply was empty).`,
+          detail: `Pi returned invalid structured output: ${first.failure.reason} (the repair reply was empty).`,
         });
       }
       return yield* TextGenerationOperations.decodeJsonReplyDetailed(request, repaired.text).pipe(
