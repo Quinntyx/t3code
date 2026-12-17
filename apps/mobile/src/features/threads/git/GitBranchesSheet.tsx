@@ -1,4 +1,3 @@
-import { trimAsciiWhitespace } from "@t3tools/contracts";
 import { sanitizeFeatureBranchName } from "@t3tools/shared/git";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { useGT } from "gt-react-native";
@@ -17,6 +16,9 @@ import { useSelectedThreadWorktree } from "../../../state/use-selected-thread-wo
 import { vcsEnvironment } from "../../../state/vcs";
 import { useRefreshBranchesOnFocus } from "../use-refresh-branches-on-focus";
 import { SheetActionButton } from "./gitSheetComponents";
+
+const trimAsciiWhitespace = (value: string): string =>
+  value.replace(/^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g, "");
 
 type GitBranchesSheetProps = StaticScreenProps<{
   readonly environmentId: string;

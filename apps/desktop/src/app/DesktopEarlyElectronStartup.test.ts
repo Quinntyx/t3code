@@ -110,7 +110,7 @@ describe("DesktopEarlyElectronStartup", () => {
     ])("detects Hyprland via $label", ({ env }) => {
       assert.equal(
         resolveLinuxDisableFeaturesSwitch({ ...brokenHyprland, env }),
-        "WaylandWpColorManagerV1",
+        "FontDataServiceLinux,WaylandWpColorManagerV1",
       );
     });
 
@@ -118,27 +118,43 @@ describe("DesktopEarlyElectronStartup", () => {
       {
         label: "a stale Hyprland signature in KDE",
         env: { XDG_CURRENT_DESKTOP: "KDE", HYPRLAND_INSTANCE_SIGNATURE: "abc_123" },
+        expected: "FontDataServiceLinux",
       },
       {
         label: "resolved X11 in a Wayland session",
         ozonePlatform: "x11",
         env: { ...hyprland, WAYLAND_DISPLAY: "wayland-1" },
+        expected: "FontDataServiceLinux",
       },
-      { label: "a missing platform", ozonePlatform: null },
-      { label: "an unrelated platform", ozonePlatform: "headless" },
-      { label: "already disabled features", disableFeatures: "Vulkan, WaylandWpColorManagerV1" },
-      { label: "an explicitly enabled feature", enableFeatures: "Vulkan,WaylandWpColorManagerV1" },
+      { label: "a missing platform", ozonePlatform: null, expected: "FontDataServiceLinux" },
+      {
+        label: "an unrelated platform",
+        ozonePlatform: "headless",
+        expected: "FontDataServiceLinux",
+      },
+      {
+        label: "already disabled features",
+        disableFeatures: "Vulkan, WaylandWpColorManagerV1",
+        expected: "Vulkan, WaylandWpColorManagerV1,FontDataServiceLinux",
+      },
+      {
+        label: "an explicitly enabled feature",
+        enableFeatures: "Vulkan,WaylandWpColorManagerV1",
+        expected: "FontDataServiceLinux",
+      },
       {
         label: "a feature enabled with trial parameters",
         enableFeatures: "*WaylandWpColorManagerV1<Study.Group:mode/strict",
+        expected: "FontDataServiceLinux",
       },
-    ])("skips the Hyprland probe for $label", (overrides) => {
-      assert.isNull(
+    ])("skips the Hyprland probe for $label", ({ expected, ...overrides }) => {
+      assert.equal(
         resolveLinuxDisableFeaturesSwitch({
           ...brokenHyprland,
           ...overrides,
           readHyprctlVersionJson: () => assert.fail("hyprctl should not run"),
         }),
+        expected,
       );
     });
   });
