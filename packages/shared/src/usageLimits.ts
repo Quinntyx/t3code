@@ -120,6 +120,18 @@ function filterUsageWindowsForModel(
         return scope.length === 0 || boundedModel.includes(`_${scope}_`);
       });
     }
+    case "antigravity": {
+      // `agy usage` meters Gemini and Claude/GPT ("3p-") models in separate buckets.
+      const family = model.match(/^(gemini|claude|gpt)-/)?.[1];
+      return matching.filter((window) => {
+        const pool = window.id.match(/^(gemini|3p)-/)?.[1];
+        return (
+          pool === undefined ||
+          family === undefined ||
+          (pool === "gemini") === (family === "gemini")
+        );
+      });
+    }
     case "codex": {
       // Spark has its own Codex rate-limit bucket, which the Codex adapter omits from the main
       // allowance windows, so unscoped Codex windows do not govern Spark models.
