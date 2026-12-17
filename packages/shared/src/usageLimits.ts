@@ -103,28 +103,6 @@ function filterUsageWindowsForModel(
           )
         : matching.filter((window) => window.id === "apiPercentUsed");
     }
-    case "antigravity": {
-      // A hub can prefix model ids, such as "ag/gemini-3.1-pro".
-      const base = model.slice(model.lastIndexOf("/") + 1);
-      const family = base.match(/^(gemini|claude|gpt)(?:-|$)/)?.[1];
-      const geminiTier =
-        family === "gemini" ? base.match(/(?:^|-)(argon|carbon)(?:-|$)/)?.[1] : undefined;
-      const hasTieredGemini = matching.some((window) => /^gemini-(argon|carbon)-/.test(window.id));
-      return matching.filter((window) => {
-        const geminiBucketTier = window.id.match(/^gemini-(argon|carbon)-/)?.[1];
-        if (geminiBucketTier !== undefined) {
-          return family === undefined || (family === "gemini" && geminiTier === geminiBucketTier);
-        }
-        const pool = window.id.match(/^(gemini|claude|gpt|3p)-/)?.[1];
-        if (pool === "gemini" && geminiTier !== undefined && hasTieredGemini) return false;
-        return (
-          pool === undefined ||
-          family === undefined ||
-          pool === family ||
-          (pool === "3p" && (family === "claude" || family === "gpt"))
-        );
-      });
-    }
     case "claudeAgent": {
       const normalizedModel = model
         .toLowerCase()
@@ -1030,16 +1008,6 @@ function hasDuplicateCursorTotal(pool: LimitPool): boolean {
 }
 
 export function displayLimitWindows(pool: LimitPool) {
-  if (pool.driver === "antigravity") {
-    return [...pool.windows].sort(
-      (left, right) =>
-        Number(!left.id.startsWith("gemini-")) - Number(!right.id.startsWith("gemini-")) ||
-        left.id
-          .replace(/-(5h|weekly|quota)$/, "")
-          .localeCompare(right.id.replace(/-(5h|weekly|quota)$/, "")) ||
-        WINDOW_KIND_ORDER[left.kind] - WINDOW_KIND_ORDER[right.kind],
-    );
-  }
   if (pool.driver !== "cursor") return pool.windows;
   const hasAuto = pool.windows.some((window) => window.id === "autoPercentUsed");
   const hasApi = pool.windows.some((window) => window.id === "apiPercentUsed");
@@ -1717,7 +1685,6 @@ function hubHasUnmeteredRoute(
     }),
   );
 }
-
 /** The hub accounts that serve a model: those that list it, else every account of the driver. */
 export function hubRoutes(
   sources: UsageLimitSourceSnapshots,
