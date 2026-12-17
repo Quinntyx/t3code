@@ -263,6 +263,10 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
     ["Interrupt", "Interrupting", "Requested an interrupt of", "a T3 thread"],
     "thread-interrupt",
   ),
+  t3_thread_force_stop: tool(
+    ["Force stop", "Force stopping", "Requested a force stop of", "a T3 thread"],
+    "thread-interrupt",
+  ),
   t3_worktree_handoff: tool(
     ["Hand off", "Handing off", "Handed off", "thread to a git worktree"],
     "worktree-handoff",
