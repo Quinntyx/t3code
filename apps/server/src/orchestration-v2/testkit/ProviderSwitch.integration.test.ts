@@ -2563,6 +2563,7 @@ describe("orchestration v2 provider switching", () => {
           const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
           const failResumeOnce = yield* Ref.make(false);
           const nativeThreadGeneration = yield* Ref.make(0);
+          const runtimeStarts = yield* Ref.make<ReadonlyArray<string>>([]);
           const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
             makeTestAdapter({
               instanceId: scenario.instanceId,
@@ -2575,6 +2576,7 @@ describe("orchestration v2 provider switching", () => {
               failResumeOnce,
               nativeThreadGeneration,
               rollback: scenario.rollback,
+              runtimeStarts,
             }),
           ]);
           yield* Effect.gen(function* () {
@@ -2741,6 +2743,11 @@ describe("orchestration v2 provider switching", () => {
               assert.notInclude(delivered, withheld, "the session holds it or it was rewound");
             }
             if (scenario.name === "an ACP rollback that starts a fresh agent session") {
+              assert.notInclude(
+                yield* Ref.get(runtimeStarts),
+                "replacement",
+                "the rollback already opened an empty session, so the next turn reuses it",
+              );
               const recoveries = (projection: OrchestrationV2ThreadProjection) =>
                 projection.contextHandoffs.filter(
                   (handoff) => handoff.strategy === "full_thread_summary",
@@ -3197,7 +3204,7 @@ describe("orchestration v2 provider switching", () => {
 
         // The handoff itself is not a failure: the run completes once the session closes.
         const runSettled = yield* awaitEvent(
-          (event) => event.type === "run.updated" && event.payload.status === "waiting",
+          (event) => event.type === "run.updated" && event.payload.status === "completed",
         );
         yield* orchestrator.dispatch({
           type: "thread.metadata.update",
@@ -4549,7 +4556,10 @@ describe("orchestration v2 provider switching", () => {
         }
 
         yield* worker.drain();
-        const afterFirst = yield* waitForIdle(handoffThreadId);
+        yield* waitForIdle(handoffThreadId);
+        // The run completes before its checkpoint capture; let the capture finish first.
+        yield* worker.drain();
+        const afterFirst = yield* orchestrator.getThreadProjection(handoffThreadId);
         const firstSession = afterFirst.providerSessions.find(
           (session) => session.providerInstanceId === CLAUDE_MODEL_SELECTION.instanceId,
         );
@@ -4890,7 +4900,7 @@ describe("orchestration v2 provider switching", () => {
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const closedSessions = yield* Ref.make<ReadonlyArray<string>>([]);
         const runtimeStarts = yield* Ref.make<ReadonlyArray<string>>([]);
-        // A queued start has nobody to refuse, so a busy session must stay up.
+        // A queued start has nobody to refuse, and it still ends the busy session.
         const backgroundWork = yield* Ref.make(queued);
         const started = yield* Deferred.make<void>();
         const release = yield* Deferred.make<void>();
@@ -5005,8 +5015,9 @@ describe("orchestration v2 provider switching", () => {
           }
           yield* worker.drain();
           yield* waitForIdle(freshThreadId);
-          // Claude hosts one native thread per session, so an idle old one is closed.
-          assert.deepEqual(yield* Ref.get(closedSessions), queued ? [] : [firstSession.id]);
+          // Claude hosts one native thread per session, so the old one is closed. A busy one
+          // left running would wake on its background work outside the new conversation.
+          assert.deepEqual(yield* Ref.get(closedSessions), [firstSession.id]);
           yield* Ref.set(backgroundWork, false);
           let startsBeforeRecovery = 0;
           if (broken) {
