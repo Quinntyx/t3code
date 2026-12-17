@@ -311,9 +311,33 @@ export function isDefiniteRejection(cause: unknown): boolean {
   )
     return true;
   // Nodemailer reports socket errors and timeouts as CONN even while waiting for the final DATA reply.
-  if ("code" in cause && cause.code === "EDNS") return true;
-  if ("syscall" in cause && typeof cause.syscall === "string" && cause.syscall.startsWith("spawn "))
-    return true;
+  // Connection establishment, DNS resolution, process spawn, and pre-session auth/TLS errors occur
+  // before any DATA payload can be accepted, so they are always safe to retry.
+  if ("code" in cause && typeof cause.code === "string") {
+    if (
+      [
+        "EDNS",
+        "ECONNREFUSED",
+        "EHOSTUNREACH",
+        "ENETUNREACH",
+        "ENOTFOUND",
+        "EAI_AGAIN",
+        "EAUTH",
+        "ETLS",
+      ].includes(cause.code)
+    ) {
+      return true;
+    }
+  }
+  if ("syscall" in cause && typeof cause.syscall === "string") {
+    if (
+      cause.syscall === "connect" ||
+      cause.syscall === "getaddrinfo" ||
+      cause.syscall.startsWith("spawn ")
+    ) {
+      return true;
+    }
+  }
   if (
     "code" in cause &&
     cause.code === "EENVELOPE" &&

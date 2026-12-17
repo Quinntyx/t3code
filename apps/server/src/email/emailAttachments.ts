@@ -36,14 +36,16 @@ import type * as Mailer from "./Mailer.ts";
 import type * as MailInbox from "./MailInbox.ts";
 import {
   detectRasterImageMime,
+  validateRasterImageBytes,
   visionImageMime,
   MAX_MCP_EMAIL_IMAGE_BYTES,
   type SupportedMcpImageMimeType,
 } from "./emailVision.ts";
 
-/** Generates a deterministic, collision-free, ASCII-safe Content-ID for an inline attachment ID. */
-function formatInlineCid(id: string): string {
-  const digest = NodeCrypto.createHash("sha256").update(id).digest("hex").slice(0, 24);
+/** Generates a collision-free, ASCII-safe Content-ID scoped to both logical and staged identity. */
+function formatInlineCid(id: string, uniqueScope?: string): string {
+  const material = uniqueScope ? `${id}\0${uniqueScope}` : id;
+  const digest = NodeCrypto.createHash("sha256").update(material).digest("hex").slice(0, 24);
   return `img-${digest}@t3code.inline`;
 }
 
@@ -128,23 +130,13 @@ async function readFromHandle(
   return new Uint8Array(buf.buffer, buf.byteOffset, readTotal);
 }
 
-/** Reads up to 12 magic bytes from a regular file handle to sniff supported raster image types. */
-async function sniffRegularFileRasterMime(
+/** Reads a regular file within size bounds and validates it as a structurally complete raster image. */
+async function validateRegularFileInlineRasterMime(
   filePath: string,
   maxBytes: number,
 ): Promise<SupportedMcpImageMimeType | null> {
-  const handle = await openRegularFile(filePath);
-  try {
-    const stat = await handle.stat();
-    if (stat.size < 1 || stat.size > maxBytes) {
-      throw new Error(`File size (${stat.size} bytes) is out of bounds.`);
-    }
-    if (stat.size < 12) return null;
-    const head = await readFromHandle(handle, 0, 12);
-    return detectRasterImageMime(head);
-  } finally {
-    await handle.close();
-  }
+  const bytes = await readRegularFileBytes(filePath, maxBytes);
+  return validateRasterImageBytes(bytes, maxBytes);
 }
 
 /** Opens a regular file, enforces size bounds on the handle, and reads its bytes. */
@@ -224,7 +216,7 @@ async function readRegularFileRange(
         const full = new Uint8Array(head.byteLength + rest.byteLength);
         full.set(head, 0);
         full.set(rest, head.byteLength);
-        if ((await visionImageMime(full)) !== null)
+        if (visionImageMime(full) !== null)
           return { contentVersion, totalBytes, slice: full, fullImageMime: detected };
       }
     }
@@ -634,7 +626,9 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
         runningBytes += bytes.byteLength;
         const filename =
           emailAttachmentHeader(input.filename ?? pathMod.basename(realPath)) || "attachment";
-        const detectedImageMime = detectRasterImageMime(bytes);
+        const detectedImageMime = inline
+          ? validateRasterImageBytes(bytes, MAX_EMAIL_ATTACHMENT_BYTES)
+          : detectRasterImageMime(bytes);
         if (inline && detectedImageMime === null) {
           return yield* mcpFailure(
             "invalid_request",
@@ -681,7 +675,9 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
         const filename =
           emailAttachmentHeader(input.filename ?? extracted.filename ?? "") ||
           `attachment-${input.part}`;
-        const detectedImageMime = detectRasterImageMime(extracted.bytes);
+        const detectedImageMime = inline
+          ? validateRasterImageBytes(extracted.bytes, MAX_EMAIL_ATTACHMENT_BYTES)
+          : detectRasterImageMime(extracted.bytes);
         if (inline && detectedImageMime === null) {
           return yield* mcpFailure(
             "invalid_request",
@@ -756,7 +752,10 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
       for (const item of prepared) {
         const stagedAttachmentId = yield* stageBytes(item.filename, item.mimeType, item.bytes);
         const inlineMeta = item.inline
-          ? { disposition: "inline" as const, contentId: formatInlineCid(item.id) }
+          ? {
+              disposition: "inline" as const,
+              contentId: formatInlineCid(item.id, stagedAttachmentId),
+            }
           : {};
         if (item.kind === "inbox_part") {
           attachments.push({
@@ -894,9 +893,9 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
         readonly currentPath: string;
         readonly finalPath: string;
       }> = [];
-      const sniffInlineRasterMime = (filePath: string, filename: string) =>
+      const validateInlineRasterMime = (filePath: string, filename: string) =>
         Effect.tryPromise({
-          try: () => sniffRegularFileRasterMime(filePath, MAX_EMAIL_ATTACHMENT_BYTES),
+          try: () => validateRegularFileInlineRasterMime(filePath, MAX_EMAIL_ATTACHMENT_BYTES),
           catch: (cause) =>
             new EmailRequestError({
               reason: "invalid_attachment",
@@ -912,7 +911,7 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
         if (requested.disposition === "inline") {
           let effectiveMime = base.mimeType;
           if (base.disposition !== "inline") {
-            const detected = yield* sniffInlineRasterMime(filePath, base.filename);
+            const detected = yield* validateInlineRasterMime(filePath, base.filename);
             if (detected === null) {
               return yield* new EmailRequestError({
                 reason: "invalid_attachment",
@@ -930,7 +929,8 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
             ...base,
             mimeType: effectiveMime,
             disposition: "inline" as const,
-            contentId: formatInlineCid(base.id),
+            contentId:
+              base.contentId ?? formatInlineCid(base.id, ownedDraftAttachmentId(base) ?? undefined),
           };
         }
         if (requested.disposition === "attachment" || base.disposition === "inline") {
@@ -1219,7 +1219,11 @@ export function makeEmailAttachmentOps(deps: EmailAttachmentOpsDeps) {
           content,
           ...(att.disposition === undefined ? {} : { disposition: att.disposition }),
           ...(att.disposition === "inline"
-            ? { cid: att.contentId ?? formatInlineCid(att.id) }
+            ? {
+                cid:
+                  att.contentId ??
+                  formatInlineCid(att.id, ownedDraftAttachmentId(att) ?? undefined),
+              }
             : {}),
         });
       }

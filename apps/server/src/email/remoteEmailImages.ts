@@ -292,6 +292,8 @@ export function extractHtmlImageUrls(
     if (parsed === null) continue;
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
     if (parsed.username !== "" || parsed.password !== "") continue;
+    // Strip fragments so `a.png#1` and `a.png#2` deduplicate to the single HTTP resource requested.
+    parsed.hash = "";
     const normalized = parsed.toString();
     if (normalized.length > MAX_REMOTE_IMAGE_URL_LENGTH || allByUrl.has(normalized)) continue;
     const entry: ExtractedHtmlImage = {
@@ -309,6 +311,38 @@ export function extractHtmlImageUrls(
     if (allByUrl.size >= MAX_REMOTE_EMAIL_IMAGES_SCANNED) break;
   }
 
+  return { listed, allByUrl, truncated };
+}
+
+/**
+ * Scans multiple independent HTML MIME parts without letting unclosed tags or comments bleed
+ * across document boundaries, merging discoveries under one shared listing/scan budget.
+ */
+export function extractHtmlImageUrlsFromParts(
+  htmlParts: ReadonlyArray<string>,
+  limit = MAX_REMOTE_EMAIL_IMAGES_LISTED,
+): ExtractedHtmlImagesResult {
+  const listed: Array<ExtractedHtmlImage> = [];
+  const allByUrl = new Map<string, ExtractedHtmlImage>();
+  let truncated = false;
+  for (const partHtml of htmlParts) {
+    if (!partHtml || allByUrl.size >= MAX_REMOTE_EMAIL_IMAGES_SCANNED) continue;
+    const result = extractHtmlImageUrls(partHtml, MAX_REMOTE_EMAIL_IMAGES_SCANNED);
+    if (result.truncated) truncated = true;
+    for (const entry of result.allByUrl.values()) {
+      if (allByUrl.has(entry.url)) continue;
+      if (allByUrl.size >= MAX_REMOTE_EMAIL_IMAGES_SCANNED) {
+        truncated = true;
+        break;
+      }
+      allByUrl.set(entry.url, entry);
+      if (listed.length < limit) {
+        listed.push(entry);
+      } else {
+        truncated = true;
+      }
+    }
+  }
   return { listed, allByUrl, truncated };
 }
 
@@ -684,7 +718,7 @@ export function fetchSafeRemoteImage(
           currentUrl = next.toString();
           continue;
         }
-        const mimeType = await visionImageMime(outcome.bytes);
+        const mimeType = visionImageMime(outcome.bytes);
         if (mimeType === null) {
           options?.budget?.release(outcome.bytes.byteLength);
           throw new Error("Remote asset is not a supported raster image (PNG, JPEG, GIF, WebP).");

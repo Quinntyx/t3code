@@ -3,9 +3,12 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { buildMailOptions, isDefiniteRejection } from "./Mailer.ts";
 
-it("distinguishes SMTP refusals from socket failures that can follow acceptance", () => {
+it("distinguishes SMTP refusals and pre-session connect failures from post-DATA socket drops", () => {
   expect(isDefiniteRejection({ command: "DATA", responseCode: 550 })).toBe(true);
   expect(isDefiniteRejection({ command: "CONN", code: "EDNS" })).toBe(true);
+  expect(isDefiniteRejection({ command: "CONN", code: "ESOCKET", syscall: "connect" })).toBe(true);
+  expect(isDefiniteRejection({ command: "CONN", code: "ECONNREFUSED" })).toBe(true);
+  expect(isDefiniteRejection({ command: "CONN", code: "EAUTH" })).toBe(true);
   expect(isDefiniteRejection({ command: "API", code: "EENVELOPE" })).toBe(true);
   for (const code of ["ENOENT", "EACCES"]) {
     expect(isDefiniteRejection({ syscall: "spawn /usr/sbin/sendmail", code })).toBe(true);

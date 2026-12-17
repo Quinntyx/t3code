@@ -58,12 +58,18 @@ export function deriveReplyFields(
     ownEmail === null
       ? toAddresses
       : toAddresses.filter((addr) => extractEmailAddress(addr) !== ownEmail);
+  const nonSelfCcAddresses =
+    ownEmail === null
+      ? ccAddresses
+      : ccAddresses.filter((addr) => extractEmailAddress(addr) !== ownEmail);
   const suggestedTo =
     replyToAddresses.length > 0
       ? replyToAddresses
       : isFromSelf && nonSelfToAddresses.length > 0
         ? nonSelfToAddresses
-        : fromAddresses;
+        : isFromSelf && nonSelfCcAddresses.length > 0
+          ? nonSelfCcAddresses
+          : fromAddresses;
   const seenAddresses = new Set<string>(suggestedTo.map(extractEmailAddress));
   if (ownEmail) seenAddresses.add(ownEmail);
   const suggestedCc: Array<string> = [];

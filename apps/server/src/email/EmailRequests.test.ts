@@ -1997,6 +1997,47 @@ it.effect(
       );
       assert.deepEqual(inheritedRef.references, ["<parent@example.com>", "<child@example.com>"]);
       assert.equal(inheritedRef.suggestedSubject, "");
+
+      // Replying to sent mail recognizes RFC 5322 comments on self From and falls back to external Cc.
+      const replySentComment = deriveReplyFields(
+        {
+          account: "school",
+          messageId: "sent-1@school.edu",
+          timestamp: 1_700_000_000,
+          tags: ["sent"],
+          headersTruncated: false,
+          headers: {
+            "Message-ID": "<sent-1@school.edu>",
+            From: "ada@school.edu (Ada)",
+            To: "alex@example.org",
+            Subject: "Project notes",
+          },
+        },
+        accounts,
+        false,
+      );
+      assert.deepEqual(replySentComment.suggestedTo, ["alex@example.org"]);
+
+      const replySentExternalCc = deriveReplyFields(
+        {
+          account: "school",
+          messageId: "sent-2@school.edu",
+          timestamp: 1_700_000_000,
+          tags: ["sent"],
+          headersTruncated: false,
+          headers: {
+            "Message-ID": "<sent-2@school.edu>",
+            From: "Ada <ada@school.edu>",
+            To: "ada@school.edu (Ada)",
+            Cc: "alex@example.org",
+            Subject: "FYI",
+          },
+        },
+        accounts,
+        false,
+      );
+      assert.deepEqual(replySentExternalCc.suggestedTo, ["alex@example.org"]);
+      assert.deepEqual(replySentExternalCc.suggestedCc, []);
     }),
 );
 

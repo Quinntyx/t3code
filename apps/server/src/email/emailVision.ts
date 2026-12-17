@@ -4,10 +4,15 @@ export type SupportedMcpImageMimeType = "image/png" | "image/jpeg" | "image/gif"
 export const MAX_MCP_EMAIL_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_PIXELS = 40_000_000;
 
-export async function visionImageMime(
+/**
+ * Validates that raw bytes are a bounded, structurally complete PNG, JPEG, GIF, or WebP image
+ * using pure-JS magic bytes, dimension parsing, and container end markers (no native decoder deps).
+ */
+export function validateRasterImageBytes(
   bytes: Uint8Array,
-): Promise<SupportedMcpImageMimeType | null> {
-  if (bytes.length > MAX_MCP_EMAIL_IMAGE_BYTES) return null;
+  maxBytes: number,
+): SupportedMcpImageMimeType | null {
+  if (bytes.length < 12 || bytes.length > maxBytes) return null;
   const mime = detectRasterImageMime(bytes);
   if (!mime) return null;
   const dimensions = readImageDimensions(bytes);
@@ -16,27 +21,28 @@ export async function visionImageMime(
     dimensions.width > 16384 ||
     dimensions.height > 16384 ||
     dimensions.width * dimensions.height > MAX_PIXELS
-  )
-    return null;
-  const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  // Some decoders tolerate truncated files or extra bytes after the last frame.
-  if (mime === "image/jpeg" && data.readUInt16BE(data.length - 2) !== 0xffd9) return null;
-  if (mime === "image/gif" && data.at(-1) !== 0x3b) return null;
-  if (mime === "image/webp" && data.readUInt32LE(4) + 8 !== data.length) return null;
-  if (mime === "image/png" && data.toString("ascii", data.length - 8, data.length - 4) !== "IEND")
-    return null;
-  try {
-    const { default: sharp } = await import("sharp");
-    // Decode all pages under one pixel limit without retaining a full-size raw copy.
-    await sharp(data, { animated: true, failOn: "warning", limitInputPixels: MAX_PIXELS })
-      .timeout({ seconds: 5 })
-      .resize({ width: 1, withoutEnlargement: true })
-      .raw()
-      .toBuffer();
-    return mime;
-  } catch {
+  ) {
     return null;
   }
+  const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (mime === "image/jpeg" && data.readUInt16BE(data.length - 2) !== 0xffd9) return null;
+  if (mime === "image/gif" && (data.length < 26 || data.at(-1) !== 0x3b)) return null;
+  if (mime === "image/webp") {
+    if (data.readUInt32LE(4) + 8 !== data.length) return null;
+    // Extended VP8X headers (30 bytes) must be followed by an actual image chunk.
+    if (data.toString("ascii", 12, 16) === "VP8X" && data.length <= 30) return null;
+  }
+  if (
+    mime === "image/png" &&
+    (data.length < 33 || data.toString("ascii", data.length - 8, data.length - 4) !== "IEND")
+  ) {
+    return null;
+  }
+  return mime;
+}
+
+export function visionImageMime(bytes: Uint8Array): SupportedMcpImageMimeType | null {
+  return validateRasterImageBytes(bytes, MAX_MCP_EMAIL_IMAGE_BYTES);
 }
 
 export function detectRasterImageMime(bytes: Uint8Array): SupportedMcpImageMimeType | null {

@@ -282,22 +282,40 @@ export function parseEmailAddressList(raw: string | undefined): Array<string> {
   return result;
 }
 
-/** Extracts the normalized addr-spec from an RFC 5322 mailbox string, ignoring angle brackets inside quotes. */
+/** Extracts the normalized addr-spec from an RFC 5322 mailbox string, ignoring angle brackets inside quotes and comments. */
 export function extractEmailAddress(raw: string): string {
   let inQuotes = false;
+  let commentDepth = 0;
   let lastAngle: string | null = null;
+  let uncommented = "";
   for (let i = 0; i < raw.length; i += 1) {
     const ch = raw[i]!;
-    if (inQuotes) {
+    if (commentDepth > 0) {
       if (ch === "\\" && i + 1 < raw.length) {
         i += 1;
         continue;
       }
+      if (ch === "(") commentDepth += 1;
+      else if (ch === ")") commentDepth -= 1;
+      continue;
+    }
+    if (inQuotes) {
+      if (ch === "\\" && i + 1 < raw.length) {
+        uncommented += raw.slice(i, i + 2);
+        i += 1;
+        continue;
+      }
+      uncommented += ch;
       if (ch === '"') inQuotes = false;
+      continue;
+    }
+    if (ch === "(") {
+      commentDepth = 1;
       continue;
     }
     if (ch === '"') {
       inQuotes = true;
+      uncommented += ch;
       continue;
     }
     if (ch === "<") {
@@ -308,10 +326,12 @@ export function extractEmailAddress(raw: string): string {
           lastAngle = inside;
         }
         i = close;
+        continue;
       }
     }
+    uncommented += ch;
   }
-  return (lastAngle ?? raw).trim().toLowerCase();
+  return (lastAngle ?? uncommented).trim().toLowerCase();
 }
 
 const EMAIL_IMAGE_SCHEME = "t3-email-image://";

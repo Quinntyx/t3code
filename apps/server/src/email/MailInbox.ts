@@ -32,7 +32,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import {
   createSharedByteBudget,
   MAX_REMOTE_IMAGE_URL_LENGTH,
-  extractHtmlImageUrls,
+  extractHtmlImageUrlsFromParts,
   fetchSafeRemoteImage,
   MAX_REMOTE_EMAIL_IMAGES_LOADED,
   MAX_REMOTE_EMAIL_IMAGES_TOTAL_BYTES,
@@ -480,18 +480,18 @@ const make = Effect.gen(function* () {
     if (partsOffset > parts.length)
       return yield* new EmailInboxError({ reason: "invalid_request" });
 
-    // Extract remote http(s) <img src> URLs from any text/html MIME part in this message.
-    const htmlBody = parts
+    // Extract remote http(s) <img src> URLs from each text/html MIME part independently so tags
+    // or comments never bleed across separate HTML documents.
+    const htmlParts = parts
       .filter(
         (part) =>
           typeof part.content === "string" &&
           part["content-type"].toLowerCase().startsWith("text/html"),
       )
-      .map((part) => part.content as string)
-      .join("\n");
+      .map((part) => part.content as string);
     const extracted =
-      htmlBody.length > 0
-        ? extractHtmlImageUrls(htmlBody)
+      htmlParts.length > 0
+        ? extractHtmlImageUrlsFromParts(htmlParts)
         : {
             listed: [] as ReadonlyArray<{ readonly url: string; readonly alt?: string }>,
             allByUrl: new Map<string, { readonly url: string; readonly alt?: string }>(),
@@ -534,6 +534,7 @@ const make = Effect.gen(function* () {
           }
           continue;
         }
+        parsed.hash = "";
         const normalized = parsed.toString();
         if (seenNormalized.has(normalized)) continue;
         seenNormalized.add(normalized);
@@ -870,7 +871,7 @@ const make = Effect.gen(function* () {
         ),
       );
       if (full.ok) {
-        const detected = yield* Effect.promise(() => visionImageMime(full.value.bytes));
+        const detected = visionImageMime(full.value.bytes);
         if (detected !== null) {
           return {
             result: {
