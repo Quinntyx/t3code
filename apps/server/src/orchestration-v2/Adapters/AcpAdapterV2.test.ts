@@ -7803,7 +7803,11 @@ describe("AcpAdapterV2", () => {
       while ((yield* Queue.take(events)).type !== "turn.terminal") {}
 
       const rolledBack = yield* runtime.rollbackThread({
-        providerThread,
+        // A rollback in the same thread reuses the runtime; a different app thread forces replacement.
+        providerThread: {
+          ...providerThread,
+          appThreadId: ThreadId.make("thread-acp-late-prompt-rollback-replacement"),
+        },
         providerThreadTurns: [],
         target: {
           type: "thread_start",
@@ -7945,7 +7949,11 @@ describe("AcpAdapterV2", () => {
       });
 
       yield* runtime.rollbackThread({
-        providerThread,
+        // A rollback in the same thread reuses the runtime; a different app thread forces replacement.
+        providerThread: {
+          ...providerThread,
+          appThreadId: ThreadId.make("thread-acp-rollback-retry-generation-replacement"),
+        },
         providerThreadTurns: [],
         target: {
           type: "thread_start",
