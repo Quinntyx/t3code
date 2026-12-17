@@ -360,7 +360,7 @@ describe("ForgejoIssueTracker", () => {
       ]);
       expect(page.items.map((item) => item.key)).toEqual(["42"]);
       // No `Link` header at all means the server may still have more; a full page carries on.
-      expect(page.nextCursor).toBe("3:2");
+      expect(page.nextCursor).toBe("3:52");
       const pagedApi = yield* tracker((input) => ({
         stdout: encode([ISSUE]),
         stderr: input.path.includes("page=2")

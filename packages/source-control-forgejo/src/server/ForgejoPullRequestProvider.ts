@@ -373,10 +373,7 @@ export const make = Effect.gen(function* () {
     const deleteBranch = (yield* getRepo(input)).default_delete_branch_after_merge ?? false;
     const pr = yield* changeRequest(input, yield* getPull(input));
     if (pr.mergeability === "conflicting")
-      return yield* failure(
-        "merge",
-        "Resolve this pull request's merge conflicts before merging.",
-      );
+      return yield* failure("merge", "Resolve this pull request's merge conflicts before merging.");
     if (input.expectedHeadSha !== undefined && pr.headSha !== input.expectedHeadSha) {
       return yield* failure(
         "merge",
@@ -408,21 +405,6 @@ export const make = Effect.gen(function* () {
             : Effect.fail(error),
       }),
     );
-  });
-  const readLabels = Effect.fn("ForgejoPullRequestProvider.readLabels")(function* (
-    input: ProviderRepositoryRef,
-  ) {
-    // A personal owner answers 404 and a token without the organization scope 403.
-    const orgLabels = page({ ...input, path: `${orgPath(input)}/labels` }, ForgejoLabel).pipe(
-      Effect.catchIf(isNoOrg, () => Effect.succeed({ items: [], truncated: false })),
-    );
-    const [repo, org] = yield* Effect.all(
-      [page({ ...input, path: `${repoPath(input)}/labels` }, ForgejoLabel), orgLabels],
-      { concurrency: 2 },
-    );
-    const all = [...repo.items, ...org.items];
-    const items = all.filter((label, i) => all.findIndex((x) => x.name === label.name) === i);
-    return { items, all, truncated: repo.truncated || org.truncated };
   });
   const unsupported = (operation: string) =>
     Effect.fail(failure(operation, `Forgejo does not expose ${operation} through its API.`));
