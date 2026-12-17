@@ -17,6 +17,9 @@ import { vcsEnvironment } from "../../../state/vcs";
 import { useRefreshBranchesOnFocus } from "../use-refresh-branches-on-focus";
 import { SheetActionButton } from "./gitSheetComponents";
 
+const trimAsciiWhitespace = (value: string): string =>
+  value.replace(/^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g, "");
+
 type GitBranchesSheetProps = StaticScreenProps<{
   readonly environmentId: string;
   readonly threadId: string;
@@ -70,11 +73,14 @@ export function GitBranchesContent({ onDone }: { readonly onDone?: () => void })
   const [worktreeBaseBranchOverride, setWorktreeBaseBranchOverride] = useState<string | null>(null);
   const worktreeBaseBranch =
     worktreeBaseBranchOverride ?? (currentBranch === null ? "main" : currentBranch);
+  const baseBranch = trimAsciiWhitespace(worktreeBaseBranch);
   const [worktreeBranchName, setWorktreeBranchName] = useState("");
 
+  const isThisCheckout = (branch: (typeof availableBranches)[number]) =>
+    branch.current || branch.worktreePath === currentWorktreePath;
   const disabledExistingBranchNames: Array<string> = [];
   for (const branch of availableBranches) {
-    if (branch.worktreePath !== null && branch.worktreePath !== currentWorktreePath) {
+    if (branch.worktreePath !== null && !isThisCheckout(branch)) {
       disabledExistingBranchNames.push(branch.name);
     }
   }
@@ -128,11 +134,10 @@ export function GitBranchesContent({ onDone }: { readonly onDone?: () => void })
           disabled={
             !canChangeThreadBranch ||
             busy ||
-            worktreeBaseBranch.trim().length === 0 ||
+            baseBranch.length === 0 ||
             worktreeBranchName.trim().length === 0
           }
           onPress={() => {
-            const baseBranch = worktreeBaseBranch.trim();
             const newBranch = worktreeBranchName.trim();
             if (baseBranch.length === 0 || newBranch.length === 0) return;
             void gitActions
@@ -159,7 +164,7 @@ export function GitBranchesContent({ onDone }: { readonly onDone?: () => void })
         {availableBranches.map((branch, index) => {
           const disabled = disabledExistingBranches.has(branch.name);
           const subtitle = branch.worktreePath
-            ? branch.worktreePath === currentWorktreePath
+            ? isThisCheckout(branch)
               ? gt("Checked out in this thread")
               : gt("Checked out in another worktree")
             : branch.isDefault
