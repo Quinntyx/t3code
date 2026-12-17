@@ -13396,7 +13396,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     {
       tool: createTask("2", "Implement"),
       listId: " list/ID ",
-      directory: "list-ID",
+      store: "list-ID",
       status: "pending",
     },
   ] as const)(
@@ -13405,7 +13405,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const harness = yield* makeTaskToolHarnessWithOptions({ CLAUDE_CODE_TASK_LIST_ID: listId });
-        const tasksDir = `${harness.configDir}/tasks/${store === "thread" ? harness.threadId : WAKE_NATIVE_SESSION}`;
+        const tasksDir = `${harness.configDir}/tasks/${store === "thread" ? harness.threadId : store === "session" ? WAKE_NATIVE_SESSION : store}`;
         yield* fs.makeDirectory(tasksDir, { recursive: true });
         // The native tool has already written its result before emitting the SDK frame.
         for (const task of [
@@ -13457,7 +13457,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* fs.makeDirectory(tasksDir, { recursive: true });
         yield* fs.writeFileString(`${tasksDir}/.highwatermark`, "1");
 
-        yield* harness.startTurn();
+        yield* harness.startTurn(true);
         yield* harness.call(updateTask({ taskId: "1", status: "deleted" }));
         assert.equal((yield* harness.finishTurn()).status, "completed");
         assert.deepEqual(
@@ -13587,7 +13587,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         JSON.stringify({ id: "1", subject: "Inspect", status: "pending", blockedBy: [] }),
       );
 
-      yield* harness.startTurn();
+      yield* harness.startTurn(true);
       yield* harness.launchSubagent("tool-parent-agent");
       yield* harness.call(
         { name: "TaskList", input: {}, output: { tasks: [] } },
