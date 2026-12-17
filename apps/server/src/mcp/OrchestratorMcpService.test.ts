@@ -12,6 +12,7 @@ import {
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   ORCHESTRATOR_MCP_THREAD_WATCH_NEXT,
   type OrchestratorMcpCapabilitiesResult,
+  type OrchestratorMcpThreadListResult,
   OrchestratorMcpTarget,
   type OrchestrationV2ThreadShell,
   ProjectId,
@@ -5659,6 +5660,81 @@ describe("OrchestratorMcpService thread list", () => {
       );
     }).pipe(Effect.provide(liveService)),
   );
+
+  it.effect("keeps a page within the result budget and resumes at the thread left out", () => {
+    const threads = Array.from({ length: 100 }, (_, index) =>
+      shell(`thread:paged-${index}`, "project:a", false),
+    );
+    const withShells = threads.slice(1);
+    const paged = layerOrchestratorService.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            listProjectThreads: () => Effect.succeed(threads),
+            listActiveShellIndex: () =>
+              Effect.succeed(
+                threads.map((thread) => ({
+                  ...thread,
+                  mayBeLive: isLiveSubagentShell(thread),
+                  hasRemoteTasks: false,
+                })),
+              ),
+            getShellSnapshot: (options) => {
+              const threadIds = options?.threadIds ?? [];
+              return Effect.succeed({
+                threads: withShells.filter((thread) => threadIds.includes(thread.id)),
+              } as never);
+            },
+          }),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+            list: () => Effect.succeed([]),
+          }),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: (id) =>
+              Effect.succeedSome({
+                id,
+                title: id,
+                workspaceRoot: `/projects/${id}`,
+                defaultModelSelection: null,
+                scripts: [],
+                createdAt: "2026-10-18T00:00:00.000Z",
+                updatedAt: "2026-10-18T00:00:00.000Z",
+                deletedAt: null,
+              }),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
+      const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const listed: Array<ThreadId> = [];
+      let pages = 0;
+      let cursor: number | null = 0;
+      while (cursor !== null) {
+        const page: OrchestratorMcpThreadListResult = yield* mcp.listThreads(client, {
+          allProjects: true,
+          limit: 100,
+          cursor,
+        });
+        // Claude Code saves MCP results over ~25k tokens to a file instead of showing them.
+        assert.isAtMost(Buffer.byteLength(JSON.stringify(page), "utf8"), 30_000);
+        listed.push(...page.threads.map((thread) => thread.threadId));
+        pages += 1;
+        cursor = page.nextCursor;
+      }
+      assert.isAbove(pages, 1);
+      assert.deepStrictEqual(
+        listed,
+        withShells.map((thread) => thread.id),
+      );
+    }).pipe(Effect.provide(paged));
+  });
 });
 
 describe("OrchestratorMcpService thread stop", () => {
