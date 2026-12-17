@@ -3064,3 +3064,59 @@ it.effect("agent auto sends stop overtaking a turn queued for too long", () =>
     );
   }).pipe(Effect.provide(layerTest)),
 );
+
+it.effect("holding a queued agent run on Stop settles its delegated parent", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+    const parentThreadId = ThreadId.make("thread:stop-limit-agent-parent");
+    yield* createWatchingThread(parentThreadId, 40);
+    yield* send(parentThreadId, "Delegate the work", "start_immediately");
+    const childThreadId = yield* delegate(parentThreadId, "Do the work");
+    const child = yield* orchestrator.getThreadProjection(childThreadId);
+    const childRun = child.runs[0]!;
+    const now = yield* DateTime.now;
+    yield* projections.apply({
+      id: EventId.make("stop-limit-agent:child-failed-run"),
+      type: "run.updated",
+      threadId: childThreadId,
+      runId: childRun.id,
+      occurredAt: now,
+      payload: { ...childRun, status: "failed", startedAt: now, completedAt: now },
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("stop-limit-agent:queue"),
+      threadId: childThreadId,
+      messageId: MessageId.make("message:stop-limit-agent:queue"),
+      text: "Check one more case",
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    const queuedRun = (yield* orchestrator.getThreadProjection(childThreadId)).runs.find(
+      (run) => run.id !== childRun.id,
+    )!;
+    yield* projections.apply({
+      id: EventId.make("stop-limit-agent:child-queued"),
+      type: "run.updated",
+      threadId: childThreadId,
+      runId: queuedRun.id,
+      occurredAt: now,
+      payload: { ...queuedRun, status: "queued", queueHeld: false, startedAt: null },
+    });
+    assert.deepEqual((yield* threadState(childThreadId)).runs, ["failed", "queued"]);
+    yield* orchestrator.dispatch({
+      type: "thread.stop",
+      commandId: CommandId.make("stop-limit-agent:stop-child"),
+      threadId: childThreadId,
+    });
+    assert.deepEqual((yield* threadState(childThreadId)).runs, ["failed", "queued:held"]);
+    yield* worker.drain();
+    const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+    const task = parent.subagents[0]!;
+    assert.equal(task.status, "failed");
+  }).pipe(Effect.provide(layerTest)),
+);
