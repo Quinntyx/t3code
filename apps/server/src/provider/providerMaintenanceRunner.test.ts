@@ -209,6 +209,7 @@ function makeRegistry(
       refreshInstance: () => Ref.get(providersRef),
       reloadSecretsAndRefresh: () => Ref.get(providersRef),
       applySecretAndRefresh: () => Ref.get(providersRef),
+      prepareUpdate: () => Effect.void,
       refreshAfterUpdate: () => {
         const version = options?.installedVersionAfterUpdate;
         if (version === undefined) {
@@ -518,6 +519,7 @@ describe("providerMaintenanceRunner", () => {
         const { registry, providersRef } = yield* makeRegistry(baseNativeCliProvider);
         const updater = yield* makeTestRunner({
           ...registry,
+          prepareUpdate: () => Effect.void,
           refreshAfterUpdate: () =>
             Ref.updateAndGet(providersRef, (providers) =>
               providers.map((provider) => ({ ...provider, installed: true, version: null })),
@@ -1370,6 +1372,7 @@ it.effect.each([
               })),
             ),
           getProviderMaintenanceCapabilitiesForInstance: () => Effect.succeed(pinnedCapabilities),
+          prepareUpdate: () => Effect.void,
           refreshAfterUpdate: () =>
             Effect.gen(function* () {
               assert.strictEqual(calls.length, 1);

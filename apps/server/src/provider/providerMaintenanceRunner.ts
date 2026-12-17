@@ -691,9 +691,11 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                       Effect.flatMap((sharingInstances) =>
                         installationGate.update(
                           sharingInstances,
-                          setRunningMessage(`Running ${describeCommand(command)}`).pipe(
-                            Effect.andThen(runMaintenanceCommand(command, setRunningMessage)),
-                          ),
+                          Effect.gen(function* () {
+                            yield* providerRegistry.prepareUpdate(sharingInstances);
+                            yield* setRunningMessage(`Running ${describeCommand(command)}`);
+                            return yield* runMaintenanceCommand(command, setRunningMessage);
+                          }),
                         ),
                       ),
                     )
