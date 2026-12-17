@@ -83,6 +83,7 @@ interface SerializedFile {
 }
 
 interface SerializedCache {
+  readonly grokTurnFallback?: boolean;
   readonly version: number;
   readonly models: readonly string[];
   readonly sessions: readonly string[];
@@ -161,6 +162,7 @@ export function makeScanCacheWriter(): (
     const tail = JSON.stringify({
       ...extra,
       version: USAGE_SCAN_CACHE_VERSION,
+      grokTurnFallback: true,
       models: tables.models,
       sessions: tables.sessions,
     });
@@ -324,10 +326,11 @@ export function decodeScanCache(
     // v12 normalizes Pi and Muse token subsets; v13 adds Claude 1-hour cache writes;
     // v14 uses Codex request ledgers; v15 repairs skipped Codex requests whose counters rewound.
     // v17 keys Grok turns by time, restoring turns previously dropped as repeats.
+    // `grokTurnFallback` distinguishes caches written after all-zero Grok model counts reused totals.
     const legacy =
       ((entry.p === "pi" || entry.p === "muse") && version < 12) ||
       (entry.p === "claude" && version < 13) ||
-      (entry.p === "grok" && version < 17) ||
+      (entry.p === "grok" && (version < 17 || root.grokTurnFallback !== true)) ||
       (format.state !== undefined &&
         (version < 6 ||
           (entry.p === "codex" && (version < 14 || (version < 15 && malformedCount > 0)))));

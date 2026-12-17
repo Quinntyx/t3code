@@ -393,6 +393,34 @@ describe("scan cache round trip", () => {
     },
   );
 
+  it.each([17])(
+    "re-parses v%i Grok transcripts without a fallback marker and keeps their saved usage",
+    (version) => {
+      const original = cacheWith([
+        ["/grok/updates.jsonl", 100, [record({ provider: "grok", model: "grok-4.5" })]],
+      ]);
+      original.set("/grok/updates.jsonl", {
+        ...original.get("/grok/updates.jsonl")!,
+        provider: "grok",
+      });
+      const encoded = parse(makeScanCacheWriter()(original, {}));
+      expect(
+        decodeScanCache({ ...encoded, version, grokTurnFallback: undefined }, TEST_FORMAT_MAP),
+      ).toEqual(
+        new Map([
+          [
+            "/grok/updates.jsonl",
+            {
+              ...original.get("/grok/updates.jsonl"),
+              size: -1,
+              position: { resumeOffset: 0, guardLength: 0, guardHash: 0, state: null },
+            },
+          ],
+        ]),
+      );
+    },
+  );
+
   it("rewrites only changed entries and still restores the whole cache", () => {
     const write = makeScanCacheWriter();
     const cache = cacheWith([
