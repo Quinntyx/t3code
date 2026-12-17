@@ -2941,3 +2941,126 @@ it.effect("tells the sending thread when Stop drops its unread steer", () =>
     assert.isTrue(delivered._tag === "Some");
   }).pipe(Effect.provide(layerTest)),
 );
+
+it.effect("agent auto sends stop overtaking a turn queued for too long", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const threadId = ThreadId.make("thread:queued-turn-fairness");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create:queued-turn-fairness"),
+      threadId,
+      projectId: ProjectId.make("project:thread-stop"),
+      title: "queued-turn-fairness",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* send(threadId, "first", "start_immediately");
+    const initial = yield* orchestrator.getThreadProjection(threadId);
+    const run = initial.runs[0]!;
+    const providerThread = initial.providerThreads[0]!;
+    const now = yield* DateTime.now;
+    const providerSession = {
+      id: providerThread.providerSessionId!,
+      driver: adapter.driver,
+      providerInstanceId: instanceId,
+      status: "running" as const,
+      cwd: process.cwd(),
+      model: modelSelection.model,
+      capabilities: CodexProviderCapabilitiesV2,
+      createdAt: now,
+      updatedAt: now,
+      lastError: null,
+    };
+    const providerTurn = {
+      id: ProviderTurnId.make("provider-turn:queued-turn-fairness"),
+      providerThreadId: providerThread.id,
+      nodeId: run.rootNodeId!,
+      runAttemptId: run.activeAttemptId!,
+      nativeTurnRef: null,
+      ordinal: 1,
+      status: "running" as const,
+      startedAt: now,
+      completedAt: null,
+    };
+    yield* projections.apply({
+      id: EventId.make("event:queued-turn-fairness:running"),
+      type: "run.updated",
+      threadId,
+      runId: run.id,
+      occurredAt: now,
+      payload: { ...run, status: "running", startedAt: now },
+    });
+    yield* projections.apply({
+      id: EventId.make("event:queued-turn-fairness:session"),
+      type: "provider-session.attached",
+      threadId,
+      occurredAt: now,
+      payload: providerSession,
+    });
+    yield* projections.apply({
+      id: EventId.make("event:queued-turn-fairness:turn"),
+      type: "provider-turn.updated",
+      threadId,
+      runId: run.id,
+      occurredAt: now,
+      payload: providerTurn,
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("queued-turn-fairness:queue"),
+      threadId,
+      messageId: MessageId.make("message:queued-turn-fairness:queue"),
+      text: "next task",
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "agent",
+      creationSource: "mcp",
+      senderThreadId: ThreadId.make("thread:queued-turn-fairness-lead"),
+      explicitQueue: true,
+    });
+    const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+      (candidate) => candidate.id !== run.id,
+    )!;
+    const oldRequestedAt = DateTime.subtract(now, { minutes: 6 });
+    yield* projections.apply({
+      id: EventId.make("event:queued-turn-fairness:old"),
+      type: "run.updated",
+      threadId,
+      runId: queued.id,
+      occurredAt: now,
+      payload: { ...queued, requestedAt: oldRequestedAt },
+    });
+    const sessionSpy = vi
+      .spyOn(sessions, "get")
+      .mockReturnValue(
+        Effect.succeedSome({ providerSession } as ProviderAdapter.ProviderAdapterV2SessionRuntime),
+      );
+    yield* Effect.addFinalizer(() => Effect.sync(() => sessionSpy.mockRestore()));
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("queued-turn-fairness:late-ping"),
+      threadId,
+      messageId: MessageId.make("message:queued-turn-fairness:late-ping"),
+      text: "late ping",
+      attachments: [],
+      dispatchMode: { type: "steer_active", targetRunId: run.id },
+      createdBy: "agent",
+      creationSource: "mcp",
+      senderThreadId: ThreadId.make("thread:queued-turn-fairness-worker"),
+      deliveryIntent: "auto",
+    });
+    const result = yield* orchestrator.getThreadProjection(threadId);
+    assert.deepEqual(
+      result.runs.map((candidate) => candidate.status),
+      ["running", "queued", "queued"],
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
