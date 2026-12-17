@@ -1476,6 +1476,7 @@ describe("pooled account columns", () => {
           driver: antigravity,
           displayName: "Antigravity",
           email: "a@example.com",
+          workspaceId: undefined,
           plan: undefined,
           accentColor: undefined,
           environments: [{ environmentId: EnvironmentId.make("env-a"), label: "Laptop" }],
