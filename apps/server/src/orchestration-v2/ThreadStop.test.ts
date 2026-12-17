@@ -1,5 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import {
   CommandId,
@@ -31,6 +32,7 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
+import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as TestClock from "effect/testing/TestClock";
 import { McpSchema, McpServer } from "effect/ai";
@@ -2797,4 +2799,145 @@ it.effect("Stop reaches the provider while a steer on the same turn is still run
       );
     }).pipe(Effect.provide(layerLive));
   }),
+);
+
+it.effect("tells the sending thread when Stop drops its unread steer", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const sender = ThreadId.make("thread:dropped-steer-sender");
+    const target = ThreadId.make("thread:dropped-steer-target");
+    for (const threadId of [sender, target]) {
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${threadId}`),
+        threadId,
+        projectId: ProjectId.make("project:thread-stop"),
+        title: threadId,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+    }
+    yield* send(target, "busy work", "start_immediately");
+    const initial = yield* orchestrator.getThreadProjection(target);
+    const run = initial.runs[0]!;
+    const providerThread = initial.providerThreads[0]!;
+    const now = yield* DateTime.now;
+    const providerSession = {
+      id: providerThread.providerSessionId!,
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: instanceId,
+      status: "running" as const,
+      cwd: process.cwd(),
+      model: modelSelection.model,
+      capabilities: CodexProviderCapabilitiesV2,
+      createdAt: now,
+      updatedAt: now,
+      lastError: null,
+    };
+    const providerTurn = {
+      id: ProviderTurnId.make("provider-turn:dropped-steer"),
+      providerThreadId: providerThread.id,
+      nodeId: run.rootNodeId!,
+      runAttemptId: run.activeAttemptId!,
+      nativeTurnRef: null,
+      ordinal: 1,
+      status: "running" as const,
+      startedAt: now,
+      completedAt: null,
+    };
+    yield* eventSink.write({
+      commandId: CommandId.make("dropped-steer:running"),
+      events: [
+        {
+          id: EventId.make("dropped-steer:running-run"),
+          type: "run.updated",
+          threadId: target,
+          runId: run.id,
+          occurredAt: now,
+          payload: { ...run, status: "running", startedAt: now },
+        },
+        {
+          id: EventId.make("dropped-steer:running-session"),
+          type: "provider-session.attached",
+          threadId: target,
+          occurredAt: now,
+          payload: providerSession,
+        },
+        {
+          id: EventId.make("dropped-steer:running-turn"),
+          type: "provider-turn.updated",
+          threadId: target,
+          runId: run.id,
+          occurredAt: now,
+          payload: providerTurn,
+        },
+      ],
+    });
+    const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const sessionSpy = vi
+      .spyOn(sessions, "get")
+      .mockReturnValue(
+        Effect.succeedSome({ providerSession } as ProviderAdapter.ProviderAdapterV2SessionRuntime),
+      );
+    yield* Effect.addFinalizer(() => Effect.sync(() => sessionSpy.mockRestore()));
+    const steerMessageId = MessageId.make("message:dropped-steer");
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("dropped-steer:steer"),
+      threadId: target,
+      messageId: steerMessageId,
+      text: "Please review the auth module and reply to me",
+      attachments: [],
+      dispatchMode: { type: "steer_active", targetRunId: run.id },
+      createdBy: "agent",
+      creationSource: "mcp",
+      senderThreadId: sender,
+    });
+    const steered = yield* orchestrator.getThreadProjection(target);
+    const steerItem = steered.turnItems.find(
+      (item) => item.type === "user_message" && item.messageId === steerMessageId,
+    )!;
+    assert.equal(steerItem.type === "user_message" ? steerItem.inputIntent : undefined, "steer");
+
+    const notice = yield* orchestrator.streamDomainEvents.pipe(
+      Stream.filter(
+        (event) =>
+          event.threadId === sender &&
+          event.type === "message.updated" &&
+          event.payload.text.includes("may not have been delivered"),
+      ),
+      Stream.take(1),
+      Stream.runHead,
+      Effect.forkScoped,
+    );
+    yield* eventSink.write({
+      commandId: CommandId.make("dropped-steer:stop"),
+      events: [
+        {
+          id: EventId.make("dropped-steer:stop-item"),
+          type: "turn-item.updated",
+          threadId: target,
+          runId: run.id,
+          occurredAt: now,
+          payload: { ...steerItem, status: "cancelled", completedAt: now, updatedAt: now },
+        },
+        {
+          id: EventId.make("dropped-steer:stop-run"),
+          type: "run.updated",
+          threadId: target,
+          runId: run.id,
+          occurredAt: now,
+          payload: { ...run, status: "interrupted", startedAt: now, completedAt: now },
+        },
+      ],
+    });
+    const delivered = yield* Fiber.join(notice);
+    assert.isTrue(delivered._tag === "Some");
+  }).pipe(Effect.provide(layerTest)),
 );
