@@ -73,6 +73,7 @@ import { useDesktopUpdateState } from "../../state/desktopUpdate";
 import { managedTelemetryOffMessage, usePrimaryManagedPolicy } from "../../state/managedPolicy";
 import {
   getTextGenerationModelOptionsByInstance,
+  textGenerationModels,
   resolveAppModelSelectionState,
   selectsPlanAgent,
 } from "../../modelSelection";
@@ -546,12 +547,8 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.autoResumeLimitedThreads !== DEFAULT_UNIFIED_SETTINGS.autoResumeLimitedThreads
       ? [gt("Resume after usage limits")]
       : []),
-    ...(settings.autoResumePullRequestThreadsFirst !==
-    DEFAULT_UNIFIED_SETTINGS.autoResumePullRequestThreadsFirst
-      ? [gt("Resume threads with pull requests first")]
-      : []),
-    ...(settings.snoozeLimitedThreads !== DEFAULT_UNIFIED_SETTINGS.snoozeLimitedThreads
-      ? [gt("Snooze until limits reset")]
+    ...(settings.proceduralPromptMaxChars !== DEFAULT_UNIFIED_SETTINGS.proceduralPromptMaxChars
+      ? [gt("Procedural prompt spill threshold")]
       : []),
     ...(!Equal.equals(settings.snoozePresets, DEFAULT_UNIFIED_SETTINGS.snoozePresets)
       ? [gt("Snooze options")]
@@ -746,8 +743,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       sidebarAutoSettleKeepPullRequests: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleKeepPullRequests,
       sidebarAutoSettleOnMerge: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge,
       autoResumeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.autoResumeLimitedThreads,
-      autoResumePullRequestThreadsFirst: DEFAULT_UNIFIED_SETTINGS.autoResumePullRequestThreadsFirst,
-      snoozeLimitedThreads: DEFAULT_UNIFIED_SETTINGS.snoozeLimitedThreads,
+      proceduralPromptMaxChars: DEFAULT_UNIFIED_SETTINGS.proceduralPromptMaxChars,
       snoozePresets: DEFAULT_UNIFIED_SETTINGS.snoozePresets,
       responseStreamingMode: DEFAULT_UNIFIED_SETTINGS.responseStreamingMode,
       enableProviderUpdateChecks: DEFAULT_UNIFIED_SETTINGS.enableProviderUpdateChecks,
@@ -1976,6 +1972,46 @@ function ScopedCompactIdleThreadsRow() {
   );
 }
 
+function ProceduralPromptMaxCharsInput(props: {
+  readonly value: number;
+  readonly onCommit: (next: number) => void;
+  readonly ariaLabel: string;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+
+  const commit = () => {
+    if (draft === null) return;
+    const parsed = Number.parseInt(draft.trim(), 10);
+    setDraft(null);
+    if (!Number.isFinite(parsed)) {
+      return;
+    }
+    const clamped = Math.min(500_000, Math.max(1_000, parsed));
+    if (clamped !== props.value) {
+      props.onCommit(clamped);
+    }
+  };
+
+  return (
+    <Input
+      type="number"
+      min={1_000}
+      max={500_000}
+      step={1_000}
+      className="w-28 text-right"
+      value={draft ?? String(props.value)}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={commit}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") {
+          commit();
+        }
+      }}
+      aria-label={props.ariaLabel}
+    />
+  );
+}
+
 export function ThreadsSettingsPanel() {
   const setting = useSearchableSetting();
   const messages = useMessages();
@@ -2112,7 +2148,7 @@ export function ThreadsSettingsPanel() {
           serverScoped
           {...setting("auto-resume-limited-threads")}
           description={gt(
-            "Automatically resume threads when their usage limits reset. You can cancel auto-resume in each thread.",
+            "Snooze usage-limited threads and automatically resume them when quota refills or resets.",
           )}
           settingKeys={["autoResumeLimitedThreads"]}
           control={
@@ -2128,37 +2164,16 @@ export function ThreadsSettingsPanel() {
         />
         <SettingsRow
           serverScoped
-          {...setting("auto-resume-pull-request-threads-first")}
+          {...setting("procedural-prompt-max-chars")}
           description={gt(
-            "Resume limited threads with a linked pull request before the rest. Other limited threads wait until those finish.",
+            "Max characters injected inline for server-generated prompts (such as event batches) before spilling the full text to a durable thread file.",
           )}
-          settingKeys={["autoResumePullRequestThreadsFirst"]}
+          settingKeys={["proceduralPromptMaxChars"]}
           control={
-            <ScopedSwitch
-              settingKeys={["autoResumePullRequestThreadsFirst"]}
-              checked={settings.autoResumePullRequestThreadsFirst}
-              onCheckedChange={(checked) =>
-                updateSettings({ autoResumePullRequestThreadsFirst: Boolean(checked) })
-              }
-              aria-label={gt("Resume threads with pull requests first")}
-            />
-          }
-        />
-        <SettingsRow
-          serverScoped
-          {...setting("snooze-limited-threads")}
-          description={gt(
-            "Snooze threads until their usage limits reset. Enable auto-resume to continue the agent after the reset.",
-          )}
-          settingKeys={["snoozeLimitedThreads"]}
-          control={
-            <ScopedSwitch
-              settingKeys={["snoozeLimitedThreads"]}
-              checked={settings.snoozeLimitedThreads}
-              onCheckedChange={(checked) =>
-                updateSettings({ snoozeLimitedThreads: Boolean(checked) })
-              }
-              aria-label={gt("Snooze until limits reset")}
+            <ProceduralPromptMaxCharsInput
+              value={settings.proceduralPromptMaxChars}
+              onCommit={(next) => updateSettings({ proceduralPromptMaxChars: next })}
+              ariaLabel={gt("Procedural prompt spill threshold")}
             />
           }
         />
@@ -2349,7 +2364,7 @@ export function ThreadsSettingsPanel() {
                 {textGenInstanceEntry ? (
                   <TraitsPicker
                     provider={textGenProvider}
-                    models={textGenInstanceEntry?.models ?? []}
+                    models={textGenerationModels(textGenInstanceEntry)}
                     model={textGenModel}
                     modelOptions={textGenModelOptions}
                     allowPromptInjectedEffort={false}

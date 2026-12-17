@@ -1,24 +1,19 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { BotThreadLifetime, EnvironmentId, ThreadId } from "@t3tools/contracts";
-import { msg, T, useGT, useMessages } from "gt-react";
-import {
-  CircleCheckIcon,
-  ClockIcon,
-  ExternalLinkIcon,
-  FolderIcon,
-  GitBranchIcon,
-  Loader2Icon,
-  MessageCircleQuestionIcon,
-  ShieldQuestionIcon,
-} from "lucide-react";
+import { msg, T, useMessages } from "gt-react";
+import { ClockIcon, FolderIcon, GitBranchIcon } from "lucide-react";
 
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import { providerInstanceEntriesFor, shouldShowInstanceBadge } from "../../providerInstances";
 import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
+import { useEnvironment, useEnvironmentMachines, useEnvironments } from "../../state/environments";
 import { formatRelativeTime } from "../../timestampFormat";
 import type { Project, ThreadShell } from "../../types";
+import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
+import { ThreadStatusLabel } from "../ThreadStatusIndicators";
+import { resolveThreadStatusPill } from "../Sidebar.logic";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { Button } from "../ui/button";
@@ -43,8 +38,8 @@ export function isThreadShellWaiting(shell: ThreadShell | undefined): boolean {
 
 /**
  * Standalone thread activity card mirroring T3 Code's thread sidebar row anatomy:
- * project icon artwork, single-line title, icon metadata strip (branch, provider, status, relative time),
- * and compact lifetime controls without prose summaries.
+ * compact project artwork, single-line title with a trailing status glyph, icon metadata strip
+ * (branch, provider, project, machine, relative time) and lifetime controls without prose summaries.
  */
 export function BotThreadActivityCard({
   environmentId,
@@ -69,32 +64,29 @@ export function BotThreadActivityCard({
   readonly onOpen: (threadId: ThreadId) => void;
   readonly onExtendLifetime?: ((threadId: ThreadId) => void) | undefined;
 }) {
-  const gt = useGT();
   const m = useMessages();
   const nowMs = parseNowMinuteMs(useNowMinute());
 
+  const { environments } = useEnvironments();
+  const machineById = useEnvironmentMachines();
+  // The worker thread can run on a machine other than the bot's home, and that machine owns its providers.
+  const workerEnvironmentId = lifetime?.environmentId ?? environmentId;
   const providers =
-    useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? EMPTY_SERVER_PROVIDERS;
-  const settings = useEnvironmentSettings(environmentId);
+    useAtomValue(serverEnvironment.providersValueAtom(workerEnvironmentId)) ??
+    EMPTY_SERVER_PROVIDERS;
+  const settings = useEnvironmentSettings(workerEnvironmentId);
   const providerEntries = providerInstanceEntriesFor(providers, settings, null);
   const providerEntry = shell
     ? (providerEntries.find((entry) => entry.instanceId === shell.providerInstanceId) ?? null)
     : null;
   const showProviderBadge =
     providerEntry !== null && shouldShowInstanceBadge(providerEntry, providerEntries);
+  const workerEnvironment = useEnvironment(workerEnvironmentId);
+  const showWorkerEnvironment = environments.length > 1 || workerEnvironmentId !== environmentId;
+  const workerMachineKind = machineById.get(workerEnvironmentId) ?? "server";
 
-  const isRunning = isThreadShellRunning(shell);
-  const isWaiting = isThreadShellWaiting(shell);
-  const isSettled = lifetime !== null && lifetime.settledAt !== null;
+  const threadStatus = shell ? resolveThreadStatusPill({ thread: shell }) : null;
   const display = formatBotLifetimeDisplay(lifetime, nowMs, m);
-  const projectName = project?.title ?? gt("workspace");
-  const headerText = isWaiting
-    ? gt("Waiting on {project}", { project: projectName })
-    : isRunning
-      ? gt("Working on {project}", { project: projectName })
-      : isSettled
-        ? gt("Finished on {project}", { project: projectName })
-        : gt("Open on {project}", { project: projectName });
 
   const activityTimestamp =
     shell?.latestRun?.completedAt ??
@@ -113,106 +105,58 @@ export function BotThreadActivityCard({
   return (
     <div
       className={cn(
-        "group/thread-card rounded-xl border border-border/60 bg-background/75 shadow-2xs backdrop-blur-xs transition-colors hover:border-border",
-        compact ? "space-y-1.5 p-2.5" : "space-y-2 p-2.5",
+        "group/thread-card rounded-xl border border-border/60 bg-card shadow-2xs transition-colors hover:border-border",
+        compact ? "px-2 py-1.5" : "px-2.5 py-2",
       )}
     >
-      {/* Top eyebrow: status dot + "Working on <Project>" + compact timer/open controls */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span
-            aria-hidden="true"
-            className={cn(
-              "size-1.5 shrink-0 rounded-full",
-              isWaiting
-                ? "bg-warning"
-                : isRunning
-                  ? "animate-pulse bg-success"
-                  : isSettled
-                    ? "bg-muted-foreground/40"
-                    : "bg-info/80",
-            )}
-          />
-          <span className="truncate text-2xs font-medium text-muted-foreground">{headerText}</span>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1">
-          {display ? (
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <span
-                    className={cn(
-                      "inline-flex items-center gap-1 rounded border px-1.5 py-0 text-3xs font-medium tabular-nums",
-                      display.tone === "expired"
-                        ? "border-destructive/45 text-destructive"
-                        : display.tone === "urgent"
-                          ? "border-warning/45 text-warning"
-                          : "border-border/70 text-muted-foreground",
-                    )}
-                  >
-                    <ClockIcon className="size-2.5 shrink-0" />
-                    <span>{display.label}</span>
-                  </span>
-                }
-              />
-              <TooltipPopup side="top">
-                <T>Worker thread timer</T>
-              </TooltipPopup>
-            </Tooltip>
-          ) : null}
-
-          {!compact && onExtendLifetime && lifetime && lifetime.settledAt === null ? (
-            <Button
-              type="button"
-              size="xs"
-              variant="ghost"
-              disabled={busy || !canExtendLifetime}
-              onClick={() => onExtendLifetime(threadId)}
-            >
-              <T>+30m</T>
-            </Button>
-          ) : null}
-
-          <ExternalLinkIcon
-            aria-hidden="true"
-            className="size-3 shrink-0 text-muted-foreground/60 transition-colors group-hover/thread-card:text-foreground"
-          />
-        </div>
-      </div>
-
-      {/* Main row modeled directly after SidebarThreadRow */}
-      <button
-        type="button"
-        onClick={() => onOpen(threadId)}
-        className="flex w-full items-center gap-2.5 rounded-lg p-1 -m-1 text-left transition-colors hover:bg-accent/45 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
-      >
-        <span
-          aria-hidden="true"
-          className={cn(
-            "flex shrink-0 items-center justify-center rounded-lg border border-border/60 bg-muted/60",
-            compact ? "size-8" : "size-9",
-          )}
+      <div className="flex items-center gap-1">
+        <button
+          type="button"
+          onClick={() => onOpen(threadId)}
+          className="flex min-w-0 flex-1 flex-col gap-1 rounded-lg text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
         >
-          {project ? (
-            <ProjectFavicon project={project} className={compact ? "size-4" : "size-5"} />
-          ) : (
-            <FolderIcon className="size-4 text-muted-foreground" />
-          )}
-        </span>
-
-        <div className="min-w-0 flex-1 space-y-0.5">
           <div className="flex h-5 min-w-0 items-center gap-1.5">
+            {project ? (
+              <ProjectFavicon project={project} className="size-4 shrink-0" />
+            ) : (
+              <FolderIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+            )}
             <span className="truncate text-xs font-semibold text-foreground">
               {shell?.title ?? threadId}
             </span>
+            <span className="ml-auto flex shrink-0 items-center gap-1.5">
+              {display ? (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <span
+                        className={cn(
+                          "inline-flex items-center gap-1 rounded border px-1.5 py-0 text-3xs font-medium tabular-nums",
+                          display.tone === "expired"
+                            ? "border-destructive/45 text-destructive"
+                            : display.tone === "urgent"
+                              ? "border-warning/45 text-warning"
+                              : "border-border/70 text-muted-foreground",
+                        )}
+                      >
+                        <ClockIcon aria-hidden="true" className="size-2.5 shrink-0" />
+                        <span>{display.label}</span>
+                      </span>
+                    }
+                  />
+                  <TooltipPopup side="top">
+                    <T>Worker thread timer</T>
+                  </TooltipPopup>
+                </Tooltip>
+              ) : null}
+              {threadStatus ? <ThreadStatusLabel status={threadStatus} compact /> : null}
+            </span>
           </div>
 
-          {/* Icon-first sidebar metadata strip */}
           <div className="flex h-4 min-w-0 items-center gap-1.5 text-2xs text-muted-foreground">
             {shell?.branch ? (
               <span className="inline-flex min-w-0 max-w-28 items-center gap-1">
-                <GitBranchIcon aria-hidden="true" className="size-3 shrink-0 opacity-75" />
+                <GitBranchIcon aria-hidden="true" className="size-3 shrink-0 opacity-70" />
                 <span className="truncate">{shell.branch}</span>
               </span>
             ) : (
@@ -239,37 +183,36 @@ export function BotThreadActivityCard({
               </span>
             ) : null}
 
-            {shell?.hasPendingApprovals ? (
-              <ShieldQuestionIcon
-                aria-label={gt("Approval requested")}
-                className="size-3 shrink-0 text-warning"
-              />
-            ) : null}
+            {project ? <span className="min-w-0 truncate">{project.title}</span> : null}
 
-            {shell?.hasPendingUserInput ? (
-              <MessageCircleQuestionIcon
-                aria-label={gt("Waiting for input")}
-                className="size-3 shrink-0 text-warning"
-              />
+            {showWorkerEnvironment && workerEnvironment ? (
+              <span className="inline-flex min-w-0 shrink items-center gap-1 text-muted-foreground/80">
+                <EnvironmentMachineIcon
+                  aria-hidden="true"
+                  kind={workerMachineKind}
+                  className="size-3 shrink-0 text-icon-muted"
+                />
+                <span className="min-w-0 truncate">{workerEnvironment.label}</span>
+              </span>
             ) : null}
 
             <span className="ml-auto inline-flex shrink-0 items-center gap-1 tabular-nums">
-              {isRunning ? (
-                <Loader2Icon
-                  aria-label={gt("Working")}
-                  className="size-3 shrink-0 animate-spin text-info"
-                />
-              ) : isSettled ? (
-                <CircleCheckIcon
-                  aria-label={gt("Settled")}
-                  className="size-3 shrink-0 text-success"
-                />
-              ) : null}
               {relativeLabel ? <span>{relativeLabel}</span> : null}
             </span>
           </div>
-        </div>
-      </button>
+        </button>
+        {!compact && onExtendLifetime && lifetime && lifetime.settledAt === null ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            disabled={busy || !canExtendLifetime}
+            onClick={() => onExtendLifetime(threadId)}
+          >
+            <T>+30m</T>
+          </Button>
+        ) : null}
+      </div>
     </div>
   );
 }

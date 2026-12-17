@@ -16,10 +16,11 @@ import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entitie
 import { createThreadVisitTracker } from "@t3tools/client-runtime/state/thread-visits";
 import { useChildThreadInputs, useThreadReportedModelSelection } from "../../state/entities";
 import { StallRecoveryCard } from "./StallRecoveryCard";
-import { UsageLimitRecoveryCard } from "./UsageLimitRecoveryCard";
 import { useFocusEffect, useNavigation } from "@react-navigation/native";
 import {
   effectiveSnoozed,
+  threadSnoozeEventLabel,
+  threadSnoozeWakeAt,
   threadWokeAt,
   isThreadWokeUnseen,
   snoozeWakeLabel,
@@ -69,7 +70,6 @@ import {
   BACKGROUND_WORK_STOP_RETRY_AFTER_MS,
   type BackgroundWorkStopRequest,
   isBackgroundWorkStopPending,
-  limitRecoveryOwnsSnooze,
   presentPendingBackgroundWork,
   presentProviderGoal,
 } from "@t3tools/client-runtime/state/thread-execution";
@@ -391,8 +391,10 @@ const wakeAwareVisitShell = Atom.family((key: string) => {
     const shell = get(environmentThreadShells.threadShellAtom(ref));
     if (shell === null) return null;
     const nowMs = Date.now();
-    const wokeAt = threadWokeAt(shell, { now: new Date(nowMs).toISOString() });
-    const wakeAtMs = shell.snoozedUntil == null ? NaN : Date.parse(shell.snoozedUntil);
+    const nowIso = new Date(nowMs).toISOString();
+    const wokeAt = threadWokeAt(shell, { now: nowIso });
+    const nextWake = threadSnoozeWakeAt(shell, { now: nowIso });
+    const wakeAtMs = nextWake == null ? NaN : Date.parse(nextWake);
     if (wokeAt === null && wakeAtMs > nowMs) {
       const timer = setTimeout(
         () => get.refreshSelf(),
@@ -613,7 +615,6 @@ function ThreadDetailBody(
   });
   const unsnoozeThread = useAtomCommand(threadEnvironment.unsnooze, { reportFailure: false });
   const unsettleThread = useAtomCommand(threadEnvironment.unsettle, { reportFailure: false });
-  const updateMetadata = useAtomCommand(threadEnvironment.updateMetadata, { reportFailure: false });
   const visitThread = useAtomCommand(threadEnvironment.visit, { reportFailure: false });
   const anyRunStop = useAtomValue(
     props.selectedThreadDetailRef === null
@@ -701,30 +702,18 @@ function ThreadDetailBody(
   );
   const configLoaded = props.serverConfig !== null;
   const snoozed = configLoaded && effectiveSnoozed(props.selectedThread, { now: lifecycleNow });
-  const snoozedUntil = props.selectedThread.snoozedUntil;
+  const nextWakeAt = threadSnoozeWakeAt(props.selectedThread, { now: lifecycleNow });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- arms a timer that refreshes the lifecycle clock when the thread's snooze expires
   useEffect(() => {
-    if (!snoozed || snoozedUntil === null) return;
+    if (!snoozed || nextWakeAt === null) return;
     const timer = setTimeout(
       () => setLifecycleNow(new Date().toISOString()),
-      Math.min(Math.max(0, Date.parse(snoozedUntil) - Date.now()) + 50, 2_147_483_647),
+      Math.min(Math.max(0, Date.parse(nextWakeAt) - Date.now()) + 50, 2_147_483_647),
     );
     return () => clearTimeout(timer);
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Re-arm if timer clamping fires before the wake time.
-  }, [snoozed, snoozedUntil, lifecycleNow]);
-  // The usage-limit recovery card shows this snooze and its Wake now.
-  const lifecycleSnoozed =
-    snoozed &&
-    !limitRecoveryOwnsSnooze({
-      runId:
-        props.selectedThread.runtime?.status === "failed" &&
-        props.selectedThread.runtime.lastErrorClass === "usage_limit"
-          ? props.selectedThread.latestRun?.runId
-          : null,
-      resetAt: props.selectedThread.runtime?.usageLimitResetAt,
-      recovery: props.selectedThread.limitRecovery,
-      snoozedUntil,
-    });
+  }, [snoozed, nextWakeAt, lifecycleNow]);
+  const lifecycleSnoozed = snoozed;
   const settled = configLoaded && props.selectedThread.settledOverride === "settled";
   const wokeAt = configLoaded ? threadWokeAt(props.selectedThread, { now: lifecycleNow }) : null;
   const woke = isThreadWokeUnseen({
@@ -748,29 +737,11 @@ function ThreadDetailBody(
       environmentId: props.environmentId,
       input: { threadId: props.selectedThread.id },
     };
-    const recovery = props.selectedThread.limitRecovery;
-    const recoveryOwnsSnooze =
-      recovery?.snooze === true &&
-      recovery.runId === props.selectedThread.latestRun?.runId &&
-      snoozedUntil !== null &&
-      Date.parse(snoozedUntil) === Date.parse(recovery.resetAt);
     const result =
       action === "stop"
         ? await interruptThreadTurn(target)
         : action === "wake"
-          ? recoveryOwnsSnooze
-            ? await updateMetadata({
-                ...target,
-                input: {
-                  ...target.input,
-                  limitRecovery: {
-                    runId: recovery.runId,
-                    resetAt: recovery.resetAt,
-                    snooze: false,
-                  },
-                },
-              })
-            : await unsnoozeThread({ ...target, input: { ...target.input, reason: "user" } })
+          ? await unsnoozeThread({ ...target, input: { ...target.input, reason: "user" } })
           : action === "unsettle"
             ? await unsettleThread({ ...target, input: { ...target.input, reason: "user" } })
             : await visitThread({
@@ -853,22 +824,39 @@ function ThreadDetailBody(
       : settled
         ? gt("Un-settle", { $context: "verb, thread action" })
         : gt("Dismiss");
+    const wakeAt = lifecycleSnoozed
+      ? threadSnoozeWakeAt(props.selectedThread, { now: lifecycleNow })
+      : null;
+    const eventLabel = lifecycleSnoozed ? threadSnoozeEventLabel(props.selectedThread) : null;
     const wake =
-      lifecycleSnoozed &&
-      snoozedUntil !== null &&
-      Date.parse(snoozedUntil) > Date.parse(lifecycleNow)
-        ? snoozeWakeLabel(snoozedUntil, { now: lifecycleNow }, messages)
+      wakeAt !== null && Date.parse(wakeAt) > Date.parse(lifecycleNow)
+        ? snoozeWakeLabel(wakeAt, { now: lifecycleNow }, messages)
         : null;
     return {
       key: "lifecycle",
       icon: settled && !lifecycleSnoozed ? "checkmark.circle" : "alarm",
       label: lifecycleSnoozed
-        ? wake === null
-          ? gt("Snoozed", { $context: "thread state" })
-          : gt("Snoozed, {time} left", { time: wake })
+        ? eventLabel && wake !== null
+          ? gt("Snoozed on {event}, {time} left", { event: eventLabel, time: wake })
+          : eventLabel
+            ? gt("Snoozed on {event}", { event: eventLabel })
+            : wake === null
+              ? gt("Snoozed", { $context: "thread state" })
+              : gt("Snoozed, {time} left", { time: wake })
         : settled
           ? gt("Settled", { $context: "thread state" })
           : gt("Woke from snooze"),
+      ...(lifecycleSnoozed && (props.selectedThread.snoozedEventListeners?.length ?? 0) > 0
+        ? {
+            onOpen: () => {
+              Keyboard.dismiss();
+              navigation.navigate("ThreadBackgroundWork", {
+                environmentId: props.environmentId,
+                threadId: props.selectedThread.id,
+              });
+            },
+          }
+        : {}),
       action: {
         label: statusPending
           ? lifecycleSnoozed
@@ -1914,11 +1902,6 @@ function ThreadDetailBody(
                         />
                       </Animated.View>
                     ) : null}
-                    <UsageLimitRecoveryCard
-                      key={props.selectedThread.latestRun?.runId}
-                      thread={props.selectedThread}
-                      environmentId={props.environmentId}
-                    />
                     <StallRecoveryCard
                       key={`stall:${props.selectedThread.latestRun?.runId}`}
                       thread={props.selectedThread}

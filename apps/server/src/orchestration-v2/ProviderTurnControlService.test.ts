@@ -137,9 +137,6 @@ function layerProjectionStore(
       apply: () => Effect.void,
       getUsageLimitFailuresWithoutReset: () =>
         Effect.die("unused getUsageLimitFailuresWithoutReset"),
-      getLimitRecoveryCandidates: () => Effect.die("unused getLimitRecoveryCandidates"),
-      hasActivePullRequestThread: () => Effect.die("unused hasActivePullRequestThread"),
-      getLimitRecoveryWakeAt: () => Effect.die("unused getLimitRecoveryWakeAt"),
       getStallRecoveryCandidates: () => Effect.die("unused getStallRecoveryCandidates"),
       getStallRecoveryWakeAt: () => Effect.die("unused getStallRecoveryWakeAt"),
       stallRunMadeProgress: () => Effect.die("unused stallRunMadeProgress"),
@@ -161,7 +158,6 @@ function layerProjectionStore(
       findThread: () => Effect.die("unused findThread"),
       getSettlementCandidates: () => Effect.die("unused getSettlementCandidates"),
       getThreadsWithPullRequests: () => Effect.die("unused getThreadsWithPullRequests"),
-      getThreadWatchers: () => Effect.die("unused getThreadWatchers"),
       getThreadWorktreePaths: () => Effect.die("unused getThreadWorktreePaths"),
       getThreadProjection: () => Effect.die("control effects must not load transcript"),
       getTurnStartContext: () => Effect.die("unused"),

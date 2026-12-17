@@ -20,11 +20,7 @@ import { resolveScratchAttachmentUrl } from "./scratch/scratchAttachmentUrl";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
-import {
-  CHATGPT_USAGE_LIMIT_CODE,
-  CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
-  resolveNewThreadModelSelection,
-} from "@t3tools/shared/usageLimits";
+import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
 import { ScrollToEndButton, WorkspaceFileDropOverlay } from "./chat/TimelineOverlays";
 import { usePasteToFocusComposer } from "./chat/usePasteToFocusComposer";
@@ -62,7 +58,6 @@ import { ThreadFind, ThreadFindCanvas } from "./chat/ThreadFindProvider";
 import { closeThreadFind, openThreadFind, useThreadFindOpen } from "./chat/threadFindStore";
 import { THREAD_FIND_BAR_RESERVED_HEIGHT } from "./chat/ThreadFindBar";
 import { stallRecoveryBannerItem } from "./chat/StallRecoveryBanner";
-import { useUsageLimitRecoveryBannerItem } from "./chat/UsageLimitRecoveryBanner";
 import {
   isThreadEnvironmentLocked,
   resolveDraftHeroState,
@@ -123,7 +118,6 @@ import {
   deriveThreadActivityRun,
   deriveLatestThreadRun,
   deriveThreadStructureRuntime,
-  limitRecoveryOwnsSnooze,
 } from "@t3tools/client-runtime/state/thread-execution";
 import {
   resolveWorkflowOpening,
@@ -1123,27 +1117,10 @@ export default function ChatView(props: ChatViewProps) {
   );
   const browserAvailable = isPreviewSupportedInRuntime() || activeEnvironmentServerBrowser;
   const activeThreadShell = serverThread;
-  const limitRecoveryRun =
-    serverRuntime?.status === "failed" &&
-    (serverRuntime.lastErrorClass === "usage_limit" ||
-      serverRuntime.lastErrorCode === CHATGPT_USAGE_LIMIT_CODE ||
-      serverRuntime.lastErrorCode === CHATGPT_WORKSPACE_USAGE_LIMIT_CODE)
-      ? (activeThreadShell?.latestRun ?? null)
-      : null;
-  // The recovery banner offers Wake now for a snooze it set.
-  const limitRecoveryHoldsSnooze = limitRecoveryOwnsSnooze({
-    runId: limitRecoveryRun?.runId,
-    resetAt: serverRuntime?.usageLimitResetAt,
-    recovery: activeThreadShell?.limitRecovery,
-    snoozedUntil: activeThreadShell?.snoozedUntil,
-  });
   // A stalled thread shows the retry notice in place of its error; there is nothing to fix.
   const stalled = activeThreadShell?.runtime?.stalled === true;
   const timelineThreadError =
-    (limitRecoveryRun !== null && visibleThreadError === serverRuntime?.lastError) ||
-    (stalled && visibleThreadError === serverRuntime?.lastError)
-      ? null
-      : visibleThreadError;
+    stalled && visibleThreadError === serverRuntime?.lastError ? null : visibleThreadError;
 
   const [timelineAnchor, setTimelineAnchor] = useState<{
     readonly threadKey: string | null;
@@ -2734,7 +2711,6 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadKey,
     activeThreadShell,
     activeLatestRun,
-    limitRecoveryHoldsSnooze,
     activeProjectCwd,
     serverConfig,
     runtimeMode,
@@ -2922,29 +2898,6 @@ export default function ChatView(props: ChatViewProps) {
           messages,
         )
       : null;
-  const limitRecoveryBanner = useUsageLimitRecoveryBannerItem(
-    limitRecoveryRun !== null && activeThreadShell !== null
-      ? {
-          runId: limitRecoveryRun.runId,
-          errorCode: serverRuntime?.lastErrorCode ?? null,
-          resetAt: serverRuntime?.usageLimitResetAt ?? null,
-          stoppedAt: limitRecoveryRun.completedAt ?? activeThreadShell.updatedAt,
-          settled: activeThreadShell.settledOverride === "settled",
-          requestPending: pendingApprovals.length > 0 || pendingUserInputs.length > 0,
-          recovery: activeThreadShell.limitRecovery ?? null,
-          snoozedUntil: activeThreadShell.snoozedUntil,
-          timestampFormat,
-          onChange: async (limitRecovery) => {
-            const result = await updateThreadMetadata({
-              environmentId,
-              input: { threadId: activeThreadShell.id, limitRecovery },
-            });
-            if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-          },
-        }
-      : null,
-    messages,
-  );
   const composerBannerItems = (() => {
     const fallbackSelection = draftFallback?.selection;
     const defaultSelection =
@@ -2994,7 +2947,6 @@ export default function ChatView(props: ChatViewProps) {
             ),
           ]
         : [];
-    const limitRecoveryItems = limitRecoveryBanner === null ? [] : [limitRecoveryBanner];
     const stallRecoveryItems = stallRecoveryBanner === null ? [] : [stallRecoveryBanner];
     const extensionStatusBanner = extensionStatusBannerItem(
       deriveProviderExtensionStatuses(serverProjection),
@@ -3019,7 +2971,6 @@ export default function ChatView(props: ChatViewProps) {
       return [
         ...feedbackBannerItems,
         ...fallbackItems,
-        ...limitRecoveryItems,
         ...stallRecoveryItems,
         ...extensionStatusItems,
         ...usageLimitsItems,
@@ -3032,7 +2983,6 @@ export default function ChatView(props: ChatViewProps) {
     return [
       ...feedbackBannerItems,
       ...fallbackItems,
-      ...limitRecoveryItems,
       ...stallRecoveryItems,
       ...extensionStatusItems,
       ...usageLimitsItems,

@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 
 import { BotsSettingsPanel } from "../components/settings/BotsSettingsPanel";
-import { validateScheduledTasksSearch } from "../components/settings/scheduledTasksSettings.logic";
+import { validateEventSettingsSearch } from "../components/settings/eventSettingsSearch";
 
 function SettingsBotsRoute() {
   const target = Route.useSearch();
@@ -9,6 +9,6 @@ function SettingsBotsRoute() {
 }
 
 export const Route = createFileRoute("/_chat/settings/bots")({
-  validateSearch: validateScheduledTasksSearch,
+  validateSearch: validateEventSettingsSearch,
   component: SettingsBotsRoute,
 });

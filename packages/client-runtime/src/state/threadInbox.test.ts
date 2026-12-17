@@ -174,7 +174,16 @@ describe("createInboxReturnTracker", () => {
     { runtime: { ...thread("a", true).runtime!, status: "failed" as const, lastError: "failed" } },
     { pinnedAt: "2026-06-01T00:00:01Z" },
     { settledOverride: "settled" as const },
-    { snoozedUntil: "2026-06-02T00:00:00Z" },
+    {
+      snoozedEventListeners: [
+        {
+          listenerId: "evtlis:snooze:a" as never,
+          label: "Snooze",
+          sourceKind: "timer" as const,
+          nextFireAt: "2026-06-02T00:00:00Z",
+        },
+      ],
+    },
     { activeOrderKey: "manual-order" },
   ])("ends a grace immediately for attention or manual placement: %j", (change) => {
     const tracker = createInboxReturnTracker();
@@ -248,7 +257,14 @@ describe("createInboxReturnTracker", () => {
     const tracker = createInboxReturnTracker();
     const retained = {
       snoozedAt: "1970-01-01T00:00:01.000Z",
-      snoozedUntil: "1970-01-01T00:00:05.000Z",
+      snoozedEventListeners: [
+        {
+          listenerId: "evtlis:snooze:a" as never,
+          label: "Snooze",
+          sourceKind: "timer" as const,
+          nextFireAt: "1970-01-01T00:00:05.000Z",
+        },
+      ],
       latestRun: {
         runId: RunId.make("completed-wake"),
         status: "completed" as const,
@@ -275,7 +291,14 @@ describe("createInboxReturnTracker", () => {
     const tracker = createInboxReturnTracker();
     const retained = {
       snoozedAt: "1970-01-01T00:00:01.000Z",
-      snoozedUntil: "1970-01-01T00:00:30.000Z",
+      snoozedEventListeners: [
+        {
+          listenerId: "evtlis:snooze:a" as never,
+          label: "Snooze",
+          sourceKind: "timer" as const,
+          nextFireAt: "1970-01-01T00:00:30.000Z",
+        },
+      ],
     };
     tracker.observe([{ ...thread("a", true), ...retained }]);
     const finished = { ...thread("a", false), ...retained };

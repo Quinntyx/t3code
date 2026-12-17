@@ -239,7 +239,14 @@ describe("CommandPalette open intents", () => {
           environmentId,
           projectId,
           latestUserMessageAt: "2026-03-06T00:00:00.000Z",
-          snoozedUntil: "2999-01-01T00:00:00.000Z",
+          snoozedEventListeners: [
+            {
+              listenerId: "evtlis:snooze:snoozed" as never,
+              label: "Snooze",
+              sourceKind: "timer",
+              nextFireAt: "2999-01-01T00:00:00.000Z",
+            },
+          ],
         }),
       ],
     });

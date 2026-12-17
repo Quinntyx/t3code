@@ -8,6 +8,7 @@ import {
   type OrchestrationV2IdleCompaction,
   type OrchestrationV2UserMessageInputIntent,
   ScheduledTaskId,
+  type StreamEventId,
 } from "@t3tools/contracts";
 import {
   isAttachmentOnlyBootstrapPrompt,
@@ -65,17 +66,24 @@ export function resolveUserMessagePresentation(message: {
   readonly text: string;
   readonly createdBy?: OrchestrationV2Actor;
   readonly creationSource?: OrchestrationV2CreationSource;
+  readonly triggerEventId?: StreamEventId | undefined;
   readonly scheduledTaskId?: ScheduledTaskId | undefined;
   readonly context?: { readonly guest?: GuestMessageAttribution | undefined } | undefined;
 }): {
   readonly text: string;
   readonly attribution: "automation" | "agent" | "t3code" | "guest" | null;
+  readonly triggerEventId: StreamEventId | undefined;
   readonly scheduledTaskId: ScheduledTaskId | undefined;
   /** Set when `attribution` is "guest". */
   readonly guestName?: string;
 } {
   if (message.role !== "user") {
-    return { text: message.text, attribution: null, scheduledTaskId: undefined };
+    return {
+      text: message.text,
+      attribution: null,
+      triggerEventId: undefined,
+      scheduledTaskId: undefined,
+    };
   }
   // The stored text names the guest for the agent; people see the guest's own words.
   const guest = message.context?.guest;
@@ -83,14 +91,24 @@ export function resolveUserMessagePresentation(message: {
     return {
       text: guest.text,
       attribution: "guest",
+      triggerEventId: undefined,
       scheduledTaskId: undefined,
       guestName: guest.name,
+    };
+  }
+  if (message.triggerEventId !== undefined) {
+    return {
+      text: message.text,
+      attribution: "automation",
+      triggerEventId: message.triggerEventId,
+      scheduledTaskId: undefined,
     };
   }
   if (message.scheduledTaskId !== undefined) {
     return {
       text: message.text,
       attribution: "automation",
+      triggerEventId: undefined,
       scheduledTaskId: message.scheduledTaskId,
     };
   }
@@ -102,6 +120,7 @@ export function resolveUserMessagePresentation(message: {
     return {
       text: message.text.slice(legacyPrefix[0].length),
       attribution: "automation",
+      triggerEventId: undefined,
       scheduledTaskId: legacyTaskId === undefined ? undefined : ScheduledTaskId.make(legacyTaskId),
     };
   }
@@ -114,6 +133,7 @@ export function resolveUserMessagePresentation(message: {
         : message.creationSource === "server"
           ? "t3code"
           : "agent",
+    triggerEventId: undefined,
     scheduledTaskId: undefined,
   };
 }

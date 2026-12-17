@@ -232,8 +232,11 @@ export interface EnvironmentThreadShell {
   readonly settledOverride: "settled" | "active" | null;
   readonly settledAt: string | null;
   readonly unsettledAt: string | null;
-  readonly snoozedUntil: string | null;
   readonly snoozedAt: string | null;
+  readonly lastSnoozeWakeAt?: string | null;
+  readonly snoozedEventListeners?: ReadonlyArray<
+    import("@t3tools/contracts").OrchestrationV2AwaitedEventListener
+  >;
   readonly limitRecovery?: import("@t3tools/contracts").OrchestrationV2LimitRecovery | null;
   /** The server's retry of an overloaded run, when one is armed. */
   readonly stallRecovery?: OrchestrationV2StallRecovery | null;
@@ -403,8 +406,9 @@ export function presentThreadShell(
     settledOverride: thread.settledOverride,
     settledAt: nullableIso(thread.settledAt),
     unsettledAt: nullableIso(thread.unsettledAt ?? null),
-    snoozedUntil: nullableIso(thread.snoozedUntil ?? null),
     snoozedAt: nullableIso(thread.snoozedAt ?? null),
+    lastSnoozeWakeAt: nullableIso(thread.lastSnoozeWakeAt ?? null),
+    snoozedEventListeners: thread.snoozedEventListeners ?? [],
     limitRecovery: thread.limitRecovery ?? null,
     stallRecovery: thread.stallRecovery ?? null,
     pinnedAt: nullableIso(thread.pinnedAt ?? null),

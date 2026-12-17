@@ -27,6 +27,7 @@ const SEARCH_LABELS = {
   threads: msg("Search threads"),
   pullRequests: msg("Search pull requests"),
   issues: msg("Search issues"),
+  bots: msg("Search bots"),
   settings: msg("Search settings"),
 } as const;
 
@@ -57,7 +58,11 @@ export function WorkspaceToolbar(props: {
   const selectedTab = workspace.settingsOpen ? "settings" : workspace.state.selectedTab;
   const tab = workspace.state.tabs[selectedTab];
   const searchLabel = m(
-    SEARCH_LABELS[selectedTab === "usage" || selectedTab === "workflows" ? "threads" : selectedTab],
+    SEARCH_LABELS[
+      selectedTab === "usage" || selectedTab === "workflows" || selectedTab === "bots"
+        ? "threads"
+        : selectedTab
+    ],
   );
   const { isTabActive: isListTabActive } = workspace;
   // A retained tab slot stays mounted while another is shown.

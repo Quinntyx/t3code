@@ -106,8 +106,8 @@ function threadDetailToShell(
     autoSettleDisabledAt: thread.autoSettleDisabledAt,
     pinnedAt: thread.pinnedAt,
     pinOrderKey: thread.pinOrderKey,
-    snoozedUntil: thread.snoozedUntil ?? null,
     snoozedAt: thread.snoozedAt ?? null,
+    snoozedEventListeners: thread.snoozedEventListeners ?? [],
     deletedAt: thread.deletedAt,
   });
 }

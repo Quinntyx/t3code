@@ -234,16 +234,6 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
     ["Cancel", "Canceling", "Requested cancellation of", "a delegated task"],
     "task-cancel",
   ),
-  schedule_task: tool(["Schedule", "Scheduling", "Scheduled", "a task"], "schedule-create"),
-  list_scheduled_tasks: tool(["List", "Listing", "Listed", "scheduled tasks"], "schedule-list"),
-  update_scheduled_task: tool(
-    ["Update", "Updating", "Updated", "a scheduled task"],
-    "schedule-update",
-  ),
-  delete_scheduled_task: tool(
-    ["Delete", "Deleting", "Requested deletion of", "a scheduled task"],
-    "schedule-delete",
-  ),
   request_secret: tool(["Ask for", "Asking for", "Asked for", "a secret"], "secret-request"),
   external_connectors: tool(["List", "Listing", "Listed", "external connectors"], "connectors"),
   compose_email: tool(["Draft", "Drafting", "Drafted", "an email"], "email-request"),
@@ -389,10 +379,6 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
     "device",
   ),
   device_close: tool(["Close", "Closing", "Closed", "a device"], "device", "device"),
-  run_scheduled_task_now: tool(
-    ["Run", "Running", "Requested a run of", "a scheduled task"],
-    "schedule-run",
-  ),
   t3_queue: tool(["Manage", "Managing", "Managed", "queued messages"], "queue-edit"),
   t3_pending_request: tool(
     ["Handle", "Handling", "Handled", "pending questions"],
@@ -495,12 +481,25 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   bot_reset_context: tool(["Reset", "Resetting", "Reset", "bot chat context"], "bot-thread-action"),
   notify_bot: tool(["Notify", "Notifying", "Notified", "the owning bot"], "notify-bot"),
   event_emit: tool(["Emit", "Emitting", "Emitted", "a stream event"], "event-bus"),
+  event_schedule: tool(["Schedule", "Scheduling", "Scheduled", "an event"], "schedule-create"),
+  event_edit: tool(["Edit", "Editing", "Edited", "a scheduled event"], "schedule-update"),
   event_listen: tool(["Subscribe", "Subscribing", "Subscribed", "to stream events"], "event-bus"),
   event_list_upcoming: tool(["List", "Listing", "Listed", "upcoming events"], "event-bus"),
   event_cancel_listener: tool(
-    ["Cancel", "Cancelling", "Cancelled", "an event listener"],
-    "event-bus",
+    ["Cancel", "Cancelling", "Cancelled", "an event or listener"],
+    "schedule-delete",
   ),
+  event_source_upsert: tool(["Save", "Saving", "Saved", "an event source"], "schedule-create"),
+  event_source_list: tool(["List", "Listing", "Listed", "event sources"], "schedule-list"),
+  event_source_delete: tool(
+    ["Delete", "Deleting", "Deleted", "an event source"],
+    "schedule-delete",
+  ),
+  event_source_trigger: tool(
+    ["Trigger", "Triggering", "Triggered", "an event source"],
+    "schedule-run",
+  ),
+  event_pull: tool(["Pull", "Pulling", "Pulled", "peer stream events"], "event-bus"),
 };
 
 export const T3_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(Object.keys(T3_MCP_TOOLS));
@@ -599,8 +598,7 @@ const ACTION_SUMMARIES: Readonly<
 > = {
   t3_thread_configure: ({ modelSelection }) =>
     modelSelection === undefined ? "thread-configuration" : "thread-configure",
-  schedule_task: ({ scheduledTaskId }) =>
-    scheduledTaskId === undefined ? "schedule-create" : "schedule-update",
+  event_source_upsert: ({ id }) => (id === undefined ? "schedule-create" : "schedule-update"),
 };
 
 export function resolveT3McpSummaryAction(

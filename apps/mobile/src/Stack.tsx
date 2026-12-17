@@ -123,16 +123,11 @@ import {
   SettingsWorktreesRouteScreen,
   SettingsEnvironmentSourceControlRouteScreen,
 } from "./features/settings/SettingsServerControlsRouteScreen";
-import {
-  SettingsScheduledTasksRouteScreen,
-  SettingsScheduledTaskNewRouteScreen,
-  SettingsScheduledTaskEditRouteScreen,
-} from "./features/settings/SettingsScheduledTasksRouteScreen";
-import {
-  ScheduledTaskModelPickerRouteScreen,
-  ScheduledTaskBranchPickerRouteScreen,
-  ScheduledTaskThreadPickerRouteScreen,
-} from "./features/settings/ScheduledTaskPickerScreens";
+import { SettingsEventQueueRouteScreen } from "./features/settings/SettingsEventQueueRouteScreen";
+import { SettingsEventSourcesRouteScreen } from "./features/settings/SettingsEventSourcesRouteScreen";
+import { BotChatRouteScreen } from "./features/bots/BotChatRouteScreen";
+import { BotProfileRouteScreen } from "./features/bots/BotProfileRouteScreen";
+import { SettingsBotsRouteScreen } from "./features/bots/BotsWorkspaceScreen";
 import { SettingsKeyboardRouteScreen } from "./features/settings/SettingsKeyboardRouteScreen";
 import { SettingsLegalRouteScreen } from "./features/settings/SettingsLegalRouteScreen";
 import { SettingsVoiceRouteScreen } from "./features/settings/SettingsVoiceRouteScreen";
@@ -205,11 +200,9 @@ const ROUTE_TITLES: Readonly<Record<string, string>> = {
   SettingsKeyboard: msg("Keyboard"),
   SettingsVoice: msg("Voice"),
   SettingsFollowUp: msg("Chat", { $context: "noun, settings page title" }),
-  SettingsScheduledTasks: msg("Scheduled tasks"),
-  SettingsScheduledTaskNew: msg("New scheduled task"),
-  SettingsScheduledTaskEdit: msg("Edit scheduled task"),
-  SettingsScheduledTaskBranch: msg("Base branch"),
-  SettingsScheduledTaskThread: msg("Destination"),
+  SettingsBots: msg("Bots"),
+  SettingsEventQueue: msg("Event Queue"),
+  SettingsEventSources: msg("Event Sources"),
   SettingsClientStorage: msg("Client Storage"),
   SettingsDiagnostics: msg("Diagnostics"),
   SettingsUsageAccount: msg("Account"),
@@ -405,34 +398,20 @@ const SETTINGS_SCREENS = {
     linking: "settings/follow-ups",
     options: settingsPage(),
   }),
-  SettingsScheduledTasks: createNativeStackScreen({
-    screen: SettingsScheduledTasksRouteScreen,
-    linking: "settings/scheduled-tasks",
-    options: {
-      ...settingsPage(),
-      headerTitleStyle: { fontSize: 16, fontWeight: "800" },
-    },
-  }),
-  SettingsScheduledTaskNew: createNativeStackScreen({
-    screen: SettingsScheduledTaskNewRouteScreen,
-    linking: "settings/scheduled-tasks/new",
+  SettingsBots: createNativeStackScreen({
+    screen: SettingsBotsRouteScreen,
+    linking: "settings/bots",
     options: settingsPage(),
   }),
-  SettingsScheduledTaskEdit: createNativeStackScreen({
-    screen: SettingsScheduledTaskEditRouteScreen,
+  SettingsEventQueue: createNativeStackScreen({
+    screen: SettingsEventQueueRouteScreen,
+    linking: "settings/event-queue",
     options: settingsPage(),
   }),
-  SettingsScheduledTaskBranch: createNativeStackScreen({
-    screen: ScheduledTaskBranchPickerRouteScreen,
+  SettingsEventSources: createNativeStackScreen({
+    screen: SettingsEventSourcesRouteScreen,
+    linking: "settings/event-sources",
     options: settingsPage(),
-  }),
-  SettingsScheduledTaskThread: createNativeStackScreen({
-    screen: ScheduledTaskThreadPickerRouteScreen,
-    options: settingsPage(),
-  }),
-  SettingsScheduledTaskModel: createNativeStackScreen({
-    screen: ScheduledTaskModelPickerRouteScreen,
-    options: THREAD_SETTINGS_ROUTE,
   }),
   SettingsClientStorage: createNativeStackScreen({
     screen: SettingsClientStorageRouteScreen,
@@ -694,6 +673,14 @@ const RootStackConfig = createWorkspaceStackNavigator({
       screen: ThreadRouteScreen,
       linking: { path: "threads/:environmentId?/:threadId?", alias: ["new/draft"] },
       options: pageRoute({ duoMinimize: "onScrollUp" }),
+    }),
+    BotChat: createNativeStackScreen({
+      screen: BotChatRouteScreen,
+      options: pageRoute(),
+    }),
+    BotProfile: createNativeStackScreen({
+      screen: BotProfileRouteScreen,
+      options: pageRoute(),
     }),
     NewTaskProject: createNativeStackScreen({
       screen: NewTaskRouteScreen,

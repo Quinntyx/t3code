@@ -15,7 +15,6 @@ import {
   type OrchestrationV2RunStatus,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2TurnItem,
-  type ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { createModelCapabilities, createModelSelection } from "@t3tools/shared/model";
@@ -1044,39 +1043,6 @@ describe("background work details", () => {
     ).toBe(explicitChild);
   });
 
-  it("links a PR-watch monitor to its pull request without a turn item", () => {
-    const pullRequest: ThreadPullRequestLink = {
-      host: "github.com",
-      repository: "acme/app",
-      number: 42,
-      url: "https://github.com/acme/app/pull/42",
-      source: "agent",
-      linkedAt: "2026-07-28T10:00:00.000Z",
-      snapshot: null,
-      stack: null,
-      watch: {
-        startedAt: "2026-07-28T10:00:00.000Z",
-        headSha: null,
-        failedChecks: [],
-        passed: false,
-        passedChecks: [],
-        remarksThrough: "2026-07-28T10:00:00.000Z",
-        remarkIds: [],
-        conflicting: false,
-        wakes: 0,
-      },
-    };
-    const result = deriveBackgroundWorkDetails({
-      tasks: [
-        { taskId: "pull-request-watch:github.com/acme/app#42", kind: "monitor", awaited: true },
-      ],
-      turnItems: [],
-      pullRequests: [pullRequest],
-    });
-    expect(result?.details[0]?.pullRequest).toBe(pullRequest);
-    expect(result?.details[0]?.turnItem).toBeUndefined();
-  });
-
   it("keeps unmatched tasks inspectable and returns null only for an empty roster", () => {
     expect(deriveBackgroundWorkDetails({ tasks: [], turnItems: [command] })).toBeNull();
     expect(
@@ -1101,7 +1067,6 @@ describe("background work details", () => {
       updatedAtMs: 0,
       activity: null,
       childThreadId: undefined,
-      pullRequest: undefined,
     });
   });
 

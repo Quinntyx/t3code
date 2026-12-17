@@ -152,6 +152,30 @@ export const reads = <P, A, E, R>(handle: (params: P) => Effect.Effect<A, E, R>)
     () => Effect.void,
   );
 
+const requireOutsideThreadCaller = McpInvocationContext.McpInvocationContext.pipe(
+  Effect.flatMap((scope) =>
+    scope.thread !== undefined
+      ? Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message:
+              "This tool is only available to peer or external MCP clients, not agent threads.",
+          }),
+        )
+      : Effect.void,
+  ),
+);
+
+/**
+ * Read-only tool restricted to peer or external MCP clients (never callable by agent threads).
+ * Enforces `hiddenFromThreads` at runtime on direct `tools/call` invocations.
+ */
+export const readsOutsideThreads = <P, A, E, R>(handle: (params: P) => Effect.Effect<A, E, R>) =>
+  declare(
+    (params: P) => requireOutsideThreadCaller.pipe(Effect.flatMap(() => handle(params))),
+    () => Effect.void,
+  );
+
 export const readsAsCaller = <P, A, E, R>(handle: (params: P) => Effect.Effect<A, E, R>) =>
   declare((params: P) => requireThreadCaller.pipe(Effect.flatMap(() => handle(params))), undefined);
 
@@ -205,7 +229,7 @@ export const writes = <P, A, E, R>(
         Effect.tap((caller) =>
           options?.linkedCallers === "allowed"
             ? Effect.void
-            : assertNotLinked(caller, "change this environment's scheduled tasks"),
+            : assertNotLinked(caller, "modify this environment's event automations"),
         ),
         Effect.flatMap(() => handle(params)),
       ),

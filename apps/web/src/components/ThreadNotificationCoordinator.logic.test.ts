@@ -1,3 +1,4 @@
+import { ThreadId, timeSnoozeListenerId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -223,7 +224,14 @@ describe("isSnoozedForNotification", () => {
   const wakeAt = Date.parse("2026-01-01T12:00:00.000Z");
   const thread = {
     snoozedAt: new Date(snoozedAt).toISOString(),
-    snoozedUntil: new Date(wakeAt).toISOString(),
+    snoozedEventListeners: [
+      {
+        listenerId: timeSnoozeListenerId(ThreadId.make("thread:notify-snooze")),
+        label: "Snooze",
+        sourceKind: "timer" as const,
+        nextFireAt: new Date(wakeAt).toISOString(),
+      },
+    ],
     hasPendingApprovals: false,
     hasPendingUserInput: false,
   };

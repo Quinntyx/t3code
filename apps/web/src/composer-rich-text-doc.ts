@@ -980,6 +980,7 @@ export function buildTiptapContent(
     isKnownModel?: IsKnownModel;
     enableScratchImages?: boolean;
     enableEmailImages?: boolean;
+    inlineAtoms?: boolean;
   },
 ): Record<string, unknown>[] {
   const chips = { skill: skillLabelFor, model: options?.isKnownModel ?? NO_MODELS };
@@ -991,7 +992,7 @@ export function buildTiptapContent(
   }
   const styling = options?.styling ?? true;
   const blockSyntax = styling && (options?.blocks ?? true);
-  const inlineTokens = options?.inlineTokens ?? true;
+  const inlineTokens = (options?.inlineTokens ?? true) && (options?.inlineAtoms ?? true);
   let sentinel = "\uFFFC";
   for (let codePoint = 0xe000; value.includes(sentinel); codePoint += 1) {
     sentinel = String.fromCodePoint(codePoint);
@@ -1273,6 +1274,7 @@ export function buildDocJson(
     isKnownModel?: IsKnownModel;
     enableScratchImages?: boolean;
     enableEmailImages?: boolean;
+    inlineAtoms?: boolean;
   },
 ) {
   const content = buildTiptapContent(value, skillLabelFor, options);

@@ -4,7 +4,7 @@ import { RegistryContext } from "@effect/atom-react";
 import type { OlderSettledShelfEnvironment } from "@t3tools/client-runtime/state/threads";
 import { presentThreadShell } from "@t3tools/client-runtime/state/shell";
 import * as DateTime from "effect/DateTime";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ThreadId, timeSnoozeListenerId } from "@t3tools/contracts";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
@@ -168,7 +168,19 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   expect(seen.at(-1)!.layout.items.map((item) => item.thread.title)).toEqual(["Updated title"]);
 
   const clockThreads = threads.map((thread) =>
-    thread.id === "thread-0" ? { ...thread, snoozedUntil: "2026-01-02T00:00:30.000Z" } : thread,
+    thread.id === "thread-0"
+      ? {
+          ...thread,
+          snoozedEventListeners: [
+            {
+              listenerId: timeSnoozeListenerId(thread.id),
+              label: "Snooze",
+              sourceKind: "timer" as const,
+              nextFireAt: "2026-01-02T00:00:30.000Z",
+            },
+          ],
+        }
+      : thread,
   );
   const clockInput = { ...input, threads: clockThreads, snoozedShelfExpanded: true };
   await act(async () => root.render(<Probe input={clockInput} tab="chats" />));

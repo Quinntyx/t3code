@@ -14,6 +14,7 @@ import {
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
+  timeSnoozeListenerId,
 } from "@t3tools/contracts";
 import { RelayAgentActivityState } from "@t3tools/contracts/relay";
 import * as DateTime from "effect/DateTime";
@@ -87,7 +88,6 @@ function shell(overrides: Partial<OrchestrationV2ThreadShell> = {}): Orchestrati
     archivedAt: null,
     settledOverride: null,
     settledAt: null,
-    snoozedUntil: null,
     snoozedAt: null,
     pinnedAt: null,
     ...overrides,
@@ -769,7 +769,14 @@ describe("AgentAwarenessRelay", () => {
         const { relay, currentShell, publications } = yield* makeTestRelay();
         const snooze = {
           snoozedAt: DateTime.makeUnsafe(NOW),
-          snoozedUntil: DateTime.makeUnsafe("2026-09-04T13:00:00.000Z"),
+          snoozedEventListeners: [
+            {
+              listenerId: timeSnoozeListenerId(THREAD_ID),
+              label: "Snooze",
+              sourceKind: "timer" as const,
+              nextFireAt: "2026-09-04T13:00:00.000Z",
+            },
+          ],
         };
         yield* Ref.set(currentShell, shell(snooze));
         yield* relay.publishThread(THREAD_ID);

@@ -28,6 +28,7 @@ import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import {
   getProviderOptionCurrentLabel,
   getProviderOptionCurrentValue,
+  resolvePairedModelSelection,
 } from "@t3tools/shared/model";
 import {
   useNavigation,
@@ -1617,7 +1618,10 @@ export function ExistingThreadSettingsRouteScreen({
     selectedEnvironmentRuntime?.serverConfig ?? null,
     selectedThreadCwd,
   );
-  const modelSelection = draftSettings.modelSelection ?? selectedThread.modelSelection;
+  const modelSelection = resolvePairedModelSelection(
+    draftSettings.modelSelection ?? selectedThread.modelSelection,
+    serverConfig?.providers,
+  );
   const lockedProviderInstanceId = threadAllowsProviderSwitch({
     thread: selectedThread,
     projection: structure?.projection,

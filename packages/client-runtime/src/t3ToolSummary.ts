@@ -194,50 +194,56 @@ export function summarizeT3ToolCalls(
       break;
     }
     case "schedule-create": {
-      const count = countEntities(entityIds("scheduledTaskId"));
+      const count = countEntities([
+        ...entityIds("eventId"),
+        ...entityIds("sourceId"),
+        ...entityIds("listenerId"),
+      ]);
       label = done
         ? resolve(
-            msg("{count, plural, one {Scheduled {count} task} other {Scheduled {count} tasks}}", {
+            msg("{count, plural, one {Scheduled {count} event} other {Scheduled {count} events}}", {
               count,
             }),
           )
         : resolve(
             msg(
-              "{count, plural, one {Tried to schedule {count} task} other {Tried to schedule {count} tasks}}",
+              "{count, plural, one {Tried to schedule {count} event} other {Tried to schedule {count} events}}",
               { count },
             ),
           );
       break;
     }
     case "schedule-update": {
-      const count = countEntities(entityIds("scheduledTaskId"));
+      const count = countEntities([...entityIds("eventId"), ...entityIds("sourceId")]);
       label = done
         ? resolve(
-            msg(
-              "{count, plural, one {Updated {count} scheduled task} other {Updated {count} scheduled tasks}}",
-              { count },
-            ),
+            msg("{count, plural, one {Updated {count} event} other {Updated {count} events}}", {
+              count,
+            }),
           )
         : resolve(
             msg(
-              "{count, plural, one {Tried to update {count} scheduled task} other {Tried to update {count} scheduled tasks}}",
+              "{count, plural, one {Tried to update {count} event} other {Tried to update {count} events}}",
               { count },
             ),
           );
       break;
     }
     case "schedule-delete": {
-      const count = countEntities(entityIds("scheduledTaskId"));
+      const count = countEntities([
+        ...entityIds("eventId"),
+        ...entityIds("sourceId"),
+        ...entityIds("listenerId"),
+      ]);
       label = done
         ? resolve(
-            msg(
-              "{count, plural, one {Requested deletion of {count} scheduled task} other {Requested deletion of {count} scheduled tasks}}",
-              { count },
-            ),
+            msg("{count, plural, one {Cancelled {count} event} other {Cancelled {count} events}}", {
+              count,
+            }),
           )
         : resolve(
             msg(
-              "{count, plural, one {Tried to delete {count} scheduled task} other {Tried to delete {count} scheduled tasks}}",
+              "{count, plural, one {Tried to cancel {count} event} other {Tried to cancel {count} events}}",
               { count },
             ),
           );

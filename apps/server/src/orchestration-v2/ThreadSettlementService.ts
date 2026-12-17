@@ -1,6 +1,6 @@
 import {
   backgroundWorkHoldsCompletion,
-  isPullRequestWatchTask,
+  isEventListenerTask,
   turnItemUpdateCanEndBackgroundWork,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { resolveProjectScripts, settleProjectScript } from "@t3tools/shared/projectScripts";
@@ -9,6 +9,7 @@ import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import {
   CommandId,
   isOrchestrationV2WorkActive,
+  isTimeSnoozeListenerId,
   type ThreadId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ThreadShell,
@@ -195,29 +196,81 @@ export function isAutoSettlementCandidate(
   if (thread.stalled) return false;
   const pendingTasks = thread.pendingBackgroundTasks ?? [];
   if (backgroundWorkHoldsCompletion(pendingTasks)) return false;
-  // Settling ends a watch, which would silently drop a reviewer's later comments.
-  if (pendingTasks.some(isPullRequestWatchTask)) return false;
+  // Settling ends an awaited listener or active PR watch (including an `until: "checks"` watch
+  // after checks pass), which would drop incoming news. Snoozed listeners (time-based or
+  // event-based) are checked below by `isSnoozed`, which still wakes on fresh failures/input.
+  if (pendingTasks.some(isEventListenerTask)) return false;
+  if (
+    (thread.pullRequests ?? []).some(
+      (pullRequest) => pullRequest.watch !== undefined && pullRequest.source !== "stack-dismissed",
+    )
+  ) {
+    return false;
+  }
   if (threadHasQueuedTurnStart(thread, nowMs)) return false;
   // Interrupted runs must keep the same snooze protection the sidebar shows.
   return !isSnoozed(thread, nowMs);
 }
 
+/** Earliest future wake timestamp across snoozed event listeners (time-based or event-based). */
+export function snoozeWakeAtMs(
+  thread: Pick<ProjectionStore.ProjectionSettlementCandidate, "snoozedEventListeners">,
+  nowMs: number,
+): number | null {
+  let earliest: number | null = null;
+  for (const listener of thread.snoozedEventListeners ?? []) {
+    if (listener.nextFireAt == null) continue;
+    const ms = Date.parse(listener.nextFireAt);
+    if (!Number.isNaN(ms) && ms > nowMs && (earliest === null || ms < earliest)) {
+      earliest = ms;
+    }
+  }
+  return earliest;
+}
+
+function expiredTimeSnoozeWakeAtMs(
+  thread: Pick<ProjectionStore.ProjectionSettlementCandidate, "snoozedEventListeners">,
+  nowMs: number,
+): number | null {
+  for (const listener of thread.snoozedEventListeners ?? []) {
+    if (!isTimeSnoozeListenerId(listener.listenerId) || listener.nextFireAt == null) continue;
+    const ms = Date.parse(listener.nextFireAt);
+    if (!Number.isNaN(ms) && ms <= nowMs) return ms;
+  }
+  return null;
+}
+
+const ACTIVE_SNOOZE_THREAD_STATUSES = new Set(["preparing", "starting", "running", "waiting"]);
+
 /** Match client effectiveSnoozed so agents and sidebar agree. */
 export function isSnoozed(
   thread: Pick<
     ProjectionStore.ProjectionSettlementCandidate,
-    | "snoozedUntil"
+    | "snoozedEventListeners"
     | "snoozedAt"
     | "latestRunCompletedAt"
     | "status"
     | "pendingRuntimeRequest"
     | "pendingGuestMessageCount"
     | "stalled"
-  >,
+  > &
+    Partial<Pick<ProjectionStore.ProjectionSettlementCandidate, "pendingBackgroundTasks">>,
   nowMs: number,
 ): boolean {
-  const snoozedUntilMs = toMillis(thread.snoozedUntil);
-  if (snoozedUntilMs === null || snoozedUntilMs <= nowMs) return false;
+  const listeners = thread.snoozedEventListeners ?? [];
+  if (listeners.length === 0) return false;
+  const hasActiveTimeSnooze = listeners.some((listener) => {
+    if (!isTimeSnoozeListenerId(listener.listenerId) || listener.nextFireAt == null) return false;
+    const ms = Date.parse(listener.nextFireAt);
+    return !Number.isNaN(ms) && ms > nowMs;
+  });
+  const hasEventSnooze = listeners.some((listener) => !isTimeSnoozeListenerId(listener.listenerId));
+  if (!hasActiveTimeSnooze && !hasEventSnooze) return false;
+  if (!hasActiveTimeSnooze) {
+    // Active runs and "working" waits take precedence over event-listener snooze.
+    if (ACTIVE_SNOOZE_THREAD_STATUSES.has(thread.status)) return false;
+    if (backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])) return false;
+  }
   // Same as the client: a waiting guest message wakes the thread, and the snooze stays stored.
   if ((thread.pendingGuestMessageCount ?? 0) > 0) return false;
   const snoozedAtMs = toMillis(thread.snoozedAt);
@@ -280,9 +333,7 @@ export function resolveAutoSettlementAt(input: {
     thread.branchPullRequest != null;
   if (input.autoSettleKeepPullRequests === true && hasPullRequest) return null;
   if (input.autoSettleAfterDays === null) return null;
-  const snoozedUntilMs = toMillis(thread.snoozedUntil);
-  const timerWakeAtMs =
-    snoozedUntilMs !== null && snoozedUntilMs <= input.nowMs ? snoozedUntilMs : null;
+  const timerWakeAtMs = expiredTimeSnoozeWakeAtMs(thread, input.nowMs);
   const inactivityAtMs =
     latestMillis([activityAtMs, toMillis(thread.lastSnoozeWakeAt), timerWakeAtMs]) ?? activityAtMs;
   return inactivityAtMs < input.nowMs - input.autoSettleAfterDays * DAY_MS

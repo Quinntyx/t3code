@@ -3,7 +3,7 @@ import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2Pe
 import { threadPullRequestUpdatedAtMs } from "@t3tools/shared/threadPullRequests";
 import * as DateTime from "effect/DateTime";
 
-import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
+import { isSnoozed, snoozeWakeAtMs } from "../orchestration-v2/ThreadSettlementService.ts";
 import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
@@ -38,10 +38,10 @@ export function threadSnooze(
   nowMs: number,
 ): Pick<OrchestratorMcpThreadListItem, "snoozed" | "snoozedUntil"> {
   const snoozed = isSnoozed(thread, nowMs);
+  const wakeMs = snoozed ? snoozeWakeAtMs(thread, nowMs) : null;
   return {
     snoozed,
-    snoozedUntil:
-      snoozed && thread.snoozedUntil != null ? DateTime.formatIso(thread.snoozedUntil) : null,
+    snoozedUntil: wakeMs !== null ? DateTime.formatIso(DateTime.makeUnsafe(wakeMs)) : null,
   };
 }
 

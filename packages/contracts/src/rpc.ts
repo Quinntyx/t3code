@@ -1,6 +1,8 @@
 import {
   BotAssignThreadInput,
   BotAssignThreadResult,
+  BotCancelContextResetInput,
+  BotCancelContextResetResult,
   BotCategoryDeleteInput,
   BotCategoryDeleteResult,
   BotCategoryMutationResult,
@@ -23,6 +25,8 @@ import {
   BotPushEventResult,
   BotReflectNowInput,
   BotReflectNowResult,
+  BotReorderSidebarInput,
+  BotReorderSidebarResult,
   BotResetContextInput,
   BotResetContextResult,
   BotRoomDeleteInput,
@@ -43,6 +47,9 @@ import {
   EventBusSubscribeInput,
   EventCancelInput,
   EventCancelResult,
+  EventCreateBotScheduleInput,
+  EventEditInput,
+  EventEditResult,
   EventEmitInput,
   EventEmitResult,
   EventListenerDeleteInput,
@@ -55,6 +62,8 @@ import {
   EventSourceMutationResult,
   EventSourceRotateWebhookTokenInput,
   EventSourceSetEnabledInput,
+  EventSourceTriggerNowInput,
+  EventSourceTriggerNowResult,
   EventSourceUpsertInput,
 } from "./eventBus.ts";
 import {
@@ -95,6 +104,15 @@ import {
   PeerLinkThreadItemInput,
   PeerLinkThreadReadError,
 } from "./peerLink.ts";
+import {
+  PeerThreadCacheError,
+  PeerThreadReadInput,
+  PeerThreadReadResult,
+  PeerThreadSeedInput,
+  PeerThreadSeedResult,
+  PeerThreadWarmInput,
+  PeerThreadWarmResult,
+} from "./peerThreadCache.ts";
 import {
   ChatGptReconnectProfileInput,
   ChatGptReconnectProfile,
@@ -536,23 +554,6 @@ import {
   WorkflowRunsSnapshot,
   WorkflowRunsSubscribeInput,
 } from "./workflow.ts";
-import {
-  ScheduledTaskDeleteInput,
-  ScheduledTaskDeleteResult,
-  ScheduledTaskError,
-  ScheduledTaskListInput,
-  ScheduledTaskListResult,
-  ScheduledTaskRunNowInput,
-  ScheduledTaskRotateWebhookTokenInput,
-  ScheduledTaskListWebhookDeliveriesInput,
-  ScheduledTaskListWebhookDeliveriesResult,
-  ScheduledTaskGetWebhookDeliveryInput,
-  ScheduledTaskGetWebhookDeliveryResult,
-  ScheduledTaskRunNowResult,
-  ScheduledTaskSetEnabledInput,
-  ScheduledTaskUpsertInput,
-  ScheduledTaskMutationResult,
-} from "./scheduledTask.ts";
 import { SecretRequestAnswerInput, SecretRequestError } from "./secretRequest.ts";
 import {
   EmailAccountsReport,
@@ -769,12 +770,6 @@ export const WS_METHODS = {
   workflowsSaveDefinition: "workflows.saveDefinition",
   workflowsDeleteDefinition: "workflows.deleteDefinition",
 
-  scheduledTasksSubscribe: "scheduledTasks.subscribe",
-  scheduledTasksUpsert: "scheduledTasks.upsert",
-  scheduledTasksSetEnabled: "scheduledTasks.setEnabled",
-  scheduledTasksDelete: "scheduledTasks.delete",
-  scheduledTasksRunNow: "scheduledTasks.runNow",
-  scheduledTasksRotateWebhookToken: "scheduledTasks.rotateWebhookToken",
   secretsAnswerRequest: "secrets.answerRequest",
   emailAnswerRequest: "email.answerRequest",
   emailUpdateDraft: "email.updateDraft",
@@ -783,8 +778,6 @@ export const WS_METHODS = {
   emailListAccounts: "email.listAccounts",
   agentFeedbackAnswerRequest: "agentFeedback.answerRequest",
   guestShareCreate: "guestShare.create",
-  scheduledTasksListWebhookDeliveries: "scheduledTasks.listWebhookDeliveries",
-  scheduledTasksGetWebhookDelivery: "scheduledTasks.getWebhookDelivery",
 
   botsSubscribe: "bots.subscribe",
   botsUpsert: "bots.upsert",
@@ -798,6 +791,8 @@ export const WS_METHODS = {
   botsSendMessage: "bots.sendMessage",
   botsMarkRead: "bots.markRead",
   botsResetContext: "bots.resetContext",
+  botsCancelContextReset: "bots.cancelContextReset",
+  botsReorderSidebar: "bots.reorderSidebar",
   botsUpdateMemory: "bots.updateMemory",
   botsReflectNow: "bots.reflectNow",
   botsAssignThread: "bots.assignThread",
@@ -810,13 +805,20 @@ export const WS_METHODS = {
   eventsSourcesSetEnabled: "events.sources.setEnabled",
   eventsSourcesDelete: "events.sources.delete",
   eventsSourcesRotateWebhookToken: "events.sources.rotateWebhookToken",
+  eventsSourcesTriggerNow: "events.sources.triggerNow",
   eventsListenersUpsert: "events.listeners.upsert",
   eventsListenersSetEnabled: "events.listeners.setEnabled",
   eventsListenersDelete: "events.listeners.delete",
   eventsEmit: "events.emit",
+  eventsEdit: "events.edit",
   eventsCancel: "events.cancel",
   eventsAttachHeartbeatPreset: "events.attachHeartbeatPreset",
   eventsAttachDreamingPreset: "events.attachDreamingPreset",
+  eventsCreateBotSchedule: "events.createBotSchedule",
+
+  peerThreadsWarm: "peerThreads.warm",
+  peerThreadsSeed: "peerThreads.seed",
+  peerThreadsRead: "peerThreads.read",
 
   cloudGetRelayClientStatus: "cloud.getRelayClientStatus",
   cloudInstallRelayClient: "cloud.installRelayClient",
@@ -2648,46 +2650,6 @@ const WsWorkflowsDeleteDefinitionRpc = Rpc.make(WS_METHODS.workflowsDeleteDefini
   error: EnvironmentAuthorizationError,
 });
 
-const WsScheduledTasksSubscribeRpc = Rpc.make(WS_METHODS.scheduledTasksSubscribe, {
-  payload: ScheduledTaskListInput,
-  success: ScheduledTaskListResult,
-  error: Schema.Union([ScheduledTaskError, EnvironmentAuthorizationError]),
-  stream: true,
-});
-
-const WsScheduledTasksUpsertRpc = Rpc.make(WS_METHODS.scheduledTasksUpsert, {
-  payload: ScheduledTaskUpsertInput,
-  success: ScheduledTaskMutationResult,
-  error: Schema.Union([ScheduledTaskError, EnvironmentAuthorizationError]),
-});
-
-const WsScheduledTasksSetEnabledRpc = Rpc.make(WS_METHODS.scheduledTasksSetEnabled, {
-  payload: ScheduledTaskSetEnabledInput,
-  success: ScheduledTaskMutationResult,
-  error: Schema.Union([ScheduledTaskError, EnvironmentAuthorizationError]),
-});
-
-const WsScheduledTasksDeleteRpc = Rpc.make(WS_METHODS.scheduledTasksDelete, {
-  payload: ScheduledTaskDeleteInput,
-  success: ScheduledTaskDeleteResult,
-  error: Schema.Union([ScheduledTaskError, EnvironmentAuthorizationError]),
-});
-
-const WsScheduledTasksRunNowRpc = Rpc.make(WS_METHODS.scheduledTasksRunNow, {
-  payload: ScheduledTaskRunNowInput,
-  success: ScheduledTaskRunNowResult,
-  error: Schema.Union([ScheduledTaskError, EnvironmentAuthorizationError]),
-});
-
-const WsScheduledTasksRotateWebhookTokenRpc = Rpc.make(
-  WS_METHODS.scheduledTasksRotateWebhookToken,
-  {
-    payload: ScheduledTaskRotateWebhookTokenInput,
-    success: ScheduledTaskMutationResult,
-    error: Schema.Union([ScheduledTaskError, EnvironmentAuthorizationError]),
-  },
-);
-
 const WsGuestShareCreateRpc = Rpc.make(WS_METHODS.guestShareCreate, {
   payload: GuestShareCreateInput,
   success: GuestShareCreateResult,
@@ -2732,24 +2694,6 @@ const WsAgentFeedbackAnswerRequestRpc = Rpc.make(WS_METHODS.agentFeedbackAnswerR
   payload: AgentFeedbackAnswerInput,
   error: Schema.Union([AgentFeedbackRequestError, EnvironmentAuthorizationError]),
 });
-
-const WsScheduledTasksListWebhookDeliveriesRpc = Rpc.make(
-  WS_METHODS.scheduledTasksListWebhookDeliveries,
-  {
-    payload: ScheduledTaskListWebhookDeliveriesInput,
-    success: ScheduledTaskListWebhookDeliveriesResult,
-    error: Schema.Union([ScheduledTaskError, EnvironmentAuthorizationError]),
-  },
-);
-
-const WsScheduledTasksGetWebhookDeliveryRpc = Rpc.make(
-  WS_METHODS.scheduledTasksGetWebhookDelivery,
-  {
-    payload: ScheduledTaskGetWebhookDeliveryInput,
-    success: ScheduledTaskGetWebhookDeliveryResult,
-    error: Schema.Union([ScheduledTaskError, EnvironmentAuthorizationError]),
-  },
-);
 
 const WsBotsSubscribeRpc = Rpc.make(WS_METHODS.botsSubscribe, {
   payload: BotListInput,
@@ -2825,6 +2769,18 @@ const WsBotsResetContextRpc = Rpc.make(WS_METHODS.botsResetContext, {
   error: Schema.Union([BotError, EnvironmentAuthorizationError]),
 });
 
+const WsBotsCancelContextResetRpc = Rpc.make(WS_METHODS.botsCancelContextReset, {
+  payload: BotCancelContextResetInput,
+  success: BotCancelContextResetResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
+const WsBotsReorderSidebarRpc = Rpc.make(WS_METHODS.botsReorderSidebar, {
+  payload: BotReorderSidebarInput,
+  success: BotReorderSidebarResult,
+  error: Schema.Union([BotError, EnvironmentAuthorizationError]),
+});
+
 const WsBotsUpdateMemoryRpc = Rpc.make(WS_METHODS.botsUpdateMemory, {
   payload: BotUpdateMemoryInput,
   success: BotMutationResult,
@@ -2892,6 +2848,12 @@ const WsEventsSourcesRotateWebhookTokenRpc = Rpc.make(WS_METHODS.eventsSourcesRo
   error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
 });
 
+const WsEventsSourcesTriggerNowRpc = Rpc.make(WS_METHODS.eventsSourcesTriggerNow, {
+  payload: EventSourceTriggerNowInput,
+  success: EventSourceTriggerNowResult,
+  error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
+});
+
 const WsEventsListenersUpsertRpc = Rpc.make(WS_METHODS.eventsListenersUpsert, {
   payload: EventListenerUpsertInput,
   success: EventListenerMutationResult,
@@ -2916,6 +2878,12 @@ const WsEventsEmitRpc = Rpc.make(WS_METHODS.eventsEmit, {
   error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
 });
 
+const WsEventsEditRpc = Rpc.make(WS_METHODS.eventsEdit, {
+  payload: EventEditInput,
+  success: EventEditResult,
+  error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
+});
+
 const WsEventsCancelRpc = Rpc.make(WS_METHODS.eventsCancel, {
   payload: EventCancelInput,
   success: EventCancelResult,
@@ -2932,6 +2900,30 @@ const WsEventsAttachDreamingPresetRpc = Rpc.make(WS_METHODS.eventsAttachDreaming
   payload: EventAttachBotDreamingPresetInput,
   success: EventAttachPresetResult,
   error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
+});
+
+const WsEventsCreateBotScheduleRpc = Rpc.make(WS_METHODS.eventsCreateBotSchedule, {
+  payload: EventCreateBotScheduleInput,
+  success: EventAttachPresetResult,
+  error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
+});
+
+const WsPeerThreadsWarmRpc = Rpc.make(WS_METHODS.peerThreadsWarm, {
+  payload: PeerThreadWarmInput,
+  success: PeerThreadWarmResult,
+  error: Schema.Union([PeerThreadCacheError, EnvironmentAuthorizationError]),
+});
+
+const WsPeerThreadsSeedRpc = Rpc.make(WS_METHODS.peerThreadsSeed, {
+  payload: PeerThreadSeedInput,
+  success: PeerThreadSeedResult,
+  error: Schema.Union([PeerThreadCacheError, EnvironmentAuthorizationError]),
+});
+
+const WsPeerThreadsReadRpc = Rpc.make(WS_METHODS.peerThreadsRead, {
+  payload: PeerThreadReadInput,
+  success: PeerThreadReadResult,
+  error: Schema.Union([PeerThreadCacheError, EnvironmentAuthorizationError]),
 });
 
 const WsSubscribeAuthAccessRpc = Rpc.make(WS_METHODS.subscribeAuthAccess, {
@@ -3051,12 +3043,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsWorkflowsGetDefinitionRpc,
   WsWorkflowsSaveDefinitionRpc,
   WsWorkflowsDeleteDefinitionRpc,
-  WsScheduledTasksSubscribeRpc,
-  WsScheduledTasksUpsertRpc,
-  WsScheduledTasksSetEnabledRpc,
-  WsScheduledTasksDeleteRpc,
-  WsScheduledTasksRunNowRpc,
-  WsScheduledTasksRotateWebhookTokenRpc,
   WsSecretsAnswerRequestRpc,
   WsEmailAnswerRequestRpc,
   WsEmailUpdateDraftRpc,
@@ -3064,8 +3050,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsEmailResolveReplyRpc,
   WsEmailListAccountsRpc,
   WsAgentFeedbackAnswerRequestRpc,
-  WsScheduledTasksListWebhookDeliveriesRpc,
-  WsScheduledTasksGetWebhookDeliveryRpc,
   WsBotsSubscribeRpc,
   WsBotsUpsertRpc,
   WsBotsDeleteRpc,
@@ -3078,6 +3062,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsBotsSendMessageRpc,
   WsBotsMarkReadRpc,
   WsBotsResetContextRpc,
+  WsBotsCancelContextResetRpc,
+  WsBotsReorderSidebarRpc,
   WsBotsUpdateMemoryRpc,
   WsBotsReflectNowRpc,
   WsBotsAssignThreadRpc,
@@ -3089,13 +3075,19 @@ export const WsRpcGroup = RpcGroup.make(
   WsEventsSourcesSetEnabledRpc,
   WsEventsSourcesDeleteRpc,
   WsEventsSourcesRotateWebhookTokenRpc,
+  WsEventsSourcesTriggerNowRpc,
   WsEventsListenersUpsertRpc,
   WsEventsListenersSetEnabledRpc,
   WsEventsListenersDeleteRpc,
   WsEventsEmitRpc,
+  WsEventsEditRpc,
   WsEventsCancelRpc,
   WsEventsAttachHeartbeatPresetRpc,
   WsEventsAttachDreamingPresetRpc,
+  WsEventsCreateBotScheduleRpc,
+  WsPeerThreadsWarmRpc,
+  WsPeerThreadsSeedRpc,
+  WsPeerThreadsReadRpc,
   WsServerReportClientActivityRpc,
   WsCloudGetRelayClientStatusRpc,
   WsCloudInstallRelayClientRpc,

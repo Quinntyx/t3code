@@ -62,7 +62,7 @@ const policies = (): ReadonlyArray<Policy> => [
   {
     id: "MaxRuntimeMode",
     title: "Broadest permission mode",
-    help: "The broadest permission mode any thread may use, including threads agents and scheduled tasks start.\n\nA thread already above it cannot run another turn until someone lowers its mode. Under this limit, each provider's launch settings (binary path, launch arguments, environment variables) come only from the policy.\n\nDisabled or Not Configured: no restriction.",
+    help: "The broadest permission mode any thread may use, including threads started by agents and event automations.\n\nA thread already above it cannot run another turn until someone lowers its mode. Under this limit, each provider's launch settings (binary path, launch arguments, environment variables) come only from the policy.\n\nDisabled or Not Configured: no restriction.",
     elements: [
       {
         kind: "enum",
@@ -110,7 +110,7 @@ const policies = (): ReadonlyArray<Policy> => [
   {
     id: "WebhookTasks",
     title: "Allow webhook tasks",
-    help: "Disabled stops scheduled tasks from using webhook triggers. Existing webhook tasks are kept but do not run.",
+    help: "Disabled stops event automations from using webhook sources. Existing webhook sources are kept but do not fire.",
     toggle: "WebhookTasks",
   },
   {

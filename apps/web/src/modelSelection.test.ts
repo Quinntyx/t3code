@@ -13,7 +13,7 @@ import {
   type UnifiedSettings,
 } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
-import { createModelSelection } from "@t3tools/shared/model";
+import { createModelSelection, pairFastModelVariants } from "@t3tools/shared/model";
 import { deriveEffectiveComposerModelState } from "./composerDraftStore";
 import { getComposerProviderState } from "./components/chat/composerProviderState";
 import { resolveComposerProviderSelection } from "./components/ChatView.logic";
@@ -1104,6 +1104,113 @@ describe("instance-scoped model selection", () => {
     expect(resolveAppModelSelectionState(settings, [unsupported])).toEqual(
       NO_PROVIDER_MODEL_SELECTION,
     );
+  });
+
+  it("keeps a saved Pi :fast selection when the catalog folds the pair", () => {
+    const pi = provider({
+      provider: ProviderDriverKind.make("pi"),
+      instanceId: "pi",
+      models: ["hub/x", "hub/x:fast"],
+    });
+    const stored = createModelSelection(pi.instanceId, "hub/x:fast", [
+      { id: "serviceTier", value: "default" },
+    ]);
+    const settings = { ...DEFAULT_UNIFIED_SETTINGS, textGenerationModelSelection: stored };
+    expect(resolveEffectiveDefaultModelSelection(settings, [pi], stored)).toEqual(stored);
+    const providers = [{ ...pi, models: pairFastModelVariants(pi.models) }];
+    const fast = createModelSelection(pi.instanceId, "hub/x", [{ id: "fastMode", value: true }]);
+    const composer = deriveEffectiveComposerModelState({
+      threadStarted: true,
+      draft: null,
+      providers,
+      selectedProvider: pi.driver,
+      selectedInstanceId: pi.instanceId,
+      threadModelSelection: stored,
+      projectModelSelection: null,
+      settings,
+    });
+    expect(
+      createModelSelection(
+        pi.instanceId,
+        composer.selectedModel,
+        composer.modelOptions?.[pi.instanceId],
+      ),
+    ).toEqual(fast);
+    expect(resolveEffectiveDefaultModelSelection(settings, providers, stored)).toEqual(fast);
+    expect(resolveAppModelSelectionState(settings, providers)).toEqual(fast);
+  });
+
+  it("omits interactive Pi tiers from background selections without changing chat", () => {
+    const pi = provider({
+      provider: ProviderDriverKind.make("pi"),
+      instanceId: "pi",
+      models: ["hub/x"],
+    });
+    const models = pi.models.map((model) => ({
+      ...model,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "serviceTier",
+            supportsTextGeneration: false,
+            label: "Service Tier",
+            type: "select" as const,
+            options: [
+              { id: "default", label: "Standard" },
+              { id: "priority", label: "Fast" },
+            ],
+          },
+          {
+            id: "thinking",
+            label: "Thinking",
+            type: "select" as const,
+            options: [{ id: "high", label: "High" }],
+          },
+        ],
+      },
+    }));
+    const selection = createModelSelection(pi.instanceId, "hub/x", [
+      { id: "serviceTier", value: "priority" },
+      { id: "thinking", value: "high" },
+    ]);
+    expect(
+      resolveAppModelSelectionState(
+        { ...DEFAULT_UNIFIED_SETTINGS, textGenerationModelSelection: selection },
+        [{ ...pi, models }],
+      ),
+    ).toEqual(createModelSelection(pi.instanceId, "hub/x", [{ id: "thinking", value: "high" }]));
+    expect(
+      getComposerProviderState({
+        provider: pi.driver,
+        models,
+        model: "hub/x",
+        modelOptions: selection.options,
+      }).modelOptionsForDispatch,
+    ).toEqual(selection.options);
+    const paired = pi.models.map((model) => ({
+      ...model,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "fastMode",
+            type: "boolean" as const,
+            label: "Fast",
+            supportsTextGeneration: false,
+          },
+        ],
+      },
+    }));
+    expect(
+      resolveAppModelSelectionState(
+        {
+          ...DEFAULT_UNIFIED_SETTINGS,
+          textGenerationModelSelection: createModelSelection(pi.instanceId, "hub/x", [
+            { id: "fastMode", value: true },
+          ]),
+        },
+        [{ ...pi, models: paired }],
+      ),
+    ).toEqual(createModelSelection(pi.instanceId, "hub/x"));
   });
 
   it("excludes customized extension models while preserving unknown custom and thread models", () => {

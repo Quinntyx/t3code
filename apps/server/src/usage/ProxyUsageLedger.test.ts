@@ -16,7 +16,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import migrateProxyUsageRequests from "../persistence/Migrations/117_ProxyUsageRequests.ts";
+import migrateProxyUsageRequests from "../persistence/ForkMigrations/10007_ProxyUsageRequests.ts";
 import * as ProxyUsageRequests from "../persistence/ProxyUsageRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProxyUsageLedger from "./ProxyUsageLedger.ts";

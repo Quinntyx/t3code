@@ -392,7 +392,6 @@ const make = Effect.gen(function* () {
             settledOverride: "settled",
             settledAt: updatedAt,
             unsettledAt: null,
-            snoozedUntil: null,
             snoozedAt: null,
             pinnedAt: null,
             pinOrderKey: null,

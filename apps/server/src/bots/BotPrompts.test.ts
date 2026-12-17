@@ -11,6 +11,7 @@ import {
   parseBotMentions,
   slugifyBotHandle,
   slugifyRoomSlug,
+  upsertMarkdownSection,
 } from "./BotPrompts.ts";
 
 describe("BotPrompts", () => {
@@ -118,10 +119,7 @@ describe("BotPrompts", () => {
         name: "Ops",
         personaPrompt: "",
         memory: {
-          coreMemory: "Core notes",
-          openItches: "Fix flaky CI",
-          recentJournal: "",
-          threadIndex: "",
+          markdown: "## Core Memory\n\nCore notes\n\n## Notes\n\nFix flaky CI",
           updatedAt: null,
         },
       },
@@ -149,13 +147,22 @@ describe("BotPrompts", () => {
     expect(prompt).toContain("4 more");
   });
 
-  it("prepends newest episodes first in threadIndex while preserving existing entries", () => {
+  it("prepends newest episodes first in Thread Index while preserving existing Markdown sections", () => {
     const updated = mergeEpisodesIntoMemoryDeterministically(
       {
-        coreMemory: "Existing core",
-        openItches: "",
-        recentJournal: "- Older journal entry",
-        threadIndex: "- [thread:t-old] Older settled thread",
+        markdown: [
+          "## Core Memory",
+          "",
+          "Existing core",
+          "",
+          "## Recent Journal",
+          "",
+          "- Older journal entry",
+          "",
+          "## Thread Index",
+          "",
+          "- [thread:t-old] Older settled thread",
+        ].join("\n"),
         updatedAt: null,
       },
       [
@@ -172,10 +179,35 @@ describe("BotPrompts", () => {
       ],
     );
 
-    const newPos = updated.threadIndex.indexOf("[thread:t-new]");
-    const oldPos = updated.threadIndex.indexOf("[thread:t-old]");
+    const newPos = updated.markdown.indexOf("[thread:t-new]");
+    const oldPos = updated.markdown.indexOf("[thread:t-old]");
+    expect(updated.markdown).toContain("## Core Memory");
+    expect(updated.markdown).toContain("Existing core");
     expect(newPos).toBeGreaterThanOrEqual(0);
     expect(oldPos).toBeGreaterThan(newPos);
-    expect(updated.openItches).toContain("Audit webhook retries");
+    expect(updated.markdown).toContain("Audit webhook retries");
+  });
+
+  it("upsertMarkdownSection ignores headings inside fenced code blocks and preserves indentation", () => {
+    const original = [
+      "## Notes",
+      "",
+      "  - Indented note",
+      "",
+      "```md",
+      "## Not a section header",
+      "```",
+      "",
+      "## Thread Index",
+      "",
+      "- Old entry [thread:t-old]",
+    ].join("\n");
+    const updated = upsertMarkdownSection(original, "Notes", ["- New note"], {
+      maxLines: 30,
+    });
+    expect(updated).toContain("  - Indented note");
+    expect(updated).toContain("## Not a section header");
+    expect(updated).toContain("## Thread Index");
+    expect(updated).toContain("- Old entry [thread:t-old]");
   });
 });

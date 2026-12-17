@@ -10,13 +10,13 @@ import {
   CommandId,
   EnvironmentId,
   EventId,
+  EventListenerId,
   MessageId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
   RunId,
-  ScheduledTaskId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2ThreadProjection,
@@ -159,12 +159,8 @@ it.effect("refuses waiting items and background work even when the provider is i
         ...base,
         thread: {
           ...base.thread,
-          threadWatches: [
-            {
-              threadId: ThreadId.make("watched-child"),
-              runId: RunId.make("run-watched"),
-              startedAt: "2026-10-01T00:00:00.000Z",
-            },
+          awaitedEventListeners: [
+            { listenerId: EventListenerId.make("evtlis:child"), label: "Wait for child" },
           ],
         },
       },
@@ -172,7 +168,7 @@ it.effect("refuses waiting items and background work even when the provider is i
         ...base,
         thread: {
           ...base.thread,
-          awaitedScheduledTaskIds: [ScheduledTaskId.make("scheduled-follow-up")],
+          awaitedEventListenerIds: [EventListenerId.make("evtlis:follow-up")],
         },
       },
       {

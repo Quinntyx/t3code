@@ -2,80 +2,53 @@ import * as Effect from "effect/Effect";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { FORK_MIGRATION_TABLE } from "./ForkMigrations.ts";
+
 type MigrationRow = { readonly id: number; readonly name: string };
 
 export const LEGACY_FORK_MIGRATION_START_ID = 81;
 
-const LEGACY_FORK_TAILS = [
-  {
-    startId: 81,
-    rows: [
-      { id: 81, name: "VoiceNotificationIndex" },
-      { id: 82, name: "SubagentLineageIndex" },
-    ],
-  },
+const forkPrefix = [
+  "VoiceNotificationIndex",
+  "SubagentLineageIndex",
+  "OverloadedFailureIndex",
+  "WaitingEmailRequestIndex",
+  "ScratchDocuments",
+  "CohortPendingRecoveryIndex",
+];
+
+const legacyTails = [
+  { startId: 81, names: ["VoiceNotificationIndex", "SubagentLineageIndex"] },
   {
     startId: 103,
-    rows: [
-      { id: 103, name: "VoiceNotificationIndex" },
-      { id: 104, name: "SubagentLineageIndex" },
-      { id: 105, name: "WaitingEmailRequestIndex" },
-      { id: 106, name: "ScratchDocuments" },
+    names: [
+      "VoiceNotificationIndex",
+      "SubagentLineageIndex",
+      "WaitingEmailRequestIndex",
+      "ScratchDocuments",
     ],
   },
-] as const;
+  { startId: 111, names: [...forkPrefix.slice(0, 5), "AwaitedEventListenersIndex"] },
+  { startId: 111, names: [...forkPrefix, "AwaitedEventListenersIndex"] },
+  { startId: 111, names: [...forkPrefix, "ProxyUsageRequests"] },
+];
 
-type ForkTailClassification =
-  | { readonly kind: "none" }
-  | {
-      readonly kind: "legacy";
-      readonly startId: number;
-      readonly rows: ReadonlyArray<MigrationRow>;
-    }
-  | { readonly kind: "invalid"; readonly offending: ReadonlyArray<string> };
+export const isLegacyForkRow = (row: MigrationRow) =>
+  legacyTails.some(({ startId, names }) => names[row.id - startId] === row.name);
 
-const isLegacyForkRow = (row: MigrationRow): boolean =>
-  LEGACY_FORK_TAILS.some((tail) =>
-    tail.rows.some((entry) => entry.id === row.id && entry.name === row.name),
+export function classifyLegacyForkTail(history: ReadonlyArray<MigrationRow>) {
+  const first = history.filter(isLegacyForkRow).toSorted((a, b) => a.id - b.id)[0];
+  if (!first) return { kind: "none" } as const;
+  const later = history.filter((row) => row.id >= first.id).toSorted((a, b) => a.id - b.id);
+  const tail = legacyTails.find(
+    ({ startId, names }) =>
+      startId === first.id &&
+      later.every((row, index) => row.id === startId + index && row.name === names[index]),
   );
-
-// Older fork builds recorded index-only migrations at 81/82 or 103/104 before upstream claimed those ids.
-export function classifyLegacyForkTail(
-  history: ReadonlyArray<MigrationRow>,
-): ForkTailClassification {
-  const matchedTails = LEGACY_FORK_TAILS.filter((tail) =>
-    history.some((row) =>
-      tail.rows.some((entry) => entry.id === row.id && entry.name === row.name),
-    ),
-  );
-  if (matchedTails.length === 0) {
-    return { kind: "none" };
+  if (tail && history.some((row) => row.id === tail.startId - 1)) {
+    return { kind: "legacy", startId: tail.startId } as const;
   }
-  if (matchedTails.length > 1) {
-    return {
-      kind: "invalid",
-      offending: history
-        .filter((row) => row.id >= LEGACY_FORK_MIGRATION_START_ID)
-        .toSorted((a, b) => a.id - b.id)
-        .map((row) => `${row.id}_${row.name}`),
-    };
-  }
-  const tail = matchedTails[0]!;
-  const later = history.filter((row) => row.id >= tail.startId).toSorted((a, b) => a.id - b.id);
-  const matchesPrefix =
-    later.length >= 1 &&
-    later.length <= tail.rows.length &&
-    later.every((row, index) => {
-      const expected = tail.rows[index];
-      return expected !== undefined && row.id === expected.id && row.name === expected.name;
-    });
-  if (matchesPrefix) {
-    return { kind: "legacy", startId: tail.startId, rows: later };
-  }
-  return {
-    kind: "invalid",
-    offending: later.map((row) => `${row.id}_${row.name}`),
-  };
+  return { kind: "invalid", offending: later.map((row) => `${row.id}_${row.name}`) } as const;
 }
 
 /** The history as startup's fork reconciliation leaves it, or null when startup rejects it. */
@@ -95,26 +68,17 @@ export const reconcileForkMigration = Effect.fn("reconcileForkMigration")(functi
   const sql = yield* SqlClient.SqlClient;
   return yield* sql.withTransaction(
     Effect.gen(function* () {
-      const tables = yield* sql`
-        SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'
-      `;
-      if (tables.length === 0) return false;
-      const recorded = yield* sql<{ readonly migration_id: number; readonly name: string }>`
-        SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id
-      `;
-      const rows = recorded.map((row) => ({ id: row.migration_id, name: row.name }));
-      if (!rows.some(isLegacyForkRow)) return false;
+      const rows =
+        yield* sql<MigrationRow>`SELECT migration_id AS id, name FROM effect_sql_migrations ORDER BY migration_id`;
       const classified = classifyLegacyForkTail(rows);
-      if (classified.kind === "none") return false;
+      if (classified.kind === "none") return;
       if (classified.kind === "invalid") {
         return yield* new Migrator.MigrationError({
           kind: "BadState",
           message: `Cannot upgrade legacy fork database with unexpected migration tail: ${classified.offending.join(", ")}.`,
         });
       }
-      if (toMigrationInclusive !== undefined && toMigrationInclusive < classified.startId) {
-        return false;
-      }
+      if (toMigrationInclusive !== undefined && toMigrationInclusive < classified.startId) return;
       const projected = rows.filter((row) => row.id < classified.startId);
       const skippedPrefix = checkProjectedPrefix(projected);
       if (skippedPrefix.length > 0) {
@@ -123,24 +87,17 @@ export const reconcileForkMigration = Effect.fn("reconcileForkMigration")(functi
           message: `Cannot reconcile legacy fork migrations because earlier V2 history is inconsistent: ${skippedPrefix.join(", ")}.`,
         });
       }
-      for (const row of classified.rows) {
+      if (classified.startId === 111) {
+        yield* Migrator.make({})({ table: FORK_MIGRATION_TABLE, loader: Migrator.fromRecord({}) });
+        // Record only the matching prefix. Reapply the early listener index or proxy tables in order.
         yield* sql`
-          DELETE FROM effect_sql_migrations
-          WHERE migration_id = ${row.id} AND name = ${row.name}
+          INSERT INTO ${sql(FORK_MIGRATION_TABLE)} (migration_id, name, created_at)
+          SELECT migration_id - 111 + 10000, name, created_at FROM effect_sql_migrations
+          WHERE migration_id >= 111 AND name != 'ProxyUsageRequests'
+            AND NOT (migration_id = 116 AND name = 'AwaitedEventListenersIndex')
         `;
       }
-      const remaining = yield* sql<{ readonly migration_id: number; readonly name: string }>`
-        SELECT migration_id, name FROM effect_sql_migrations
-        WHERE migration_id >= ${classified.startId}
-      `;
-      if (remaining.length > 0) {
-        return yield* new Migrator.MigrationError({
-          kind: "BadState",
-          message:
-            "Legacy fork migration reconciliation left unexpected rows in effect_sql_migrations.",
-        });
-      }
-      return true;
+      yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id >= ${classified.startId}`;
     }),
   );
 });

@@ -483,10 +483,18 @@ describe("thread action undo", () => {
   });
 
   it("restores pin placement and snooze after settling, only once", async () => {
+    const snoozedUntil = "2099-01-01T09:00:00.000Z";
     const thread = makeThread({
       pinnedAt: "2026-09-02T00:00:00.000Z",
       pinOrderKey: "m",
-      snoozedUntil: "2099-01-01T09:00:00.000Z",
+      snoozedEventListeners: [
+        {
+          listenerId: "evtlis:snooze:t1" as never,
+          label: "Snooze",
+          sourceKind: "timer",
+          nextFireAt: snoozedUntil,
+        },
+      ],
     });
     expect(await useThreadListActions().settleThread(thread)).toBe(true);
     const undo = readThreadUndoNotice()!.undo;
@@ -502,7 +510,7 @@ describe("thread action undo", () => {
     expect(state.requests[2]?.input).toEqual({ threadId: thread.id, orderKey: "m" });
     expect(state.requests[3]?.input).toEqual({
       threadId: thread.id,
-      snoozedUntil: thread.snoozedUntil,
+      snoozedUntil,
     });
     expect(readThreadUndoNotice()).toBeNull();
   });
@@ -526,7 +534,18 @@ describe("thread action undo", () => {
       const thread = makeThread({
         pinnedAt: "2026-09-02T00:00:00.000Z",
         pinOrderKey: "m",
-        snoozedUntil,
+        ...(snoozedUntil !== null
+          ? {
+              snoozedEventListeners: [
+                {
+                  listenerId: "evtlis:snooze:t1" as never,
+                  label: "Snooze",
+                  sourceKind: "timer" as const,
+                  nextFireAt: snoozedUntil,
+                },
+              ],
+            }
+          : {}),
       });
       await useThreadListActions().unpinThread(thread);
       expect(readThreadUndoNotice()?.action).toBe("Unpinned");
@@ -554,17 +573,25 @@ describe("thread action undo", () => {
     "%s plans its undo from the live row when the list holds an older one",
     async (handler) => {
       const held = makeThread({ pinnedAt: "2026-09-02T00:00:00.000Z", pinOrderKey: "m" });
+      const liveSnooze = "2099-01-01T09:00:00.000Z";
       const live = makeThread({
         pinnedAt: "2026-09-02T00:00:00.000Z",
         pinOrderKey: "t",
-        snoozedUntil: "2099-01-01T09:00:00.000Z",
+        snoozedEventListeners: [
+          {
+            listenerId: "evtlis:snooze:live" as never,
+            label: "Snooze",
+            sourceKind: "timer",
+            nextFireAt: liveSnooze,
+          },
+        ],
       });
       state.shells = [live];
       await useThreadListActions()[handler](held);
       await readThreadUndoNotice()!.undo();
       expect(state.requests.slice(-2)).toMatchObject([
         { action: "pin", input: { threadId: live.id, orderKey: "t" } },
-        { action: "snooze", input: { threadId: live.id, snoozedUntil: live.snoozedUntil } },
+        { action: "snooze", input: { threadId: live.id, snoozedUntil: liveSnooze } },
       ]);
     },
   );
@@ -573,7 +600,14 @@ describe("thread action undo", () => {
   it("does not restore snooze if undoing an unpin fails", async () => {
     const thread = makeThread({
       pinnedAt: "2026-09-02T00:00:00.000Z",
-      snoozedUntil: "2099-01-01T09:00:00.000Z",
+      snoozedEventListeners: [
+        {
+          listenerId: "evtlis:snooze:t1" as never,
+          label: "Snooze",
+          sourceKind: "timer",
+          nextFireAt: "2099-01-01T09:00:00.000Z",
+        },
+      ],
     });
     await useThreadListActions().unpinThread(thread);
     state.failedAction = "pin";
@@ -601,7 +635,14 @@ describe("thread action undo", () => {
   it("stops restoring after a failed inverse command", async () => {
     const thread = makeThread({
       pinnedAt: "2026-09-02T00:00:00.000Z",
-      snoozedUntil: "2099-01-01T09:00:00.000Z",
+      snoozedEventListeners: [
+        {
+          listenerId: "evtlis:snooze:t1" as never,
+          label: "Snooze",
+          sourceKind: "timer",
+          nextFireAt: "2099-01-01T09:00:00.000Z",
+        },
+      ],
     });
     await useThreadListActions().settleThread(thread);
     state.failedAction = "unsettle";

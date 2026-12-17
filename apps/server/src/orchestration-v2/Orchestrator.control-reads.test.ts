@@ -3,9 +3,11 @@ import * as NodeSqlite from "node:sqlite";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  EventListenerId,
   MessageId,
   EventId,
   NodeId,
+  StreamEventId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
@@ -22,8 +24,10 @@ import {
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
+  timeSnoozeEventId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -543,7 +547,7 @@ it.effect("mark unread retires an expired snooze so a dismissed wake stays dismi
     assert.deepEqual(yield* projections.getThread(threadId), {
       ...dismissed,
       lastVisitedAt: DateTime.subtract(completedAt, { milliseconds: 1 }),
-      snoozedUntil: null,
+      snoozedEventListeners: [],
       snoozedAt: null,
       lastSnoozeWakeAt: snoozedUntil,
     });
@@ -566,7 +570,7 @@ it.effect("mark unread leaves a future snooze untouched", () =>
       visitedAt: DateTime.formatIso(yield* DateTime.now),
     });
     const visited = yield* projections.getThread(threadId);
-    assert.isNotNull(visited.snoozedUntil);
+    assert.isNotEmpty(visited.snoozedEventListeners ?? []);
 
     yield* orchestrator.dispatch({
       type: "thread.mark-unread",
@@ -797,7 +801,7 @@ it.effect(
         assert.equal(response.node?.status, mode === "live" ? "completed" : "cancelled");
         assert.equal(response.item?.status, mode === "live" ? "completed" : "cancelled");
         if (mode === "live") {
-          assert.isNull((yield* projections.getThread(threadId)).snoozedUntil);
+          assert.isEmpty((yield* projections.getThread(threadId)).snoozedEventListeners ?? []);
           assert.isNull((yield* projections.getThread(threadId)).snoozedAt);
           assert.deepEqual(response.request?.answers, normalizedAnswers);
           assert.equal(response.item?.type, "user_input_request");
@@ -813,6 +817,10 @@ it.effect(
                 providerSessionId: sessionId,
                 requestId,
                 answers: normalizedAnswers,
+              },
+              {
+                type: "thread.snooze.cancel",
+                reason: "manual_message",
               },
             ],
           );
@@ -2409,17 +2417,18 @@ it.effect("explicit settle clears snooze atomically and stays idempotent after r
         threadId,
         snoozedUntil: DateTime.formatIso(snoozedUntil),
       });
-      assert.deepInclude(yield* projections.getThread(threadId), {
-        snoozedUntil,
-        snoozedAt: yield* DateTime.now,
-      });
+      const snoozedThread = yield* projections.getThread(threadId);
+      assert.equal(
+        snoozedThread.snoozedEventListeners?.[0]?.nextFireAt,
+        DateTime.formatIso(snoozedUntil),
+      );
+      assert.deepEqual(snoozedThread.snoozedAt, yield* DateTime.now);
       yield* TestClock.adjust("1 second");
       const commandId = CommandId.make(`settle-snoozed-${round}`);
       yield* orchestrator.dispatch({ type: "thread.settle", commandId, threadId });
       const expected = {
         settledOverride: "settled",
         settledAt,
-        snoozedUntil: null,
         snoozedAt: null,
         updatedAt: yield* DateTime.now,
       } as const;
@@ -2448,7 +2457,6 @@ it.effect("explicit settle clears snooze atomically and stays idempotent after r
     const active = {
       settledOverride: "active",
       settledAt: null,
-      snoozedUntil: null,
       snoozedAt: null,
     } as const;
     assert.deepInclude(yield* projections.getThreadShell(threadId), active);
@@ -2552,7 +2560,7 @@ it.effect("keeps a snooze when a live question is cancelled or an approval is an
         decision: kind === "user_input" ? "cancel" : "accept",
       });
       const after = yield* projections.getThread(threadId);
-      assert.deepEqual(after.snoozedUntil, before.snoozedUntil);
+      assert.deepEqual(after.snoozedEventListeners, before.snoozedEventListeners);
       assert.deepEqual(after.snoozedAt, before.snoozedAt);
       assert.equal((yield* projections.getRuntimeRequest(threadId, requestId))?.status, "resolved");
       assert.equal(
@@ -3333,5 +3341,122 @@ it.effect(
       assert.isUndefined(byText.get("Delegated task finished")?.humanAuthored);
       assert.equal(byText.get("Legacy snapshot prompt without provenance")?.createdBy, "system");
       assert.isUndefined(byText.get("Legacy snapshot prompt without provenance")?.humanAuthored);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "time-snooze timer expiry survives secondary snoozed listener updates and unlink and archive retire PR watches",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const threadId = ThreadId.make("thread:snooze-fence-and-pr-unlink");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd:create-snooze-pr"),
+        threadId,
+        projectId: ProjectId.make("project:snooze-pr"),
+        title: "Snooze and PR unlink",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const snoozeCmdId = CommandId.make("cmd:snooze-1");
+      const wakeAtIso = DateTime.formatIso(
+        DateTime.addDuration(yield* DateTime.now, Duration.hours(1)),
+      );
+      yield* orchestrator.dispatch({
+        type: "thread.snooze",
+        commandId: snoozeCmdId,
+        threadId,
+        snoozedUntil: wakeAtIso,
+      });
+      const expectedEventId = timeSnoozeEventId(threadId, wakeAtIso, snoozeCmdId);
+
+      // A secondary snoozed listener updates thread.snoozedAt later.
+      yield* TestClock.adjust(Duration.seconds(10));
+      yield* orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make("cmd:secondary-snooze-listener"),
+        threadId,
+        eventListenerWait: {
+          listenerIds: [EventListenerId.make("evtlis:secondary-snooze")],
+          awaitMode: "snoozed",
+          entries: [
+            {
+              listenerId: EventListenerId.make("evtlis:secondary-snooze"),
+              label: "Secondary snooze",
+            },
+          ],
+        },
+      });
+
+      // Stale timer eventId is ignored.
+      yield* orchestrator.dispatch({
+        type: "thread.unsnooze",
+        commandId: CommandId.make("cmd:stale-timer"),
+        threadId,
+        reason: "timer",
+        expectedEventId: StreamEventId.make("evt:stale-snooze-timer"),
+      });
+      const afterStale = yield* projections.getThreadProjection(threadId);
+      assert.equal(afterStale.thread.snoozedEventListeners?.length, 2);
+
+      // Matching timer eventId removes time_snooze and records lastSnoozeWakeAt despite updated snoozedAt.
+      yield* orchestrator.dispatch({
+        type: "thread.unsnooze",
+        commandId: CommandId.make("cmd:matching-timer"),
+        threadId,
+        reason: "timer",
+        expectedEventId,
+      });
+      const afterMatching = yield* projections.getThreadProjection(threadId);
+      assert.deepEqual(
+        (afterMatching.thread.snoozedEventListeners ?? []).map((e) => e.listenerId),
+        [EventListenerId.make("evtlis:secondary-snooze")],
+      );
+      assert.isNotNull(afterMatching.thread.lastSnoozeWakeAt);
+
+      const pr = { threadId, host: "github.com", repository: "org/repo", number: 77 };
+      for (const end of [
+        { type: "thread.pull-request.unlink", ...pr },
+        { type: "thread.archive", threadId },
+      ] as const) {
+        const watchId = CommandId.make(`cmd:watch-before:${end.type}`);
+        yield* orchestrator.dispatch({
+          ...pr,
+          type: "thread.pull-request.watch",
+          commandId: watchId,
+          watching: true,
+          link: { url: "https://github.com/org/repo/pull/77", source: "manual" },
+        });
+        const started = yield* outbox.listByCommandId(watchId);
+        assert.isTrue(
+          started.some(
+            ({ request }) =>
+              request.type === "pr-watch.event-bus.sync" &&
+              request.watching &&
+              request.checksPending === undefined,
+          ),
+        );
+        const commandId = CommandId.make(`cmd:${end.type}`);
+        yield* orchestrator.dispatch({ ...end, commandId });
+        const ended = yield* outbox.listByCommandId(commandId);
+        assert.isTrue(
+          ended.some(
+            ({ request }) =>
+              request.type === "pr-watch.event-bus.sync" &&
+              request.number === pr.number &&
+              !request.watching,
+          ),
+          end.type,
+        );
+      }
     }).pipe(Effect.provide(layerTest)),
 );

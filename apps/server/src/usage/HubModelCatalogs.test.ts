@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import {
   SecretProviderId,
+  ServerSettingsError,
   SecretReferencePath,
   UsageLimitSourceId,
   type SettingsSecretValue,
@@ -28,10 +29,11 @@ const hubConfig = (url: string, enabled = true, managementKey: SettingsSecretVal
 });
 
 const sourceId = (id: string) => UsageLimitSourceId.make(id);
-type HubAnswer = { readonly models: ReadonlyArray<string> } | "failing";
+type HubAnswer = { readonly models: ReadonlyArray<string | Record<string, unknown>> } | "failing";
 
-const modelsOnly = (catalogs: ReadonlyArray<{ readonly models: ReadonlyArray<string> }>) =>
-  catalogs.map((catalog) => catalog.models);
+const modelsOnly = (
+  catalogs: ReadonlyArray<{ readonly models: ReadonlyArray<{ readonly id: string }> }>,
+) => catalogs.map((catalog) => catalog.models.map((model) => model.id));
 
 const setup = (
   sources: Record<string, ReturnType<typeof hubConfig>>,
@@ -43,18 +45,22 @@ const setup = (
   let onRead: (() => Effect.Effect<void>) | undefined;
   const http = HttpClient.make((request) =>
     Effect.gen(function* () {
-      const origin = new URL(request.url).origin;
-      reads.push(origin);
+      const mount = request.url.replace(/\/v8\/management\/models$/, "");
+      reads.push(mount);
       if (onRead !== undefined) yield* onRead();
       if (request.headers["authorization"] === "Bearer stale-key") {
         return HttpClientResponse.fromWeb(request, Response.json({}, { status: 401 }));
       }
-      const answer = answers.get(origin);
+      const answer = answers.get(mount);
       return answer === undefined || answer === "failing"
         ? HttpClientResponse.fromWeb(request, Response.json({}, { status: 503 }))
         : HttpClientResponse.fromWeb(
             request,
-            Response.json({ data: answer.models.map((id) => ({ id })) }),
+            Response.json({
+              data: answer.models.map((model) =>
+                typeof model === "string" ? { id: model } : model,
+              ),
+            }),
           );
     }),
   );
@@ -89,8 +95,31 @@ it.effect(
   () => {
     const hub = setup({ hub: hubConfig(HUB) }, [[HUB, { models: ["cliproxyapi/first"] }]]);
     return Effect.gen(function* () {
-      const catalogs = yield* makeHubModelCatalogs;
-      assert.deepEqual(yield* catalogs, [{ url: HUB, models: ["cliproxyapi/first"] }]);
+      const settings = yield* ServerSettings.ServerSettingsService;
+      let unavailable = false;
+      const { read: catalogs, cached } = yield* makeHubModelCatalogs.pipe(
+        Effect.provideService(ServerSettings.ServerSettingsService, {
+          ...settings,
+          getSettings: Effect.suspend(() =>
+            unavailable
+              ? Effect.fail(
+                  new ServerSettingsError({
+                    settingsPath: "<memory>",
+                    operation: "normalize",
+                    cause: new Error("unavailable"),
+                  }),
+                )
+              : settings.getSettings,
+          ),
+        }),
+      );
+      assert.deepEqual(yield* catalogs, [{ url: HUB, models: [{ id: "cliproxyapi/first" }] }]);
+      unavailable = true;
+      assert.deepEqual(yield* cached, yield* catalogs);
+      unavailable = false;
+      assert.equal(hub.reads.length, 1);
+      // The cached read answers from the last read without asking the hub.
+      assert.deepEqual(yield* cached, [{ url: HUB, models: [{ id: "cliproxyapi/first" }] }]);
       assert.equal(hub.reads.length, 1);
 
       yield* TestClock.adjust(Duration.seconds(59));
@@ -127,7 +156,7 @@ it.effect(
     );
     return Effect.gen(function* () {
       const settings = yield* ServerSettings.ServerSettingsService;
-      const catalogs = yield* makeHubModelCatalogs;
+      const { read: catalogs, cached } = yield* makeHubModelCatalogs;
 
       // Two identical sources at HUB read once; OTHER_HUB reads once.
       assert.deepEqual(modelsOnly(yield* catalogs), [
@@ -138,13 +167,30 @@ it.effect(
 
       // Removal drops cached catalog without re-reading.
       yield* settings.updateSettings({ usageLimitSources: { [sourceId("other")]: null } });
+      assert.deepEqual(modelsOnly(yield* cached), [["cliproxyapi/gpt-6.2-sol"]]);
       assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/gpt-6.2-sol"]]);
       assert.equal(hub.reads.length, 2);
+
+      const nested = `${HUB}/v1`;
+      const withNested = [
+        { url: HUB, models: [{ id: "cliproxyapi/gpt-6.2-sol" }] },
+        { url: nested, models: [] },
+      ];
+      yield* settings.updateSettings({
+        usageLimitSources: { [sourceId("other")]: hubConfig(nested) },
+      });
+      assert.deepEqual(yield* cached, withNested);
+      assert.deepEqual(yield* catalogs, withNested);
+      hub.answers.set(nested, { models: [] });
+      yield* TestClock.adjust(Duration.seconds(15));
+      assert.deepEqual(yield* catalogs, withNested);
+      yield* settings.updateSettings({ usageLimitSources: { [sourceId("other")]: null } });
 
       // Valid 200 empty list replaces stale models.
       hub.answers.set(HUB, { models: [] });
       yield* TestClock.adjust(Duration.seconds(60));
-      assert.deepEqual(yield* catalogs, []);
+      const empty = [{ url: HUB, models: [] }];
+      assert.deepEqual(yield* catalogs, empty);
 
       // Re-populate, then clear managementKey -> drops immediately.
       hub.answers.set(HUB, { models: ["cliproxyapi/fresh"] });
@@ -156,7 +202,7 @@ it.effect(
           [sourceId("duplicate")]: null,
         },
       });
-      assert.deepEqual(yield* catalogs, []);
+      assert.deepEqual(yield* catalogs, empty);
 
       // Rekeying while failing must NOT retain previous credential's models.
       yield* settings.updateSettings({
@@ -167,7 +213,8 @@ it.effect(
       yield* settings.updateSettings({
         usageLimitSources: { [sourceId("primary")]: hubConfig(HUB, true, "key-b") },
       });
-      assert.deepEqual(yield* catalogs, []);
+      assert.deepEqual(yield* cached, empty);
+      assert.deepEqual(yield* catalogs, empty);
 
       // Rekeying or disabling mid-refresh discards stale in-flight response.
       hub.answers.set(HUB, { models: ["cliproxyapi/from-key-c"] });
@@ -181,7 +228,7 @@ it.effect(
           })
           .pipe(Effect.asVoid, Effect.orDie),
       );
-      assert.deepEqual(yield* catalogs, []);
+      assert.deepEqual(yield* catalogs, empty);
       hub.setOnRead(undefined);
       assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/from-key-c"]]);
 
@@ -201,10 +248,41 @@ it.effect(
           [sourceId("working")]: hubConfig(HUB, true, "good-key"),
         },
       });
-      hub.answers.set(HUB, { models: ["cliproxyapi/from-working-key"] });
+      hub.answers.set(HUB, {
+        models: [
+          { id: "cliproxyapi/from-working-key", service_tiers: [{ id: "priority", name: "Fast" }] },
+        ],
+      });
       const prevReads = hub.reads.length;
-      assert.deepEqual(yield* catalogs, [{ url: HUB, models: ["cliproxyapi/from-working-key"] }]);
+      assert.deepEqual(yield* catalogs, [
+        {
+          url: HUB,
+          models: [
+            {
+              id: "cliproxyapi/from-working-key",
+              serviceTiers: [{ id: "priority", name: "Fast" }],
+            },
+          ],
+        },
+      ]);
       assert.equal(hub.reads.length - prevReads, 2);
+
+      // The first credential stops working while a second one serves the same mount.
+      hub.answers.set(HUB, "failing");
+      yield* TestClock.adjust(Duration.seconds(60));
+      yield* catalogs;
+      hub.answers.set(HUB, { models: ["cliproxyapi/from-working-key", "added"] });
+      yield* settings.updateSettings({
+        usageLimitSources: {
+          [sourceId("alias")]: hubConfig(`${HUB}/management.html`, true, "new-key"),
+        },
+      });
+      assert.deepEqual(yield* catalogs, [
+        { url: HUB, models: [{ id: "cliproxyapi/from-working-key" }, { id: "added" }] },
+      ]);
+      hub.answers.set(HUB, { models: [{ id: " " }] });
+      yield* TestClock.adjust(Duration.seconds(60));
+      assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/from-working-key", "added"]]);
     }).pipe(Effect.provide(hub.layer));
   },
 );
@@ -221,7 +299,7 @@ it.effect("keeps last-known-good models on a transient secret lookup failure", (
     { getSecret: () => resolvedSecret },
   );
   return Effect.gen(function* () {
-    const catalogs = yield* makeHubModelCatalogs;
+    const { read: catalogs } = yield* makeHubModelCatalogs;
     assert.deepEqual(modelsOnly(yield* catalogs), [["cliproxyapi/gpt-6.2-sol"]]);
     assert.equal(hub.reads.length, 1);
 

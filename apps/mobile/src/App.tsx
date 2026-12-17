@@ -60,7 +60,6 @@ import { environmentShell } from "./state/shell";
 import { OverlayPortalHost } from "./components/ui/OverlayPortal";
 import { shouldHandleAppLink, restoreDraftLinkState } from "./lib/appLinking";
 import { hasCloudPublicConfig } from "./features/cloud/publicConfig";
-import { takeScheduledTaskNewLink } from "./features/settings/scheduled-task-editor-state";
 import {
   pairingFormLinkAction,
   startDevAutoConnect,
@@ -129,7 +128,6 @@ function getAppStateFromPath(path: string, options: Parameters<typeof getStateFr
     takeNewTaskPromptLink,
     withoutPairingTarget,
     startDevAutoConnect,
-    takeScheduledTaskNewLink,
   );
 }
 

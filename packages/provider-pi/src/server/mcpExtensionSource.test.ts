@@ -10,12 +10,14 @@ import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server
 import { PI_T3_MCP_EXTENSION_SOURCE, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
 import { loadMcpBridge } from "./mcpBridge.testkit.ts";
 
+type PiModelRef = { provider: string; id?: string; baseUrl?: string };
+
 type RequestHook = (
   event: { payload: unknown },
-  ctx: { model: { provider: string; serviceTiers?: ReadonlyArray<{ id: string }> } },
+  ctx: { model: PiModelRef },
 ) => Record<string, unknown> | undefined;
 
-type CommandHandler = (args: string) => Promise<void>;
+type CommandHandler = (args: string, ctx: { model: PiModelRef | undefined }) => Promise<void>;
 
 interface SkillCommand {
   readonly name: string;
@@ -553,7 +555,7 @@ async function loadRequestHook() {
     ),
   );
   await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
-    process: { env: {} },
+    process: { env: { T3_PI_TIER_CHANNEL: "channel" } },
     pi: {
       on: (name: string, handler: RequestHook) => handlers.set(name, handler),
       registerCommand: (name: string, options: { handler: CommandHandler }) =>
@@ -564,29 +566,30 @@ async function loadRequestHook() {
   const setServiceTier = commands.get(PI_T3_SERVICE_TIER_COMMAND);
   assert.isDefined(hook);
   assert.isDefined(setServiceTier);
-  return Object.assign(hook!, { setServiceTier: setServiceTier! });
+  return Object.assign(hook!, {
+    command: (args: string, model: PiModelRef) => setServiceTier!(args, { model }),
+  });
 }
 
 describe("Pi service tier", () => {
-  it("sends only a tier the active model advertises, until Standard clears it", async () => {
+  it("sends the tier only for the model it was set on, until Standard clears it", async () => {
     const hook = await loadRequestHook();
-    const sol = {
-      provider: "columbia-codex",
-      serviceTiers: [{ id: "priority" }, { id: "ultrafast" }],
-    };
+    const sol = { provider: "cliproxyapi", id: "gpt-6.1-sol", baseUrl: "http://hub.test/v1" };
     const payload = { model: "gpt-6.1-sol", reasoning: { effort: "high" } };
     assert.isUndefined(hook({ payload }, { model: sol }));
 
-    await hook.setServiceTier("priority");
+    await hook.command("unadvertised", sol);
+    assert.isUndefined(hook({ payload }, { model: sol }));
+    await hook.command("channel priority", sol);
+    await hook.command("unadvertised", sol);
     assert.deepEqual(hook({ payload }, { model: sol }), { ...payload, service_tier: "priority" });
+    assert.isUndefined(hook({ payload: { ...payload, model: "redirected" } }, { model: sol }));
+    assert.isUndefined(hook({ payload }, { model: { provider: "cliproxyapi", id: "other" } }));
+    assert.isUndefined(hook({ payload }, { model: { ...sol, baseUrl: "http://elsewhere/v1" } }));
+    assert.isUndefined(hook({ payload }, { model: { provider: "anthropic", id: "gpt-6.1-sol" } }));
 
-    await hook.setServiceTier("ultrafast");
-    assert.equal(hook({ payload }, { model: sol })?.service_tier, "ultrafast");
-    const fastOnly = { provider: "columbia-codex", serviceTiers: [{ id: "priority" }] };
-    assert.isUndefined(hook({ payload }, { model: fastOnly }));
-    assert.isUndefined(hook({ payload }, { model: { provider: "anthropic" } }));
-
-    await hook.setServiceTier("");
+    await hook.command("channel", sol);
+    await hook.command("unadvertised", sol);
     assert.isUndefined(hook({ payload }, { model: sol }));
   });
 });

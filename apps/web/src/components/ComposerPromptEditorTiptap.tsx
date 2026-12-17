@@ -667,7 +667,7 @@ function ComposerCitationNodeView({ node, editor, getPos }: NodeViewProps) {
   );
 }
 
-const ComposerContextReferenceExtension = Node.create({
+export const ComposerContextReferenceExtension = Node.create({
   name: "composer-context-reference",
   group: "inline",
   inline: true,

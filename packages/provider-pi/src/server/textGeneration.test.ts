@@ -210,33 +210,55 @@ it.effect("reports why the repaired reply also failed", () =>
   }),
 );
 
-it.effect("selects the provider and id Pi reported when the provider contains a slash", () =>
+it.effect("only uses a saved Fast flag for an untiered pair on the same hub", () =>
   Effect.gen(function* () {
     const provider = "llama-server=http://127.0.0.1:8080";
-    const pi = yield* makeFakePi(
-      JSON.stringify({ subject: "Update README", body: "" }),
-      undefined,
-      [],
-      [{ provider, id: "qwen3" }],
-    );
-    const textGeneration = yield* makePiTextGeneration(
-      { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
-      {},
-    ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, pi.spawner));
+    for (const [mount, tiered, expected] of [
+      ["other", false, "qwen3"],
+      ["team", false, "qwen3:fast"],
+      ["team", true, "qwen3"],
+    ] as const) {
+      const pi = yield* makeFakePi(
+        JSON.stringify({ subject: "Update README", body: "" }),
+        undefined,
+        [],
+        [
+          { provider, id: "qwen3", baseUrl: "https://example.org/team/v1" },
+          { provider, id: "qwen3:fast", baseUrl: `https://example.org/${mount}/v1` },
+        ],
+      );
+      const textGeneration = yield* makePiTextGeneration(
+        { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
+        {},
+        undefined,
+        Effect.succeed(
+          tiered
+            ? [
+                {
+                  url: "https://example.org/team",
+                  models: [{ id: "qwen3", serviceTiers: [{ id: "fast", name: "Fast" }] }],
+                },
+              ]
+            : [],
+        ),
+      ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, pi.spawner));
 
-    yield* textGeneration.generateCommitMessage({
-      cwd: process.cwd(),
-      branch: "main",
-      stagedSummary: "M README.md",
-      stagedPatch: "diff --git a/README.md b/README.md",
-      modelSelection: createModelSelection(ProviderInstanceId.make("pi"), `${provider}/qwen3`),
-    });
+      yield* textGeneration.generateCommitMessage({
+        cwd: process.cwd(),
+        branch: "main",
+        stagedSummary: "M README.md",
+        stagedPatch: "diff --git a/README.md b/README.md",
+        modelSelection: createModelSelection(ProviderInstanceId.make("pi"), `${provider}/qwen3`, [
+          { id: "fastMode", value: true },
+        ]),
+      });
 
-    const setModel = pi.received.find((record) => record["type"] === "set_model");
-    assert.deepEqual(
-      { provider: setModel?.["provider"], modelId: setModel?.["modelId"] },
-      { provider, modelId: "qwen3" },
-    );
+      const setModel = pi.received.find((record) => record["type"] === "set_model");
+      assert.deepEqual(
+        { provider: setModel?.["provider"], modelId: setModel?.["modelId"] },
+        { provider, modelId: expected },
+      );
+    }
   }),
 );
 

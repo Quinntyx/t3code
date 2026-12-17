@@ -52,10 +52,12 @@ import type { SidebarRouteReveal } from "./sidebar/routeReveal";
 import { useSidebarStageBackdropVariant } from "./SidebarStageBackdrop";
 import {
   clampThreadSidebarWidth,
+  notifyThreadSidebarWidthChange,
   resolveInitialThreadSidebarWidth,
   resolveThreadSidebarMaximumWidth,
   resolveThreadSidebarMinimumWidth,
   THREAD_MAIN_CONTENT_MIN_WIDTH,
+  THREAD_SIDEBAR_WIDTH_CHANGE_EVENT,
   THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
 } from "./threadSidebarWidth";
 import {
@@ -474,8 +476,19 @@ export function AppSidebarLayout({
     } catch (error) {
       console.error("Could not clear persisted thread sidebar width.", error);
     }
-    setSidebarWidth(resolveInitialThreadSidebarWidth(null));
+    const nextWidth = resolveInitialThreadSidebarWidth(null);
+    setSidebarWidth(nextWidth);
+    notifyThreadSidebarWidthChange(nextWidth);
   };
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors a /bots sidebar drag so both surfaces agree in this tab
+  useEffect(() => {
+    const sync = (event: Event) => {
+      const width = (event as CustomEvent<number>).detail;
+      if (typeof width === "number" && Number.isFinite(width)) setSidebarWidth(width);
+    };
+    window.addEventListener(THREAD_SIDEBAR_WIDTH_CHANGE_EVENT, sync);
+    return () => window.removeEventListener(THREAD_SIDEBAR_WIDTH_CHANGE_EVENT, sync);
+  }, []);
   const isWindowFullscreen = useSyncExternalStore(
     subscribeToWindowFullscreen,
     readWindowFullscreen,
@@ -528,7 +541,10 @@ export function AppSidebarLayout({
                   nextWidth <= currentWidth ||
                   wrapper.clientWidth - nextWidth >= THREAD_MAIN_CONTENT_MIN_WIDTH,
                 storageKey: THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
-                onResize: setSidebarWidth,
+                onResize: (nextWidth: number) => {
+                  setSidebarWidth(nextWidth);
+                  notifyThreadSidebarWidthChange(nextWidth);
+                },
               }}
               style={windowControlsInsetStyle}
             >

@@ -49,7 +49,6 @@ import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderRepl
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
-import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
@@ -173,7 +172,6 @@ const makeLaptopWith = (
       Layer.provideMerge(layerThreads),
       Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
       Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
-      Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
       Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
       Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
       Layer.provide(Layer.mock(ThreadLaunch.ThreadLaunchService)({})),
@@ -514,9 +512,13 @@ it.live("the agent asks without waiting, and the user links the box after its tu
             threadId,
             snoozedUntil: "2099-01-01T00:00:00.000Z",
           });
-          expect((yield* a.projections.getThread(threadId)).snoozedUntil).not.toBeNull();
+          expect(
+            (yield* a.projections.getThread(threadId)).snoozedEventListeners ?? [],
+          ).not.toEqual([]);
         } else {
-          expect((yield* a.projections.getThread(threadId)).snoozedUntil).toBeNull();
+          expect((yield* a.projections.getThread(threadId)).snoozedEventListeners ?? []).toEqual(
+            [],
+          );
         }
       }
 
@@ -577,7 +579,9 @@ it.live("the agent asks without waiting, and the user links the box after its tu
         threadId,
         snoozedUntil: "2099-01-01T00:00:00.000Z",
       });
-      expect((yield* a.projections.getThread(threadId)).snoozedUntil).not.toBeNull();
+      expect((yield* a.projections.getThread(threadId)).snoozedEventListeners ?? []).not.toEqual(
+        [],
+      );
 
       // The user's client mints a code on the box and picks more than the agent suggested.
       const pairing = yield* b.auth.issuePairingCredential();
@@ -587,7 +591,7 @@ it.live("the agent asks without waiting, and the user links the box after its tu
         answer: { type: "link", urls: [b.url], access: "auto", pairingCode: pairing.credential },
       });
 
-      expect((yield* a.projections.getThread(threadId)).snoozedUntil).toBeNull();
+      expect((yield* a.projections.getThread(threadId)).snoozedEventListeners ?? []).toEqual([]);
 
       const link = yield* a.links.get(box.environmentId);
       expect(Option.getOrUndefined(link)?.access).toBe("auto");

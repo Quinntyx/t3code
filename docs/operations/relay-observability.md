@@ -70,13 +70,13 @@ happened: `forwarded`, `held`, `rate_limited`, `inbox_full`, `not_found`, `paylo
 `environment_unavailable`, or `environment_timeout`. `relay.hook.endpoint_key` identifies the
 managed endpoint, and with it the environment. On a forward, `relay.hook.upstream_status` or
 `relay.hook.upstream_error` records the environment's answer, and
-`relay.hook.upstream_outcome` what it did with the request (`accepted`, `duplicate`,
-`prompt_too_long`, `queue_full`, `rejected_signature`, `expired`, `disabled`, ...), from its
+`relay.hook.upstream_outcome` what it did with the request (`accepted`, `coalesced`, `duplicate`,
+`filtered`, `rate_limited`, `queue_full`, `rejected_signature`, `rejected_token`, `expired`, `disabled`, ...), from its
 `x-t3-hook-outcome` response header. A held request's delivery records the same on its
 `relay.inbox.deliver` span. The relay sends its own `traceparent` with each forward and drops any a
 sender supplied, and signs each forward (`x-t3-relay-delivery`) so the environment trusts the
 relay's delivery id, receive time and trace context only from the relay, so on environments that export to T3 Connect, the environment's
-`ScheduledTaskService.triggerWebhook` span lands in the same trace. `relay.hook.rate_limit` says which
+`EventBusService.handleWebhook` span lands in the same trace. `relay.hook.rate_limit` says which
 budget ran out: `endpoint` or `hook`. `relay.hook.rate_limiter_failed_open` is set when the
 Cloudflare rate limiter was unavailable and the request went through unlimited.
 
