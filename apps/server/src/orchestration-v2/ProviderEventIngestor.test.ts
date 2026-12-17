@@ -2443,6 +2443,53 @@ layer("ProviderEventIngestorV2", (it) => {
     }),
   );
 
+  it.effect("applies an agent's model fallback without undoing newer thread settings", () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const rootEvent = yield* threadCreatedEvent(now);
+      if (rootEvent.type !== "thread.created") throw new Error("Expected thread fixture");
+      const saved = {
+        ...modelSelection,
+        model: "claude-opus-5-5",
+        options: [{ id: "effort", value: "high" }],
+      };
+      yield* eventSink.write({
+        events: [{ ...rootEvent, payload: { ...rootEvent.payload, modelSelection: saved } }],
+      });
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: saved.instanceId,
+        threadId: rootEvent.threadId,
+      });
+      const ingest = (from: string, to: string) =>
+        ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: saved.instanceId,
+          threadId: rootEvent.threadId,
+          event: {
+            type: "thread_model_selection.updated",
+            driver: ProviderDriverKind.make("claude"),
+            threadId: rootEvent.threadId,
+            instanceId: saved.instanceId,
+            modelChange: { from, to },
+            changes: [],
+          },
+        });
+      assert.deepEqual(
+        (yield* ingest("claude-opus-5-5", "claude-sonnet-4-6")).map((stored) => stored.event.type),
+        ["thread.model-selection-updated"],
+      );
+      assert.deepEqual((yield* projectionStore.getThread(rootEvent.threadId)).modelSelection, {
+        ...saved,
+        model: "claude-sonnet-4-6",
+      });
+      assert.deepEqual(yield* ingest("claude-opus-5-5", "claude-sonnet-4-6"), []);
+    }),
+  );
+
   it.effect(
     "recovers a missing Claude child once and preserves saved metadata on later recovery",
     () =>

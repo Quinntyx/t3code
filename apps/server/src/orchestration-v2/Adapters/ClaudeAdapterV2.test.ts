@@ -13639,6 +13639,62 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  it.effect.each(["local", "session"] as const)(
+    "follows a %s refusal fallback only for the session model",
+    (scope) =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        const opus = {
+          instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+          model: "claude-opus-5-5",
+        } satisfies ModelSelection;
+        const fallback = claudeSdkFrame({
+          type: "system",
+          subtype: "model_refusal_fallback",
+          trigger: "refusal",
+          direction: "retry",
+          scope,
+          original_model: "claude-opus-5-5",
+          fallback_model: "claude-sonnet-4-6",
+          request_id: null,
+          content: "Switched to Claude Sonnet 4.6",
+          uuid: `00000000-0000-4000-8000-00000000000${scope === "local" ? 1 : 2}`,
+          session_id: WAKE_NATIVE_SESSION,
+        });
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: DateTime.makeUnsafe("2026-12-17T00:00:00.000Z"),
+            attemptId: RunAttemptId.make(`attempt-refusal-${scope}`),
+            modelSelection: opus,
+            text: "Hello.",
+            attachments: [],
+          }),
+        );
+        yield* harness.offerAndWait(claudeSdkFrame({ ...wakeTurnInit }));
+        yield* harness.offerAndWait(fallback);
+        yield* Queue.offer(harness.sdkMessages, turnOneResult);
+        yield* Queue.take(harness.terminalReceipts);
+        assert.deepEqual(
+          harness.events.flatMap((event) =>
+            event.type === "thread_model_selection.updated" ? [event.modelChange] : [],
+          ),
+          scope === "session" ? [{ from: "claude-opus-5-5", to: "claude-sonnet-4-6" }] : [],
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   it.effect.each(["claude-haiku-4-5-20251001", "claude-sonnet-4-6"])(
     "renegotiates auto only when switching API models after fallback to default: %s",
     (nextModel) =>
