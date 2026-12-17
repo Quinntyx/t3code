@@ -401,9 +401,15 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
   it.effect("reports a malformed fragmented final line before input stream termination", () =>
     Effect.gen(function* () {
       const { stdio, input, output } = yield* makeInMemoryStdio();
+      const events: Array<CodexProtocol.CodexAppServerProtocolLogEvent> = [];
       const termination = yield* Deferred.make<CodexError.CodexAppServerError>();
       const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
         stdio,
+        logIncoming: true,
+        logger: (event) =>
+          Effect.sync(() => {
+            events.push(event);
+          }),
         onTermination: (error) => Deferred.succeed(termination, error).pipe(Effect.asVoid),
       });
       const response = yield* transport.request("thread/read", {}).pipe(Effect.forkScoped);
@@ -414,8 +420,11 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
       yield* Queue.end(input);
 
       const error = yield* Deferred.await(termination);
-      assert.instanceOf(error, CodexError.CodexAppServerProtocolParseError);
-      assert.equal(error.operation, "decode-wire-message");
+      assert.instanceOf(error, CodexError.CodexAppServerInputStreamEndedError);
+      const decodeFailure = events.find(({ stage }) => stage === "decode_failed");
+      assert.exists(decodeFailure);
+      const payload = decodeFailure.payload as Record<string, unknown>;
+      assert.equal(payload.operation, "decode-wire-message");
       const responseError = yield* Fiber.join(response).pipe(
         Effect.match({
           onFailure: (failure) => failure,
@@ -811,8 +820,14 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
         onTermination: (error) => Deferred.succeed(termination, error).pipe(Effect.asVoid),
       });
 
-      yield* Queue.offer(input, encoder.encode(`{"secret":"${secret}"\n`));
-      yield* Deferred.await(termination);
+      yield* Queue.offer(
+        input,
+        encoder.encode(
+          `{"secret":"${secret}"\n`.repeat(CodexProtocol.MAX_CONSECUTIVE_STRAY_LINES + 1),
+        ),
+      );
+      const error = yield* Deferred.await(termination);
+      assert.instanceOf(error, CodexError.CodexAppServerProtocolParseError);
 
       const event = events.find(({ stage }) => stage === "decode_failed");
       assert.exists(event);
@@ -838,9 +853,14 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
         onTermination: (error) => Deferred.succeed(termination, error).pipe(Effect.asVoid),
       });
 
+      const unroutable = encodeUnknownJsonString({
+        id: true,
+        method: "thread/start",
+        params: { token: secret },
+      });
       yield* Queue.offer(
         input,
-        encodeJsonl({ id: true, method: "thread/start", params: { token: secret } }),
+        encoder.encode(`${unroutable}\n`.repeat(CodexProtocol.MAX_CONSECUTIVE_STRAY_LINES + 1)),
       );
 
       const error = yield* Deferred.await(termination);
