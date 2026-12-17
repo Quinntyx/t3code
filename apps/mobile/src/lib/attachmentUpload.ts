@@ -163,8 +163,15 @@ function uploadedReference(
       };
 }
 
-function attachmentUploadInput(attachment: DraftComposerAttachment) {
+function attachmentUploadInput(attachment: DraftComposerAttachment, asFile = false) {
   const fields = { name: attachment.name, sizeBytes: attachment.sizeBytes };
+  if (asFile) {
+    return {
+      type: "file" as const,
+      ...fields,
+      mimeType: composerAttachmentWireMimeType(attachment),
+    };
+  }
   return isComposerImageAttachment(attachment)
     ? { ...fields, mimeType: supportedImageWireMimeType(attachment) }
     : { type: "file" as const, ...fields, mimeType: attachment.mimeType };
@@ -279,6 +286,7 @@ export const uploadComposerAttachment = Effect.fn("uploadComposerAttachment")(fu
   environmentId: EnvironmentId,
   attachment: DraftComposerAttachment,
   onProgress?: (progress: number) => void,
+  options?: { readonly asFile?: boolean },
 ) {
   yield* Effect.try({
     try: () => requireUploadAccess(environmentId),
@@ -315,7 +323,7 @@ export const uploadComposerAttachment = Effect.fn("uploadComposerAttachment")(fu
     createUploadUrl: attachmentEnvironment.createUploadUrl,
     remove: attachmentEnvironment.remove,
     environmentId,
-    upload: attachmentUploadInput(attachment),
+    upload: attachmentUploadInput(attachment, options?.asFile === true),
     // Resolve at transfer time; reconnects may change the base URL.
     resolveUploadUrl: (relativeUrl) => {
       if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return null;

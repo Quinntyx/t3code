@@ -108,6 +108,9 @@ it("finds an account by name or by its address", () => {
   assert.equal(findAercAccount(accounts, "ada@school.edu")?.name, "school");
   assert.equal(findAercAccount(accounts, "Someone <ADA@gmail.com>")?.name, "gmail");
   assert.isUndefined(findAercAccount(accounts, "ada@elsewhere.org"));
+  const approved = { name: accounts[0]!.name, from: accounts[0]!.from };
+  assert.equal(findAercAccount(accounts, approved), accounts[0]);
+  assert.isUndefined(findAercAccount([{ ...accounts[0]!, from: "changed@example.org" }], approved));
 });
 
 it("describes how each account sends, or why it can't, without its password", () => {

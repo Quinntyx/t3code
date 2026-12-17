@@ -311,19 +311,22 @@ export async function createComposerFileAttachment(input: {
 
 export async function pickComposerFiles(input: {
   readonly existingCount: number;
+  readonly maxAttachments?: number;
   readonly maxBytes?: number;
+  readonly preserveOriginalImages?: boolean;
   readonly acceptSelection?: () => boolean;
 }): Promise<{
   readonly files: ReadonlyArray<DraftComposerAttachment>;
   readonly error: string | null;
 }> {
-  const remainingSlots = PROVIDER_SEND_TURN_MAX_ATTACHMENTS - input.existingCount;
+  const maxAttachments = input.maxAttachments ?? PROVIDER_SEND_TURN_MAX_ATTACHMENTS;
+  const remainingSlots = maxAttachments - input.existingCount;
   if (remainingSlots <= 0) {
     return {
       files: [],
       error: m(
         msg("You can attach up to {max} files per message.", {
-          max: PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+          max: maxAttachments,
         }),
       ),
     };
@@ -361,7 +364,9 @@ export async function pickComposerFiles(input: {
     // SAF can return blank display names, but the wire contract rejects them; fill before persisting.
     const name = file.name.trim().length > 0 ? file.name : "file";
     try {
-      const mimeType = imageMimeType({ name, mimeType: file.mimeType ?? "" });
+      const mimeType = input.preserveOriginalImages
+        ? null
+        : imageMimeType({ name, mimeType: file.mimeType ?? "" });
       const attachment = await createComposerFileAttachment({
         uri: file.uri,
         name,
@@ -404,7 +409,7 @@ export async function pickComposerFiles(input: {
   if (exceededAttachmentLimit) {
     error = m(
       msg("You can attach up to {max} files per message.", {
-        max: PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+        max: maxAttachments,
       }),
     );
   }
@@ -432,19 +437,22 @@ export async function pickComposerImages(input: { readonly existingCount: number
 
 export async function pickComposerMedia(input: {
   readonly existingCount: number;
+  readonly maxAttachments?: number;
   readonly maxVideoBytes?: number;
+  readonly maxBytes?: number;
   readonly acceptSelection?: () => boolean;
 }): Promise<{
   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
   readonly error: string | null;
 }> {
-  const remainingSlots = PROVIDER_SEND_TURN_MAX_ATTACHMENTS - input.existingCount;
+  const maxAttachments = input.maxAttachments ?? PROVIDER_SEND_TURN_MAX_ATTACHMENTS;
+  const remainingSlots = maxAttachments - input.existingCount;
   if (remainingSlots <= 0) {
     return {
       attachments: [],
       error: m(
         msg("You can attach up to {max} attachments per message.", {
-          max: PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+          max: maxAttachments,
         }),
       ),
     };
@@ -496,7 +504,7 @@ export async function pickComposerMedia(input: {
     if (attachments.length >= remainingSlots) {
       error = m(
         msg("You can attach up to {max} attachments per message.", {
-          max: PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+          max: maxAttachments,
         }),
       );
       break;
@@ -531,6 +539,9 @@ export async function pickComposerMedia(input: {
       continue;
     }
 
+    const maxImageBytes = clampFileAttachmentUploadBytes(
+      input.maxBytes ?? PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+    );
     const name = asset.fileName?.trim() || "image";
     // Android content streams can exceed their reported size; measure the file before loading bytes into JS.
     let sourceBytes: number | null = null;
@@ -546,7 +557,7 @@ export async function pickComposerMedia(input: {
       isProviderSendTurnSupportedImageMimeType(mimeType) &&
       sourceBytes !== null &&
       sourceBytes > 0 &&
-      sourceBytes <= PROVIDER_SEND_TURN_MAX_IMAGE_BYTES
+      sourceBytes <= maxImageBytes
         ? mimeType
         : null;
 
@@ -581,17 +592,17 @@ export async function pickComposerMedia(input: {
     }
 
     const sizeBytes = estimateBase64ByteSize(image.base64);
-    if (sizeBytes <= 0 || sizeBytes > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
-      error = m(msg("''{name}'' exceeds the 10 MB attachment limit.", { name }));
+    if (sizeBytes <= 0 || sizeBytes > maxImageBytes) {
+      const maxMb = Math.max(1, Math.round(maxImageBytes / (1024 * 1024)));
+      error =
+        maxImageBytes === PROVIDER_SEND_TURN_MAX_IMAGE_BYTES
+          ? m(msg("''{name}'' exceeds the 10 MB attachment limit.", { name }))
+          : m(msg("''{name}'' exceeds the {maxMb} MB attachment limit.", { name, maxMb }));
       continue;
     }
 
     try {
-      const fileUri = await persistComposerAttachmentFile(
-        image.uri,
-        image.name,
-        PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
-      );
+      const fileUri = await persistComposerAttachmentFile(image.uri, image.name, maxImageBytes);
       attachments.push(
         await ownedComposerImageAttachment({ fileUri, name: image.name, mimeType: image.mimeType }),
       );

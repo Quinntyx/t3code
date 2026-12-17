@@ -151,9 +151,36 @@ it.effect(
       assert.isTrue(Exit.isFailure(deferredSettle));
 
       const editedDraft = { ...draft, subject: "Office hours (Tue)" };
+      const attempt = {
+        type: "email_request.record",
+        threadId,
+        runId: run.id,
+        nodeId: run.rootNodeId!,
+        turnItemId,
+        accounts,
+        draft,
+        emailStatus: "pending",
+        expectedEmailStatus: "pending",
+        expectedDraftRevision: 1,
+        deliveryAttemptId: "attempt-one",
+      } as const;
+      yield* orchestrator.dispatch({ ...attempt, commandId: CommandId.make("begin-send") });
+      const saved = (yield* projections.getThreadRecords(threadId, ["turnItems"], {
+        turnItemTypes: ["email_request"],
+      })).turnItems.find((candidate) => candidate.id === turnItemId);
+      assert.equal(saved?.type === "email_request" ? saved.deliveryAttemptId : null, "attempt-one");
+      const duplicate = yield* Effect.exit(
+        orchestrator.dispatch({
+          ...attempt,
+          commandId: CommandId.make("duplicate-send"),
+          deliveryAttemptId: "attempt-two",
+        }),
+      );
+      assert.isTrue(Exit.isFailure(duplicate));
       yield* orchestrator.dispatch({
         type: "email_request.record",
         commandId: CommandId.make("record-email-sent"),
+        expectedDeliveryAttemptId: "attempt-one",
         threadId,
         runId: run.id,
         nodeId: run.rootNodeId!,
@@ -231,4 +258,131 @@ it.effect("manual settle and archive close open email cards and clear waiting st
       "cancelled",
     );
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "allows pending draft revisions and agentSeenRevision updates while keeping initialDraft",
+  () =>
+    Effect.gen(function* () {
+      const { orchestrator, projections, threadId, run, turnItemId } =
+        yield* seedPendingDraft("revisions");
+      const userEdited = { ...draft, body: "User edited body" };
+      yield* orchestrator.dispatch({
+        type: "email_request.record",
+        commandId: CommandId.make("record-email-user-edit"),
+        threadId,
+        runId: run.id,
+        nodeId: run.rootNodeId!,
+        turnItemId,
+        accounts,
+        draft: userEdited,
+        draftRevision: 2,
+        agentSeenRevision: 1,
+        lastEditedBy: "user",
+        emailStatus: "pending",
+      });
+      const afterUser = (yield* projections.getThreadRecords(threadId, ["turnItems"], {
+        turnItemTypes: ["email_request"],
+      })).turnItems[0];
+      assert.equal(afterUser?.type, "email_request");
+      if (afterUser?.type === "email_request") {
+        assert.equal(afterUser.draft.body, "User edited body");
+        assert.equal(afterUser.initialDraft?.body, draft.body);
+        assert.equal(afterUser.draftRevision, 2);
+        assert.equal(afterUser.agentSeenRevision, 1);
+        assert.equal(afterUser.lastEditedBy, "user");
+      }
+
+      yield* orchestrator.dispatch({
+        type: "email_request.record",
+        commandId: CommandId.make("record-email-agent-read"),
+        threadId,
+        runId: run.id,
+        nodeId: run.rootNodeId!,
+        turnItemId,
+        accounts,
+        draft: userEdited,
+        draftRevision: 2,
+        agentSeenRevision: 2,
+        lastEditedBy: "user",
+        emailStatus: "pending",
+      });
+      const afterRead = (yield* projections.getThreadRecords(threadId, ["turnItems"], {
+        turnItemTypes: ["email_request"],
+      })).turnItems[0];
+      assert.equal(afterRead?.type === "email_request" ? afterRead.agentSeenRevision : null, 2);
+
+      // A stale command with a lower draftRevision must never downgrade draftRevision or overwrite draft.
+      yield* orchestrator.dispatch({
+        type: "email_request.record",
+        commandId: CommandId.make("record-email-stale-downgrade"),
+        threadId,
+        runId: run.id,
+        nodeId: run.rootNodeId!,
+        turnItemId,
+        accounts,
+        draft: { ...draft, body: "Stale downgrade body" },
+        draftRevision: 1,
+        agentSeenRevision: 3,
+        lastEditedBy: "agent",
+        emailStatus: "pending",
+      });
+      const afterStale = (yield* projections.getThreadRecords(threadId, ["turnItems"], {
+        turnItemTypes: ["email_request"],
+      })).turnItems[0];
+      assert.equal(afterStale?.type, "email_request");
+      if (afterStale?.type === "email_request") {
+        assert.equal(afterStale.draftRevision, 2);
+        assert.equal(afterStale.draft.body, "User edited body");
+      }
+
+      // Guarded record with stale expectedDraftRevision fails instead of succeeding as a no-op.
+      const revMismatch = yield* orchestrator
+        .dispatch({
+          type: "email_request.record",
+          commandId: CommandId.make("record-email-rev-mismatch"),
+          threadId,
+          runId: run.id,
+          nodeId: run.rootNodeId!,
+          turnItemId,
+          accounts,
+          draft: { ...draft, body: "Conflicting body" },
+          draftRevision: 3,
+          agentSeenRevision: 2,
+          lastEditedBy: "user",
+          emailStatus: "pending",
+          expectedEmailStatus: "pending",
+          expectedDraftRevision: 1,
+        })
+        .pipe(Effect.flip);
+      assert.equal(revMismatch._tag, "OrchestratorDispatchError");
+      assert.include(String(revMismatch.cause), "email_request_revision_mismatch:2");
+
+      // After thread settle cancels the pending draft, a guarded pending/discard update fails.
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("settle-for-guard"),
+        threadId,
+      });
+      const statusMismatch = yield* orchestrator
+        .dispatch({
+          type: "email_request.record",
+          commandId: CommandId.make("record-email-after-cancel"),
+          threadId,
+          runId: run.id,
+          nodeId: run.rootNodeId!,
+          turnItemId,
+          accounts,
+          draft: userEdited,
+          draftRevision: 3,
+          agentSeenRevision: 2,
+          lastEditedBy: "user",
+          emailStatus: "discarded",
+          expectedEmailStatus: "pending",
+          expectedDraftRevision: 2,
+        })
+        .pipe(Effect.flip);
+      assert.equal(statusMismatch._tag, "OrchestratorDispatchError");
+      assert.include(String(statusMismatch.cause), "email_request_status_mismatch:cancelled");
+    }).pipe(Effect.provide(layerTest)),
 );

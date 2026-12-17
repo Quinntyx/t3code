@@ -823,6 +823,39 @@ describe("prepareTurnAttachments", () => {
       expect(removeCallsFor("pending-existing-pdf")).toBe(0);
     }),
   );
+
+  it.effect(
+    "uploads image attachments with type: 'file' when asFile is requested (25 MiB email path)",
+    () =>
+      Effect.gen(function* () {
+        const largeEmailPhoto: DraftComposerAttachment = {
+          ...fileBackedImage,
+          id: "email-photo-15m",
+          name: "photo.jpg",
+          mimeType: "image/jpeg",
+          sizeBytes: 15 * 1024 * 1024,
+        };
+        const uploadedId = yield* uploadComposerAttachment(
+          environmentId,
+          largeEmailPhoto,
+          undefined,
+          { asFile: true },
+        );
+        expect(uploadedId).toBe(MINTED_ID);
+        const createCall = mocks.runAtomCommand.mock.calls.find(
+          (call) => call[1] === mocks.createUploadUrl,
+        );
+        expect(createCall?.[2]).toEqual({
+          environmentId,
+          input: {
+            type: "file",
+            name: "photo.jpg",
+            mimeType: "image/jpeg",
+            sizeBytes: 15 * 1024 * 1024,
+          },
+        });
+      }),
+  );
 });
 
 describe("releasePendingAttachmentUploads", () => {

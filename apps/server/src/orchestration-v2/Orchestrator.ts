@@ -11872,8 +11872,90 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const nodeId = existing?.nodeId ?? command.nodeId;
       const now = yield* DateTime.now;
       const pending = command.emailStatus === "pending";
+      const existingDraftRevision = existing?.draftRevision ?? 1;
+      const existingAgentSeenRevision = existing?.agentSeenRevision ?? existingDraftRevision;
+      if (
+        command.expectedEmailStatus !== undefined &&
+        (existing === undefined || existing.emailStatus !== command.expectedEmailStatus)
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `email_request_status_mismatch:${existing?.emailStatus ?? "missing"}`,
+        });
+      }
+      if (
+        command.expectedDraftRevision !== undefined &&
+        (existing === undefined || existingDraftRevision !== command.expectedDraftRevision)
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `email_request_revision_mismatch:${existingDraftRevision}`,
+        });
+      }
+      if (existing?.deliveryAttemptId !== command.expectedDeliveryAttemptId) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "email_request_delivery_attempt_mismatch",
+        });
+      }
+      const candidateDraftRevision = command.draftRevision ?? existingDraftRevision;
+      const candidateAgentSeenRevision = command.agentSeenRevision ?? existingAgentSeenRevision;
+      const pendingRevisionAdvances =
+        existing !== undefined &&
+        existing.emailStatus === "pending" &&
+        pending &&
+        candidateDraftRevision >= existingDraftRevision &&
+        candidateAgentSeenRevision >= existingAgentSeenRevision &&
+        (candidateDraftRevision > existingDraftRevision ||
+          candidateAgentSeenRevision > existingAgentSeenRevision);
       const unchanged =
-        existing !== undefined && !emailRecordReplaces(existing.emailStatus, command.emailStatus);
+        existing !== undefined &&
+        !pendingRevisionAdvances &&
+        existing.deliveryAttemptId === command.deliveryAttemptId &&
+        !emailRecordReplaces(existing.emailStatus, command.emailStatus);
+      const nextInitialDraft = existing?.initialDraft ?? command.initialDraft ?? existing?.draft;
+      const nextLastAgentDraft =
+        command.lastAgentDraft ?? existing?.lastAgentDraft ?? nextInitialDraft;
+      const nextDraftRevision = pendingRevisionAdvances
+        ? candidateDraftRevision
+        : Math.max(candidateDraftRevision, existingDraftRevision);
+      const nextAgentSeenRevision = pendingRevisionAdvances
+        ? candidateAgentSeenRevision
+        : Math.max(candidateAgentSeenRevision, existingAgentSeenRevision);
+      const nextLastEditedBy = command.lastEditedBy ?? existing?.lastEditedBy;
+      const nextDraft =
+        pendingRevisionAdvances && candidateDraftRevision === existingDraftRevision
+          ? existing.draft
+          : command.draft;
+      const retainByStorageId = new Map<
+        string,
+        NonNullable<(typeof nextDraft)["attachments"]>[number]
+      >();
+      if (pending) {
+        for (const list of [
+          existing?.retainedAttachments,
+          existing?.draft.attachments,
+          nextDraft.attachments,
+        ]) {
+          if (!list) continue;
+          for (const att of list) {
+            const storageId =
+              att.source.kind === "uploaded"
+                ? att.source.attachmentId
+                : att.source.stagedAttachmentId;
+            if (storageId === undefined || storageId.startsWith("pending-")) continue;
+            retainByStorageId.set(storageId, att);
+          }
+        }
+      }
+      const nextRetainedAttachments = pending
+        ? Array.from(retainByStorageId.values())
+        : command.emailStatus === "cancelled"
+          ? (existing?.retainedAttachments ?? [])
+          : [];
       const turnItem: OrchestrationV2TurnItem = unchanged
         ? existing
         : {
@@ -11899,14 +11981,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : command.emailStatus === "sent"
                 ? "completed"
                 : "cancelled",
-            title: command.draft.subject || "Email",
+            title: nextDraft.subject || "Email",
             startedAt: existing?.startedAt ?? now,
             completedAt: pending ? null : now,
             updatedAt: now,
             type: "email_request",
             accounts: command.accounts,
-            draft: command.draft,
+            draft: nextDraft,
+            ...(nextInitialDraft === undefined ? {} : { initialDraft: nextInitialDraft }),
+            ...(nextLastAgentDraft === undefined ? {} : { lastAgentDraft: nextLastAgentDraft }),
+            ...(nextRetainedAttachments.length > 0
+              ? { retainedAttachments: nextRetainedAttachments }
+              : {}),
+            draftRevision: nextDraftRevision,
+            agentSeenRevision: nextAgentSeenRevision,
+            ...(nextLastEditedBy === undefined ? {} : { lastEditedBy: nextLastEditedBy }),
             emailStatus: command.emailStatus,
+            ...(command.deliveryAttemptId === undefined
+              ? {}
+              : { deliveryAttemptId: command.deliveryAttemptId }),
+            ...(command.rejectedRecipients === undefined
+              ? {}
+              : { rejectedRecipients: command.rejectedRecipients }),
             ...(command.edited === undefined ? {} : { edited: command.edited }),
           };
       if (
@@ -12348,7 +12444,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         })
         .pipe(mapDispatchError(input.command));
       for (const item of turnItems) {
-        if (item.type !== "email_request" || item.emailStatus !== "pending") continue;
+        if (
+          item.type !== "email_request" ||
+          item.emailStatus !== "pending" ||
+          item.deliveryAttemptId !== undefined
+        )
+          continue;
         yield* emit(
           input.events,
           input.command,

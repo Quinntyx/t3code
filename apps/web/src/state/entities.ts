@@ -29,6 +29,7 @@ import type {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import type { EmailRequestItem } from "@t3tools/client-runtime/email-request";
 import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
 import { Atom } from "effect/reactivity";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -45,6 +46,12 @@ import { m } from "../i18n/messages";
 
 const EMPTY_THREAD_REFS: ReadonlyArray<ScopedThreadRef> = Object.freeze([]);
 const EMPTY_VISIBLE_TURN_ITEMS: ReadonlyArray<OrchestrationV2ProjectedTurnItem> = Object.freeze([]);
+const EMPTY_PENDING_EMAIL_REQUESTS_ATOM = Atom.make<ReadonlyArray<EmailRequestItem>>(
+  Object.freeze([]),
+).pipe(Atom.withLabel("web-pending-email-requests:empty"));
+const FALSE_BOOLEAN_ATOM = Atom.make(false).pipe(
+  Atom.withLabel("web-pending-email-requests-loaded:empty"),
+);
 
 const EMPTY_PROJECT_ATOM = Atom.make<EnvironmentProject | null>(null).pipe(
   Atom.withLabel("web-project:empty"),
@@ -277,6 +284,26 @@ export function useQuietThreadVisibleTurnItems(
     ref === null
       ? EMPTY_VISIBLE_TURN_ITEMS_ATOM
       : environmentThreadDetails.quietVisibleTurnItemsAtom(ref),
+  );
+}
+
+/** All pending local email drafts for a thread, independent of timeline history pagination. */
+export function usePendingEmailRequests(
+  ref: ScopedThreadRef | null,
+): ReadonlyArray<EmailRequestItem> {
+  return useAtomValue(
+    ref === null
+      ? EMPTY_PENDING_EMAIL_REQUESTS_ATOM
+      : environmentThreadDetails.pendingEmailRequestsAtom(ref),
+  );
+}
+
+/** True once the thread projection is loaded, so empty pending email lists can safely prune stale sessions. */
+export function usePendingEmailRequestsLoaded(ref: ScopedThreadRef | null): boolean {
+  return useAtomValue(
+    ref === null
+      ? FALSE_BOOLEAN_ATOM
+      : environmentThreadDetails.pendingEmailRequestsLoadedAtom(ref),
   );
 }
 

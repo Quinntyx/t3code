@@ -17,6 +17,7 @@ import {
   ProviderInteractionMode,
   RuntimeMode,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -427,7 +428,7 @@ it.effect.each([
       const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
       const connected = yield* Deferred.make<void>();
       const png =
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGP4/x8AAwAB//wl3FEAAAAASUVORK5CYII=";
       const page = {
         url: "http://example.test/",
         loading: false,
@@ -529,7 +530,7 @@ it.effect("saves the uncapped screenshot while the agent sees the capped one", (
       const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
       const connected = yield* Deferred.make<void>();
       const capped =
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGP4/x8AAwAB//wl3FEAAAAASUVORK5CYII=";
       const full =
         "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAAAAABX3VL4AAAADklEQVR4nGNgYGBgYAAAAAYAAXKCmeoAAAAASUVORK5CYII=";
       const events = yield* broker.connect({ clientId: "mcp-save-client", environmentId });
@@ -2679,4 +2680,130 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       expect(yield* other.listed).toEqual(["delegate_task", "preview_open", "schedule_task"]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "emits native MCP image content blocks for email_read and read_email_draft_attachment without leaking mcpImages",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+      const scope = {
+        ...invocation,
+        email: true,
+        emailInbox: true,
+      };
+
+      const readRes = yield* server
+        .callTool({
+          name: "email_read",
+          arguments: { account: "work", messageId: "m-1", loadRemoteImages: true },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+      expect(readRes.isError, JSON.stringify(readRes)).toBe(false);
+      expect(readRes.structuredContent).not.toHaveProperty("mcpImages");
+      expect(readRes.content).toHaveLength(2);
+      expect(readRes.content[0]?.type).toBe("text");
+      if (readRes.content[0]?.type === "text") {
+        expect(readRes.content[0].text).not.toContain("mcpImages");
+      }
+      expect(readRes.content[1]).toEqual({
+        type: "image",
+        data: pngBytes,
+        mimeType: "image/png",
+      });
+
+      const draftAttRes = yield* server
+        .callTool({
+          name: "read_email_draft_attachment",
+          arguments: { attachmentId: "att-1" },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+      expect(draftAttRes.isError).toBe(false);
+      expect(draftAttRes.structuredContent).not.toHaveProperty("mcpImages");
+      expect(draftAttRes.content).toHaveLength(2);
+      expect(draftAttRes.content[1]).toEqual({
+        type: "image",
+        data: pngBytes,
+        mimeType: "image/png",
+      });
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerConnectorsToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+          Layer.provide(
+            Layer.mock(MailInbox.MailInbox)({
+              readWithMedia: () =>
+                Effect.succeed({
+                  result: {
+                    account: "work",
+                    messageId: "m-1",
+                    headers: { From: "a@example.com", Subject: "Logo" },
+                    headersTruncated: false,
+                    tags: [],
+                    timestamp: 1700000000,
+                    part: 1,
+                    text: "Hello",
+                    totalCharacters: 5,
+                    nextOffset: null,
+                    parts: [{ id: 1, contentType: "text/html", text: true }],
+                    nextPartsOffset: null,
+                    remoteImages: [
+                      {
+                        url: "https://cdn.example.com/logo.png",
+                        loaded: true,
+                        contentType: "image/png",
+                        sizeBytes: 12,
+                      },
+                    ],
+                    untrusted: true as const,
+                  },
+                  images: [
+                    {
+                      data: new Uint8Array([
+                        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4,
+                      ]),
+                      mimeType: "image/png" as const,
+                    },
+                  ],
+                }),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(EmailRequests.EmailRequests)({
+              readDraftAttachment: () =>
+                Effect.succeed({
+                  result: {
+                    turnItemId: TurnItemId.make("item-1"),
+                    attachmentId: "att-1",
+                    contentVersion: "v1",
+                    filename: "shot.png",
+                    contentType: "image/png",
+                    disposition: "inline" as const,
+                    totalBytes: 12,
+                    imageIncluded: true as const,
+                    nextOffset: null,
+                    untrusted: true as const,
+                  },
+                  images: [
+                    {
+                      data: new Uint8Array([
+                        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4,
+                      ]),
+                      mimeType: "image/png" as const,
+                    },
+                  ],
+                }),
+            }),
+          ),
+        ),
+      ),
+    ),
 );

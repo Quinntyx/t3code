@@ -24,6 +24,7 @@ import {
   NodeSelection,
   Plugin,
   PluginKey,
+  Selection,
   TextSelection,
   type Transaction,
 } from "@tiptap/pm/state";
@@ -31,9 +32,13 @@ import { Decoration, DecorationSet, type EditorView } from "@tiptap/pm/view";
 import type { NodeType, ResolvedPos } from "@tiptap/pm/model";
 import type {
   AssistantCitation,
+  ChatAttachmentId,
   ComposerContextClipboardFragment,
+  EnvironmentId,
   ServerProviderSkill,
 } from "@t3tools/contracts";
+import { ImageIcon, XIcon } from "lucide-react";
+import { useScratchAttachmentUrl } from "./scratch/useScratchAttachmentUrl";
 import {
   serializeAssistantCitation,
   withAssistantCitationComment,
@@ -84,6 +89,7 @@ import {
   convertBulletItemToTask,
   ComposerCodeExtension,
   ComposerBoldExtension,
+  ComposerEmailImageExtension,
   ComposerItalicExtension,
   ComposerStrikeExtension,
   ComposerTaskItemExtension,
@@ -171,12 +177,28 @@ export interface ComposerPromptEditorHandle {
   isCaretOnVisualEdge: (edge: "start" | "end") => boolean;
 }
 
+export interface ComposerEmailImagesConfig {
+  readonly environmentId: EnvironmentId;
+  readonly resolveAttachment: (attachmentId: string) => {
+    readonly storageAttachmentId: ChatAttachmentId | null;
+    readonly previewUrl?: string | null;
+    readonly filename: string;
+  } | null;
+  readonly onRemove?: (attachmentId: string) => void;
+  readonly readOnly?: boolean;
+}
+
 export interface ComposerPromptEditorProps {
   draftKey?: string;
   value: string;
   cursor: number;
   richTextEnabled?: boolean;
   literalText?: boolean;
+  /** Disable @mention/$skill/model/context chip parsing while keeping full WYSIWYG Markdown. */
+  inlineTokens?: boolean;
+  /** Enable inline `t3-email-image://<id>` TipTap block previews inside the email composer. */
+  emailImages?: ComposerEmailImagesConfig;
+  testId?: string;
   contextRecords: ComposerDraftContextRecords;
   buildContextClipboardFragment?:
     | ((contextIds: ReadonlyArray<string>) => string | null)
@@ -247,6 +269,72 @@ const ComposerCitationCommentContext = createContext<{
   onOpenChange: () => {},
   onDraftChange: () => {},
   onSubmitAndSend: () => false,
+});
+
+const ComposerEmailImagesContext = createContext<ComposerEmailImagesConfig | null>(null);
+
+function ComposerEmailImageNodeView({ node, deleteNode, selected }: NodeViewProps) {
+  const gt = useGT();
+  const config = use(ComposerEmailImagesContext);
+  const attachmentId = String(node.attrs.attachmentId ?? "");
+  const alt = String(node.attrs.alt ?? "");
+  const resolved = config?.resolveAttachment(attachmentId) ?? null;
+  const signedUrl = useScratchAttachmentUrl(
+    config?.environmentId ?? ("unavailable" as EnvironmentId),
+    resolved?.previewUrl ? null : (resolved?.storageAttachmentId ?? null),
+    "inline",
+  );
+  const url = resolved?.previewUrl ?? signedUrl ?? null;
+  const label = alt || resolved?.filename || gt("Inline image");
+
+  return (
+    <NodeViewWrapper
+      className={cn(
+        "group/email-img relative my-2 inline-block max-w-full overflow-hidden rounded-lg border border-border/70 bg-muted/20",
+        selected && "ring-2 ring-ring",
+      )}
+      contentEditable={false}
+    >
+      {url === null ? (
+        <div className="flex h-28 w-44 flex-col items-center justify-center gap-1 px-3 text-xs text-muted-foreground">
+          <ImageIcon className="size-4" aria-hidden />
+          <span className="max-w-full truncate">{label}</span>
+        </div>
+      ) : (
+        <img
+          src={url}
+          alt={label}
+          decoding="async"
+          loading="lazy"
+          className="block max-h-56 max-w-full object-contain"
+        />
+      )}
+      {config?.readOnly ? null : (
+        <button
+          type="button"
+          onMouseDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation();
+            if (config?.onRemove) {
+              config.onRemove(attachmentId);
+            } else {
+              deleteNode();
+            }
+          }}
+          aria-label={gt("Remove inline image {name}", { name: label })}
+          className="absolute top-1.5 right-1.5 rounded-md bg-background/85 p-1 text-muted-foreground opacity-0 backdrop-blur transition-opacity group-hover/email-img:opacity-100 focus:opacity-100 hover:text-foreground"
+        >
+          <XIcon className="size-3.5" />
+        </button>
+      )}
+    </NodeViewWrapper>
+  );
+}
+
+const ComposerEmailImageNodeViewExtension = ComposerEmailImageExtension.extend({
+  addNodeView() {
+    return ReactNodeViewRenderer(ComposerEmailImageNodeView);
+  },
 });
 
 const RichComposerSkillsContext = createContext<ReadonlyArray<ServerProviderSkill>>([]);
@@ -838,7 +926,11 @@ export function ComposerPromptEditorTiptap(props: ComposerPromptEditorProps) {
       initialExpandedCursor={
         selection?.value === props.value && selection.cursor === props.cursor
           ? selection.expandedCursor
-          : expandCollapsedComposerCursor(props.value, props.cursor, props.literalText)
+          : expandCollapsedComposerCursor(
+              props.value,
+              props.cursor,
+              props.literalText || props.inlineTokens === false,
+            )
       }
       onChange={onChange}
     />
@@ -971,6 +1063,7 @@ function createComposerExtensions(richText: boolean) {
 }
 
 const RICH_TEXT_EXTENSIONS = createComposerExtensions(true);
+const RICH_TEXT_EMAIL_EXTENSIONS = [...RICH_TEXT_EXTENSIONS, ComposerEmailImageNodeViewExtension];
 const PLAIN_TEXT_EXTENSIONS = createComposerExtensions(false);
 
 function ComposerPromptEditorTiptapInner(
@@ -984,6 +1077,9 @@ function ComposerPromptEditorTiptapInner(
     cursor,
     richTextEnabled,
     literalText = false,
+    inlineTokens = true,
+    emailImages,
+    testId = "composer-editor",
     contextRecords,
     buildContextClipboardFragment,
     importContextFragment,
@@ -1013,15 +1109,16 @@ function ComposerPromptEditorTiptapInner(
     restoreFocusRef,
   } = props;
   const richText = !literalText && (richTextEnabled ?? false);
+  const parseInlineTokens = !literalText && inlineTokens;
   const clampEditorCursor = (text: string, position: number) =>
-    literalText
+    !parseInlineTokens
       ? Math.max(
           0,
           Math.min(text.length, Number.isFinite(position) ? Math.floor(position) : text.length),
         )
       : clampCollapsedComposerCursor(text, position);
   const expandEditorCursor = (text: string, position: number) =>
-    literalText ? position : expandCollapsedComposerCursor(text, position);
+    !parseInlineTokens ? position : expandCollapsedComposerCursor(text, position);
 
   const latestValueRef = useRef(value);
   // The editor config is built once, so its handlers reach the current callbacks through here.
@@ -1047,7 +1144,7 @@ function ComposerPromptEditorTiptapInner(
     value,
     cursor: initialCursor,
     expandedCursor: initialExpandedCursor,
-    contextIds: literalText ? [] : collectInlineContextIds(value),
+    contextIds: parseInlineTokens ? collectInlineContextIds(value) : [],
   });
   const selectionRangeRef = useRef({ start: initialExpandedCursor, end: initialExpandedCursor });
   const isApplyingControlledUpdateRef = useRef(false);
@@ -1077,7 +1174,7 @@ function ComposerPromptEditorTiptapInner(
 
   const handleEditorChange = (updated: TiptapEditor, transaction: Transaction) => {
     const map = serializeEditorDoc(updated.state.doc);
-    const contextIds = literalText ? [] : [...map.contextIds];
+    const contextIds = parseInlineTokens ? [...map.contextIds] : [];
     const { from, to } = updated.state.selection;
     const fromFlat = pmToFlat(map, from);
     const toFlat = pmToFlat(map, to);
@@ -1086,7 +1183,11 @@ function ComposerPromptEditorTiptapInner(
       0,
       Math.min(map.value.length, flatToMarkdown(map, fromFlat)),
     );
-    const nextCursor = collapseExpandedComposerCursor(map.value, nextExpandedCursor, literalText);
+    const nextCursor = collapseExpandedComposerCursor(
+      map.value,
+      nextExpandedCursor,
+      !parseInlineTokens,
+    );
     const nextSelectionRange = {
       start: Math.min(nextExpandedCursor, flatToMarkdown(map, toFlat)),
       end: Math.max(nextExpandedCursor, flatToMarkdown(map, toFlat)),
@@ -1122,7 +1223,7 @@ function ComposerPromptEditorTiptapInner(
     };
     const inCodeBlock = updated.state.selection.$from.parent.type.spec.code === true;
     const suppressTrigger =
-      literalText ||
+      !parseInlineTokens ||
       inCodeBlock ||
       [updated.state.selection.$from.nodeBefore, updated.state.selection.$from.nodeAfter].some(
         (node) => node?.isInline && node.isAtom && !node.isText && node.type.name !== "hardBreak",
@@ -1143,7 +1244,7 @@ function ComposerPromptEditorTiptapInner(
       "composer-tiptap -m-1 block max-h-52 min-h-[calc(2lh+--spacing(2))] overflow-y-auto p-1 whitespace-pre-wrap wrap-break-word bg-transparent leading-relaxed text-foreground focus:outline-none",
       className,
     ),
-    "data-testid": "composer-editor",
+    "data-testid": testId,
     "data-composer-rich-text": richText ? "true" : "false",
     role: "textbox",
     "aria-multiline": "true",
@@ -1166,13 +1267,20 @@ function ComposerPromptEditorTiptapInner(
     "aria-placeholder": placeholder,
   };
 
+  const enableEmailImages = richText && emailImages !== undefined;
   const editor = useEditor(
     {
-      extensions: richText ? RICH_TEXT_EXTENSIONS : PLAIN_TEXT_EXTENSIONS,
+      extensions: enableEmailImages
+        ? RICH_TEXT_EMAIL_EXTENSIONS
+        : richText
+          ? RICH_TEXT_EXTENSIONS
+          : PLAIN_TEXT_EXTENSIONS,
       content: buildDocJson(value, (name) => composerSkillMeta(skills, name), {
         styling: richText,
         literalText,
+        inlineTokens: parseInlineTokens,
         isKnownModel: (instanceId, model) => modelKeys.has(modelMentionKey(instanceId, model)),
+        enableEmailImages,
       }),
       editable: !disabled,
       editorProps: {
@@ -1443,8 +1551,11 @@ function ComposerPromptEditorTiptapInner(
           const map = serializeEditorDoc(view.state.doc);
           const startMd = flatToMarkdown(map, pmToFlat(map, from));
           const endMd = flatToMarkdown(map, pmToFlat(map, to));
-          if (selectionTouchesMentionBoundary(map.value, startMd, endMd)) return false;
-          const markTr = surroundSelectionWithMark(view.state, from, to, text);
+          if (parseInlineTokens && selectionTouchesMentionBoundary(map.value, startMd, endMd))
+            return false;
+          const markTr = surroundSelectionWithMark(view.state, from, to, text, {
+            inlineTokens: parseInlineTokens,
+          });
           if (markTr) {
             view.dispatch(markTr);
             return true;
@@ -1459,7 +1570,7 @@ function ComposerPromptEditorTiptapInner(
           if (!clipboardData) return false;
           if (
             clipboardData.files.length > 0 &&
-            (literalText || !readPastedComposerContext(clipboardData)?.records.length)
+            (!parseInlineTokens || !readPastedComposerContext(clipboardData)?.records.length)
           )
             return false;
           const pastedText = readPastedPlainText(clipboardData);
@@ -1476,13 +1587,15 @@ function ComposerPromptEditorTiptapInner(
             );
             return true;
           }
+          const collectActiveInlineTokens = (source: string) =>
+            parseInlineTokens ? collectComposerPromptInlineTokens(source) : [];
           // Shown Markdown source is parsed when the caret leaves, so paste one line into it as text.
           const sourceType = view.state.schema.marks[MARKDOWN_SOURCE_MARK];
           const { from: pasteFrom, to: pasteTo, $from: $pasteFrom } = view.state.selection;
           if (
             sourceType?.isInSet($pasteFrom.marks()) &&
             !pastedText.includes("\n") &&
-            collectComposerPromptInlineTokens(`${pastedText}\n`).length === 0
+            collectActiveInlineTokens(`${pastedText}\n`).length === 0
           ) {
             view.dispatch(
               markAsClipboardEdit(
@@ -1494,10 +1607,10 @@ function ComposerPromptEditorTiptapInner(
           }
           const importFragment = readCallbacks().importContextFragment;
           let text =
-            !literalText && importFragment
+            parseInlineTokens && importFragment
               ? importPastedComposerText(clipboardData, importFragment)
               : pastedText;
-          const tokens = literalText ? [] : collectComposerPromptInlineTokens(`${text}\n`);
+          const tokens = collectActiveInlineTokens(`${text}\n`);
           const isChip = (token: (typeof tokens)[number] | undefined) =>
             token?.type === "mention" ||
             (token?.type === "skill" && skillLabelFor(token.value) !== null) ||
@@ -1513,7 +1626,7 @@ function ComposerPromptEditorTiptapInner(
           }
           const { $from } = view.state.selection;
           const lineBefore = $from.parent.textBetween(0, $from.parentOffset, undefined, "\uFFFC");
-          const literalLength = literalText
+          const literalLength = !parseInlineTokens
             ? 0
             : pastedPathQueryLength(lineBefore, text, readCallbacks().isPathQueryActive?.());
           const editorInstance = (view.dom as TiptapEditorHTMLElement).editor;
@@ -1525,7 +1638,15 @@ function ComposerPromptEditorTiptapInner(
             insertMarkdownParagraphs(
               text,
               skillLabelFor,
-              { styling: richText, blocks: !nested, literalText, literalLength, isKnownModel },
+              {
+                styling: richText,
+                blocks: !nested,
+                literalText,
+                inlineTokens: parseInlineTokens,
+                literalLength,
+                isKnownModel,
+                enableEmailImages,
+              },
               (content) => {
                 editorInstance
                   .chain()
@@ -1559,7 +1680,7 @@ function ComposerPromptEditorTiptapInner(
       },
       onUpdate: ({ editor: updated, transaction }) => {
         // Undo can restore a chip for a skill or model the environment no longer offers.
-        if (!literalText && isHistoryTransaction(transaction)) {
+        if (parseInlineTokens && isHistoryTransaction(transaction)) {
           const stale = skillChipReplacements(
             updated.state.doc,
             skillLabelFor,
@@ -1624,9 +1745,9 @@ function ComposerPromptEditorTiptapInner(
     const expandedCursor = Math.max(0, Math.min(map.value.length, flatToMarkdown(map, fromFlat)));
     const next: typeof snapshot = {
       value: map.value,
-      cursor: collapseExpandedComposerCursor(map.value, expandedCursor, literalText),
+      cursor: collapseExpandedComposerCursor(map.value, expandedCursor, !parseInlineTokens),
       expandedCursor,
-      contextIds: literalText ? [] : [...map.contextIds],
+      contextIds: parseInlineTokens ? [...map.contextIds] : [],
     };
     const toFlat = pmToFlat(map, to);
     selectionRangeRef.current = {
@@ -1709,7 +1830,13 @@ function ComposerPromptEditorTiptapInner(
     if (previousSnapshot.value !== value) {
       saveCitationDraft(editor, previousSnapshot.value);
       editor.commands.setContent(
-        buildDocJson(value, skillLabelFor, { styling: richText, literalText, isKnownModel }),
+        buildDocJson(value, skillLabelFor, {
+          styling: richText,
+          literalText,
+          inlineTokens: parseInlineTokens,
+          isKnownModel,
+          enableEmailImages,
+        }),
         {
           emitUpdate: false,
         },
@@ -1751,9 +1878,11 @@ function ComposerPromptEditorTiptapInner(
     clampEditorCursor,
     cursor,
     editor,
+    enableEmailImages,
     expandEditorCursor,
     initialExpandedCursor,
     literalText,
+    parseInlineTokens,
     richText,
     skillLabelFor,
     isKnownModel,
@@ -1763,14 +1892,14 @@ function ComposerPromptEditorTiptapInner(
   // Reconcile loaded or switched provider skills and models without rebuilding citation node views.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- replaces skill and model chip nodes in the Tiptap document when the provider skill or model list loads or changes
   useEffect(() => {
-    if (!editor || literalText) return;
+    if (!editor || !parseInlineTokens) return;
     const replacements = skillChipReplacements(
       editor.state.doc,
       (name) => composerSkillMeta(skills, name),
       (instanceId, model) => modelKeys.has(modelMentionKey(instanceId, model)),
     );
     if (replacements.length > 0) replaceSkillChips(editor, replacements);
-  }, [editor, literalText, modelKeys, skills]);
+  }, [editor, parseInlineTokens, modelKeys, skills]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the mounted editor's visible text anchored while its DOM width changes
   useLayoutEffect(() => {
@@ -1816,7 +1945,7 @@ function ComposerPromptEditorTiptapInner(
       snapshotRef.current.value,
       boundedCursor,
       snapshotRef.current.expandedCursor,
-      literalText,
+      !parseInlineTokens,
       snapshotRef.current.contextIds,
       false,
     );
@@ -1833,7 +1962,7 @@ function ComposerPromptEditorTiptapInner(
       focusAt: (cursor) => focusAt(cursor),
       focusAtEnd: () => {
         focusAt(
-          literalText
+          !parseInlineTokens
             ? snapshotRef.current.value.length
             : collapseExpandedComposerCursor(
                 snapshotRef.current.value,
@@ -1902,7 +2031,7 @@ function ComposerPromptEditorTiptapInner(
           : edgeRect.bottom - caretRect.bottom < threshold;
       },
     }),
-    [editor, focusAt, literalText, readSnapshot],
+    [editor, focusAt, parseInlineTokens, readSnapshot],
   );
 
   const handleCopyCut = (event: React.ClipboardEvent, cut: boolean) => {
@@ -1912,7 +2041,7 @@ function ComposerPromptEditorTiptapInner(
     const { from, to } = editor.state.selection;
     if (from === to) return;
     const text = serializeSelection(editor.state.doc, from, to);
-    const contextIds = literalText ? [] : Array.from(new Set(collectInlineContextIds(text)));
+    const contextIds = parseInlineTokens ? Array.from(new Set(collectInlineContextIds(text))) : [];
     const fragment = contextIds.length > 0 ? build?.(contextIds) : null;
     event.preventDefault();
     clipboardData.setData("text/plain", text);
@@ -1937,68 +2066,70 @@ function ComposerPromptEditorTiptapInner(
     <RichComposerSkillsContext value={skills}>
       <ComposerContextRecordsContext value={contextRecords}>
         <ComposerCitationCommentContext value={citationCommentActions}>
-          <div
-            className={cn(
-              "relative grid grid-cols-[minmax(0,1fr)] font-(family-name:--font-composer,var(--font-sans)) text-(length:--font-size-prompt,var(--text-sm)) max-sm:pointer-coarse:text-(length:--font-size-prompt-touch)",
-              containerClassName,
-            )}
-          >
-            <EditorContent
-              editor={editor}
-              className="col-start-1 row-start-1"
-              onKeyDown={(event) => {
-                if (
-                  event.key === "Control" ||
-                  event.key === "Meta" ||
-                  event.key === "Alt" ||
-                  event.key === "Shift"
-                ) {
-                  onPageScrollRelease?.();
-                }
-                if (event.key !== "PageUp" && event.key !== "PageDown") return;
-                const target = event.currentTarget.querySelector(
-                  '[data-testid="composer-editor"]',
-                ) as HTMLElement | null;
-                if (!target) return;
-                const pageScrollKey = getTimelinePageScrollKey({
-                  altKey: event.altKey,
-                  clientHeight: target.clientHeight,
-                  ctrlKey: event.ctrlKey,
-                  defaultPrevented: event.defaultPrevented,
-                  isComposing: event.nativeEvent.isComposing,
-                  key: event.key,
-                  keyCode: event.keyCode,
-                  metaKey: event.metaKey,
-                  scrollHeight: target.scrollHeight,
-                  scrollTop: target.scrollTop,
-                  shiftKey: event.shiftKey,
-                });
-                if (!pageScrollKey) {
-                  onPageScrollRelease?.();
-                  return;
-                }
-                if (!onPageScrollKeyDown) return;
-                event.preventDefault();
-                onPageScrollKeyDown(pageScrollKey);
-              }}
-              onKeyUp={(event) => onPageScrollKeyUp?.(event.key)}
-              onBlur={onPageScrollRelease}
-              onPasteCapture={onPaste}
-              onCopyCapture={(event) => handleCopyCut(event, false)}
-              onCutCapture={(event) => handleCopyCut(event, true)}
-            />
-            {isEmpty && contextRecords.size === 0 && placeholder ? (
-              <div
-                className={cn(
-                  "pointer-events-none relative col-start-1 row-start-1 leading-relaxed text-placeholder",
-                  placeholderClassName,
-                )}
-              >
-                {placeholder}
-                {placeholderSuffix}
-              </div>
-            ) : null}
-          </div>
+          <ComposerEmailImagesContext value={emailImages ?? null}>
+            <div
+              className={cn(
+                "relative grid grid-cols-[minmax(0,1fr)] font-(family-name:--font-composer,var(--font-sans)) text-(length:--font-size-prompt,var(--text-sm)) max-sm:pointer-coarse:text-(length:--font-size-prompt-touch)",
+                containerClassName,
+              )}
+            >
+              <EditorContent
+                editor={editor}
+                className="col-start-1 row-start-1"
+                onKeyDown={(event) => {
+                  if (
+                    event.key === "Control" ||
+                    event.key === "Meta" ||
+                    event.key === "Alt" ||
+                    event.key === "Shift"
+                  ) {
+                    onPageScrollRelease?.();
+                  }
+                  if (event.key !== "PageUp" && event.key !== "PageDown") return;
+                  const target = event.currentTarget.querySelector(
+                    '[data-testid="composer-editor"]',
+                  ) as HTMLElement | null;
+                  if (!target) return;
+                  const pageScrollKey = getTimelinePageScrollKey({
+                    altKey: event.altKey,
+                    clientHeight: target.clientHeight,
+                    ctrlKey: event.ctrlKey,
+                    defaultPrevented: event.defaultPrevented,
+                    isComposing: event.nativeEvent.isComposing,
+                    key: event.key,
+                    keyCode: event.keyCode,
+                    metaKey: event.metaKey,
+                    scrollHeight: target.scrollHeight,
+                    scrollTop: target.scrollTop,
+                    shiftKey: event.shiftKey,
+                  });
+                  if (!pageScrollKey) {
+                    onPageScrollRelease?.();
+                    return;
+                  }
+                  if (!onPageScrollKeyDown) return;
+                  event.preventDefault();
+                  onPageScrollKeyDown(pageScrollKey);
+                }}
+                onKeyUp={(event) => onPageScrollKeyUp?.(event.key)}
+                onBlur={onPageScrollRelease}
+                onPasteCapture={onPaste}
+                onCopyCapture={(event) => handleCopyCut(event, false)}
+                onCutCapture={(event) => handleCopyCut(event, true)}
+              />
+              {isEmpty && contextRecords.size === 0 && placeholder ? (
+                <div
+                  className={cn(
+                    "pointer-events-none relative col-start-1 row-start-1 leading-relaxed text-placeholder",
+                    placeholderClassName,
+                  )}
+                >
+                  {placeholder}
+                  {placeholderSuffix}
+                </div>
+              ) : null}
+            </div>
+          </ComposerEmailImagesContext>
         </ComposerCitationCommentContext>
       </ComposerContextRecordsContext>
     </RichComposerSkillsContext>
@@ -2013,8 +2144,10 @@ function insertMarkdownParagraphs(
     styling: boolean;
     blocks?: boolean;
     literalText?: boolean;
+    inlineTokens?: boolean;
     literalLength?: number;
     isKnownModel?: IsKnownModel;
+    enableEmailImages?: boolean;
   },
   insertContent: (content: JSONContent[] | JSONContent) => void,
 ): void {
@@ -2036,9 +2169,17 @@ function selectMarkdownOffset(editor: TiptapEditor, source: string, offset: numb
       map,
       markdownToFlat(map, serializedMarkdownOffset(source, map.value, offset)),
     );
+    const clampedPos = Math.max(0, Math.min(pos, editor.state.doc.content.size));
+    const resolved = editor.state.doc.resolve(clampedPos);
     const { selection } = editor.state;
-    if (pass > 0 && selection.empty && selection.from === pos) return;
-    editor.commands.setTextSelection(pos);
+    if (!resolved.parent.inlineContent) {
+      const near = Selection.near(resolved, 1);
+      if (pass > 0 && selection.from === near.from && selection.to === near.to) return;
+      editor.view.dispatch(editor.state.tr.setSelection(near));
+      continue;
+    }
+    if (pass > 0 && selection.empty && selection.from === clampedPos) return;
+    editor.commands.setTextSelection(clampedPos);
   }
 }
 
