@@ -9491,13 +9491,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   // keep the recap, and let superseded prompts still record any silent compaction.
                   const canRecordCompaction = !context.finalized && !followsAgentWorkState;
                   const canInspectOutcome = canRecordCompaction && !superseded();
+                  const interruptedBeforeOutcome = context.interrupted;
                   const hiddenOutcome =
                     !canRecordCompaction || settle.checkPromptOutcome === undefined
                       ? undefined
                       : yield* settle.checkPromptOutcome(result);
                   const hiddenFailure =
                     !canInspectOutcome ||
-                    context.interrupted ||
+                    interruptedBeforeOutcome ||
                     result.stopReason === "error" ||
                     result.stopReason === "cancelled"
                       ? undefined
@@ -9594,6 +9595,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     hiddenFailure !== undefined &&
                     resumeWith !== undefined &&
                     steersWithPrompt &&
+                    !context.interrupted &&
                     !context.outcomeResumed
                   ) {
                     context.outcomeResumed = true;
