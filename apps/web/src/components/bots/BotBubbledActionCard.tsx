@@ -65,9 +65,10 @@ export function BotBubbledActionCard(props: {
 
   if (actionRef.kind === "email_request") {
     const item = actionRef.itemId
-      ? turnItems.find(
+      ? (projection?.pendingEmailRequests?.find((candidate) => candidate.id === actionRef.itemId) ??
+        turnItems.find(
           (candidate) => candidate.type === "email_request" && candidate.id === actionRef.itemId,
-        )
+        ))
       : undefined;
 
     if (item && item.type === "email_request") {

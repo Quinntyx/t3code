@@ -1988,6 +1988,52 @@ export const OrchestrationV2EmailAccount = Schema.Struct({
 });
 export type OrchestrationV2EmailAccount = typeof OrchestrationV2EmailAccount.Type;
 
+export const OrchestrationV2EmailAttachmentSource = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("uploaded"),
+    attachmentId: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("host_file"),
+    path: TrimmedNonEmptyString,
+    /** Immutable thread-scoped attachment copy staged when the agent added the file. */
+    stagedAttachmentId: Schema.optional(TrimmedNonEmptyString),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("inbox_part"),
+    account: TrimmedNonEmptyString,
+    messageId: TrimmedNonEmptyString,
+    part: Schema.Int.check(Schema.isGreaterThan(0)),
+    /** Immutable thread-scoped attachment copy staged when the part was attached. */
+    stagedAttachmentId: Schema.optional(TrimmedNonEmptyString),
+  }),
+]);
+export type OrchestrationV2EmailAttachmentSource = typeof OrchestrationV2EmailAttachmentSource.Type;
+
+const EmailHeaderSafeString = TrimmedNonEmptyString.check(
+  Schema.isPattern(/^[^\r\n\0\x01-\x1f\x7f]+$/),
+);
+
+export const OrchestrationV2EmailAttachment = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  filename: EmailHeaderSafeString,
+  mimeType: EmailHeaderSafeString,
+  sizeBytes: Schema.Number,
+  source: OrchestrationV2EmailAttachmentSource,
+  disposition: Schema.optional(Schema.Literals(["attachment", "inline"])),
+  contentId: Schema.optional(EmailHeaderSafeString),
+});
+export type OrchestrationV2EmailAttachment = typeof OrchestrationV2EmailAttachment.Type;
+
+export const OrchestrationV2EmailReplyContext = Schema.Struct({
+  account: TrimmedNonEmptyString,
+  messageId: TrimmedNonEmptyString,
+  subject: Schema.optional(Schema.String),
+  from: Schema.optional(Schema.String),
+  date: Schema.optional(Schema.String),
+});
+export type OrchestrationV2EmailReplyContext = typeof OrchestrationV2EmailReplyContext.Type;
+
 export const OrchestrationV2EmailDraft = Schema.Struct({
   /** An `OrchestrationV2EmailAccount` name. */
   account: TrimmedNonEmptyString,
@@ -1998,6 +2044,8 @@ export const OrchestrationV2EmailDraft = Schema.Struct({
   body: Schema.String,
   inReplyTo: Schema.optional(Schema.String),
   references: Schema.optional(Schema.Array(Schema.String)),
+  replyTo: Schema.optional(OrchestrationV2EmailReplyContext),
+  attachments: Schema.optional(Schema.Array(OrchestrationV2EmailAttachment)),
 });
 export type OrchestrationV2EmailDraft = typeof OrchestrationV2EmailDraft.Type;
 
@@ -2008,18 +2056,34 @@ export const OrchestrationV2EmailEditedField = Schema.Literals([
   "bcc",
   "subject",
   "body",
+  "replyTo",
+  "attachments",
 ]);
 export type OrchestrationV2EmailEditedField = typeof OrchestrationV2EmailEditedField.Type;
 
+export const OrchestrationV2EmailDraftEditor = Schema.Literals(["agent", "user"]);
+export type OrchestrationV2EmailDraftEditor = typeof OrchestrationV2EmailDraftEditor.Type;
+
 /**
- * An agent drafted an email for the user to review. Once sent, `draft` is what
- * the user actually sent.
+ * An agent drafted an email for the user to review and collaboratively edit.
+ * Once sent or discarded, `draft` holds the latest version (including user edits).
  */
 const OrchestrationV2EmailRequestFields = {
   type: Schema.Literal("email_request"),
   accounts: Schema.Array(OrchestrationV2EmailAccount),
   draft: OrchestrationV2EmailDraft,
+  initialDraft: Schema.optional(OrchestrationV2EmailDraft),
+  /** Snapshot of the agent's latest draft (`compose_email` or `edit_email_draft`), used to diff user edits. */
+  lastAgentDraft: Schema.optional(OrchestrationV2EmailDraft),
+  /** Thread-owned uploaded/staged attachments retained across revisions until terminal close. */
+  retainedAttachments: Schema.optional(Schema.Array(OrchestrationV2EmailAttachment)),
+  draftRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+  agentSeenRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+  lastEditedBy: Schema.optional(OrchestrationV2EmailDraftEditor),
   emailStatus: OrchestrationV2EmailRequestStatus,
+  /** SMTP may have accepted this snapshot. Never replay an unresolved attempt. */
+  deliveryAttemptId: Schema.optional(TrimmedNonEmptyString),
+  rejectedRecipients: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   edited: Schema.optional(Schema.Array(OrchestrationV2EmailEditedField)),
 } as const;
 
@@ -2072,6 +2136,12 @@ const OrchestrationV2FeedbackRequestFields = {
   conversationTrace: Schema.optionalKey(AgentFeedbackTrace),
   feedbackStatus: AgentFeedbackRequestStatus,
 } as const;
+
+export const OrchestrationV2EmailRequestTurnItem = Schema.Struct({
+  ...OrchestrationV2TurnItemBaseFields,
+  ...OrchestrationV2EmailRequestFields,
+});
+export type OrchestrationV2EmailRequestTurnItem = typeof OrchestrationV2EmailRequestTurnItem.Type;
 
 export const OrchestrationV2TurnItem = Schema.Union([
   Schema.Struct({
@@ -2280,10 +2350,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ...OrchestrationV2TurnItemBaseFields,
     ...OrchestrationV2LinkRequestFields,
   }),
-  Schema.Struct({
-    ...OrchestrationV2TurnItemBaseFields,
-    ...OrchestrationV2EmailRequestFields,
-  }),
+  OrchestrationV2EmailRequestTurnItem,
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
     ...OrchestrationV2FeedbackRequestFields,
@@ -2529,6 +2596,8 @@ export const OrchestrationV2ThreadProjection = Schema.Struct({
   providerThreads: Schema.Array(OrchestrationV2ProviderThread),
   providerTurns: Schema.Array(OrchestrationV2ProviderTurn),
   runtimeRequests: Schema.Array(OrchestrationV2RuntimeRequest),
+  /** All local pending email drafts for this thread, independent of timeline history pagination. */
+  pendingEmailRequests: Schema.optionalKey(Schema.Array(OrchestrationV2EmailRequestTurnItem)),
   messages: Schema.Array(OrchestrationV2ConversationMessage),
   plans: Schema.Array(OrchestrationV2PlanArtifact),
   turnItems: turnItemArray(OrchestrationV2TurnItem),
@@ -4305,7 +4374,17 @@ const OrchestrationV2InternalCommand = Schema.Union([
     turnItemId: TurnItemId,
     accounts: Schema.Array(OrchestrationV2EmailAccount),
     draft: OrchestrationV2EmailDraft,
+    initialDraft: Schema.optional(OrchestrationV2EmailDraft),
+    lastAgentDraft: Schema.optional(OrchestrationV2EmailDraft),
+    draftRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+    agentSeenRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+    lastEditedBy: Schema.optional(OrchestrationV2EmailDraftEditor),
     emailStatus: OrchestrationV2EmailRequestStatus,
+    deliveryAttemptId: Schema.optional(TrimmedNonEmptyString),
+    expectedDeliveryAttemptId: Schema.optional(TrimmedNonEmptyString),
+    rejectedRecipients: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+    expectedEmailStatus: Schema.optional(OrchestrationV2EmailRequestStatus),
+    expectedDraftRevision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
     edited: Schema.optional(Schema.Array(OrchestrationV2EmailEditedField)),
     /** Tells the agent how the card ended, in the same commit that closes it. */
     wake: Schema.optional(

@@ -7,17 +7,24 @@ import { assetEnvironment } from "~/state/assets";
 import { useEnvironmentQuery } from "~/state/query";
 import { environmentSession } from "~/state/session";
 
-/** Mints the signed asset URL a scratch attachment is served from. */
+/** Mints the signed asset URL a scratch or inline email attachment is served from. */
 export function useScratchAttachmentUrl(
   environmentId: EnvironmentId,
   attachmentId: ChatAttachmentId | null,
+  disposition?: "inline",
 ): string | null {
   const atom =
     attachmentId === null
       ? null
       : assetEnvironment.createUrl({
           environmentId,
-          input: { resource: { _tag: "attachment", attachmentId } },
+          input: {
+            resource: {
+              _tag: "attachment",
+              attachmentId,
+              ...(disposition !== undefined ? { disposition } : {}),
+            },
+          },
         });
   const query = useEnvironmentQuery(atom);
   const connection = useAtomValue(environmentSession.preparedConnectionValueAtom(environmentId));

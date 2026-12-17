@@ -3,6 +3,7 @@ import { expect, it } from "@effect/vitest";
 import {
   BOT_MAX_MENTION_HOPS,
   BotId,
+  EmailRequestError,
   EnvironmentId,
   EventListenerId,
   ProjectId,
@@ -22,6 +23,7 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import { EmailRequests } from "../email/EmailRequests.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -229,7 +231,7 @@ const makeTestLayer = <ROut = never>(extraLayer?: Layer.Layer<ROut>) => {
             },
             runs: base.runs ?? [],
             messages: base.messages ?? [],
-            turnItems: [],
+            turnItems: [{ type: "email_request", id: "email:1", draftRevision: 2 }],
             pendingRequests: [],
             subagents: [],
           } as never;
@@ -315,6 +317,14 @@ const makeTestLayer = <ROut = never>(extraLayer?: Layer.Layer<ROut>) => {
     Layer.provideMerge(eventBusLayer),
     Layer.provideMerge(dbLayer),
     Layer.provide(mockThreadManagement),
+    Layer.provide(
+      Layer.mock(EmailRequests)({
+        answer: ({ baseRevision }) =>
+          baseRevision === 2
+            ? Effect.void
+            : Effect.fail(new EmailRequestError({ reason: "draft_conflict" })),
+      }),
+    ),
     Layer.provide(mockThreadLaunch),
     Layer.provide(mockManagedFolders),
     Layer.provide(mockProjects),
@@ -550,6 +560,16 @@ it.effect(
         .pipe(Effect.flip);
       expect(badDecline._tag).toBe("BotError");
       expect(badDecline.message).toContain("does not own");
+
+      const staleDecline = yield* bots
+        .declineOwnedThreadRequest({
+          botId: ops.id,
+          threadId: ownedThread,
+          kind: "email_request",
+          itemId: "email:1",
+        })
+        .pipe(Effect.flip);
+      expect(staleDecline.message).toContain("Could not discard email draft");
 
       // listOwnedThreads finds the owned thread by query.
       const found = yield* bots.listOwnedThreads(ops.id, {

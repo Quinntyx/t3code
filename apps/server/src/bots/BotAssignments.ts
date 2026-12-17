@@ -496,6 +496,8 @@ export function makeBotAssignments(rt: BotRuntime) {
         .answer({
           threadId: input.threadId,
           turnItemId: TurnItemId.make(input.itemId),
+          // Bot notifications carry no revision, so they can decline only the original draft.
+          baseRevision: 1,
           answer: { type: "discard" },
         })
         .pipe(mapBotError("Could not discard email draft on owned thread.", input.botId));

@@ -4,6 +4,8 @@ import {
   type OrchestrationV2EmailAccount,
   type OrchestrationV2EmailDraft,
 } from "@t3tools/contracts";
+import { renderEmailMarkdownToHtml } from "@t3tools/shared/emailHtml";
+import { isInlineImageMimeType, renderEmailPlainText } from "@t3tools/shared/emailText";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -16,6 +18,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Nodemailer from "nodemailer";
+import parseAddresses from "nodemailer/lib/addressparser/index.js";
 
 import * as ServerSettings from "../serverSettings.ts";
 import {
@@ -29,17 +32,92 @@ import {
 const CREDENTIAL_TIMEOUT = Duration.seconds(30);
 const SMTP_TIMEOUTS = { connectionTimeout: 30_000, greetingTimeout: 30_000, socketTimeout: 60_000 };
 
+export interface ResolvedEmailAttachment {
+  readonly id?: string;
+  readonly filename: string;
+  readonly contentType: string;
+  readonly content: Uint8Array;
+  readonly disposition?: "attachment" | "inline";
+  readonly cid?: string;
+}
+
 /** Sends mail as the server host's aerc accounts. */
 export class Mailer extends Context.Service<
   Mailer,
   {
     /** Empty when this host has no aerc account that can send. */
     readonly accounts: Effect.Effect<ReadonlyArray<OrchestrationV2EmailAccount>>;
-    readonly send: (draft: OrchestrationV2EmailDraft) => Effect.Effect<void, EmailRequestError>;
+    readonly send: (
+      sender: OrchestrationV2EmailAccount,
+      draft: OrchestrationV2EmailDraft,
+      attachments?: ReadonlyArray<ResolvedEmailAttachment>,
+    ) => Effect.Effect<{ readonly rejectedRecipients: readonly string[] }, EmailRequestError>;
     /** Every account in the configured accounts.conf and whether it can send, for settings. */
     readonly report: Effect.Effect<EmailAccountsReport>;
   }
 >()("t3/email/Mailer") {}
+
+export function buildMailOptions(
+  from: string,
+  draft: OrchestrationV2EmailDraft,
+  attachments: ReadonlyArray<ResolvedEmailAttachment> = [],
+) {
+  const referencedInlineIds = new Set<string>();
+  const inlineById = new Map<string, { readonly cid: string; readonly filename: string }>();
+  for (const att of attachments) {
+    if (
+      att.id !== undefined &&
+      att.disposition === "inline" &&
+      isInlineImageMimeType(att.contentType)
+    ) {
+      inlineById.set(att.id, {
+        cid: att.cid ?? `${att.id}@t3code.inline`,
+        filename: att.filename,
+      });
+    }
+  }
+  const plainText = renderEmailPlainText(
+    draft.body,
+    (attachmentId) => inlineById.get(attachmentId)?.filename ?? null,
+  );
+  const html = renderEmailMarkdownToHtml(draft.body, {
+    resolveInlineImage: (attachmentId) => {
+      const entry = inlineById.get(attachmentId);
+      if (entry) referencedInlineIds.add(attachmentId);
+      return entry === undefined ? null : { cid: entry.cid, alt: entry.filename };
+    },
+  });
+  const deliveredAttachments = attachments.filter(
+    (att) =>
+      att.disposition !== "inline" || (att.id !== undefined && referencedInlineIds.has(att.id)),
+  );
+  return {
+    from,
+    to: [...draft.to],
+    ...(draft.cc.length > 0 ? { cc: [...draft.cc] } : {}),
+    ...(draft.bcc.length > 0 ? { bcc: [...draft.bcc] } : {}),
+    subject: draft.subject,
+    text: plainText,
+    html,
+    ...(deliveredAttachments.length > 0
+      ? {
+          attachments: deliveredAttachments.map((att) => {
+            const inline = att.id !== undefined ? inlineById.get(att.id) : undefined;
+            return {
+              filename: att.filename,
+              content: Buffer.from(att.content),
+              contentType: att.contentType,
+              ...(inline !== undefined
+                ? { cid: inline.cid, contentDisposition: "inline" as const }
+                : {}),
+            };
+          }),
+        }
+      : {}),
+    ...(draft.inReplyTo === undefined ? {} : { inReplyTo: draft.inReplyTo }),
+    ...(draft.references === undefined ? {} : { references: [...draft.references] }),
+  };
+}
 
 const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -181,31 +259,30 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const send: Mailer["Service"]["send"] = Effect.fn("Mailer.send")(function* (draft) {
-    const account = findAercAccount(yield* loadAccounts, draft.account);
+  const send: Mailer["Service"]["send"] = Effect.fn("Mailer.send")(function* (
+    sender,
+    draft,
+    attachments = [],
+  ) {
+    const account = findAercAccount(yield* loadAccounts, sender);
     if (account === undefined) return yield* new EmailRequestError({ reason: "unknown_account" });
     const transport = yield* transportFor(account);
-    // No timeout of our own: abandoning a send that may still deliver invites a duplicate on retry.
-    // The transport's own socket timeouts end a stalled send as a failure.
-    yield* Effect.tryPromise({
-      try: () =>
-        transport.sendMail({
-          from: account.from,
-          to: [...draft.to],
-          ...(draft.cc.length > 0 ? { cc: [...draft.cc] } : {}),
-          ...(draft.bcc.length > 0 ? { bcc: [...draft.bcc] } : {}),
-          subject: draft.subject,
-          text: draft.body,
-          ...(draft.inReplyTo === undefined ? {} : { inReplyTo: draft.inReplyTo }),
-          ...(draft.references === undefined ? {} : { references: [...draft.references] }),
-        }),
+    // A disconnect after DATA can hide an acceptance. Only explicit rejection or pre-DATA failure is retryable.
+    const info = yield* Effect.tryPromise({
+      try: () => transport.sendMail(buildMailOptions(account.from, draft, attachments)),
       catch: (cause) =>
         new EmailRequestError({
-          reason: "send_failed",
+          reason: isDefiniteRejection(cause) ? "send_failed" : "delivery_unknown",
           ...(cause instanceof Error && cause.message ? { detail: cause.message } : {}),
           cause,
         }),
     }).pipe(Effect.ensuring(Effect.sync(() => transport.close())));
+    return {
+      // The sendmail transport omits rejected at runtime despite Nodemailer's declarations.
+      rejectedRecipients: (info.rejected ?? []).map((entry) =>
+        typeof entry === "string" ? entry : entry.address,
+      ),
+    };
   });
 
   return Mailer.of({
@@ -216,5 +293,63 @@ const make = Effect.gen(function* () {
     report,
   });
 });
+
+export function hasValidRecipients(draft: OrchestrationV2EmailDraft): boolean {
+  return [...draft.to, ...draft.cc, ...draft.bcc].every((field) => {
+    const addresses = parseAddresses(field, { flatten: true });
+    return addresses.length > 0 && addresses.every(({ address }) => /^.+@[^@\s]+$/.test(address));
+  });
+}
+
+export function isDefiniteRejection(cause: unknown): boolean {
+  if (typeof cause !== "object" || cause === null) return false;
+  if (
+    "responseCode" in cause &&
+    typeof cause.responseCode === "number" &&
+    cause.responseCode >= 400 &&
+    cause.responseCode < 600
+  )
+    return true;
+  // Nodemailer reports socket errors and timeouts as CONN even while waiting for the final DATA reply.
+  // Connection establishment, DNS resolution, process spawn, and pre-session auth/TLS errors occur
+  // before any DATA payload can be accepted, so they are always safe to retry.
+  if ("code" in cause && typeof cause.code === "string") {
+    if (
+      [
+        "EDNS",
+        "ECONNREFUSED",
+        "EHOSTUNREACH",
+        "ENETUNREACH",
+        "ENOTFOUND",
+        "EAI_AGAIN",
+        "EAUTH",
+        "ETLS",
+      ].includes(cause.code)
+    ) {
+      return true;
+    }
+  }
+  if ("syscall" in cause && typeof cause.syscall === "string") {
+    if (
+      cause.syscall === "connect" ||
+      cause.syscall === "getaddrinfo" ||
+      cause.syscall.startsWith("spawn ")
+    ) {
+      return true;
+    }
+  }
+  if (
+    "code" in cause &&
+    cause.code === "EENVELOPE" &&
+    "command" in cause &&
+    cause.command === "API"
+  )
+    return true;
+  return (
+    "command" in cause &&
+    typeof cause.command === "string" &&
+    ["EHLO", "HELO", "STARTTLS", "AUTH", "MAIL FROM", "RCPT TO"].includes(cause.command)
+  );
+}
 
 export const layer = Layer.effect(Mailer, make);

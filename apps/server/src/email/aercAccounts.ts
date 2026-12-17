@@ -154,12 +154,15 @@ export function parseAercOutgoing(outgoing: string): AercOutgoing {
 /** The bare address in a From header such as `"Ada" <ada@example.com>`. */
 const addressOf = (from: string) => (/<([^>]+)>/.exec(from)?.[1] ?? from).trim();
 
-/** Matches an account by name or address, ignoring case. */
+/** Lookups accept a name or address; delivery requires the exact approved identity. */
 export function findAercAccount<A extends Pick<AercAccount, "name" | "from">>(
   accounts: ReadonlyArray<A>,
-  nameOrAddress: string,
+  identity: string | Pick<AercAccount, "name" | "from">,
 ): A | undefined {
-  const wanted = nameOrAddress.trim().toLowerCase();
+  if (typeof identity !== "string") {
+    return accounts.find(({ name, from }) => name === identity.name && from === identity.from);
+  }
+  const wanted = identity.trim().toLowerCase();
   return (
     accounts.find((account) => account.name.toLowerCase() === wanted) ??
     accounts.find((account) => addressOf(account.from).toLowerCase() === addressOf(wanted))

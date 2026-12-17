@@ -840,10 +840,91 @@ export type OrchestratorMcpRequestSecretResult = typeof OrchestratorMcpRequestSe
 
 const OrchestratorMcpEmailAddresses = Schema.Array(TrimmedNonEmptyString);
 
+const EmailInlineAttachmentId = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(64),
+  Schema.isPattern(/^[a-zA-Z0-9._-]+$/),
+);
+
+export const OrchestratorMcpEmailAttachmentInput = Schema.Union([
+  Schema.Struct({
+    path: TrimmedNonEmptyString.annotate({
+      description:
+        "File path inside the active thread workspace to attach (absolute within workspace, or relative to workspace root). Paths outside the workspace are rejected.",
+    }),
+    filename: Schema.optional(TrimmedNonEmptyString).annotate({
+      description: "Optional display filename for the attachment.",
+    }),
+    inline: Schema.optional(Schema.Boolean).annotate({
+      description:
+        "When true for an image (PNG, JPEG, GIF, WebP), embeds inline in the HTML email via CID instead of as a file attachment. Put `![alt](t3-email-image://<id>)` on its own line, or omit to append.",
+    }),
+    id: Schema.optional(EmailInlineAttachmentId).annotate({
+      description:
+        "Optional stable ID for placing an inline image on its own line: `![alt](t3-email-image://<id>)`.",
+    }),
+  }),
+  Schema.Struct({
+    inboxMessage: EmailMessageRef.annotate({
+      description: "Inbox message containing the MIME part to attach.",
+    }),
+    part: Schema.Int.check(Schema.isGreaterThan(0)).annotate({
+      description: "MIME part ID from email_read.",
+    }),
+    filename: Schema.optional(TrimmedNonEmptyString).annotate({
+      description: "Optional override filename for the attachment.",
+    }),
+    inline: Schema.optional(Schema.Boolean).annotate({
+      description:
+        "When true for an image MIME part (PNG, JPEG, GIF, WebP), embeds inline in the HTML email via CID instead of as a file attachment.",
+    }),
+    id: Schema.optional(EmailInlineAttachmentId).annotate({
+      description:
+        "Optional stable ID for placing an inline image on its own line: `![alt](t3-email-image://<id>)`.",
+    }),
+  }),
+]);
+export type OrchestratorMcpEmailAttachmentInput = typeof OrchestratorMcpEmailAttachmentInput.Type;
+
+export const OrchestratorMcpEmailAttachmentSummary = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  filename: TrimmedNonEmptyString,
+  mimeType: TrimmedNonEmptyString,
+  sizeBytes: Schema.Number,
+  disposition: Schema.optional(Schema.Literals(["attachment", "inline"])),
+});
+export type OrchestratorMcpEmailAttachmentSummary =
+  typeof OrchestratorMcpEmailAttachmentSummary.Type;
+
+export const OrchestratorMcpEmailDraftView = Schema.Struct({
+  from: Schema.String,
+  account: TrimmedNonEmptyString,
+  to: OrchestratorMcpEmailAddresses,
+  cc: OrchestratorMcpEmailAddresses,
+  bcc: OrchestratorMcpEmailAddresses,
+  subject: Schema.String,
+  body: Schema.String,
+  replyTo: Schema.optional(
+    Schema.Struct({
+      account: TrimmedNonEmptyString,
+      messageId: TrimmedNonEmptyString,
+      subject: Schema.optional(Schema.String),
+      from: Schema.optional(Schema.String),
+      date: Schema.optional(Schema.String),
+    }),
+  ),
+  attachments: Schema.Array(OrchestratorMcpEmailAttachmentSummary),
+});
+export type OrchestratorMcpEmailDraftView = typeof OrchestratorMcpEmailDraftView.Type;
+
 export const OrchestratorMcpComposeEmailInput = Schema.Struct({
   replyTo: Schema.optional(EmailMessageRef).annotate({
     description:
       "Original message from the native inbox. Derives the sender account and threading headers; empty to uses Reply-To/From. The user still reviews and sends the draft.",
+  }),
+  replyAll: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "When true with replyTo, also copies the original message's other To/Cc recipients into cc.",
   }),
   to: OrchestratorMcpEmailAddresses.annotate({
     description: "Addresses, e.g. 'Ada <ada@example.com>'. May be empty for the user to fill in.",
@@ -851,9 +932,14 @@ export const OrchestratorMcpComposeEmailInput = Schema.Struct({
   cc: Schema.optional(OrchestratorMcpEmailAddresses),
   bcc: Schema.optional(OrchestratorMcpEmailAddresses),
   subject: Schema.String,
-  body: Schema.String.annotate({ description: "Plain text, with the signoff." }),
+  body: Schema.String.annotate({
+    description: "Markdown body (rendered to HTML when sent), with the signoff.",
+  }),
   from: Schema.optional(TrimmedNonEmptyString).annotate({
     description: "Account name or address to send from. Default: the first account.",
+  }),
+  attachments: Schema.optional(Schema.Array(OrchestratorMcpEmailAttachmentInput)).annotate({
+    description: "Optional files on the server host or inbox MIME parts to attach to the email.",
   }),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId).annotate({
     description: "Retry key for this draft.",
@@ -861,16 +947,23 @@ export const OrchestratorMcpComposeEmailInput = Schema.Struct({
 });
 export type OrchestratorMcpComposeEmailInput = typeof OrchestratorMcpComposeEmailInput.Type;
 
+const deliveryUnconfirmed = Schema.optional(Schema.Boolean);
+const rejectedRecipients = Schema.optional(Schema.Array(TrimmedNonEmptyString));
+
 export const OrchestratorMcpComposeEmailResult = Schema.Union([
   Schema.Struct({
     status: Schema.Literal("pending").annotate({
       description:
-        "The draft card is open for the user to review, edit and send or discard. Their action arrives as a message in this thread.",
+        "The draft is mounted in the composer for the user to review, edit and send or discard. Their action arrives as a message in this thread.",
     }),
     turnItemId: TurnItemId,
+    deliveryUnconfirmed,
+    revision: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
   }),
   Schema.Struct({
     status: Schema.Literal("sent"),
+    rejectedRecipients,
+    turnItemId: Schema.optional(TurnItemId),
     message: Schema.String,
     from: Schema.String,
     to: OrchestratorMcpEmailAddresses,
@@ -882,13 +975,138 @@ export const OrchestratorMcpComposeEmailResult = Schema.Union([
     }),
   }),
   Schema.Struct({
+    deliveryUnconfirmed,
     status: Schema.Literals(["discarded", "cancelled"]).annotate({
       description:
-        "discarded: user chose not to send. cancelled: card closed unanswered when the thread was archived or settled. Do not retry unless the user asks.",
+        "discarded: user chose not to send. cancelled: draft closed unanswered when the thread was archived or settled. Do not retry unless the user asks.",
     }),
+    turnItemId: Schema.optional(TurnItemId),
   }),
 ]);
 export type OrchestratorMcpComposeEmailResult = typeof OrchestratorMcpComposeEmailResult.Type;
+
+export const OrchestratorMcpReadEmailDraftInput = Schema.Struct({
+  turnItemId: Schema.optional(TurnItemId).annotate({
+    description:
+      "Target email draft ID. Omit when there is a single pending draft (or to inspect the latest draft in this thread).",
+  }),
+});
+export type OrchestratorMcpReadEmailDraftInput = typeof OrchestratorMcpReadEmailDraftInput.Type;
+
+export const OrchestratorMcpReadEmailDraftResult = Schema.Struct({
+  deliveryUnconfirmed,
+  rejectedRecipients,
+  turnItemId: TurnItemId,
+  status: Schema.Literals(["pending", "sent", "discarded", "cancelled"]),
+  revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  lastEditedBy: Schema.Literals(["agent", "user"]),
+  draft: OrchestratorMcpEmailDraftView,
+  initialDraft: Schema.optional(OrchestratorMcpEmailDraftView),
+  editedFields: Schema.Array(OrchestrationV2EmailEditedField),
+  availableAccounts: Schema.Array(
+    Schema.Struct({
+      name: TrimmedNonEmptyString,
+      from: TrimmedNonEmptyString,
+    }),
+  ),
+  otherPendingDrafts: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        turnItemId: TurnItemId,
+        subject: Schema.String,
+        to: OrchestratorMcpEmailAddresses,
+      }),
+    ),
+  ),
+});
+export type OrchestratorMcpReadEmailDraftResult = typeof OrchestratorMcpReadEmailDraftResult.Type;
+
+export const OrchestratorMcpEmailBodyEdit = Schema.Struct({
+  oldText: Schema.String.check(Schema.isMinLength(1)).annotate({
+    description: "Exact text to replace in the current Markdown body.",
+  }),
+  newText: Schema.String.annotate({
+    description: "Replacement text.",
+  }),
+});
+export type OrchestratorMcpEmailBodyEdit = typeof OrchestratorMcpEmailBodyEdit.Type;
+
+export const OrchestratorMcpEditEmailDraftInput = Schema.Struct({
+  turnItemId: Schema.optional(TurnItemId).annotate({
+    description: "Target pending email draft ID. Omit only when one pending draft is open.",
+  }),
+  expectedRevision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).annotate({
+    description:
+      "Required optimistic-lock revision from compose_email, read_email_draft, or the previous edit_email_draft.",
+  }),
+  from: Schema.optional(TrimmedNonEmptyString),
+  to: Schema.optional(OrchestratorMcpEmailAddresses),
+  cc: Schema.optional(OrchestratorMcpEmailAddresses),
+  bcc: Schema.optional(OrchestratorMcpEmailAddresses),
+  subject: Schema.optional(Schema.String),
+  body: Schema.optional(Schema.String).annotate({
+    description: "Full Markdown body replacement. Cannot be combined with edits.",
+  }),
+  edits: Schema.optional(Schema.Array(OrchestratorMcpEmailBodyEdit)).annotate({
+    description: "Targeted text replacements applied in order to the current Markdown body.",
+  }),
+  replyTo: Schema.optional(Schema.NullOr(EmailMessageRef)).annotate({
+    description:
+      "Set or change the inbox message being replied to, or pass null to clear reply headers.",
+  }),
+  replyAll: Schema.optional(Schema.Boolean),
+  addAttachments: Schema.optional(Schema.Array(OrchestratorMcpEmailAttachmentInput)),
+  removeAttachmentIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+});
+export type OrchestratorMcpEditEmailDraftInput = typeof OrchestratorMcpEditEmailDraftInput.Type;
+
+export const OrchestratorMcpEditEmailDraftResult = Schema.Struct({
+  status: Schema.Literal("updated"),
+  turnItemId: TurnItemId,
+  revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  draft: OrchestratorMcpEmailDraftView,
+});
+export type OrchestratorMcpEditEmailDraftResult = typeof OrchestratorMcpEditEmailDraftResult.Type;
+
+export const OrchestratorMcpReadEmailDraftAttachmentInput = Schema.Struct({
+  turnItemId: Schema.optional(TurnItemId).annotate({
+    description:
+      "Target email draft ID. Omit when there is a single pending draft (or to inspect the latest draft in this thread).",
+  }),
+  attachmentId: TrimmedNonEmptyString.annotate({
+    description: "Attachment ID from `read_email_draft`'s `draft.attachments` list.",
+  }),
+  offset: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))).annotate({
+    description: "Byte offset for continuing chunked text or base64 reads.",
+  }),
+  contentVersion: Schema.optional(TrimmedNonEmptyString).annotate({
+    description:
+      "Pass the previous result's contentVersion with nextOffset. If the file changed, restart at offset 0.",
+  }),
+  includeImage: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "For raster images (PNG, JPEG, GIF, WebP up to 4 MiB) at offset 0, return a vision image block (default true). Pass false to receive raw base64 chunks instead.",
+  }),
+});
+export type OrchestratorMcpReadEmailDraftAttachmentInput =
+  typeof OrchestratorMcpReadEmailDraftAttachmentInput.Type;
+
+export const OrchestratorMcpReadEmailDraftAttachmentResult = Schema.Struct({
+  turnItemId: TurnItemId,
+  contentVersion: TrimmedNonEmptyString,
+  attachmentId: TrimmedNonEmptyString,
+  filename: Schema.String,
+  contentType: Schema.String,
+  disposition: Schema.Literals(["attachment", "inline"]),
+  totalBytes: Schema.Number,
+  text: Schema.optional(Schema.String),
+  base64: Schema.optional(Schema.String),
+  imageIncluded: Schema.optional(Schema.Boolean),
+  nextOffset: Schema.NullOr(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  untrusted: Schema.Literal(true),
+});
+export type OrchestratorMcpReadEmailDraftAttachmentResult =
+  typeof OrchestratorMcpReadEmailDraftAttachmentResult.Type;
 
 export const OrchestratorMcpExternalConnectorsResult = Schema.Struct({
   connectors: Schema.Array(
@@ -990,6 +1208,7 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "thread_not_sendable",
       "thread_not_interruptible",
       "invalid_request",
+      "conflict",
       "orchestration_error",
       "thread_credential_required",
       "target_required",
