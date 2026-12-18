@@ -734,16 +734,10 @@ it("rebuilds the template from this checkout and sends a child T3's task prompt"
 });
 
 it("lists enabled feature tools and sends chips as T3 projects them", () => {
-  const off = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
   const on = buildBase(template, {
     model: "claude-sonnet-5-5",
     keepUserInstructions: false,
-    links: true,
   });
-  assert.notInclude(
-    off.t3.map((tool) => tool.name),
-    "mcp__t3-code__t3_environment_link",
-  );
   assert.include(
     on.t3.map((tool) => tool.name),
     "mcp__t3-code__t3_environment_link",
@@ -794,7 +788,7 @@ it("lists enabled feature tools and sends chips as T3 projects them", () => {
 
   const testCase: McpToolUseCase = {
     ...childCase,
-    setup: { role: "top", linkedEnvironments: true },
+    setup: { role: "top" },
     prompt: "Continue [Deploy](t3-context://v1/thread/thread_deploy)",
     promptContext: {
       records: [

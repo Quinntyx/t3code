@@ -44,7 +44,6 @@ const makePeerSyncLayer = (options: {
   ) => Effect.Effect<unknown, string>;
 }) => {
   const peerLinksLayer = Layer.mock(PeerLinks.PeerLinks)({
-    enabled: Effect.succeed(true),
     names: Effect.sync(() => [...options.peers]),
     get: (environmentId) =>
       Effect.sync(() => {

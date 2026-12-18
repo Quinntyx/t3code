@@ -97,8 +97,7 @@ const make = Effect.gen(function* () {
   });
 
   const syncPeerLinkSources = Effect.fn("PeerEventSync.syncPeerLinkSources")(function* () {
-    const enabled = yield* peerLinks.enabled;
-    if (!enabled) return;
+    if (peerLinks.disabled !== undefined) return;
     const names = yield* peerLinks.names.pipe(Effect.orElseSucceed(() => []));
     const activeIds = new Set<string>();
     for (const peer of names) {
@@ -164,8 +163,7 @@ const make = Effect.gen(function* () {
     const permit = yield* getPeerPullPermit(environmentId);
     yield* permit.withPermits(1)(
       Effect.gen(function* () {
-        const linksEnabled = yield* peerLinks.enabled;
-        if (!linksEnabled) return;
+        if (peerLinks.disabled !== undefined) return;
 
         const listeners = yield* eventBus
           .listRemoteSubscribedListeners(environmentId, { includePaused: true })

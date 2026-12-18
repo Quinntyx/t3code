@@ -21,6 +21,7 @@ import { HttpBody, HttpRouter, HttpServerRequest, HttpServerResponse } from "eff
 import {
   AuthSessionId,
   DeviceToolError,
+  managedCapabilityDenial,
   OrchestratorMcpFailure,
   PreviewAutomationError,
   ProviderInteractionMode,
@@ -277,23 +278,19 @@ const withSenderThread = (
     : { ...invocation, client: { ...invocation.client, senderThread: decoded.value } };
 };
 
-// The Linked environments beta is off here: links wait until it is on again.
-const linkedEnvironmentsOff = HttpServerResponse.jsonUnsafe(
-  {
-    error: "linked_environments_off",
-    message: "Linked environments is off on this machine. Turn it on in its Settings → Labs.",
-  },
-  { status: 403, headers: { "cache-control": "no-store" } },
-);
-
 const makeMcpAuthMiddleware = Effect.gen(function* () {
   const registry = yield* McpSessionRegistry.McpSessionRegistry;
   const clients = yield* Effect.serviceOption(McpClientAuthenticator);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimeModeCeiling = serverSettings.managedPolicy?.limits?.maxRuntimeMode;
+  const linksDisabled = managedCapabilityDenial(serverSettings.managedPolicy, "linkedEnvironments");
+  // A managed policy turns links off here: they wait until it no longer does.
+  const linkedEnvironmentsOff = HttpServerResponse.jsonUnsafe(
+    { error: "linked_environments_off", message: linksDisabled },
+    { status: 403, headers: { "cache-control": "no-store" } },
+  );
   const settingsFlags = serverSettings.getSettings.pipe(
     Effect.map((settings) => ({
-      linkedEnvironments: settings.linkedEnvironmentsEnabled,
       email: settings.emailEnabled,
       emailInbox: settings.emailInboxEnabled,
       emailTagging: settings.emailTaggingEnabled,
@@ -301,7 +298,6 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       workflows: settings.workflowsEnabled,
     })),
     Effect.orElseSucceed(() => ({
-      linkedEnvironments: false,
       email: false,
       emailInbox: false,
       emailTagging: false,
@@ -381,9 +377,10 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const asked = withModeLimit(withSenderThread(invocation, request), request);
     if (asked === undefined) return invalidModeLimit;
     const limited = McpInvocationContext.withRuntimeModeCeiling(asked, runtimeModeCeiling);
-    const { linkedEnvironments, email, emailInbox, emailTagging, agentFeedback, workflows } =
-      yield* settingsFlags;
-    if (limited.client?.linked === true && !linkedEnvironments) return linkedEnvironmentsOff;
+    const { email, emailInbox, emailTagging, agentFeedback, workflows } = yield* settingsFlags;
+    if (limited.client?.linked === true && linksDisabled !== undefined) {
+      return linkedEnvironmentsOff;
+    }
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
     const forge =
       limited.thread === undefined
@@ -391,7 +388,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
         : yield* Cache.get(forgeOfThread, limited.thread.threadId);
     return {
       ...limited,
-      linkedEnvironments,
+      linkedEnvironments: linksDisabled === undefined,
       email,
       emailInbox,
       emailTagging,

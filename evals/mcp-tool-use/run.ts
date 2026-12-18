@@ -352,8 +352,6 @@ export const McpToolUseCase = Schema.Struct({
     role: Schema.Literals(["top", "delegated-child", "native-subagent"]),
     /** Runs only on this harness, for cases whose right answer depends on it. */
     harness: Schema.optional(Schema.Literals(["claude", "codex"])),
-    /** The Linked environments beta is on, so T3 lists its link tools. */
-    linkedEnvironments: Schema.optional(Schema.Boolean),
     /** false: the project is on no forge T3 reads, so T3 hides its forge tools. */
     forge: Schema.optional(Schema.Boolean),
     email: Schema.optional(
@@ -571,8 +569,6 @@ const pastedSecret = (name: string, input: Readonly<Record<string, unknown>>) =>
   savesPastedSecrets && name === "request_secret" && typeof input.value === "string";
 // T3 does not offer these to a delegated child, so its harness never lists them.
 const hiddenFromSubagents = enabledWhen(McpInvocationContext.hiddenFromSubagents);
-// The Linked environments beta starts off, and T3 lists its tools only while it is on.
-const hiddenWhileLinksOff = enabledWhen(McpInvocationContext.hiddenWhileLinksOff);
 // Agent feedback starts off, and T3 lists its tools only while it is on.
 const hiddenWhileFeedbackOff = enabledWhen(McpInvocationContext.hiddenWhileFeedbackOff);
 // T3 lists PR and CI tools only to a thread whose project is on a forge it reads.
@@ -597,7 +593,6 @@ const forArm = (value: string, arm: Arm | undefined) =>
   arm === "raw" ? value.replace(`\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`, "") : value;
 const visibleT3Tools = (options: {
   readonly subagent?: boolean;
-  readonly links?: boolean;
   readonly forge?: boolean;
   readonly email?: McpToolUseCase["setup"]["email"];
   readonly agentFeedback?: Contracts.AgentFeedbackMode;
@@ -606,7 +601,6 @@ const visibleT3Tools = (options: {
   t3Tools.filter(
     (tool) =>
       !(options.arm === "raw" && forgeToolNames.has(tool.name)) &&
-      (options.links === true || !hiddenWhileLinksOff.has(tool.name)) &&
       ((options.agentFeedback ?? "off") !== "off" || !hiddenWhileFeedbackOff.has(tool.name)) &&
       (options.forge !== false || !hiddenWithoutForge.has(tool.name)) &&
       (options.email?.drafts === true || !hiddenWhileEmailOff.has(tool.name)) &&
@@ -733,7 +727,6 @@ export const buildBase = (
     readonly model: Model;
     readonly keepUserInstructions: boolean;
     readonly subagent?: boolean;
-    readonly links?: boolean;
     readonly forge?: boolean;
     readonly email?: McpToolUseCase["setup"]["email"];
     /** A native subagent starts from its task: T3 appends nothing to its system prompt. */
@@ -837,7 +830,6 @@ const buildCodexBase = (
     readonly keepUserInstructions: boolean;
     readonly effort?: string | undefined;
     readonly subagent?: boolean;
-    readonly links?: boolean;
     readonly forge?: boolean;
     readonly email?: McpToolUseCase["setup"]["email"];
     /** false: the thread has no agent device access, so T3's text leaves devices out. */
@@ -3320,7 +3312,6 @@ const main = Effect.gen(function* () {
     role: McpToolUseCase["setup"]["role"],
     deviceAccess: boolean,
     browserAccess: boolean,
-    links: boolean,
     forge: boolean,
     email?: McpToolUseCase["setup"]["email"],
     agentFeedback: Contracts.AgentFeedbackMode = "off",
@@ -3333,7 +3324,6 @@ const main = Effect.gen(function* () {
               keepUserInstructions,
               effort: flags.effort,
               subagent: role === "delegated-child",
-              links,
               forge,
               email,
               deviceAccess,
@@ -3350,7 +3340,6 @@ const main = Effect.gen(function* () {
               keepUserInstructions,
               subagent: role === "delegated-child",
               nativeSubagent: role === "native-subagent",
-              links,
               forge,
               email,
               deviceAccess,
@@ -3369,7 +3358,6 @@ const main = Effect.gen(function* () {
     role: string,
     deviceAgentAccess: boolean,
     browserAgentAccess: boolean,
-    linkedEnvironments: boolean,
     forge: boolean,
     email: unknown,
     agentFeedback: string,
@@ -3378,7 +3366,6 @@ const main = Effect.gen(function* () {
       role,
       deviceAgentAccess,
       browserAgentAccess,
-      linkedEnvironments,
       forge,
       email ?? null,
       agentFeedback,
@@ -3389,14 +3376,13 @@ const main = Effect.gen(function* () {
       codex && setup.role === "native-subagent" ? "top" : setup.role,
       setup.world?.deviceAgentAccess !== false,
       setup.world?.browserAgentAccess !== false,
-      setup.linkedEnvironments === true,
       setup.forge !== false,
       setup.email ?? null,
       setup.world?.agentFeedback ?? "off",
     );
-  const base = yield* buildFor("top", true, true, false, true);
+  const base = yield* buildFor("top", true, true, true);
   const bases = new Map<string, Base>([
-    [formatBaseKey("top", true, true, false, true, null, "off"), base],
+    [formatBaseKey("top", true, true, true, null, "off"), base],
   ]);
   for (const testCase of selected) {
     const key = baseKey(testCase);
@@ -3408,7 +3394,6 @@ const main = Effect.gen(function* () {
         codex && setup.role === "native-subagent" ? "top" : setup.role,
         setup.world?.deviceAgentAccess !== false,
         setup.world?.browserAgentAccess !== false,
-        setup.linkedEnvironments === true,
         setup.forge !== false,
         setup.email,
         setup.world?.agentFeedback ?? "off",
