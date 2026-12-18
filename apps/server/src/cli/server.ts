@@ -1,7 +1,9 @@
+import { SERVER_EXIT_CODE_INCOMPATIBLE_DATABASE } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Runtime from "effect/Runtime";
 import * as Schema from "effect/Schema";
 import { Command, GlobalFlag } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
@@ -15,6 +17,16 @@ import * as AutomaticPort from "./automaticPort.ts";
 import { type CliServerFlags, resolveServerConfig, sharedServerCommandFlags } from "./config.ts";
 
 const encodeCommand = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
+
+class IncompatibleDatabaseError extends Schema.TaggedError<IncompatibleDatabaseError>()(
+  "IncompatibleDatabaseError",
+  { cause: Schema.Defect() },
+) {
+  override readonly [Runtime.errorExitCode] = SERVER_EXIT_CODE_INCOMPATIBLE_DATABASE;
+  override get message() {
+    return "This build cannot use the database's migration history.";
+  }
+}
 
 const runServerCommand = Effect.fn("server.runServerCommand")(function* (
   flags: CliServerFlags,
@@ -47,6 +59,11 @@ const runServerCommand = Effect.fn("server.runServerCommand")(function* (
       // End like SIGTERM does (interrupt-only exit, so the runtime forces process exit).
       Effect.andThen(Effect.interrupt),
     ),
+  ).pipe(
+    Effect.catchTags({
+      MigrationError: (cause) =>
+        Effect.fail(cause.kind === "BadState" ? new IncompatibleDatabaseError({ cause }) : cause),
+    }),
   );
 });
 
