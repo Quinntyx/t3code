@@ -1,6 +1,8 @@
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Migrator from "effect/sql/Migrator";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlError from "effect/sql/SqlError";
 import {
   DATABASE_MIGRATION_PROGRESS_MESSAGE,
   DATABASE_MIGRATIONS_FINISHED_MESSAGE,
@@ -11,11 +13,16 @@ import {
   forkMigrationEntries,
   forkMigrationManifest,
 } from "./ForkMigrations.ts";
-import { reconcileV2PreviewMigration } from "./reconcileV2PreviewMigration.ts";
+import {
+  reconciledV2PreviewHistory,
+  reconcileV2PreviewMigration,
+} from "./reconcileV2PreviewMigration.ts";
 import {
   LEGACY_FORK_MIGRATION_START_ID,
+  classifyLegacyForkTail,
   isLegacyForkRow,
   reconcileForkMigration,
+  reconciledForkHistory,
 } from "./reconcileForkMigration.ts";
 
 import Migration0001 from "./Migrations/001_OrchestrationEvents.ts";
@@ -250,6 +257,11 @@ const migrationEntries = [
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
 
 const FIRST_V2_MIGRATION_ID = 55;
+const manifestNames = new Map<number, string>(migrationManifest);
+const forkManifestNames = new Map<number, string>(forkMigrationManifest);
+export const BUILD_MIGRATION_HEAD = Math.max(...migrationManifest.map(([id]) => id));
+const BUILD_FORK_MIGRATION_HEAD = Math.max(...forkMigrationManifest.map(([id]) => id));
+type MigrationRow = { readonly id: number; readonly name: string };
 
 export function skippedV2Migrations(
   recorded: ReadonlyArray<MigrationRow>,
@@ -270,18 +282,153 @@ export function skippedV2Migrations(
   });
 }
 
-const UPSTREAM_TABLE = "effect_sql_migrations";
-type MigrationRow = { readonly id: number; readonly name: string };
+// A track switch is safe only when this build knows the recorded V2 history. Older
+// databases can have site-local migrations before V2, so those remain warnings.
+export function checkMigrationHistory(
+  recorded: ReadonlyArray<MigrationRow>,
+  throughId = BUILD_MIGRATION_HEAD,
+) {
+  const unknown = recorded.findLast(
+    ({ id }) => id >= FIRST_V2_MIGRATION_ID && !manifestNames.has(id),
+  );
+  if (unknown) {
+    return {
+      reason: `This T3 Code build does not support database migration ${unknown.id}_${unknown.name}. Its latest migration is ${BUILD_MIGRATION_HEAD}. Start the build that wrote the database or update to a release that includes this migration.`,
+    };
+  }
 
+  // Preview ids move before the migrator skips everything up to the highest recorded id.
+  const history =
+    throughId < FIRST_V2_MIGRATION_ID ? recorded : reconciledV2PreviewHistory(recorded);
+  if (history === null) {
+    return {
+      reason:
+        "Cannot upgrade V2 preview with unexpected later migrations. Start the build that wrote this database.",
+    };
+  }
+  const latestId = history.at(-1)?.id ?? 0;
+  const names = new Map(history.map(({ id, name }) => [id, name]));
+  for (const [id, name] of migrationManifest) {
+    if (id < FIRST_V2_MIGRATION_ID || id > latestId || id > throughId) continue;
+    const actual = names.get(id);
+    if (actual !== name) {
+      return {
+        reason: `This database's migration history would skip ${id}_${name} (recorded: ${actual ?? "nothing"}). Start the build that wrote it, or report this migration history so an upgrade path can be added.`,
+      };
+    }
+  }
+  return { history, latest: latestId, preview: history !== recorded };
+}
+
+function checkForkMigrationHistory(
+  recorded: ReadonlyArray<MigrationRow>,
+  throughId?: number,
+): { readonly reason?: string } {
+  const unknown = recorded.findLast(({ id }) => id >= 10000 && !forkManifestNames.has(id));
+  if (unknown) {
+    return {
+      reason: `This T3 Code build does not support database migration ${unknown.id}_${unknown.name}. Its latest migration is ${BUILD_FORK_MIGRATION_HEAD}. Start the build that wrote the database or update to a release that includes this migration.`,
+    };
+  }
+  const skipped = skippedV2Migrations(recorded, throughId, forkMigrationManifest);
+  if (skipped.length > 0) {
+    return {
+      reason: `This database's migration history would skip required schema migrations: ${skipped.join(", ")}. The migrator skips every id up to the highest recorded id in each table, regardless of name. It was probably written by a different build. Start the build that wrote it, or report this migration history so an upgrade path can be added.`,
+    };
+  }
+  return {};
+}
+
+const UPSTREAM_TABLE = "effect_sql_migrations";
 const readHistory = Effect.fn("Migrations.readHistory")(function* (table: string) {
   const sql = yield* SqlClient.SqlClient;
   const tables =
     yield* sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${table}`;
   if (tables.length === 0) return [];
-  return yield* sql<MigrationRow>`SELECT migration_id AS id, name FROM ${sql(table)}`;
+  return yield* sql<MigrationRow>`SELECT migration_id AS id, name FROM ${sql(table)} ORDER BY migration_id`;
 });
 
 const latest = (rows: ReadonlyArray<MigrationRow>) => Math.max(0, ...rows.map(({ id }) => id));
+
+export const checkMigrations = Effect.fn("checkMigrations")(function* (throughId?: number) {
+  const rawUpstream = yield* readHistory(UPSTREAM_TABLE);
+  const rawFork = yield* readHistory(FORK_MIGRATION_TABLE);
+  const preview = rawUpstream.some(
+    ({ id, name }) => name === "OrchestrationV2" && (id === 53 || id === 54),
+  );
+  let history: ReadonlyArray<MigrationRow> = rawUpstream;
+  if (rawUpstream.length > 0) {
+    const previewReconciled =
+      throughId !== undefined && throughId < FIRST_V2_MIGRATION_ID
+        ? rawUpstream
+        : reconciledV2PreviewHistory(rawUpstream);
+    if (previewReconciled === null) {
+      return yield* new Migrator.MigrationError({
+        kind: "BadState",
+        message:
+          "Cannot upgrade V2 preview with unexpected later migrations. Start the build that wrote this database.",
+      });
+    }
+    const classification = classifyLegacyForkTail(previewReconciled);
+    if (classification.kind === "invalid") {
+      return yield* new Migrator.MigrationError({
+        kind: "BadState",
+        message: `Cannot upgrade legacy fork database with unexpected migration tail: ${classification.offending.join(", ")}.`,
+      });
+    }
+    if (
+      classification.kind === "legacy" &&
+      (throughId === undefined || throughId >= classification.startId)
+    ) {
+      if (rawFork.length > 0) {
+        return yield* new Migrator.MigrationError({
+          kind: "BadState",
+          message: "Cannot reconcile legacy fork migrations with an existing fork history.",
+        });
+      }
+      history = reconciledForkHistory(previewReconciled) ?? [];
+    } else {
+      history = previewReconciled;
+    }
+  }
+  const result = checkMigrationHistory(history, throughId);
+  if (result.reason !== undefined) {
+    return yield* new Migrator.MigrationError({ kind: "BadState", message: result.reason });
+  }
+  const forkResult = checkForkMigrationHistory(rawFork, throughId);
+  if (forkResult.reason !== undefined) {
+    return yield* new Migrator.MigrationError({ kind: "BadState", message: forkResult.reason });
+  }
+  const divergent = [
+    ...result.history.flatMap(({ id, name }) => {
+      const expected = manifestNames.get(id);
+      return expected === name ? [] : [`${id}:${name} (this build: ${expected ?? "unknown"})`];
+    }),
+    ...rawFork.flatMap(({ id, name }) => {
+      const expected = forkManifestNames.get(id);
+      return expected === name ? [] : [`${id}:${name} (this build: ${expected ?? "unknown"})`];
+    }),
+  ];
+  if (divergent.length > 0) {
+    yield* Effect.logWarning(
+      "Database migration history diverges from this build; recorded migration ids are skipped, not reconciled by name.",
+    ).pipe(Effect.annotateLogs({ divergent }));
+  }
+  return { latest: result.latest, preview };
+});
+
+export const isDatabaseBusy = (cause: unknown) =>
+  SqlError.isSqlError(cause) && cause.reason._tag === "LockTimeoutError";
+
+// Closing a writer can checkpoint a WAL left by a crashed server, even without a single write.
+export const checkDatabaseFile = Effect.fn("checkDatabaseFile")(function* (
+  filename: string,
+  options?: { readonly writerWorker: boolean },
+) {
+  yield* checkMigrations().pipe(
+    Effect.provide(NodeSqliteClient.layer({ ...options, filename, readonly: true })),
+  );
+});
 
 const migrationState = Effect.fn("Migrations.state")(function* () {
   const upstream = yield* readHistory(UPSTREAM_TABLE);
@@ -311,6 +458,7 @@ export interface RunMigrationsOptions {
 export const runMigrations = Effect.fn("runMigrations")(function* ({
   toMigrationInclusive,
 }: RunMigrationsOptions = {}) {
+  yield* checkMigrations(toMigrationInclusive);
   const state = yield* migrationState();
   // The desktop waits past its readiness budget until the finished line follows this one.
   if (state.pending) yield* Effect.log(DATABASE_MIGRATIONS_STARTED_MESSAGE);
@@ -330,8 +478,8 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
   }
   const { upstream, fork } = state.preview || state.legacy ? yield* migrationState() : state;
   const skipped = [
-    ...skippedV2Migrations(upstream, limit),
-    ...skippedV2Migrations(fork, limit, forkMigrationManifest),
+    ...skippedV2Migrations(upstream, toMigrationInclusive),
+    ...skippedV2Migrations(fork, toMigrationInclusive, forkMigrationManifest),
   ];
   if (skipped.length > 0) {
     return yield* new Migrator.MigrationError({
@@ -373,20 +521,5 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
     ? Effect.logDebug("Database schema is current")
     : Effect.log(DATABASE_MIGRATIONS_FINISHED_MESSAGE).pipe(Effect.annotateLogs({ migrations }));
 
-  const manifestNames = new Map<number, string>(
-    [...migrationEntries, ...forkMigrationEntries].map(([id, name]) => [id, name]),
-  );
-  const divergent = [...upstream, ...fork].flatMap((row) => {
-    const expected = manifestNames.get(row.id);
-    if (expected === undefined) {
-      return [`${row.id}:${row.name} (unknown to this build)`];
-    }
-    return expected === row.name ? [] : [`${row.id}:${row.name} (this build: ${expected})`];
-  });
-  if (divergent.length > 0) {
-    yield* Effect.logWarning(
-      "Database migration history diverges from this build; recorded migration ids are skipped, not reconciled by name.",
-    ).pipe(Effect.annotateLogs({ divergent }));
-  }
   return executedMigrations;
 });
