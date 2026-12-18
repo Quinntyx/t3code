@@ -161,10 +161,14 @@ type EstablishmentEvent =
 
 export interface EnvironmentSupervisorOptions {
   readonly initiallyDesired?: boolean;
+  /** Route that connected last session; tried first on cold start. */
+  readonly initialPreferredRouteId?: Option.Option<string>;
   readonly learnRoutes?: (input: {
     readonly activeRoute: ConnectionRoute;
     readonly reported: ReadonlyArray<ReportedEndpoint>;
   }) => Effect.Effect<Option.Option<ConnectionCatalogEntry>>;
+  /** Records the active route id after connecting so future cold starts skip dead routes. */
+  readonly rememberConnectedRoute?: (routeId: string) => Effect.Effect<void>;
 }
 
 function retryDelayMs(failureCount: number, random: number): number {
@@ -337,6 +341,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const currentEntry = yield* Ref.make(entry);
   const currentRoutes = Ref.get(currentEntry).pipe(Effect.map(connectionRoutes));
   const preferredRouteId = yield* Ref.make(Option.none<string>());
+  const startupRouteId = yield* Ref.make(
+    options?.initialPreferredRouteId ?? Option.none<string>(),
+  );
   // Set when replacing a silent socket whose host just answered on its active route;
   // kept separate from preferredRouteId so a failed replacement does not trigger route cooldown.
   const replacementRouteId = yield* Ref.make(Option.none<string>());
@@ -353,26 +360,92 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     generation: generation + 1,
     routes: new Map(),
   }));
+  const coolDownRoute = (routeId: string) =>
+    Clock.monotonicTimeNanos.pipe(
+      Effect.flatMap((now) =>
+        Ref.update(routeCooldowns, (current) =>
+          new Map(current).set(routeId, now + BigInt(BETTER_ROUTE_COOLDOWN_MS) * 1_000_000n),
+        ),
+      ),
+    );
 
-  const attemptEntry = Effect.gen(function* () {
+  const activeCooldownIds = Effect.gen(function* () {
+    const cooldowns = yield* Ref.get(routeCooldowns);
+    if (cooldowns.size === 0) return undefined;
+    const now = yield* Clock.monotonicTimeNanos;
+    const active = new Set<string>();
+    for (const [id, until] of cooldowns) {
+      if (until > now) active.add(id);
+    }
+    return active.size === 0 ? undefined : active;
+  });
+
+  const attemptPlan = Effect.gen(function* () {
     const latest = yield* Ref.get(currentEntry);
     const routes = connectionRoutes(latest);
     const preferred = yield* Ref.getAndSet(preferredRouteId, Option.none());
     const replacement = yield* Ref.getAndSet(replacementRouteId, Option.none());
-    const chosen = Option.isSome(preferred) ? preferred : replacement;
-    const skipRouteCheckForId =
-      Option.isNone(preferred) && Option.isSome(replacement) ? replacement.value : undefined;
-    if (Option.isNone(chosen)) return { entry: latest, skipRouteCheckForId: undefined };
-    const route = routes.find((candidate) => connectionRouteId(candidate.target) === chosen.value);
-    return route === undefined
-      ? { entry: latest, skipRouteCheckForId: undefined }
-      : {
+    if (Option.isSome(preferred)) {
+      const route = routes.find(
+        (candidate) => connectionRouteId(candidate.target) === preferred.value,
+      );
+      if (route !== undefined) {
+        return {
           entry: entryWithRoutes(latest, [
             route,
             ...routes.filter((candidate) => candidate !== route),
           ]),
-          skipRouteCheckForId,
+          skipRouteCheckForId: undefined,
+          cooledDownRouteIds: undefined,
+          prioritizedRouteId: preferred.value,
         };
+      }
+    }
+    if (Option.isSome(replacement)) {
+      const route = routes.find(
+        (candidate) => connectionRouteId(candidate.target) === replacement.value,
+      );
+      if (route !== undefined) {
+        return {
+          entry: entryWithRoutes(latest, [
+            route,
+            ...routes.filter((candidate) => candidate !== route),
+          ]),
+          skipRouteCheckForId: replacement.value,
+          cooledDownRouteIds: undefined,
+          prioritizedRouteId: replacement.value,
+        };
+      }
+    }
+    const cooledDownRouteIds = yield* activeCooldownIds;
+    const startup = yield* Ref.getAndSet(startupRouteId, Option.none());
+    if (Option.isSome(startup)) {
+      const route = routes.find(
+        (candidate) =>
+          connectionRouteId(candidate.target) === startup.value &&
+          !(cooledDownRouteIds?.has(startup.value) ?? false),
+      );
+      if (route !== undefined) {
+        return {
+          entry:
+            route === routes[0]
+              ? latest
+              : entryWithRoutes(latest, [
+                  route,
+                  ...routes.filter((candidate) => candidate !== route),
+                ]),
+          skipRouteCheckForId: undefined,
+          cooledDownRouteIds,
+          prioritizedRouteId: startup.value,
+        };
+      }
+    }
+    return {
+      entry: latest,
+      skipRouteCheckForId: undefined,
+      cooledDownRouteIds,
+      prioritizedRouteId: undefined,
+    };
   });
 
   const learnRoutesFrom = Effect.fnUntraced(function* (
@@ -435,7 +508,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       const routes = new Map(previous.routes);
       for (const [position, route] of better.entries()) {
         const id = connectionRouteId(route.target);
-        if (results[position] !== "silent") routes.delete(id);
+        if (results[position] === "ready") routes.delete(id);
         else routes.set(id, backOffSilentRoute(previous.routes.get(id), now));
       }
       return { generation: previous.generation, routes };
@@ -535,15 +608,26 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     lastFailure: ConnectionAttemptError | null,
     synchronizedRoutes: Ref.Ref<number>,
   ) {
-    const { entry: nextEntry, skipRouteCheckForId } = yield* attemptEntry;
+    const plan = yield* attemptPlan;
     return yield* driver.connect(
-      nextEntry,
+      plan.entry,
       (progress) =>
         (progress.stage === "synchronizing"
           ? Ref.update(synchronizedRoutes, (count) => count + 1)
           : Effect.void
         ).pipe(Effect.andThen(reportProgress(attempt, nextGeneration, lastFailure, progress))),
-      skipRouteCheckForId !== undefined ? { skipRouteCheckForId } : undefined,
+      {
+        ...(plan.skipRouteCheckForId === undefined
+          ? {}
+          : { skipRouteCheckForId: plan.skipRouteCheckForId }),
+        ...(plan.cooledDownRouteIds === undefined
+          ? {}
+          : { cooledDownRouteIds: plan.cooledDownRouteIds }),
+        ...(plan.prioritizedRouteId === undefined
+          ? {}
+          : { prioritizedRouteId: plan.prioritizedRouteId }),
+        silentRouteOffset: Math.max(0, attempt - 1),
+      },
     );
   });
 
@@ -1026,6 +1110,8 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     ignoreOffline: boolean,
   ) {
     const switchingTo = yield* Ref.get(preferredRouteId);
+    const usedStartupHint =
+      Option.isNone(switchingTo) && Option.isSome(yield* Ref.get(startupRouteId));
     yield* SubscriptionRef.set(prepared, Option.none());
     const synchronizedRoutes = yield* Ref.make(0);
     const establishment = yield* Effect.raceAllFirst([
@@ -1110,12 +1196,12 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     const active = establishment.exit.value;
     if (Option.isSome(switchingTo)) {
       const landed = connectionRouteId(active.lease.prepared.target);
-      if (landed !== switchingTo.value) {
-        const until =
-          (yield* Clock.monotonicTimeNanos) + BigInt(BETTER_ROUTE_COOLDOWN_MS) * 1_000_000n;
-        yield* Ref.update(routeCooldowns, (current) =>
-          new Map(current).set(switchingTo.value, until),
-        );
+      if (
+        landed !== switchingTo.value &&
+        (active.lease.attemptedRouteIds === undefined ||
+          active.lease.attemptedRouteIds.includes(switchingTo.value))
+      ) {
+        yield* coolDownRoute(switchingTo.value);
       }
     }
     const currentIntent = yield* Ref.get(intent);
@@ -1161,6 +1247,12 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       retryAt: null,
       refusedRouteIds,
     });
+    if (options?.rememberConnectedRoute !== undefined) {
+      yield* options.rememberConnectedRoute(activeRouteId).pipe(Effect.forkScoped);
+    }
+    if (usedStartupHint) {
+      yield* requestBetterRouteCheck(connectedLease);
+    }
 
     const connectedExit = yield* Effect.raceFirst(
       connectedLease.session.closed.pipe(
@@ -1177,21 +1269,26 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       ),
     ).pipe(Effect.exit);
     const connectedForMs = (yield* Clock.currentTimeMillis) - connectedAt;
+    const stable = connectedForMs >= BACKOFF_RESET_AFTER_MS;
     if (Exit.isSuccess(connectedExit)) {
       return {
         _tag: "Interrupted",
         established: true,
-        stable: connectedForMs >= BACKOFF_RESET_AFTER_MS,
+        stable,
         resetRetry: connectedExit.value,
       } satisfies AttemptOutcome;
     }
+    // A route that opens and drops before stabilizing should yield to a healthy
+    // fallback rather than trapping the client in a flapping loop.
+    if (
+      !stable &&
+      routes.length > 1 &&
+      ((Option.isSome(switchingTo) && switchingTo.value === activeRouteId) || attempt >= 2)
+    ) {
+      yield* coolDownRoute(activeRouteId);
+    }
     yield* logUnexpectedFailure("attempt", connectedExit.cause);
-    const outcome = failureFromCause(
-      target,
-      connectedExit.cause,
-      true,
-      connectedForMs >= BACKOFF_RESET_AFTER_MS,
-    );
+    const outcome = failureFromCause(target, connectedExit.cause, true, stable);
     yield* Effect.void.pipe(
       Effect.withSpan("EnvironmentSupervisor.connectionLost", {
         root: true,
@@ -1459,7 +1556,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       Stream.filter(ConnectionWakeups.reachesConnectionSupervisor),
       Stream.runForEach((reason) =>
         // A long suspension can hide a network change the platform never reported.
-        (reason === "network-changed" || reason === "application-active-long"
+        (reason === "network-changed" ||
+        reason === "credentials-changed" ||
+        reason === "application-active-long"
           ? forgetSilentRoutes
           : Effect.void
         ).pipe(Effect.andThen(signal({ _tag: "Wakeup", reason }))),
