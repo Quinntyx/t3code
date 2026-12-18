@@ -92,6 +92,7 @@ describe("V2 preview upgrade", () => {
         [109, "IssueTrackerAccounts"],
         [110, "Workflows"],
         [116, "ForkHistoryMembership"],
+        [133, "StripStoredToolOutputImageBytes"],
         ...forkMigrationManifest,
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
