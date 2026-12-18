@@ -3561,13 +3561,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       threadId: ThreadId,
       window: ProjectionWindow,
     ) {
-      const eligible = sql`
-                WITH eligible AS NOT MATERIALIZED (
+      const eligibleItems = (index = sql``, indexPredicate = sql`1`) => sql`
                   SELECT item.rowid AS item_rowid, item.payload_json, item.ordinal, item.turn_item_id,
                     item.run_id, item.node_id, item.type, item.status, item.inline_work_output,
                     run.status AS run_status,
                     attempt.attempt_id, attempt.status AS attempt_status
-                  FROM orchestration_v2_projection_turn_items AS item
+                  FROM orchestration_v2_projection_turn_items AS item ${index}
                   LEFT JOIN orchestration_v2_projection_runs AS run
                     ON run.run_id = item.run_id
                   LEFT JOIN orchestration_v2_projection_nodes AS node
@@ -3579,6 +3578,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                       ORDER BY attempt_ordinal DESC LIMIT 1
                     )
                   WHERE item.thread_id = ${threadId}
+                    AND ${indexPredicate}
                     AND item.ordinal <= COALESCE(
                       (
                         SELECT ordinal
@@ -3609,7 +3609,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                           )
                         )
                       )
-                      AND json_extract(item.payload_json, '$.inputIntent') = 'queued_turn'
+                      -- Read the intent through a second cursor. Naming item.payload_json in this
+                      -- filter stops the window index of migration 139 from covering a scan.
+                      AND (
+                        SELECT json_extract(input.payload_json, '$.inputIntent')
+                        FROM orchestration_v2_projection_turn_items AS input
+                        WHERE input.rowid = item.rowid
+                      ) = 'queued_turn'
                     )
                     AND (
                       ${window.requiredRunId ?? null} IS NULL
@@ -3650,7 +3656,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                           AND request.type = 'run_interrupt_request'
                       )
                     )
-                )`;
+      `;
+      // eligible_scan is eligible read from migration 139's window index, which holds every column
+      // a scan by ordinal reads. Through the 055 index each row scanned costs a table read.
+      const eligible = sql`
+                WITH eligible AS NOT MATERIALIZED (${eligibleItems()}),
+        eligible_scan AS NOT MATERIALIZED (${eligibleItems(
+          sql`INDEXED BY orchestration_v2_projection_turn_items_window_ordinal_idx`,
+          sql`item.inline_work_output >= 0`,
+        )})`;
       // Resolve anchors separately: repeated CTE expansion exceeds SQLite's subquery limit.
       const anchors = yield* sql<{ readonly ordinal: number; readonly latest: number | null }>`
                 ${eligible}, run_starts AS (
@@ -3747,7 +3761,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   ORDER BY +live.ordinal ASC LIMIT 1
                 ), visible_tail AS (
                   SELECT ordinal FROM (
-                    SELECT ordinal FROM eligible
+                    SELECT ordinal FROM eligible_scan
                     WHERE ordinal >= ${boundary.ordinal}
                       AND type NOT IN ${CONVERSATION_INDEX_EXCLUDED_TYPES}
                     ORDER BY ordinal DESC
@@ -3789,7 +3803,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   )
                 ), tail_runs AS (
                   SELECT DISTINCT item.run_id
-                  FROM tail CROSS JOIN eligible AS item
+                  FROM tail CROSS JOIN eligible_scan AS item
                   WHERE item.ordinal >= tail.ordinal AND item.run_id IS NOT NULL
                 )
                 SELECT MIN(MIN(CASE
@@ -3836,7 +3850,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     -- Only a run that can fold asks whether it is blocked. A live run cannot,
                     -- and this check would read every row it ever wrote.
                     AND run_id IN (
-                      SELECT run_id FROM eligible
+                      SELECT run_id FROM eligible_scan
                       WHERE ordinal >= ${workStart} AND run_id IS NOT NULL
                         AND (run_status = 'completed' OR attempt_status = 'superseded')
                     )
@@ -3851,7 +3865,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                       AND inline_work_output = 0
                       AND run_id NOT IN (SELECT run_id FROM blocked_runs)
                       THEN 1 ELSE 0 END AS can_defer
-                  FROM eligible AS item
+                  FROM eligible_scan AS item
                   WHERE ${window.deferWork ? 1 : 0} = 1
                     AND ${boundary.latest === null ? 0 : 1} = 1
                     AND ordinal >= ${workStart}
@@ -3862,7 +3876,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   GROUP BY run_id, segment, attempt_id HAVING COUNT(*) > ${THREAD_HISTORY_INLINE_WORK_ITEM_LIMIT}
                 ), window_items AS NOT MATERIALIZED (
                   SELECT item_rowid, ordinal, turn_item_id, run_id, type
-                  FROM eligible WHERE ${window.deferWork ? 1 : 0} = 0
+                  FROM eligible_scan WHERE ${window.deferWork ? 1 : 0} = 0
                     OR ${boundary.latest === null ? 1 : 0} = 1
                   UNION ALL
                   SELECT item.item_rowid, item.ordinal, item.turn_item_id, item.run_id, item.type

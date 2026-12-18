@@ -5621,7 +5621,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         const pageSteps = liveSteps(rowStatements);
         deleteOrdinals(499, 900);
         assert.isAtMost(pageSteps, liveSteps(rowStatements) * 1.1);
-        // The tail search reads conversation rows from their own index, not past the work rows.
+        // The tail search reads the window from migration 139's covering index, not the table.
         const tailSearch = liveStatements.find(([query]) => query.includes("visible_tail"));
         assert.isDefined(tailSearch);
         const plan = copy
@@ -5629,7 +5629,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           .all(...(tailSearch![1] as ReadonlyArray<NodeSqlite.SQLInputValue>))
           .map((row) => String(row.detail));
         assert.isTrue(
-          plan.some((detail) => detail.includes("turn_items_conversation_idx")),
+          plan.some((detail) => detail.includes("turn_items_window_ordinal_idx")),
           plan.join("\n"),
         );
       }
