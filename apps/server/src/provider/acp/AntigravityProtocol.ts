@@ -19,6 +19,7 @@ import {
   extractMcpToolCallIdentity,
   type AcpToolCallState,
 } from "@t3tools/provider-acp/server/runtimeModel";
+import type { AcpPromptSteerBoundary } from "@t3tools/provider-acp/server/adapter";
 
 import {
   ANTIGRAVITY_EDIT_DIFF_OMITTED,
@@ -1002,4 +1003,58 @@ export function antigravityToolMayChangeOutlivingSubagents(toolCall: AcpToolCall
 export function antigravitySubagentOutput(toolCall: AcpToolCallState): string | undefined {
   const output = toolCall.data.rawOutput;
   return typeof output === "string" && output.trim() ? boundText(output.trim()) : undefined;
+}
+
+/**
+ * Antigravity ends each model reply with `usage_update`. When a prompt-steer arrives while a
+ * reply is in flight, `agy acp` can finish that reply first and then handle the steer in a
+ * follow-up reply within the same turn.
+ */
+export function createAntigravityPromptSteerBoundary(): AcpPromptSteerBoundary {
+  let replyOpen = false;
+  return {
+    onSteerQueued: ({ previousPromptSettled, hasPendingSteers, hasAssistantReply }) => {
+      if (!replyOpen && !hasPendingSteers && hasAssistantReply) {
+        return "finalize_prior_reply";
+      }
+      if (replyOpen || hasPendingSteers || !previousPromptSettled) {
+        return "defer";
+      }
+      return "none";
+    },
+    onSessionUpdate: ({
+      notification,
+      ingestsOutput,
+      hasPendingSteers,
+      hasCompletedPreSteerReply,
+      isKnownToolCall,
+    }) => {
+      const update = notification.update;
+      if (update.sessionUpdate === "usage_update") {
+        replyOpen = false;
+        return hasPendingSteers ? "mark_reply_complete" : "none";
+      }
+      if (
+        !ingestsOutput ||
+        ((update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") &&
+          isKnownToolCall)
+      ) {
+        return "none";
+      }
+      replyOpen = true;
+      return hasCompletedPreSteerReply && hasPendingSteers ? "release_deferred" : "none";
+    },
+    onPermissionRequest: ({ hasPendingSteers, hasCompletedPreSteerReply, isKnownToolCall }) => {
+      if (isKnownToolCall) return "none";
+      replyOpen = true;
+      return hasCompletedPreSteerReply && hasPendingSteers ? "release_deferred" : "none";
+    },
+    onUserInputRequest: ({ hasPendingSteers, hasCompletedPreSteerReply }) => {
+      replyOpen = true;
+      return hasCompletedPreSteerReply && hasPendingSteers ? "release_deferred" : "none";
+    },
+    onReplyResumed: () => {
+      replyOpen = true;
+    },
+  };
 }
