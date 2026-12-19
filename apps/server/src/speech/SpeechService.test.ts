@@ -4,6 +4,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as TestClock from "effect/testing/TestClock";
+import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
@@ -16,6 +17,8 @@ import { DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS } from "@t3tools/contracts";
 import * as ServerSettings from "../serverSettings.ts";
 import { listNativeSpeechGpuDevices } from "./native.ts";
 import * as SpeechModelStore from "./SpeechModelStore.ts";
+import * as Mana from "./mana.ts";
+import * as ManaInstall from "./manaInstall.ts";
 import * as SpeechService from "./SpeechService.ts";
 import { SILERO_VAD } from "./silero.ts";
 
@@ -96,26 +99,30 @@ vi.mock("./model.ts", () => ({
 const download = vi.fn<SpeechModelStore.SpeechModelStore["Service"]["download"]>(() =>
   Effect.succeed("test.gguf"),
 );
-const store = Layer.succeed(
-  SpeechModelStore.SpeechModelStore,
-  SpeechModelStore.SpeechModelStore.of({
-    isReady: (model) => Effect.sync(() => readyModels.has(model.id)),
-    installedPath: (model) =>
-      Effect.sync(() => (readyModels.has(model.id) ? "test.gguf" : undefined)),
-    download,
-    link: () => Effect.succeed([]),
-    linkedFrom: () => Effect.undefined,
-    remove: (model) =>
-      Effect.sync(() => {
-        readyModels.delete(model.id);
-      }),
-  }),
-);
-const layer = SpeechService.layer.pipe(
-  Layer.provide(store),
-  Layer.provideMerge(ServerSettings.layerTest({ speechModelId: "test-model" })),
-  Layer.provide(NodeServices.layer),
-);
+const store = (manaDirectory: string) =>
+  Layer.succeed(
+    SpeechModelStore.SpeechModelStore,
+    SpeechModelStore.SpeechModelStore.of({
+      manaDirectory,
+      isReady: (model) => Effect.sync(() => readyModels.has(model.id)),
+      installedPath: (model) =>
+        Effect.sync(() => (readyModels.has(model.id) ? "test.gguf" : undefined)),
+      download,
+      link: () => Effect.succeed([]),
+      linkedFrom: () => Effect.undefined,
+      remove: (model) =>
+        Effect.sync(() => {
+          readyModels.delete(model.id);
+        }),
+    }),
+  );
+const makeLayer = (directory: string) =>
+  SpeechService.layer.pipe(
+    Layer.provide(store(directory)),
+    Layer.provideMerge(ServerSettings.layerTest({ speechModelId: "test-model" })),
+    Layer.provide(NodeServices.layer),
+  );
+const layer = makeLayer("/missing-test-mana");
 const pcm = () => new Uint8Array(new Float32Array([0.25]).buffer);
 
 beforeEach(() => {
@@ -393,6 +400,89 @@ it.effect("reports cancellation even after the speech weights are installed", ()
       ]),
     });
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "shares one Mana download across modes and unloads the active worker before removal",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = (yield* fs.makeTempDirectoryScoped()) + "/mana";
+      yield* Effect.gen(function* () {
+        const speech = yield* SpeechService.SpeechService;
+        const rows = () =>
+          speech
+            .models(false)
+            .pipe(
+              Effect.map(({ models }) => models.filter((model) => model.id.startsWith("mana/"))),
+            );
+        expect(yield* rows()).toMatchObject([{ id: "mana/kaomoji", state: "downloadable" }]);
+        expect((yield* Effect.flip(speech.selectModel("mana/plain")))._tag).toBe(
+          "SpeechModelNotFoundError",
+        );
+        using _install = vi.spyOn(ManaInstall, "installMana").mockResolvedValue(directory);
+        yield* speech.downloadModel("mana/kaomoji");
+        expect((yield* rows()).map((model) => model.state)).toEqual([
+          "installed",
+          "installed",
+          "installed",
+        ]);
+        yield* speech.selectModel("mana/emphasis");
+        using worker = vi
+          .spyOn(Mana, "loadManaModel")
+          .mockResolvedValue({ ...native, backend: "mana", languages: ["en"] });
+        yield* speech.prepareModel;
+        yield* speech.prepareModel;
+        expect(worker).toHaveBeenCalledTimes(1);
+        yield* speech.removeModel("mana/kaomoji");
+        expect(native.dispose).toHaveBeenCalledTimes(1);
+        expect(yield* rows()).toMatchObject([{ state: "downloadable" }]);
+        expect(yield* speech.status).toMatchObject({ modelId: "test-model" });
+      }).pipe(
+        Effect.provide(makeLayer(directory)),
+        Effect.provideService(HostProcess.Environment, {}),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.Architecture, "x64"),
+        Effect.provideService(HostProcess.LinuxLibc, "gnu"),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("selects a configured Mana mode without exposing or managing its files", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const home = yield* fs.makeTempDirectoryScoped();
+    const directory = `${home}/.local/share/t3code/mana`;
+    yield* fs.makeDirectory(`${directory}/.venv/bin`, { recursive: true });
+    yield* fs.writeFileString(`${directory}/.venv/bin/python`, "");
+    yield* fs.writeFileString(`${directory}/mac_worker.py`, "");
+    yield* fs.makeDirectory(`${directory}/models`);
+    yield* fs.writeFileString(`${directory}/models/qwen.gguf`, "");
+    yield* Effect.gen(function* () {
+      const speech = yield* SpeechService.SpeechService;
+      const { models } = yield* speech.selectModel("mana/kaomoji");
+      const selected = models.find((model) => model.active);
+      expect(selected).toMatchObject({
+        id: "mana/kaomoji",
+        externallyManaged: true,
+        state: "installed",
+      });
+      expect(selected).not.toHaveProperty("directory");
+      expect(yield* speech.status).toMatchObject({
+        state: "ready",
+        languages: ["en"],
+        supportsStreaming: false,
+      });
+      expect((yield* Effect.flip(speech.removeModel("mana/kaomoji")))._tag).toBe(
+        "SpeechModelNotFoundError",
+      );
+      yield* speech.selectModel("test-model");
+      expect(yield* speech.status).toMatchObject({ modelId: "test-model" });
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(HostProcess.Environment, { T3CODE_MANA_DIR: directory }),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect("preserves the current model when another client removes a selection candidate", () =>
