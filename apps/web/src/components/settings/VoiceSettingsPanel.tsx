@@ -362,7 +362,7 @@ function ModelCard(props: ModelCardProps) {
               <T>Use model</T>
             </Button>
           )}
-          {model.state === "installed" ? (
+          {model.state === "installed" && !model.externallyManaged ? (
             <Button
               size="icon-sm"
               variant="outline"

@@ -15,6 +15,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
@@ -36,6 +37,8 @@ import {
   SPEECH_MODELS,
   type SpeechModel,
 } from "./model.ts";
+import { installMana } from "./manaInstall.ts";
+import { manaInstalled, manaModels, listManaModel, loadManaModel, type ManaModel } from "./mana.ts";
 import { listNativeSpeechGpuDevices, loadNativeSpeechModel } from "./native.ts";
 import { nativeSpeechLanguage } from "./nativeLanguage.ts";
 import { SILERO_VAD } from "./silero.ts";
@@ -247,7 +250,7 @@ const make = Effect.gen(function* () {
   // Auto placement may land on a GPU the native engine cannot actually run; one retry on
   // this host's CPU recovers it. A GPU the person chose, and CPU itself, report the error.
   const canRetryOnCpu = (acceleration: SpeechAcceleration, loaded: LoadedModel) =>
-    acceleration === "auto" && loaded.backend.toLowerCase() !== "cpu";
+    acceleration === "auto" && loaded.backend !== "mana" && loaded.backend.toLowerCase() !== "cpu";
 
   yield* Effect.addFinalizer(() =>
     Effect.promise(async () => {
@@ -284,8 +287,18 @@ const make = Effect.gen(function* () {
     ServerSettings.ServerSettingsService["Service"]["getSettings"]
   >;
 
-  const selectedModel = (settings: SettingsSnapshot): SpeechModel =>
-    getSpeechModel(settings.speechModelId) ?? getSpeechModel(DEFAULT_SPEECH_MODEL_ID)!;
+  const fs = yield* FileSystem.FileSystem;
+  const external = (yield* HostProcess.Environment).T3CODE_MANA_DIR;
+  const managed = !external && platform === "linux" && architecture === "x64" && libc === "gnu";
+  const directory = external || store.manaDirectory;
+  let manaReady = manaInstalled(directory);
+  const mana = manaModels(managed || (external && manaReady) ? directory : undefined);
+  const bundleId = mana.find((model) => model.mode === "Kaomoji")?.id;
+  const findModel = (id: string) => mana.find((model) => model.id === id) ?? getSpeechModel(id);
+  const isReady = (definition: SpeechModel | ManaModel) =>
+    "mode" in definition ? Effect.succeed(manaReady) : store.isReady(definition);
+  const selectedModel = (settings: SettingsSnapshot) =>
+    findModel(settings.speechModelId) ?? getSpeechModel(DEFAULT_SPEECH_MODEL_ID)!;
 
   let silenceRetryAt = 0;
   const acquireSilenceModel = Effect.fn("SpeechService.acquireSilenceModel")(function* (
@@ -306,8 +319,9 @@ const make = Effect.gen(function* () {
 
   // Publish the reservation before forking: a cached transfer can finish before forkIn returns.
   const downloadFiber = Effect.fn("SpeechService.downloadFiber")(function* (modelId: string) {
-    const definition = getSpeechModel(modelId);
-    if (!definition) return yield* new SpeechModelNotFoundError({ modelId });
+    const definition = findModel(modelId);
+    if (!definition || ("mode" in definition && (!managed || modelId !== bundleId)))
+      return yield* new SpeechModelNotFoundError({ modelId });
     if (closing || activeOperation || (downloading && downloading.modelId !== modelId))
       return yield* new SpeechBusyError({ operation: "model download" });
     if (downloading) return yield* Deferred.await(downloading.fiber);
@@ -318,23 +332,42 @@ const make = Effect.gen(function* () {
       fiber: Deferred.makeUnsafe<Fiber.Fiber<string, SpeechError>>(),
     };
     downloading = transfer;
-    const fiber = yield* store
-      .download(definition, {
-        onProgress: (downloaded) => {
-          transfer.downloaded = downloaded;
-          transfer.verifying = false;
-        },
-        onVerificationStart: () => {
-          transfer.verifying = true;
-        },
-      })
-      .pipe(
-        (modelDownload) =>
-          Effect.all([modelDownload, acquireSilenceModel("installation")], { concurrency: 2 }),
-        Effect.map(([modelPath]) => modelPath),
-        Effect.mapError((cause) => speechError("model download", cause)),
-        Effect.forkIn(scope),
-      );
+    const task: Effect.Effect<string, SpeechError> =
+      "mode" in definition
+        ? manaReady
+          ? Effect.succeed(directory)
+          : Effect.tryPromise({
+              try: (signal) =>
+                installMana(directory, signal, (bytes) => {
+                  transfer.downloaded = bytes;
+                }),
+              catch: (cause) => speechError("Mana installation", cause),
+            }).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  manaReady = true;
+                }),
+              ),
+            )
+        : store
+            .download(definition, {
+              onProgress: (downloaded) => {
+                transfer.downloaded = downloaded;
+                transfer.verifying = false;
+              },
+              onVerificationStart: () => {
+                transfer.verifying = true;
+              },
+            })
+            .pipe(
+              (modelDownload) =>
+                Effect.all([modelDownload, acquireSilenceModel("installation")], {
+                  concurrency: 2,
+                }),
+              Effect.map(([modelPath]) => modelPath),
+              Effect.mapError((cause) => speechError("model download", cause)),
+            );
+    const fiber = yield* task.pipe(Effect.forkIn(scope));
     fiber.addObserver(() => {
       if (downloading !== transfer) return;
       downloading = undefined;
@@ -352,17 +385,21 @@ const make = Effect.gen(function* () {
       : Effect.failCause(exit.cause);
   });
 
-  const installedModelPath = (definition: SpeechModel) =>
-    store.installedPath(definition).pipe(
-      Effect.filterOrFail(
-        (modelPath) => modelPath !== undefined,
-        () => new SpeechModelNotFoundError({ modelId: definition.id }),
-      ),
-    );
+  const installedModelPath = (definition: SpeechModel | ManaModel) =>
+    "mode" in definition
+      ? manaReady
+        ? Effect.succeed(definition.directory)
+        : Effect.fail(new SpeechModelNotFoundError({ modelId: definition.id }))
+      : store.installedPath(definition).pipe(
+          Effect.filterOrFail(
+            (modelPath) => modelPath !== undefined,
+            () => new SpeechModelNotFoundError({ modelId: definition.id }),
+          ),
+        );
 
   const loadModel = async (
     modelPath: string,
-    definition: SpeechModel,
+    definition: SpeechModel | ManaModel,
     signal = lifetime.signal,
     requestedAcceleration = "auto",
   ) => {
@@ -377,20 +414,22 @@ const make = Effect.gen(function* () {
     if (loading) return loading;
     await disposeModel();
     signal.throwIfAborted();
-    const pending = loadNativeSpeechModel(modelPath, signal, undefined, acceleration).then(
-      async (loaded) => {
-        if (closing || signal.aborted) {
-          await loaded.dispose();
-          signal.throwIfAborted();
-          throw new SpeechBusyError({ operation: "model preparation" });
-        }
-        model = loaded;
-        loadedModelId = definition.id;
-        loadedAcceleration = acceleration;
-        scheduleUnload();
-        return loaded;
-      },
-    );
+    const pending = (
+      "mode" in definition
+        ? loadManaModel(definition, signal)
+        : loadNativeSpeechModel(modelPath, signal, undefined, acceleration)
+    ).then(async (loaded) => {
+      if (closing || signal.aborted) {
+        await loaded.dispose();
+        signal.throwIfAborted();
+        throw new SpeechBusyError({ operation: "model preparation" });
+      }
+      model = loaded;
+      loadedModelId = definition.id;
+      loadedAcceleration = acceleration;
+      scheduleUnload();
+      return loaded;
+    });
     const release = () => {
       if (loading === pending) loading = undefined;
     };
@@ -460,7 +499,7 @@ const make = Effect.gen(function* () {
   ): Effect.fn.Return<EnvironmentSpeechStatus> {
     if (unsupportedReason) return { supported: false, reason: unsupportedReason };
     const definition = selectedModel(settings);
-    const ready = yield* store.isReady(definition);
+    const ready = yield* isReady(definition);
     const gpuDevices = yield* discoverGpuDevices.pipe(Effect.orElseSucceed(() => []));
     const autoUsesCpu =
       gpuDevices.length === 0 ||
@@ -530,7 +569,21 @@ const make = Effect.gen(function* () {
         ),
       { concurrency: "unbounded" },
     );
-    return { models };
+    const available = manaReady ? mana : mana.filter((model) => model.id === bundleId);
+    return {
+      models: [
+        ...available.map((model) =>
+          listManaModel(
+            model,
+            selected.id,
+            manaReady,
+            managed,
+            downloading?.modelId === model.id ? downloading.downloaded : undefined,
+          ),
+        ),
+        ...models,
+      ],
+    };
   });
 
   const freshStatus = (operation: string) =>
@@ -591,6 +644,7 @@ const make = Effect.gen(function* () {
     options: SpeechTranscriptionOptions,
     nativeStreaming: boolean,
   ) {
+    if (loaded.backend === "mana") return undefined;
     if (!options.speechSilenceFiltering && (nativeStreaming || loaded.supportsLongForm))
       return undefined;
     return yield* acquireSilenceModel("recording");
@@ -917,8 +971,8 @@ const make = Effect.gen(function* () {
       exclusive(
         "model selection",
         Effect.gen(function* () {
-          const definition = getSpeechModel(modelId);
-          if (!definition || !(yield* store.isReady(definition)))
+          const definition = findModel(modelId);
+          if (!definition || !(yield* isReady(definition)))
             return yield* new SpeechModelNotFoundError({ modelId });
           yield* attempt("model selection", () => disposeModel());
           yield* writeSettings("model selection", { speechModelId: modelId });
@@ -937,16 +991,26 @@ const make = Effect.gen(function* () {
         "model removal",
         Effect.gen(function* () {
           const settings = yield* readSettings("model removal");
-          const definition = getSpeechModel(modelId);
-          if (!definition) return yield* new SpeechModelNotFoundError({ modelId });
+          const definition = findModel(modelId);
+          if (
+            !definition ||
+            ("mode" in definition && (!managed || modelId !== bundleId || !manaReady))
+          )
+            return yield* new SpeechModelNotFoundError({ modelId });
+          const removingMana = "mode" in definition;
+          const matches = (id: string | undefined) =>
+            removingMana ? mana.some((model) => model.id === id) : id === modelId;
           yield* attempt("model removal", async () => {
             await loading?.catch(() => undefined);
-            if (loadedModelId === modelId) await disposeModel();
+            if (matches(loadedModelId)) await disposeModel();
           });
-          yield* store
-            .remove(definition)
-            .pipe(Effect.mapError((cause) => speechError("model removal", cause)));
-          if (selectedModel(settings).id !== modelId) return;
+          yield* (
+            removingMana
+              ? fs.remove(directory, { recursive: true, force: true })
+              : store.remove(definition)
+          ).pipe(Effect.mapError((cause) => speechError("model removal", cause)));
+          if (removingMana) manaReady = false;
+          if (!matches(selectedModel(settings).id)) return;
           const candidates = yield* Effect.forEach(
             SPEECH_MODELS.filter((candidate) => candidate.id !== modelId),
             (candidate) =>
@@ -954,7 +1018,10 @@ const make = Effect.gen(function* () {
             { concurrency: "unbounded" },
           );
           const replacement = candidates.find(({ ready }) => ready)?.candidate;
-          if (replacement) yield* writeSettings("model removal", { speechModelId: replacement.id });
+          if (replacement || removingMana)
+            yield* writeSettings("model removal", {
+              speechModelId: replacement?.id ?? DEFAULT_SPEECH_MODEL_ID,
+            });
         }),
       ).pipe(Effect.andThen(modelsEffect)),
     ),
@@ -969,7 +1036,7 @@ const make = Effect.gen(function* () {
       );
       const first = linked[0];
       if (first === undefined) return yield* new SpeechModelNotFoundError({ modelId: source });
-      if (!(yield* store.isReady(selectedModel(settings))))
+      if (!(yield* isReady(selectedModel(settings))))
         yield* writeSettings("model linking", { speechModelId: first });
       return yield* modelsEffect;
     }),

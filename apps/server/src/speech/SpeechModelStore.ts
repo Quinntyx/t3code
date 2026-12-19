@@ -43,6 +43,7 @@ type SpeechModelDownloadProgress = {
 export class SpeechModelStore extends Context.Service<
   SpeechModelStore,
   {
+    readonly manaDirectory: string;
     /** Cheap size check for status polls; never hashes the file. */
     readonly isReady: (model: ModelFile) => Effect.Effect<boolean>;
     /** The installed file once its SHA-256 has been verified, hashing it on first use. */
@@ -340,6 +341,7 @@ const make = Effect.gen(function* () {
   );
 
   return SpeechModelStore.of({
+    manaDirectory: path.join(directory, "mana"),
     link,
     linkedFrom: Effect.fn("SpeechModelStore.linkedFrom")((model) =>
       fs.readLink(modelPath(model)).pipe(
