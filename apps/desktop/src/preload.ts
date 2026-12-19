@@ -12,6 +12,7 @@ import { exposeClerkBridge } from "@clerk/electron/preload";
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 
 import * as IpcChannels from "./ipc/channels.ts";
+import { restoreThemePreferences } from "./themePreferences.ts";
 import { mergeLegacyLocalStorage } from "./legacyLocalStorageMerge.ts";
 
 const SNAP_SHOT_EVENT_TYPES = new Set([
@@ -42,6 +43,17 @@ try {
     }
   }
 } catch {}
+
+let saveThemePreferences: (() => void) | undefined;
+try {
+  saveThemePreferences = restoreThemePreferences(
+    window.localStorage,
+    ipcRenderer.sendSync(IpcChannels.GET_THEME_PREFERENCES_CHANNEL),
+    (preferences) => ipcRenderer.invoke(IpcChannels.SET_THEME_PREFERENCES_CHANNEL, preferences),
+  );
+} catch (error) {
+  globalThis.reportError(error);
+}
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Electron exposes the client platform in its sandboxed preload process.
 const clientPlatform = process.platform;
@@ -243,6 +255,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   pickProjectFavicon: (initialPath) =>
     ipcRenderer.invoke(IpcChannels.PICK_PROJECT_FAVICON_CHANNEL, initialPath),
   pickThemeFiles: () => ipcRenderer.invoke(IpcChannels.PICK_THEME_FILES_CHANNEL, undefined),
+  saveThemePreferences: () => saveThemePreferences?.(),
   setTheme: (theme) => ipcRenderer.invoke(IpcChannels.SET_THEME_CHANNEL, theme),
   showContextMenu: (items, position, source) =>
     ipcRenderer.invoke(IpcChannels.CONTEXT_MENU_CHANNEL, {
