@@ -611,6 +611,8 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
               resumeCount: current.resumeCount + 1,
             })).pipe(Effect.as(threadInput.providerThread)),
           startTurn: () => options.startTurn ?? Effect.void,
+          resumeTurn: () => Effect.void,
+          compactThread: () => Effect.void,
           steerTurn: () => Effect.void,
           interruptTurn: () =>
             Ref.update(state, (current) => ({
@@ -3942,9 +3944,9 @@ it.effect("ProviderSessionManagerV2 keeps provider updates that land while relea
   }),
 );
 
-it.effect(
-  "ProviderSessionManagerV2 does not idle-release a session that turns busy during the pending-work check",
-  () =>
+it.effect.each(["startTurn", "resumeTurn", "compactThread"] as const)(
+  "ProviderSessionManagerV2 keeps %s busy through idle checks until the turn ends",
+  (operation) =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
       const firstCheck = yield* Ref.make(true);
@@ -3996,33 +3998,37 @@ it.effect(
         yield* TestClock.adjust("1 second");
         yield* Deferred.await(checkEntered);
 
-        const turnFiber = yield* runtime
-          .startTurn({
-            appThread,
-            threadId,
-            runId,
-            runOrdinal: 1,
-            providerTurnOrdinal: 1,
-            attemptId,
-            rootNodeId,
-            providerThread,
-            message: {
-              createdBy: "user",
-              creationSource: "web",
-              messageId: yield* idAllocator.allocate.message({ threadId, ordinal: 1 }),
-              text: "hello",
-              attachments: [],
-            },
-            modelSelection,
-            runtimePolicy,
-          })
-          .pipe(Effect.forkDetach);
+        const input = {
+          appThread,
+          threadId,
+          runId,
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId,
+          rootNodeId,
+          providerThread,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: yield* idAllocator.allocate.message({ threadId, ordinal: 1 }),
+            text: "hello",
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy,
+        } satisfies ProviderAdapter.ProviderAdapterV2TurnInput;
+        const { message, ...resume } = input;
+        const turn =
+          operation === "resumeTurn"
+            ? runtime.resumeTurn!({ ...resume, messageId: message.messageId })
+            : runtime[operation]!(input);
+        const turnFiber = yield* turn.pipe(Effect.forkDetach);
         for (let i = 0; i < 10; i += 1) {
           yield* Effect.yieldNow;
         }
         yield* Deferred.succeed(checkGate, undefined);
         yield* Fiber.join(turnFiber);
-        yield* Effect.yieldNow;
+        yield* TestClock.adjust("2 seconds");
 
         assert.isTrue(Option.isSome(yield* manager.get(providerSessionId)));
         assert.equal((yield* Ref.get(state)).closeCount, 0);
