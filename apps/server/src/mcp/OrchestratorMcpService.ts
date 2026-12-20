@@ -1,4 +1,5 @@
 import {
+  type CheckpointRef,
   CommandId,
   type IsoDateTime,
   type RunId,
@@ -95,6 +96,8 @@ import {
   delegatedTaskProgress,
   delegatedTaskReportRuns,
 } from "@t3tools/provider-core/server/subagentProjection";
+import { isActiveRun } from "../orchestration-v2/CommandPolicy.ts";
+import { isForkableSourceRunStatus } from "../orchestration-v2/ThreadForkService.ts";
 import {
   DispatchModeLimit,
   type DispatchModeRefusal,
@@ -1556,6 +1559,44 @@ const make = Effect.gen(function* () {
   const loadOrchestrationCapableInstanceIds = () =>
     providerAdapters.list().pipe(Effect.map((instanceIds) => new Set(instanceIds)));
 
+  const loadNativeForkSupport = (instanceIds: ReadonlyArray<ProviderInstanceId>) =>
+    Effect.forEach(
+      instanceIds,
+      (instanceId) =>
+        Effect.suspend(() => {
+          if (providerAdapters.getMetadata !== undefined) {
+            return providerAdapters
+              .getMetadata(instanceId)
+              .pipe(
+                Effect.map(
+                  (meta) => [instanceId, meta.capabilities.threads.canForkThread] as const,
+                ),
+              );
+          }
+          return providerAdapters
+            .get(instanceId)
+            .pipe(
+              Effect.flatMap((adapter) =>
+                typeof adapter.getCapabilities === "function"
+                  ? adapter
+                      .getCapabilities()
+                      .pipe(Effect.map((caps) => [instanceId, caps.threads.canForkThread] as const))
+                  : Effect.undefined,
+              ),
+            );
+        }).pipe(Effect.catchCause(() => Effect.undefined)),
+      { concurrency: "unbounded" },
+    ).pipe(
+      Effect.map(
+        (entries) =>
+          new Map(
+            entries.filter(
+              (entry): entry is readonly [ProviderInstanceId, boolean] => entry !== undefined,
+            ),
+          ),
+      ),
+    );
+
   /** Background agents miss foreground-only health probes; re-probe once before refusing. */
   const assertTargetEnabledForProject = (
     parent: Pick<OrchestrationV2ThreadProjection, "thread">,
@@ -2445,6 +2486,11 @@ const make = Effect.gen(function* () {
         cwd,
       );
       const orchestrationCapableInstanceIds = yield* loadOrchestrationCapableInstanceIds();
+      const nativeForkSupport = yield* loadNativeForkSupport(
+        providers
+          .filter((provider) => orchestrationCapableInstanceIds.has(provider.instanceId))
+          .map((provider) => provider.instanceId),
+      );
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
       );
@@ -2518,6 +2564,9 @@ const make = Effect.gen(function* () {
               : { runtimeModes: [...provider.supportedRuntimeModes] }),
             canRunChildTask: constraints.length === 0,
             canRunCrossProviderChildTask: constraints.length === 0,
+            ...(nativeForkSupport.has(provider.instanceId)
+              ? { supportsNativeFork: nativeForkSupport.get(provider.instanceId)! }
+              : {}),
             constraints: [...constraints],
           };
         }),
@@ -2539,6 +2588,12 @@ const make = Effect.gen(function* () {
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
       if (input.target !== undefined && environmentId !== undefined) {
+        if (input.forkFromTaskId !== undefined) {
+          return yield* failure(
+            "invalid_request",
+            "Cannot fork a local delegated task onto a linked environment. Omit target.environmentId to fork locally.",
+          );
+        }
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
         // The task's child runs as an ordinary thread there; this thread keeps the task.
@@ -2581,8 +2636,95 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      let forkSource:
+        | {
+            readonly modelSelection: ModelSelection;
+            readonly worktreePath: string | null;
+            readonly checkpointRef: CheckpointRef | undefined;
+          }
+        | undefined;
+      if (input.forkFromTaskId !== undefined && !isRetryOfAcceptedDelegation) {
+        const sourceTask = (yield* loadTasks(scope.thread.threadId, [input.forkFromTaskId])).find(
+          (candidate) => candidate.id === input.forkFromTaskId && candidate.origin === "app_owned",
+        );
+        if (sourceTask === undefined) {
+          return yield* taskNotFound(scope, input.forkFromTaskId);
+        }
+        if (sourceTask.childThreadId === null) {
+          return yield* failure("invalid_request", "Cannot fork from a remote delegated task.");
+        }
+        if (sourceTask.status === "pending" || sourceTask.status === "running") {
+          return yield* failure(
+            "invalid_request",
+            `Delegated task ${input.forkFromTaskId} is still running; wait for it to settle before forking.`,
+          );
+        }
+        const sourceProjection = yield* threadManagement
+          .getThreadRecords(sourceTask.childThreadId, [
+            "runs",
+            "checkpoints",
+            "subagents",
+            "providerThreads",
+          ])
+          .pipe(Effect.mapError(threadManagementFailure));
+        if (sourceProjection.thread.deletedAt !== null) {
+          return yield* failure(
+            "invalid_request",
+            `Fork source task ${input.forkFromTaskId}'s thread was deleted.`,
+          );
+        }
+        if (
+          sourceProjection.runs.some((run) => isActiveRun(run) || run.status === "queued") ||
+          sourceProjection.subagents.some(
+            (subagent) => subagent.status === "pending" || subagent.status === "running",
+          )
+        ) {
+          return yield* failure(
+            "invalid_request",
+            `Delegated task ${input.forkFromTaskId} still has active work; wait for it to settle before forking.`,
+          );
+        }
+        const sourceRun =
+          sourceProjection.runs
+            .filter((run) => run.status === "completed" && run.checkpointId !== null)
+            .toSorted((left, right) => right.ordinal - left.ordinal)[0] ??
+          sourceProjection.runs
+            .filter((run) => isForkableSourceRunStatus(run.status) && run.status !== "waiting")
+            .toSorted((left, right) => right.ordinal - left.ordinal)[0];
+        if (
+          sourceRun === undefined ||
+          sourceRun.providerThreadId === null ||
+          !sourceProjection.providerThreads.some(
+            (candidate) => candidate.id === sourceRun.providerThreadId,
+          )
+        ) {
+          return yield* failure(
+            "invalid_request",
+            `Delegated task ${input.forkFromTaskId} has no completed run to fork from.`,
+          );
+        }
+        const sourceCheckpoint =
+          sourceRun.checkpointId === null
+            ? undefined
+            : sourceProjection.checkpoints.find(
+                (checkpoint) =>
+                  checkpoint.id === sourceRun.checkpointId && checkpoint.status === "ready",
+              );
+        forkSource = {
+          modelSelection: sourceRun.modelSelection,
+          worktreePath: sourceProjection.thread.worktreePath,
+          checkpointRef: sourceCheckpoint?.ref,
+        };
+      }
+      const inheritanceParent =
+        forkSource === undefined
+          ? parent
+          : {
+              ...parent,
+              thread: { ...parent.thread, modelSelection: forkSource.modelSelection },
+            };
       const target = yield* resolveTargetRechecking({
-        parent,
+        parent: inheritanceParent,
         target: input.target,
         providers,
         cwd: yield* parentWorkspaceCwd(parent),
@@ -2597,35 +2739,58 @@ const make = Effect.gen(function* () {
         parent.thread.interactionMode,
         input.interactionMode,
       );
+      const effectiveIsolation =
+        input.isolation ??
+        (forkSource !== undefined && forkSource.worktreePath !== null ? "worktree" : "shared");
       let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
-      if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
+      let workspaceCheckpointRef: CheckpointRef | undefined;
+      if (effectiveIsolation === "worktree" && !isRetryOfAcceptedDelegation) {
         const project = yield* requireProject(parent.thread.projectId);
-        const base = yield* gitDriver
+        const baseCheckoutCwd =
+          forkSource !== undefined
+            ? (forkSource.worktreePath ?? parent.thread.worktreePath ?? project.workspaceRoot)
+            : (parent.thread.worktreePath ?? project.workspaceRoot);
+        const resolveBaseCommit = gitDriver
           .resolveCommit({
-            cwd: parent.thread.worktreePath ?? project.workspaceRoot,
+            cwd: baseCheckoutCwd,
             revision: "HEAD",
           })
           .pipe(
+            Effect.catch(() =>
+              forkSource?.worktreePath !== null && forkSource?.checkpointRef !== undefined
+                ? gitDriver.resolveCommit({
+                    cwd: project.workspaceRoot,
+                    revision: `${forkSource.checkpointRef}^`,
+                  })
+                : Effect.fail(undefined),
+            ),
             Effect.mapError(() =>
-              failure("invalid_request", "Unable to resolve the parent checkout commit."),
+              failure(
+                "invalid_request",
+                forkSource !== undefined
+                  ? "Unable to resolve the forked task's checkout commit."
+                  : "Unable to resolve the parent checkout commit.",
+              ),
             ),
           );
+        const base = yield* resolveBaseCommit;
         // Launch preparation creates the worktree from the project root, so a
-        // parent checkout in another repository (such as a Git folder inside
+        // source checkout in another repository (such as a Git folder inside
         // Scratch) would hand it a commit it cannot find.
-        if (parent.thread.worktreePath !== null) {
+        if (baseCheckoutCwd !== project.workspaceRoot) {
           yield* gitDriver
             .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
             .pipe(
               Effect.mapError(() =>
                 failure(
                   "invalid_request",
-                  `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
+                  `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the source checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
                 ),
               ),
             );
         }
         workspaceStrategy = { type: "worktree", baseRef: base.commitSha, startFromOrigin: false };
+        workspaceCheckpointRef = forkSource?.checkpointRef;
       }
       const parentNodeId = parentRun.rootNodeId;
       // The command commits the child's preparing run, which only this call
@@ -2646,10 +2811,14 @@ const make = Effect.gen(function* () {
               parentNodeId,
               task: taskPrompt(input),
               ...(input.title === undefined ? {} : { title: input.title }),
+              ...(input.forkFromTaskId === undefined
+                ? {}
+                : { forkFromTaskId: input.forkFromTaskId }),
               modelSelection: target.modelSelection,
               runtimeMode,
               interactionMode,
               ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
+              ...(workspaceCheckpointRef === undefined ? {} : { workspaceCheckpointRef }),
               // Async delegations wake the parent on every child terminal; wait
               // delegations deliver through the blocking tool call until `awaitTask`
               // gives up the wait (timeout, cancelled call) and upgrades the wake.

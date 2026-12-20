@@ -5,6 +5,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
   type ChatAttachment,
+  type CheckpointRef,
   type MessageId,
   type ModelSelection,
   type OrchestrationV2Actor,
@@ -134,6 +135,7 @@ type PreparationInput = Pick<
   "commandId" | "projectId" | "workspaceStrategy" | "initialMessage"
 > & {
   readonly reusedWorktree?: { readonly baseRef: string };
+  readonly restoreCheckpointRef?: CheckpointRef;
 };
 
 export interface ThreadLaunchPreparationInput {
@@ -885,6 +887,21 @@ const make = Effect.gen(function* () {
         baseBranch = worktree.baseBranch;
         createdWorktreePath = worktreePath;
         createdBranch = branch;
+        if (input.restoreCheckpointRef !== undefined) {
+          const restored = yield* checkpointStore
+            .restoreCheckpoint({
+              cwd: worktreePath,
+              checkpointRef: input.restoreCheckpointRef,
+            })
+            .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+          if (!restored) {
+            return yield* mapError(
+              input,
+              "provision-worktree",
+              threadId,
+            )(`Source checkpoint ${input.restoreCheckpointRef} is no longer available.`);
+          }
+        }
         yield* setupTracker.update(threadId, (snapshot) => ({
           ...snapshot,
           worktreePath,
@@ -1719,6 +1736,9 @@ const make = Effect.gen(function* () {
         projectId: thread.projectId,
         workspaceStrategy: reuse?.strategy ?? workspacePreparation,
         ...(reuse === null ? {} : { reusedWorktree: reuse.reusedWorktree }),
+        ...(reuse === null && run.workspaceCheckpointRef !== undefined
+          ? { restoreCheckpointRef: run.workspaceCheckpointRef }
+          : {}),
         ...(message === undefined
           ? {}
           : {
