@@ -5859,7 +5859,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         primaryCheckout !== null &&
         path.basename(primaryCheckout) === "main" &&
         container !== null &&
-        (yield* resolveMainCheckout(container)) === primaryCheckout &&
+        (yield* resolveMainCheckout(
+          container,
+          listWorktreePaths(input.cwd).pipe(Effect.orElseSucceed(() => [])),
+        )) === primaryCheckout &&
         (yield* resolveRepositoryPaths(primaryCheckout))?.gitCommonDir === repository?.gitCommonDir
           ? "worktree-container"
           : "standard";

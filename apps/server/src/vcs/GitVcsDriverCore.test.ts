@@ -7716,6 +7716,32 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }).pipe(withGitFileProtocol),
     );
 
+    it.effect("keeps linked worktrees beside main when a standalone clone shares the folder", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const container = yield* makeTmpDir();
+        const cwd = path.join(container, "main");
+        const other = path.join(container, "other");
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        yield* initRepoWithCommit(other);
+        yield* git(other, ["worktree", "add", "--detach", path.join(container, "other-linked")]);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const input = { cwd, path: null, refName: initialBranch, newRefName: "feature/next" };
+        assert.equal((yield* driver.resolveWorktreePlacement(input)).layout, "standard");
+
+        const linked = path.join(container, "linked");
+        yield* git(cwd, ["worktree", "add", "--detach", linked]);
+        for (const source of [cwd, linked]) {
+          const placement = yield* driver.resolveWorktreePlacement({ ...input, cwd: source });
+          assert.equal(placement.path, path.join(container, "feature-next"));
+        }
+        const managed = yield* driver.resolveWorktreePlacement(input, { containerLayout: false });
+        assert.notEqual(path.dirname(managed.path), container);
+        yield* git(cwd, ["worktree", "remove", linked]);
+        assert.equal((yield* driver.resolveWorktreePlacement(input)).layout, "standard");
+      }),
+    );
+
     it.effect("creates worktrees under the configured worktrees directory", () =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
