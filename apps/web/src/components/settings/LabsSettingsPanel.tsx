@@ -289,7 +289,6 @@ function SimlockHostsRow() {
   );
 }
 
-/** Shows only when every machine in scope is a Mac, since only macOS servers honor it. */
 function FastWorktreeCheckoutRow() {
   const searchableSetting = useSearchableSetting();
   const { scope, connectedEnvironments } = useSettingsScope();
@@ -312,7 +311,7 @@ function FastWorktreeCheckoutRow() {
       {...searchableSetting("worktree-fast-checkout")}
       settingKeys={["fastWorktreeCheckout"]}
       description={gt(
-        "On a Mac, clone new worktrees from a checkout cached in the T3 home folder instead of writing every file. Uses Git’s normal checkout when it can’t. Turning it off deletes the cache.",
+        "Clone new worktrees from a cached checkout on Linux or macOS. T3 uses Git when copy-on-write is unavailable. Turning this off deletes the cache.",
       )}
       control={
         <ScopedSwitch

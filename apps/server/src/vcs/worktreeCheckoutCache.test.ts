@@ -23,17 +23,30 @@ const layerTest = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-worktree-checkout-cache-test-",
 }).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
-// macOS clones for real; elsewhere `cp -a` stands in, keeping mtimes like a clone does.
-const testCloner = Effect.gen(function* () {
+// Some test volumes lack reflinks. Keep exercising the cache there with a timestamp-preserving copy.
+const testCloner = Effect.fn("testCloner")(function* (root: string) {
   const native = yield* CheckoutCloner.CheckoutCloner.pipe(Effect.provide(CheckoutCloner.layer));
-  return (
-    native ??
-    ((source: string, destination: string) =>
-      Effect.try({
-        try: () => void NodeChildProcess.execFileSync("cp", ["-a", source, destination]),
-        catch: (cause) => new CheckoutCloner.CheckoutCloneError({ source, destination, cause }),
-      }))
-  );
+  if ((yield* HostProcess.Platform) === "linux") {
+    const source = NodePath.join(root, "reflink probe");
+    NodeFS.writeFileSync(source, "probe".repeat(4096));
+    const supported =
+      NodeChildProcess.spawnSync("cp", [
+        "--reflink=always",
+        "--update=none-fail",
+        "--",
+        source,
+        NodePath.join(root, "copy"),
+      ]).status === 0;
+    if (supported) {
+      assert.isDefined(native);
+      return native;
+    }
+  } else if (native) return native;
+  return (source: string, destination: string) =>
+    Effect.try({
+      try: () => void NodeChildProcess.execFileSync("cp", ["-a", source, destination]),
+      catch: (cause) => new CheckoutCloner.CheckoutCloneError({ source, destination, cause }),
+    });
 });
 
 const sh = (cwd: string, args: ReadonlyArray<string>) =>
@@ -43,7 +56,7 @@ const sh = (cwd: string, args: ReadonlyArray<string>) =>
     env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
   }).trim();
 
-const setup = Effect.gen(function* () {
+const makeFixture = Effect.fn("makeFixture")(function* (useNative: boolean) {
   const fileSystem = yield* FileSystem.FileSystem;
   const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "worktree-checkout-cache-" });
   const repo = NodePath.join(root, "repo");
@@ -71,7 +84,9 @@ const setup = Effect.gen(function* () {
     if (ChildProcess.isStandardCommand(command)) spawned.push(command.args.map(String));
     return delegate.spawn(command);
   });
-  const clone = yield* testCloner;
+  const clone = useNative
+    ? yield* CheckoutCloner.CheckoutCloner.pipe(Effect.provide(CheckoutCloner.layer))
+    : yield* testCloner(root);
   const provide = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(
       Effect.provideService(CheckoutCloner.CheckoutCloner, clone),
@@ -112,6 +127,8 @@ const setup = Effect.gen(function* () {
   };
 });
 
+const setup = makeFixture(false);
+
 // Every tracked file and its type, mode and contents, so two checkouts can be compared.
 const snapshot = (worktreePath: string) =>
   sh(worktreePath, ["ls-files", "-z"])
@@ -140,8 +157,31 @@ const indexMatchesFiles = (worktreePath: string) => {
   return true;
 };
 
-// The feature is macOS-only; the fixtures need symlinks.
 describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
+  it.effect("uses the host cloner only when the cache can share data blocks", () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) !== "linux") return;
+      const fixture = yield* makeFixture(true);
+      const stock = yield* fixture.create("stock", "main", false);
+      yield* fixture.build(stock);
+      const clone = yield* CheckoutCloner.CheckoutCloner.pipe(Effect.provide(CheckoutCloner.layer));
+      assert.isDefined(clone);
+      const source = NodePath.join(stock, "README.md");
+      const target = NodePath.join(fixture.root, "copy");
+      const supported = yield* Effect.isSuccess(clone!(source, target));
+      const created = yield* fixture.create("next");
+      assert.equal(fixture.checkedOutWithGit("next"), !supported);
+      assert.deepStrictEqual(snapshot(created), snapshot(stock));
+      if (supported) {
+        NodeFS.writeFileSync(target, "independent");
+        assert.isTrue(yield* Effect.isFailure(clone!(source, target)));
+        assert.equal(NodeFS.readFileSync(target, "utf8"), "independent");
+      } else {
+        assert.deepStrictEqual(NodeFS.readdirSync(fixture.cacheDir), []);
+      }
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("clones a cached checkout that matches what git worktree add writes", () =>
     Effect.gen(function* () {
       const fixture = yield* setup;

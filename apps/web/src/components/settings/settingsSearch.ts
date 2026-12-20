@@ -622,7 +622,11 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/labs",
     scope: "environment",
     fastWorktreeCheckoutOnly: true,
-    searchTerms: [msg("beta fast worktree checkout clone apfs copy-on-write cache macos speed")],
+    searchTerms: [
+      msg(
+        "beta fast worktree checkout clone apfs btrfs reflink copy-on-write cache macos linux speed",
+      ),
+    ],
   },
   {
     id: "voice-transcription-destination",
@@ -1908,6 +1912,8 @@ export function searchSettings(
     })
     .toSorted(
       (left, right) =>
+        // A phrase like “copy link” beats unrelated fragments in “copy-on-write” and “reflink”.
+        Number(left.rank === 0) - Number(right.rank === 0) ||
         Number(left.item.secondary ?? false) - Number(right.item.secondary ?? false) ||
         right.rank - left.rank ||
         left.index - right.index,
