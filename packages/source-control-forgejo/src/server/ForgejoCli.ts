@@ -1,3 +1,4 @@
+import { parse as parseYaml } from "yaml";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -14,6 +15,7 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import type { SourceControlProviderContext } from "@t3tools/source-control-core/server/SourceControlProvider";
@@ -105,6 +107,54 @@ function forgejoKeysPaths(input: {
   ];
 }
 
+function teaConfigPaths(input: {
+  readonly platform: string;
+  readonly home: string;
+  readonly configHome: Option.Option<string>;
+  readonly appData: Option.Option<string>;
+}) {
+  if (input.platform === "darwin") {
+    return [NodePath.join(input.home, "Library", "Application Support", "tea", "config.yml")];
+  }
+  if (input.platform === "win32") {
+    const roaming =
+      Option.getOrUndefined(input.appData) || NodePath.win32.join(input.home, "AppData", "Roaming");
+    return [NodePath.win32.join(roaming, "tea", "config.yml")];
+  }
+  const config = Option.getOrUndefined(input.configHome);
+  return [
+    NodePath.join(
+      config && NodePath.isAbsolute(config) ? config : NodePath.join(input.home, ".config"),
+      "tea",
+      "config.yml",
+    ),
+  ];
+}
+
+const asText = (value: unknown) => (typeof value === "string" ? value : undefined);
+
+/** Reads the token for one `tea` login from `tea`'s YAML `logins:` list. */
+function parseTeaToken(raw: string, loginName: string, host: string): string | undefined {
+  let config: unknown;
+  try {
+    config = parseYaml(raw);
+  } catch {
+    return undefined;
+  }
+  const logins = (config as { logins?: unknown } | null)?.logins;
+  const entries = (Array.isArray(logins) ? logins : []).map((entry: unknown) => {
+    const record = (entry ?? {}) as Record<string, unknown>;
+    return { name: asText(record.name), url: asText(record.url), token: asText(record.token) };
+  });
+  return (
+    entries.find((entry) => entry.name === loginName && entry.token)?.token ??
+    entries.find((entry) => {
+      const parsed = entry.url ? URL.parse(entry.url) : null;
+      return parsed !== null && normalizeHost(parsed.host) === host && entry.token;
+    })?.token
+  );
+}
+
 export interface ForgejoRepositoryInput {
   readonly cwd: string;
   readonly context?: SourceControlProviderContext;
@@ -124,6 +174,8 @@ export interface ForgejoApiInput extends ForgejoRepositoryInput {
   readonly path: string;
   readonly method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   readonly body?: unknown;
+  /** Resolves the host itself instead of a repository, for `/user` and similar routes. */
+  readonly hostOnly?: boolean;
 }
 
 export class ForgejoCli extends Context.Service<
@@ -142,6 +194,12 @@ export class ForgejoCli extends Context.Service<
       readonly command: "fj" | "tea";
       readonly remoteUrl?: string;
     }) => Effect.Effect<ReturnType<typeof parseForgejoLogins>, ForgejoCliError>;
+    /** The token the CLI holds for `login`, renewed first for fj, for a request the CLI cannot make itself, such as a binary download. */
+    readonly token?: (input: {
+      readonly cwd: string;
+      readonly command: "fj" | "tea";
+      readonly login: { readonly name: string; readonly url: string };
+    }) => Effect.Effect<string | undefined, ForgejoCliError>;
     readonly getAccount?: (input: {
       readonly cwd: string;
       readonly baseUrl: string;
@@ -221,14 +279,17 @@ export function matchForgejoLogin(
       : undefined;
 }
 
-const ForgejoKeysConfig = Config.all({
+const ForgejoStorageConfig = Config.all({
   dataHome: Config.String("XDG_DATA_HOME").pipe(Config.option),
+  configHome: Config.String("XDG_CONFIG_HOME").pipe(Config.option),
   appData: Config.String("APPDATA").pipe(Config.option),
 });
 
 export const make = Effect.gen(function* () {
   // Optional strings cannot fail to decode.
-  const { dataHome, appData } = yield* Effect.suspend(() => ForgejoKeysConfig).pipe(Effect.orDie);
+  const { dataHome, configHome, appData } = yield* Effect.suspend(() => ForgejoStorageConfig).pipe(
+    Effect.orDie,
+  );
   const { process } = yield* SourceControlHost.SourceControlHost;
   const fileSystem = yield* FileSystem.FileSystem;
   const httpClient = yield* HttpClient.HttpClient;
@@ -464,7 +525,7 @@ export const make = Effect.gen(function* () {
 
   const authenticateFj = Effect.fn("ForgejoCli.authenticateFj")(function* (
     cwd: string,
-    login: typeof ForgejoLoginSchema.Type,
+    login: { readonly name: string; readonly url: string },
   ) {
     const keys = yield* readKeys(cwd);
     const token = keys.hosts[login.name]?.token;
@@ -489,6 +550,28 @@ export const make = Effect.gen(function* () {
     authenticated.set(login.url, { token: refreshed, time: now });
     return refreshed;
   }, authLock.withPermits(1));
+
+  const token: NonNullable<ForgejoCli["Service"]["token"]> = Effect.fn("ForgejoCli.token")(
+    function* (input) {
+      if (input.command === "fj") return yield* authenticateFj(input.cwd, input.login);
+      const parsed = URL.parse(input.login.url);
+      if (parsed === null) return undefined;
+      const host = normalizeHost(parsed.host);
+      for (const path of teaConfigPaths({
+        platform: yield* HostProcess.Platform,
+        home: yield* HostProcess.HomeDirectory,
+        configHome,
+        appData,
+      })) {
+        const exists = yield* fileSystem.exists(path).pipe(Effect.orElseSucceed(() => false));
+        if (!exists) continue;
+        const raw = yield* fileSystem.readFileString(path).pipe(Effect.orElseSucceed(() => ""));
+        const found = parseTeaToken(raw, input.login.name, host);
+        if (found !== undefined) return found;
+      }
+      return undefined;
+    },
+  );
 
   const getAccount: NonNullable<ForgejoCli["Service"]["getAccount"]> = Effect.fn(
     "ForgejoCli.getAccount",
@@ -678,7 +761,8 @@ export const make = Effect.gen(function* () {
   const api = Effect.fn("ForgejoCli.api")(function* (input: ForgejoApiInput) {
     const repository = yield* resolveTarget(
       input,
-      input.path.replace(/^\/+/, "") === "user" && (!input.method || input.method === "GET"),
+      input.hostOnly === true ||
+        (input.path.replace(/^\/+/, "") === "user" && (!input.method || input.method === "GET")),
     );
     const stdin =
       input.body === undefined
@@ -776,7 +860,7 @@ export const make = Effect.gen(function* () {
       });
     return result;
   });
-  return ForgejoCli.of({ execute, listLogins, getAccount, resolveRepository, api });
+  return ForgejoCli.of({ execute, listLogins, getAccount, resolveRepository, api, token });
 });
 
 export const layer = Layer.effect(ForgejoCli, make);

@@ -861,3 +861,34 @@ it("requires read scope for scratch queries and operate scope for scratch writes
     AuthOrchestrationOperateScope,
   );
 });
+
+it.effect(
+  "lets readers browse public MCP registries but requires settings write for linked repositories",
+  () =>
+    Effect.gen(function* () {
+      const search = WS_METHODS.serverSearchMcpCatalog;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof search> => tag !== search,
+        ),
+      );
+      const handled: string[] = [];
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            group.toLayerHandler(search, ({ source }) =>
+              Effect.sync(() => {
+                handled.push(source);
+                return { items: [], nextCursor: null, unavailable: [] };
+              }),
+            ),
+            RpcAuthorization.layer([AuthOrchestrationReadScope]),
+          ),
+        ),
+      );
+      yield* client[search]({ source: "official", query: "" });
+      const denied = yield* Effect.flip(client[search]({ source: "linked", query: "" }));
+      expect(denied).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
+      expect(handled).toEqual(["official"]);
+    }),
+);

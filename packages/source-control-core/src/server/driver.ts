@@ -1,4 +1,5 @@
 import type {
+  McpCatalogError,
   SourceControlAppAccess,
   SourceControlProviderKind,
   SourceControlSignInError,
@@ -50,6 +51,67 @@ export interface SourceControlSignIn {
   ) => Effect.Effect<SourceControlAppAccess["status"]>;
 }
 
+export const MCP_DISCOVERY_PAGE_SIZE = 20;
+export const MCP_DISCOVERY_SCAN_LIMIT = 500;
+/** Inspecting a repository costs requests of its own, so a call inspects at most this many. */
+export const MCP_DISCOVERY_INSPECT_LIMIT = 25;
+
+export interface SourceControlMcpRepository {
+  readonly host: string;
+  /** `owner/name`, or the forge's own full path. */
+  readonly repository: string;
+  readonly url: string;
+  readonly description?: string | undefined;
+  readonly isPrivate: boolean;
+  /** The default branch's head commit, which the root files were read at. */
+  readonly commit: string;
+  readonly serverJson?: unknown;
+  readonly manifest?: unknown;
+  /** The latest release, when it has `.mcpb` assets. */
+  readonly release?:
+    | { readonly tag: string; readonly assetNames: ReadonlyArray<string> }
+    | undefined;
+}
+
+export type SourceControlMcpArtifact =
+  | { readonly kind: "release-asset"; readonly tag: string; readonly assetName: string }
+  | { readonly kind: "archive"; readonly commit: string }
+  /** A bundle the repository's own `server.json` names by address, such as its release download. */
+  | { readonly kind: "url"; readonly url: string };
+
+export interface SourceControlMcpDiscovery {
+  /** Bound scans and inspections separately. Resume via nextCursor even on an empty page. */
+  readonly listRepositories: (input: {
+    readonly query: string;
+    readonly cursor?: string | undefined;
+  }) => Effect.Effect<
+    {
+      readonly repositories: ReadonlyArray<SourceControlMcpRepository>;
+      readonly nextCursor: string | null;
+      readonly unavailable: ReadonlyArray<{ readonly host: string; readonly message: string }>;
+    },
+    McpCatalogError
+  >;
+  /** Read the current default branch. Missing or inaccessible repositories return undefined. */
+  readonly readRepository: (input: {
+    readonly host: string;
+    readonly repository: string;
+  }) => Effect.Effect<SourceControlMcpRepository | undefined, McpCatalogError>;
+  readonly readRootFile: (input: {
+    readonly host: string;
+    readonly repository: string;
+    readonly commit: string;
+    readonly path: "server.json" | "manifest.json";
+  }) => Effect.Effect<unknown, McpCatalogError>;
+  /** The artifact's bytes, at most `maxBytes`. Credentials go only to the forge's own origin. */
+  readonly download: (input: {
+    readonly host: string;
+    readonly repository: string;
+    readonly artifact: SourceControlMcpArtifact;
+    readonly maxBytes: number;
+  }) => Effect.Effect<Uint8Array, McpCatalogError>;
+}
+
 export interface SourceControlDriverInstance {
   readonly sourceControl: SourceControlProvider.SourceControlProvider["Service"];
   readonly discovery: SourceControlProviderDiscoverySpec;
@@ -57,6 +119,7 @@ export interface SourceControlDriverInstance {
   readonly pullRequests: PullRequestProviderApi | null;
   /** Absent for a host whose issues this build cannot read. */
   readonly issues?: IssueTrackerApi;
+  readonly mcpDiscovery?: SourceControlMcpDiscovery;
   /**
    * Fetches media the definition's `mediaUrl` claimed, with the credential the host serves it
    * to. Null when the fetch went nowhere a response could come from, such as a redirect loop.

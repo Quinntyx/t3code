@@ -1,46 +1,41 @@
 import {
   maxMcpToolPrefixLength,
+  type EnvironmentId,
   type RegisteredMcpServerEdit,
   type RegisteredMcpServerEntry,
 } from "@t3tools/contracts";
-import {
-  isValidMcpToolName,
-  parseMcpRegistration,
-  type McpConfigField,
-  type McpConfigValue,
-} from "@t3tools/shared/mcpRegistration";
+import { isValidMcpToolName } from "@t3tools/shared/mcpRegistration";
+import { useAtomValue } from "@effect/atom-react";
 import { useParams } from "@tanstack/react-router";
+import { AsyncResult } from "effect/reactivity";
 import { T, useGT } from "gt-react";
-import { useState, type ComponentProps } from "react";
+import { useState } from "react";
 
+import { serverEnvironment } from "../../state/server";
+import { formatEnvironmentQueryError } from "../../state/query";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { McpServerStatus } from "./McpServerStatus";
 import { Button } from "../ui/button";
-import { DraftInput } from "../ui/draft-input";
 import { Input } from "../ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
-import { Textarea } from "../ui/textarea";
 import { toastManager } from "../ui/toast";
+import { McpConfigFields } from "./McpConfigFields";
+import { McpServerSignInDialog } from "./McpServerSignInDialog";
+import { useMcpServerUpdate, useMcpServerUpdates } from "./mcpServerUpdate";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
+import { useSearchableSetting } from "./settingsSearch";
 import { SettingsScopeNotice } from "./SettingsScopeNotice";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
 
-const valueOf = (config: Readonly<Record<string, McpConfigValue>>, field: McpConfigField) =>
-  config[field.key] ?? field.default;
-
-/**
- * A server's own settings form, generated from what its document declares. Values live in the
- * entry's `config`, so a save is one settings write.
- */
 export function McpServerSettingsPanel() {
   const gt = useGT();
   const { serverId } = useParams({ from: "/_chat/settings/mcp/$serverId" });
   const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
   const { environment, scope } = useSettingsScope();
   const entry = settings.registeredMcpServers.find((server) => server.id === serverId);
 
-  // The server runs on the machine that registered it, so these settings are that machine's.
+  // A server runs on the machine that registered it, so these settings are that machine's alone.
   if (scope.kind !== "environment" || environment === null) {
     return (
       <SettingsPageContainer>
@@ -68,17 +63,90 @@ export function McpServerSettingsPanel() {
     );
   }
 
+  return (
+    <ServerDetail
+      key={`${environment.environmentId}:${entry.id}`}
+      entry={entry}
+      others={settings.registeredMcpServers.filter((server) => server.id !== entry.id)}
+      environmentId={environment.environmentId}
+    />
+  );
+}
+
+function ServerDetail({
+  entry,
+  others,
+  environmentId,
+}: {
+  readonly entry: RegisteredMcpServerEntry;
+  readonly others: ReadonlyArray<RegisteredMcpServerEntry>;
+  readonly environmentId: EnvironmentId;
+}) {
+  const gt = useGT();
+  const searchableSetting = useSearchableSetting();
+  const updateSettings = useUpdateScopedSettings();
   const save = (edit: RegisteredMcpServerEdit) =>
     updateSettings({ registeredMcpServers: { [entry.id]: edit } });
-
-  const parsed = parseMcpRegistration(
-    entry.source.kind === "server.json" ? entry.source.document : entry.source.manifest,
+  const target = { environmentId, input: { id: entry.id } };
+  const restart = useAtomCommand(serverEnvironment.restartMcpServer);
+  const signOut = useAtomCommand(serverEnvironment.mcpServerSignOut);
+  const signInStart = useAtomCommand(serverEnvironment.mcpServerSignInStart, {
+    reportFailure: false,
+  });
+  const states = useAtomValue(serverEnvironment.mcpServerStates({ environmentId, input: {} }));
+  const canRestart = useAtomValue(serverEnvironment.restartMcpServer.permissionAtom(environmentId));
+  const canSignIn = useAtomValue(
+    serverEnvironment.mcpServerSignInStart.permissionAtom(environmentId),
   );
-  const fields = parsed.ok ? parsed.registration.fields : [];
+  const canSignOut = useAtomValue(serverEnvironment.mcpServerSignOut.permissionAtom(environmentId));
+  const canUpdate = useAtomValue(serverEnvironment.updateMcpServer.permissionAtom(environmentId));
+  const available = useMcpServerUpdates(environmentId).get(entry.id);
+  const updater = useMcpServerUpdate(environmentId, entry.name, available);
+  const [authorizationUrl, setAuthorizationUrl] = useState<string | null>(null);
+  const signIn = async () => {
+    const result = await signInStart(target);
+    if (result._tag === "Failure") {
+      toastManager.add({
+        type: "error",
+        title: gt("Sign-in did not start"),
+        description: formatEnvironmentQueryError(result.cause),
+      });
+      return;
+    }
+    setAuthorizationUrl(result.value.authorizationUrl);
+  };
+  const runtime = AsyncResult.getOrElse(states, () => ({ servers: [] })).servers.find(
+    (state) => state.id === entry.id,
+  );
+  // The server sends a view of the source in place of the document, which it keeps to itself.
+  const fields = entry.view?.fields ?? [];
+  const remoteUrl = entry.view?.remoteOrigin ?? null;
 
   return (
     <SettingsPageContainer>
       <SettingsSection id="mcp-server" title={entry.name}>
+        <SettingsRow
+          serverScoped
+          settingKeys={["registeredMcpServers"]}
+          title={gt("Status")}
+          description={
+            entry.enabled ? (
+              <McpServerStatus phase={runtime?.phase ?? "starting"} state={runtime} detail />
+            ) : (
+              <T>Off. Turn it on to run it.</T>
+            )
+          }
+          control={
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!canRestart}
+              onClick={() => void restart(target)}
+            >
+              <T>Restart</T>
+            </Button>
+          }
+        />
         <SettingsRow
           serverScoped
           settingKeys={["registeredMcpServers"]}
@@ -107,57 +175,109 @@ export function McpServerSettingsPanel() {
               // Another server, or a name saved elsewhere, must not keep this draft.
               key={`${entry.id}:${entry.toolName}`}
               value={entry.toolName}
-              others={settings.registeredMcpServers.filter(
-                (candidate) => candidate.id !== entry.id,
-              )}
+              others={others}
               onCommit={(toolName) => save({ toolName })}
             />
           }
         />
+        {entry.metadata?.version === undefined ? null : (
+          <SettingsRow
+            serverScoped
+            settingKeys={["registeredMcpServers"]}
+            title={gt("Version")}
+            description={
+              available !== undefined && available.continues === undefined
+                ? gt(
+                    "{installed}. Version {version} cannot replace it in place: remove this server and install it again to move to it.",
+                    { installed: entry.metadata.version, version: available.version },
+                  )
+                : entry.metadata.version
+            }
+            control={
+              available?.continues === undefined ? null : (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={!canUpdate || updater.busy}
+                  onClick={() => void updater.run()}
+                >
+                  {gt("Update to {version}", { version: available.version })}
+                </Button>
+              )
+            }
+          />
+        )}
       </SettingsSection>
+
+      {remoteUrl === null ? null : (
+        <SettingsSection id="mcp-server-remote" title={gt("Remote server")}>
+          <SettingsRow
+            {...searchableSetting("registered-servers")}
+            serverScoped
+            settingKeys={["registeredMcpServers"]}
+            title={gt("Endpoint")}
+            description={remoteUrl}
+            control={
+              <>
+                {runtime?.signedIn === true ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={!canSignOut}
+                    onClick={() => void signOut(target)}
+                  >
+                    <T>Sign out</T>
+                  </Button>
+                ) : null}
+                {/* A stored grant can expire or be revoked, so signing in again needs no sign-out. */}
+                {runtime?.phase !== "needs-sign-in" ? null : (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={!canSignIn}
+                    onClick={() => void signIn()}
+                  >
+                    <T>Sign in</T>
+                  </Button>
+                )}
+              </>
+            }
+          />
+        </SettingsSection>
+      )}
 
       {fields.length === 0 ? null : (
         <SettingsSection id="mcp-server-config" title={gt("Configuration")}>
-          {fields.map((field) => (
-            <SettingsRow
-              key={field.key}
-              title={field.label}
-              description={
-                field.required
-                  ? gt("Required. {description}", {
-                      description: field.description ?? field.key,
-                    })
-                  : (field.description ?? field.key)
-              }
-              control={
-                <FieldControl
-                  field={field}
-                  entry={entry}
-                  onChange={(value) => save({ config: { [field.key]: value ?? null } })}
-                />
-              }
-            />
-          ))}
+          <McpConfigFields
+            fields={fields}
+            values={entry.config}
+            layout="rows"
+            onChange={(key, value) => save({ config: { [key]: value ?? null } })}
+          />
         </SettingsSection>
+      )}
+
+      {authorizationUrl === null ? null : (
+        <McpServerSignInDialog
+          environmentId={environmentId}
+          id={entry.id}
+          name={entry.name}
+          authorizationUrl={authorizationUrl}
+          onClose={() => setAuthorizationUrl(null)}
+        />
       )}
     </SettingsPageContainer>
   );
 }
-
-/** A saved secret arrives as the redaction marker, never the value, so any text means "set". */
-const configuredSecret = (entry: RegisteredMcpServerEntry, key: string) => {
-  const value = entry.config[key];
-  return typeof value === "string" && value.length > 0;
-};
 
 function ToolNameInput({
   value,
   others,
   onCommit,
 }: {
-  value: string;
-  others: ReadonlyArray<RegisteredMcpServerEntry>;
-  onCommit: (toolName: string) => void;
+  readonly value: string;
+  readonly others: ReadonlyArray<RegisteredMcpServerEntry>;
+  readonly onCommit: (toolName: string) => void;
 }) {
   const gt = useGT();
   const [draft, setDraft] = useState(value);
@@ -195,158 +315,5 @@ function ToolNameInput({
         <span className="text-xs text-destructive-foreground">{problem}</span>
       )}
     </div>
-  );
-}
-
-/** A list field edits as plain lines and commits on blur, so each keystroke is not a write. */
-function MultiValueTextarea({
-  value,
-  onCommit,
-  ...rest
-}: Omit<ComponentProps<typeof Textarea>, "value" | "defaultValue" | "onChange"> & {
-  readonly value: string;
-  readonly onCommit: (next: string) => void;
-}) {
-  const [draft, setDraft] = useState<string | null>(null);
-  return (
-    <Textarea
-      {...rest}
-      value={draft ?? value}
-      onChange={(event) => setDraft(event.currentTarget.value)}
-      onBlur={(event) => {
-        const next = event.currentTarget.value;
-        setDraft(null);
-        if (next !== value) onCommit(next);
-      }}
-    />
-  );
-}
-
-function FieldControl({
-  field,
-  entry,
-  onChange,
-}: {
-  field: McpConfigField;
-  entry: RegisteredMcpServerEntry;
-  onChange: (value: McpConfigValue | undefined) => void;
-}) {
-  const gt = useGT();
-  const value = valueOf(entry.config, field);
-
-  if (field.secret) {
-    // A saved secret is shown only as "saved"; typing replaces it, and clearing removes it.
-    return (
-      <div className="flex w-full max-w-72 items-center gap-2">
-        <DraftInput
-          size="sm"
-          type="password"
-          autoComplete="off"
-          spellCheck={false}
-          className="min-w-0 flex-1"
-          aria-label={field.label}
-          value=""
-          placeholder={
-            configuredSecret(entry, field.key) ? gt("Saved, type to replace") : gt("Not set")
-          }
-          onCommit={(next) => {
-            if (next === "") return;
-            onChange(next);
-          }}
-        />
-        {configuredSecret(entry, field.key) ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-label={gt("Clear {label}", { label: field.label })}
-            // Cleared, the field falls back to the document's default and the stored secret goes.
-            onClick={() => onChange(undefined)}
-          >
-            <T>Clear</T>
-          </Button>
-        ) : null}
-      </div>
-    );
-  }
-  if (field.type === "boolean") {
-    return (
-      <Switch
-        checked={value === true}
-        onCheckedChange={(next) => onChange(Boolean(next))}
-        aria-label={field.label}
-      />
-    );
-  }
-  if (field.multiple === true) {
-    // One value per line, stored as the string array the launch expands into separate arguments.
-    return (
-      <MultiValueTextarea
-        size="sm"
-        rows={3}
-        spellCheck={false}
-        className="w-full max-w-72"
-        aria-label={field.label}
-        placeholder={field.required ? gt("Required") : gt("One value per line")}
-        value={Array.isArray(value) ? value.join("\n") : typeof value === "string" ? value : ""}
-        onCommit={(next) => {
-          const values = next
-            .split("\n")
-            .map((line) => line.trim())
-            .filter((line) => line.length > 0);
-          onChange(values.length === 0 ? undefined : values);
-        }}
-      />
-    );
-  }
-  if (field.type === "choice" && field.choices !== undefined) {
-    return (
-      <Select
-        value={typeof value === "string" ? value : ""}
-        onValueChange={(next) => {
-          if (next !== null) onChange(next);
-        }}
-        aria-label={field.label}
-      >
-        <SelectTrigger size="sm" className="w-56">
-          <SelectValue placeholder={gt("Choose…")} />
-        </SelectTrigger>
-        <SelectContent>
-          {field.choices.map((choice) => (
-            <SelectItem key={choice} value={choice}>
-              {choice}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
-    );
-  }
-  if (field.type === "number") {
-    return (
-      <DraftInput
-        size="sm"
-        type="number"
-        className="w-28"
-        aria-label={field.label}
-        min={field.min}
-        max={field.max}
-        value={typeof value === "number" ? String(value) : ""}
-        onCommit={(next) => {
-          const parsed = Number(next);
-          if (next.trim() === "" || Number.isNaN(parsed)) return onChange(undefined);
-          onChange(Math.min(field.max ?? Infinity, Math.max(field.min ?? -Infinity, parsed)));
-        }}
-      />
-    );
-  }
-  return (
-    <DraftInput
-      size="sm"
-      className="w-full max-w-72"
-      spellCheck={field.type !== "path"}
-      aria-label={field.label}
-      placeholder={field.required ? gt("Required") : gt("Optional")}
-      value={typeof value === "string" ? value : ""}
-      onCommit={(next) => onChange(next === "" ? undefined : next)}
-    />
   );
 }

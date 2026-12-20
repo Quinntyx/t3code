@@ -15,6 +15,7 @@ import {
   ResponseStreamingMode,
   ServerSettings,
   ServerSettingsError,
+  type RegisteredMcpServerEntry,
   type ServerSettingsPatch,
   type ManagedPolicySummary,
   globalIdleCompaction,
@@ -54,6 +55,11 @@ import {
   fallbackTextGenerationModelSelection,
   isModelSelectionProviderEnabled,
 } from "@t3tools/shared/serverSettings";
+import {
+  mcpRegistrationView,
+  parseSource,
+  visibleMcpConfig,
+} from "@t3tools/shared/mcpRegistration";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
@@ -156,7 +162,38 @@ export function redactServerSettingsForClient(
     : mapSettingsSecretValues(redacted, (value) =>
         isSecretReference(value) ? SECRET_REDACTED : value,
       );
-  return { ...shaped, secretProviders: withoutUnknownSecretProviderConfigs(shaped) };
+  return {
+    ...shaped,
+    secretProviders: withoutUnknownSecretProviderConfigs(shaped),
+    // Clients get a view of each server's source in place of the document. Every saved value is
+    // only marked as set, whatever its type, unless the view's own rule shows it.
+    registeredMcpServers: shaped.registeredMcpServers.map((entry) => {
+      const source = settings.registeredMcpServers.find((stored) => stored.id === entry.id);
+      const parsed = source === undefined ? undefined : parseSource(source.source);
+      const marked = Object.fromEntries(
+        Object.entries(entry.config).map(([key, value]) => [
+          key,
+          Array.isArray(value)
+            ? value.length === 0
+              ? []
+              : [SECRET_REDACTED]
+            : value === ""
+              ? ""
+              : SECRET_REDACTED,
+        ]),
+      );
+      return {
+        ...entry,
+        config: {
+          ...marked,
+          ...(source !== undefined && parsed?.ok === true
+            ? visibleMcpConfig(parsed.registration.fields, source.config)
+            : {}),
+        },
+        ...(source === undefined ? {} : { view: mcpRegistrationView(source.source) }),
+      };
+    }),
+  };
 }
 
 /** A client shown a reference as a saved secret sends that marker back; it keeps the reference. */
@@ -273,6 +310,19 @@ export class ServerSettingsService extends Context.Service<
       patch?: ServerSettingsPatch,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    /**
+     * Replaces the registered MCP servers with what `change` makes of them while no other write
+     * can run, so a check `change` makes still holds when it saves. `current` is the stored form,
+     * where a value kept in the secret store reads as the redaction marker and keeps its secret;
+     * `plain` is the same entries with those values read back, for checking them.
+     */
+    readonly updateRegisteredMcpServers: <E>(
+      change: (
+        current: ReadonlyArray<RegisteredMcpServerEntry>,
+        plain: ReadonlyArray<RegisteredMcpServerEntry>,
+      ) => Effect.Effect<ReadonlyArray<RegisteredMcpServerEntry>, E>,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError | E>;
+
     readonly withSettingsSnapshot: <A, E, R>(
       use: (settings: ServerSettings) => Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E | ServerSettingsError, R>;
@@ -309,9 +359,9 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   const writeSemaphore = yield* Semaphore.make(1);
   const getSettings = Ref.get(currentSettingsRef).pipe(Effect.map(resolveTextGenerationProvider));
 
-  const updateTestSettings = (
-    update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
-  ): Effect.Effect<ServerSettings, ServerSettingsError> =>
+  const updateTestSettings = <E = never>(
+    update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError | E>,
+  ): Effect.Effect<ServerSettings, ServerSettingsError | E> =>
     writeSemaphore.withPermits(1)(
       Ref.get(currentSettingsRef).pipe(
         Effect.flatMap(update),
@@ -337,6 +387,12 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
           const patched = applyServerSettingsPatch(currentSettings, patch);
           return applyProviderInstanceMutation(patched, mutation);
         }),
+      ),
+    updateRegisteredMcpServers: (change) =>
+      updateTestSettings((currentSettings) =>
+        change(currentSettings.registeredMcpServers, currentSettings.registeredMcpServers).pipe(
+          Effect.map((registeredMcpServers) => ({ ...currentSettings, registeredMcpServers })),
+        ),
       ),
     withSettingsSnapshot: (use) =>
       writeSemaphore.withPermits(1)(getSettings.pipe(Effect.flatMap(use))),
@@ -1215,10 +1271,10 @@ const make = Effect.gen(function* () {
     );
   };
 
-  const updateAndPersistSettings = (
+  const updateAndPersistSettings = <E = never>(
     patch: ServerSettingsPatch,
-    update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
-  ): Effect.Effect<ServerSettings, ServerSettingsError> =>
+    update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError | E>,
+  ): Effect.Effect<ServerSettings, ServerSettingsError | E> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
         const { settings: current, parseFailure } = yield* reloadSettings;
@@ -1454,6 +1510,15 @@ const make = Effect.gen(function* () {
           const patched = applyServerSettingsPatch(current, patch);
           return applyProviderInstanceMutation(patched, mutation);
         }),
+      ),
+    updateRegisteredMcpServers: (change) =>
+      updateAndPersistSettings({}, (current) =>
+        materializeSettingsSecrets(current).pipe(
+          Effect.flatMap((plain) =>
+            change(current.registeredMcpServers, plain.registeredMcpServers),
+          ),
+          Effect.map((registeredMcpServers) => ({ ...current, registeredMcpServers })),
+        ),
       ),
     withSettingsSnapshot,
     get streamChanges() {

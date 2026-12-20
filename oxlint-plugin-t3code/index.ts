@@ -26,6 +26,7 @@ import noPollingLoopInTests from "./rules/no-polling-loop-in-tests.ts";
 import noRawMcpRegistration from "./rules/no-raw-mcp-registration.ts";
 import noRawResizeObserver from "./rules/no-raw-resize-observer.ts";
 import noRawSystemEventIdPrefixes from "./rules/no-raw-system-event-id-prefixes.ts";
+import noUnboundCredentialHeader from "./rules/no-unbound-credential-header.ts";
 import noRealTimeWaitInTests from "./rules/no-real-time-wait-in-tests.ts";
 import noTestInLoop from "./rules/no-test-in-loop.ts";
 import noTestTimeoutOrUnreasonedSkip from "./rules/no-test-timeout-or-unreasoned-skip.ts";
@@ -71,6 +72,7 @@ export default definePlugin({
     "no-raw-mcp-registration": noRawMcpRegistration,
     "no-raw-resize-observer": noRawResizeObserver,
     "no-raw-system-event-id-prefixes": noRawSystemEventIdPrefixes,
+    "no-unbound-credential-header": noUnboundCredentialHeader,
     "no-real-time-wait-in-tests": noRealTimeWaitInTests,
     "no-test-in-loop": noTestInLoop,
     "no-test-timeout-or-unreasoned-skip": noTestTimeoutOrUnreasonedSkip,

@@ -978,6 +978,21 @@ export function createServerEnvironmentAtoms<R, E>(
       Atom.withLabel(`environment-data:server:fetched-machine-catalogs:${environmentId}`),
     ),
   );
+  const mcpServerUpdates = createEnvironmentRpcQueryAtomFamily(runtime, {
+    label: "environment-data:server:mcp-servers:updates",
+    tag: WS_METHODS.serverListMcpServerUpdates,
+    staleTimeMs: 5 * 60_000,
+  });
+  const mcpServerConcurrency = {
+    mode: "singleFlight" as const,
+    key: ({ environmentId, input }: { environmentId: EnvironmentId; input: { id: string } }) =>
+      `${environmentId}:${input.id}`,
+  };
+  const refreshMcpServerUpdates = (
+    { environmentId }: { environmentId: EnvironmentId },
+    registry: AtomRegistry.AtomRegistry,
+  ) => Effect.sync(() => registry.refresh(mcpServerUpdates({ environmentId, input: {} })));
+
   const configProjectionFamily = Atom.family((environmentId: EnvironmentId) =>
     runtime
       .atom((get) =>
@@ -1752,6 +1767,17 @@ export function createServerEnvironmentAtoms<R, E>(
       // server again, which reuses a Registry index fetched in the last five minutes.
       staleTimeMs: 5 * 60_000,
     }),
+    searchMcpCatalog: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:mcp-catalog:search",
+      tag: WS_METHODS.serverSearchMcpCatalog,
+      staleTimeMs: 2 * 60_000,
+    }),
+    mcpServerUpdates,
+    mcpServerStates: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+      label: "environment-data:server:mcp-server-states",
+      tag: WS_METHODS.serverSubscribeMcpServerStates,
+      idleTtlMs: 0,
+    }),
     configProjection,
     welcome,
     legacyThreadMigration: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
@@ -1890,6 +1916,44 @@ export function createServerEnvironmentAtoms<R, E>(
         key: ({ environmentId, input }) =>
           `${environmentId}:${input.instanceId}:${input.elicitationId}`,
       },
+    }),
+    installMcpServer: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:mcp-catalog:install",
+      tag: WS_METHODS.serverInstallMcpServer,
+      onSuccess: refreshMcpServerUpdates,
+      concurrency: mcpServerConcurrency,
+    }),
+    updateMcpServer: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:mcp-catalog:update",
+      tag: WS_METHODS.serverUpdateMcpServer,
+      onSuccess: refreshMcpServerUpdates,
+      concurrency: mcpServerConcurrency,
+    }),
+    removeMcpServer: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:mcp-catalog:remove",
+      tag: WS_METHODS.serverRemoveMcpServer,
+      onSuccess: refreshMcpServerUpdates,
+      concurrency: mcpServerConcurrency,
+    }),
+    restartMcpServer: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:mcp-servers:restart",
+      tag: WS_METHODS.serverRestartMcpServer,
+      concurrency: mcpServerConcurrency,
+    }),
+    mcpServerSignInStart: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:mcp-servers:sign-in-start",
+      tag: WS_METHODS.serverMcpServerSignInStart,
+      concurrency: mcpServerConcurrency,
+    }),
+    mcpServerSignInComplete: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:mcp-servers:sign-in-complete",
+      tag: WS_METHODS.serverMcpServerSignInComplete,
+      concurrency: mcpServerConcurrency,
+    }),
+    mcpServerSignOut: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:mcp-servers:sign-out",
+      tag: WS_METHODS.serverMcpServerSignOut,
+      concurrency: mcpServerConcurrency,
     }),
     listAcpRegistrySessions: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:acp-registry:list-sessions",

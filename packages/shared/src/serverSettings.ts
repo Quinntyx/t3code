@@ -258,22 +258,13 @@ function mergeSettingsEntries<Value>(
 
 function mergeRegisteredMcpServers(
   current: ReadonlyArray<RegisteredMcpServerEntry>,
-  patch: Readonly<Record<string, RegisteredMcpServerEntry | RegisteredMcpServerEdit | null>>,
+  patch: Readonly<Record<string, RegisteredMcpServerEdit>>,
 ): Array<RegisteredMcpServerEntry> {
-  const next: Array<RegisteredMcpServerEntry> = [];
-  for (const entry of current) {
-    if (!Object.hasOwn(patch, entry.id)) {
-      next.push(entry);
-      continue;
-    }
-    const change = patch[entry.id]!;
-    if (change === null) continue;
-    if ("source" in change) {
-      next.push(change);
-      continue;
-    }
+  const edited = current.map((entry) => {
+    const change = patch[entry.id];
+    if (change === undefined) return entry;
     const { config, ...fields } = change;
-    next.push({
+    return {
       ...entry,
       ...fields,
       config:
@@ -284,13 +275,14 @@ function mergeRegisteredMcpServers(
                 value === null ? [] : [[key, value]],
               ),
             ),
-    });
-  }
-  const existing = new Set(current.map((entry) => entry.id));
-  for (const [id, change] of Object.entries(patch)) {
-    if (change !== null && "source" in change && !existing.has(id)) next.push(change);
-  }
-  return next;
+    };
+  });
+  // Two servers sharing a tool prefix would hide one's tools behind the other's, so a patch whose
+  // renames would leave a duplicate renames nothing; reverting only some could make another.
+  const prefixes = edited.map((entry) => entry.toolName);
+  return new Set(prefixes).size === prefixes.length
+    ? edited
+    : edited.map((entry, index) => ({ ...entry, toolName: current[index]!.toolName }));
 }
 
 // Secret persistence keys tokens by trimmed, lowercased host, so merge on the same key.

@@ -1,9 +1,20 @@
 import {
   maxMcpToolPrefixLength,
   mcpServerIdFromName,
+  type EnvironmentId,
+  type ExecutionEnvironmentPlatform,
+  type McpCatalogItem,
+  type McpInstallOption,
+  type McpListingId,
   type RegisteredMcpServerEntry,
 } from "@t3tools/contracts";
-import { isValidMcpToolName } from "@t3tools/shared/mcpRegistration";
+import {
+  isValidMcpToolName,
+  mcpOptionProblem,
+  parseMcpRegistration,
+  remoteMcpDocument,
+  type ParsedMcpRegistration,
+} from "@t3tools/shared/mcpRegistration";
 
 import { msg } from "gt-react";
 import { m } from "~/i18n/messages";
@@ -22,7 +33,7 @@ export const defaultToolName = (name: string) => {
 
 /** Everything wrong with a candidate entry, so the form can refuse to save it. */
 export const validateEntry = (
-  candidate: RegisteredMcpServerEntry,
+  candidate: { readonly id?: string; readonly toolName: string },
   others: ReadonlyArray<RegisteredMcpServerEntry>,
 ): string | null => {
   if (!isValidMcpToolName(candidate.toolName)) {
@@ -37,4 +48,127 @@ export const validateEntry = (
     return m(msg("That server is already registered."));
   }
   return null;
+};
+
+const idAlphabet = "0123456789abcdefghijklmnopqrstuvwxyz";
+
+const randomIdSuffix = () =>
+  Array.from({ length: 6 }, () => idAlphabet[Math.floor(Math.random() * idAlphabet.length)]).join(
+    "",
+  );
+
+/**
+ * A new entry's id: the name's last segment plus a random suffix, so a server removed and installed
+ * again is a different entry, and a stale form cannot edit the new one. One install shares it.
+ */
+export const newServerId = (name: string, suffix: () => string = randomIdSuffix) =>
+  `${mcpServerIdFromName(name.slice(name.lastIndexOf("/") + 1))
+    .slice(0, 40)
+    .replace(/-+$/u, "")}-${suffix()}`;
+
+export interface CustomServerDraft {
+  readonly kind: "document" | "url";
+  readonly document: unknown;
+  readonly parsed: ParsedMcpRegistration;
+}
+
+export const readCustomServer = (
+  text: string,
+): CustomServerDraft | { kind: "error"; message: string } => {
+  const trimmed = text.trim();
+  if (trimmed === "") {
+    return {
+      kind: "error",
+      message: m(msg("Paste a server.json, an MCPB manifest.json, or a https:// address.")),
+    };
+  }
+  const kind = /^https?:\/\//iu.test(trimmed) ? "url" : "document";
+  let document: unknown;
+  try {
+    if (kind === "url") {
+      const url = new URL(trimmed);
+      document = remoteMcpDocument(url.toString(), url.hostname);
+    } else document = JSON.parse(trimmed);
+  } catch {
+    return {
+      kind: "error",
+      message:
+        kind === "url"
+          ? m(msg("That is not a valid address."))
+          : m(msg("That is not valid JSON. Paste the whole server.json or MCPB manifest.json.")),
+    };
+  }
+  const parsed = parseMcpRegistration(document);
+  if (!parsed.ok) return { kind: "error", message: parsed.message };
+  // A bundle needs downloading and unpacking, which only the directory does.
+  if (parsed.registration.variant?.kind === "bundle") {
+    return {
+      kind: "error",
+      message: m(msg("This server is published only as bundles. Install it from the directory.")),
+    };
+  }
+  return { kind, document, parsed: parsed.registration };
+};
+
+/** Whether T3 can install some option of `item`. */
+export const installable = (item: McpCatalogItem) =>
+  item.options.some((option) => option.unsupported === undefined);
+
+/**
+ * An option exactly: the content it pins and the entry it runs. Two options can run the same
+ * package or endpoint, as an image's flavours or a keyed and an open remote do, and still differ.
+ */
+export const optionId = (option: McpInstallOption) =>
+  JSON.stringify([option.artifact, option.variant ?? null]);
+
+/** An environment's machine as Node names it, as the server judges bundles; unknown when unreported. */
+export const machineOf = (platform: ExecutionEnvironmentPlatform | undefined) =>
+  platform === undefined || platform.os === "unknown"
+    ? undefined
+    : { platform: platform.os === "windows" ? "win32" : platform.os, arch: platform.arch };
+
+/** Why `option` does not run on `machine`; a machine that is not known is judged at install. */
+export const optionProblemOn = (
+  option: McpInstallOption,
+  machine: ReturnType<typeof machineOf>,
+): string | undefined =>
+  machine === undefined
+    ? option.unsupported
+    : mcpOptionProblem(option, machine.platform, machine.arch);
+
+/**
+ * Public results arrive per registry. Both registries often list one server identically, and
+ * that shows once; listings of one name that offer different things both show, so neither hides
+ * a way to run the other has.
+ */
+export const mergeCatalogItems = (lists: ReadonlyArray<ReadonlyArray<McpCatalogItem>>) => {
+  const rows = new Map<string, { item: McpCatalogItem; listings: McpListingId[] }>();
+  for (const item of lists.flat()) {
+    const key = JSON.stringify([item.name, item.options]);
+    const row = rows.get(key);
+    if (row === undefined) rows.set(key, { item, listings: [item.listing] });
+    else row.listings.push(item.listing);
+  }
+  return [...rows.values()];
+};
+
+/** One row per server id across environments, in the order the environments list them. */
+export const groupInstalledServers = (
+  perEnvironment: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly entries: ReadonlyArray<RegisteredMcpServerEntry>;
+  }>,
+) => {
+  type Member = { environmentId: EnvironmentId; entry: RegisteredMcpServerEntry };
+  const rows = new Map<string, { id: string; name: string; environments: Member[] }>();
+  for (const { environmentId, entries } of perEnvironment) {
+    for (const entry of entries) {
+      const existing = rows.get(entry.id);
+      const row = existing ?? { id: entry.id, name: entry.name, environments: [] };
+      rows.set(entry.id, row);
+      if (row.environments.some((member) => member.environmentId === environmentId)) continue;
+      row.environments.push({ environmentId, entry });
+    }
+  }
+  return [...rows.values()];
 };

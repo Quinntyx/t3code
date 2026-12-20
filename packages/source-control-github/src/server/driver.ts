@@ -13,6 +13,7 @@ import { definition } from "../shared/definition.ts";
 import * as GitHubAppAccess from "./GitHubAppAccess.ts";
 import * as GitHubAppSignIn from "./GitHubAppSignIn.ts";
 import * as GitHubMediaFetch from "./gitHubMediaFetch.ts";
+import * as GitHubMcpDiscovery from "./gitHubMcpDiscovery.ts";
 import * as GitHubPullRequestApi from "./GitHubPullRequestApi.ts";
 import * as GitHubPullRequestProvider from "./GitHubPullRequestProvider.ts";
 import * as GitHubRest from "./GitHubRest.ts";
@@ -104,6 +105,7 @@ const makeInstance = Effect.gen(function* () {
     Effect.all({
       sourceControl: GitHubSourceControlProvider.make,
       discovery: GitHubSourceControlProvider.makeDiscovery,
+      mcpDiscovery: GitHubMcpDiscovery.make,
       pullRequests: GitHubPullRequestProvider.make,
       issues: GitHubIssueTracker.make,
       fetchMedia: GitHubMediaFetch.make.pipe(

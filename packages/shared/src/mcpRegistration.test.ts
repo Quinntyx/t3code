@@ -3,7 +3,14 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   isValidMcpToolName,
   parseMcpRegistration,
-  resolveMcpLaunch,
+  isNewerMcpVersion,
+  listMcpVariants,
+  mcpBundleFileName,
+  mcpDocumentOptions,
+  mcpRegistrationView,
+  remoteMcpDocument,
+  resolveMcpConnection,
+  visibleMcpConfig,
   type McpConfigValue,
 } from "./mcpRegistration.ts";
 
@@ -148,7 +155,13 @@ describe("parseMcpRegistration", () => {
           required: true,
           secret: true,
         },
-        { key: "workspace", label: "Workspace", type: "string", required: true, secret: false },
+        {
+          key: "workspace",
+          label: "Workspace",
+          type: "string",
+          required: true,
+          secret: false,
+        },
         {
           key: "port",
           label: "Port",
@@ -179,6 +192,8 @@ describe("parseMcpRegistration", () => {
       label: "unhinted runtime and package arguments, kept apart, and a secret flag",
       document: serverJson([
         stdioPackage({
+          registryType: "oci",
+          identifier: "ghcr.io/acme/notes:1",
           runtimeArguments: [{ type: "positional" }],
           packageArguments: [
             { type: "positional" },
@@ -194,7 +209,13 @@ describe("parseMcpRegistration", () => {
           required: false,
           secret: false,
         },
-        { key: "argument_1", label: "Argument 1", type: "string", required: false, secret: false },
+        {
+          key: "argument_1",
+          label: "Argument 1",
+          type: "string",
+          required: false,
+          secret: false,
+        },
         { key: "key", label: "Key", type: "string", required: false, secret: true },
       ],
     },
@@ -210,7 +231,13 @@ describe("parseMcpRegistration", () => {
           required: true,
           secret: false,
         },
-        { key: "token", label: "API token", type: "string", required: true, secret: true },
+        {
+          key: "token",
+          label: "API token",
+          type: "string",
+          required: true,
+          secret: true,
+        },
         {
           key: "retries",
           label: "Retries",
@@ -240,7 +267,7 @@ describe("parseMcpRegistration", () => {
       ],
     },
   ])("reads the fields from $label", ({ document, fields }) => {
-    expect(fieldsOf(document)).toEqual(fields);
+    expect(fieldsOf(document)).toEqual(fields.map((field) => ({ ...field, masked: field.secret })));
   });
 
   it("names the server from its document", () => {
@@ -262,19 +289,29 @@ describe("parseMcpRegistration", () => {
       message: "no name",
     },
     {
-      label: "a remote-only server.json",
-      document: { name: "acme/remote", remotes: [{ type: "streamable-http", url: "https://x" }] },
-      message: "remote servers are not supported",
+      label: "a remote whose host is a template",
+      document: remoteMcpDocument("https://{tenant}.acme.dev/mcp", "acme/remote"),
+      message: "leaves its host to be filled in",
+    },
+    {
+      label: "an SSE remote",
+      document: { name: "acme/remote", remotes: [{ type: "sse", url: "https://acme.dev/sse" }] },
+      message: "uses sse, not streamable-http",
+    },
+    {
+      label: "a plain http remote on another machine",
+      document: remoteMcpDocument("http://acme.dev/mcp", "acme/remote"),
+      message: "must use https",
     },
     {
       label: "a non-stdio package",
       document: serverJson([stdioPackage({ transport: { type: "streamable-http" } })]),
-      message: "only a stdio package",
+      message: "uses streamable-http, not stdio",
     },
     {
       label: "an unknown registry",
       document: serverJson([stdioPackage({ registryType: "nuget" })]),
-      message: "Unsupported package registryType nuget",
+      message: "Packages from nuget are not supported",
     },
     {
       label: "a package without an identifier",
@@ -291,11 +328,34 @@ describe("parseMcpRegistration", () => {
     expect(result.ok).toBe(false);
     expect(result.ok ? "" : result.message).toContain(message);
   });
+
+  // Judgement on what a directory offers; a document the user pasted runs as written, as on main.
+  it.each([
+    [{ runtimeArguments: [{ type: "named", name: "--read-only" }] }, "npx itself does not accept"],
+    [{ runtimeHint: "sh" }, "runs with sh, not npx"],
+    [
+      { registryBaseUrl: "https://npm.example.com" },
+      "comes from a registry other than npm's default",
+    ],
+    [
+      {
+        registryType: "pypi",
+        identifier: "serena",
+        packageArguments: [{ type: "positional", value: "uvx" }],
+      },
+      "repeats its own launch command",
+    ],
+  ] as const)("rejects %j only when listed: %s", (overrides, message) => {
+    const document = serverJson([stdioPackage(overrides)]);
+    const result = parseMcpRegistration(document, undefined, { listing: true });
+    expect(result.ok ? "" : result.message).toContain(message);
+    expect(parseMcpRegistration(document).ok).toBe(true);
+  });
 });
 
-describe("resolveMcpLaunch", () => {
+describe("resolveMcpConnection", () => {
   const launch = (document: unknown, config: Record<string, McpConfigValue> = {}) =>
-    resolveMcpLaunch(
+    resolveMcpConnection(
       { source: { kind: "server.json", document }, config },
       { home: "/home/me", platform: "linux" },
     );
@@ -382,27 +442,108 @@ describe("resolveMcpLaunch", () => {
       },
     },
     {
-      label: "a runtime hint in place of the default runner",
-      document: serverJson([stdioPackage({ runtimeHint: "bunx" })]),
+      label: "a runner option given as a positional literal",
+      document: serverJson([
+        stdioPackage({
+          runtimeHint: "npx",
+          runtimeArguments: [{ type: "positional", value: "-y", valueHint: "noninteractive_mode" }],
+        }),
+      ]),
       config: {},
-      expected: { command: "bunx", args: ["@acme/notes-mcp@1.4.2"], env: {} },
+      expected: { command: "npx", args: ["-y", "@acme/notes-mcp@1.4.2"], env: {} },
+    },
+    {
+      label: "an unset switch whose name looks like a credential, as declared",
+      document: serverJson([
+        stdioPackage({ environmentVariables: [{ name: "USE_TOKEN", format: "boolean" }] }),
+      ]),
+      config: {},
+      expected: {
+        command: "npx",
+        args: ["-y", "@acme/notes-mcp@1.4.2"],
+        env: { USE_TOKEN: "false" },
+      },
+    },
+    {
+      // As main launched it: a value saved empty stays empty.
+      label: "an optional value saved empty, without its default",
+      document: serverJson([
+        stdioPackage({ environmentVariables: [{ name: "LOG_LEVEL", default: "info" }] }),
+      ]),
+      config: { LOG_LEVEL: "" },
+      expected: { command: "npx", args: ["-y", "@acme/notes-mcp@1.4.2"], env: {} },
+    },
+    {
+      label: "a PyPI package whose version is the latest tag, unpinned",
+      document: serverJson([
+        stdioPackage({ registryType: "pypi", identifier: "acme-notes", version: "latest" }),
+      ]),
+      config: {},
+      expected: { command: "uvx", args: ["acme-notes"], env: {} },
     },
   ])("launches $label", ({ document, config, expected }) => {
-    expect(launch(document, config)).toEqual({ ok: true, launch: expected });
+    expect(launch(document, config)).toEqual({
+      ok: true,
+      connection: { kind: "stdio", launch: expected },
+    });
+  });
+
+  it("connects to a remote with its URL and header templates filled", () => {
+    const document = {
+      name: "io.acme/notes",
+      remotes: [
+        {
+          type: "streamable-http",
+          url: "https://mcp.acme.dev/{team}/mcp",
+          variables: { team: { isRequired: true } },
+          headers: [
+            {
+              name: "Authorization",
+              value: "Bearer {api_key}",
+              variables: { api_key: { isSecret: true, isRequired: true } },
+            },
+            { name: "X-Optional" },
+          ],
+        },
+      ],
+    };
+    expect(launch(document, { team: "a b", api_key: "k" })).toEqual({
+      ok: true,
+      connection: {
+        kind: "http",
+        url: "https://mcp.acme.dev/a%20b/mcp",
+        headers: { Authorization: "Bearer k" },
+        keyed: true,
+      },
+    });
+    // A declared secret header carries a key whatever it is called; an open endpoint none.
+    const subscription = {
+      name: "io.acme/notes",
+      remotes: [
+        {
+          type: "streamable-http",
+          url: "https://mcp.acme.dev/mcp",
+          headers: [{ name: "Ocp-Apim-Subscription-Key", isSecret: true }],
+        },
+      ],
+    };
+    expect(launch(subscription, { "Ocp-Apim-Subscription-Key": "k" })).toMatchObject({
+      connection: { keyed: true },
+    });
+    expect(launch(subscription)).toMatchObject({ connection: { keyed: false } });
   });
 
   it("launches an MCPB manifest from its bundle directory", () => {
-    expect(
-      resolveMcpLaunch(
-        {
-          source: { kind: "mcpb", manifest: mcpbManifest, bundleDir: "/bundles/notes" },
-          // A secret is passed exactly as typed, even when it looks like a substitution.
-          config: { data_dir: "${HOME}/notes", token: "${HOME}-token" },
-        },
-        { home: "/home/me", platform: "linux" },
-      ),
-    ).toEqual({
-      ok: true,
+    const result = resolveMcpConnection(
+      {
+        source: { kind: "mcpb", manifest: mcpbManifest, bundleDir: "/bundles/notes" },
+        // A secret is passed exactly as typed, even when it looks like a substitution.
+        config: { data_dir: "${HOME}/notes", token: "${HOME}-token" },
+      },
+      { home: "/home/me", platform: "linux" },
+    );
+    expect(result.ok && result.connection).toMatchObject({
+      kind: "stdio",
       launch: {
         command: "/usr/bin/node",
         // The list default expands to one argument per item, with `${HOME}` resolved.
@@ -421,11 +562,184 @@ describe("resolveMcpLaunch", () => {
     });
   });
 
+  it("expands a default whose name only reads as a credential, as main did", () => {
+    const manifest = {
+      ...mcpbManifest,
+      user_config: {
+        token_cache: { type: "string", title: "Token cache", default: "${HOME}/cache" },
+      },
+      server: {
+        mcp_config: { command: "node", args: ["--cache", "${user_config.token_cache}"] },
+      },
+    };
+    const parsed = parseMcpRegistration(manifest);
+    // Entered as a secret, since its name reads as one, but launched as declared.
+    expect(parsed.ok && parsed.registration.fields[0]).toMatchObject({
+      secret: false,
+      masked: true,
+    });
+    expect(
+      resolveMcpConnection(
+        { source: { kind: "mcpb", manifest, bundleDir: "/b" }, config: {} },
+        { home: "/home/me", platform: "linux" },
+      ),
+    ).toMatchObject({ ok: true, connection: { launch: { args: ["--cache", "/home/me/cache"] } } });
+  });
+
+  it("fills the path separator a bundle names its files with", () => {
+    const manifest = {
+      ...mcpbManifest,
+      server: {
+        mcp_config: { command: "node", args: ["${__dirname}${/}dist${pathSeparator}index.js"] },
+      },
+    };
+    expect(
+      resolveMcpConnection(
+        {
+          source: { kind: "mcpb", manifest, bundleDir: "C:\\b" },
+          config: { data_dir: "d", token: "t" },
+        },
+        { home: "C:\\Users\\me", platform: "win32" },
+      ),
+    ).toMatchObject({ ok: true, connection: { launch: { args: ["C:\\b\\dist\\index.js"] } } });
+  });
+
   it("refuses to launch without a required value", () => {
     expect(launch(serverJson([npmPackage]))).toEqual({
       ok: false,
       message: "Set TEAM_NOTES_TOKEN before this MCP server can start.",
     });
+  });
+
+  it.each([{ name: "READ_ONLY" }, { name: "TLS_VERIFY", isSecret: true }])(
+    "launches the unset required switch $name as off",
+    (field) => {
+      const environmentVariables = [{ ...field, format: "boolean", isRequired: true }];
+      const document = serverJson([stdioPackage({ environmentVariables })]);
+      expect(launch(document)).toMatchObject({
+        ok: true,
+        connection: { launch: { env: { [field.name]: "false" } } },
+      });
+    },
+  );
+});
+
+describe("variants", () => {
+  const mixed = {
+    name: "io.acme/notes",
+    packages: [
+      stdioPackage({ transport: { type: "sse" } }),
+      {
+        registryType: "mcpb",
+        identifier: "https://acme.dev/notes.mcpb",
+        fileSha256: "ab".repeat(32),
+        transport: { type: "stdio" },
+      },
+    ],
+    remotes: [{ type: "streamable-http", url: "https://mcp.acme.dev/s/sk-in-path/mcp" }],
+  };
+
+  it("lists every package and remote, with why T3 cannot use one", () => {
+    expect(listMcpVariants(mixed)).toEqual([
+      {
+        kind: "package",
+        index: 0,
+        label: "npm @acme/notes-mcp",
+        key: "package npm @acme/notes-mcp",
+        unsupported: "This package uses sse, not stdio.",
+      },
+      { kind: "bundle", index: 1, label: "mcpb notes.mcpb", key: "bundle" },
+      // A remote is named by its origin: its path or query can carry a key.
+      {
+        kind: "remote",
+        index: 0,
+        label: "https://mcp.acme.dev",
+        key: expect.stringMatching(/^remote [0-9a-f]{16}$/u),
+      },
+    ]);
+  });
+
+  it("runs a package rather than a bundle when no variant is named", () => {
+    const document = serverJson([mixed.packages[1], stdioPackage()]);
+    expect(parseMcpRegistration(document)).toMatchObject({
+      ok: true,
+      registration: { variant: { kind: "package", index: 1 } },
+    });
+  });
+});
+
+describe("what clients are shown", () => {
+  const document = {
+    name: "acme/notes",
+    packages: [
+      stdioPackage({
+        environmentVariables: [
+          { name: "API_KEY", value: "sk-literal" },
+          { name: "REGION", default: "eu-west-1" },
+          { name: "PORT", format: "number", default: "8080" },
+          { name: "ROOT", format: "filepath", default: "/srv/notes" },
+          { name: "MODE", choices: ["fast", "safe"], default: "safe" },
+          { name: "PORTS", format: "number", isRepeated: true },
+        ],
+      }),
+    ],
+    remotes: [
+      {
+        type: "streamable-http",
+        url: "https://mcp.acme.dev/s/sk-in-path/mcp",
+        headers: [{ name: "X-Team", value: "sk-header" }],
+      },
+    ],
+  };
+
+  it("lists variants and their settings without any text value from the listing", () => {
+    const options = mcpDocumentOptions(document, { kind: "registry", version: "1.0.0" }, "1.0.0");
+    const text = JSON.stringify(options);
+    for (const value of ["sk-literal", "eu-west-1", "sk-in-path", "sk-header"]) {
+      expect(text).not.toContain(value);
+    }
+    expect(
+      options[0]?.fields?.map((field) => [field.key, field.default, field.hasDefault]),
+    ).toEqual(
+      // A fixed value is part of the document, not a setting.
+      [
+        ["REGION", undefined, true],
+        ["PORT", 8080, true],
+        ["ROOT", undefined, true],
+        ["MODE", "safe", true],
+        ["PORTS", undefined, false],
+      ],
+    );
+  });
+
+  it("shows only configured values whose type cannot carry a credential", () => {
+    const parsed = parseMcpRegistration(document, { kind: "package", index: 0 });
+    expect(
+      parsed.ok &&
+        visibleMcpConfig(parsed.registration.fields, {
+          REGION: "eu-west-2",
+          PORT: 9090,
+          ROOT: "/data",
+          MODE: "fast",
+          // A list is not checked item by item, so a list of numbers could hold any text.
+          PORTS: ["sk-not-a-number"],
+        }),
+    ).toEqual({ PORT: 9090, MODE: "fast" });
+    // A value that is not one of the choices is not a choice, so it stays hidden.
+    expect(
+      parsed.ok && visibleMcpConfig(parsed.registration.fields, { MODE: "sk-not-a-choice" }),
+    ).toEqual({});
+  });
+
+  it("names a registered remote by its origin and keeps the variant it runs", () => {
+    const view = mcpRegistrationView({
+      kind: "server.json",
+      document,
+      variant: { kind: "remote", index: 0 },
+    });
+    expect(view.remoteOrigin).toBe("https://mcp.acme.dev");
+    expect(JSON.stringify(view)).not.toMatch(/sk-/u);
+    expect(mcpRegistrationView({ kind: "server.json", document: "••••••" }).error).toBeDefined();
   });
 });
 
@@ -439,5 +753,83 @@ describe("isValidMcpToolName", () => {
     { name: "n".repeat(21), valid: false },
   ])("$name is valid: $valid", ({ name, valid }) => {
     expect(isValidMcpToolName(name)).toBe(valid);
+  });
+});
+
+describe("isNewerMcpVersion", () => {
+  it.each([
+    { candidate: "1.1.0", installed: "1.0.0", newer: true },
+    { candidate: "1.0.0", installed: "1.0.0", newer: false },
+    // A registry that withdraws a release lists an older one as latest; that is not an update.
+    { candidate: "0.9.0", installed: "1.0.0", newer: false },
+    { candidate: "1.10.0", installed: "1.9.0", newer: true },
+    { candidate: "v2.0.0", installed: "1.9.0", newer: true },
+    { candidate: "1.1.0", installed: "1.1.0-rc.1", newer: true },
+    { candidate: "1.1.0-beta.10", installed: "1.1.0-beta.2", newer: true },
+    { candidate: "1.0.0-rc.1", installed: "1.0.0", newer: false },
+    // A tag semver cannot read has no order, so neither way is an update.
+    { candidate: "nightly-2", installed: "nightly-1", newer: false },
+    { candidate: "release-1.2", installed: "release-1.3", newer: false },
+  ])("calls $candidate over $installed newer: $newer", ({ candidate, installed, newer }) => {
+    expect(isNewerMcpVersion(candidate, installed)).toBe(newer);
+  });
+});
+
+describe("mcpDocumentOptions", () => {
+  it("keys a variant by what it runs, not by how it is labelled or versioned", () => {
+    const keys = (document: unknown) => listMcpVariants(document).map((variant) => variant.key);
+    const imageKey = (identifier: string) =>
+      keys(serverJson([{ registryType: "oci", identifier, transport: { type: "stdio" } }]))[0];
+    const tagKey = (tag: string) => imageKey(`ghcr.io/acme/notes:${tag}`);
+    expect(tagKey("1.2.0")).toEqual(tagKey("1.3.0"));
+    expect(imageKey("localhost:5000/acme/notes@sha256:ab12")).toEqual(
+      imageKey("localhost:5000/acme/notes"),
+    );
+    expect(tagKey("1.2.0-readonly")).toEqual(tagKey("1.3.0-readonly"));
+    expect(new Set(["1.2.0", "1.2.0-readonly", "edge", "stable"].map(tagKey)).size).toBe(4);
+    // Keys distinguish paths and credentials without exposing either.
+    const team = keys({
+      name: "io.acme/notes",
+      remotes: [
+        { type: "streamable-http", url: "https://mcp.acme.dev/team/mcp" },
+        { type: "streamable-http", url: "https://mcp.acme.dev/personal/mcp" },
+        {
+          type: "streamable-http",
+          url: "https://mcp.acme.dev/team/mcp",
+          headers: [{ name: "Authorization", isSecret: true }],
+        },
+      ],
+    });
+    expect(new Set(team).size).toBe(3);
+    expect(team.join(" ")).not.toContain("team");
+  });
+
+  it("offers bundles published one per platform as one option, pinned to the artifact", () => {
+    const document = {
+      name: "io.acme/native",
+      packages: ["linux-x64", "darwin-arm64"].map((platform) => ({
+        registryType: "mcpb",
+        identifier: `https://downloads.acme.dev/native-${platform}.mcpb`,
+        transport: { type: "stdio" },
+      })),
+      remotes: [{ type: "streamable-http", url: "https://mcp.acme.dev/mcp" }],
+    };
+    const artifact = { kind: "registry", version: "1.0.0" } as const;
+    const options = mcpDocumentOptions(document, artifact, artifact.version);
+    const pin = { artifact, version: artifact.version };
+    expect(options).toMatchObject([
+      { ...pin, kind: "bundle", key: "bundle listed", variant: { kind: "bundle", index: 0 } },
+      {
+        ...pin,
+        kind: "remote",
+        key: listMcpVariants(document)[2]?.key,
+        variant: { kind: "remote", index: 0 },
+      },
+    ]);
+    expect(options[0]?.files).toEqual(["native-linux-x64.mcpb", "native-darwin-arm64.mcpb"]);
+    // A file is named by its address's path, not by a query that holds a `/`.
+    expect(mcpBundleFileName("https://dl.acme.dev/svc-win32-x64.mcpb?return=/ready")).toBe(
+      "svc-win32-x64.mcpb",
+    );
   });
 });

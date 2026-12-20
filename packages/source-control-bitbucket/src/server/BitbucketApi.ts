@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import {
@@ -393,6 +394,8 @@ export class BitbucketApi extends Context.Service<
       readonly reference: string;
       readonly force?: boolean;
     }) => Effect.Effect<void, BitbucketApiError>;
+    /** The credential as a REST `authorization` header, for downloads outside the API client. */
+    readonly httpAuthHeader: Effect.Effect<Redacted.Redacted<string> | undefined>;
   }
 >()("@t3tools/source-control-bitbucket/server/BitbucketApi") {}
 
@@ -1044,6 +1047,17 @@ export const make = Effect.gen(function* () {
 
   return BitbucketApi.of({
     request,
+    httpAuthHeader: currentCredential.pipe(
+      Effect.map((credential) => {
+        if (credential === null) return undefined;
+        return credential.kind === "access-token"
+          ? Redacted.make(`Bearer ${credential.accessToken}`)
+          : Redacted.make(
+              `Basic ${Buffer.from(`${credential.email}:${credential.apiToken}`).toString("base64")}`,
+            );
+      }),
+      Effect.orElseSucceed(() => undefined),
+    ),
     // Bitbucket answers anonymous /user with 401, so without a credential there is nothing to ask.
     probeAuth: currentCredential.pipe(
       Effect.flatMap((credential) =>

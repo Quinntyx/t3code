@@ -1494,8 +1494,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
               maxConcurrentSessions: 2,
             },
           ],
-          registeredMcpServers: {
-            notes: {
+        });
+        const withServers = yield* service.updateRegisteredMcpServers(() =>
+          Effect.succeed([
+            {
               id: "notes",
               name: "Notes",
               toolName: "notes",
@@ -1516,8 +1518,40 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
               },
               config: { NOTES_TOKEN: "notes-secret" },
             },
-          },
-        });
+            // Nothing here is declared secret, and its only package is one T3 cannot run; its
+            // document and every text value still stay out of settings.
+            {
+              id: "unrunnable",
+              name: "Unrunnable",
+              toolName: "unrunnable",
+              enabled: false,
+              source: {
+                kind: "server.json",
+                document: {
+                  name: "acme/unrunnable",
+                  packages: [
+                    {
+                      registryType: "npm",
+                      identifier: "@acme/unrunnable",
+                      transport: { type: "sse" },
+                      environmentVariables: [
+                        { name: "RAW", value: "literal-secret" },
+                        { name: "NOTE" },
+                        { name: "DIRS", isRepeated: true },
+                      ],
+                    },
+                  ],
+                },
+              },
+              config: {
+                NOTE: "undeclared-secret",
+                DIRS: ["list-secret"],
+                EMPTIED: [],
+                LIMIT: 3,
+              },
+            },
+          ]),
+        );
         const values = [
           "config-secret",
           "env-secret",
@@ -1527,26 +1561,46 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           "quota-secret",
           "expo-secret",
           "notes-secret",
+          "literal-secret",
+          "undeclared-secret",
+          "list-secret",
         ];
-        const client = ServerSettingsModule.redactServerSettingsForClient(saved, {
+        const client = ServerSettingsModule.redactServerSettingsForClient(withServers, {
           secretReferences: true,
         });
         const disk = yield* fs.readFileString(config.settingsPath);
+        assert.include(JSON.stringify(saved), "config-secret");
         for (const value of values) {
-          assert.include(JSON.stringify(saved), value);
+          assert.include(JSON.stringify(withServers), value);
           assert.notInclude(JSON.stringify(client), value);
           assert.notInclude(disk, value);
         }
         assert.include(JSON.stringify(client), "https://example.test");
+        // Clients get the settings a server asks for in place of its document.
+        assert.deepEqual(
+          client.registeredMcpServers
+            .find((server) => server.id === "notes")
+            ?.view?.fields.map((field) => field.key),
+          ["NOTES_TOKEN"],
+        );
+        // A value no field declares is only marked as set, whatever its type.
+        assert.propertyVal(
+          client.registeredMcpServers.find((server) => server.id === "unrunnable")?.config,
+          "LIMIT",
+          SECRET_REDACTED,
+        );
+        // An emptied list holds nothing, so it reads as empty rather than as saved.
+        assert.deepEqual(
+          client.registeredMcpServers.find((server) => server.id === "unrunnable")?.config.EMPTIED,
+          [],
+        );
         assert.include(JSON.stringify(client), "me@example.test");
         const echoed = yield* service.updateSettings({
           providerInstances: client.providerInstances,
           sourceControlHosts: client.sourceControlHosts,
           usageLimitSources: client.usageLimitSources,
           easDeviceHosts: client.easDeviceHosts,
-          registeredMcpServers: Object.fromEntries(
-            client.registeredMcpServers.map((server) => [server.id, server]),
-          ),
+          registeredMcpServers: { unrunnable: { enabled: true } },
         });
         for (const value of values) assert.include(JSON.stringify(echoed), value);
         const renamed = yield* service.updateProviderInstance({
@@ -1599,6 +1653,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           sourceControlHostSecretName({ kind: "gitcafe", field: "token", serverHost: null }),
           "usage-limit-source-aHVi",
           "registered-mcp-bm90ZXM-Tk9URVNfVE9LRU4",
+          "registered-mcp-source-bm90ZXM",
         ];
         for (const name of secretNames) {
           assert.isTrue(Option.isSome(yield* store.get(name)), name);
@@ -1631,8 +1686,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
             gitcafe: { token: "" },
           },
           usageLimitSources: { [UsageLimitSourceId.make("hub")]: null },
-          registeredMcpServers: { notes: null },
         });
+        yield* service.updateRegisteredMcpServers((current) =>
+          Effect.succeed(current.filter((server) => server.id !== "notes")),
+        );
         for (const name of secretNames) {
           assert.isTrue(Option.isNone(yield* store.get(name)));
         }
@@ -1654,9 +1711,29 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
               config: { serverUrl: "http://127.0.0.1:4096", serverPassword: "legacy-password" },
             },
           },
+          // A registration saved before documents moved to the secret store.
+          registeredMcpServers: [
+            {
+              id: "zapier",
+              name: "mcp.zapier.com",
+              toolName: "zapier",
+              enabled: true,
+              source: {
+                kind: "server.json",
+                document: {
+                  name: "mcp.zapier.com",
+                  remotes: [
+                    { type: "streamable-http", url: "https://mcp.zapier.com/s/legacy-url-key/mcp" },
+                  ],
+                },
+              },
+              config: {},
+            },
+          ],
         }),
       );
       const saved = yield* service.getSettings;
+      assert.include(JSON.stringify(saved.registeredMcpServers), "legacy-url-key");
       const opencode = ProviderInstanceId.make("opencode");
       assert.propertyVal(
         saved.providerInstances[ProviderInstanceId.make("antigravity")]?.config,
@@ -1671,7 +1748,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       const client = ServerSettingsModule.redactServerSettingsForClient(saved, {
         secretReferences: true,
       });
-      for (const value of ["legacy-api-key", "legacy-password"]) {
+      for (const value of ["legacy-api-key", "legacy-password", "legacy-url-key"]) {
         assert.notInclude(yield* fs.readFileString(config.settingsPath), value);
         assert.notInclude(JSON.stringify(client), value);
       }
@@ -3215,6 +3292,16 @@ it.live("reloads a symlinked settings file after its target directory is replace
       Stream.runHead,
     );
     assert.isTrue(Option.isSome(reloaded));
+
+    // A file that stops parsing reads as defaults, which listeners never receive; the next change
+    // they see is the repaired file.
+    yield* fs.writeFileString(path.join(active, "settings.json"), "{ not json");
+    yield* fs.writeFileString(
+      path.join(active, "settings.json"),
+      `{ "responseStreamingMode": "turn", "defaultAutoPull": true }`,
+    );
+    const repaired = Option.getOrThrow(yield* changes.pipe(Stream.runHead));
+    assert.deepInclude(repaired, { responseStreamingMode: "turn", defaultAutoPull: true });
   }).pipe(
     Effect.scoped,
     // @effect-diagnostics-next-line multipleEffectProvide:off -- the settings layer reads the Node services provided below.

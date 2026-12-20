@@ -680,7 +680,7 @@ describe("serverSettings helpers", () => {
     expect(Object.keys(removed.usageLimitSources)).toEqual([hubB]);
   });
 
-  it("adds, edits and removes registered MCP servers so concurrent edits cannot clobber", () => {
+  it("edits registered MCP servers per field so concurrent edits cannot clobber", () => {
     const server = (id: string, name: string, enabled = true) => ({
       id,
       name,
@@ -692,47 +692,45 @@ describe("serverSettings helpers", () => {
       },
       config: {},
     });
-    const notes = server("notes", "Notes");
-    const calendar = server("calendar", "Calendar");
     const current = {
       ...DEFAULT_SERVER_SETTINGS,
-      registeredMcpServers: [notes, server("mail", "Mail", false)],
+      registeredMcpServers: [server("notes", "Notes"), server("mail", "Mail", false)],
     };
 
-    const added = applyServerSettingsPatch(current, {
-      registeredMcpServers: { calendar },
-    });
-    expect(added.registeredMcpServers.map((entry) => entry.id)).toEqual([
-      "notes",
-      "mail",
-      "calendar",
-    ]);
-
-    // Two edits made from the same snapshot, as a field's blur and a toggle's click are.
-    const edited = [
+    // Two edits made from the same snapshot, as a field's blur and a toggle's click are. An edit of
+    // a server removed meanwhile adds nothing back.
+    const edits: ReadonlyArray<NonNullable<ServerSettingsPatch["registeredMcpServers"]>> = [
       { notes: { config: { REGION: "eu", HOME: "/notes" } } },
       { notes: { enabled: false } },
-      { notes: { config: { HOME: null } } },
-    ].reduce(
+      { notes: { config: { HOME: null } }, gone: { enabled: true } },
+    ];
+    const edited = edits.reduce<ServerSettings>(
       (settings, registeredMcpServers) =>
         applyServerSettingsPatch(settings, { registeredMcpServers }),
-      added,
+      current,
     );
     expect(
       edited.registeredMcpServers.map((entry) => [entry.id, entry.enabled, entry.config]),
     ).toEqual([
       ["notes", false, { REGION: "eu" }],
       ["mail", false, {}],
-      ["calendar", true, {}],
     ]);
 
-    const removed = applyServerSettingsPatch(edited, {
-      registeredMcpServers: { mail: null, calendar: { ...calendar, toolName: "cal" } },
+    // Two servers sharing a tool prefix would hide one's tools, so that rename is not taken.
+    const renamed = applyServerSettingsPatch(edited, {
+      registeredMcpServers: { mail: { toolName: "notes" } },
     });
-    expect(removed.registeredMcpServers.map((entry) => [entry.id, entry.toolName])).toEqual([
-      ["notes", "notes"],
-      ["calendar", "cal"],
-    ]);
+    expect(renamed.registeredMcpServers.map((entry) => entry.toolName)).toEqual(["notes", "mail"]);
+    // Renaming notes to mail's prefix while mail takes notes' leaves no duplicate, so both stand;
+    // one rename that collides drops every rename in the patch.
+    const swapped = applyServerSettingsPatch(edited, {
+      registeredMcpServers: { notes: { toolName: "mail" }, mail: { toolName: "notes" } },
+    });
+    expect(swapped.registeredMcpServers.map((entry) => entry.toolName)).toEqual(["mail", "notes"]);
+    const chained = applyServerSettingsPatch(edited, {
+      registeredMcpServers: { notes: { toolName: "c" }, mail: { toolName: "c" } },
+    });
+    expect(chained.registeredMcpServers.map((entry) => entry.toolName)).toEqual(["notes", "mail"]);
   });
 
   it("upserts and removes secretProviders per entry so concurrent edits cannot clobber", () => {
