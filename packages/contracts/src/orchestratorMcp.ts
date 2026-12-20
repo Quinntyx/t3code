@@ -159,10 +159,16 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   ),
   title: Schema.optional(OrchestratorMcpTitle),
   role: Schema.optional(OrchestratorMcpTaskRole),
+  forkFromTaskId: Schema.optional(
+    NodeId.annotate({
+      description:
+        "Completed delegated task from this thread to fork from. Inherits its session (natively when supported, else as portable history), target, and isolation.",
+    }),
+  ),
   isolation: Schema.optional(
     Schema.Literals(["shared", "worktree"]).annotate({
       description:
-        "'shared' (default): parent checkout. 'worktree': new prepared checkout from the parent commit, for a separate checkout or PR per child. Uncommitted edits stay out.",
+        "'shared' (default): parent checkout. 'worktree': new prepared checkout from the parent commit (or the forked task's commit and checkpoint), for a separate checkout or PR per child. Uncommitted edits stay out unless forking.",
     }),
   ),
   mode: Schema.optional(
@@ -692,6 +698,7 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
   runtimeModes: Schema.optional(Schema.Array(RuntimeMode)),
   canRunChildTask: Schema.Boolean,
   canRunCrossProviderChildTask: Schema.Boolean,
+  supportsNativeFork: Schema.optional(Schema.Boolean),
   constraints: Schema.Array(Schema.String),
 });
 export type OrchestratorMcpProviderCapability = typeof OrchestratorMcpProviderCapability.Type;

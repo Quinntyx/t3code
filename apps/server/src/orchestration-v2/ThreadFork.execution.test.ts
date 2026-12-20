@@ -7,12 +7,14 @@ import {
   EventId,
   MessageId,
   NodeId,
+  type OrchestrationV2ProviderCapabilities,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
+  pullRequestWatchListenerId,
   RunAttemptId,
   RunId,
   ScheduledTaskId,
@@ -28,6 +30,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -67,13 +70,17 @@ it.effect("a persisted fork leaves PR watching with its parent until explicitly 
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const eventSink = yield* EventSink.EventSinkV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
     const now = yield* DateTime.now;
     const { instanceId, modelSelection } = forkCases[0]!;
     const sourceThreadId = ThreadId.make("fork-watch-source");
     const targetThreadId = ThreadId.make("fork-watch-target");
     const sourceRunId = RunId.make("fork-watch-source-run");
     const key = { host: "github.com", repository: "example/repo", number: 1 };
+    const prKey = `${key.host}/${key.repository}#${key.number}`;
     const link = { url: "https://github.com/example/repo/pull/1", source: "agent" as const };
+    const parentWatchListenerId = pullRequestWatchListenerId(sourceThreadId, prKey);
+    const forkWatchListenerId = pullRequestWatchListenerId(targetThreadId, prKey);
 
     yield* orchestrator.dispatch({
       type: "thread.create",
@@ -117,13 +124,39 @@ it.effect("a persisted fork leaves PR watching with its parent until explicitly 
         },
       ],
     });
+    const parentStartCommandId = CommandId.make("fork-watch-parent-start");
     yield* orchestrator.dispatch({
       type: "thread.pull-request.watch",
-      commandId: CommandId.make("fork-watch-parent-start"),
+      commandId: parentStartCommandId,
       threadId: sourceThreadId,
       ...key,
       watching: true,
       link,
+    });
+    assert.isTrue(
+      (yield* outbox.listByCommandId(parentStartCommandId)).some(
+        ({ request }) =>
+          request.type === "pr-watch.event-bus.sync" &&
+          request.number === key.number &&
+          request.watching,
+      ),
+    );
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("fork-watch-parent-listener-wait"),
+      threadId: sourceThreadId,
+      eventListenerWait: {
+        listenerIds: [parentWatchListenerId],
+        awaitMode: "working",
+        awaited: true,
+        entries: [
+          {
+            listenerId: parentWatchListenerId,
+            label: "PR #1",
+            sourceKind: "pull_request_watch",
+          },
+        ],
+      },
     });
     const parentBefore = yield* orchestrator.getThreadShell(sourceThreadId);
     const parentWatch = parentBefore?.pullRequests?.[0]?.watch;
@@ -176,13 +209,39 @@ it.effect("a persisted fork leaves PR watching with its parent until explicitly 
     assert.deepEqual((yield* orchestrator.getThreadProjection(targetThreadId)).runs, []);
 
     yield* TestClock.adjust("1 second");
+    const optInCommandId = CommandId.make("fork-watch-opt-in");
     yield* orchestrator.dispatch({
       type: "thread.pull-request.watch",
-      commandId: CommandId.make("fork-watch-opt-in"),
+      commandId: optInCommandId,
       threadId: targetThreadId,
       ...key,
       watching: true,
       link,
+    });
+    assert.isTrue(
+      (yield* outbox.listByCommandId(optInCommandId)).some(
+        ({ request }) =>
+          request.type === "pr-watch.event-bus.sync" &&
+          request.number === key.number &&
+          request.watching,
+      ),
+    );
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("fork-watch-opt-in-listener-wait"),
+      threadId: targetThreadId,
+      eventListenerWait: {
+        listenerIds: [forkWatchListenerId],
+        awaitMode: "working",
+        awaited: true,
+        entries: [
+          {
+            listenerId: forkWatchListenerId,
+            label: "PR #1",
+            sourceKind: "pull_request_watch",
+          },
+        ],
+      },
     });
     const watchingFork = yield* orchestrator.getThreadShell(targetThreadId);
     assert.isDefined(watchingFork?.pullRequests?.[0]?.watch);
@@ -190,12 +249,31 @@ it.effect("a persisted fork leaves PR watching with its parent until explicitly 
     assert.lengthOf(watchingFork.pendingBackgroundTasks ?? [], 1);
     assert.deepEqual(yield* orchestrator.getThreadShell(sourceThreadId), parentBefore);
 
+    const optOutCommandId = CommandId.make("fork-watch-opt-out");
     yield* orchestrator.dispatch({
       type: "thread.pull-request.watch",
-      commandId: CommandId.make("fork-watch-opt-out"),
+      commandId: optOutCommandId,
       threadId: targetThreadId,
       ...key,
       watching: false,
+    });
+    assert.isTrue(
+      (yield* outbox.listByCommandId(optOutCommandId)).some(
+        ({ request }) =>
+          request.type === "pr-watch.event-bus.sync" &&
+          request.number === key.number &&
+          !request.watching,
+      ),
+    );
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("fork-watch-opt-out-listener-wait"),
+      threadId: targetThreadId,
+      eventListenerWait: {
+        listenerIds: [forkWatchListenerId],
+        awaitMode: "none",
+        awaited: false,
+      },
     });
     const stoppedFork = yield* orchestrator.getThreadShell(targetThreadId);
     const [forkLink] = fork.pullRequests ?? [];
@@ -1967,4 +2045,515 @@ it.effect("a native fork that fails before its last attempt still forks natively
     assert.equal(projection.contextTransfers[0]?.status, "consumed");
     assert.equal(projection.contextTransfers[0]?.resolution?.strategy, "native_fork");
   }),
+);
+
+it.effect(
+  "delegated_task.request with forkFromTaskId forks natively, falls back to portable context across providers, defers worktree start, and rejects running sources",
+  () => {
+    const nativeDriver = ProviderDriverKind.make("codex");
+    const nativeInstanceId = ProviderInstanceId.make("codex");
+    const nativeModel = { instanceId: nativeInstanceId, model: "gpt-5.4" };
+    const portableDriver = ProviderDriverKind.make("cursor");
+    const portableInstanceId = ProviderInstanceId.make("cursor");
+    const portableModel = { instanceId: portableInstanceId, model: "cursor-fast" };
+    const portableCapabilities = {
+      ...CodexProviderCapabilitiesV2,
+      threads: {
+        ...CodexProviderCapabilitiesV2.threads,
+        canForkThread: false,
+        canForkFromTurn: false,
+        canForkWhileSourceRunning: false,
+      },
+    };
+    const forkedCalls: Array<{
+      readonly sourceProviderThreadId: ProviderThreadId;
+      readonly targetThreadId: ThreadId;
+      readonly cwd: string | null | undefined;
+    }> = [];
+    const startedTurns: Array<{
+      readonly threadId: ThreadId;
+      readonly text: string;
+    }> = [];
+    const makeAdapter = (
+      instanceId: ProviderInstanceId,
+      driver: ProviderDriverKind,
+      capabilities: OrchestrationV2ProviderCapabilities,
+    ): ProviderAdapter.ProviderAdapterV2["Service"] => ({
+      instanceId,
+      driver,
+      getCapabilities: () => Effect.succeed(capabilities),
+      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+      openSession: (input) =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          return {
+            instanceId,
+            driver,
+            providerSessionId: input.providerSessionId,
+            providerSession: {
+              id: input.providerSessionId,
+              driver,
+              providerInstanceId: instanceId,
+              status: "ready",
+              cwd: input.runtimePolicy.cwd ?? process.cwd(),
+              model: input.modelSelection.model,
+              capabilities,
+              createdAt: now,
+              updatedAt: now,
+              lastError: null,
+            },
+            events: Stream.never,
+            ensureThread: ({ threadId, existingProviderThread }) =>
+              Effect.succeed({
+                ...existingProviderThread!,
+                appThreadId: threadId,
+                nativeThreadRef: { driver, nativeId: `native:${threadId}`, strength: "strong" },
+                status: "idle",
+                updatedAt: now,
+              }),
+            resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+            startTurn: (turn) =>
+              Effect.sync(() => {
+                startedTurns.push({
+                  threadId: turn.threadId,
+                  text: turn.message.text,
+                });
+              }),
+            steerTurn: () => Effect.void,
+            interruptTurn: () => Effect.void,
+            respondToRuntimeRequest: () => Effect.void,
+            readThreadSnapshot: () => Effect.die("unused"),
+            rollbackThread: () => Effect.die("unused"),
+            forkThread: ({ sourceProviderThread, targetThreadId, runtimePolicy }) =>
+              Effect.sync(() => {
+                forkedCalls.push({
+                  sourceProviderThreadId: sourceProviderThread.id,
+                  targetThreadId,
+                  cwd: runtimePolicy?.cwd,
+                });
+                return {
+                  ...sourceProviderThread,
+                  id: ProviderThreadId.make(`provider-thread:fork:${targetThreadId}`),
+                  appThreadId: targetThreadId,
+                  nativeThreadRef: {
+                    driver,
+                    nativeId: `native:fork:${targetThreadId}`,
+                    strength: "strong",
+                  },
+                  forkedFrom: { providerThreadId: sourceProviderThread.id },
+                  updatedAt: now,
+                };
+              }),
+          } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
+        }),
+    });
+
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const now = yield* DateTime.now;
+      const parentThreadId = ThreadId.make("delegate-fork-parent");
+      const parentRunId = RunId.make("delegate-fork-parent-run");
+      const parentNodeId = NodeId.make("delegate-fork-parent-node");
+      const completedTaskId = NodeId.make("delegate-fork-source-task");
+      const runningTaskId = NodeId.make("delegate-fork-running-task");
+      const sourceChildThreadId = ThreadId.make("delegate-fork-source-child");
+      const runningChildThreadId = ThreadId.make("delegate-fork-running-child");
+      const sourceProviderThreadId = ProviderThreadId.make("delegate-fork-source-provider-thread");
+      const sourceRunId = RunId.make("delegate-fork-source-run");
+      const checkpointRef = CheckpointRef.make("refs/t3/checkpoints/delegate-fork/1");
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("delegate-fork-create-parent"),
+        threadId: parentThreadId,
+        projectId: ProjectId.make("delegate-fork-project"),
+        title: "Parent",
+        modelSelection: nativeModel,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("delegate-fork-create-source-child"),
+        threadId: sourceChildThreadId,
+        projectId: ProjectId.make("delegate-fork-project"),
+        title: "Source child",
+        modelSelection: nativeModel,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("delegate-fork-create-running-child"),
+        threadId: runningChildThreadId,
+        projectId: ProjectId.make("delegate-fork-project"),
+        title: "Running child",
+        modelSelection: nativeModel,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("delegate-fork-parent-run"),
+            type: "run.created",
+            threadId: parentThreadId,
+            runId: parentRunId,
+            nodeId: parentNodeId,
+            occurredAt: now,
+            payload: {
+              id: parentRunId,
+              threadId: parentThreadId,
+              ordinal: 1,
+              providerInstanceId: nativeInstanceId,
+              modelSelection: nativeModel,
+              providerThreadId: null,
+              userMessageId: MessageId.make("delegate-fork-parent-msg"),
+              rootNodeId: parentNodeId,
+              activeAttemptId: null,
+              status: "running",
+              queuePosition: null,
+              requestedAt: now,
+              startedAt: now,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+          {
+            id: EventId.make("delegate-fork-parent-node"),
+            type: "node.updated",
+            threadId: parentThreadId,
+            runId: parentRunId,
+            nodeId: parentNodeId,
+            occurredAt: now,
+            payload: {
+              id: parentNodeId,
+              threadId: parentThreadId,
+              runId: parentRunId,
+              parentNodeId: null,
+              rootNodeId: parentNodeId,
+              kind: "root_turn",
+              status: "running",
+              countsForRun: true,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              runtimeRequestId: null,
+              checkpointScopeId: null,
+              startedAt: now,
+              completedAt: null,
+            },
+          },
+          {
+            id: EventId.make("delegate-fork-source-subagent"),
+            type: "subagent.updated",
+            threadId: parentThreadId,
+            runId: parentRunId,
+            nodeId: completedTaskId,
+            occurredAt: now,
+            payload: {
+              id: completedTaskId,
+              threadId: parentThreadId,
+              runId: parentRunId,
+              parentNodeId,
+              origin: "app_owned",
+              createdBy: "agent",
+              driver: nativeDriver,
+              providerInstanceId: nativeInstanceId,
+              providerThreadId: sourceProviderThreadId,
+              childThreadId: sourceChildThreadId,
+              nativeTaskRef: null,
+              prompt: "Explore codebase",
+              title: "Source",
+              model: nativeModel.model,
+              modelSelection: nativeModel,
+              status: "completed",
+              result: "Found the root cause.",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          },
+          {
+            id: EventId.make("delegate-fork-running-subagent"),
+            type: "subagent.updated",
+            threadId: parentThreadId,
+            runId: parentRunId,
+            nodeId: runningTaskId,
+            occurredAt: now,
+            payload: {
+              id: runningTaskId,
+              threadId: parentThreadId,
+              runId: parentRunId,
+              parentNodeId,
+              origin: "app_owned",
+              createdBy: "agent",
+              driver: nativeDriver,
+              providerInstanceId: nativeInstanceId,
+              providerThreadId: null,
+              childThreadId: runningChildThreadId,
+              nativeTaskRef: null,
+              prompt: "Still working",
+              title: "Running",
+              model: nativeModel.model,
+              modelSelection: nativeModel,
+              status: "running",
+              result: null,
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+            },
+          },
+          {
+            id: EventId.make("delegate-fork-source-pt"),
+            type: "provider-thread.updated",
+            threadId: sourceChildThreadId,
+            occurredAt: now,
+            payload: {
+              id: sourceProviderThreadId,
+              driver: nativeDriver,
+              providerInstanceId: nativeInstanceId,
+              providerSessionId: null,
+              appThreadId: sourceChildThreadId,
+              ownerNodeId: null,
+              nativeThreadRef: {
+                driver: nativeDriver,
+                nativeId: "native-source-delegate",
+                strength: "strong",
+              },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+          {
+            id: EventId.make("delegate-fork-source-run"),
+            type: "run.created",
+            threadId: sourceChildThreadId,
+            runId: sourceRunId,
+            occurredAt: now,
+            payload: {
+              id: sourceRunId,
+              threadId: sourceChildThreadId,
+              ordinal: 1,
+              providerInstanceId: nativeInstanceId,
+              modelSelection: nativeModel,
+              providerThreadId: sourceProviderThreadId,
+              userMessageId: MessageId.make("delegate-fork-source-msg"),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "completed",
+              queuePosition: null,
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+          {
+            id: EventId.make("delegate-fork-source-item"),
+            type: "turn-item.updated",
+            threadId: sourceChildThreadId,
+            runId: sourceRunId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("delegate-fork-source-item"),
+              threadId: sourceChildThreadId,
+              runId: sourceRunId,
+              nodeId: null,
+              providerThreadId: sourceProviderThreadId,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "completed",
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "assistant_message",
+              messageId: MessageId.make("delegate-fork-source-reply"),
+              text: "DELEGATE_FORK_SOURCE_DISCOVERY",
+              streaming: false,
+            },
+          },
+        ],
+      });
+
+      // 1. Rejects a still-running source task.
+      const runningRejected = yield* orchestrator
+        .dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make("delegate-fork-reject-running"),
+          parentThreadId,
+          parentRunId,
+          parentNodeId,
+          task: "Too early",
+          forkFromTaskId: runningTaskId,
+          modelSelection: nativeModel,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdBy: "agent",
+          creationSource: "mcp",
+        })
+        .pipe(Effect.flip);
+      assert.equal(runningRejected._tag, "OrchestratorDispatchError");
+
+      // 2. Same-provider fork uses native forkThread while preserving subagent node lineage.
+      const nativeResult = yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("delegate-fork-native"),
+        parentThreadId,
+        parentRunId,
+        parentNodeId,
+        task: "Implement fix A",
+        forkFromTaskId: completedTaskId,
+        modelSelection: nativeModel,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      yield* worker.drain();
+      const nativeChildEvent = nativeResult.storedEvents.find(
+        (stored) =>
+          stored.event.type === "subagent.updated" && stored.event.payload.origin === "app_owned",
+      );
+      assert.equal(nativeChildEvent?.event.type, "subagent.updated");
+      const nativeChildThreadId =
+        nativeChildEvent?.event.type === "subagent.updated"
+          ? nativeChildEvent.event.payload.childThreadId!
+          : assert.fail("expected subagent.updated");
+      const nativeChildProjection = yield* orchestrator.getThreadProjection(nativeChildThreadId);
+      assert.equal(nativeChildProjection.thread.forkedFrom?.type, "node");
+      assert.equal(
+        nativeChildProjection.contextTransfers.find((t) => t.type === "fork")?.resolution?.strategy,
+        "native_fork",
+      );
+      assert.deepEqual(
+        forkedCalls.map((call) => ({
+          sourceProviderThreadId: call.sourceProviderThreadId,
+          targetThreadId: call.targetThreadId,
+        })),
+        [{ sourceProviderThreadId, targetThreadId: nativeChildThreadId }],
+      );
+
+      // 3. Cross-provider / non-forking target falls back to portable context handoff.
+      const portableResult = yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("delegate-fork-portable"),
+        parentThreadId,
+        parentRunId,
+        parentNodeId,
+        task: "Implement fix B",
+        forkFromTaskId: completedTaskId,
+        modelSelection: portableModel,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      yield* worker.drain();
+      const portableChildEvent = portableResult.storedEvents.find(
+        (stored) =>
+          stored.event.type === "subagent.updated" && stored.event.payload.origin === "app_owned",
+      );
+      const portableChildThreadId =
+        portableChildEvent?.event.type === "subagent.updated"
+          ? portableChildEvent.event.payload.childThreadId!
+          : assert.fail("expected subagent.updated");
+      const portableProjection = yield* orchestrator.getThreadProjection(portableChildThreadId);
+      assert.equal(
+        portableProjection.contextTransfers.find((t) => t.type === "fork")?.resolution?.strategy,
+        "portable_context",
+      );
+      const portableTurn = startedTurns.find((turn) => turn.threadId === portableChildThreadId);
+      assert.include(JSON.stringify(portableTurn), "DELEGATE_FORK_SOURCE_DISCOVERY");
+      assert.lengthOf(forkedCalls, 1);
+
+      // 4. Worktree isolation defers native fork start until prepared-run.release.
+      const worktreeResult = yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("delegate-fork-worktree"),
+        parentThreadId,
+        parentRunId,
+        parentNodeId,
+        task: "Implement fix C in worktree",
+        forkFromTaskId: completedTaskId,
+        modelSelection: nativeModel,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        workspaceStrategy: { type: "worktree", baseRef: "abc123", startFromOrigin: false },
+        workspaceCheckpointRef: checkpointRef,
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      yield* worker.drain();
+      const worktreeChildEvent = worktreeResult.storedEvents.find(
+        (stored) =>
+          stored.event.type === "subagent.updated" && stored.event.payload.origin === "app_owned",
+      );
+      const worktreeChildThreadId =
+        worktreeChildEvent?.event.type === "subagent.updated"
+          ? worktreeChildEvent.event.payload.childThreadId!
+          : assert.fail("expected subagent.updated");
+      const preparingProjection = yield* orchestrator.getThreadProjection(worktreeChildThreadId);
+      assert.equal(preparingProjection.runs[0]?.status, "preparing");
+      assert.equal(preparingProjection.runs[0]?.workspaceCheckpointRef, checkpointRef);
+      assert.lengthOf(forkedCalls, 1);
+
+      yield* orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make("delegate-fork-worktree-bind"),
+        threadId: worktreeChildThreadId,
+        branch: "t3/worktree-c",
+        worktreePath: process.cwd(),
+      });
+      yield* orchestrator.dispatch({
+        type: "prepared-run.release",
+        commandId: CommandId.make("delegate-fork-worktree-release"),
+        threadId: worktreeChildThreadId,
+        runId: preparingProjection.runs[0]!.id,
+      });
+      yield* worker.drain();
+      assert.lengthOf(forkedCalls, 2);
+      assert.deepEqual(forkedCalls[1], {
+        sourceProviderThreadId,
+        targetThreadId: worktreeChildThreadId,
+        cwd: process.cwd(),
+      });
+    }).pipe(
+      Effect.provide(
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "delegate-fork-execution" },
+          ProviderAdapterRegistry.layerFromAdapters([
+            makeAdapter(nativeInstanceId, nativeDriver, CodexProviderCapabilitiesV2),
+            makeAdapter(portableInstanceId, portableDriver, portableCapabilities),
+          ]),
+          { runEffectWorker: false },
+        ),
+      ),
+    );
+  },
 );

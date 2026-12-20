@@ -11,6 +11,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ProviderThreadId,
+  pullRequestWatchListenerId,
   RunId,
   ThreadId,
   type ThreadPullRequestLink,
@@ -267,6 +268,14 @@ it.effect("preserves pull request context without inheriting any watches", () =>
       number: 1,
       url: links[0]!.url,
     };
+    const watchListenerId = pullRequestWatchListenerId(sourceThreadId, "github.com/example/repo#1");
+    const awaitedWatchListeners = [
+      {
+        listenerId: watchListenerId,
+        label: "PR #1",
+        sourceKind: "pull_request_watch",
+      },
+    ];
     const sourceProjection = {
       ...makeSourceProjection(sourceRun),
       thread: {
@@ -274,6 +283,8 @@ it.effect("preserves pull request context without inheriting any watches", () =>
         pullRequests: watchedLinks,
         linkedPullRequest: legacyLink,
         branchPullRequest: legacyLink,
+        awaitedEventListenerIds: [watchListenerId],
+        awaitedEventListeners: awaitedWatchListeners,
       },
     };
     const result = yield* planFork(sourceRun, sourceProjection);
@@ -281,9 +292,13 @@ it.effect("preserves pull request context without inheriting any watches", () =>
     assert.deepEqual(result.targetThread.pullRequests, links);
     assert.deepEqual(result.targetThread.linkedPullRequest, legacyLink);
     assert.deepEqual(result.targetThread.branchPullRequest, legacyLink);
+    assert.isEmpty(result.targetThread.awaitedEventListenerIds ?? []);
+    assert.isEmpty(result.targetThread.awaitedEventListeners ?? []);
     assert.deepEqual(sourceProjection.thread.pullRequests, watchedLinks);
     assert.deepEqual(sourceProjection.thread.pullRequests[0]?.watch, watch);
     assert.deepEqual(sourceProjection.thread.pullRequests[1]?.watch, watch);
+    assert.deepEqual(sourceProjection.thread.awaitedEventListenerIds, [watchListenerId]);
+    assert.deepEqual(sourceProjection.thread.awaitedEventListeners, awaitedWatchListeners);
   }),
 );
 

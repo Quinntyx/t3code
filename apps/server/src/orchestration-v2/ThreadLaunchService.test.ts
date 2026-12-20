@@ -13,6 +13,7 @@ import { assert, it, vi } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   ChatAttachmentId,
+  CheckpointRef,
   ComposerContextId,
   type ChatAttachment,
   CommandId,
@@ -149,6 +150,7 @@ interface HarnessOptions {
     dispatch: ThreadManagement.ThreadManagementService["Service"]["dispatch"],
   ) => ReturnType<ThreadManagement.ThreadManagementService["Service"]["dispatch"]>;
   readonly isGitRepository?: CheckpointStore.CheckpointStore["Service"]["isGitRepository"];
+  readonly restoreCheckpoint?: CheckpointStore.CheckpointStore["Service"]["restoreCheckpoint"];
 }
 
 function makeHarness(options: HarnessOptions = {}) {
@@ -201,6 +203,9 @@ function makeHarness(options: HarnessOptions = {}) {
     Layer.mock(TerminalManager.TerminalManager)({ close: closeTerminal }),
     Layer.mock(CheckpointStore.CheckpointStore)({
       isGitRepository: options.isGitRepository ?? (() => Effect.succeed(true)),
+      ...(options.restoreCheckpoint === undefined
+        ? {}
+        : { restoreCheckpoint: options.restoreCheckpoint }),
     }),
     Layer.succeed(ProjectService.ProjectService, {
       create: () => Effect.die("unused"),
@@ -3542,3 +3547,91 @@ it.effect("replays an accepted send after the project disables the instance", ()
     }
   }).pipe(Effect.provide(Layer.mergeAll(harness.layer, layerFiles)));
 });
+
+it.effect("prepareRun restores a forked checkpoint into the created worktree before setup", () =>
+  Effect.gen(function* () {
+    const steps: Array<string> = [];
+    const released = yield* Deferred.make<void>();
+    const checkpointRef = CheckpointRef.make("refs/t3/checkpoints/source/1");
+    const harness = makeHarness({
+      hasCommit: () => Effect.succeed(true),
+      createWorktree: () => {
+        steps.push("createWorktree");
+        return Effect.succeed({
+          worktree: {
+            path: "/repo-worktrees/forked-child",
+            refName: "t3/forked-child",
+          },
+          baseBranch: "main",
+        });
+      },
+      restoreCheckpoint: (input) => {
+        steps.push(`restoreCheckpoint:${input.cwd}:${input.checkpointRef}`);
+        return Effect.succeed(true);
+      },
+      runSetup: () => {
+        steps.push("runSetup");
+        return Effect.succeed({ status: "no-script" as const });
+      },
+      dispatch: (command, dispatch) =>
+        dispatch(command).pipe(
+          Effect.tap(() =>
+            command.type === "prepared-run.release"
+              ? Deferred.succeed(released, undefined)
+              : Effect.void,
+          ),
+        ),
+    });
+    yield* Effect.gen(function* () {
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threadId = ThreadId.make("thread:prepare-checkpoint-restore");
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:prepare-checkpoint-restore"),
+        threadId,
+        projectId,
+        title: "Forked child",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const dispatched = yield* threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("dispatch:prepare-checkpoint-restore"),
+        threadId,
+        messageId: MessageId.make("msg:prepare-checkpoint-restore"),
+        text: "Continue from checkpoint",
+        attachments: [],
+        modelSelection,
+        dispatchMode: {
+          type: "defer_start",
+          workspaceStrategy: { type: "worktree", baseRef: "abc123", startFromOrigin: false },
+          workspaceCheckpointRef: checkpointRef,
+        },
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const runEvent = dispatched.storedEvents.find((e) => e.event.type === "run.created");
+      const runId =
+        runEvent?.event.type === "run.created"
+          ? runEvent.event.payload.id
+          : assert.fail("expected run.created");
+      yield* launches.prepareRun({
+        commandId: CommandId.make("dispatch:prepare-checkpoint-restore"),
+        threadId,
+        runId,
+      });
+      yield* Deferred.await(released);
+      assert.deepEqual(steps, [
+        "createWorktree",
+        `restoreCheckpoint:/repo-worktrees/forked-child:${checkpointRef}`,
+        "runSetup",
+      ]);
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);

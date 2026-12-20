@@ -9288,6 +9288,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(dispatchMode.type === "defer_start" && dispatchMode.workspaceStrategy !== undefined
           ? { workspacePreparation: dispatchMode.workspaceStrategy }
           : {}),
+        ...(dispatchMode.type === "defer_start" && dispatchMode.workspaceCheckpointRef !== undefined
+          ? { workspaceCheckpointRef: dispatchMode.workspaceCheckpointRef }
+          : {}),
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...wakeWorkStartedAt(projection, command),
         ...(freshContext ? { freshContext: true } : {}),
@@ -10064,29 +10067,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   }),
               ),
             );
-    const checkpointScope = yield* checkpointService
-      .prepareRootRunScope({
-        threadId: command.threadId,
-        runId,
-        rootNodeId,
-        providerThreadId: providerThread.id,
-        cwd:
-          resolvedRuntimePolicy.cwd ??
-          existingProviderSession?.cwd ??
-          projection.thread.worktreePath ??
-          process.cwd(),
-        createdAt: now,
-      })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorDispatchError({
-              commandId: command.commandId,
-              commandType: command.type,
-              cause,
-            }),
-        ),
-      );
+    const checkpointScope =
+      dispatchMode.type === "defer_start"
+        ? null
+        : yield* checkpointService
+            .prepareRootRunScope({
+              threadId: command.threadId,
+              runId,
+              rootNodeId,
+              providerThreadId: providerThread.id,
+              cwd:
+                resolvedRuntimePolicy.cwd ??
+                existingProviderSession?.cwd ??
+                projection.thread.worktreePath ??
+                process.cwd(),
+              createdAt: now,
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestratorDispatchError({
+                    commandId: command.commandId,
+                    commandType: command.type,
+                    cause,
+                  }),
+              ),
+            );
     const run: OrchestrationV2Run = {
       id: runId,
       threadId: command.threadId,
@@ -10097,7 +10103,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       userMessageId: command.messageId,
       rootNodeId,
       activeAttemptId: attemptId,
-      status: "starting",
+      status: dispatchMode.type === "defer_start" ? "preparing" : "starting",
       queuePosition: null,
       requestedAt: now,
       startedAt: null,
@@ -10122,6 +10128,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.stallContinuationOfRunId === undefined
         ? {}
         : { stallContinuationOfRunId: command.stallContinuationOfRunId }),
+      ...(dispatchMode.type === "defer_start" && dispatchMode.workspaceStrategy !== undefined
+        ? { workspacePreparation: dispatchMode.workspaceStrategy }
+        : {}),
+      ...(dispatchMode.type === "defer_start" && dispatchMode.workspaceCheckpointRef !== undefined
+        ? { workspaceCheckpointRef: dispatchMode.workspaceCheckpointRef }
+        : {}),
       ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
       ...wakeWorkStartedAt(projection, command),
       ...output,
@@ -10152,7 +10164,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerTurnId: null,
       nativeItemRef: null,
       runtimeRequestId: null,
-      checkpointScopeId: checkpointScope.id,
+      checkpointScopeId: checkpointScope?.id ?? null,
       startedAt: null,
       completedAt: null,
     };
@@ -10219,6 +10231,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           )
         : {}),
     };
+    const preparationTurnItem: OrchestrationV2TurnItem | null =
+      dispatchMode.type === "defer_start"
+        ? {
+            id: idAllocator.derive.turnItemFromProviderItem({
+              driver: adapter.driver,
+              nativeItemId: `workspace-preparation:${runId}`,
+            }),
+            threadId: command.threadId,
+            runId,
+            nodeId: rootNodeId,
+            providerThreadId: providerThread.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: turnItem.ordinal + 1,
+            status: "running",
+            title: WORKSPACE_PREPARATION_INPUT,
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+            type: "command_execution",
+            input: WORKSPACE_PREPARATION_INPUT,
+          }
+        : null;
     // A side chat's "Context from" divider already marks its copied context.
     const activeHandoff =
       (sideChatFork ? null : portableForkHandoff) ?? mergeBackHandoff ?? providerSwitchHandoff;
@@ -10500,15 +10536,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: rootNode,
     });
-    yield* emitEvent({
-      type: "checkpoint-scope.created",
-      threadId: command.threadId,
-      runId,
-      nodeId: rootNodeId,
-      providerInstanceId: modelSelection.instanceId,
-      occurredAt: now,
-      payload: checkpointScope,
-    });
+    if (checkpointScope !== null) {
+      yield* emitEvent({
+        type: "checkpoint-scope.created",
+        threadId: command.threadId,
+        runId,
+        nodeId: rootNodeId,
+        providerInstanceId: modelSelection.instanceId,
+        occurredAt: now,
+        payload: checkpointScope,
+      });
+    }
     if (handoffTurnItem !== null) {
       yield* emitEvent({
         type: "turn-item.updated",
@@ -10542,6 +10580,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* notificationTasks(command.threadId, message, projection.subagents),
       ),
     });
+    if (preparationTurnItem !== null) {
+      yield* emitEvent({
+        type: "turn-item.updated",
+        threadId: command.threadId,
+        runId,
+        nodeId: rootNodeId,
+        providerInstanceId: modelSelection.instanceId,
+        occurredAt: now,
+        payload: preparationTurnItem,
+      });
+    }
     const forkResolution = nativeForkResolution ?? portableForkResolution;
     if (pendingForkTransfer !== undefined && forkResolution !== null) {
       yield* emitEvent({
@@ -10599,7 +10648,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       threadId: command.threadId,
       request: { type: "provider-turn.start", runId },
     } satisfies PendingOrchestrationEffectV2;
-    yield* Ref.update(effects, (existing) => [...existing, pendingEffect]);
+    if (dispatchMode.type !== "defer_start") {
+      yield* Ref.update(effects, (existing) => [...existing, pendingEffect]);
+    }
   });
 
   // A native background subagent keeps working, and delegating, after the latest run settles.
@@ -10690,6 +10741,126 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const taskTurnItemId = idAllocator.derive.delegatedTaskTurnItem({
         commandId: command.commandId,
       });
+      let pendingForkTransfer: OrchestrationV2ContextTransfer | null = null;
+      if (command.forkFromTaskId !== undefined) {
+        const { subagents } = yield* projectionStore
+          .getThreadRecords(command.parentThreadId, ["subagents"], {
+            subagentIds: [command.forkFromTaskId],
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+            ),
+          );
+        const sourceTask = subagents.find(
+          (candidate) =>
+            candidate.id === command.forkFromTaskId && candidate.origin === "app_owned",
+        );
+        if (sourceTask === undefined || sourceTask.childThreadId === null) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause:
+              sourceTask?.remoteChild !== undefined
+                ? `Cannot fork from remote delegated task ${command.forkFromTaskId}.`
+                : `Delegated task ${command.forkFromTaskId} was not found on thread ${command.parentThreadId}.`,
+          });
+        }
+        if (sourceTask.status === "pending" || sourceTask.status === "running") {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Delegated task ${command.forkFromTaskId} is still running; wait for it to settle before forking.`,
+          });
+        }
+        const sourceProjection = yield* projectionStore
+          .getThreadRecords(sourceTask.childThreadId, [
+            "runs",
+            "providerThreads",
+            "providerTurns",
+            "attempts",
+            "subagents",
+          ])
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorProjectionError({ threadId: sourceTask.childThreadId!, cause }),
+            ),
+          );
+        yield* refuseAboveDispatchModeLimit(
+          command,
+          sourceProjection.thread.id,
+          sourceProjection.thread,
+        );
+        if (sourceProjection.thread.deletedAt !== null) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Fork source task ${command.forkFromTaskId}'s thread was deleted.`,
+          });
+        }
+        if (
+          sourceProjection.runs.some((run) => isActiveRun(run) || run.status === "queued") ||
+          sourceProjection.subagents.some(
+            (subagent) => subagent.status === "pending" || subagent.status === "running",
+          )
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Delegated task ${command.forkFromTaskId} still has active work; wait for it to settle before forking.`,
+          });
+        }
+        const sourceRun =
+          latestStableRun(sourceProjection) ??
+          sourceProjection.runs
+            .filter((run) => isForkableSourceRunStatus(run.status) && run.status !== "waiting")
+            .toSorted((left, right) => right.ordinal - left.ordinal)[0] ??
+          null;
+        const sourceProviderThread =
+          sourceRun === null ? undefined : providerThreadForRun(sourceProjection, sourceRun);
+        if (sourceRun === null || sourceProviderThread === undefined) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Delegated task ${command.forkFromTaskId} has no completed run to fork from.`,
+          });
+        }
+        const forkTransferId = yield* mapDispatchError(command)(
+          idAllocator.allocate.contextTransfer({
+            sourceThreadId: sourceProjection.thread.id,
+            targetThreadId: childThreadId,
+            type: "fork",
+          }),
+        );
+        pendingForkTransfer = {
+          id: forkTransferId,
+          type: "fork",
+          sourceThreadId: sourceProjection.thread.id,
+          targetThreadId: childThreadId,
+          sourcePoint: contextSourcePointForRun(sourceProjection, sourceRun),
+          basePoint: null,
+          sourceProviderInstanceId: sourceRun.providerInstanceId,
+          sourceTokenUsage:
+            sourceRun.status === "completed" &&
+            sourceProviderThread.nativeThreadRef?.strength === "strong"
+              ? providerTurnForRun(sourceProjection, sourceRun)?.tokenUsage
+              : undefined,
+          targetProviderInstanceId: null,
+          targetRunId: null,
+          status: "pending",
+          resolution: null,
+          createdBy: command.createdBy,
+          error:
+            sourceProviderThread.nativeThreadRef?.strength === "strong"
+              ? null
+              : "Source provider thread does not expose a strong native thread ref.",
+          createdAt: now,
+          updatedAt: now,
+          consumedAt: null,
+        };
+      }
       const taskTitle = subagentThreadTitle({
         parentTitle: parentProjection.thread.title,
         prompt: command.task,
@@ -10789,6 +10960,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: childThread,
       });
+      if (pendingForkTransfer !== null) {
+        yield* emitEvent({
+          type: "context-transfer.created",
+          threadId: childThreadId,
+          providerInstanceId:
+            pendingForkTransfer.sourceProviderInstanceId ?? command.modelSelection.instanceId,
+          occurredAt: now,
+          payload: pendingForkTransfer,
+        });
+      }
       yield* emitEvent({
         type: "node.updated",
         threadId: command.parentThreadId,
@@ -10834,7 +11015,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         dispatchMode:
           command.workspaceStrategy === undefined
             ? { type: "start_immediately" }
-            : { type: "defer_start", workspaceStrategy: command.workspaceStrategy },
+            : {
+                type: "defer_start",
+                workspaceStrategy: command.workspaceStrategy,
+                ...(command.workspaceCheckpointRef === undefined
+                  ? {}
+                  : { workspaceCheckpointRef: command.workspaceCheckpointRef }),
+              },
       } satisfies Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
       yield* dispatchMessage(childMessageCommand, events, effects);
 

@@ -2,6 +2,9 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  CheckpointId,
+  CheckpointRef,
+  CheckpointScopeId,
   CommandId,
   ContextTransferId,
   EnvironmentId,
@@ -12,6 +15,8 @@ import {
   ORCHESTRATOR_MCP_THREAD_WATCH_NEXT,
   type OrchestratorMcpCapabilitiesResult,
   OrchestratorMcpTarget,
+  type OrchestrationV2Command,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
   ProjectId,
   ProviderDriverKind,
@@ -5617,5 +5622,470 @@ describe("OrchestratorMcpService thread stop", () => {
         assert.deepEqual(yield* interruptMessages(childThreadId), [stop.message]);
       }).pipe(Effect.provide(layerTest));
     }),
+  );
+});
+
+describe("OrchestratorMcpService delegate_task forking", () => {
+  const codexDriver = ProviderDriverKind.make("codex");
+  const claudeDriver = ProviderDriverKind.make("claudeAgent");
+  const cursorDriver = ProviderDriverKind.make("cursor");
+  const codexInstanceId = ProviderInstanceId.make("codex");
+  const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+  const cursorInstanceId = ProviderInstanceId.make("cursor");
+  const projectId = ProjectId.make("project:delegate-fork");
+  const parentThreadId = ThreadId.make("thread:delegate-fork-parent");
+  const sourceChildThreadId = ThreadId.make("thread:delegate-fork-source-child");
+  const runningChildThreadId = ThreadId.make("thread:delegate-fork-running-child");
+  const parentRunId = RunId.make("run:delegate-fork-parent");
+  const parentNodeId = NodeId.make("node:delegate-fork-parent");
+  const sourceTaskId = NodeId.make("node:delegate-fork-source-task");
+  const runningTaskId = NodeId.make("node:delegate-fork-running-task");
+  const sourceCheckpointId = CheckpointId.make("checkpoint:delegate-fork-source");
+  const sourceCheckpointRef = CheckpointRef.make("refs/t3/checkpoints/delegate-fork/source");
+  const scope: McpInvocationScope = {
+    environmentId: EnvironmentId.make("environment:delegate-fork"),
+    requestNamespace: "provider-session:delegate-fork",
+    thread: {
+      threadId: parentThreadId,
+      providerSessionId: "provider-session:delegate-fork",
+      providerInstanceId: codexInstanceId,
+    },
+    client: undefined,
+    capabilities: new Set(["orchestration"]),
+    issuedAt: 1,
+  };
+  const providers: ReadonlyArray<ServerProvider> = [
+    {
+      driver: codexDriver,
+      instanceId: codexInstanceId,
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-04-01T00:00:00.000Z",
+      models: [{ slug: "gpt-5.4", name: "GPT-5.4", isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+    },
+    {
+      driver: claudeDriver,
+      instanceId: claudeInstanceId,
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-04-01T00:00:00.000Z",
+      models: [{ slug: "claude-sonnet-4-6", name: "Sonnet", isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+    },
+    {
+      driver: cursorDriver,
+      instanceId: cursorInstanceId,
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-04-01T00:00:00.000Z",
+      models: [{ slug: "cursor-fast", name: "Fast", isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+    },
+  ];
+  const makeStubAdapter = (
+    instanceId: ProviderInstanceId,
+    driver: ProviderDriverKind,
+    canForkThread: boolean,
+  ): ProviderAdapter.ProviderAdapterV2["Service"] => ({
+    instanceId,
+    driver,
+    getCapabilities: () =>
+      Effect.succeed({
+        ...CodexProviderCapabilitiesV2,
+        threads: { ...CodexProviderCapabilitiesV2.threads, canForkThread },
+      }),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+    openSession: () => Effect.die("unused"),
+  });
+
+  it.effect(
+    "capabilities advertises supportsNativeFork and delegate_task inherits source target, worktree isolation, and checkpoint",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const dispatched: Array<
+          Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>
+        > = [];
+        const preparedRuns: Array<ThreadLaunchService.ThreadLaunchPreparationInput> = [];
+        const resolvedCwds: Array<string> = [];
+        const sourceModelSelection = {
+          instanceId: claudeInstanceId,
+          model: "claude-sonnet-4-6",
+        };
+        const parentProjection = {
+          thread: {
+            id: parentThreadId,
+            projectId,
+            title: "Parent",
+            providerInstanceId: codexInstanceId,
+            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: "main",
+            worktreePath: null,
+            deletedAt: null,
+            archivedAt: null,
+            lineage: {
+              parentThreadId: null,
+              relationshipToParent: null,
+              rootThreadId: parentThreadId,
+            },
+          },
+          runs: [
+            {
+              id: parentRunId,
+              threadId: parentThreadId,
+              ordinal: 1,
+              providerInstanceId: codexInstanceId,
+              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              providerThreadId: null,
+              userMessageId: MessageId.make("msg:parent"),
+              rootNodeId: parentNodeId,
+              activeAttemptId: null,
+              status: "running",
+              requestedAt: now,
+              startedAt: now,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          ],
+          subagents: [
+            {
+              id: sourceTaskId,
+              threadId: parentThreadId,
+              runId: parentRunId,
+              parentNodeId,
+              origin: "app_owned",
+              createdBy: "agent",
+              driver: claudeDriver,
+              providerInstanceId: claudeInstanceId,
+              providerThreadId: ProviderThreadId.make("pt:source"),
+              childThreadId: sourceChildThreadId,
+              nativeTaskRef: null,
+              prompt: "Explore repo",
+              title: "Source",
+              model: sourceModelSelection.model,
+              modelSelection: sourceModelSelection,
+              status: "completed",
+              result: "Done",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+            {
+              id: runningTaskId,
+              threadId: parentThreadId,
+              runId: parentRunId,
+              parentNodeId,
+              origin: "app_owned",
+              createdBy: "agent",
+              driver: claudeDriver,
+              providerInstanceId: claudeInstanceId,
+              providerThreadId: null,
+              childThreadId: runningChildThreadId,
+              nativeTaskRef: null,
+              prompt: "Still running",
+              title: "Running",
+              model: sourceModelSelection.model,
+              modelSelection: sourceModelSelection,
+              status: "running",
+              result: null,
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+            },
+          ],
+        } as unknown as OrchestrationV2ThreadProjection;
+        const sourceProjection = {
+          thread: {
+            id: sourceChildThreadId,
+            projectId,
+            title: "Source",
+            providerInstanceId: claudeInstanceId,
+            modelSelection: sourceModelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: "t3/source",
+            worktreePath: "/repo-worktrees/source",
+            deletedAt: null,
+            archivedAt: null,
+            lineage: {
+              parentThreadId,
+              relationshipToParent: "subagent",
+              rootThreadId: parentThreadId,
+            },
+          },
+          runs: [
+            {
+              id: RunId.make("run:source"),
+              threadId: sourceChildThreadId,
+              ordinal: 1,
+              providerInstanceId: claudeInstanceId,
+              modelSelection: sourceModelSelection,
+              providerThreadId: ProviderThreadId.make("pt:source"),
+              userMessageId: MessageId.make("msg:source"),
+              rootNodeId: NodeId.make("node:source"),
+              activeAttemptId: null,
+              status: "completed",
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: sourceCheckpointId,
+              contextHandoffId: null,
+            },
+          ],
+          providerThreads: [
+            {
+              id: ProviderThreadId.make("pt:source"),
+              driver: claudeDriver,
+              providerInstanceId: claudeInstanceId,
+              providerSessionId: null,
+              appThreadId: sourceChildThreadId,
+              ownerNodeId: null,
+              nativeThreadRef: {
+                driver: claudeDriver,
+                nativeId: "native:source",
+                strength: "strong",
+              },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+          checkpoints: [
+            {
+              id: sourceCheckpointId,
+              scopeId: CheckpointScopeId.make("scope:source"),
+              threadId: sourceChildThreadId,
+              runId: RunId.make("run:source"),
+              nodeId: NodeId.make("node:source"),
+              parentCheckpointId: null,
+              ordinalWithinScope: 1,
+              appRunOrdinal: 1,
+              ref: sourceCheckpointRef,
+              status: "ready",
+              files: [],
+              capturedAt: now,
+            },
+          ],
+          subagents: [],
+        } as unknown as OrchestrationV2ThreadProjection;
+
+        let childCounter = 0;
+        const createdChildren = new Map<NodeId, OrchestrationV2Subagent>();
+        const layerDeps = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed(providers),
+            refreshWorkspaceSnapshot: () => Effect.succeed(providers),
+          }),
+          ProviderAdapterRegistry.layerFromAdapters([
+            makeStubAdapter(codexInstanceId, codexDriver, true),
+            makeStubAdapter(claudeInstanceId, claudeDriver, true),
+            makeStubAdapter(cursorInstanceId, cursorDriver, false),
+          ]),
+          Layer.mock(ProjectService.ProjectService)({
+            workspaceScanDirectory: (cwd) => Effect.succeed(cwd),
+            getById: (id) =>
+              Effect.succeed(
+                id === projectId
+                  ? Option.some({
+                      id: projectId,
+                      title: "Repo",
+                      workspaceRoot: "/repo",
+                      scripts: [],
+                      createdAt: now,
+                      updatedAt: now,
+                    } as never)
+                  : Option.none(),
+              ),
+          }),
+          Layer.mock(GitVcsDriver.GitVcsDriver)({
+            resolveCommit: ({ cwd, revision }) => {
+              resolvedCwds.push(`${cwd}@${revision}`);
+              return Effect.succeed({
+                commitSha: "source-head-sha",
+                refName: revision,
+              } as never);
+            },
+          }),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+            prepareRun: (input) => {
+              preparedRuns.push(input);
+              return Effect.void;
+            },
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
+            getThreadRecords: (threadId) => {
+              if (threadId === parentThreadId) {
+                return Effect.succeed({
+                  ...parentProjection,
+                  subagents: [...parentProjection.subagents, ...createdChildren.values()],
+                } as never);
+              }
+              if (threadId === sourceChildThreadId) {
+                return Effect.succeed(sourceProjection as never);
+              }
+              return Effect.succeed({
+                thread: {
+                  ...sourceProjection.thread,
+                  id: threadId,
+                },
+                runs: [],
+                messages: [],
+                turnItems: [],
+                subagents: [],
+                runtimeRequests: [],
+                providerThreads: [],
+                providerTurns: [],
+                contextTransfers: [],
+                checkpoints: [],
+              } as never);
+            },
+            dispatch: (command) => {
+              if (command.type !== "delegated_task.request") {
+                return Effect.die(`unexpected command ${command.type}`);
+              }
+              dispatched.push(command);
+              const idx = ++childCounter;
+              const taskId = NodeId.make(`node:forked-${idx}`);
+              const childThreadId = ThreadId.make(`thread:forked-${idx}`);
+              const childRunId = RunId.make(`run:forked-${idx}`);
+              const subagent: OrchestrationV2Subagent = {
+                id: taskId,
+                threadId: parentThreadId,
+                runId: parentRunId,
+                parentNodeId,
+                origin: "app_owned",
+                createdBy: "agent",
+                driver: claudeDriver,
+                providerInstanceId: command.modelSelection.instanceId,
+                providerThreadId: null,
+                childThreadId,
+                nativeTaskRef: null,
+                prompt: command.task,
+                title: command.title ?? null,
+                model: command.modelSelection.model,
+                modelSelection: command.modelSelection,
+                status: "running",
+                result: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              };
+              createdChildren.set(taskId, subagent);
+              return Effect.succeed({
+                sequence: idx,
+                storedEvents: [
+                  {
+                    event: {
+                      type: "subagent.updated",
+                      threadId: parentThreadId,
+                      payload: subagent,
+                    },
+                  },
+                  {
+                    event: {
+                      type: "run.created",
+                      threadId: childThreadId,
+                      payload: {
+                        id: childRunId,
+                        threadId: childThreadId,
+                        ordinal: 1,
+                        providerInstanceId: command.modelSelection.instanceId,
+                        modelSelection: command.modelSelection,
+                        status: command.workspaceStrategy === undefined ? "starting" : "preparing",
+                        ...(command.workspaceStrategy === undefined
+                          ? {}
+                          : { workspacePreparation: command.workspaceStrategy }),
+                        ...(command.workspaceCheckpointRef === undefined
+                          ? {}
+                          : { workspaceCheckpointRef: command.workspaceCheckpointRef }),
+                      },
+                    },
+                  },
+                ],
+              } as never);
+            },
+          }),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+          const caps = yield* service.capabilities(scope);
+          const capById = new Map(caps.providers.map((p) => [p.providerInstanceId, p]));
+          assert.isTrue(capById.get(codexInstanceId)?.supportsNativeFork);
+          assert.isTrue(capById.get(claudeInstanceId)?.supportsNativeFork);
+          assert.isFalse(capById.get(cursorInstanceId)?.supportsNativeFork);
+
+          // Inherit source target + worktree isolation + checkpoint when omitted.
+          yield* service.delegateTask(scope, {
+            task: "Try approach A",
+            forkFromTaskId: sourceTaskId,
+          });
+          assert.lengthOf(dispatched, 1);
+          assert.deepEqual(dispatched[0]?.modelSelection, sourceModelSelection);
+          assert.equal(dispatched[0]?.forkFromTaskId, sourceTaskId);
+          assert.deepEqual(dispatched[0]?.workspaceStrategy, {
+            type: "worktree",
+            baseRef: "source-head-sha",
+            startFromOrigin: false,
+          });
+          assert.equal(dispatched[0]?.workspaceCheckpointRef, sourceCheckpointRef);
+          assert.deepEqual(resolvedCwds, ["/repo-worktrees/source@HEAD", "/repo@source-head-sha"]);
+          assert.lengthOf(preparedRuns, 1);
+
+          // Explicit isolation: "shared" overrides inherited worktree isolation.
+          yield* service.delegateTask(scope, {
+            task: "Read-only check",
+            forkFromTaskId: sourceTaskId,
+            isolation: "shared",
+          });
+          assert.lengthOf(dispatched, 2);
+          assert.isUndefined(dispatched[1]?.workspaceStrategy);
+          assert.isUndefined(dispatched[1]?.workspaceCheckpointRef);
+
+          // Rejects running source task.
+          const runningErr = yield* service
+            .delegateTask(scope, { task: "Too early", forkFromTaskId: runningTaskId })
+            .pipe(Effect.flip);
+          assert.equal(runningErr.code, "invalid_request");
+
+          // Rejects remote target with forkFromTaskId.
+          const remoteErr = yield* service
+            .delegateTask(scope, {
+              task: "Remote fork",
+              forkFromTaskId: sourceTaskId,
+              target: { environmentId: EnvironmentId.make("environment:other") },
+            })
+            .pipe(Effect.flip);
+          assert.equal(remoteErr.code, "invalid_request");
+        }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provide(layerDeps))));
+      }),
   );
 });
