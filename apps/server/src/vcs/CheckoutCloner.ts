@@ -5,6 +5,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 export class CheckoutCloneError extends Schema.TaggedError<CheckoutCloneError>()(
   "CheckoutCloneError",
@@ -31,11 +32,34 @@ export const CheckoutCloner = Context.Reference<
 // A single-executable server resolves packages on disk only through `require`.
 const requireForFfi = NodeModule.createRequire(import.meta.url);
 
-/** macOS `clonefile(2)`, which clones a folder hierarchy in the kernel; elsewhere nothing. */
 export const layer = Layer.effect(
   CheckoutCloner,
   Effect.gen(function* () {
-    if ((yield* HostProcess.Platform) !== "darwin") return undefined;
+    const platform = yield* HostProcess.Platform;
+    if (platform === "linux") {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      return Effect.fn("CheckoutCloner.reflink")(function* (source: string, destination: string) {
+        // The index checks nanosecond mtimes, including those on symlinks. Node cp rounds them.
+        const command = ChildProcess.make(
+          "cp",
+          [
+            "--archive",
+            "--reflink=always",
+            "--no-target-directory",
+            "--update=none-fail",
+            "--",
+            source,
+            destination,
+          ],
+          { stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+        );
+        const code = yield* spawner
+          .exitCode(command)
+          .pipe(Effect.mapError((cause) => new CheckoutCloneError({ source, destination, cause })));
+        if (code !== 0) return yield* new CheckoutCloneError({ source, destination });
+      });
+    }
+    if (platform !== "darwin") return undefined;
     const loadClonefile = yield* Effect.cached(
       Effect.try({
         try: () => {
