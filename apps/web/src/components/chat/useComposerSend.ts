@@ -1,4 +1,5 @@
 import { msg } from "gt-react";
+import { flushPendingEmailDraftEditsWithStatus } from "@t3tools/client-runtime/email-request";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
@@ -413,6 +414,11 @@ export function useComposerSend(input: ComposerSendInput) {
   const { sendInFlight: sendInFlightRef } = draftSendState(routeThreadKey);
   const composerSendGenerationRef = useRef(0);
   const environmentUnavailableSendToastSlotRef = useRef(0);
+  const unsyncedEmailSendConfirmRef = useRef<{
+    readonly threadKey: string;
+    readonly prompt: string;
+    readonly failureKey: string;
+  } | null>(null);
   // A send awaits uploads before it declines, so it reads the approvals pending by then.
   const pendingApprovalsRef = useRef(pendingApprovals);
   const respondingRequestIdsRef = useRef(respondingRequestIds);
@@ -562,6 +568,51 @@ export function useComposerSend(input: ComposerSendInput) {
         }),
       );
       return;
+    }
+    const draftBeforeFlush = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+    sendInFlightRef.current = true;
+    const emailFlush = await flushPendingEmailDraftEditsWithStatus(
+      environmentId,
+      activeThread.id,
+    ).finally(() => {
+      sendInFlightRef.current = false;
+    });
+    if (
+      !scratchOverride &&
+      composerDraftContentChanged(
+        draftBeforeFlush,
+        useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
+      )
+    ) {
+      setThreadError(
+        activeThread.id,
+        m(msg("Draft changed while preparing this message. Review it and send again.")),
+      );
+      return;
+    }
+    if (!emailFlush.ok) {
+      const confirmed =
+        unsyncedEmailSendConfirmRef.current?.threadKey === routeThreadKey &&
+        unsyncedEmailSendConfirmRef.current.prompt === promptAtSend &&
+        unsyncedEmailSendConfirmRef.current.failureKey === emailFlush.failureKey;
+      if (!confirmed) {
+        unsyncedEmailSendConfirmRef.current = {
+          threadKey: routeThreadKey,
+          prompt: promptAtSend,
+          failureKey: emailFlush.failureKey,
+        };
+        toastManager.add(
+          stackedThreadToast({
+            type: "warning",
+            title: m(msg("Could not sync email draft edits")),
+            description: m(msg("Check the draft or press Send again to send your message anyway.")),
+          }),
+        );
+        return;
+      }
+      unsyncedEmailSendConfirmRef.current = null;
+    } else {
+      unsyncedEmailSendConfirmRef.current = null;
     }
     const heldForImages = directAnnotation ? null : holdComposerSend(composerDraftTarget);
     if (heldForImages) {
@@ -1460,11 +1511,27 @@ export function useComposerSend(input: ComposerSendInput) {
     // Keep new-thread flows from reusing this draft while attachments and worktree setup settle.
     if (sentDraftThreadRef) markPromotedDraftThreadByRef(sentDraftThreadRef);
     if (scratchOverride === undefined) {
+      // Preserve any new prompt text typed while async pre-send awaits (such as email draft flush) were running.
+      const liveDraftBeforeClear =
+        detachedOverride === undefined
+          ? useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)
+          : undefined;
+      const preservedPrompt =
+        liveDraftBeforeClear && liveDraftBeforeClear.prompt !== promptAtSend
+          ? liveDraftBeforeClear.prompt.startsWith(promptAtSend)
+            ? liveDraftBeforeClear.prompt.slice(promptAtSend.length)
+            : liveDraftBeforeClear.prompt
+          : "";
       clearComposerDraftContent(composerDraftTarget);
+      if (preservedPrompt.length > 0) {
+        setComposerDraftPrompt(composerDraftTarget, preservedPrompt);
+      }
       // The prompt ref and cursor belong to the thread on screen, which may no longer be this one.
       if (currentRouteThreadKeyRef.current === routeThreadKey) {
-        promptRef.current = "";
-        composerRef.current?.resetCursorState();
+        promptRef.current = preservedPrompt;
+        if (preservedPrompt.length === 0) {
+          composerRef.current?.resetCursorState();
+        }
       }
     }
 

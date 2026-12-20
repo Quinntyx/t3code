@@ -4855,6 +4855,34 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           `;
           for (const row of rows) messageOrdinals.set(row.message_id, row.ordinal);
         }
+        const pendingEmailRequests =
+          fields !== undefined
+            ? undefined
+            : (yield* decodeRows(
+                decodeTurnItemPayload,
+                threadId,
+              )(
+                yield* sql<PayloadRow>`
+                  SELECT payload_json
+                  FROM orchestration_v2_projection_turn_items
+                  WHERE thread_id = ${threadId}
+                    AND type = 'email_request'
+                    AND status = 'waiting'
+                    AND (
+                      run_id IS NULL
+                      OR run_id NOT IN (
+                        SELECT run_id
+                        FROM orchestration_v2_projection_runs
+                        WHERE thread_id = ${threadId}
+                          AND status = 'rolled_back'
+                      )
+                    )
+                  ORDER BY ordinal ASC, turn_item_id ASC
+                `,
+              )).filter(
+                (item): item is Extract<OrchestrationV2TurnItem, { type: "email_request" }> =>
+                  item.type === "email_request" && item.emailStatus === "pending",
+              );
         const orderedMessages = sortMessagesByTurnItemOrder(messages, turnItems, messageOrdinals);
         const projection = {
           thread,
@@ -4866,6 +4894,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           providerThreads,
           providerTurns,
           runtimeRequests,
+          ...(pendingEmailRequests !== undefined && pendingEmailRequests.length > 0
+            ? { pendingEmailRequests }
+            : {}),
           messages: orderedMessages,
           plans,
           turnItems,
@@ -7096,7 +7127,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       from: number,
       through: number,
     ) {
-      const [messages, renders, answerFiles] = yield* Effect.all([
+      const [messages, renders, answerFiles, emailAttachments] = yield* Effect.all([
         sql<{ id: string }>`
       SELECT DISTINCT json_extract(attachment.value, '$.id') AS id
       FROM orchestration_v2_projection_messages AS message,
@@ -7123,10 +7154,68 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         AND item.type = 'user_input_request'
         AND ${runOrdinalBetween("item.run_id", from, through)}
     `,
+        sql<{ id: string }>`
+      SELECT DISTINCT COALESCE(
+        json_extract(attachment.value, '$.source.attachmentId'),
+        json_extract(attachment.value, '$.source.stagedAttachmentId')
+      ) AS id
+      FROM orchestration_v2_projection_turn_items AS item,
+        json_each(item.payload_json, '$.draft.attachments') AS attachment
+      WHERE item.thread_id = ${threadId}
+        AND item.type = 'email_request'
+        AND COALESCE(
+          json_extract(attachment.value, '$.source.attachmentId'),
+          json_extract(attachment.value, '$.source.stagedAttachmentId')
+        ) IS NOT NULL
+        AND ${runOrdinalBetween("item.run_id", from, through)}
+      UNION
+      SELECT DISTINCT COALESCE(
+        json_extract(attachment.value, '$.source.attachmentId'),
+        json_extract(attachment.value, '$.source.stagedAttachmentId')
+      ) AS id
+      FROM orchestration_v2_projection_turn_items AS item,
+        json_each(item.payload_json, '$.initialDraft.attachments') AS attachment
+      WHERE item.thread_id = ${threadId}
+        AND item.type = 'email_request'
+        AND COALESCE(
+          json_extract(attachment.value, '$.source.attachmentId'),
+          json_extract(attachment.value, '$.source.stagedAttachmentId')
+        ) IS NOT NULL
+        AND ${runOrdinalBetween("item.run_id", from, through)}
+      UNION
+      SELECT DISTINCT COALESCE(
+        json_extract(attachment.value, '$.source.attachmentId'),
+        json_extract(attachment.value, '$.source.stagedAttachmentId')
+      ) AS id
+      FROM orchestration_v2_projection_turn_items AS item,
+        json_each(item.payload_json, '$.lastAgentDraft.attachments') AS attachment
+      WHERE item.thread_id = ${threadId}
+        AND item.type = 'email_request'
+        AND COALESCE(
+          json_extract(attachment.value, '$.source.attachmentId'),
+          json_extract(attachment.value, '$.source.stagedAttachmentId')
+        ) IS NOT NULL
+        AND ${runOrdinalBetween("item.run_id", from, through)}
+      UNION
+      SELECT DISTINCT COALESCE(
+        json_extract(attachment.value, '$.source.attachmentId'),
+        json_extract(attachment.value, '$.source.stagedAttachmentId')
+      ) AS id
+      FROM orchestration_v2_projection_turn_items AS item,
+        json_each(item.payload_json, '$.retainedAttachments') AS attachment
+      WHERE item.thread_id = ${threadId}
+        AND item.type = 'email_request'
+        AND COALESCE(
+          json_extract(attachment.value, '$.source.attachmentId'),
+          json_extract(attachment.value, '$.source.stagedAttachmentId')
+        ) IS NOT NULL
+        AND ${runOrdinalBetween("item.run_id", from, through)}
+    `,
       ]);
       return [
         ...messages.map((row) => row.id),
         ...answerFiles.map((row) => row.id),
+        ...emailAttachments.map((row) => row.id),
         ...threadHtmlRenderAttachmentIds(
           threadId,
           renders.map((row) => {

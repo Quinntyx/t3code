@@ -164,6 +164,7 @@ import {
 } from "./threadMessageJump";
 import {
   clearThreadComposerError,
+  setThreadComposerError,
   threadComposerErrorsAtom,
 } from "../../state/thread-composer-error";
 import {
@@ -183,7 +184,13 @@ import type {
   ThreadFeedEntry,
   ThreadFeedLatestRun,
 } from "../../lib/threadActivity";
+import {
+  emailDraftController,
+  flushPendingEmailDraftEditsWithStatus,
+  type EmailRequestItem,
+} from "@t3tools/client-runtime/email-request";
 import { PendingApprovalCard } from "./PendingApprovalCard";
+import { PendingEmailDraftPanel } from "./PendingEmailDraftPanel";
 import { ComposerErrorNotice } from "./ComposerErrorNotice";
 import { ManagedRuntimeModeNotice } from "./ManagedRuntimeModeNotice";
 import { FreshSessionNotice } from "./FreshSessionNotice";
@@ -203,6 +210,7 @@ import {
 } from "./floating-working-status";
 import type { ThreadStatusLineModel } from "./thread-context-divider";
 import {
+  deriveEmailDraftPanelMaxHeight,
   derivePendingUserInputMaxHeight,
   ESTIMATED_KEYBOARD_HEIGHT,
   USER_INPUT_TOGGLE_DURATION_MS,
@@ -409,6 +417,12 @@ const COMPOSER_HEIGHT_SETTLE_MS = 220;
 const NO_RUN_STOP_ATOM = Atom.make<RunStopPresentation | null>(null).pipe(
   Atom.withLabel("mobile-thread-run-stop:empty"),
 );
+const EMPTY_PENDING_EMAIL_REQUESTS_ATOM = Atom.make<ReadonlyArray<EmailRequestItem>>(
+  Object.freeze([]),
+).pipe(Atom.withLabel("mobile-thread-pending-email-requests:detail-empty"));
+const FALSE_PENDING_EMAIL_LOADED_ATOM = Atom.make(false).pipe(
+  Atom.withLabel("mobile-thread-pending-email-requests-loaded:detail-empty"),
+);
 
 // Anchors, the submitted message, follow state and pending scrolls belong to
 // one thread, so the body remounts when the thread changes.
@@ -487,7 +501,9 @@ function ThreadDetailBody(
   const liveKeyboardHeight = useKeyboardState((state) => state.height);
   // Android can lose IME hide callbacks on backgrounding. Quarantine translation on resume unless focused input retained its keyboard.
   const [keyboardStateSuspect, setKeyboardStateSuspect] = useState(false);
-  const ownedInputFocusedRef = useRef(false);
+  const ownedInputFocusedOwnersRef = useRef<Set<"composer" | "user-input" | "email-draft">>(
+    new Set(),
+  );
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to AppState on Android to mark keyboard state suspect when the app resumes
   useEffect(() => {
     if (Platform.OS !== "android") {
@@ -495,7 +511,7 @@ function ThreadDetailBody(
     }
     const subscription = AppState.addEventListener("change", (state) => {
       if (state === "active") {
-        setKeyboardStateSuspect(!ownedInputFocusedRef.current);
+        setKeyboardStateSuspect(ownedInputFocusedOwnersRef.current.size === 0);
       }
     });
     return () => {
@@ -508,12 +524,21 @@ function ThreadDetailBody(
     setKeyboardStateSuspect(false);
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Any keyboard visibility or height report clears the suspect flag set when the app resumed.
   }, [isKeyboardVisible, liveKeyboardHeight]);
-  const handleOwnedInputFocusChange = (focused: boolean) => {
-    ownedInputFocusedRef.current = focused;
+  const [emailDraftFocused, setEmailDraftFocused] = useState(false);
+  const handleOwnedInputFocusChange = (
+    owner: "composer" | "user-input" | "email-draft",
+    focused: boolean,
+  ) => {
+    if (owner === "email-draft") {
+      setEmailDraftFocused(focused);
+    }
     if (focused) {
+      ownedInputFocusedOwnersRef.current.add(owner);
       if (deviceType === "duo-folded" || deviceType === "duo-unfolded")
         setComposerOwnsKeyboard(true);
       setKeyboardStateSuspect(false);
+    } else {
+      ownedInputFocusedOwnersRef.current.delete(owner);
     }
   };
   const windowHeight = useWindowDimensions().height;
@@ -568,6 +593,8 @@ function ThreadDetailBody(
   // each frame would re-render the whole screen for the length of the animation.
   const composerHeightSettle = useRef<ReturnType<typeof setTimeout> | null>(null);
   const handleComposerHeightChange = (height: number) => {
+    // Ignore 0-height layout callbacks emitted while ThreadComposer is hidden.
+    if (height <= 0) return;
     setComposerHeight((current) => current ?? height);
     if (composerHeightSettle.current !== null) clearTimeout(composerHeightSettle.current);
     composerHeightSettle.current = setTimeout(() => {
@@ -594,6 +621,28 @@ function ThreadDetailBody(
       ? NO_RUN_STOP_ATOM
       : environmentThreadDetails.runStopAtom(props.selectedThreadDetailRef),
   );
+  const pendingEmailRequests = useAtomValue(
+    props.selectedThreadDetailRef === null
+      ? EMPTY_PENDING_EMAIL_REQUESTS_ATOM
+      : environmentThreadDetails.pendingEmailRequestsAtom(props.selectedThreadDetailRef),
+  );
+  const pendingEmailRequestsLoaded = useAtomValue(
+    props.selectedThreadDetailRef === null
+      ? FALSE_PENDING_EMAIL_LOADED_ATOM
+      : environmentThreadDetails.pendingEmailRequestsLoadedAtom(props.selectedThreadDetailRef),
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- prunes closed email sessions and clears Android focus ownership once the loaded projection confirms zero pending drafts
+  useEffect(() => {
+    if (pendingEmailRequestsLoaded && pendingEmailRequests.length === 0) {
+      emailDraftController.pruneThread(props.environmentId, props.selectedThread.id, new Set());
+      ownedInputFocusedOwnersRef.current.delete("email-draft");
+    }
+  }, [
+    props.environmentId,
+    props.selectedThread.id,
+    pendingEmailRequestsLoaded,
+    pendingEmailRequests.length,
+  ]);
   // A background Stop matters only while that work is still pending.
   const runStop =
     anyRunStop?.background && props.selectedThread.pendingBackgroundTasks.length === 0
@@ -1102,10 +1151,64 @@ function ThreadDetailBody(
         (questionInFlow && showFloatingStatus ? FLOATING_WORKING_CONTROL_COVERAGE : 0),
     }),
   );
+  const closedDirtyEmailSubscribe = emailDraftController.getClosedDirtySubscriber(
+    props.environmentId,
+    props.selectedThread.id,
+  );
+  const closedDirtyEmailDrafts = useSyncExternalStore(closedDirtyEmailSubscribe, () =>
+    emailDraftController.getClosedDirtyDrafts(props.environmentId, props.selectedThread.id),
+  );
   // A question pads itself clear of the bottom inset, below the card's own height limit.
+  // Keep ComposerPanels on `pendingUserInputMaxHeight` when no email draft is open so non-email
+  // banners keep their 160dp floor; on cramped/landscape viewports where the email panel holds
+  // keyboard focus, temporarily hide ThreadComposer below so the active email input never collapses.
   const questionBottomInset = activeUserInputRequestId !== null ? composerBottomInset : 0;
+  const emailFloatingCoverage = showFloatingStatus ? FLOATING_WORKING_CONTROL_COVERAGE : 0;
+  const closedDirtyBannerCoverage = closedDirtyEmailDrafts.length > 0 ? 64 : 0;
+  const hideComposerForCompactEmailKeyboard =
+    pendingEmailRequests.length > 0 &&
+    activeUserInputRequestId === null &&
+    emailDraftFocused &&
+    liveKeyboardHeight > 0 &&
+    deriveEmailDraftPanelMaxHeight({
+      windowHeight: screenAreaHeight,
+      keyboardHeight: liveKeyboardHeight,
+      navigationHeaderHeight: overlayHeaderInset,
+      composerOverlapHeight,
+      floatingControlHeight: emailFloatingCoverage,
+      outerPadding: 12 + closedDirtyBannerCoverage,
+    }) < 120;
+  const effectiveEmailComposerOverlap =
+    activeUserInputRequestId !== null || hideComposerForCompactEmailKeyboard
+      ? 0
+      : composerOverlapHeight;
+  const composerVisualSlotHidden = composerSlotHidden || hideComposerForCompactEmailKeyboard;
   const composerPanelsHeightStyle = useAnimatedStyle(() => ({
-    maxHeight: pendingUserInputMaxHeight.value + questionBottomInset,
+    maxHeight:
+      activeUserInputRequestId !== null
+        ? pendingUserInputMaxHeight.value + questionBottomInset
+        : pendingEmailRequests.length > 0
+          ? deriveEmailDraftPanelMaxHeight({
+              windowHeight: screenAreaHeight,
+              keyboardHeight: keyboardStickyEnabled ? -keyboardTranslation.value : 0,
+              navigationHeaderHeight: overlayHeaderInset,
+              composerOverlapHeight: effectiveEmailComposerOverlap,
+              floatingControlHeight: emailFloatingCoverage,
+            })
+          : pendingUserInputMaxHeight.value,
+    flexGrow: 0,
+  }));
+  // Deduct the `pb-3` (12dp) wrapper padding and any closed-dirty recovery banner so
+  // PendingEmailDraftPanel fits strictly inside ComposerPanels without nested vertical scrolling.
+  const emailDraftPanelHeightStyle = useAnimatedStyle(() => ({
+    maxHeight: deriveEmailDraftPanelMaxHeight({
+      windowHeight: screenAreaHeight,
+      keyboardHeight: keyboardStickyEnabled ? -keyboardTranslation.value : 0,
+      navigationHeaderHeight: overlayHeaderInset,
+      composerOverlapHeight: effectiveEmailComposerOverlap,
+      floatingControlHeight: emailFloatingCoverage,
+      outerPadding: 12 + closedDirtyBannerCoverage,
+    }),
     flexGrow: 0,
   }));
   // Questions overlay the composer on iOS; an approval sits above it, so it gives up its height.
@@ -1114,7 +1217,7 @@ function ThreadDetailBody(
       windowHeight: screenAreaHeight,
       keyboardHeight: keyboardStickyEnabled ? -keyboardTranslation.value : 0,
       navigationHeaderHeight: overlayHeaderInset,
-      composerOverlapHeight,
+      composerOverlapHeight: composerOverlapHeight + (pendingEmailRequests.length > 0 ? 56 : 0),
     }),
     flexGrow: 0,
   }));
@@ -1203,7 +1306,9 @@ function ThreadDetailBody(
   );
   const composerPopoverLift = useDerivedValue(() =>
     withTiming(
-      !composerSlotHidden && composerPopoverHeight.value > 0 ? composerPopoverHeight.value + 8 : 0,
+      !composerVisualSlotHidden && composerPopoverHeight.value > 0
+        ? composerPopoverHeight.value + 8
+        : 0,
       { duration: 180, easing: Easing.out(Easing.cubic), reduceMotion: ReduceMotion.System },
     ),
   );
@@ -1308,6 +1413,11 @@ function ThreadDetailBody(
       : (appAtomRegistry.get(
           environmentThreadDetails.pendingRequestsAtom(props.selectedThreadDetailRef),
         )?.approvals ?? []);
+  const unsyncedEmailSendConfirmRef = useRef<{
+    readonly threadKey: string;
+    readonly prompt: string;
+    readonly failureKey: string;
+  } | null>(null);
   const handleSendMessage = async (
     followUp?: ActiveTurnComposerAction,
     stillSendable?: () => boolean,
@@ -1354,6 +1464,43 @@ function ThreadDetailBody(
           }
         : undefined;
     let dismissingKeyboard = false;
+    // Flush any unsaved local edits in open email drafts before the agent's next turn starts.
+    // On failure, hold the first send so the agent never acts on a stale draft silently; pressing
+    // Send again on the same thread confirms proceeding anyway.
+    const emailFlush = await flushPendingEmailDraftEditsWithStatus(
+      props.environmentId,
+      props.selectedThread.id,
+    );
+    if (scope.aborted) {
+      return null;
+    }
+    if (!emailFlush.ok) {
+      const currentPromptText =
+        props.composerDraftKey === null
+          ? ""
+          : getComposerDraftSnapshot(props.composerDraftKey).text;
+      const confirmed =
+        unsyncedEmailSendConfirmRef.current?.threadKey === targetThreadKey &&
+        unsyncedEmailSendConfirmRef.current.prompt === currentPromptText &&
+        unsyncedEmailSendConfirmRef.current.failureKey === emailFlush.failureKey;
+      if (!confirmed) {
+        unsyncedEmailSendConfirmRef.current = {
+          threadKey: targetThreadKey,
+          prompt: currentPromptText,
+          failureKey: emailFlush.failureKey,
+        };
+        setThreadComposerError(
+          targetThreadKey,
+          gt(
+            "Could not sync email draft edits. Check the draft or press Send again to send your message anyway.",
+          ),
+        );
+        return null;
+      }
+      unsyncedEmailSendConfirmRef.current = null;
+    } else {
+      unsyncedEmailSendConfirmRef.current = null;
+    }
     const messageId = await props.onSendMessage(followUp, declineBeforeDispatch, () => {
       if (
         scope.aborted ||
@@ -1425,6 +1572,9 @@ function ThreadDetailBody(
 
   const collapseComposer = () => {
     composerEditorRef.current?.blur();
+    if (ownedInputFocusedOwnersRef.current.has("email-draft")) {
+      Keyboard.dismiss();
+    }
   };
 
   const canCiteAssistantText =
@@ -1643,7 +1793,7 @@ function ThreadDetailBody(
           offset={{ closed: 0, opened: composerKeyboardOffset }}
         >
           <ComposerPopoverHost
-            hidden={composerSlotHidden}
+            hidden={composerVisualSlotHidden}
             popoverHeight={composerPopoverHeight}
             inFlow={questionInFlow}
           >
@@ -1727,7 +1877,13 @@ function ThreadDetailBody(
                   />
                   <ComposerPanels
                     className="w-full"
-                    style={Platform.OS === "android" ? composerPanelsHeightStyle : undefined}
+                    style={
+                      Platform.OS === "android" ||
+                      (pendingEmailRequests.length > 0 &&
+                        Boolean(props.activePendingApproval || props.activePendingUserInput))
+                        ? composerPanelsHeightStyle
+                        : undefined
+                    }
                     keyboardShouldPersistTaps="handled"
                     nestedScrollEnabled
                   >
@@ -1830,6 +1986,24 @@ function ThreadDetailBody(
                         />
                       </Animated.View>
                     ) : null}
+                    {pendingEmailRequests.length > 0 || closedDirtyEmailDrafts.length > 0 ? (
+                      <View className="shrink-0 px-4 pb-3">
+                        <PendingEmailDraftPanel
+                          key={props.selectedThread.id}
+                          environmentId={props.environmentId}
+                          threadId={props.selectedThread.id}
+                          pendingEmailRequests={pendingEmailRequests}
+                          pendingEmailRequestsLoaded={pendingEmailRequestsLoaded}
+                          maxHeightStyle={emailDraftPanelHeightStyle}
+                          stackedWithBlockingPanel={Boolean(
+                            props.activePendingApproval || props.activePendingUserInput,
+                          )}
+                          onInputFocusChange={(focused) =>
+                            handleOwnedInputFocusChange("email-draft", focused)
+                          }
+                        />
+                      </View>
+                    ) : null}
                     {props.activePendingApproval || props.activePendingUserInput ? (
                       <Animated.View
                         className="shrink-0 gap-3 px-4 pb-3"
@@ -1879,7 +2053,9 @@ function ThreadDetailBody(
                                 ? (event) => userInputCardTop.set(event.nativeEvent.layout.y)
                                 : undefined
                             }
-                            onInputFocusChange={handleOwnedInputFocusChange}
+                            onInputFocusChange={(focused) =>
+                              handleOwnedInputFocusChange("user-input", focused)
+                            }
                             drafts={props.activePendingUserInputDrafts}
                             answers={props.activePendingUserInputAnswers}
                             respondingUserInputId={props.respondingUserInputId}
@@ -1894,7 +2070,7 @@ function ThreadDetailBody(
                   </ComposerPanels>
                 </View>
 
-                <View style={composerSlotHidden ? { display: "none" } : undefined}>
+                <View style={composerVisualSlotHidden ? { display: "none" } : undefined}>
                   {isProviderSubagent ? (
                     <View
                       className="self-center px-3 pt-1.5"
@@ -2000,7 +2176,7 @@ function ThreadDetailBody(
                             : props.followUpBehavior
                         }
                         canSteerActiveTurn={props.canSteerActiveTurn}
-                        hidden={composerSlotHidden}
+                        hidden={composerVisualSlotHidden}
                         queuedEdit={
                           props.queuedRunEdit === null
                             ? null
@@ -2024,7 +2200,7 @@ function ThreadDetailBody(
                         canSwitchProvider={props.canSwitchThreadProvider}
                         onHeightChange={handleComposerHeightChange}
                         onEditorFocusChange={(focused) => {
-                          handleOwnedInputFocusChange(focused);
+                          handleOwnedInputFocusChange("composer", focused);
                           props.draftMode?.onEditorFocusChange?.(focused);
                         }}
                       />

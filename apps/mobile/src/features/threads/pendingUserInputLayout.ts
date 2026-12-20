@@ -26,3 +26,29 @@ export function derivePendingUserInputMaxHeight(input: {
     Math.max(PENDING_USER_INPUT_MIN_HEIGHT, availableHeight),
   );
 }
+
+/**
+ * Computes the strict remaining viewport budget for composer-mounted email drafts (and the outer
+ * `ComposerPanels` when `ThreadComposer` stays visible below it): never exceeds the space between
+ * the navigation header (+ floating status pill) and the composer/keyboard below.
+ */
+export function deriveEmailDraftPanelMaxHeight(input: {
+  readonly windowHeight: number;
+  readonly keyboardHeight: number;
+  readonly navigationHeaderHeight: number;
+  readonly composerOverlapHeight: number;
+  readonly floatingControlHeight?: number;
+  readonly outerPadding?: number;
+}): number {
+  "worklet";
+  const availableHeight =
+    input.windowHeight -
+    Math.max(0, input.keyboardHeight) -
+    Math.max(0, input.navigationHeaderHeight) -
+    Math.max(0, input.composerOverlapHeight) -
+    Math.max(0, input.floatingControlHeight ?? 0) -
+    PENDING_USER_INPUT_VERTICAL_GAP -
+    Math.max(0, input.outerPadding ?? 0);
+
+  return Math.min(PENDING_USER_INPUT_MAX_HEIGHT, Math.max(0, availableHeight));
+}

@@ -55,6 +55,7 @@ import {
 import { collectInlineContextIds } from "~/lib/composerContextReferences";
 import { composerMathRanges } from "@t3tools/shared/composerInlineTokens";
 import { markdownMathRanges } from "~/markdown/wordsHast";
+import { formatEmailImageMarkdown, parseEmailImageLine } from "@t3tools/shared/emailText";
 import { formatScratchImageMarkdown, parseScratchImageLine } from "@t3tools/shared/scratchDocument";
 
 export type SkillMeta = { label: string; description: string | null };
@@ -313,6 +314,7 @@ export function surroundSelectionWithMark(
   from: number,
   to: number,
   marker: string,
+  options?: { readonly inlineTokens?: boolean },
 ) {
   const markType = state.schema.marks[SURROUND_MARKS[marker] ?? ""];
   if (!markType || touchesMarkdownSource(state, from, to)) return null;
@@ -340,7 +342,10 @@ export function surroundSelectionWithMark(
   });
   const paragraph = state.schema.nodes.paragraph!.create(null, children);
   const markdown = serializeEditorDoc(state.doc.type.create(null, paragraph)).value;
-  const rebuilt = buildTiptapContent(markdown, () => null, { blocks: false });
+  const rebuilt = buildTiptapContent(markdown, () => null, {
+    blocks: false,
+    inlineTokens: options?.inlineTokens ?? true,
+  });
   const restored = state.schema.nodeFromJSON({ type: "doc", content: rebuilt });
   return paragraph.content.eq(restored.firstChild!.content) ? tr : null;
 }
@@ -557,14 +562,15 @@ const ComposerHorizontalRuleExtension = HorizontalRule.extend({
   },
 });
 
-function isTrailingLineAfterRule(doc: ProseMirrorNode, index: number): boolean {
+function isTrailingLineAfterBlockAtom(doc: ProseMirrorNode, index: number): boolean {
   const block = doc.child(index);
+  const prevType = index > 0 ? doc.child(index - 1).type.name : null;
   return (
     index === doc.childCount - 1 &&
     index > 0 &&
     block.type.name === "paragraph" &&
     block.content.size === 0 &&
-    doc.child(index - 1).type.name === "horizontalRule"
+    (prevType === "horizontalRule" || prevType === "emailImage")
   );
 }
 
@@ -601,6 +607,38 @@ export const ComposerScratchImageExtension = Node.create({
   },
   renderHTML({ HTMLAttributes }) {
     return ["div", mergeAttributes(HTMLAttributes, { "data-scratch-image": "" })];
+  },
+});
+
+export const ComposerEmailImageExtension = Node.create({
+  name: "emailImage",
+  group: "block",
+  atom: true,
+  selectable: true,
+  isolating: true,
+  addAttributes() {
+    return {
+      attachmentId: { default: "" },
+      alt: { default: "" },
+    };
+  },
+  parseHTML() {
+    return [{ tag: "div[data-email-image]" }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ["div", mergeAttributes(HTMLAttributes, { "data-email-image": "" })];
+  },
+  addProseMirrorPlugins() {
+    return [
+      ...(this.parent?.() ?? []),
+      new Plugin({
+        appendTransaction: (transactions, _, state) => {
+          if (!transactions.some((tr) => tr.docChanged)) return null;
+          if (state.doc.lastChild?.type.name !== "emailImage") return null;
+          return state.tr.insert(state.doc.content.size, state.schema.nodes.paragraph!.create());
+        },
+      }),
+    ];
   },
 });
 
@@ -937,9 +975,11 @@ export function buildTiptapContent(
     styling?: boolean;
     blocks?: boolean;
     literalText?: boolean;
+    inlineTokens?: boolean;
     literalLength?: number;
     isKnownModel?: IsKnownModel;
     enableScratchImages?: boolean;
+    enableEmailImages?: boolean;
     inlineAtoms?: boolean;
   },
 ): Record<string, unknown>[] {
@@ -952,7 +992,7 @@ export function buildTiptapContent(
   }
   const styling = options?.styling ?? true;
   const blockSyntax = styling && (options?.blocks ?? true);
-  const inlineAtoms = options?.inlineAtoms ?? true;
+  const inlineTokens = (options?.inlineTokens ?? true) && (options?.inlineAtoms ?? true);
   let sentinel = "\uFFFC";
   for (let codePoint = 0xe000; value.includes(sentinel); codePoint += 1) {
     sentinel = String.fromCodePoint(codePoint);
@@ -978,7 +1018,7 @@ export function buildTiptapContent(
         atomSources.push(chunk.source);
         return sentinel;
       }
-      if (!inlineAtoms) return chunk.text;
+      if (!inlineTokens) return chunk.text;
       return splitPromptIntoComposerSegments(chunk.text)
         .map((segment) => {
           if (segment.type === "text") return segment.text;
@@ -1017,6 +1057,7 @@ export function buildTiptapContent(
     | { code: Record<string, unknown> }
     | { rule: string }
     | { image: { attachmentId: string; alt: string } }
+    | { emailImage: { attachmentId: string; alt: string } }
     | { heading: { level: number; space: string; inline: InlineJson[] } }
     | { quote: { prefix: string; inline: InlineJson[] } }
     | { line: DocLine }
@@ -1042,6 +1083,13 @@ export function buildTiptapContent(
         const image = parseScratchImageLine(line);
         if (image !== null) {
           entries.push({ image });
+          continue;
+        }
+      }
+      if (options?.enableEmailImages) {
+        const emailImage = parseEmailImageLine(line);
+        if (emailImage !== null) {
+          entries.push({ emailImage });
           continue;
         }
       }
@@ -1156,6 +1204,11 @@ export function buildTiptapContent(
       blocks.push({ type: "scratchImage", attrs: entry.image });
       continue;
     }
+    if ("emailImage" in entry) {
+      flushLists();
+      blocks.push({ type: "emailImage", attrs: entry.emailImage });
+      continue;
+    }
     if ("heading" in entry) {
       flushLists();
       blocks.push({
@@ -1217,13 +1270,18 @@ export function buildDocJson(
   options?: {
     styling?: boolean;
     literalText?: boolean;
+    inlineTokens?: boolean;
     isKnownModel?: IsKnownModel;
     enableScratchImages?: boolean;
+    enableEmailImages?: boolean;
     inlineAtoms?: boolean;
   },
 ) {
   const content = buildTiptapContent(value, skillLabelFor, options);
-  if (content.at(-1)?.type === "horizontalRule") content.push({ type: "paragraph" });
+  const lastType = content.at(-1)?.type;
+  if (lastType === "horizontalRule" || lastType === "emailImage") {
+    content.push({ type: "paragraph" });
+  }
   return { type: "doc", content };
 }
 
@@ -1789,7 +1847,9 @@ function serializeDoc(doc: ProseMirrorNode): RichDocMap {
       typeof (block.attrs as Record<string, unknown>).attachmentId === "string" &&
       ((block.attrs as Record<string, unknown>).attachmentId as string).length === 0;
     if (!isPendingScratchImage) {
-      if (emittedBlockCount > 0 && !isTrailingLineAfterRule(doc, blockIndex)) pushBreakRun(acc);
+      if (emittedBlockCount > 0 && !isTrailingLineAfterBlockAtom(doc, blockIndex)) {
+        pushBreakRun(acc);
+      }
       if (emittedBlockCount > 0 && needsBlankLineBetween(blocks, blockIndex)) {
         pushBlankLineRun(acc, pmBlockStart + 1);
       }
@@ -1853,6 +1913,27 @@ function serializeDoc(doc: ProseMirrorNode): RichDocMap {
         pmPos: pmBlockStart,
         mdStart: acc.md,
         nodeName: "scratchImage",
+      });
+      acc.value += source;
+      acc.md += source.length;
+      acc.flat += 1;
+    } else if (block.type.name === "emailImage") {
+      const attrs = block.attrs as Record<string, unknown>;
+      const attachmentId = typeof attrs.attachmentId === "string" ? attrs.attachmentId : "";
+      const source =
+        attachmentId.length === 0
+          ? ""
+          : formatEmailImageMarkdown(attachmentId, typeof attrs.alt === "string" ? attrs.alt : "");
+      acc.runs.push({
+        kind: "token",
+        flatStart: acc.flat,
+        docLen: 1,
+        mdLen: source.length,
+        openLen: 0,
+        closeLen: 0,
+        pmPos: pmBlockStart,
+        mdStart: acc.md,
+        nodeName: "emailImage",
       });
       acc.value += source;
       acc.md += source.length;

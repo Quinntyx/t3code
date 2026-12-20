@@ -71,8 +71,16 @@ import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
+import * as EmailRequests from "../email/EmailRequests.ts";
+import * as MailInbox from "../email/MailInbox.ts";
 import * as ConnectorsHandlers from "./toolkits/connectors/handlers.ts";
-import { ConnectorsToolkit } from "./toolkits/connectors/tools.ts";
+import {
+  ConnectorsMediaToolkit,
+  ConnectorsStandardToolkit,
+  EmailAttachmentTool,
+  EmailReadTool,
+  ReadEmailDraftAttachmentTool,
+} from "./toolkits/connectors/tools.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import * as PreviewHandlers from "./toolkits/preview/handlers.ts";
 import {
@@ -999,6 +1007,143 @@ const registerDeviceScreenshot = Effect.fn("McpHttpServer.registerDeviceScreensh
 const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
 const isDeviceToolError = Schema.is(DeviceToolError);
 
+const registerEmailMediaTools = Effect.fn("McpHttpServer.registerEmailMediaTools")(function* () {
+  const server = yield* McpServer.McpServer;
+  const mailInbox = yield* MailInbox.MailInbox;
+  const emailRequests = yield* EmailRequests.EmailRequests;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const built = yield* decodeAsAdvertised(ConnectorsMediaToolkit);
+
+  const registerOne = <E, R>(
+    tool: Tool.Any,
+    handle: (
+      payload: Schema.Json,
+    ) => Effect.Effect<{ readonly encodedResult: unknown; readonly isFailure: boolean }, E, R>,
+    provide: (
+      effect: Effect.Effect<{ readonly encodedResult: unknown; readonly isFailure: boolean }, E, R>,
+    ) => Effect.Effect<
+      { readonly encodedResult: unknown; readonly isFailure: boolean },
+      E,
+      McpInvocationContext.McpInvocationContext
+    >,
+    operation: string,
+  ) =>
+    server.addTool({
+      tool: new McpSchema.Tool({
+        name: tool.name,
+        description: Tool.getDescription(tool),
+        inputSchema: advertisedJsonSchema(tool),
+        annotations: {
+          ...Context.getOption(tool.annotations, Tool.Title).pipe(
+            Option.map((title) => ({ title })),
+            Option.getOrUndefined,
+          ),
+          readOnlyHint: Context.get(tool.annotations, Tool.Readonly),
+          destructiveHint: Context.get(tool.annotations, Tool.Destructive),
+          idempotentHint: Context.get(tool.annotations, Tool.Idempotent),
+          openWorldHint: Context.get(tool.annotations, Tool.OpenWorld),
+        },
+      }),
+      annotations: tool.annotations,
+      handle: (payload) =>
+        Effect.withFiber((fiber) => {
+          const invocation = Context.getUnsafe(
+            fiber.context,
+            McpInvocationContext.McpInvocationContext,
+          );
+          const collectedImages: Array<MailInbox.McpEmailImageBlock> = [];
+          return provide(handle(payload)).pipe(
+            Effect.provideService(ConnectorsHandlers.EmailMediaSink, {
+              push: (images) => {
+                collectedImages.push(...images);
+              },
+            }),
+            Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+            Effect.matchCauseEffect({
+              onFailure: imageToolFailure(tool.name, operation, (error) =>
+                isOrchestratorMcpFailure(error)
+                  ? error.message
+                  : (parameterValidationMessage(error) ?? `${tool.name} failed.`),
+              ),
+              onSuccess: ({ encodedResult, isFailure }) => {
+                if (isFailure) {
+                  const msg =
+                    typeof encodedResult === "object" &&
+                    encodedResult !== null &&
+                    "message" in encodedResult &&
+                    typeof (encodedResult as { readonly message?: unknown }).message === "string"
+                      ? (encodedResult as { readonly message: string }).message
+                      : JSON.stringify(encodedResult);
+                  return Effect.succeed(
+                    new McpSchema.CallToolResult({
+                      isError: true,
+                      structuredContent: encodedResult,
+                      content: [{ type: "text", text: msg }],
+                    }),
+                  );
+                }
+                const imageBlocks = collectedImages.map((img) => ({
+                  type: "image" as const,
+                  data: img.data,
+                  mimeType: img.mimeType,
+                }));
+                return Effect.succeed(
+                  new McpSchema.CallToolResult({
+                    isError: false,
+                    structuredContent: encodedResult,
+                    content: [
+                      { type: "text", text: JSON.stringify(encodedResult) },
+                      ...imageBlocks,
+                    ],
+                  }),
+                );
+              },
+            }),
+          );
+        }),
+    });
+
+  yield* registerOne(
+    EmailReadTool,
+    (payload) =>
+      built
+        .handle("email_read", payload)
+        .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption)),
+    (effect) =>
+      effect.pipe(
+        Effect.provideService(MailInbox.MailInbox, mailInbox),
+        Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+      ),
+    "email_read",
+  );
+  yield* registerOne(
+    EmailAttachmentTool,
+    (payload) =>
+      built
+        .handle("email_attachment", payload)
+        .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption)),
+    (effect) =>
+      effect.pipe(
+        Effect.provideService(MailInbox.MailInbox, mailInbox),
+        Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+      ),
+    "email_attachment",
+  );
+  yield* registerOne(
+    ReadEmailDraftAttachmentTool,
+    (payload) =>
+      built
+        .handle("read_email_draft_attachment", payload)
+        .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption)),
+    (effect) =>
+      effect.pipe(
+        Effect.provideService(EmailRequests.EmailRequests, emailRequests),
+        Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+      ),
+    "read_email_draft_attachment",
+  );
+});
+
 const registerHtmlPreview = Effect.fn("McpHttpServer.registerHtmlPreview")(function* () {
   const htmlRender = yield* HtmlRender.HtmlRender;
   const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -1283,7 +1428,10 @@ export const layerOrchestratorToolkit = toolkitRegistration(
 export const layerThreadToolkit = toolkitRegistration(ThreadToolkit, ThreadHandlers.layer);
 const layerWorkflowToolkit = toolkitRegistration(WorkflowToolkit, WorkflowHandlers.layer);
 
-const layerConnectorsToolkit = toolkitRegistration(ConnectorsToolkit, ConnectorsHandlers.layer);
+export const layerConnectorsToolkit = Layer.mergeAll(
+  toolkitRegistration(ConnectorsStandardToolkit, ConnectorsHandlers.layerStandard),
+  imageToolRegistration(registerEmailMediaTools(), ConnectorsHandlers.layerMedia),
+);
 
 const layerMessageToolkit = toolkitRegistration(MessageToolkit, MessageHandlers.layer);
 

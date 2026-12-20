@@ -176,7 +176,7 @@ export interface CreateWorktreeOptions {
   /** False places the worktree in the worktrees directory even for a container-layout project (a "main" checkout beside its worktrees). Default true. */
   readonly containerLayout?: boolean;
   readonly worktreesDirectory?: string;
-  /** Clone the checkout from the macOS worktree checkout cache. */
+  /** Clone the checkout from the worktree checkout cache. */
   readonly fastCheckout?: boolean;
 }
 
@@ -457,7 +457,7 @@ export class GitVcsDriver extends Context.Service<
       input: VcsCreateWorktreeInput,
       options?: CreateWorktreeOptions,
     ) => Effect.Effect<VcsCreateWorktreeResult, GitCommandError>;
-    /** Deletes the macOS worktree checkout cache in the background. */
+    /** Deletes the worktree checkout cache in the background. */
     readonly clearWorktreeCheckoutCache: Effect.Effect<void>;
     /** Force-updates local `branch` to the primary remote's `ref`. */
     readonly fetchRefIntoBranch: (

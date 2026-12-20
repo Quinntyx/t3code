@@ -343,6 +343,7 @@ const layerEmailRequestsProvided = EmailRequests.layer.pipe(
   Layer.provideMerge(Mailer.layer),
   Layer.provideMerge(MailInbox.layer),
   Layer.provide(layerThreadManagementProvided),
+  Layer.provide(ProjectStore.layer),
 );
 // Cards are shown from /mcp and answered over WebSocket; one instance serializes both.
 const layerFeedbackStoreProvided = FeedbackStore.layer.pipe(

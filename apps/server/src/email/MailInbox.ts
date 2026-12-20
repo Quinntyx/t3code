@@ -12,7 +12,9 @@ import {
   EmailTagInput,
   EmailTagResult,
   type EmailMessageSummary,
+  type EmailRemoteImage,
 } from "@t3tools/contracts";
+import { parseEmailAddressList } from "@t3tools/shared/emailText";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -27,6 +29,26 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  createSharedByteBudget,
+  MAX_REMOTE_IMAGE_URL_LENGTH,
+  extractHtmlImageUrlsFromParts,
+  fetchSafeRemoteImage,
+  MAX_REMOTE_EMAIL_IMAGES_LOADED,
+  MAX_REMOTE_EMAIL_IMAGES_TOTAL_BYTES,
+  RemoteEmailImageFetcher,
+  type SharedByteBudget,
+} from "./remoteEmailImages.ts";
+import {
+  MAX_MCP_EMAIL_IMAGE_BYTES,
+  visionImageMime,
+  type SupportedMcpImageMimeType,
+} from "./emailVision.ts";
+
+export interface McpEmailImageBlock {
+  readonly data: Uint8Array;
+  readonly mimeType: SupportedMcpImageMimeType;
+}
 
 const EXCLUDED = ["spam", "deleted", "trash", "junk"];
 const FLAG_TAGS = new Set(["unread", "flagged", "draft", "passed", "replied"]);
@@ -47,6 +69,7 @@ const RawPart = Schema.Struct({
   id: Schema.Number,
   "content-type": Schema.String,
   filename: Schema.optional(Schema.String),
+  "content-id": Schema.optional(Schema.String),
   content: Schema.optional(Schema.Unknown),
 });
 const decodeMessage = Schema.decodeUnknownOption(RawMessage);
@@ -54,6 +77,84 @@ const decodePart = Schema.decodeUnknownOption(RawPart);
 const decodeJson = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeIds = Schema.decodeUnknownEffect(Schema.Array(EmailMessageRef.fields.messageId));
 const isInboxError = Schema.is(EmailInboxError);
+
+/** Decodes RFC 2047 encoded-words (`=?charset?B|Q?text?=`) in raw MIME header values. */
+export function decodeRfc2047Header(raw: string): string {
+  if (!raw.includes("=?")) return raw;
+  // RFC 2047 §6.2: linear whitespace between adjacent encoded-words is ignored.
+  const collapsed = raw.replace(/(\?=)[ \t]+(=\?)/g, "$1$2");
+  return collapsed.replace(
+    /=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=/g,
+    (full, charsetRaw: string, encodingRaw: string, payload: string) => {
+      const encoding = encodingRaw.toUpperCase();
+      let bytes: Uint8Array;
+      if (encoding === "B") {
+        try {
+          bytes = new Uint8Array(Buffer.from(payload, "base64"));
+        } catch {
+          return full;
+        }
+      } else {
+        const out: Array<number> = [];
+        for (let i = 0; i < payload.length; i += 1) {
+          const ch = payload[i]!;
+          if (ch === "_") {
+            out.push(0x20);
+          } else if (
+            ch === "=" &&
+            i + 2 < payload.length &&
+            /^[0-9a-fA-F]{2}$/.test(payload.slice(i + 1, i + 3))
+          ) {
+            out.push(Number.parseInt(payload.slice(i + 1, i + 3), 16));
+            i += 2;
+          } else {
+            out.push(ch.charCodeAt(0) & 0xff);
+          }
+        }
+        bytes = new Uint8Array(out);
+      }
+      const charset = charsetRaw.split("*")[0]?.trim().toLowerCase() ?? "utf-8";
+      try {
+        return new TextDecoder(charset).decode(bytes);
+      } catch {
+        return new TextDecoder("utf-8").decode(bytes);
+      }
+    },
+  );
+}
+
+const ADDRESS_LIST_HEADERS = new Set(["reply-to", "from", "to", "cc"]);
+
+function quoteRfc5322DisplayName(name: string): string {
+  const trimmed = name.trim();
+  if (trimmed.length === 0) return "";
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) return trimmed;
+  if (/[,;<>@()[\]\\:."]/.test(trimmed)) {
+    return `"${trimmed.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  }
+  return trimmed;
+}
+
+/**
+ * Splits an RFC 5322 address-list header BEFORE decoding RFC 2047 encoded-words, quoting decoded
+ * display names that contain commas or other RFC 5322 specials so recipients are never split.
+ */
+export function decodeRfc2047AddressHeader(raw: string): string {
+  if (!raw.includes("=?")) return raw;
+  const parts = parseEmailAddressList(raw);
+  if (parts.length === 0) return decodeRfc2047Header(raw);
+  return parts
+    .map((entry) => {
+      const angleMatch = /^(.*?)<([^<>]+)>(.*)$/.exec(entry);
+      if (angleMatch === null) return decodeRfc2047Header(entry);
+      const decodedName = decodeRfc2047Header(angleMatch[1] ?? "").trim();
+      const addr = angleMatch[2]!.trim();
+      const tail = decodeRfc2047Header(angleMatch[3] ?? "").trim();
+      const quoted = quoteRfc5322DisplayName(decodedName);
+      return `${quoted ? `${quoted} ` : ""}<${addr}>${tail ? ` ${tail}` : ""}`;
+    })
+    .join(", ");
+}
 
 export class MailInbox extends Context.Service<
   MailInbox,
@@ -63,10 +164,37 @@ export class MailInbox extends Context.Service<
       input: EmailSearchInput,
     ) => Effect.Effect<typeof EmailSearchResult.Type, EmailInboxError>;
     readonly read: (input: EmailReadInput) => Effect.Effect<EmailReadResult, EmailInboxError>;
+    readonly readWithMedia: (input: EmailReadInput) => Effect.Effect<
+      {
+        readonly result: EmailReadResult;
+        readonly images: ReadonlyArray<McpEmailImageBlock>;
+      },
+      EmailInboxError
+    >;
     readonly tag: (input: EmailTagInput) => Effect.Effect<EmailTagResult, EmailInboxError>;
     readonly attachment: (
       input: EmailAttachmentInput,
     ) => Effect.Effect<typeof EmailAttachmentResult.Type, EmailInboxError>;
+    readonly attachmentWithMedia: (input: EmailAttachmentInput) => Effect.Effect<
+      {
+        readonly result: typeof EmailAttachmentResult.Type;
+        readonly images: ReadonlyArray<McpEmailImageBlock>;
+      },
+      EmailInboxError
+    >;
+    readonly attachmentBytes: (input: {
+      readonly account: string;
+      readonly messageId: string;
+      readonly part: number;
+      readonly maxBytes?: number;
+    }) => Effect.Effect<
+      {
+        readonly contentType: string;
+        readonly filename?: string;
+        readonly bytes: Uint8Array;
+      },
+      EmailInboxError
+    >;
     readonly refresh: () => Effect.Effect<typeof EmailRefreshResult.Type, EmailInboxError>;
     readonly replyContext: (
       ref: EmailMessageRef,
@@ -108,6 +236,11 @@ const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const home = yield* HostProcess.HomeDirectory;
   const path = yield* Path.Path;
+  const customImageFetcher = yield* Effect.serviceOption(RemoteEmailImageFetcher);
+  const fetchRemoteImage = (url: string, budget: SharedByteBudget) =>
+    Option.isSome(customImageFetcher)
+      ? customImageFetcher.value.fetchImage(url, { budget })
+      : fetchSafeRemoteImage(url, { budget });
   const refreshLock = yield* Semaphore.make(1);
   const expandHome = (value: string) =>
     value === "~" || value.startsWith("~/") ? path.join(home, value.slice(1)) : value;
@@ -315,7 +448,7 @@ const make = Effect.gen(function* () {
       freshness: "existing_index_remote_unverified" as const,
     };
   });
-  const read = Effect.fn("MailInbox.read")(function* (input: EmailReadInput) {
+  const readWithMedia = Effect.fn("MailInbox.readWithMedia")(function* (input: EmailReadInput) {
     const request = yield* decodeRead(input);
     const message = yield* loadMessage(request, true);
     const parts = partsOf(message);
@@ -346,13 +479,160 @@ const make = Effect.gen(function* () {
     const partsOffset = request.partsOffset ?? 0;
     if (partsOffset > parts.length)
       return yield* new EmailInboxError({ reason: "invalid_request" });
-    return {
+
+    // Extract remote http(s) <img src> URLs from each text/html MIME part independently so tags
+    // or comments never bleed across separate HTML documents.
+    const htmlParts = parts
+      .filter(
+        (part) =>
+          typeof part.content === "string" &&
+          part["content-type"].toLowerCase().startsWith("text/html"),
+      )
+      .map((part) => part.content as string);
+    const extracted =
+      htmlParts.length > 0
+        ? extractHtmlImageUrlsFromParts(htmlParts)
+        : {
+            listed: [] as ReadonlyArray<{ readonly url: string; readonly alt?: string }>,
+            allByUrl: new Map<string, { readonly url: string; readonly alt?: string }>(),
+            truncated: false,
+          };
+    const listedImages = extracted.listed;
+    const listedUrlSet = new Set(listedImages.map((img) => img.url));
+    const discoveredByUrl = extracted.allByUrl;
+
+    const wantsRemoteImages =
+      request.loadRemoteImages === true ||
+      (request.remoteImageUrls !== undefined && request.remoteImageUrls.length > 0);
+    const fetchedImages: Array<McpEmailImageBlock> = [];
+    let remoteImages: Array<EmailRemoteImage> | undefined =
+      listedImages.length > 0
+        ? listedImages.map((img) => ({
+            url: img.url,
+            ...(img.alt === undefined ? {} : { alt: img.alt }),
+          }))
+        : undefined;
+
+    if (wantsRemoteImages) {
+      const requestedList =
+        request.remoteImageUrls !== undefined && request.remoteImageUrls.length > 0
+          ? request.remoteImageUrls
+          : listedImages.map((img) => img.url);
+      const targetUrls: Array<string> = [];
+      const seenNormalized = new Set<string>();
+      const outcomesByUrl = new Map<string, EmailRemoteImage>();
+
+      for (const candidate of requestedList) {
+        const parsed = URL.parse(candidate);
+        if (parsed === null || parsed.href.length > MAX_REMOTE_IMAGE_URL_LENGTH) {
+          if (!outcomesByUrl.has(candidate)) {
+            outcomesByUrl.set(candidate, {
+              url: candidate,
+              loaded: false,
+              error: "Invalid image URL.",
+            });
+          }
+          continue;
+        }
+        parsed.hash = "";
+        const normalized = parsed.toString();
+        if (seenNormalized.has(normalized)) continue;
+        seenNormalized.add(normalized);
+        const known = discoveredByUrl.get(normalized);
+        if (known === undefined) {
+          outcomesByUrl.set(normalized, {
+            url: normalized,
+            loaded: false,
+            error: "URL is not referenced by an <img> tag in this email.",
+          });
+          continue;
+        }
+        if (targetUrls.length >= MAX_REMOTE_EMAIL_IMAGES_LOADED) {
+          outcomesByUrl.set(normalized, {
+            url: normalized,
+            ...(known.alt === undefined ? {} : { alt: known.alt }),
+            loaded: false,
+            error: `At most ${MAX_REMOTE_EMAIL_IMAGES_LOADED} remote images can be loaded per call; pass remoteImageUrls for remaining images.`,
+          });
+          continue;
+        }
+        targetUrls.push(normalized);
+      }
+
+      const budget = createSharedByteBudget(MAX_REMOTE_EMAIL_IMAGES_TOTAL_BYTES);
+      const fetchResults = yield* Effect.forEach(
+        targetUrls,
+        (url) =>
+          fetchRemoteImage(url, budget).pipe(
+            Effect.map((fetched) => ({ ok: true as const, url, fetched })),
+            Effect.catch((error) => Effect.succeed({ ok: false as const, url, error })),
+          ),
+        { concurrency: 3 },
+      );
+
+      // Guard aggregate budget even when a test fetcher ignores the streaming budget hook.
+      let totalLoadedBytes = 0;
+      for (const entry of fetchResults) {
+        const known = discoveredByUrl.get(entry.url);
+        if (!entry.ok) {
+          outcomesByUrl.set(entry.url, {
+            url: entry.url,
+            ...(known?.alt === undefined ? {} : { alt: known.alt }),
+            loaded: false,
+            error: entry.error,
+          });
+          continue;
+        }
+        if (totalLoadedBytes + entry.fetched.sizeBytes > MAX_REMOTE_EMAIL_IMAGES_TOTAL_BYTES) {
+          outcomesByUrl.set(entry.url, {
+            url: entry.url,
+            ...(known?.alt === undefined ? {} : { alt: known.alt }),
+            loaded: false,
+            error: "Exceeded 12 MiB total remote image budget for this call.",
+          });
+          continue;
+        }
+        totalLoadedBytes += entry.fetched.sizeBytes;
+        const imageIndex = fetchedImages.length;
+        fetchedImages.push({
+          data: entry.fetched.data,
+          mimeType: entry.fetched.mimeType,
+        });
+        outcomesByUrl.set(entry.url, {
+          url: entry.url,
+          ...(known?.alt === undefined ? {} : { alt: known.alt }),
+          loaded: true,
+          imageIndex,
+          contentType: entry.fetched.mimeType,
+          sizeBytes: entry.fetched.sizeBytes,
+        });
+      }
+
+      const merged: Array<EmailRemoteImage> = listedImages.map(
+        (img) =>
+          outcomesByUrl.get(img.url) ?? {
+            url: img.url,
+            ...(img.alt === undefined ? {} : { alt: img.alt }),
+          },
+      );
+      for (const [url, outcome] of outcomesByUrl) {
+        if (!listedUrlSet.has(url)) {
+          merged.push(outcome);
+        }
+      }
+      if (merged.length > 0) {
+        remoteImages = merged;
+      }
+    }
+
+    const result: EmailReadResult = {
       ...summary(request.account, message),
       nextPartsOffset: partsOffset + 100 < parts.length ? partsOffset + 100 : null,
       parts: parts.slice(partsOffset, partsOffset + 100).map((part) => ({
         id: part.id,
         contentType: part["content-type"],
         ...(part.filename === undefined ? {} : { filename: part.filename }),
+        ...(part["content-id"] === undefined ? {} : { contentId: part["content-id"] }),
         text: typeof part.content === "string" && part["content-type"].startsWith("text/"),
       })),
       part: selected?.id ?? null,
@@ -364,10 +644,15 @@ const make = Effect.gen(function* () {
               "No decodable text body is available. Inspect relevant attachments; encrypted or inaccessible content is not a completed review.",
           }
         : {}),
+      ...(remoteImages !== undefined ? { remoteImages } : {}),
+      ...(extracted.truncated ? { remoteImagesTruncated: true } : {}),
       nextOffset: end < content.length ? end : null,
       untrusted: true as const,
     };
+    return { result, images: fetchedImages };
   });
+  const read = (input: EmailReadInput) =>
+    readWithMedia(input).pipe(Effect.map(({ result }) => result));
   const tag = Effect.fn("MailInbox.tag")(function* (input: EmailTagInput) {
     const request = yield* decodeTag(input);
     const { settings, query: accountQuery } = yield* configuration(request.account);
@@ -503,6 +788,125 @@ const make = Effect.gen(function* () {
       untrusted: true as const,
     };
   });
+  const attachmentBytes = Effect.fn("MailInbox.attachmentBytes")(function* (input: {
+    readonly account: string;
+    readonly messageId: string;
+    readonly part: number;
+    readonly maxBytes?: number;
+  }) {
+    const request = yield* decodeAttachment({
+      account: input.account,
+      messageId: input.messageId,
+      part: input.part,
+    });
+    const message = yield* loadMessage(request, true);
+    const part = partsOf(message).find((item) => item.id === request.part);
+    if (part === undefined) return yield* new EmailInboxError({ reason: "unknown_part" });
+    const { settings, query } = yield* configuration(request.account);
+    const limit = Math.min(input.maxBytes ?? 25 * 1024 * 1024, OUTPUT_LIMIT);
+    const extracted = yield* Effect.gen(function* () {
+      const handle = yield* spawner.spawn(
+        ChildProcess.make(
+          "notmuch",
+          [
+            ...(settings.emailNotmuchConfigFile
+              ? [`--config=${expandHome(settings.emailNotmuchConfigFile)}`]
+              : []),
+            "show",
+            "--format=raw",
+            `--part=${request.part}`,
+            "--entire-thread=false",
+            "--decrypt=false",
+            "--",
+            scopedQuery(query, exactId(request.messageId)),
+          ],
+          { stdin: "ignore", stderr: "ignore", shell: false },
+        ),
+      );
+      return yield* Effect.all(
+        [
+          handle.stdout.pipe(
+            Stream.mapError((cause) => new EmailInboxError({ reason: "backend_failed", cause })),
+            Stream.limitBytes(limit, () =>
+              Stream.fail(new EmailInboxError({ reason: "output_limit" })),
+            ),
+            Stream.runCollect,
+            Effect.map((chunks) => Buffer.concat(chunks)),
+          ),
+          handle.exitCode,
+        ],
+        { concurrency: "unbounded" },
+      );
+    }).pipe(
+      Effect.mapError((cause) =>
+        isInboxError(cause) ? cause : new EmailInboxError({ reason: "backend_failed", cause }),
+      ),
+      Effect.scoped,
+      Effect.timeoutOption(30_000),
+    );
+    if (Option.isNone(extracted)) return yield* new EmailInboxError({ reason: "timeout" });
+    const [bytes, code] = extracted.value;
+    if (code !== 0) return yield* new EmailInboxError({ reason: "backend_failed" });
+    return {
+      contentType: part["content-type"],
+      ...(part.filename === undefined ? {} : { filename: part.filename }),
+      bytes: new Uint8Array(bytes),
+    };
+  });
+  const attachmentWithMedia = Effect.fn("MailInbox.attachmentWithMedia")(function* (
+    input: EmailAttachmentInput,
+  ) {
+    const request = yield* decodeAttachment(input);
+    if (request.includeImage === true && (request.offset ?? 0) === 0) {
+      const full = yield* attachmentBytes({
+        account: request.account,
+        messageId: request.messageId,
+        part: request.part,
+        maxBytes: MAX_MCP_EMAIL_IMAGE_BYTES,
+      }).pipe(
+        Effect.map((value) => ({ ok: true as const, value })),
+        Effect.catchIf(
+          (err) => err.reason === "output_limit",
+          () => Effect.succeed({ ok: false as const }),
+        ),
+      );
+      if (full.ok) {
+        const detected = visionImageMime(full.value.bytes);
+        if (detected !== null) {
+          return {
+            result: {
+              contentType: detected,
+              ...(full.value.filename === undefined ? {} : { filename: full.value.filename }),
+              base64: "",
+              totalBytes: full.value.bytes.byteLength,
+              nextOffset: null,
+              imageIncluded: true as const,
+              untrusted: true as const,
+            },
+            images: [
+              { data: full.value.bytes, mimeType: detected },
+            ] as ReadonlyArray<McpEmailImageBlock>,
+          };
+        }
+        // Non-raster part already extracted in full: slice directly instead of re-spawning notmuch.
+        const totalBytes = full.value.bytes.byteLength;
+        const end = Math.min(totalBytes, ATTACHMENT_CHUNK);
+        return {
+          result: {
+            contentType: full.value.contentType,
+            ...(full.value.filename === undefined ? {} : { filename: full.value.filename }),
+            base64: Buffer.from(full.value.bytes.subarray(0, end)).toString("base64"),
+            totalBytes,
+            nextOffset: end < totalBytes ? end : null,
+            untrusted: true as const,
+          },
+          images: [] as ReadonlyArray<McpEmailImageBlock>,
+        };
+      }
+    }
+    const result = yield* attachment(request);
+    return { result, images: [] as ReadonlyArray<McpEmailImageBlock> };
+  });
   const refresh = Effect.fn("MailInbox.refresh")(function* () {
     return yield* refreshLock.withPermit(
       Effect.gen(function* () {
@@ -551,28 +955,56 @@ const make = Effect.gen(function* () {
         }),
         Stream.runDrain,
       );
-      if (!/\r?\n\r?\n/.test(prefix)) {
+      const end = prefix.search(/\r?\n\r?\n/);
+      if ((end < 0 ? prefix.length : end) > 128_000) {
+        return yield* new EmailInboxError({ reason: "output_limit" });
+      }
+      if (end < 0) {
         const code = yield* handle.exitCode;
         return yield* new EmailInboxError({
           reason: code === 0 ? "invalid_backend_data" : "backend_failed",
         });
       }
-      return prefix.split(/\r?\n\r?\n/, 1)[0] ?? "";
+      return prefix.slice(0, end);
     }).pipe(
       Effect.scoped,
       Effect.timeoutOption(30_000),
-      Effect.mapError((cause) => new EmailInboxError({ reason: "backend_failed", cause })),
+      Effect.mapError((cause) =>
+        isInboxError(cause) ? cause : new EmailInboxError({ reason: "backend_failed", cause }),
+      ),
     );
     if (Option.isNone(raw)) return yield* new EmailInboxError({ reason: "timeout" });
-    if (raw.value.length > 128_000) return yield* new EmailInboxError({ reason: "output_limit" });
     const headers = { ...message.headers };
+    const existingLower = new Set(Object.keys(headers).map((key) => key.toLowerCase()));
     for (const line of raw.value.replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/)) {
-      const match = /^(Reply-To|References|Message-ID):\s*(.*)$/i.exec(line);
-      if (match?.[1] && match[2]) headers[match[1].toLowerCase()] = match[2];
+      const match =
+        /^(Reply-To|References|In-Reply-To|Message-ID|To|Cc|From|Subject|Date):\s*(.*)$/i.exec(
+          line,
+        );
+      if (match?.[1] && match[2]) {
+        const lower = match[1].toLowerCase();
+        if (!existingLower.has(lower)) {
+          headers[lower] = ADDRESS_LIST_HEADERS.has(lower)
+            ? decodeRfc2047AddressHeader(match[2])
+            : decodeRfc2047Header(match[2]);
+          existingLower.add(lower);
+        }
+      }
     }
     return { ...summary(ref.account, message), headers };
   });
-  return MailInbox.of({ accounts, search, read, tag, attachment, refresh, replyContext });
+  return MailInbox.of({
+    accounts,
+    search,
+    read,
+    readWithMedia,
+    tag,
+    attachment,
+    attachmentWithMedia,
+    attachmentBytes,
+    refresh,
+    replyContext,
+  });
 });
 
 export const layer = Layer.effect(MailInbox, make);
