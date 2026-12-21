@@ -144,6 +144,9 @@ vi.mock("../state/entities", () => ({
   readProject: () => ({ workspaceRoot: "/project" }),
   readDelegatedUnderParent: () => new Set(),
 }));
+vi.mock("../components/MoveThreadToProjectDialog", () => ({
+  requestMoveThreadToProject: async () => null,
+}));
 vi.mock("../components/Sidebar.logic", () => ({
   getFallbackThreadIdAfterDelete: () => null,
   pinOrderKeyBetween: () => "a",

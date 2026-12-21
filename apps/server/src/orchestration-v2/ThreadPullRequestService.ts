@@ -88,15 +88,27 @@ const resolveProjectForPullRequestDiscovery = Effect.fn(
 )(function* (
   project: OrchestrationProjectShell,
   repositoryIdentities: RepositoryIdentityResolver.RepositoryIdentityResolver["Service"],
-  options?: { readonly refresh?: boolean },
+  options?: { readonly refresh?: boolean; readonly fallbackRepositoryRoot?: string | null },
 ) {
   // Post-turn discovery refreshes 15-minute identity caches because agents may add remotes.
-  const repositoryIdentity = yield* repositoryIdentities.resolve(project.workspaceRoot, {
-    refresh: options?.refresh ?? false,
-  });
+  const refresh = options?.refresh ?? false;
+  let repositoryRoot = project.workspaceRoot;
+  let repositoryIdentity = yield* repositoryIdentities.resolve(repositoryRoot, { refresh });
+  let repository = sourceControlDefinitions.repositorySelector(repositoryIdentity);
+  const fallbackRoot = options?.fallbackRepositoryRoot ?? null;
+  if (repository === null && fallbackRoot !== null && fallbackRoot !== project.workspaceRoot) {
+    const fallbackIdentity = yield* repositoryIdentities.resolve(fallbackRoot, { refresh });
+    const fallbackRepository = sourceControlDefinitions.repositorySelector(fallbackIdentity);
+    if (fallbackRepository !== null) {
+      repositoryRoot = fallbackRoot;
+      repositoryIdentity = fallbackIdentity;
+      repository = fallbackRepository;
+    }
+  }
   return {
     project: { ...project, repositoryIdentity },
-    repository: sourceControlDefinitions.repositorySelector(repositoryIdentity),
+    repository,
+    repositoryRoot,
   };
 });
 
@@ -281,19 +293,25 @@ export const make = Effect.gen(function* () {
       (thread) =>
         Effect.gen(function* () {
           const project = projects.get(thread.projectId);
+          const fallbackRoot = thread.worktreeRepositoryRoot ?? project?.workspaceRoot ?? null;
           const cwd =
             thread.worktreePath !== null &&
             (yield* fileSystem
               .exists(path.join(thread.worktreePath, ".git"))
               .pipe(Effect.orElseSucceed(() => true)))
               ? thread.worktreePath
-              : (project?.workspaceRoot ?? null);
+              : fallbackRoot;
           lookupCwds.set(thread.id, cwd);
         }),
       { concurrency: 32, discard: true },
     );
     const groups = Map.groupBy(threads, (thread) =>
-      JSON.stringify([thread.projectId, lookupCwds.get(thread.id), thread.branch]),
+      JSON.stringify([
+        thread.projectId,
+        lookupCwds.get(thread.id),
+        thread.worktreeRepositoryRoot ?? null,
+        thread.branch,
+      ]),
     );
 
     // A thread's own events and a backfill read at once; only scheduled sweeps wait.
@@ -324,12 +342,17 @@ export const make = Effect.gen(function* () {
           const project = projects.get(first.projectId);
           if (project === undefined) return finishBackfill(group);
           if (scheduled.has(key) && !scheduledLookups.has(key)) return;
-          const { project: resolvedProject, repository } =
-            yield* resolveProjectForPullRequestDiscovery(project, repositoryIdentities, {
-              refresh: request.refresh,
-            });
+          const cwd =
+            lookupCwds.get(first.id) ?? first.worktreeRepositoryRoot ?? project.workspaceRoot;
+          const {
+            project: resolvedProject,
+            repository,
+            repositoryRoot,
+          } = yield* resolveProjectForPullRequestDiscovery(project, repositoryIdentities, {
+            refresh: request.refresh,
+            fallbackRepositoryRoot: first.worktreeRepositoryRoot ?? cwd,
+          });
           if (first.branch !== null && repository === null) return finishBackfill(group);
-          const cwd = lookupCwds.get(first.id) ?? project.workspaceRoot;
           // A detected PR is confirmed against fresh git state before it is saved.
           const detected =
             first.branch === null
@@ -430,7 +453,7 @@ export const make = Effect.gen(function* () {
               { cwd, branch: first.branch },
               { freshGitState: true },
             );
-            const currentIdentity = yield* repositoryIdentities.resolve(project.workspaceRoot, {
+            const currentIdentity = yield* repositoryIdentities.resolve(repositoryRoot, {
               refresh: true,
             });
             if (

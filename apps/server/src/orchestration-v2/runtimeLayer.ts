@@ -378,9 +378,11 @@ const layerBotServiceProvided = BotService.layer.pipe(
 );
 const layerScratchThreadPromotionProvided = ScratchThreadPromotion.layer.pipe(
   Layer.provide(
-    Layer.mergeAll(layerManagedProjectFoldersProvided, layerThreadManagementProvided).pipe(
-      Layer.provideMerge(layerProjectService),
-    ),
+    Layer.mergeAll(
+      layerManagedProjectFoldersProvided,
+      layerThreadManagementProvided,
+      TaskFolderStore.layer,
+    ).pipe(Layer.provideMerge(layerProjectService)),
   ),
 );
 const layerProviderContinuationWorkerProvided = ProviderContinuationService.layer.pipe(

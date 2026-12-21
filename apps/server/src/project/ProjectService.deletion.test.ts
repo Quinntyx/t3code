@@ -160,7 +160,7 @@ it.effect("retries a partial project deletion without repeating child events or 
       const service = yield* ProjectService.make.pipe(
         Effect.provideService(EventSink.EventSinkV2, failingEventSink),
       );
-      const input = { commandId, projectId, force: true };
+      const input = { commandId, projectId, threads: { mode: "delete" as const } };
       const failure = yield* service.delete(input).pipe(Effect.flip);
       assert.instanceOf(failure, ProjectService.ProjectOperationError);
       if (failure._tag !== "ProjectOperationError") return assert.fail("Expected a child failure");
@@ -330,7 +330,11 @@ it.effect(
           [],
         );
 
-        const deletedProject = yield* service.delete({ commandId, projectId, force: true });
+        const deletedProject = yield* service.delete({
+          commandId,
+          projectId,
+          threads: { mode: "delete" },
+        });
         assert.isNotNull(deletedProject.deletedAt);
         assert.isTrue(Option.isNone(yield* service.getById(projectId)));
         const projection = yield* projections.getThreadProjection(threadId);
@@ -404,7 +408,7 @@ it.effect("rejects a child deletion command ID already accepted for an unrelated
       assert.equal(accepted.receipt.status, "accepted");
 
       const failure = yield* service
-        .delete({ commandId, projectId, force: true })
+        .delete({ commandId, projectId, threads: { mode: "delete" } })
         .pipe(Effect.flip);
       assert.instanceOf(failure, ProjectService.ProjectOperationError);
       if (failure._tag !== "ProjectOperationError") return assert.fail("Expected a child failure");

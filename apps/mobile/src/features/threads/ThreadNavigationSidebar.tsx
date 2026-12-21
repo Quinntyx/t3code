@@ -3,6 +3,10 @@ import { useActiveNewTask } from "../../state/active-new-task";
 import { ThreadUndoNotice } from "../home/ThreadUndoNotice";
 import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
 import {
+  canMoveThreadToProject,
+  canTurnThreadIntoProject,
+} from "@t3tools/client-runtime/state/projects";
+import {
   pickableProjectGroups,
   resolveFocusProjectKeys,
 } from "@t3tools/client-runtime/state/project-grouping";
@@ -295,6 +299,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const {
     providersByEnvironmentId,
     machineByEnvironmentId,
+    projectMoveConfigByEnvironmentId,
     settlementEnvironmentIds,
     snoozeEnvironmentIds,
     snoozePresetsByEnvironmentId,
@@ -452,6 +457,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       case "v2-thread": {
         const thread = item.item.thread;
         const scopeKey = scopedProjectKey(thread.environmentId, thread.projectId);
+        const threadProject = projectByKey.get(scopeKey) ?? null;
+        const moveConfig = projectMoveConfigByEnvironmentId.get(thread.environmentId);
         return (
           <ThreadListV2Row
             onNewThreadOnBranch={props.onNewThreadOnBranch}
@@ -464,7 +471,9 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             snoozePresetMinute={item.snoozePresetMinute ?? ""}
             snoozeWakeLabelText={item.snoozeWakeLabelText}
             timeLabel={item.timeLabel}
-            project={projectByKey.get(scopeKey) ?? null}
+            project={threadProject}
+            canMoveToProject={canMoveThreadToProject(thread, threadProject, projects, moveConfig)}
+            canTurnIntoProject={canTurnThreadIntoProject(thread, threadProject, moveConfig)}
             providerInstance={resolveProviderInstance(thread)}
             providers={providersByEnvironmentId.get(thread.environmentId)}
             environmentLabel={

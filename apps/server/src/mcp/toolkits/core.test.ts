@@ -49,6 +49,7 @@ import type * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts
 import * as ThreadSearch from "../../orchestration-v2/ThreadSearch.ts";
 import * as PreviewBrowser from "../../preview/PreviewBrowser.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
+import * as ScratchThreadPromotion from "../../project/ScratchThreadPromotion.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as SecretRequests from "../../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../../peer/RemoteDelegation.ts";
@@ -83,6 +84,7 @@ const decodeThreadSearchResult = Schema.decodeUnknownEffect(
 
 const layerThreadToolkit = McpHttpServer.layerThreadToolkit.pipe(
   Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+  Layer.provide(Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({})),
   Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
   Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
   Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
@@ -841,6 +843,7 @@ it.effect("search names the calling thread, so an agent can tell its own match a
               }),
           }),
         ),
+        Layer.provide(Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({})),
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
@@ -848,6 +851,84 @@ it.effect("search names the calling thread, so an agent can tell its own match a
     ),
   ),
 );
+
+it.effect("t3_thread_organize moves an idle thread to another project or No project", () => {
+  const movedCalls: Array<{ readonly threadId: ThreadId; readonly projectId: ProjectId | null }> =
+    [];
+  const targetProjectId = ProjectId.make("project:destination");
+  const scratchProjectId = ProjectId.make("project:scratch");
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const call = (args: Record<string, unknown>) =>
+      server
+        .callTool({ name: "t3_thread_organize", arguments: args })
+        .pipe(
+          Effect.provideService(
+            McpInvocationContext.McpInvocationContext,
+            clientScope("full-access"),
+          ),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+
+    const movedToProject = yield* call({
+      action: "move_to_project",
+      threadId,
+      projectId: targetProjectId,
+    });
+    expect(movedToProject.isError).toBe(false);
+    expect(movedToProject.structuredContent).toEqual({ projectId: targetProjectId });
+
+    const movedToScratch = yield* call({
+      action: "move_to_project",
+      threadId,
+      projectId: null,
+    });
+    expect(movedToScratch.isError).toBe(false);
+    expect(movedToScratch.structuredContent).toEqual({ projectId: scratchProjectId });
+
+    const missingProjectId = yield* call({ action: "move_to_project", threadId });
+    expect(declaredFailure(missingProjectId)).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining("projectId"),
+    });
+
+    expect(movedCalls).toEqual([
+      { threadId, projectId: targetProjectId },
+      { threadId, projectId: null },
+    ]);
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+            getProjectThreadRecords: ({ threadId: id }) =>
+              Effect.succeed(
+                McpToolAccessTestkit.idleThreadProjection(McpToolAccessTestkit.liveThreadShell(id)),
+              ),
+          }),
+        ),
+        Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+        Layer.provide(
+          Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({
+            moveToProject: (input) =>
+              Effect.sync(() => {
+                movedCalls.push({ threadId: input.threadId, projectId: input.projectId });
+                return {
+                  projectId: input.projectId ?? scratchProjectId,
+                };
+              }),
+          }),
+        ),
+        Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+        Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+        Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+      ),
+    ),
+  );
+});
 
 it.effect("a read-only client reads threads and is refused every write before it runs", () =>
   Effect.gen(function* () {

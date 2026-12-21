@@ -25,6 +25,7 @@ import type * as ThreadManagement from "../../../orchestration-v2/ThreadManageme
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
+import * as ScratchThreadPromotion from "../../../project/ScratchThreadPromotion.ts";
 import { ThreadToolkit } from "./tools.ts";
 
 function queueEntry(
@@ -391,6 +392,22 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         return yield* threads
           .settleThread({ ...common, byOwnAgent: caller?.id === projection.thread.id })
           .pipe(Effect.mapError(dispatchFailure));
+      }
+      if (input.action === "move_to_project") {
+        const projectId = yield* required(input.projectId, "projectId");
+        const promotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;
+        const moved = yield* promotion
+          .moveToProject({ threadId: projection.thread.id, projectId })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorMcpFailure({
+                  code: "invalid_request",
+                  message: cause.message,
+                }),
+            ),
+          );
+        return { projectId: moved.projectId };
       }
       let command: OrchestrationV2Command;
       switch (input.action) {

@@ -403,6 +403,57 @@ effectIt.effect("restores into a leftover worktree folder that cannot itself be 
   );
 });
 
+effectIt.effect(
+  "recreates a missing managed worktree for a No project thread using its preserved worktreeRepositoryRoot",
+  () => {
+    const worktreePath = `${managedWorktreesDir}/repo-a/feature-restore`;
+    const createWorktree = vi.fn(() => Effect.succeed({} as never));
+    const listLocalBranchNames = vi.fn(() => Effect.succeed(["feature/restore"]));
+    return Effect.gen(function* () {
+      const { restore } = yield* ThreadWorktreeRestore;
+      yield* restore({
+        id: ThreadId.make("thread_scratch_wt_restore"),
+        projectId: ProjectId.make("project_scratch"),
+        worktreePath,
+        worktreeRepositoryRoot: "/tmp/original-git-repo",
+        branch: "feature/restore",
+      });
+      expect(listLocalBranchNames).toHaveBeenCalledWith("/tmp/original-git-repo");
+      expect(createWorktree).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cwd: "/tmp/original-git-repo",
+          path: worktreePath,
+          refName: "feature/restore",
+        }),
+      );
+    }).pipe(
+      Effect.provide(
+        layerThreadWorktreeRestore.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              layerNoTaskFolders,
+              Layer.succeed(FileSystem.FileSystem, {
+                exists: () => Effect.succeed(false),
+                realPath: (target: string) => Effect.succeed(target),
+              } as never),
+              layerWorktreeLocation(),
+              Layer.mock(GitWorkflow.GitWorkflowService)({
+                pruneWorktrees: () => Effect.void,
+                createWorktree,
+                listLocalBranchNames,
+              }),
+              Layer.mock(ProjectService.ProjectService)({
+                getById: () =>
+                  Effect.succeedSome({ workspaceRoot: "/tmp/t3-home/scratch" } as never),
+              }),
+            ),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
 it.each([
   { label: "directly in the scratch root", folder: "/tmp/t3-home/scratch/notes", recreated: true },
   { label: "below another folder", folder: "/tmp/t3-home/scratch/notes/deep", recreated: false },

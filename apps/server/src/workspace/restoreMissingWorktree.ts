@@ -47,6 +47,7 @@ interface WorktreeThread {
   readonly projectId: ProjectId;
   readonly worktreePath: string | null;
   readonly branch: string | null;
+  readonly worktreeRepositoryRoot?: string | null | undefined;
 }
 
 export const makeRestoreMissingWorktree = Effect.gen(function* () {
@@ -222,18 +223,20 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
     const exists = yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => true));
     const leftover = exists && (yield* isLeftoverFolder(worktreePath));
     if ((exists && !leftover) || !(yield* isManagedWorktreePath(worktreePath))) return;
-    const project = yield* projects.getById(thread.projectId).pipe(
-      Effect.map(Option.getOrUndefined),
-      Effect.orElseSucceed(() => undefined),
-    );
-    if (project === undefined) return;
+    const repositoryRoot =
+      thread.worktreeRepositoryRoot ??
+      (yield* projects.getById(thread.projectId).pipe(
+        Effect.map(Option.getOrUndefined),
+        Effect.orElseSucceed(() => undefined),
+      ))?.workspaceRoot;
+    if (repositoryRoot === undefined) return;
     yield* Effect.logWarning("recreating missing worktree", {
       threadId: thread.id,
       worktreePath,
       branch,
     });
     yield* (leftover ? clearLeftovers(worktreePath) : Effect.void).pipe(
-      Effect.andThen(recreateMissingWorktree({ cwd: project.workspaceRoot, worktreePath, branch })),
+      Effect.andThen(recreateMissingWorktree({ cwd: repositoryRoot, worktreePath, branch })),
       Effect.mapError((cause) =>
         cause._tag === "WorktreeRecreateNoBaseError"
           ? cause

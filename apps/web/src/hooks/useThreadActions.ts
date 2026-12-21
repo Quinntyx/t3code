@@ -5,7 +5,11 @@ import {
   scopeThreadRef,
   scopedThreadKey,
 } from "@t3tools/client-runtime/environment";
-import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import {
+  isAtomCommandInterrupted,
+  settlePromise,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
 import { canSnooze, threadWokeAt } from "@t3tools/client-runtime/state/thread-settled";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import {
@@ -13,6 +17,7 @@ import {
   AuthSourceControlWriteScope,
   EnvironmentAuthorizationError,
   EnvironmentId,
+  type ProjectId,
   type ScopedThreadRef,
   ThreadId,
   sessionGrantsScope,
@@ -32,7 +37,14 @@ import { useComposerDraftStore } from "../composerDraftStore";
 import { environmentSession, readEnvironmentScope } from "../state/session";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentServerConfigsAtom } from "../state/server";
-import { isScratchProject } from "@t3tools/client-runtime/state/projects";
+import {
+  buildMoveThreadUndoInput,
+  canKeepThreadsOnProjectDelete,
+  canMoveThreadToProject as canMoveThreadToProjectModel,
+  canTurnThreadIntoProject as canTurnThreadIntoProjectModel,
+  isScratchProject,
+} from "@t3tools/client-runtime/state/projects";
+import { requestMoveThreadToProject } from "../components/MoveThreadToProjectDialog";
 import { orchestrationEnvironment } from "../state/orchestration";
 import { projectEnvironment } from "../state/projects";
 import { threadEnvironment } from "../state/threads";
@@ -49,6 +61,7 @@ import {
   readEnvironmentSupportsAutoSettleOptOut,
   readEnvironmentThreadRefs,
   readProject,
+  readProjects,
   readThreadShell,
   readThreadShells,
 } from "../state/entities";
@@ -309,15 +322,25 @@ function clearDeletedThreadPanelState(ref: ScopedThreadRef) {
 /** A No project thread that already has its own folder, on a server that can promote it. */
 export function canTurnThreadIntoProject(threadRef: ScopedThreadRef): boolean {
   const thread = readThreadShell(threadRef);
+  if (!thread) return false;
   const config = appAtomRegistry.get(environmentServerConfigsAtom).get(threadRef.environmentId);
-  if (!thread?.worktreePath || config?.environment.capabilities.threadProjectFromScratch !== true) {
-    return false;
-  }
   const project = readProject({
     environmentId: threadRef.environmentId,
     projectId: thread.projectId,
   });
-  return project !== null && isScratchProject(project, config.scratchWorkspaceRoot);
+  return canTurnThreadIntoProjectModel(thread, project, config);
+}
+
+/** A top-level thread on a server with another valid destination project (or No project). */
+export function canMoveThreadToProject(threadRef: ScopedThreadRef): boolean {
+  const thread = readThreadShell(threadRef);
+  if (!thread) return false;
+  const config = appAtomRegistry.get(environmentServerConfigsAtom).get(threadRef.environmentId);
+  const project = readProject({
+    environmentId: threadRef.environmentId,
+    projectId: thread.projectId,
+  });
+  return canMoveThreadToProjectModel(thread, project, readProjects(), config);
 }
 
 function threadOperationFailure(target: ScopedThreadRef) {
@@ -372,6 +395,12 @@ export function useThreadActions() {
   });
   const markThreadUnread = useMarkThreadUnread();
   const createProjectFromThread = useAtomCommand(projectEnvironment.createFromThread, {
+    reportFailure: false,
+  });
+  const moveThreadToProjectMutation = useAtomCommand(projectEnvironment.moveThread, {
+    reportFailure: false,
+  });
+  const deleteProjectMutation = useOrchestrationCommand(projectEnvironment.delete, {
     reportFailure: false,
   });
   const stopThreadSession = useOrchestrationCommand(threadEnvironment.stopSession);
@@ -1082,6 +1111,136 @@ export function useThreadActions() {
     return deleteThread(target);
   };
 
+  const turnThreadIntoProject = (target: ScopedThreadRef) =>
+    createProjectFromThread({
+      environmentId: target.environmentId,
+      input: { threadId: target.threadId },
+    });
+
+  const moveThreadToProject = (
+    target: ScopedThreadRef,
+    projectId: ProjectId | null,
+    undoToken?: string,
+  ) =>
+    moveThreadToProjectMutation({
+      environmentId: target.environmentId,
+      input: {
+        threadId: target.threadId,
+        projectId,
+        ...(undoToken === undefined ? {} : { undoToken }),
+      },
+    });
+
+  const turnThreadIntoProjectWithToast = async (target: ScopedThreadRef) => {
+    const thread = readThreadShell(target);
+    const result = await turnThreadIntoProject(target);
+    if (result._tag === "Success") {
+      const config = appAtomRegistry.get(environmentServerConfigsAtom).get(target.environmentId);
+      const canUndo = result.value.created === true && canKeepThreadsOnProjectDelete({}, config);
+      const projectId = result.value.projectId;
+      let undoing = false;
+      const toastId = toastManager.add({
+        type: "success",
+        title: m(msg("Project created")),
+        description: thread?.title ?? "",
+        ...(canUndo
+          ? {
+              timeout: 8_000,
+              actionProps: {
+                children: m(msg("Undo")),
+                onClick: () => {
+                  if (undoing) return;
+                  undoing = true;
+                  toastManager.close(toastId);
+                  void (async () => {
+                    const undoResult = await deleteProjectMutation({
+                      environmentId: target.environmentId,
+                      input: { projectId, keepThreads: true },
+                    });
+                    if (undoResult._tag === "Failure" && !isAtomCommandInterrupted(undoResult)) {
+                      const error = squashAtomCommandFailure(undoResult);
+                      toastManager.add(
+                        stackedThreadToast({
+                          type: "error",
+                          title: m(msg("Could not undo project creation")),
+                          description: thrownErrorMessage(error, m) ?? m(msg("An error occurred.")),
+                        }),
+                      );
+                    }
+                  })();
+                },
+              },
+            }
+          : {}),
+      });
+    } else if (!isAtomCommandInterrupted(result)) {
+      const error = squashAtomCommandFailure(result);
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: m(msg("Could not turn thread into a project")),
+          description: thrownErrorMessage(error, m) ?? m(msg("An error occurred.")),
+        }),
+      );
+    }
+    return result;
+  };
+
+  const moveThreadToProjectWithPicker = async (target: ScopedThreadRef) => {
+    const choice = await requestMoveThreadToProject(target);
+    if (choice === null) return null;
+    const result = await moveThreadToProject(target, choice.projectId);
+    if (result._tag === "Success") {
+      const undoInput = buildMoveThreadUndoInput(target.threadId, result.value);
+      let undoing = false;
+      const toastId = toastManager.add({
+        type: "success",
+        title: m(msg("Thread moved")),
+        description: choice.projectTitle,
+        ...(undoInput !== null
+          ? {
+              timeout: 8_000,
+              actionProps: {
+                children: m(msg("Undo")),
+                onClick: () => {
+                  if (undoing) return;
+                  undoing = true;
+                  toastManager.close(toastId);
+                  void (async () => {
+                    const undoResult = await moveThreadToProject(
+                      target,
+                      undoInput.projectId,
+                      undoInput.undoToken,
+                    );
+                    if (undoResult._tag === "Failure" && !isAtomCommandInterrupted(undoResult)) {
+                      const error = squashAtomCommandFailure(undoResult);
+                      toastManager.add(
+                        stackedThreadToast({
+                          type: "error",
+                          title: m(msg("Could not undo moving thread")),
+                          description: thrownErrorMessage(error, m) ?? m(msg("An error occurred.")),
+                        }),
+                      );
+                    }
+                  })();
+                },
+              },
+            }
+          : {}),
+      });
+    } else if (!isAtomCommandInterrupted(result)) {
+      const error = squashAtomCommandFailure(result);
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: m(msg("Could not move thread to project")),
+          description: thrownErrorMessage(error, m) ?? m(msg("An error occurred.")),
+        }),
+      );
+    }
+    return result;
+  };
+
   return {
     archiveThread,
     unarchiveThread,
@@ -1098,10 +1257,9 @@ export function useThreadActions() {
     reorderActiveThread,
     markThreadUnread,
     setThreadAutoSettle,
-    turnThreadIntoProject: (target: ScopedThreadRef) =>
-      createProjectFromThread({
-        environmentId: target.environmentId,
-        input: { threadId: target.threadId },
-      }),
+    turnThreadIntoProject,
+    turnThreadIntoProjectWithToast,
+    moveThreadToProject,
+    moveThreadToProjectWithPicker,
   };
 }

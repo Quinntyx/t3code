@@ -77,7 +77,8 @@ import { useSwipeRowDormant } from "../home/swipe-row-activation";
 import { ThreadSwipeable, useSwipeRowSide } from "../home/thread-swipe-actions";
 import { useHiddenThreads, useSetThreadHidden } from "../home/use-hidden-threads";
 import { buildThreadTitleRegenerationMenuItems } from "./thread-title-regeneration-menu";
-import { canTurnThreadIntoProject, turnThreadIntoProject } from "./turnThreadIntoProject";
+import { turnThreadIntoProject } from "./turnThreadIntoProject";
+import { openMoveThreadToProjectPicker } from "./MoveThreadToProjectModal";
 import { threadCanArchive } from "../home/threadArchive";
 import { useCanShareWithGuest } from "./useCanShareWithGuest";
 import {
@@ -835,6 +836,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly pinningSupported: boolean;
   readonly autoSettleOptOutSupported: boolean;
   readonly titleRegenerationSupported: boolean;
+  readonly canMoveToProject?: boolean;
+  readonly canTurnIntoProject?: boolean;
   readonly reorderSupported?: boolean;
   readonly onMoveThread?: (
     thread: EnvironmentThreadShell,
@@ -1148,7 +1151,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         : [],
     [gt, props.autoSettleOptOutSupported, thread.autoSettleDisabledAt],
   );
-  const canTurnIntoProject = canTurnThreadIntoProject(thread);
+  const canMoveToProject = props.canMoveToProject === true;
+  const canTurnIntoProject = props.canTurnIntoProject === true;
   const titleMenuItems = useMemo<MenuAction[]>(
     () => [
       {
@@ -1164,6 +1168,16 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         m,
       ),
       { id: "mark-unread", title: gt("Mark unread"), image: "envelope.badge" },
+      ...(canMoveToProject
+        ? [
+            {
+              id: "move-to-project",
+              title: gt("Move to project…"),
+              image: "folder",
+              attributes: { disabled: !threadCanArchive(thread.runtime) },
+            } satisfies MenuAction,
+          ]
+        : []),
       ...(canTurnIntoProject
         ? [
             {
@@ -1176,6 +1190,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         : []),
     ],
     [
+      canMoveToProject,
       canTurnIntoProject,
       gt,
       m,
@@ -1326,6 +1341,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       if (nativeEvent.event === "archive") handleArchive();
       if (nativeEvent.event === "rename") handleRename();
       if (nativeEvent.event === "regenerate-title") handleRegenerateTitle();
+      if (nativeEvent.event === "move-to-project") openMoveThreadToProjectPicker(thread);
       if (nativeEvent.event === "turn-into-project") void turnThreadIntoProject(thread);
       if (nativeEvent.event === "mark-unread") {
         void markThreadUnread({

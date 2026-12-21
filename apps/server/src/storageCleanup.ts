@@ -1543,6 +1543,15 @@ const make = Effect.gen(function* () {
             }),
           );
         }
+        // Keep live No project worktrees and task folders conservatively: the original repository
+        // may have been removed, and older threads may not have a recorded worktreeRepositoryRoot.
+        if (
+          !deleted &&
+          scratchRoot !== null &&
+          pathKey(yield* canonical(path.resolve(project.workspaceRoot))) === pathKey(scratchRoot)
+        ) {
+          return keep("thread is live in No project");
+        }
         if (taskFolder !== null) {
           // Merged and unchanged compare one branch with one default branch; a task folder has
           // a repository per folder, so only age, settling and deletion remove it.
@@ -1591,7 +1600,7 @@ const make = Effect.gen(function* () {
                 });
               if (result.kept.length > 0 && deleted && settings.worktreeOnDelete)
                 kept.push(worktreePath);
-              yield* gitManager.invalidateStatus(project.workspaceRoot);
+              yield* gitManager.invalidateStatus(taskFolder.projectRoot);
               yield* Effect.logInfo("storage cleanup removed task folder", {
                 threadId: thread.id,
                 removed: result.removed.length,
@@ -1611,7 +1620,10 @@ const make = Effect.gen(function* () {
         }
         const head = yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" });
         if (!eligible) {
-          const repositoryCwd = path.resolve(project.workspaceRoot);
+          // Threads moved to No project keep their linked worktreePath, so resolve the repo from it first.
+          const repositoryCwd = yield* worktreeRepository(worktreePath).pipe(
+            Effect.orElseSucceed(() => path.resolve(project.workspaceRoot)),
+          );
           const remotes = yield* git.execute({
             operation: "StorageCleanup.listRemotes",
             cwd: repositoryCwd,
@@ -1763,7 +1775,7 @@ const make = Effect.gen(function* () {
               run: (args) => cleanupGit(repository, [...args], "git worktree remove"),
             });
             entries.push({ ...entry, outcome: "removed", reason: sentence(removalReason), bytes });
-            yield* gitManager.invalidateStatus(project.workspaceRoot);
+            yield* gitManager.invalidateStatus(repository);
             // Preserve branch/path so ProviderTurnStartService can recreate the checkout on resume.
             yield* Effect.logInfo("storage cleanup removed worktree", { threadId: thread.id });
           }),

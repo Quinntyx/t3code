@@ -397,6 +397,7 @@ const cleanupFixture = (
       find: () => Effect.succeed(null),
       remove: () => Effect.succeed({ removed: [], kept: [] }),
     };
+    const invalidatedRoots: Array<string> = [];
     let events: Stream.Stream<OrchestrationV2DomainEvent> = Stream.empty;
     const activated = yield* Deferred.make<void>();
     const context = yield* Layer.build(StorageCleanup.layer).pipe(
@@ -544,7 +545,10 @@ const cleanupFixture = (
           Effect.sync(() => threadIds.some((id) => scheduledThreadIds.includes(id))),
       } as unknown as EventBusService.EventBusService["Service"]),
       Effect.provideService(GitManager.GitManager, {
-        invalidateStatus: () => Effect.void,
+        invalidateStatus: (cwd: string) =>
+          Effect.sync(() => {
+            invalidatedRoots.push(cwd);
+          }),
       } as unknown as GitManager.GitManager["Service"]),
       Effect.provideService(TerminalManager.TerminalManager, {
         subscribeMetadata: (
@@ -565,6 +569,7 @@ const cleanupFixture = (
     return {
       service: Context.get(context, StorageCleanup.StorageCleanup),
       repo,
+      invalidatedRoots,
       setTaskFolders: (service: typeof taskFolders) => {
         taskFolders = service;
       },
@@ -3709,6 +3714,128 @@ describe("storage cleanup reports and local file policies", () => {
         expect(yield* fs.exists(second)).toBe(true);
       }),
     ),
+  );
+  it.live(
+    "keeps a live linked git worktree in No project so resume never strands, and removes it once deleted",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, config, worktree, setThreads, setDeletedThreads, setProjectRoots } =
+            yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeUnchanged: true,
+              worktreeOnDelete: true,
+            });
+          const scratchRoot = `${config.baseDir}/scratch`;
+          yield* fs.makeDirectory(scratchRoot, { recursive: true });
+          setProjectRoots([scratchRoot]);
+          const keptThread = shell({
+            branch: "feature",
+            worktreePath: worktree,
+            archivedAt: at(-DAY_MS),
+          });
+          setThreads([keptThread]);
+
+          // Live thread in No project keeps its worktree conservatively.
+          const liveReport = yield* service.runNow;
+          expect(liveReport.entries).toContainEqual(
+            expect.objectContaining({
+              path: worktree,
+              outcome: "kept",
+              reason: expect.stringContaining("Thread is live in No project"),
+            }),
+          );
+          expect(yield* fs.exists(worktree)).toBe(true);
+
+          // Once the thread is deleted, cleanup resolves the repo from worktreePath and removes it.
+          setThreads([]);
+          setDeletedThreads([{ ...keptThread, deletedAt: at(0) }]);
+          const deletedReport = yield* service.runNow;
+          expect(deletedReport.entries).toContainEqual(
+            expect.objectContaining({
+              path: worktree,
+              outcome: "removed",
+            }),
+          );
+          expect(yield* fs.exists(worktree)).toBe(false);
+        }),
+      ),
+  );
+  it.live(
+    "keeps a live task folder in No project and invalidates its owning project root once deleted",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const {
+            service,
+            fs,
+            config,
+            repo,
+            invalidatedRoots,
+            setTaskFolders,
+            setThreads,
+            setDeletedThreads,
+            setProjectRoots,
+          } = yield* cleanupFixture({
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeUnchanged: true,
+            worktreeOnDelete: true,
+          });
+          const scratchRoot = `${config.baseDir}/scratch`;
+          const taskFolderRoot = `${config.baseDir}/task-folders/task-1`;
+          yield* fs.makeDirectory(scratchRoot, { recursive: true });
+          yield* fs.makeDirectory(taskFolderRoot, { recursive: true });
+          setProjectRoots([scratchRoot]);
+          let removedCount = 0;
+          setTaskFolders({
+            find: (target) =>
+              Effect.succeed(
+                target === taskFolderRoot
+                  ? ({
+                      root: taskFolderRoot,
+                      projectId: ProjectId.make("project-origin"),
+                      projectRoot: repo,
+                      repositories: [],
+                    } as never)
+                  : null,
+              ),
+            remove: () =>
+              Effect.sync(() => {
+                removedCount += 1;
+                return { removed: [taskFolderRoot], kept: [] };
+              }),
+          });
+          const taskThread = shell({
+            branch: "feature",
+            worktreePath: taskFolderRoot,
+            archivedAt: at(-DAY_MS),
+          });
+          setThreads([taskThread]);
+
+          const liveReport = yield* service.runNow;
+          expect(liveReport.entries).toContainEqual(
+            expect.objectContaining({
+              path: taskFolderRoot,
+              outcome: "kept",
+              reason: expect.stringContaining("Thread is live in No project"),
+            }),
+          );
+          expect(removedCount).toBe(0);
+
+          setThreads([]);
+          setDeletedThreads([{ ...taskThread, deletedAt: at(0) }]);
+          const deletedReport = yield* service.runNow;
+          expect(deletedReport.entries).toContainEqual(
+            expect.objectContaining({
+              path: taskFolderRoot,
+              outcome: "removed",
+            }),
+          );
+          expect(removedCount).toBe(1);
+          expect(invalidatedRoots).toContain(repo);
+          expect(invalidatedRoots).not.toContain(scratchRoot);
+        }),
+      ),
   );
   it.live("preserves tracked edits written after the final status check", () =>
     runCleanupTest(

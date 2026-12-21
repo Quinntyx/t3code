@@ -500,6 +500,33 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           assert.isTrue(yield* fs.exists(otherWorkspace));
         }),
     );
+
+    it.effect(
+      "removes a project with --keep-threads, moving active and archived threads to No project",
+      () =>
+        Effect.gen(function* () {
+          const { baseDir, workspaceRoot, project } = yield* makeProjectLookupFixture();
+          const activeId = ThreadId.make("project-cli-kept-active");
+          const archivedId = ThreadId.make("project-cli-kept-archived");
+          yield* seedNativeThreads(baseDir, [
+            { id: activeId, projectId: project.id, archived: false },
+            { id: archivedId, projectId: project.id, archived: true },
+          ]);
+
+          yield* runCli(["project", "remove", project.id, "--keep-threads", "--base-dir", baseDir]);
+
+          const remaining = (yield* readProjects(baseDir)).projects;
+          assert.isUndefined(remaining.find((entry) => entry.id === project.id));
+          const scratch = remaining.find((entry) => entry.title === "No project");
+          assert.isDefined(scratch);
+          for (const threadId of [activeId, archivedId]) {
+            const state = yield* readNativeThreadState(baseDir, threadId);
+            assert.isNull(state.thread.deletedAt);
+            assert.equal(state.thread.projectId, scratch!.id);
+            assert.equal(state.thread.worktreePath, workspaceRoot);
+          }
+        }),
+    );
   },
 );
 

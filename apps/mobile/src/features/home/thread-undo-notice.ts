@@ -2,9 +2,10 @@ import * as ThreadUndo from "@t3tools/client-runtime/state/thread-undo";
 import { useSyncExternalStore } from "react";
 
 type UndoNotice = {
-  readonly action: "Settled" | "Snoozed" | "Unpinned" | "Hidden";
+  readonly action: "Settled" | "Snoozed" | "Unpinned" | "Hidden" | "ProjectCreated" | "ThreadMoved";
   readonly claim: Pick<ReturnType<typeof ThreadUndo.begin>, "isCurrent" | "finish">;
   readonly undo: () => Promise<void>;
+  readonly showUndo?: boolean;
 };
 
 let notice: UndoNotice | null = null;
@@ -46,17 +47,21 @@ export function showThreadUndoNotice(options: UndoNotice) {
   expiry = setTimeout(dismissThreadUndoNotice, 5_000);
 }
 
-export function showLocalThreadUndoNotice(undo: () => Promise<void>) {
+export function showLocalThreadUndoNotice(
+  undo: (() => Promise<void>) | null,
+  action: "Hidden" | "ProjectCreated" | "ThreadMoved" = "Hidden",
+) {
   let current = true;
   showThreadUndoNotice({
-    action: "Hidden",
+    action,
     claim: {
       isCurrent: () => current,
       finish: () => {
         current = false;
       },
     },
-    undo,
+    undo: undo ?? (async () => {}),
+    showUndo: undo !== null,
   });
 }
 

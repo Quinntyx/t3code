@@ -4,7 +4,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 
-import { ProjectNotEmptyError } from "./ProjectService.ts";
+import { ProjectInvalidError, ProjectNotEmptyError } from "./ProjectService.ts";
 import { mutateProjectWithClone } from "./ProjectMutation.ts";
 
 const projectId = ProjectId.make("project-1");
@@ -73,6 +73,93 @@ describe("mutateProjectWithClone", () => {
       yield* Fiber.await(request);
 
       expect(discarded).toEqual([projectId]);
+    }),
+  );
+
+  it.effect("rejects combining force and keepThreads on project.delete", () =>
+    Effect.gen(function* () {
+      const error = yield* mutateProjectWithClone(
+        {
+          create: () => Effect.die("unused"),
+          update: () => Effect.die("unused"),
+          delete: () => Effect.die("must not delete"),
+        },
+        { discard: () => Effect.die("must not discard") },
+        {
+          type: "project.delete",
+          commandId: CommandId.make("invalid-combo"),
+          projectId,
+          force: true,
+          keepThreads: true,
+        },
+      ).pipe(Effect.flip);
+
+      expect(error).toBeInstanceOf(ProjectInvalidError);
+    }),
+  );
+
+  it.effect("routes keepThreads deletion lazily through ensureScratchProject", () =>
+    Effect.gen(function* () {
+      const scratchProjectId = ProjectId.make("scratch-project");
+      let ensuredCount = 0;
+      let receivedTarget: ProjectId | undefined;
+      const result = yield* mutateProjectWithClone(
+        {
+          create: () => Effect.die("unused"),
+          update: () => Effect.die("unused"),
+          delete: (input) =>
+            Effect.gen(function* () {
+              expect(ensuredCount).toBe(0);
+              if (input.threads?.mode === "move") {
+                receivedTarget = yield* input.threads.resolveTargetProjectId;
+              }
+              return deletedProject;
+            }),
+        },
+        { discard: () => Effect.void },
+        {
+          type: "project.delete",
+          commandId: CommandId.make("keep-delete"),
+          projectId,
+          keepThreads: true,
+        },
+        {
+          ensureScratchProject: Effect.sync(() => {
+            ensuredCount += 1;
+            return { projectId: scratchProjectId };
+          }),
+          isScratchProject: () => Effect.succeed(false),
+        },
+      );
+
+      expect(result).toEqual(deletedProject);
+      expect(ensuredCount).toBe(1);
+      expect(receivedTarget).toBe(scratchProjectId);
+    }),
+  );
+
+  it.effect("refuses keepThreads when deleting the No project scratch project itself", () =>
+    Effect.gen(function* () {
+      const error = yield* mutateProjectWithClone(
+        {
+          create: () => Effect.die("unused"),
+          update: () => Effect.die("unused"),
+          delete: () => Effect.die("must not delete"),
+        },
+        { discard: () => Effect.die("must not discard") },
+        {
+          type: "project.delete",
+          commandId: CommandId.make("delete-scratch-keep"),
+          projectId,
+          keepThreads: true,
+        },
+        {
+          ensureScratchProject: Effect.die("must not ensure"),
+          isScratchProject: () => Effect.succeed(true),
+        },
+      ).pipe(Effect.flip);
+
+      expect(error).toBeInstanceOf(ProjectInvalidError);
     }),
   );
 });

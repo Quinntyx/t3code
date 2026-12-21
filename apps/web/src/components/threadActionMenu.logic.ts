@@ -37,6 +37,7 @@ export type ThreadActionMenuId =
   | "find"
   | "new-thread-on-branch"
   | "filter-by-project"
+  | "move-to-project"
   | "turn-into-project"
   | "project-settings"
   | "pin"
@@ -155,6 +156,8 @@ export interface ThreadActionMenuState {
   readonly snoozePresets: ReadonlyArray<SnoozePreset>;
   /** Guest links need their own grant, so the caller checks it instead of `canOperate`. */
   readonly canShareWithGuest?: boolean;
+  /** A top-level thread on a server with at least one valid project or No project destination. */
+  readonly canMoveToProject?: boolean;
   /** A No project thread with its own folder, on a server that can promote it. */
   readonly canTurnIntoProject?: boolean;
 }
@@ -180,6 +183,7 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
 const cardActions = {
   project: new Set<ThreadActionMenuId>([
     "filter-by-project",
+    "move-to-project",
     "turn-into-project",
     "project-settings",
     "new-thread-on-branch",
@@ -291,6 +295,16 @@ export function buildThreadActionMenuItems(
               ? resolve(msg("Show all projects"))
               : resolve(msg("Filter by {project}", { project: state.projectFilter.label })),
             icon: "folder-tree",
+          },
+        ]
+      : []),
+    ...(state.canMoveToProject
+      ? [
+          {
+            id: "move-to-project" as const,
+            label: resolve(msg("Move to project…")),
+            icon: "folder-input",
+            disabled: state.isRunning,
           },
         ]
       : []),

@@ -12,7 +12,11 @@ export type ThreadListProvider = Pick<
   "instanceId" | "driver" | "enabled" | "displayName" | "accentColor" | "iconUrl"
 >;
 
-const capabilityKeys = ["threadAutoSettleOptOut"] as const;
+const capabilityKeys = [
+  "threadAutoSettleOptOut",
+  "threadProjectFromScratch",
+  "threadMoveToProject",
+] as const;
 
 function selectEnvironment(config: ServerConfig, isConnected: boolean) {
   return {
@@ -29,6 +33,7 @@ function selectEnvironment(config: ServerConfig, isConnected: boolean) {
     ),
     machineKind: resolveEnvironmentMachineKind(config),
     capabilities: config.environment.capabilities,
+    scratchWorkspaceRoot: config.scratchWorkspaceRoot ?? null,
     snoozePresets: config.settings.snoozePresets,
   };
 }
@@ -63,13 +68,24 @@ function collectEnvironments(environments: ReadonlyMap<EnvironmentId, ListEnviro
   const autoSettleOptOutEnvironmentIds = new Set<EnvironmentId>();
   const reorderableEnvironmentIds = new Set<EnvironmentId>();
   const snoozePresetsByEnvironmentId = new Map<EnvironmentId, ListEnvironment["snoozePresets"]>();
+  const projectMoveConfigByEnvironmentId = new Map<
+    EnvironmentId,
+    {
+      readonly scratchWorkspaceRoot: string | null;
+      readonly environment: { readonly capabilities: ListEnvironment["capabilities"] };
+    }
+  >();
   for (const [
     id,
-    { providers, machineKind, capabilities, isConnected, snoozePresets },
+    { providers, machineKind, capabilities, scratchWorkspaceRoot, isConnected, snoozePresets },
   ] of environments) {
     providersByEnvironmentId.set(id, providers);
     snoozePresetsByEnvironmentId.set(id, snoozePresets);
     machineByEnvironmentId.set(id, machineKind);
+    projectMoveConfigByEnvironmentId.set(id, {
+      scratchWorkspaceRoot,
+      environment: { capabilities },
+    });
     loadedEnvironmentIds.add(id);
     if (capabilities.threadAutoSettleOptOut === true) autoSettleOptOutEnvironmentIds.add(id);
     if (isConnected) reorderableEnvironmentIds.add(id);
@@ -77,6 +93,7 @@ function collectEnvironments(environments: ReadonlyMap<EnvironmentId, ListEnviro
   return {
     providersByEnvironmentId,
     machineByEnvironmentId,
+    projectMoveConfigByEnvironmentId,
     settlementEnvironmentIds: loadedEnvironmentIds,
     snoozeEnvironmentIds: loadedEnvironmentIds,
     pinningEnvironmentIds: loadedEnvironmentIds,
@@ -113,6 +130,7 @@ export function createThreadListEnvironmentsAtom(
         prior.providers === selected.providers &&
         prior.machineKind === selected.machineKind &&
         prior.isConnected === selected.isConnected &&
+        prior.scratchWorkspaceRoot === selected.scratchWorkspaceRoot &&
         prior.snoozePresets === selected.snoozePresets &&
         capabilityKeys.every(
           (key) => (prior.capabilities[key] === true) === (selected.capabilities[key] === true),

@@ -1156,6 +1156,49 @@ it.effect("deleting a project through MCP also discards its clone record", () =>
   }),
 );
 
+it.effect("deleting a project with keepThreads routes threads lazily to No project", () =>
+  Effect.gen(function* () {
+    const scratchProjectId = ProjectId.make("project:scratch");
+    const discarded: Array<ProjectId> = [];
+    let resolvedTarget: ProjectId | undefined;
+    const harness = clientLaunchHarness({ runtimeModeCeiling: "full-access", launched: [] });
+    const dependencies = Layer.merge(
+      harness.dependencies,
+      Layer.mergeAll(
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          namedProjectsRoot: "/projects",
+          isScratchProject: () => Effect.succeed(false),
+          ensureScratchProject: Effect.succeed({ projectId: scratchProjectId }),
+        }),
+        Layer.mock(Project.ProjectService)({
+          delete: (input) =>
+            Effect.gen(function* () {
+              if (input.threads?.mode === "move") {
+                resolvedTarget = yield* input.threads.resolveTargetProjectId;
+              }
+              return deletedProject(input.projectId);
+            }),
+        }),
+        Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({
+          discard: (id) => Effect.sync(() => void discarded.push(id)),
+        }),
+      ),
+    );
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
+      ),
+    );
+
+    yield* toolkit
+      .handle("t3_project_delete", { projectId: harness.projectId, keepThreads: true })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+
+    expect(resolvedTarget).toBe(scratchProjectId);
+    expect(discarded).toEqual([harness.projectId]);
+  }),
+);
+
 it.effect("an agent cannot delete the built-in scratch project, even with force", () =>
   Effect.gen(function* () {
     const deleted: Array<ProjectId> = [];

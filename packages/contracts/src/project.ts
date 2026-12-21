@@ -261,6 +261,7 @@ export const ProjectMutation = Schema.Union([
     commandId: CommandId,
     projectId: ProjectId,
     force: Schema.optional(Schema.Boolean),
+    keepThreads: Schema.optional(Schema.Boolean),
   }),
 ]);
 export type ProjectMutation = typeof ProjectMutation.Type;
@@ -593,8 +594,30 @@ export type ProjectCreateFromThreadInput = typeof ProjectCreateFromThreadInput.T
 
 export const ProjectCreateFromThreadResult = Schema.Struct({
   projectId: ProjectId,
+  created: Schema.optional(Schema.Boolean),
 });
 export type ProjectCreateFromThreadResult = typeof ProjectCreateFromThreadResult.Type;
+
+export const ProjectMoveThreadUndo = Schema.Struct({
+  projectId: ProjectId,
+  token: TrimmedNonEmptyString,
+});
+export type ProjectMoveThreadUndo = typeof ProjectMoveThreadUndo.Type;
+
+export const ProjectMoveThreadInput = Schema.Struct({
+  threadId: ThreadId,
+  /** Destination project ID, or `null` to move the thread to No project. */
+  projectId: Schema.NullOr(ProjectId),
+  /** Opaque server-issued token from a prior move to restore exact per-thread workspace state. */
+  undoToken: Schema.optional(TrimmedNonEmptyString),
+});
+export type ProjectMoveThreadInput = typeof ProjectMoveThreadInput.Type;
+
+export const ProjectMoveThreadResult = Schema.Struct({
+  projectId: ProjectId,
+  undo: Schema.optional(ProjectMoveThreadUndo),
+});
+export type ProjectMoveThreadResult = typeof ProjectMoveThreadResult.Type;
 
 export class ProjectWriteFileError extends Schema.TaggedError<ProjectWriteFileError>()(
   "ProjectWriteFileError",

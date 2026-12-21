@@ -89,20 +89,28 @@ export function ThreadUndoNotice(props: {
     >
       <Toast
         message={
-          notice.action === "Hidden"
-            ? gt("Hidden thread on this device")
-            : notice.action === "Settled"
-              ? gt("Settled thread")
-              : notice.action === "Snoozed"
-                ? gt("Snoozed thread")
-                : gt("Unpinned thread")
+          notice.action === "ProjectCreated"
+            ? gt("Project created")
+            : notice.action === "ThreadMoved"
+              ? gt("Thread moved")
+              : notice.action === "Hidden"
+                ? gt("Hidden thread on this device")
+                : notice.action === "Settled"
+                  ? gt("Settled thread")
+                  : notice.action === "Snoozed"
+                    ? gt("Snoozed thread")
+                    : gt("Unpinned thread")
         }
-        action={{
-          label: gt("Undo"),
-          onPress: () => {
-            void notice.undo();
-          },
-        }}
+        {...(notice.showUndo === false
+          ? {}
+          : {
+              action: {
+                label: gt("Undo"),
+                onPress: () => {
+                  void notice.undo();
+                },
+              },
+            })}
         dismissMode="swipe"
         onDismiss={() => {
           // A newer action can replace the notice while the swipe is animating out.

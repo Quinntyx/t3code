@@ -173,6 +173,22 @@ describe("project removal confirmation", () => {
       "This removes only the project entries, not the files on disk.",
     );
   });
+
+  it("produces choice dialog copy when keeping threads in No project is supported", () => {
+    const plan = planProjectRemoval({
+      members: [local],
+      groupMemberCount: 1,
+      hasOtherMembers: false,
+      displayName: "Repo",
+      threads: [{ environmentId: local.environmentId, projectId: local.id, lineage: listed }],
+      canKeepThreads: true,
+    });
+    expect(plan.canKeepThreads).toBe(true);
+    expect(plan.choiceTitle).toBe('Remove project "Repo"?');
+    expect(plan.choiceDescription).toContain("move its 1 thread");
+    expect(plan.choiceDescription).toContain("No project");
+    expect(plan.choiceDescription).toContain("Path: /work/repo");
+  });
 });
 
 describe("projectGroupTitleNeedsUpdate", () => {

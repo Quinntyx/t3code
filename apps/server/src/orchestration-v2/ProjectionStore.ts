@@ -1497,6 +1497,7 @@ const PullRequestThread = OrchestrationV2AppThreadJsonSchema.mapFields(
     updatedAt,
     branch,
     worktreePath,
+    worktreeRepositoryRoot,
     archivedAt,
     settledOverride,
     settledAt,
@@ -1511,6 +1512,7 @@ const PullRequestThread = OrchestrationV2AppThreadJsonSchema.mapFields(
     updatedAt,
     branch,
     worktreePath,
+    worktreeRepositoryRoot,
     archivedAt,
     settledOverride,
     settledAt,
@@ -2029,6 +2031,9 @@ export function threadShellFromProjection(
     interactionMode: projection.thread.interactionMode,
     branch: projection.thread.branch,
     worktreePath: projection.thread.worktreePath,
+    ...(projection.thread.worktreeRepositoryRoot == null
+      ? {}
+      : { worktreeRepositoryRoot: projection.thread.worktreeRepositoryRoot }),
     ...(projection.thread.baseBranch == null ? {} : { baseBranch: projection.thread.baseBranch }),
     pullRequests: threadPullRequestsOf(projection.thread),
     ...(projection.thread.linkedPullRequest === undefined
@@ -2357,6 +2362,9 @@ function shellFromState(input: {
     interactionMode: input.state.thread.interactionMode,
     branch: input.state.thread.branch,
     worktreePath: input.state.thread.worktreePath,
+    ...(input.state.thread.worktreeRepositoryRoot == null
+      ? {}
+      : { worktreeRepositoryRoot: input.state.thread.worktreeRepositoryRoot }),
     ...(input.state.thread.baseBranch == null ? {} : { baseBranch: input.state.thread.baseBranch }),
     pullRequests: threadPullRequestsOf(input.state.thread),
     ...(input.state.thread.linkedPullRequest === undefined

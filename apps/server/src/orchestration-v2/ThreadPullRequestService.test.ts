@@ -1417,4 +1417,126 @@ describe("ThreadPullRequestServiceV2 reads", () => {
       );
     }),
   );
+
+  it.effect(
+    "discovers branch pull requests for a Git thread kept in No project using its preserved checkout",
+    () =>
+      Effect.gen(function* () {
+        const scratchProject: OrchestrationProjectShell = {
+          id: ProjectId.make("project-scratch"),
+          title: "No project",
+          workspaceRoot: "/tmp/t3/scratch",
+          defaultModelSelection: null,
+          scripts: [],
+          createdAt: "2026-08-01T00:00:00.000Z",
+          updatedAt: "2026-08-01T00:00:00.000Z",
+        };
+        const thread: OrchestrationV2ThreadShell = {
+          ...threadShell("scratch-kept-git-thread"),
+          projectId: scratchProject.id,
+          branch: "feat/kept-pr",
+          worktreePath: "/worktrees/acme/feat-kept-pr",
+          worktreeRepositoryRoot: "/workspace/acme-repo",
+        };
+        const openPullRequest = {
+          number: 99,
+          title: "Kept thread PR",
+          url: "https://github.com/acme/project/pull/99",
+          baseRef: "main",
+          headRef: "feat/kept-pr",
+          state: "open" as const,
+          repositoryKey: "github.com/acme/project",
+          createdAt: "2026-09-21T00:00:00.000Z",
+          updatedAt: null,
+        };
+        const activation = yield* Deferred.make<void>();
+        const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+        const synced = yield* Deferred.make<void>();
+        const commands: Array<OrchestrationV2ServerCommand> = [];
+        const dependencies = Layer.mergeAll(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            streamDomainEvents: Stream.fromQueue(domainEvents),
+            getPullRequestSnapshot: () =>
+              Effect.succeed({
+                schemaVersion: 2,
+                snapshotSequence: 1,
+                threads: [thread],
+                archivedThreads: [],
+              }),
+            dispatch: (command) => {
+              commands.push(command);
+              return Deferred.succeed(synced, undefined).pipe(
+                Effect.as({ sequence: 1, storedEvents: [] }),
+              );
+            },
+          }),
+          Layer.mock(ProjectStore.ProjectStoreV2)({
+            listShells: () => Effect.succeed([scratchProject]),
+            getShell: () => Effect.succeedSome(scratchProject),
+          }),
+          Layer.mock(GitManager.GitManager)({
+            branchPullRequest: (input) =>
+              Effect.succeed(
+                input.cwd === "/worktrees/acme/feat-kept-pr" && input.branch === "feat/kept-pr"
+                  ? openPullRequest
+                  : null,
+              ),
+          }),
+          Layer.mock(PullRequestService.PullRequestService)({
+            notifyLinkedThreadsChanged: Effect.void,
+          }),
+          Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
+            resolve: (dir) =>
+              Effect.succeed(
+                dir === "/workspace/acme-repo" || dir === "/worktrees/acme/feat-kept-pr"
+                  ? {
+                      canonicalKey: "github.com/acme/project",
+                      locator: {
+                        source: "git-remote" as const,
+                        remoteName: "origin",
+                        remoteUrl: "git@github.com:acme/project.git",
+                      },
+                      provider: SourceControlProviderKind.make("github"),
+                      owner: "acme",
+                      name: "project",
+                    }
+                  : null,
+              ),
+          }),
+          Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+            shouldRunScopeWork: () => Effect.succeed(false),
+            shouldRunOpportunisticWork: Effect.succeed(false),
+          }),
+          Layer.succeed(ServerActivation.ServerActivation, Deferred.await(activation)),
+          Layer.succeed(
+            SecureRandom.SecureRandom,
+            SecureRandom.make((size) => new Uint8Array(size).fill(1)),
+          ),
+          FileSystem.layerNoop({
+            exists: () => Effect.succeed(true),
+          }),
+          Path.layer,
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadPullRequestService.make;
+          yield* service.start();
+          yield* Deferred.succeed(activation, undefined);
+          yield* Deferred.await(synced);
+          yield* service.drain;
+        }).pipe(Effect.provide(dependencies));
+
+        expect(
+          commands.map((command) =>
+            command.type === "thread.pull-request.sync" ? command.branchPullRequest : command.type,
+          ),
+        ).toEqual([
+          {
+            projectId: scratchProject.id,
+            repository: "acme/project",
+            number: 99,
+            url: openPullRequest.url,
+          },
+        ]);
+      }),
+  );
 });

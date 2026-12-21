@@ -6,7 +6,10 @@ import { Button } from "../../components/ui/Button";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import * as Dialog from "../../components/ui/Dialog";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
-import { planProjectRemoval } from "@t3tools/client-runtime/state/projects";
+import {
+  canKeepThreadsOnProjectDelete,
+  planProjectRemoval,
+} from "@t3tools/client-runtime/state/projects";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -21,7 +24,9 @@ import { useRef, useState } from "react";
 import { Platform, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { useAtomValue } from "@effect/atom-react";
 import { projectEnvironment } from "../../state/projects";
+import { environmentServerConfigsAtom } from "../../state/server";
 import { useThreadShells } from "../../state/entities";
 import { appAtomRegistry } from "../../state/atom-registry";
 import {
@@ -237,9 +242,18 @@ function ProjectOverviewContent(props: {
     return false;
   };
 
+  const serverConfigs = useAtomValue(environmentServerConfigsAtom);
+  const canKeepThreadsForMembers = (members: readonly EnvironmentProject[]) =>
+    members.length > 0 &&
+    members.every((member) =>
+      canKeepThreadsOnProjectDelete(member, serverConfigs.get(member.environmentId)),
+    );
+  const canKeepThreadsForGroup = canKeepThreadsForMembers(props.members);
+
   const removeMembers = (members: readonly EnvironmentProject[]) => {
     if (!checkRemovalAccess(members) || !startRemoval()) return;
     const projectKey = props.projectKey;
+    const canKeepThreads = canKeepThreadsForMembers(members);
     const plan = planProjectRemoval(
       {
         members: members.map((member) => ({
@@ -253,57 +267,78 @@ function ProjectOverviewContent(props: {
         displayName,
         threads,
         unloadedThreadCount: readUnloadedThreadCount(members, threads),
+        canKeepThreads,
       },
       m,
     );
+    const runRemoval = (keepThreads: boolean) => {
+      void (async () => {
+        setIsRemoving(true);
+        if (!checkRemovalAccess(members)) return;
+        for (const member of members) {
+          if (!checkRemovalAccess([member])) return;
+          const result = await deleteProject({
+            environmentId: member.environmentId,
+            input: keepThreads
+              ? { projectId: member.id, keepThreads: true }
+              : { projectId: member.id, force: true },
+          });
+          if (result._tag === "Failure") {
+            if (!isAtomCommandInterrupted(result)) {
+              const error = squashAtomCommandFailure(result);
+              Dialog.alert(
+                gt('Failed to remove "{project}"', { project: member.title }),
+                error instanceof Error
+                  ? (errorDisplayMessage(error, m) ?? error.message)
+                  : gt("An error occurred."),
+              );
+            }
+            return;
+          }
+          await waitForComposerDraftsLoaded()
+            .then(() => {
+              for (const draftKey of findNewTaskDraftKeys(appAtomRegistry.get(composerDraftsAtom), {
+                environmentId: member.environmentId,
+                projectId: member.id,
+              })) {
+                clearComposerDraft(draftKey);
+              }
+            })
+            .catch((error) => {
+              console.warn("[project-removal] could not clear composer drafts", error);
+            });
+        }
+        // Nothing is left to show once the whole project is gone.
+        if (plan.targetKind === "project") props.onProjectRemoved(projectKey);
+      })().finally(finishRemoval);
+    };
+    if (canKeepThreads) {
+      Dialog.alert(
+        plan.choiceTitle,
+        plan.choiceDescription,
+        [
+          { text: gt("Cancel"), style: "cancel", onPress: finishRemoval },
+          {
+            text: gt("Delete threads"),
+            style: "destructive",
+            onPress: () => runRemoval(false),
+          },
+          {
+            text: gt("Keep threads in No project"),
+            onPress: () => runRemoval(true),
+          },
+        ],
+        { onDismiss: finishRemoval },
+      );
+      return;
+    }
     Dialog.confirm({
       title: plan.targetKind === "checkout" ? gt("Remove checkout") : gt("Remove project"),
       message: plan.confirmationMessage,
       confirmText: plan.targetKind === "checkout" ? gt("Remove checkout") : gt("Remove project"),
       destructive: true,
       onCancel: finishRemoval,
-      onConfirm: () => {
-        void (async () => {
-          setIsRemoving(true);
-          if (!checkRemovalAccess(members)) return;
-          for (const member of members) {
-            if (!checkRemovalAccess([member])) return;
-            const result = await deleteProject({
-              environmentId: member.environmentId,
-              input: { projectId: member.id, force: true },
-            });
-            if (result._tag === "Failure") {
-              if (!isAtomCommandInterrupted(result)) {
-                const error = squashAtomCommandFailure(result);
-                Dialog.alert(
-                  gt('Failed to remove "{project}"', { project: member.title }),
-                  error instanceof Error
-                    ? (errorDisplayMessage(error, m) ?? error.message)
-                    : gt("An error occurred."),
-                );
-              }
-              return;
-            }
-            await waitForComposerDraftsLoaded()
-              .then(() => {
-                for (const draftKey of findNewTaskDraftKeys(
-                  appAtomRegistry.get(composerDraftsAtom),
-                  {
-                    environmentId: member.environmentId,
-                    projectId: member.id,
-                  },
-                )) {
-                  clearComposerDraft(draftKey);
-                }
-              })
-              .catch((error) => {
-                console.warn("[project-removal] could not clear composer drafts", error);
-              });
-          }
-          // Nothing is left to show once the whole project is gone.
-          if (plan.targetKind === "project") props.onProjectRemoved(projectKey);
-        })().finally(finishRemoval);
-      },
+      onConfirm: () => runRemoval(false),
     });
   };
 
@@ -471,16 +506,29 @@ function ProjectOverviewContent(props: {
                 : gt("Remove project")
           }
           description={
-            props.hasOtherMembers
-              ? gt(
-                  "Deletes the selected machine's checkout entries and their threads. Other machines and files on disk are not touched.",
-                )
-              : props.members.length > 1
+            canKeepThreadsForGroup
+              ? props.hasOtherMembers
                 ? gt(
-                    "{count, plural, other {Deletes all {count} checkout entries and their threads on every machine. Files on disk are not touched.}}",
-                    { count: props.members.length },
+                    "Removes the selected machine's checkout entries. You can move their threads to No project or delete them. Other machines and files on disk are not touched.",
                   )
-                : gt("Deletes the project entry and its threads. Files on disk are not touched.")
+                : props.members.length > 1
+                  ? gt(
+                      "{count, plural, other {Removes all {count} checkout entries on every machine. You can move their threads to No project or delete them. Files on disk are not touched.}}",
+                      { count: props.members.length },
+                    )
+                  : gt(
+                      "Removes the project entry from T3 Code. You can move its threads to No project or delete them. Files on disk are not touched.",
+                    )
+              : props.hasOtherMembers
+                ? gt(
+                    "Deletes the selected machine's checkout entries and their threads. Other machines and files on disk are not touched.",
+                  )
+                : props.members.length > 1
+                  ? gt(
+                      "{count, plural, other {Deletes all {count} checkout entries and their threads on every machine. Files on disk are not touched.}}",
+                      { count: props.members.length },
+                    )
+                  : gt("Deletes the project entry and its threads. Files on disk are not touched.")
           }
           tone="danger"
           disabled={!canRemoveGroup || isRemoving}

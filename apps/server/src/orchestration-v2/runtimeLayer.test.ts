@@ -2,6 +2,7 @@ import { PullRequestProviderError } from "@t3tools/source-control-core/server/Pu
 import { PullRequestUnavailableError, SourceControlProviderKind } from "@t3tools/contracts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
+import { mutateProjectWithClone } from "../project/ProjectMutation.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -93,6 +94,7 @@ import { shellStreamItemFromThreadShell } from "./ShellStream.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import * as EventBusService from "../bots/EventBusService.ts";
 import * as ScratchThreadPromotion from "../project/ScratchThreadPromotion.ts";
 import * as DeviceHost from "../device/DeviceHost.ts";
@@ -526,7 +528,7 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
 
         const commandId = CommandId.make(`device-cleanup:${lifecycle}`);
         if (lifecycle === "project delete") {
-          yield* projects.delete({ commandId, projectId, force: true });
+          yield* projects.delete({ commandId, projectId, threads: { mode: "delete" } });
         } else {
           yield* orchestrator.dispatch({
             type: lifecycle === "archive" ? "thread.archive" : "thread.delete",
@@ -793,7 +795,7 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
           .delete({
             commandId: CommandId.make("runtime-project-delete-concurrent-delete"),
             projectId,
-            force: true,
+            threads: { mode: "delete" },
           })
           .pipe(Effect.forkChild({ startImmediately: true }));
         yield* Effect.raceFirst(
@@ -1172,7 +1174,11 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
         );
         yield* Effect.raceFirst(Queue.take(blocked), Fiber.await(forkFiber));
         const projectFiber = yield* projects
-          .delete({ commandId: CommandId.make("html-fork-project-delete"), projectId, force: true })
+          .delete({
+            commandId: CommandId.make("html-fork-project-delete"),
+            projectId,
+            threads: { mode: "delete" },
+          })
           .pipe(Effect.forkChild({ startImmediately: true }));
         yield* Effect.raceFirst(Queue.take(blocked), Fiber.await(projectFiber));
         yield* Deferred.succeed(releaseFirst, undefined);
@@ -12403,14 +12409,30 @@ it.layer(layerTest)("snooze queued runs", (it) => {
 const SCRATCH_ROOT = "/tmp/runtime-layer-promotion-scratch";
 const SCRATCH_PROJECT_ID = ProjectId.make("runtime-layer-promotion-scratch");
 const layerScratchPromotionTest = ScratchThreadPromotion.layer.pipe(
-  Layer.provide(
+  Layer.provideMerge(
     Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
       scratchRoot: Effect.succeedSome(SCRATCH_ROOT),
+      ensureScratchProject: Effect.succeed({ projectId: SCRATCH_PROJECT_ID }),
       isScratchProject: (projectId) => Effect.succeed(projectId === SCRATCH_PROJECT_ID),
       namedProjectsRoot: "/projects",
     }),
   ),
-  Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  Layer.provide(
+    Layer.mock(GitWorkflow.GitWorkflowService)({
+      currentBranch: (cwd) =>
+        Effect.succeed(cwd === "/tmp/runtime-layer-move-target-repo" ? "main" : null),
+    }),
+  ),
+  Layer.provide(
+    Layer.mergeAll(
+      NodeCrypto.layer,
+      Layer.mock(TaskFolderStore.TaskFolderStore)({
+        findContaining: () => Effect.succeed(null),
+      }),
+      layerServerConfig,
+      ServerSettings.layerTest(),
+    ).pipe(Layer.provideMerge(NodeServices.layer)),
+  ),
   Layer.provideMerge(layerProjectDeletionTest),
 );
 
@@ -12477,7 +12499,7 @@ it.layer(layerScratchPromotionTest)("turning a No project thread into a project"
         assert.isNull(shell?.worktreePath);
       }
       assert.equal((yield* shellOf(otherId))?.projectId, SCRATCH_PROJECT_ID);
-      assert.deepEqual(yield* promotion.promote({ threadId }), { projectId });
+      assert.deepEqual(yield* promotion.promote({ threadId }), { projectId, created: false });
     }),
   );
 
@@ -12531,7 +12553,10 @@ it.layer(layerScratchPromotionTest)("turning a No project thread into a project"
         projectId: earlier.id,
       });
 
-      assert.deepEqual(yield* promotion.promote({ threadId: movedId }), { projectId: earlier.id });
+      assert.deepEqual(yield* promotion.promote({ threadId: movedId }), {
+        projectId: earlier.id,
+        created: false,
+      });
       assert.equal((yield* shellOf(leftId))?.projectId, earlier.id);
     }),
   );
@@ -12570,6 +12595,1152 @@ it.layer(layerScratchPromotionTest)("turning a No project thread into a project"
         error.message,
         "Only a No project thread with its own folder can become a project.",
       );
+    }),
+  );
+
+  it.effect(
+    "undoes a promotion by removing the project while keeping its threads in No project",
+    () =>
+      Effect.gen(function* () {
+        const promotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;
+        const projects = yield* ProjectService.ProjectService;
+        const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
+        const { folder, createThread } = yield* setup("undo-promotion");
+        const threadId = yield* createThread("main", folder);
+
+        const promoted = yield* promotion.promote({ threadId });
+        assert.equal(promoted.created, true);
+        const { projectId } = promoted;
+        assert.equal((yield* shellOf(threadId))?.projectId, projectId);
+        assert.isNull((yield* shellOf(threadId))?.worktreePath);
+
+        // Re-running promote when the folder already has a project reuses it with created: false.
+        const reused = yield* promotion.promote({ threadId });
+        assert.deepEqual(reused, { projectId, created: false });
+
+        const discarded: Array<ProjectId> = [];
+        yield* mutateProjectWithClone(
+          projects,
+          { discard: (id) => Effect.sync(() => void discarded.push(id)) },
+          {
+            type: "project.delete",
+            commandId: CommandId.make("undo-promotion-delete"),
+            projectId,
+            keepThreads: true,
+          },
+          managedFolders,
+        );
+
+        assert.deepEqual(discarded, [projectId]);
+        assert.isTrue(Option.isNone(yield* projects.getById(projectId)));
+        const restored = yield* shellOf(threadId);
+        assert.equal(restored?.projectId, SCRATCH_PROJECT_ID);
+        assert.equal(restored?.worktreePath, folder);
+        assert.isNull(restored?.branch);
+      }),
+  );
+
+  it.effect(
+    "removes a regular project with keepThreads, moving active and archived threads to No project",
+    () =>
+      Effect.gen(function* () {
+        const projects = yield* ProjectService.ProjectService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
+        yield* setup("keep-regular-seed");
+
+        const regularProjectId = ProjectId.make("keep-regular-project");
+        const workspaceRoot = "/tmp/runtime-layer-keep-regular";
+        yield* projects.create({
+          commandId: CommandId.make("keep-regular-project-create"),
+          projectId: regularProjectId,
+          title: "Regular App",
+          workspaceRoot,
+        });
+        const activeId = ThreadId.make("keep-regular-active");
+        const archivedId = ThreadId.make("keep-regular-archived");
+        const worktreeId = ThreadId.make("keep-regular-worktree");
+        for (const [id, worktreePath, branch] of [
+          [activeId, null, "main"],
+          [archivedId, null, "main"],
+          [worktreeId, "/tmp/runtime-layer-keep-regular-wt", "feat/x"],
+        ] as const) {
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${id}-create`),
+            threadId: id,
+            projectId: regularProjectId,
+            title: id,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch,
+            worktreePath,
+          });
+        }
+        yield* orchestrator.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make("keep-regular-archive"),
+          threadId: archivedId,
+        });
+
+        yield* mutateProjectWithClone(
+          projects,
+          { discard: () => Effect.void },
+          {
+            type: "project.delete",
+            commandId: CommandId.make("keep-regular-delete"),
+            projectId: regularProjectId,
+            keepThreads: true,
+          },
+          managedFolders,
+        );
+
+        assert.isTrue(Option.isNone(yield* projects.getById(regularProjectId)));
+        const activeShell = yield* shellOf(activeId);
+        const archivedShell = yield* shellOf(archivedId);
+        const worktreeShell = yield* shellOf(worktreeId);
+        assert.equal(activeShell?.projectId, SCRATCH_PROJECT_ID);
+        assert.equal(activeShell?.worktreePath, workspaceRoot);
+        assert.equal(archivedShell?.projectId, SCRATCH_PROJECT_ID);
+        assert.equal(archivedShell?.worktreePath, workspaceRoot);
+        assert.isNotNull(archivedShell?.archivedAt);
+        assert.equal(worktreeShell?.projectId, SCRATCH_PROJECT_ID);
+        assert.equal(worktreeShell?.worktreePath, "/tmp/runtime-layer-keep-regular-wt");
+        assert.equal(worktreeShell?.worktreeRepositoryRoot, workspaceRoot);
+        assert.equal(worktreeShell?.branch, "feat/x");
+      }),
+  );
+
+  it.effect(
+    "moves a thread and its owned side chat between projects and back while leaving forks behind",
+    () =>
+      Effect.gen(function* () {
+        const promotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;
+        const projects = yield* ProjectService.ProjectService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const { folder, createThread } = yield* setup("move-to-project");
+        yield* fileSystem.makeDirectory(folder, { recursive: true });
+        yield* Effect.addFinalizer(() =>
+          fileSystem.remove(folder, { recursive: true }).pipe(Effect.ignore),
+        );
+        const rootId = yield* createThread("root", folder);
+        const targetProjectId = ProjectId.make("move-target-repo");
+        const secondProjectId = ProjectId.make("move-second-repo");
+        yield* projects.create({
+          commandId: CommandId.make("move-target-repo-create"),
+          projectId: targetProjectId,
+          title: "Target Repo",
+          workspaceRoot: "/tmp/runtime-layer-move-target-repo",
+        });
+        yield* projects.create({
+          commandId: CommandId.make("move-second-repo-create"),
+          projectId: secondProjectId,
+          title: "Second Repo",
+          workspaceRoot: "/tmp/runtime-layer-move-second-repo",
+        });
+        // Complete one turn on root so we can create a real independent top-level fork alongside an owned side chat.
+        const eventSink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("move-root-seed-msg"),
+          threadId: rootId,
+          messageId: MessageId.make("move-root-seed-msg"),
+          text: "Seed turn",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        });
+        const seededRun = (yield* orchestrator.getThreadProjection(rootId)).runs[0]!;
+        yield* eventSink.commitCommand({
+          commandId: CommandId.make("move-root-seed-complete"),
+          commandType: "thread.session.set",
+          threadId: rootId,
+          acceptedAt: now,
+          effects: [],
+          events: [
+            {
+              id: EventId.make("move-root-seed-complete-event"),
+              type: "run.updated",
+              threadId: rootId,
+              runId: seededRun.id,
+              providerInstanceId: seededRun.providerInstanceId,
+              occurredAt: now,
+              payload: { ...seededRun, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        // Create both an owned side chat and an independent top-level fork of root.
+        const sideChatId = ThreadId.make("move-side-chat");
+        const independentForkId = ThreadId.make("move-independent-fork");
+        yield* orchestrator.dispatch({
+          type: "thread.fork",
+          commandId: CommandId.make("move-side-chat-fork"),
+          sourceThreadId: rootId,
+          targetThreadId: sideChatId,
+          title: "Side chat",
+          sourcePoint: { type: "latest_stable" },
+          sideChat: true,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.fork",
+          commandId: CommandId.make("move-independent-fork-cmd"),
+          sourceThreadId: rootId,
+          targetThreadId: independentForkId,
+          title: "Independent fork",
+          sourcePoint: { type: "run", runId: seededRun.id },
+          sideChat: false,
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        const movedResult = yield* promotion.moveToProject({
+          threadId: rootId,
+          projectId: targetProjectId,
+        });
+        assert.equal(movedResult.projectId, targetProjectId);
+        assert.equal(movedResult.undo?.projectId, SCRATCH_PROJECT_ID);
+        assert.isString(movedResult.undo?.token);
+
+        assert.equal((yield* shellOf(rootId))?.projectId, targetProjectId);
+        assert.isNull((yield* shellOf(rootId))?.worktreePath);
+        assert.equal((yield* shellOf(rootId))?.branch, "main");
+        assert.equal((yield* shellOf(sideChatId))?.projectId, targetProjectId);
+        assert.isNull((yield* shellOf(sideChatId))?.worktreePath);
+        // Independent fork stays behind in No project.
+        assert.equal((yield* shellOf(independentForkId))?.projectId, SCRATCH_PROJECT_ID);
+        assert.equal((yield* shellOf(independentForkId))?.worktreePath, folder);
+
+        // Moving a side chat directly is rejected.
+        const sideChatMoveError = yield* promotion
+          .moveToProject({ threadId: sideChatId, projectId: secondProjectId })
+          .pipe(Effect.flip);
+        assert.equal(
+          sideChatMoveError.message,
+          "Only top-level threads can be moved to a project.",
+        );
+
+        // Moving into the same project is rejected.
+        const sameProjectError = yield* promotion
+          .moveToProject({ threadId: rootId, projectId: targetProjectId })
+          .pipe(Effect.flip);
+        assert.equal(sameProjectError.message, "Thread is already in that project.");
+
+        // Moving into an archived project is rejected server-side.
+        const archivedProjectId = ProjectId.make("move-archived-repo");
+        yield* projects.create({
+          commandId: CommandId.make("move-archived-repo-create"),
+          projectId: archivedProjectId,
+          title: "Archived Repo",
+          workspaceRoot: "/tmp/runtime-layer-move-archived-repo",
+        });
+        yield* projects.update({
+          commandId: CommandId.make("move-archived-repo-archive"),
+          projectId: archivedProjectId,
+          archived: true,
+        });
+        const archivedMoveError = yield* promotion
+          .moveToProject({ threadId: rootId, projectId: archivedProjectId })
+          .pipe(Effect.flip);
+        assert.equal(archivedMoveError.message, "Cannot move a thread into an archived project.");
+
+        // Unknown undo token is rejected.
+        const badTokenError = yield* promotion
+          .moveToProject({
+            threadId: rootId,
+            projectId: SCRATCH_PROJECT_ID,
+            undoToken: "not-a-real-token",
+          })
+          .pipe(Effect.flip);
+        assert.equal(badTokenError.message, "This move can no longer be undone.");
+
+        // Undo restores the root and side chat back to No project and their original scratch folder, consuming the token.
+        yield* promotion.moveToProject({
+          threadId: rootId,
+          projectId: movedResult.undo!.projectId,
+          undoToken: movedResult.undo!.token,
+        });
+        assert.equal((yield* shellOf(rootId))?.projectId, SCRATCH_PROJECT_ID);
+        assert.equal((yield* shellOf(rootId))?.worktreePath, folder);
+        assert.isNull((yield* shellOf(rootId))?.branch);
+        assert.equal((yield* shellOf(sideChatId))?.projectId, SCRATCH_PROJECT_ID);
+        assert.equal((yield* shellOf(sideChatId))?.worktreePath, folder);
+
+        // Regular project -> second project -> No project (projectId: null) works cleanly.
+        yield* promotion.moveToProject({ threadId: rootId, projectId: targetProjectId });
+        yield* promotion.moveToProject({ threadId: rootId, projectId: secondProjectId });
+        assert.equal((yield* shellOf(rootId))?.projectId, secondProjectId);
+        yield* promotion.moveToProject({ threadId: rootId, projectId: null });
+        assert.equal((yield* shellOf(rootId))?.projectId, SCRATCH_PROJECT_ID);
+        assert.equal((yield* shellOf(rootId))?.worktreePath, "/tmp/runtime-layer-move-second-repo");
+
+        // Unmaterialized No project thread (worktreePath: null) -> regular project -> Undo succeeds cleanly.
+        const nullPathScratchId = ThreadId.make("move-null-path-scratch");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("move-null-path-scratch-create"),
+          threadId: nullPathScratchId,
+          projectId: SCRATCH_PROJECT_ID,
+          title: "Unmaterialized Scratch",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        const nullPathMoved = yield* promotion.moveToProject({
+          threadId: nullPathScratchId,
+          projectId: targetProjectId,
+        });
+        yield* promotion.moveToProject({
+          threadId: nullPathScratchId,
+          projectId: nullPathMoved.undo!.projectId,
+          undoToken: nullPathMoved.undo!.token,
+        });
+        assert.equal((yield* shellOf(nullPathScratchId))?.projectId, SCRATCH_PROJECT_ID);
+        assert.isNull((yield* shellOf(nullPathScratchId))?.worktreePath);
+
+        // Non-scratch No project thread (e.g. kept from a deleted project) -> Project B -> Undo restores prior folder and branch.
+        const oldRepoDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "runtime-layer-kept-old-repo-",
+        });
+        const keptThreadId = ThreadId.make("move-kept-non-scratch-thread");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("move-kept-non-scratch-create"),
+          threadId: keptThreadId,
+          projectId: SCRATCH_PROJECT_ID,
+          title: "Kept Non-Scratch",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: "dev",
+          worktreePath: oldRepoDir,
+        });
+        const keptMoved = yield* promotion.moveToProject({
+          threadId: keptThreadId,
+          projectId: targetProjectId,
+        });
+        assert.equal((yield* shellOf(keptThreadId))?.projectId, targetProjectId);
+        assert.isNull((yield* shellOf(keptThreadId))?.worktreePath);
+        assert.equal((yield* shellOf(keptThreadId))?.branch, "main");
+        yield* promotion.moveToProject({
+          threadId: keptThreadId,
+          projectId: keptMoved.undo!.projectId,
+          undoToken: keptMoved.undo!.token,
+        });
+        assert.equal((yield* shellOf(keptThreadId))?.projectId, SCRATCH_PROJECT_ID);
+        assert.equal((yield* shellOf(keptThreadId))?.worktreePath, oldRepoDir);
+        assert.equal((yield* shellOf(keptThreadId))?.branch, "dev");
+
+        // Linked Git worktree: blocks other projects, preserves worktree/repo/branch/session on No project + Undo, and blocks kept worktree moving to another project.
+        const wtOwnerDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "runtime-layer-wt-owner-",
+        });
+        const wtDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "runtime-layer-wt-checkout-",
+        });
+        const wtGitAdminDir = `${wtOwnerDir}/.git/worktrees/feat-wt`;
+        yield* fileSystem.makeDirectory(wtGitAdminDir, { recursive: true });
+        yield* fileSystem.writeFileString(`${wtGitAdminDir}/commondir`, "../..\n");
+        yield* fileSystem.writeFileString(`${wtDir}/.git`, `gitdir: ${wtGitAdminDir}\n`);
+        const wtOwnerProjectId = ProjectId.make("move-wt-owner-project");
+        yield* projects.create({
+          commandId: CommandId.make("move-wt-owner-create"),
+          projectId: wtOwnerProjectId,
+          title: "WT Owner",
+          workspaceRoot: wtOwnerDir,
+        });
+        const wtThreadId = ThreadId.make("move-linked-wt-thread");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("move-linked-wt-create"),
+          threadId: wtThreadId,
+          projectId: wtOwnerProjectId,
+          title: "Linked WT",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: "feat/wt",
+          worktreePath: wtDir,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("move-linked-wt-base-branch"),
+          threadId: wtThreadId,
+          baseBranch: "main",
+        });
+        const wtSessionId = ProviderSessionId.make("move-linked-wt-session");
+        yield* eventSink.commitCommand({
+          commandId: CommandId.make("move-linked-wt-session-attach"),
+          commandType: "thread.session.set",
+          threadId: wtThreadId,
+          acceptedAt: now,
+          effects: [],
+          events: [
+            {
+              id: EventId.make("move-linked-wt-session-event"),
+              type: "provider-session.attached",
+              threadId: wtThreadId,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: wtSessionId,
+                driver: ProviderDriverKind.make("codex"),
+                providerInstanceId: modelSelection.instanceId,
+                status: "ready",
+                cwd: wtDir,
+                model: modelSelection.model,
+                capabilities: CodexProviderCapabilitiesV2,
+                createdAt: now,
+                updatedAt: now,
+                lastError: null,
+              },
+            },
+          ],
+        });
+        const wtMoveError = yield* promotion
+          .moveToProject({ threadId: wtThreadId, projectId: secondProjectId })
+          .pipe(Effect.flip);
+        assert.include(wtMoveError.message, "Git worktree");
+
+        // Move linked worktree thread to No project: preserves worktree, repository root, branch, baseBranch, and live session.
+        const wtMovedToScratch = yield* promotion.moveToProject({
+          threadId: wtThreadId,
+          projectId: null,
+        });
+        const wtInScratch = yield* orchestrator.getThreadProjection(wtThreadId);
+        assert.equal(wtInScratch.thread.projectId, SCRATCH_PROJECT_ID);
+        assert.equal(wtInScratch.thread.worktreePath, wtDir);
+        assert.equal(wtInScratch.thread.worktreeRepositoryRoot, wtOwnerDir);
+        assert.equal(wtInScratch.thread.branch, "feat/wt");
+        assert.equal(wtInScratch.thread.baseBranch, "main");
+        assert.equal(
+          wtInScratch.providerSessions.find((session) => session.id === wtSessionId)?.status,
+          "ready",
+        );
+
+        // Even while in No project, moving the linked worktree to a different repo is rejected.
+        const wtScratchToOtherError = yield* promotion
+          .moveToProject({ threadId: wtThreadId, projectId: secondProjectId })
+          .pipe(Effect.flip);
+        assert.include(wtScratchToOtherError.message, "Git worktree");
+
+        // Undo restores the linked worktree back to its owning project without losing worktree, branch, baseBranch, or session.
+        yield* promotion.moveToProject({
+          threadId: wtThreadId,
+          projectId: wtMovedToScratch.undo!.projectId,
+          undoToken: wtMovedToScratch.undo!.token,
+        });
+        const wtAfterUndo = yield* orchestrator.getThreadProjection(wtThreadId);
+        assert.equal(wtAfterUndo.thread.projectId, wtOwnerProjectId);
+        assert.equal(wtAfterUndo.thread.worktreePath, wtDir);
+        assert.isNull(wtAfterUndo.thread.worktreeRepositoryRoot);
+        assert.equal(wtAfterUndo.thread.branch, "feat/wt");
+        assert.equal(wtAfterUndo.thread.baseBranch, "main");
+        assert.equal(
+          wtAfterUndo.providerSessions.find((session) => session.id === wtSessionId)?.status,
+          "ready",
+        );
+
+        // Bare worktree container (`<root>/.git` -> `.bare`): moving to No project and back without Undo preserves the worktree.
+        const bareContainerDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "runtime-layer-bare-container-",
+        });
+        const bareWtDir = `${bareContainerDir}/wt-feat`;
+        const bareGitAdminDir = `${bareContainerDir}/.bare/worktrees/wt-feat`;
+        yield* fileSystem.makeDirectory(bareGitAdminDir, { recursive: true });
+        yield* fileSystem.makeDirectory(bareWtDir, { recursive: true });
+        yield* fileSystem.writeFileString(`${bareContainerDir}/.git`, "gitdir: .bare\n");
+        yield* fileSystem.writeFileString(`${bareGitAdminDir}/commondir`, "../..\n");
+        yield* fileSystem.writeFileString(`${bareWtDir}/.git`, `gitdir: ${bareGitAdminDir}\n`);
+        const bareProjectId = ProjectId.make("move-bare-container-project");
+        yield* projects.create({
+          commandId: CommandId.make("move-bare-container-create"),
+          projectId: bareProjectId,
+          title: "Bare Container",
+          workspaceRoot: bareContainerDir,
+        });
+        const bareThreadId = ThreadId.make("move-bare-wt-thread");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("move-bare-wt-create"),
+          threadId: bareThreadId,
+          projectId: bareProjectId,
+          title: "Bare WT",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: "feat/bare",
+          worktreePath: bareWtDir,
+        });
+        yield* promotion.moveToProject({ threadId: bareThreadId, projectId: null });
+        assert.equal((yield* shellOf(bareThreadId))?.worktreeRepositoryRoot, bareContainerDir);
+        yield* promotion.moveToProject({ threadId: bareThreadId, projectId: bareProjectId });
+        assert.equal((yield* shellOf(bareThreadId))?.projectId, bareProjectId);
+        assert.equal((yield* shellOf(bareThreadId))?.worktreePath, bareWtDir);
+        assert.isUndefined((yield* shellOf(bareThreadId))?.worktreeRepositoryRoot);
+
+        // Owned descendant in a linked Git worktree blocks moving its parent to another project.
+        const parentMainId = ThreadId.make("move-parent-main-with-wt-child");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("move-parent-main-create"),
+          threadId: parentMainId,
+          projectId: wtOwnerProjectId,
+          title: "Main Parent",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: "main",
+          worktreePath: null,
+        });
+        const parentProjection = yield* orchestrator.getThreadProjection(parentMainId);
+        const childWtId = ThreadId.make("move-child-wt");
+        yield* eventSink.commitCommand({
+          commandId: CommandId.make("move-child-wt-create"),
+          commandType: "thread.create",
+          threadId: childWtId,
+          acceptedAt: now,
+          effects: [],
+          events: [
+            {
+              id: EventId.make("move-child-wt-create-event"),
+              type: "thread.created",
+              threadId: childWtId,
+              occurredAt: now,
+              payload: {
+                ...parentProjection.thread,
+                id: childWtId,
+                title: "Child WT",
+                branch: "feat/child-wt",
+                worktreePath: wtDir,
+                lineage: {
+                  rootThreadId: parentMainId,
+                  parentThreadId: parentMainId,
+                  relationshipToParent: "subagent",
+                  sideChat: false,
+                },
+              },
+            },
+          ],
+        });
+        const childWtBlocked = yield* promotion
+          .moveToProject({ threadId: parentMainId, projectId: secondProjectId })
+          .pipe(Effect.flip);
+        assert.include(childWtBlocked.message, "Git worktree");
+        assert.equal((yield* shellOf(parentMainId))?.projectId, wtOwnerProjectId);
+        assert.equal((yield* shellOf(childWtId))?.projectId, wtOwnerProjectId);
+
+        // Main-checkout thread from a worktree-backed project moves to No project, returns cleanly,
+        // and can also move to another project (including its main repo) without misattaching its root.
+        const wtBackedProjectDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "runtime-layer-wt-backed-project-",
+        });
+        const wtBackedAdminDir = `${wtOwnerDir}/.git/worktrees/wt-backed-project`;
+        yield* fileSystem.makeDirectory(wtBackedAdminDir, { recursive: true });
+        yield* fileSystem.writeFileString(`${wtBackedAdminDir}/commondir`, "../..\n");
+        yield* fileSystem.writeFileString(
+          `${wtBackedProjectDir}/.git`,
+          `gitdir: ${wtBackedAdminDir}\n`,
+        );
+        const wtBackedProjectId = ProjectId.make("move-wt-backed-project");
+        yield* projects.create({
+          commandId: CommandId.make("move-wt-backed-project-create"),
+          projectId: wtBackedProjectId,
+          title: "Worktree-Backed Project",
+          workspaceRoot: wtBackedProjectDir,
+        });
+        const wtBackedThreadId = ThreadId.make("move-wt-backed-main-thread");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("move-wt-backed-thread-create"),
+          threadId: wtBackedThreadId,
+          projectId: wtBackedProjectId,
+          title: "WT Backed Main",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: "feat/backed",
+          worktreePath: null,
+        });
+        yield* promotion.moveToProject({ threadId: wtBackedThreadId, projectId: null });
+        assert.equal((yield* shellOf(wtBackedThreadId))?.projectId, SCRATCH_PROJECT_ID);
+        assert.equal((yield* shellOf(wtBackedThreadId))?.worktreePath, wtBackedProjectDir);
+        assert.isUndefined((yield* shellOf(wtBackedThreadId))?.worktreeRepositoryRoot);
+        // Returning to the same worktree-backed project resets worktreePath to null.
+        yield* promotion.moveToProject({
+          threadId: wtBackedThreadId,
+          projectId: wtBackedProjectId,
+        });
+        assert.equal((yield* shellOf(wtBackedThreadId))?.projectId, wtBackedProjectId);
+        assert.isNull((yield* shellOf(wtBackedThreadId))?.worktreePath);
+        // Moving to No project and then to the parent main-repo project re-targets cleanly without misattaching.
+        yield* promotion.moveToProject({ threadId: wtBackedThreadId, projectId: null });
+        yield* promotion.moveToProject({
+          threadId: wtBackedThreadId,
+          projectId: wtOwnerProjectId,
+        });
+        assert.equal((yield* shellOf(wtBackedThreadId))?.projectId, wtOwnerProjectId);
+        assert.isNull((yield* shellOf(wtBackedThreadId))?.worktreePath);
+
+        // Thread-owned worktree created under a worktree-backed project can move to No project
+        // and then cleanly into the underlying main repository project.
+        const wtFromWtBackedId = ThreadId.make("move-wt-from-wt-backed-thread");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("move-wt-from-wt-backed-create"),
+          threadId: wtFromWtBackedId,
+          projectId: wtBackedProjectId,
+          title: "WT Under WT-Backed Project",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: "feat/wt",
+          worktreePath: wtDir,
+        });
+        yield* promotion.moveToProject({ threadId: wtFromWtBackedId, projectId: null });
+        assert.equal(
+          (yield* shellOf(wtFromWtBackedId))?.worktreeRepositoryRoot,
+          wtBackedProjectDir,
+        );
+        yield* promotion.moveToProject({
+          threadId: wtFromWtBackedId,
+          projectId: wtOwnerProjectId,
+        });
+        assert.equal((yield* shellOf(wtFromWtBackedId))?.projectId, wtOwnerProjectId);
+        assert.equal((yield* shellOf(wtFromWtBackedId))?.worktreePath, wtDir);
+        assert.isUndefined((yield* shellOf(wtFromWtBackedId))?.worktreeRepositoryRoot);
+
+        // Stale Undo token is rejected if the thread subsequently moved again or acquired a worktree.
+        const staleUndoMove = yield* promotion.moveToProject({
+          threadId: wtBackedThreadId,
+          projectId: targetProjectId,
+        });
+        yield* promotion.moveToProject({
+          threadId: wtBackedThreadId,
+          projectId: secondProjectId,
+        });
+        const staleAfterMove = yield* promotion
+          .moveToProject({
+            threadId: wtBackedThreadId,
+            projectId: staleUndoMove.undo!.projectId,
+            undoToken: staleUndoMove.undo!.token,
+          })
+          .pipe(Effect.flip);
+        assert.include(staleAfterMove.message, "no longer be undone");
+
+        const handoffUndoMove = yield* promotion.moveToProject({
+          threadId: wtBackedThreadId,
+          projectId: wtOwnerProjectId,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("move-stale-undo-worktree-handoff"),
+          threadId: wtBackedThreadId,
+          worktreePath: wtDir,
+        });
+        const staleAfterHandoff = yield* promotion
+          .moveToProject({
+            threadId: wtBackedThreadId,
+            projectId: handoffUndoMove.undo!.projectId,
+            undoToken: handoffUndoMove.undo!.token,
+          })
+          .pipe(Effect.flip);
+        assert.include(staleAfterHandoff.message, "no longer be undone");
+        assert.equal((yield* shellOf(wtBackedThreadId))?.worktreePath, wtDir);
+      }),
+  );
+
+  it.effect(
+    "detaches live provider sessions when cwd changes, preserves them when cwd is unchanged, and guards delegated tasks",
+    () =>
+      Effect.gen(function* () {
+        const promotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;
+        const projects = yield* ProjectService.ProjectService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
+        const { folder, createThread } = yield* setup("session-detach-guards");
+        const threadId = yield* createThread("live-session", folder);
+        const targetProjectId = ProjectId.make("session-detach-target");
+        yield* projects.create({
+          commandId: CommandId.make("session-detach-target-create"),
+          projectId: targetProjectId,
+          title: "Detach Target",
+          workspaceRoot: "/tmp/runtime-layer-detach-target",
+        });
+
+        const now = yield* DateTime.now;
+        const sessionId = ProviderSessionId.make("session-detach-live-1");
+        yield* eventSink.commitCommand({
+          commandId: CommandId.make("session-detach-attach"),
+          commandType: "thread.session.set",
+          threadId,
+          acceptedAt: now,
+          effects: [],
+          events: [
+            {
+              id: EventId.make("session-detach-attach-event"),
+              type: "provider-session.attached",
+              threadId,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: sessionId,
+                driver: ProviderDriverKind.make("codex"),
+                providerInstanceId: modelSelection.instanceId,
+                status: "ready",
+                cwd: folder,
+                model: modelSelection.model,
+                capabilities: CodexProviderCapabilitiesV2,
+                createdAt: now,
+                updatedAt: now,
+                lastError: null,
+              },
+            },
+          ],
+        });
+
+        // Moving to a project with a different cwd detaches the live provider session.
+        yield* promotion.moveToProject({ threadId, projectId: targetProjectId });
+        const afterMove = yield* orchestrator.getThreadProjection(threadId);
+        assert.isUndefined(afterMove.providerSessions.find((session) => session.id === sessionId));
+
+        // Attach a fresh live session in targetProjectId; deleting with keepThreads preserves cwd so the session stays ready.
+        const keptSessionId = ProviderSessionId.make("session-keep-live-2");
+        yield* eventSink.commitCommand({
+          commandId: CommandId.make("session-keep-attach"),
+          commandType: "thread.session.set",
+          threadId,
+          acceptedAt: now,
+          effects: [],
+          events: [
+            {
+              id: EventId.make("session-keep-attach-event"),
+              type: "provider-session.attached",
+              threadId,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: keptSessionId,
+                driver: ProviderDriverKind.make("codex"),
+                providerInstanceId: modelSelection.instanceId,
+                status: "ready",
+                cwd: "/tmp/runtime-layer-detach-target",
+                model: modelSelection.model,
+                capabilities: CodexProviderCapabilitiesV2,
+                createdAt: now,
+                updatedAt: now,
+                lastError: null,
+              },
+            },
+          ],
+        });
+        yield* mutateProjectWithClone(
+          projects,
+          { discard: () => Effect.void },
+          {
+            type: "project.delete",
+            commandId: CommandId.make("session-keep-delete"),
+            projectId: targetProjectId,
+            keepThreads: true,
+          },
+          managedFolders,
+        );
+        const afterKeepDelete = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(afterKeepDelete.thread.projectId, SCRATCH_PROJECT_ID);
+        assert.equal(
+          afterKeepDelete.providerSessions.find((session) => session.id === keptSessionId)?.status,
+          "ready",
+        );
+
+        // Running delegated tasks block both adopt-folder and thread.project.move under the thread lock.
+        const delegatedRootId = yield* createThread("delegated-guard", folder);
+        const adoptProjectId = ProjectId.make("delegated-adopt-project");
+        yield* projects.create({
+          commandId: CommandId.make("delegated-adopt-project-create"),
+          projectId: adoptProjectId,
+          title: "Adopt Target",
+          workspaceRoot: folder,
+        });
+        const delegatedNodeId = NodeId.make("delegated-guard-node");
+        const delegatedRunId = RunId.make("delegated-guard-run");
+        yield* eventSink.commitCommand({
+          commandId: CommandId.make("delegated-guard-subagent"),
+          commandType: "thread.session.set",
+          threadId: delegatedRootId,
+          acceptedAt: now,
+          effects: [],
+          events: [
+            {
+              id: EventId.make("delegated-guard-subagent-event"),
+              type: "subagent.updated",
+              threadId: delegatedRootId,
+              runId: delegatedRunId,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: delegatedNodeId,
+                threadId: delegatedRootId,
+                runId: delegatedRunId,
+                parentNodeId: NodeId.make("delegated-guard-parent"),
+                origin: "app_owned",
+                createdBy: "agent",
+                driver: ProviderDriverKind.make("codex"),
+                providerInstanceId: modelSelection.instanceId,
+                providerThreadId: null,
+                childThreadId: ThreadId.make("delegated-guard-child"),
+                nativeTaskRef: null,
+                prompt: "Working child",
+                title: "Working child",
+                model: null,
+                status: "running",
+                result: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+        const adoptBlocked = yield* orchestrator
+          .dispatch({
+            type: "thread.project.adopt-folder",
+            commandId: CommandId.make("delegated-adopt-attempt"),
+            threadId: delegatedRootId,
+            projectId: adoptProjectId,
+          })
+          .pipe(Effect.flip);
+        assert.include(String(adoptBlocked.cause), "running delegated tasks");
+
+        const moveBlocked = yield* orchestrator
+          .dispatch({
+            type: "thread.project.move",
+            commandId: CommandId.make("delegated-move-attempt"),
+            threadId: delegatedRootId,
+            projectId: adoptProjectId,
+            sourceIsScratch: true,
+            targetIsScratch: false,
+          })
+          .pipe(Effect.flip);
+        assert.include(String(moveBlocked.cause), "running delegated tasks");
+
+        // Atomic family move: when either the root OR an owned child has background work, neither member moves.
+        const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const retryRootId = yield* createThread("retry-bg-root", folder);
+        const retrySideChatId = ThreadId.make("retry-bg-side-chat");
+        const retryTargetId = ProjectId.make("retry-bg-target");
+        yield* projects.create({
+          commandId: CommandId.make("retry-bg-target-create"),
+          projectId: retryTargetId,
+          title: "Retry Target",
+          workspaceRoot: "/tmp/runtime-layer-retry-bg-target",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.fork",
+          commandId: CommandId.make("retry-bg-side-chat-fork"),
+          sourceThreadId: retryRootId,
+          targetThreadId: retrySideChatId,
+          title: "Side chat with bg work",
+          sourcePoint: { type: "latest_stable" },
+          sideChat: true,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const rootSessionId = ProviderSessionId.make("retry-bg-root-session");
+        const sideSessionId = ProviderSessionId.make("retry-bg-side-session");
+        for (const [targetId, sessionId, suffix] of [
+          [retryRootId, rootSessionId, "root"],
+          [retrySideChatId, sideSessionId, "side"],
+        ] as const) {
+          yield* eventSink.commitCommand({
+            commandId: CommandId.make(`retry-bg-${suffix}-attach`),
+            commandType: "thread.session.set",
+            threadId: targetId,
+            acceptedAt: now,
+            effects: [],
+            events: [
+              {
+                id: EventId.make(`retry-bg-${suffix}-attach-event`),
+                type: "provider-session.attached",
+                threadId: targetId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: sessionId,
+                  driver: ProviderDriverKind.make("codex"),
+                  providerInstanceId: modelSelection.instanceId,
+                  status: "ready",
+                  cwd: folder,
+                  model: modelSelection.model,
+                  capabilities: {
+                    ...CodexProviderCapabilitiesV2,
+                    sessions: {
+                      ...CodexProviderCapabilitiesV2.sessions,
+                      supportsMultipleProviderThreadsPerSession: false,
+                    },
+                  },
+                  createdAt: now,
+                  updatedAt: now,
+                  lastError: null,
+                },
+              },
+            ],
+          });
+        }
+        let rootHasBackgroundWork = true;
+        let childHasBackgroundWork = false;
+        const getSessionSpy = vi.spyOn(sessions, "get").mockImplementation((id) => {
+          if (id === rootSessionId) {
+            return Effect.succeedSome({
+              hasPendingBackgroundWork: Effect.sync(() => rootHasBackgroundWork),
+            } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime);
+          }
+          if (id === sideSessionId) {
+            return Effect.succeedSome({
+              hasPendingBackgroundWork: Effect.sync(() => childHasBackgroundWork),
+            } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime);
+          }
+          return Effect.succeedNone;
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(() => getSessionSpy.mockRestore()));
+
+        // Root has background work while side chat is idle: side chat must NOT move ahead of root.
+        const rootBgBlocked = yield* promotion
+          .moveToProject({ threadId: retryRootId, projectId: retryTargetId })
+          .pipe(Effect.flip);
+        assert.include(rootBgBlocked.message, "background agents or commands");
+        assert.equal((yield* shellOf(retryRootId))?.projectId, SCRATCH_PROJECT_ID);
+        assert.equal((yield* shellOf(retrySideChatId))?.projectId, SCRATCH_PROJECT_ID);
+
+        // Child has background work while root is idle: neither member moves.
+        rootHasBackgroundWork = false;
+        childHasBackgroundWork = true;
+        const childBgBlocked = yield* promotion
+          .moveToProject({ threadId: retryRootId, projectId: retryTargetId })
+          .pipe(Effect.flip);
+        assert.include(childBgBlocked.message, "background agents or commands");
+        assert.equal((yield* shellOf(retryRootId))?.projectId, SCRATCH_PROJECT_ID);
+        assert.equal((yield* shellOf(retrySideChatId))?.projectId, SCRATCH_PROJECT_ID);
+
+        // Once both are clear, the entire family moves atomically.
+        childHasBackgroundWork = false;
+        yield* promotion.moveToProject({ threadId: retryRootId, projectId: retryTargetId });
+        assert.equal((yield* shellOf(retryRootId))?.projectId, retryTargetId);
+        assert.equal((yield* shellOf(retrySideChatId))?.projectId, retryTargetId);
+      }),
+  );
+
+  it.effect(
+    "does not materialize No project on empty, missing, or busy project deletes with keepThreads",
+    () =>
+      Effect.gen(function* () {
+        const projects = yield* ProjectService.ProjectService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        yield* setup("lazy-scratch-seed");
+
+        let ensureCalls = 0;
+        const countingFolders = {
+          ensureScratchProject: Effect.sync(() => {
+            ensureCalls += 1;
+            return { projectId: SCRATCH_PROJECT_ID };
+          }),
+          isScratchProject: (id: ProjectId) => Effect.succeed(id === SCRATCH_PROJECT_ID),
+        };
+
+        // 1. Missing project
+        const missingErr = yield* mutateProjectWithClone(
+          projects,
+          { discard: () => Effect.void },
+          {
+            type: "project.delete",
+            commandId: CommandId.make("lazy-missing-delete"),
+            projectId: ProjectId.make("nonexistent-project"),
+            keepThreads: true,
+          },
+          countingFolders,
+        ).pipe(Effect.flip);
+        assert.equal(missingErr._tag, "ProjectNotFoundError");
+        assert.equal(ensureCalls, 0);
+
+        // 2. Empty project
+        const emptyProjectId = ProjectId.make("lazy-empty-project");
+        yield* projects.create({
+          commandId: CommandId.make("lazy-empty-create"),
+          projectId: emptyProjectId,
+          title: "Empty",
+          workspaceRoot: "/tmp/runtime-layer-lazy-empty",
+        });
+        yield* mutateProjectWithClone(
+          projects,
+          { discard: () => Effect.void },
+          {
+            type: "project.delete",
+            commandId: CommandId.make("lazy-empty-delete"),
+            projectId: emptyProjectId,
+            keepThreads: true,
+          },
+          countingFolders,
+        );
+        assert.equal(ensureCalls, 0);
+
+        // 3. Busy project
+        const busyProjectId = ProjectId.make("lazy-busy-project");
+        yield* projects.create({
+          commandId: CommandId.make("lazy-busy-create"),
+          projectId: busyProjectId,
+          title: "Busy",
+          workspaceRoot: "/tmp/runtime-layer-lazy-busy",
+        });
+        const busyThreadId = ThreadId.make("lazy-busy-thread");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("lazy-busy-thread-create"),
+          threadId: busyThreadId,
+          projectId: busyProjectId,
+          title: "Busy",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("lazy-busy-msg"),
+          threadId: busyThreadId,
+          messageId: MessageId.make("lazy-busy-msg"),
+          text: "Working...",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        });
+        const busyErr = yield* mutateProjectWithClone(
+          projects,
+          { discard: () => Effect.void },
+          {
+            type: "project.delete",
+            commandId: CommandId.make("lazy-busy-delete"),
+            projectId: busyProjectId,
+            keepThreads: true,
+          },
+          countingFolders,
+        ).pipe(Effect.flip);
+        assert.equal(busyErr._tag, "ProjectInvalidError");
+        assert.equal(ensureCalls, 0);
+      }),
+  );
+
+  it.effect("refuses keepThreads delete and moveToProject while a thread is still working", () =>
+    Effect.gen(function* () {
+      const promotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;
+      const projects = yield* ProjectService.ProjectService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
+      const { folder, createThread } = yield* setup("busy-guards");
+      const scratchBusyId = yield* createThread("busy", folder);
+      const targetProjectId = ProjectId.make("busy-guard-target");
+      yield* projects.create({
+        commandId: CommandId.make("busy-guard-target-create"),
+        projectId: targetProjectId,
+        title: "Busy Target",
+        workspaceRoot: "/tmp/runtime-layer-busy-guard-target",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("busy-guard-scratch-msg"),
+        threadId: scratchBusyId,
+        messageId: MessageId.make("busy-guard-scratch-msg"),
+        text: "Still working.",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+      });
+
+      const moveError = yield* promotion
+        .moveToProject({ threadId: scratchBusyId, projectId: targetProjectId })
+        .pipe(Effect.flip);
+      assert.include(moveError.message, "still working");
+
+      const regularIdleId = ThreadId.make("busy-guard-regular-idle");
+      const regularBusyId = ThreadId.make("busy-guard-regular-thread");
+      for (const [id, title] of [
+        [regularIdleId, "Idle Regular"],
+        [regularBusyId, "Busy Regular"],
+      ] as const) {
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${id}-create`),
+          threadId: id,
+          projectId: targetProjectId,
+          title,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+      }
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("busy-guard-regular-msg"),
+        threadId: regularBusyId,
+        messageId: MessageId.make("busy-guard-regular-msg"),
+        text: "Still working.",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+      });
+
+      const deleteError = yield* mutateProjectWithClone(
+        projects,
+        { discard: () => Effect.void },
+        {
+          type: "project.delete",
+          commandId: CommandId.make("busy-guard-delete"),
+          projectId: targetProjectId,
+          keepThreads: true,
+        },
+        managedFolders,
+      ).pipe(Effect.flip);
+      assert.equal(deleteError._tag, "ProjectInvalidError");
+      assert.include(deleteError.message, "still working");
+      // Atomic keepThreads delete: idle thread A stays in the source project when thread B is busy.
+      assert.equal((yield* shellOf(regularIdleId))?.projectId, targetProjectId);
+      assert.equal((yield* shellOf(regularBusyId))?.projectId, targetProjectId);
     }),
   );
 });
