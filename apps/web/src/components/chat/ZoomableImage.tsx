@@ -43,12 +43,16 @@ export function ZoomableImage({
   src,
   name,
   mimeType,
+  crossOrigin,
+  onLoad: onImageLoad,
   onError,
   ref,
 }: {
   src: string;
   name: string;
   mimeType?: string | undefined;
+  crossOrigin?: "anonymous" | "use-credentials" | undefined;
+  onLoad?: ((src: string) => void) | undefined;
   onError: () => void;
   ref?: Ref<ZoomableImageHandle>;
 }) {
@@ -242,6 +246,7 @@ export function ZoomableImage({
           name={name}
           mimeType={mimeType}
           src={src}
+          crossOrigin={crossOrigin}
           alt={name}
           draggable={false}
           className="block max-w-none select-none"
@@ -253,6 +258,7 @@ export function ZoomableImage({
               width: event.currentTarget.naturalWidth,
               height: event.currentTarget.naturalHeight,
             });
+            onImageLoad?.(src);
           }}
           onError={onError}
         />

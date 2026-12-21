@@ -21,6 +21,7 @@ import { AsyncResult } from "effect/reactivity";
 import { msg } from "gt-react";
 import { useRef, useState, type ReactElement } from "react";
 
+import { readCachedAssetBlob, storeAssetBlob } from "../../assets/assetBytesCache";
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
 import { readLocalApi } from "../../localApi";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
@@ -31,12 +32,14 @@ import { m } from "../../i18n/messages";
 import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { downloadMedia, readMediaPng } from "./mediaContent";
+import { downloadMediaBlob, mediaBlobToPng, readMediaBlob } from "./mediaContent";
 
 export interface MediaActionSource {
   readonly kind: "image" | "video" | "model";
   readonly name: string;
   readonly src: string | null;
+  /** Stable assetBytesCache key for full-resolution bytes, when available. */
+  readonly cacheKey?: string;
   readonly reference?: MediaReference;
   readonly asset?: { readonly environmentId: EnvironmentId; readonly resource: AssetResource };
   readonly onOpenFile?: () => void;
@@ -79,13 +82,10 @@ export function useMediaActions(source: MediaActionSource) {
     reportFailure: false,
     refresh: true,
   });
-  const actionUrl = async () => {
+  const mintActionUrl = async () => {
     assertCanReadMedia();
     if (!source.asset) {
-      if (!source.src) {
-        throw new Error(m(msg("This media is unavailable. Try reopening the preview.")));
-      }
-      return source.src;
+      throw new Error(m(msg("This media is unavailable. Try reopening the preview.")));
     }
     const { environmentId, resource } = source.asset;
     const connection = readPreparedConnection(environmentId);
@@ -97,8 +97,33 @@ export function useMediaActions(source: MediaActionSource) {
     if (!url) throw new Error(m(msg("The environment returned an invalid media URL.")));
     return url;
   };
+  const readActionBlob = async (): Promise<Blob> => {
+    assertCanReadMedia();
+    if (source.cacheKey !== undefined) {
+      const cached = await readCachedAssetBlob(source.cacheKey);
+      if (cached !== null) {
+        assertCanReadMedia();
+        return cached;
+      }
+    }
+    if (source.src !== null) {
+      try {
+        const blob = await readMediaBlob(source.src);
+        assertCanReadMedia();
+        if (source.cacheKey !== undefined) storeAssetBlob(source.cacheKey, blob);
+        return blob;
+      } catch (error) {
+        if (!source.asset) throw error;
+      }
+    }
+    const url = await mintActionUrl();
+    const blob = await readMediaBlob(url);
+    assertCanReadMedia();
+    if (source.cacheKey !== undefined) storeAssetBlob(source.cacheKey, blob);
+    return blob;
+  };
   const save = async () => {
-    await downloadMedia(await actionUrl(), mediaFileName(source));
+    downloadMediaBlob(await readActionBlob(), mediaFileName(source));
   };
   const copyImage = async () => {
     assertCanReadMedia();
@@ -107,9 +132,9 @@ export function useMediaActions(source: MediaActionSource) {
         m(msg("Image copying is unavailable. Use a secure browser connection or save the image.")),
       );
     }
-    // Start the clipboard write in the user gesture; fetching/decoding may finish later.
+    // Start the clipboard write in the user gesture; reading/decoding may finish later.
     await navigator.clipboard.write([
-      new ClipboardItem({ "image/png": actionUrl().then(readMediaPng) }),
+      new ClipboardItem({ "image/png": readActionBlob().then(mediaBlobToPng) }),
     ]);
   };
   return { save, copyImage, canReadMedia, assertCanReadMedia };

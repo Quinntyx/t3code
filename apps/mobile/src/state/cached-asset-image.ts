@@ -29,11 +29,12 @@ export function useCachedAssetImageUri(
   environmentId: EnvironmentId | null,
   resource: AssetResource | null,
   signedUri: string | null,
+  previewWidth?: number,
 ): string | null {
   const cacheKey =
     environmentId === null || resource === null
       ? undefined
-      : assetImageCacheKey(environmentId, resource);
+      : assetImageCacheKey(environmentId, resource, undefined, previewWidth);
   const known = cacheKey === undefined ? undefined : knownCachePaths.get(cacheKey);
   const [found, setFound] = useState<{ readonly cacheKey: string; readonly uri: string } | null>(
     null,

@@ -13,6 +13,9 @@ import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
 import type { ExpandedImageItem, ExpandedImagePreview } from "./ExpandedImagePreview";
 import { resolveExternalWebLinkHost } from "./externalLinkContextMenu";
 import { useAssetUrlRefresh, useAssetUrlState } from "../../assets/assetUrls";
+import { cacheLoadedAsset } from "../../assets/assetBytesCache";
+import { useCachedAssetSrc } from "../../assets/useCachedAssetSrc";
+import { isSignedAssetUrl } from "@t3tools/client-runtime/state/assets";
 import { OpenMediaLink } from "../media/OpenMediaLink";
 import { MediaActions, type MediaActionSource } from "../media/MediaActions";
 import { MediaVideoPlayer } from "../media/MediaVideoPlayer";
@@ -111,6 +114,17 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
   const index =
     imageCount > 0 ? (((preview.index + imageOffset) % imageCount) + imageCount) % imageCount : 0;
   const item = preview.images[index];
+  const itemCacheKey = item?.type === "video" ? undefined : item?.actionsSource?.cacheKey;
+  const cachedExpandedSrc = useCachedAssetSrc(
+    itemCacheKey,
+    item?.type === "video" ? null : (item?.src ?? null),
+  );
+  const resolvedImageSrc =
+    item?.type === "video"
+      ? (item?.src ?? null)
+      : itemCacheKey === undefined
+        ? (item?.src ?? null)
+        : cachedExpandedSrc;
   const source: MediaActionSource = item?.actionsSource ?? {
     kind: item?.type === "video" ? "video" : "image",
     name: item?.name ?? gt("Media"),
@@ -241,13 +255,19 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
                 </p>
                 {openOriginalLink}
               </ExpandedMediaFailure>
-            ) : (
+            ) : resolvedImageSrc === null ? null : (
               <ZoomableImage
                 ref={zoomableImageRef}
                 key={`${index}:${item.src}`}
-                src={item.src}
+                src={resolvedImageSrc}
+                crossOrigin={isSignedAssetUrl(resolvedImageSrc) ? "anonymous" : undefined}
                 name={item.name}
                 mimeType={itemMimeType(item)}
+                onLoad={
+                  itemCacheKey === undefined
+                    ? undefined
+                    : (loadedSrc) => cacheLoadedAsset(itemCacheKey, loadedSrc)
+                }
                 onError={() => setFailedImageSrc(item.src)}
               />
             )}

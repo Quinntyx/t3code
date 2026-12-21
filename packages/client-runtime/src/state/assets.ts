@@ -57,6 +57,39 @@ function parseAssetCollectionKey(
   }
 }
 
+export const CHAT_IMAGE_PREVIEW_MAX_WIDTH = 1200;
+
+const NON_RESIZABLE_ASSET_EXTENSION = /\.(?:svg|gif|ico)$/i;
+
+export function isSignedAssetUrl(url: string | null | undefined): boolean {
+  if (!url || !/^https?:/i.test(url)) return false;
+  try {
+    return new URL(url).pathname.startsWith("/api/assets/");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Requests a server-resized preview for signed raster asset URLs so inline chat
+ * cards do not transfer multi-megabyte 4K originals. Older servers ignore `w`
+ * and serve the original file unchanged.
+ */
+export function withImagePreviewWidth(
+  url: string,
+  maxWidth: number = CHAT_IMAGE_PREVIEW_MAX_WIDTH,
+): string {
+  if (!isSignedAssetUrl(url)) return url;
+  try {
+    const parsed = new URL(url);
+    if (NON_RESIZABLE_ASSET_EXTENSION.test(parsed.pathname)) return url;
+    parsed.searchParams.set("w", String(maxWidth));
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
+
 export function resolveAssetUrl(httpBaseUrl: string, relativeUrl: string): string | null {
   try {
     return new URL(relativeUrl, httpBaseUrl).toString();

@@ -34,6 +34,7 @@ import { OtlpTracer, OtlpSerialization } from "effect/observability";
 
 import * as ServerConfig from "./config.ts";
 import { ASSET_ROUTE_PREFIX, readMcpAppHtml, resolveAsset } from "./assets/AssetAccess.ts";
+import * as ImagePreviewService from "./assets/ImagePreviewService.ts";
 import { sourceControlMediaResponse } from "./assets/sourceControlMediaResponse.ts";
 import { statMediaFile, streamMediaFile, type OpenMediaFile } from "./assets/MediaFile.ts";
 import {
@@ -173,6 +174,7 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
   rangeHeader?: string,
   ifRangeHeader?: string,
   method: "GET" | "HEAD" = "GET",
+  previewWidth?: number | null,
 ) {
   const headers = assetResponseHeaders(asset.path, asset);
   if (
@@ -219,6 +221,30 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
   if (isMedia) {
     // Without file identity, validators cannot guarantee byte equality; attachments must also expire with their URL.
     headers["Cache-Control"] = "private, no-store";
+  }
+  if (previewWidth != null && !asset.download && !rangeHeader && asset.renderIntent === undefined) {
+    const resolvedMimeType =
+      headers["Content-Type"] ??
+      Option.getOrElse(Mime.getType(asset.path), () => "application/octet-stream");
+    if (ImagePreviewService.isResizableImageMimeType(resolvedMimeType)) {
+      const previewService = yield* Effect.serviceOption(ImagePreviewService.ImagePreviewService);
+      if (Option.isSome(previewService)) {
+        const resized = yield* previewService.value.resizeFile({
+          path: asset.path,
+          mimeType: resolvedMimeType,
+          maxDimension: previewWidth,
+          ...(mediaFile ? { file: mediaFile } : {}),
+        });
+        if (resized !== null) {
+          headers["Content-Type"] = resized.mimeType;
+          headers["Content-Length"] = String(resized.bytes.byteLength);
+          headers["X-T3-Image-Preview"] = "resized";
+          return method === "HEAD"
+            ? HttpServerResponse.empty({ status: 200, headers })
+            : HttpServerResponse.uint8Array(resized.bytes, { headers });
+        }
+      }
+    }
   }
   let status = 200;
   let offset = 0n;
@@ -489,14 +515,36 @@ export const layerAssetRoute = HttpRouter.add(
       return HttpServerResponse.text("Not Found", { status: 404 });
     }
 
-    const asset = yield* resolveAsset(
-      suffix.slice(0, separatorIndex),
-      suffix.slice(separatorIndex + 1),
-    );
+    const token = suffix.slice(0, separatorIndex);
+    const asset = yield* resolveAsset(token, suffix.slice(separatorIndex + 1));
     if (!asset) {
       return HttpServerResponse.text("Not Found", { status: 404 });
     }
+    const previewWidth = ImagePreviewService.parseImagePreviewWidth(
+      url.value.searchParams.get("w"),
+    );
     if (asset.kind === "bytes") {
+      if (previewWidth !== null && ImagePreviewService.isResizableImageMimeType(asset.mimeType)) {
+        const previewService = yield* Effect.serviceOption(ImagePreviewService.ImagePreviewService);
+        if (Option.isSome(previewService)) {
+          const resized = yield* previewService.value.resizeBytes({
+            cacheKey: token,
+            bytes: asset.bytes,
+            mimeType: asset.mimeType,
+            maxDimension: previewWidth,
+          });
+          if (resized !== null) {
+            return HttpServerResponse.uint8Array(resized.bytes, {
+              contentType: resized.mimeType,
+              headers: {
+                "cache-control": "private, max-age=3600",
+                "x-content-type-options": "nosniff",
+                "x-t3-image-preview": "resized",
+              },
+            });
+          }
+        }
+      }
       return HttpServerResponse.uint8Array(asset.bytes, {
         contentType: asset.mimeType,
         headers: { "cache-control": "private, max-age=3600", "x-content-type-options": "nosniff" },
@@ -525,6 +573,7 @@ export const layerAssetRoute = HttpRouter.add(
       request.method === "GET" ? request.headers.range : undefined,
       request.headers["if-range"],
       request.method === "HEAD" ? "HEAD" : "GET",
+      previewWidth,
     ).pipe(
       Effect.orElseSucceed(() => HttpServerResponse.text("Internal Server Error", { status: 500 })),
     );

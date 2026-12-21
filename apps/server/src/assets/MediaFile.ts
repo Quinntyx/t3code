@@ -113,6 +113,23 @@ export const readMediaFileHeader = (filePath: string, file: OpenMediaFile, byteC
     catch: (cause) => new MediaFileReadError({ path: filePath, cause }),
   });
 
+export const readMediaFileBytes = (filePath: string, file: OpenMediaFile, maxBytes: number) =>
+  Effect.tryPromise({
+    try: async () => {
+      const size = Number(file.info.size);
+      if (!Number.isSafeInteger(size) || size < 0 || size > maxBytes) return null;
+      const buffer = new Uint8Array(size);
+      let offset = 0;
+      while (offset < size) {
+        const { bytesRead } = await file.handle.read(buffer, offset, size - offset, offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      return offset === size ? buffer : buffer.subarray(0, offset);
+    },
+    catch: (cause) => new MediaFileReadError({ path: filePath, cause }),
+  });
+
 export const statMediaFile = Effect.fn("statMediaFile")(function* (
   filePath: string,
   file: OpenMediaFile,

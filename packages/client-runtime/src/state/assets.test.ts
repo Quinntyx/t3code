@@ -28,9 +28,12 @@ import { resolveMediaSource } from "../mediaSource.ts";
 import type * as RpcSession from "../rpc/session.ts";
 import {
   ASSET_URL_MAX_IN_FLIGHT,
+  CHAT_IMAGE_PREVIEW_MAX_WIDTH,
   createAssetEnvironmentAtoms,
   createProjectFaviconUrlAtomFamily,
+  isSignedAssetUrl,
   makeRevisionedAssetUrlFamily,
+  withImagePreviewWidth,
 } from "./assets.ts";
 
 describe("project favicon URL cache", () => {
@@ -476,5 +479,34 @@ describe("makeRevisionedAssetUrlFamily", () => {
     settle("file-b");
     expect(url("mutation-4")).toBe("/a/5");
     edited();
+  });
+});
+
+describe("withImagePreviewWidth", () => {
+  it("appends preview width to signed raster asset URLs while preserving fragments", () => {
+    expect(
+      withImagePreviewWidth("https://host.test/api/assets/token.sig/render.png#zoom", 1200),
+    ).toBe("https://host.test/api/assets/token.sig/render.png?w=1200#zoom");
+    expect(withImagePreviewWidth("https://host.test/api/assets/token.sig/photo.jpg")).toBe(
+      `https://host.test/api/assets/token.sig/photo.jpg?w=${CHAT_IMAGE_PREVIEW_MAX_WIDTH}`,
+    );
+  });
+
+  it("leaves non-asset URLs, SVGs, GIFs, and data/blob URLs untouched", () => {
+    expect(withImagePreviewWidth("https://host.test/api/assets/token.sig/icon.svg")).toBe(
+      "https://host.test/api/assets/token.sig/icon.svg",
+    );
+    expect(withImagePreviewWidth("https://host.test/api/assets/token.sig/anim.gif")).toBe(
+      "https://host.test/api/assets/token.sig/anim.gif",
+    );
+    expect(withImagePreviewWidth("https://example.com/photo.png")).toBe(
+      "https://example.com/photo.png",
+    );
+    expect(withImagePreviewWidth("blob:https://app.t3.codes/123")).toBe(
+      "blob:https://app.t3.codes/123",
+    );
+    expect(isSignedAssetUrl("https://host.test/api/assets/tok/a.png")).toBe(true);
+    expect(isSignedAssetUrl("https://example.com/a.png")).toBe(false);
+    expect(isSignedAssetUrl("blob:https://host.test/123")).toBe(false);
   });
 });

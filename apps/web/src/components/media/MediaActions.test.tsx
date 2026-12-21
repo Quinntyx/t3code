@@ -19,8 +19,11 @@ function deferred<T>() {
 const state = vi.hoisted(() => ({
   sessions: new Map<string, Pick<AuthSessionState, "authenticated" | "scopes">>(),
   mint: vi.fn(),
-  download: vi.fn(),
-  png: vi.fn(),
+  readBlob: vi.fn(),
+  downloadBlob: vi.fn(),
+  blobToPng: vi.fn(),
+  readCached: vi.fn(),
+  storeCached: vi.fn(),
   showMenu: vi.fn(),
   openFile: vi.fn(),
   clipboard: vi.fn(),
@@ -58,7 +61,15 @@ vi.mock("../../rpc/atomRegistry", () => ({
     },
   },
 }));
-vi.mock("./mediaContent", () => ({ downloadMedia: state.download, readMediaPng: state.png }));
+vi.mock("../../assets/assetBytesCache", () => ({
+  readCachedAssetBlob: state.readCached,
+  storeAssetBlob: state.storeCached,
+}));
+vi.mock("./mediaContent", () => ({
+  readMediaBlob: state.readBlob,
+  downloadMediaBlob: state.downloadBlob,
+  mediaBlobToPng: state.blobToPng,
+}));
 vi.mock("../ui/tooltip", () => ({
   Tooltip: "Tooltip",
   TooltipTrigger: "TooltipTrigger",
@@ -124,8 +135,11 @@ beforeEach(() => {
   state.mint
     .mockReset()
     .mockResolvedValue(AsyncResult.success({ relativeUrl: "/api/assets/image.png", expiresAt: 1 }));
-  state.download.mockReset().mockResolvedValue(undefined);
-  state.png.mockReset().mockResolvedValue(new Blob(["png"], { type: "image/png" }));
+  state.readBlob.mockReset().mockResolvedValue(new Blob(["png"], { type: "image/png" }));
+  state.downloadBlob.mockReset();
+  state.blobToPng.mockReset().mockImplementation(async (blob: Blob) => blob);
+  state.readCached.mockReset().mockResolvedValue(null);
+  state.storeCached.mockReset();
   state.showMenu.mockReset().mockResolvedValue(null);
   state.openFile.mockReset();
   state.copyText.mockReset().mockResolvedValue(true);
@@ -158,7 +172,7 @@ it.each(["workspace-file", "media-file"] as const)(
     await expect(useMediaActions(source).save()).rejects.toThrow("cannot read host files");
     await expect(useMediaActions(source).copyImage()).rejects.toThrow("cannot read host files");
     expect(state.mint).not.toHaveBeenCalled();
-    expect(state.download).not.toHaveBeenCalled();
+    expect(state.downloadBlob).not.toHaveBeenCalled();
     expect(state.clipboard).not.toHaveBeenCalled();
   },
 );
@@ -179,8 +193,67 @@ it.each(["save", "copy-image", "open-file"])(
     await completed.promise;
 
     expect(state.mint).not.toHaveBeenCalled();
-    expect(state.download).not.toHaveBeenCalled();
+    expect(state.downloadBlob).not.toHaveBeenCalled();
     expect(state.clipboard).not.toHaveBeenCalled();
     expect(state.openFile).not.toHaveBeenCalled();
   },
 );
+
+it("reuses cached asset bytes on copyImage without minting or fetching", async () => {
+  state.sessions.set(environmentId, granted);
+  const cachedBlob = new Blob(["cached-png"], { type: "image/png" });
+  state.readCached.mockResolvedValue(cachedBlob);
+  const source: MediaActionSource = {
+    ...hostSource(),
+    src: "https://host.test/api/assets/existing/image.png",
+    cacheKey: "cache-key-1",
+  };
+
+  await useMediaActions(source).copyImage();
+
+  expect(state.readCached).toHaveBeenCalledWith("cache-key-1");
+  expect(state.mint).not.toHaveBeenCalled();
+  expect(state.readBlob).not.toHaveBeenCalled();
+  expect(state.blobToPng).toHaveBeenCalledWith(cachedBlob);
+  expect(state.clipboard).toHaveBeenCalledOnce();
+});
+
+it("reuses an already-minted source.src without re-minting and caches the fetched bytes", async () => {
+  state.sessions.set(environmentId, granted);
+  const fetchedBlob = new Blob(["fetched-png"], { type: "image/png" });
+  state.readBlob.mockResolvedValue(fetchedBlob);
+  const source: MediaActionSource = {
+    ...hostSource(),
+    src: "https://host.test/api/assets/existing/image.png",
+    cacheKey: "cache-key-2",
+  };
+
+  await useMediaActions(source).copyImage();
+
+  expect(state.mint).not.toHaveBeenCalled();
+  expect(state.readBlob).toHaveBeenCalledWith("https://host.test/api/assets/existing/image.png");
+  expect(state.storeCached).toHaveBeenCalledWith("cache-key-2", fetchedBlob);
+});
+
+it("falls back to minting a fresh asset URL when an existing source.src fails", async () => {
+  state.sessions.set(environmentId, granted);
+  const refreshedBlob = new Blob(["refreshed-png"], { type: "image/png" });
+  state.readBlob
+    .mockRejectedValueOnce(new Error("The file could not be fetched (HTTP 404)."))
+    .mockResolvedValueOnce(refreshedBlob);
+  const source: MediaActionSource = {
+    ...hostSource(),
+    src: "https://host.test/api/assets/expired/image.png",
+    cacheKey: "cache-key-3",
+  };
+
+  await useMediaActions(source).copyImage();
+
+  expect(state.mint).toHaveBeenCalledOnce();
+  expect(state.readBlob).toHaveBeenNthCalledWith(
+    1,
+    "https://host.test/api/assets/expired/image.png",
+  );
+  expect(state.readBlob).toHaveBeenNthCalledWith(2, "https://host.test/api/assets/image.png");
+  expect(state.storeCached).toHaveBeenCalledWith("cache-key-3", refreshedBlob);
+});
