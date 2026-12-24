@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 
 import {
+  AutomationId,
   BotId,
   BotRoomId,
   EnvironmentId,
@@ -152,6 +153,7 @@ export function resolveBotWakeBehavior(
 
 export const EVENT_SOURCE_NAME_MAX_CHARS = 80;
 export const EVENT_LISTENER_NAME_MAX_CHARS = 100;
+const AUTOMATION_NAME_MAX_CHARS = 100;
 export const EVENT_LISTENER_PROMPT_TEMPLATE_MAX_CHARS = 8_000;
 export const EVENT_LISTENER_WAKE_PROMPT_MAX_CHARS = 4_000;
 export const EVENT_TYPE_MAX_CHARS = 120;
@@ -602,6 +604,7 @@ export type EventSourceIconName = typeof EventSourceIconName.Type;
 
 export const EventSource = Schema.Struct({
   id: EventSourceId,
+  automationId: Schema.optional(Schema.NullOr(AutomationId)),
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(EVENT_SOURCE_NAME_MAX_CHARS)),
   icon: Schema.optional(Schema.NullOr(EventSourceIconName)),
   enabled: Schema.Boolean,
@@ -730,6 +733,33 @@ export const EventListenerOwner = Schema.Union([
 ]);
 export type EventListenerOwner = typeof EventListenerOwner.Type;
 
+export const Automation = Schema.Struct({
+  id: AutomationId,
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(AUTOMATION_NAME_MAX_CHARS)),
+  enabled: Schema.Boolean,
+  owner: EventListenerOwner,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+export type Automation = typeof Automation.Type;
+
+export const AutomationCreateInput = Schema.Struct({
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(AUTOMATION_NAME_MAX_CHARS)),
+  enabled: Schema.optional(Schema.Boolean),
+});
+export type AutomationCreateInput = typeof AutomationCreateInput.Type;
+
+export const AutomationMutationResult = Schema.Struct({
+  automation: Automation,
+});
+export type AutomationMutationResult = typeof AutomationMutationResult.Type;
+
+export const AutomationSetEnabledInput = Schema.Struct({
+  automationId: AutomationId,
+  enabled: Schema.Boolean,
+});
+export type AutomationSetEnabledInput = typeof AutomationSetEnabledInput.Type;
+
 export const EventListenerAction = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("bot_inbox"),
@@ -804,6 +834,7 @@ export type EventListenerAction = typeof EventListenerAction.Type;
 
 export const EventListener = Schema.Struct({
   id: EventListenerId,
+  automationId: Schema.optional(Schema.NullOr(AutomationId)),
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(EVENT_LISTENER_NAME_MAX_CHARS)),
   enabled: Schema.Boolean,
   once: Schema.Boolean,
@@ -846,6 +877,7 @@ export const EventBusSubscribeInput = Schema.Struct({
 export type EventBusSubscribeInput = typeof EventBusSubscribeInput.Type;
 
 export const EventBusSnapshot = Schema.Struct({
+  automations: Schema.optional(Schema.Array(Automation)),
   sources: Schema.Array(EventSource),
   listeners: Schema.Array(EventListener),
   upcomingEvents: Schema.Array(StreamEvent),
@@ -940,6 +972,7 @@ export function isEventSourceCompatibleWithListenerScope(
 
 export const EventSourceUpsertInput = Schema.Struct({
   id: Schema.optional(EventSourceId),
+  automationId: Schema.optional(Schema.NullOr(AutomationId)),
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(EVENT_SOURCE_NAME_MAX_CHARS)),
   icon: Schema.optional(Schema.NullOr(EventSourceIconName)),
   enabled: Schema.optional(Schema.Boolean),
@@ -994,6 +1027,7 @@ export type EventSourceTriggerNowResult = typeof EventSourceTriggerNowResult.Typ
 
 export const EventListenerUpsertInput = Schema.Struct({
   id: Schema.optional(EventListenerId),
+  automationId: Schema.optional(Schema.NullOr(AutomationId)),
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(EVENT_LISTENER_NAME_MAX_CHARS)),
   enabled: Schema.optional(Schema.Boolean),
   once: Schema.optional(Schema.Boolean),

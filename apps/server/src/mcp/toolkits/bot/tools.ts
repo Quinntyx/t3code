@@ -1,4 +1,6 @@
 import {
+  Automation,
+  AutomationId,
   BOT_MESSAGE_MAX_CHARS,
   BotId,
   BotMemory,
@@ -301,6 +303,54 @@ const NotifyBotTool = Tool.make("notify_bot", {
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const AutomationCreateTool = Tool.make("automation_create", {
+  description:
+    "Create an Automation container before creating event sources or listeners. Every `event_source_upsert` and `event_listen` call requires the returned automation id as `automationId`.",
+  parameters: Schema.Struct({
+    name: TrimmedNonEmptyString.check(Schema.isMaxLength(100)),
+    enabled: Schema.optional(Schema.Boolean),
+  }),
+  success: Schema.Struct({
+    automation: Automation,
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    BotService.BotService,
+    EventBusService.EventBusService,
+    ThreadManagementService.ThreadManagementService,
+  ],
+})
+  .annotate(Tool.Title, "Create automation")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, false)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const AutomationListTool = Tool.make("automation_list", {
+  description:
+    "List automations owned by this thread or bot. Use an automation id as `automationId` when creating event sources or listeners.",
+  success: Schema.Struct({
+    automations: Schema.Array(Automation),
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    BotService.BotService,
+    EventBusService.EventBusService,
+    ThreadManagementService.ThreadManagementService,
+  ],
+})
+  .annotate(Tool.Title, "List automations")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 const EventEmitTool = Tool.make("event_emit", {
   description:
     "Emit an immediate immutable event into the Event Stream (`urgency` 1..5, default 3). Ordinary threads emit to their own thread scope ('self') or 'global' (requires full-access runtime mode). Persistent bots emit to their own bot scope ('self'), a channel they belong to ('channel' with `roomId`), or 'global' (requires full-access runtime mode). To schedule a future one-shot event or reminder, use `event_schedule` instead.",
@@ -401,8 +451,9 @@ const EventEditTool = Tool.make("event_edit", {
 
 const EventListenTool = Tool.make("event_listen", {
   description:
-    "Register a filter-based event listener for this thread or bot (`minUrgency` 1..5 filters by event urgency). For bot sessions, `whenIdleMinUrgency` (default 3, null disables) and `interruptMinUrgency` (default 5, null disables) control bot wake behavior. Threads may listen to `self` or `global` scopes (`once: true` by default), and may pass `spawnThread` to launch a standalone thread when matching events fire.",
+    "Register a filter-based event listener inside an automation (`automationId` required; create one with `automation_create`). For bot sessions, `whenIdleMinUrgency` (default 3, null disables) and `interruptMinUrgency` (default 5, null disables) control bot wake behavior. Threads may listen to `self` or `global` scopes (`once: true` by default), and may pass `spawnThread` to launch a standalone thread when matching events fire.",
   parameters: Schema.Struct({
+    automationId: AutomationId,
     name: TrimmedNonEmptyString.check(Schema.isMaxLength(EVENT_LISTENER_NAME_MAX_CHARS)),
     scopeKind: Schema.Literals(["self", "global", "channel"]),
     roomId: Schema.optional(BotRoomId),
@@ -513,9 +564,10 @@ const EventCancelListenerTool = Tool.make("event_cancel_listener", {
 
 const EventSourceUpsertTool = Tool.make("event_source_upsert", {
   description:
-    "Create or update a recurring Event Source (`timer_interval`, `timer_fixed_time`, `webhook`, or `mcp_push`) with `defaultUrgency` 1..5. Use `scopeKind: 'self'` in a thread for recurring thread check-ins (survives settlement, paused on archive, cleaned up on delete) or in a bot session for bot-private sources. Pass `autoListen: true` on a thread `self` source to also attach a recurring wake listener on this thread.",
+    "Create or update a recurring Event Source (`timer_interval`, `timer_fixed_time`, `webhook`, or `mcp_push`) inside an automation (`automationId` required; create one with `automation_create`) with `defaultUrgency` 1..5. Use `scopeKind: 'self'` in a thread for recurring thread check-ins (survives settlement, paused on archive, cleaned up on delete) or in a bot session for bot-private sources. Pass `autoListen: true` on a thread `self` source to also attach a recurring wake listener on this thread.",
   parameters: Schema.Struct({
     id: Schema.optional(EventSourceId),
+    automationId: AutomationId,
     name: TrimmedNonEmptyString.check(Schema.isMaxLength(EVENT_SOURCE_NAME_MAX_CHARS)),
     scopeKind: Schema.Literals(["self", "global", "channel"]),
     roomId: Schema.optional(BotRoomId),
@@ -663,6 +715,8 @@ export const BotToolkit = Toolkit.make(
   BotListThreadsTool,
   BotResetContextTool,
   NotifyBotTool,
+  AutomationCreateTool,
+  AutomationListTool,
   EventEmitTool,
   EventScheduleTool,
   EventEditTool,

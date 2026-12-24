@@ -2334,3 +2334,131 @@ it.effect(
       expect(afterPrune.event.seq ?? 0).toBeGreaterThan(seqBeforePrune);
     }).pipe(Effect.provide(makeEventBusTestLayer())),
 );
+
+it.effect("groups sources and listeners under an automation and toggles the whole container", () =>
+  Effect.gen(function* () {
+    const bus = yield* userEventBus;
+    const thread = ThreadId.make("thread:automation-owner");
+    const otherThread = ThreadId.make("thread:automation-other");
+    const owner = { kind: "thread", threadId: thread } as const;
+    const created = yield* bus.createAutomation(
+      { name: "Morning ops" },
+      { authority: { kind: "user" }, owner },
+    );
+    expect(created.automation.enabled).toBe(true);
+    expect(created.automation.owner).toEqual(owner);
+
+    const listed = yield* bus.listAutomationsForOwner(owner);
+    expect(listed.map((automation) => automation.id)).toEqual([created.automation.id]);
+
+    // Agent-owned callers cannot attach parts to another owner's automation.
+    const deniedSource = yield* bus
+      .upsertSource(
+        {
+          automationId: created.automation.id,
+          name: "Denied source",
+          scope: { kind: "thread", threadId: otherThread },
+          config: { kind: "timer_interval", everyMs: 60_000, eventType: "auto.denied" },
+        },
+        {
+          authority: {
+            kind: "agent",
+            owner: { kind: "thread", threadId: otherThread },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          },
+        },
+      )
+      .pipe(Effect.result);
+    expect(deniedSource._tag).toBe("Failure");
+    if (deniedSource._tag === "Failure") {
+      expect(deniedSource.failure.message).toContain("Caller does not own that automation.");
+    }
+
+    // Parts added while the automation is off start paused, then resume when it is switched on.
+    yield* bus.setAutomationEnabled(
+      { automationId: created.automation.id, enabled: false },
+      { authority: { kind: "user" } },
+    );
+    const source = yield* bus.upsertSource({
+      automationId: created.automation.id,
+      name: "Automation timer",
+      scope: { kind: "thread", threadId: thread },
+      config: { kind: "timer_interval", everyMs: 600_000, eventType: "auto.tick" },
+    });
+    const listener = yield* bus.upsertListener({
+      automationId: created.automation.id,
+      name: "Automation listener",
+      owner,
+      scope: { kind: "thread", threadId: thread },
+      eventTypePattern: "auto.tick",
+      action: { kind: "thread_wake", threadId: thread },
+    });
+    expect(source.source.automationId).toBe(created.automation.id);
+    expect(source.source.enabled).toBe(false);
+    expect(source.source.nextFireAt).toBeNull();
+    expect(listener.listener.automationId).toBe(created.automation.id);
+    expect(listener.listener.enabled).toBe(false);
+
+    yield* bus.setAutomationEnabled(
+      { automationId: created.automation.id, enabled: true },
+      { authority: { kind: "user" } },
+    );
+    const snapshot = yield* bus.snapshot();
+    const activeSource = snapshot.sources.find((candidate) => candidate.id === source.source.id);
+    const activeListener = snapshot.listeners.find(
+      (candidate) => candidate.id === listener.listener.id,
+    );
+    expect(activeSource?.enabled).toBe(true);
+    expect(activeSource?.nextFireAt).not.toBeNull();
+    expect(activeListener?.enabled).toBe(true);
+
+    // Switching the automation off pauses its sources and blocks manual firing or re-enabling parts.
+    yield* bus.setAutomationEnabled(
+      { automationId: created.automation.id, enabled: false },
+      { authority: { kind: "user" } },
+    );
+    const pausedSnapshot = yield* bus.snapshot();
+    expect(
+      pausedSnapshot.sources.find((candidate) => candidate.id === source.source.id)?.enabled,
+    ).toBe(false);
+    expect(
+      pausedSnapshot.listeners.find((candidate) => candidate.id === listener.listener.id)?.enabled,
+    ).toBe(false);
+    const blockedSource = yield* bus
+      .setSourceEnabled({ sourceId: source.source.id, enabled: true })
+      .pipe(Effect.flip);
+    expect(blockedSource.message).toContain("Automation is paused");
+    const blockedListener = yield* bus
+      .setListenerEnabled({ listenerId: listener.listener.id, enabled: true })
+      .pipe(Effect.flip);
+    expect(blockedListener.message).toContain("Automation is paused");
+    const pausedTrigger = yield* bus
+      .triggerSourceNow({ sourceId: source.source.id })
+      .pipe(Effect.flip);
+    expect(pausedTrigger.message).toContain("paused");
+
+    // A part paused explicitly while active stays paused across automation off/on cycles.
+    yield* bus.setAutomationEnabled(
+      { automationId: created.automation.id, enabled: true },
+      { authority: { kind: "user" } },
+    );
+    yield* bus.setSourceEnabled({ sourceId: source.source.id, enabled: false });
+    yield* bus.setListenerEnabled({ listenerId: listener.listener.id, enabled: false });
+    yield* bus.setAutomationEnabled(
+      { automationId: created.automation.id, enabled: false },
+      { authority: { kind: "user" } },
+    );
+    yield* bus.setAutomationEnabled(
+      { automationId: created.automation.id, enabled: true },
+      { authority: { kind: "user" } },
+    );
+    const stillPaused = yield* bus.snapshot();
+    expect(
+      stillPaused.sources.find((candidate) => candidate.id === source.source.id)?.enabled,
+    ).toBe(false);
+    expect(
+      stillPaused.listeners.find((candidate) => candidate.id === listener.listener.id)?.enabled,
+    ).toBe(false);
+  }).pipe(Effect.provide(makeEventBusTestLayer())),
+);

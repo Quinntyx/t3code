@@ -2099,6 +2099,12 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:bots:push-event",
       tag: WS_METHODS.botsPushEvent,
     }),
+    setAutomationEnabled: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:events:automations:set-enabled",
+      tag: WS_METHODS.eventsAutomationsSetEnabled,
+      scheduler: configScheduler,
+      concurrency: configConcurrency,
+    }),
     upsertEventSource: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:events:sources:upsert",
       tag: WS_METHODS.eventsSourcesUpsert,

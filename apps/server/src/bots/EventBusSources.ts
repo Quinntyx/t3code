@@ -1,4 +1,5 @@
 import {
+  AutomationId,
   DEFAULT_EVENT_URGENCY,
   DEFAULT_INTERRUPT_MIN_URGENCY,
   DEFAULT_WHEN_IDLE_MIN_URGENCY,
@@ -94,6 +95,7 @@ export function makeEventBusSources(
     validateActiveListener,
 
     assertEventCallerAuthority,
+    loadAccessibleAutomation,
   } = guards;
   const { dispatchSingleEvent, writeListener, flushBufferedForThread, settleAffectedThreads } =
     deps;
@@ -221,7 +223,21 @@ export function makeEventBusSources(
         `Cannot change event source kind from '${existing.kind}' to '${input.config.kind}'.`,
       );
     }
-    const enabled = input.enabled ?? (existing ? existing.enabled === 1 : true);
+    const nextAutomationId =
+      input.automationId !== undefined ? input.automationId : (existing?.automation_id ?? null);
+    const automationRow =
+      nextAutomationId !== null
+        ? yield* loadAccessibleAutomation(
+            AutomationId.make(nextAutomationId),
+            guard?.authority ?? { kind: "system" },
+          )
+        : null;
+    const desiredEnabled =
+      input.enabled ??
+      (existing ? existing.enabled === 1 || existing.automation_suspended === 1 : true);
+    const automationEnabled = automationRow === null || automationRow.enabled === 1;
+    const enabled = automationEnabled ? desiredEnabled : false;
+    const automationSuspended = !automationEnabled && desiredEnabled ? 1 : 0;
     if (input.config.kind === "webhook" && managedPolicyOption._tag === "Some") {
       const deniedOrg = ManagedPolicy.deniedBy(managedPolicyOption.value, "webhookTasks");
       if (deniedOrg !== undefined && enabled) {
@@ -334,11 +350,11 @@ export function makeEventBusSources(
     if (existing === null) {
       yield* sql`
         INSERT INTO event_sources (
-          source_id, kind, name, icon, enabled, paused_by_archive, quarantined, default_urgency,
+          source_id, automation_id, automation_suspended, kind, name, icon, enabled, paused_by_archive, quarantined, default_urgency,
           scope_kind, scope_id, config_json, webhook_token_hash, webhook_secret, next_fire_at,
           last_fired_at, fire_count, created_by_agent, created_at, updated_at
         ) VALUES (
-          ${sourceId}, ${input.config.kind}, ${sourceName}, ${icon}, ${enabled ? 1 : 0}, 0, 0,
+          ${sourceId}, ${nextAutomationId}, ${automationSuspended}, ${input.config.kind}, ${sourceName}, ${icon}, ${enabled ? 1 : 0}, 0, 0,
           ${defaultUrgency}, ${scopeCols.scopeKind}, ${scopeCols.scopeId}, ${configJson},
           ${webhookTokenHash}, ${webhookSecret}, ${nextFireAt},
           NULL, 0, ${guard?.createdByAgent ? 1 : 0}, ${now}, ${now}
@@ -347,7 +363,9 @@ export function makeEventBusSources(
     } else {
       yield* sql`
         UPDATE event_sources
-        SET name = ${sourceName},
+        SET automation_id = ${nextAutomationId},
+            automation_suspended = ${automationSuspended},
+            name = ${sourceName},
             icon = ${icon},
             enabled = ${enabled ? 1 : 0},
             paused_by_archive = 0,
@@ -456,6 +474,7 @@ export function makeEventBusSources(
       const scope = input.scope;
       return yield* saveSourceWithListener(input, guard, "source", (source) => ({
         ...autoListen,
+        ...(input.automationId !== undefined ? { automationId: input.automationId } : {}),
         id: EventListenerId.make(`evtlis:auto:${source.id}:${scope.threadId}`),
         name: source.name,
         enabled: true,
@@ -508,6 +527,17 @@ export function makeEventBusSources(
             });
           }
           const config = decodedExisting.config;
+          if (input.enabled && existing.automation_id) {
+            const automation = yield* loadAccessibleAutomation(
+              AutomationId.make(existing.automation_id),
+              guard.authority,
+            );
+            if (automation.enabled !== 1) {
+              return yield* eventBusError(
+                "Automation is paused. Resume it before enabling this event source.",
+              );
+            }
+          }
           const caps = eventSourceCapabilities({ id: existing.source_id, config });
           if (!caps.canToggle && guard.authority.kind !== "system") {
             return yield* eventBusError(
@@ -526,6 +556,7 @@ export function makeEventBusSources(
           yield* sql`
             UPDATE event_sources
             SET enabled = ${input.enabled ? 1 : 0},
+                automation_suspended = 0,
                 paused_by_archive = 0,
                 next_fire_at = ${nextFireAt},
                 updated_at = ${now}

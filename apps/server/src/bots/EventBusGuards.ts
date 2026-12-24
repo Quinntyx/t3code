@@ -1,4 +1,5 @@
 import {
+  AutomationId,
   BotId,
   BotRoomId,
   CommandId,
@@ -32,6 +33,7 @@ import {
 import * as Effect from "effect/Effect";
 
 import {
+  type AutomationRow,
   type EventBusRuntime,
   type EventCallerAuthority,
   type EventListenerRow,
@@ -52,6 +54,7 @@ import {
   eventBusError,
   isSystemLiveModeListenerKind,
   mapEventError,
+  ownerIdOf,
   listenerSettings,
   persistedRuntimeMode,
   parsePayloadJson,
@@ -99,6 +102,7 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
         : { _tag: "None" as const };
     return {
       id: EventSourceId.make(row.source_id),
+      ...(row.automation_id ? { automationId: AutomationId.make(row.automation_id) } : {}),
       name: clampSourceName(row.name, row.source_id),
       ...(row.icon ? { icon: row.icon } : {}),
       enabled: row.enabled === 1,
@@ -160,6 +164,7 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
     const { systemKind, ...settings } = listenerSettings(row);
     return {
       id: EventListenerId.make(row.listener_id),
+      ...(row.automation_id ? { automationId: AutomationId.make(row.automation_id) } : {}),
       name: clampListenerName(row.name, row.listener_id),
       enabled: row.enabled === 1,
       once: row.once === 1,
@@ -1129,6 +1134,33 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
     },
   );
 
+  const decodeAutomationRow = (row: AutomationRow) => ({
+    id: AutomationId.make(row.automation_id),
+    name: row.name,
+    enabled: row.enabled === 1,
+    owner: decodeOwnerColumns(row.owner_kind, row.owner_id),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+
+  const loadAccessibleAutomation = Effect.fn("EventBusService.loadAccessibleAutomation")(function* (
+    automationId: AutomationId,
+    authority: EventCallerAuthority,
+  ) {
+    const rows = yield* sql<AutomationRow>`
+        SELECT * FROM event_automations WHERE automation_id = ${automationId}
+      `.pipe(mapEventError("Could not load automation."));
+    const row = rows[0];
+    if (!row) return yield* eventBusError("Automation not found.");
+    if (
+      authority.kind === "agent" &&
+      (row.owner_kind !== authority.owner.kind || row.owner_id !== ownerIdOf(authority.owner))
+    ) {
+      return yield* eventBusError("Caller does not own that automation.");
+    }
+    return row;
+  });
+
   const loadBufferedCountMap = Effect.fn("EventBusService.loadBufferedCountMap")(function* () {
     const rows = yield* sql<{ readonly listener_id: string; readonly count: number }>`
       SELECT listener_id, COUNT(*) AS count
@@ -1181,6 +1213,8 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
     validateActionAndCeilings,
     assertOwnerCanReadEventRow,
     assertEventCallerAuthority,
+    decodeAutomationRow,
+    loadAccessibleAutomation,
     loadBufferedCountMap,
   };
 }

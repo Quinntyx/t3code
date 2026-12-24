@@ -517,6 +517,9 @@ tools rather than a separate scheduler:
   action. Past timestamps are rejected.
 - `event_edit` reschedules, pulls forward (`pullForward: true`), edits, or cancels a
   pending event the caller owns.
+- `automation_create` and `automation_list` create and list an automation owned by the
+  caller. Every source and listener belongs to one automation; pass its `automationId` to
+  `event_source_upsert` and `event_listen`.
 - `event_listen` registers a listener with `minUrgency` and (for bot inbox listeners)
   `whenIdleMinUrgency` / `interruptMinUrgency` threshold cutoffs, or `await: true` on
   thread listeners.

@@ -337,6 +337,8 @@ export type EventBusWebhookOutcome =
 
 export interface EventSourceRow {
   readonly source_id: string;
+  readonly automation_id?: string | null;
+  readonly automation_suspended?: number | null;
   readonly kind: string;
   readonly name: string;
   readonly icon: string | null;
@@ -387,6 +389,8 @@ export interface StreamEventRow {
 
 export interface EventListenerRow {
   readonly listener_id: string;
+  readonly automation_id?: string | null;
+  readonly automation_suspended?: number | null;
   readonly name: string;
   readonly enabled: number;
   readonly user_paused?: number | null;
@@ -661,6 +665,17 @@ export function decodeOwnerColumns(ownerKind: string, ownerId: string): EventLis
   if (ownerKind === "thread") return { kind: "thread", threadId: ThreadId.make(ownerId) };
   if (ownerKind === "room") return { kind: "room", roomId: BotRoomId.make(ownerId) };
   return { kind: "bot", botId: BotId.make(ownerId) };
+}
+
+export interface AutomationRow {
+  readonly automation_id: string;
+  readonly name: string;
+  readonly enabled: number;
+  readonly owner_kind: string;
+  readonly owner_id: string;
+  readonly created_by_agent?: number | null;
+  readonly created_at: string;
+  readonly updated_at: string;
 }
 
 export function parsePayloadJson(raw: string): Record<string, unknown> {

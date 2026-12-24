@@ -472,6 +472,31 @@ const handlers = {
     }),
   ),
 
+  automation_create: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const { eventBus, authority, owner } = yield* eventCaller("automation_create");
+      return yield* eventBus
+        .createAutomation(
+          {
+            name: input.name,
+            ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
+          },
+          { authority, owner, createdByAgent: true },
+        )
+        .pipe(Effect.mapError((error) => mcpError("invalid_request", error.message)));
+    }),
+  ),
+
+  automation_list: McpToolAccess.readsAsCaller(() =>
+    Effect.gen(function* () {
+      const { eventBus, owner } = yield* eventCaller("automation_list");
+      const automations = yield* eventBus
+        .listAutomationsForOwner(owner)
+        .pipe(Effect.mapError((error) => mcpError("orchestration_error", error.message)));
+      return { automations };
+    }),
+  ),
+
   event_emit: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
       const { eventBus, authority, resolveScope } = yield* eventCaller("event_emit");
@@ -697,6 +722,7 @@ const handlers = {
       const created = yield* eventBus
         .upsertListener(
           {
+            automationId: input.automationId,
             name: input.name,
             enabled: true,
             once: input.once ?? botSession === null,
@@ -814,6 +840,7 @@ const handlers = {
         .upsertSource(
           {
             ...(input.id === undefined ? {} : { id: input.id }),
+            automationId: input.automationId,
             name: input.name,
             ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
             ...(input.defaultUrgency === undefined ? {} : { defaultUrgency: input.defaultUrgency }),

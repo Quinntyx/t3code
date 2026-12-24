@@ -1,4 +1,8 @@
 import {
+  type Automation,
+  type AutomationCreateInput,
+  type AutomationMutationResult,
+  type AutomationSetEnabledInput,
   type BotId,
   type BotRoomId,
   type EnvironmentId,
@@ -74,10 +78,12 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import { WebhookOriginService } from "../webhooks/WebhookOrigin.ts";
 import { BotDatabase } from "./BotDatabase.ts";
+import { makeEventBusAutomations } from "./EventBusAutomations.ts";
 import { makeEventBusDispatch } from "./EventBusDispatch.ts";
 import { makeEventBusGuards } from "./EventBusGuards.ts";
 import { makeEventBusListeners } from "./EventBusListeners.ts";
 import {
+  type AutomationRow,
   type EventBusActionExecution,
   type EventBusActionExecutor,
   type EventBusActionOutcome,
@@ -132,6 +138,21 @@ export class EventBusService extends Context.Service<
       input?: EventBusSubscribeInput,
     ) => Stream.Stream<EventBusSnapshot, EventBusError>;
     readonly onChange: Stream.Stream<void>;
+    readonly createAutomation: (
+      input: AutomationCreateInput,
+      options: {
+        readonly authority: EventCallerAuthority;
+        readonly owner?: EventListenerOwner;
+        readonly createdByAgent?: boolean;
+      },
+    ) => Effect.Effect<AutomationMutationResult, EventBusError>;
+    readonly setAutomationEnabled: (
+      input: AutomationSetEnabledInput,
+      options: { readonly authority: EventCallerAuthority },
+    ) => Effect.Effect<AutomationMutationResult, EventBusError>;
+    readonly listAutomationsForOwner: (
+      owner: EventListenerOwner,
+    ) => Effect.Effect<ReadonlyArray<Automation>, EventBusError>;
     readonly upsertSource: (
       input: EventSourceUpsertInput,
       guard: EventSourceAccessGuard,
@@ -519,6 +540,7 @@ export const layer = Layer.effect(
       flushBufferedForThread,
       settleAffectedThreads,
     });
+    const automations = makeEventBusAutomations(rt, guards);
     const webhooks = makeEventBusWebhooks(rt, { dispatchSingleEvent, emit: stream.emit });
     const peer = makeEventBusPeer(rt, guards, { flushBufferedForThread });
 
@@ -717,6 +739,34 @@ export const layer = Layer.effect(
           : [];
 
         return {
+          automations: yield* (() => {
+            if (input?.botId !== undefined) {
+              return sql<AutomationRow>`
+                SELECT * FROM event_automations
+                WHERE owner_kind = 'bot' AND owner_id = ${input.botId}
+                ORDER BY created_at ASC
+              `.pipe(
+                mapEventError("Could not list bot automations."),
+                Effect.map((rows) => rows.map(guards.decodeAutomationRow)),
+              );
+            }
+            if (input?.threadId !== undefined) {
+              return sql<AutomationRow>`
+                SELECT * FROM event_automations
+                WHERE owner_kind = 'thread' AND owner_id = ${input.threadId}
+                ORDER BY created_at ASC
+              `.pipe(
+                mapEventError("Could not list thread automations."),
+                Effect.map((rows) => rows.map(guards.decodeAutomationRow)),
+              );
+            }
+            return sql<AutomationRow>`
+              SELECT * FROM event_automations ORDER BY created_at ASC
+            `.pipe(
+              mapEventError("Could not list automations."),
+              Effect.map((rows) => rows.map(guards.decodeAutomationRow)),
+            );
+          })(),
           sources,
           listeners,
           upcomingEvents: visibleUpcomingRows.map(decodeEventRow),
@@ -869,6 +919,7 @@ export const layer = Layer.effect(
       ...listeners,
       ...stream,
       ...sources,
+      ...automations,
       ...webhooks,
       ...peer,
       snapshot,

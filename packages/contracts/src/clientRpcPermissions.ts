@@ -111,6 +111,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.botsAssignThread]: AuthOrchestrationOperateScope,
   [WS_METHODS.botsExtendThreadLifetime]: AuthOrchestrationOperateScope,
   [WS_METHODS.botsPushEvent]: AuthOrchestrationOperateScope,
+  [WS_METHODS.eventsAutomationsSetEnabled]: AuthOrchestrationOperateScope,
   [WS_METHODS.eventsSourcesUpsert]: AuthOrchestrationOperateScope,
   [WS_METHODS.eventsSourcesSetEnabled]: AuthOrchestrationOperateScope,
   [WS_METHODS.eventsSourcesDelete]: AuthOrchestrationOperateScope,

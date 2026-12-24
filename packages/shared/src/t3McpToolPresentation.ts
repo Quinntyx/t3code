@@ -480,6 +480,8 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   bot_list_threads: tool(["List", "Listing", "Listed", "bot worker threads"], "thread-list"),
   bot_reset_context: tool(["Reset", "Resetting", "Reset", "bot chat context"], "bot-thread-action"),
   notify_bot: tool(["Notify", "Notifying", "Notified", "the owning bot"], "notify-bot"),
+  automation_create: tool(["Create", "Creating", "Created", "an automation"], "schedule-create"),
+  automation_list: tool(["List", "Listing", "Listed", "automations"], "schedule-list"),
   event_emit: tool(["Emit", "Emitting", "Emitted", "a stream event"], "event-bus"),
   event_schedule: tool(["Schedule", "Scheduling", "Scheduled", "an event"], "schedule-create"),
   event_edit: tool(["Edit", "Editing", "Edited", "a scheduled event"], "schedule-update"),

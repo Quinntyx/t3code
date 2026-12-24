@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import {
+  AutomationId,
   BotId,
   BotRoomId,
   EnvironmentId,
@@ -127,6 +128,13 @@ it.effect(
       const toolkit = yield* BotToolkit;
       const bus = yield* EventBusService.EventBusService;
       const sql = yield* BotDatabase.BotDatabase;
+      const createAutomationFor = Effect.fnUntraced(function* (threadId: ThreadId, name: string) {
+        const created = yield* callAs(threadId, toolkit, "automation_create", { name });
+        expect(created.isFailure, JSON.stringify(created.result)).toBe(false);
+        const listed = yield* callAs(threadId, toolkit, "automation_list", {});
+        expect(listed.isFailure, JSON.stringify(listed.result)).toBe(false);
+        return (created.result as { automation: { id: AutomationId } }).automation.id;
+      });
       yield* sql`
         INSERT INTO bots (
           bot_id, handle, name, model_selection_json, created_at, updated_at
@@ -140,7 +148,13 @@ it.effect(
       `;
 
       // 1. Member bot creates a channel-scoped event source.
+      const memberAutomationId = yield* createAutomationFor(memberThread, "Ops automation");
+      const outsiderAutomationId = yield* createAutomationFor(
+        outsiderThread,
+        "Outsider automation",
+      );
       const created = yield* callAs(memberThread, toolkit, "event_source_upsert", {
+        automationId: memberAutomationId,
         name: "Ops Heartbeat",
         scopeKind: "channel",
         roomId,
@@ -154,6 +168,7 @@ it.effect(
       // 2. Non-member bot cannot update, trigger, or delete that channel source.
       const outsiderUpsert = yield* callAs(outsiderThread, toolkit, "event_source_upsert", {
         id: channelSourceId,
+        automationId: outsiderAutomationId,
         name: "Hijacked",
         scopeKind: "global",
         config: { kind: "timer_interval", everyMs: 900_000, eventType: "timer.ops" },
@@ -171,7 +186,12 @@ it.effect(
       expect(outsiderDelete.isFailure).toBe(true);
 
       // 3. Re-upserting a thread-scoped source with autoListen: true updates the SAME listener ID (no duplicates).
+      const ordinaryAutomationId = yield* createAutomationFor(
+        ordinaryThread,
+        "Training automation",
+      );
       const firstAuto = yield* callAs(ordinaryThread, toolkit, "event_source_upsert", {
+        automationId: ordinaryAutomationId,
         name: "Training Check-in",
         scopeKind: "self",
         autoListen: true,
@@ -185,6 +205,7 @@ it.effect(
       };
       const secondAuto = yield* callAs(ordinaryThread, toolkit, "event_source_upsert", {
         id: firstPayload.source.id,
+        automationId: ordinaryAutomationId,
         name: "Training Check-in (v2)",
         scopeKind: "self",
         autoListen: true,
@@ -199,6 +220,7 @@ it.effect(
       expect(secondPayload.listener?.id).toBe(firstPayload.listener?.id);
       const disabledWait = yield* callAs(ordinaryThread, toolkit, "event_source_upsert", {
         id: firstPayload.source.id,
+        automationId: ordinaryAutomationId,
         name: "Invalid update",
         scopeKind: "self",
         autoListen: true,
@@ -279,8 +301,13 @@ it.effect(
       });
       expect(lowGlobalSchedule.isFailure).toBe(true);
 
+      const restrictedAutomationId = yield* createAutomationFor(
+        restrictedThread,
+        "Restricted automation",
+      );
       const lowGlobalUpsert = yield* callAs(restrictedThread, toolkit, "event_source_upsert", {
         id: globalSrc.id,
+        automationId: restrictedAutomationId,
         name: "Strip signature",
         scopeKind: "global",
         config: { kind: "webhook", signature: null },
@@ -350,6 +377,11 @@ it.effect(
     return Effect.gen(function* () {
       const toolkit = yield* BotToolkit;
       const bus = yield* EventBusService.EventBusService;
+      const createAutomationFor = Effect.fnUntraced(function* (threadId: ThreadId, name: string) {
+        const created = yield* callAs(threadId, toolkit, "automation_create", { name });
+        expect(created.isFailure, JSON.stringify(created.result)).toBe(false);
+        return (created.result as { automation: { id: AutomationId } }).automation.id;
+      });
       const futureIso = DateTime.formatIso(
         DateTime.addDuration(yield* DateTime.now, Duration.minutes(15)),
       );
@@ -387,7 +419,9 @@ it.effect(
       expect(scheduledListener?.interactionModeCeiling).toBe("plan");
       expect(scheduledListener?.action.interactionMode).toBe("plan");
 
+      const planAutomationId = yield* createAutomationFor(planThread, "Plan automation");
       const planEscalationListen = yield* callAs(planThread, toolkit, "event_listen", {
+        automationId: planAutomationId,
         name: "Escalate listen",
         scopeKind: "self",
         eventTypePattern: "timer.*",
@@ -405,7 +439,9 @@ it.effect(
       });
       expect(linkedScheduleSpawn.isFailure).toBe(true);
 
+      const linkedAutomationId = yield* createAutomationFor(linkedThread, "Linked automation");
       const linkedListenSpawn = yield* callAs(linkedThread, toolkit, "event_listen", {
+        automationId: linkedAutomationId,
         name: "Linked spawn",
         scopeKind: "self",
         eventTypePattern: "timer.*",
@@ -444,6 +480,7 @@ it.effect(
       yield* sql`INSERT INTO bots (bot_id, handle, name, model_selection_json, created_at, updated_at)
         VALUES (${botAdmin}, 'admin', 'Admin', '{}', ${futureIso}, ${futureIso})`;
       const silent = yield* callAs(botThread, toolkit, "event_listen", {
+        automationId: yield* createAutomationFor(botThread, "Bot automation"),
         name: "Inbox only",
         scopeKind: "global",
         eventTypePattern: "custom.inbox",
@@ -459,6 +496,7 @@ it.effect(
 
       const botOverwriteUser = yield* callAs(botThread, toolkit, "event_source_upsert", {
         id: userGlobal.id,
+        automationId: yield* createAutomationFor(botThread, "Bot sources"),
         name: "Hijacked by bot",
         scopeKind: "global",
         config: { kind: "webhook", eventType: "webhook.user" },
@@ -470,8 +508,10 @@ it.effect(
       });
       expect(botDeleteUser.isFailure).toBe(true);
 
+      const fullAutomationId = yield* createAutomationFor(fullThread, "Full automation");
       const threadOverwriteUser = yield* callAs(fullThread, toolkit, "event_source_upsert", {
         id: userGlobal.id,
+        automationId: fullAutomationId,
         name: "Hijacked by thread",
         scopeKind: "global",
         config: { kind: "webhook", eventType: "webhook.user" },
@@ -479,6 +519,7 @@ it.effect(
       expect(threadOverwriteUser.isFailure).toBe(true);
 
       const agentGlobal = yield* callAs(fullThread, toolkit, "event_source_upsert", {
+        automationId: fullAutomationId,
         name: "Agent Global Timer",
         scopeKind: "global",
         config: { kind: "timer_interval", everyMs: 900_000, eventType: "timer.agent" },
@@ -501,6 +542,7 @@ it.effect(
 
       // 5. event_listen enforces forbidGlobalScope and blocks cross-peer subscriptions for fenced linked callers.
       const linkedListenGlobal = yield* callAs(linkedThread, toolkit, "event_listen", {
+        automationId: linkedAutomationId,
         name: "Global spy",
         scopeKind: "global",
         eventTypePattern: "*",
@@ -508,6 +550,7 @@ it.effect(
       expect(linkedListenGlobal.isFailure).toBe(true);
 
       const linkedListenPeer = yield* callAs(linkedThread, toolkit, "event_listen", {
+        automationId: linkedAutomationId,
         name: "Transitive peer spy",
         scopeKind: "global",
         sourceEnvironmentId: EnvironmentId.make("env:third-peer"),
@@ -541,6 +584,7 @@ it.effect(
       expect(spoofQuota.isFailure).toBe(true);
 
       const threadWatchSpy = yield* callAs(fullThread, toolkit, "event_source_upsert", {
+        automationId: fullAutomationId,
         name: "Spy on another thread",
         scopeKind: "self",
         config: { kind: "thread_watch", targetThreadId: planThread },
@@ -558,6 +602,7 @@ it.effect(
         { authority: { kind: "user" } },
       )).source;
       const listenDisabled = yield* callAs(fullThread, toolkit, "event_listen", {
+        automationId: fullAutomationId,
         name: "Wait on disabled",
         scopeKind: "self",
         sourceId: disabledSrc.id,

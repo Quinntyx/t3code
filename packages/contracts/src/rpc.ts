@@ -39,6 +39,8 @@ import {
   BotUpsertInput,
 } from "./bot.ts";
 import {
+  AutomationMutationResult,
+  AutomationSetEnabledInput,
   EventAttachBotDreamingPresetInput,
   EventAttachBotHeartbeatPresetInput,
   EventAttachPresetResult,
@@ -828,6 +830,7 @@ export const WS_METHODS = {
   botsPushEvent: "bots.pushEvent",
 
   eventsSubscribe: "events.subscribe",
+  eventsAutomationsSetEnabled: "events.automations.setEnabled",
   eventsSourcesUpsert: "events.sources.upsert",
   eventsSourcesSetEnabled: "events.sources.setEnabled",
   eventsSourcesDelete: "events.sources.delete",
@@ -2918,6 +2921,12 @@ const WsEventsSubscribeRpc = Rpc.make(WS_METHODS.eventsSubscribe, {
   stream: true,
 });
 
+const WsEventsAutomationsSetEnabledRpc = Rpc.make(WS_METHODS.eventsAutomationsSetEnabled, {
+  payload: AutomationSetEnabledInput,
+  success: AutomationMutationResult,
+  error: Schema.Union([EventBusError, EnvironmentAuthorizationError]),
+});
+
 const WsEventsSourcesUpsertRpc = Rpc.make(WS_METHODS.eventsSourcesUpsert, {
   payload: EventSourceUpsertInput,
   success: EventSourceMutationResult,
@@ -3165,6 +3174,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsBotsListInboxRpc,
   WsBotsPushEventRpc,
   WsEventsSubscribeRpc,
+  WsEventsAutomationsSetEnabledRpc,
   WsEventsSourcesUpsertRpc,
   WsEventsSourcesSetEnabledRpc,
   WsEventsSourcesDeleteRpc,

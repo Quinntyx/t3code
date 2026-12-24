@@ -153,6 +153,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.botsListInbox]: "bots",
   [WS_METHODS.botsPushEvent]: "bots",
   [WS_METHODS.eventsSubscribe]: "events",
+  [WS_METHODS.eventsAutomationsSetEnabled]: "events",
   [WS_METHODS.eventsSourcesUpsert]: "events",
   [WS_METHODS.eventsSourcesSetEnabled]: "events",
   [WS_METHODS.eventsSourcesDelete]: "events",

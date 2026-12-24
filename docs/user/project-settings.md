@@ -103,7 +103,12 @@ to override its environment defaults. Worktree directories keep their original n
 If generation fails, or a custom name is invalid or already taken, the temporary
 branch name remains.
 
-## Event queue and sources
+## Automations, event queue, and sources
+
+A thread's **Automations** section groups its event sources and listeners into automations.
+Toggle an automation off to pause all of its parts together, or open its inspect screen to see its
+sources and listeners and fire a source or pull a pending event early when it supports that.
+Agents create an automation before adding sources or listeners to it.
 
 Open **Settings → Event queue** to inspect upcoming and past events across your
 connected environments, schedule one-off future events, pull pending events forward,

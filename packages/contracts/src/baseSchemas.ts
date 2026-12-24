@@ -354,5 +354,7 @@ export const StreamEventId = makeEntityId("StreamEventId");
 export type StreamEventId = typeof StreamEventId.Type;
 export const EventListenerId = makeEntityId("EventListenerId");
 export type EventListenerId = typeof EventListenerId.Type;
+export const AutomationId = makeEntityId("AutomationId");
+export type AutomationId = typeof AutomationId.Type;
 export const PlanId = makeEntityId("PlanId");
 export type PlanId = typeof PlanId.Type;

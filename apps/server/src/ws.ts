@@ -2383,6 +2383,8 @@ export const layerWsRpc = (
         [WS_METHODS.botsPushEvent]: (input) => bots.pushEvent(input),
         [WS_METHODS.eventsSubscribe]: (input) =>
           eventBus.subscribe(input).pipe(Stream.map(redactEventBusSnapshotForSession)),
+        [WS_METHODS.eventsAutomationsSetEnabled]: (input) =>
+          eventBus.setAutomationEnabled(input, { authority: { kind: "user" } }),
         [WS_METHODS.eventsSourcesUpsert]: (input) =>
           eventBus.upsertSource(input, { authority: { kind: "user" } }),
         [WS_METHODS.eventsSourcesSetEnabled]: (input) =>

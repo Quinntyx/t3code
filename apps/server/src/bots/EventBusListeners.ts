@@ -1,4 +1,5 @@
 import {
+  AutomationId,
   CommandId,
   EnvironmentId,
   type EventBusError,
@@ -90,6 +91,7 @@ export function makeEventBusListeners(
     validateLocalSourceBinding,
     validateActionAndCeilings,
     assertEventCallerAuthority,
+    loadAccessibleAutomation,
     loadBufferedCountMap,
   } = guards;
   const { flushBufferedForListener, flushBufferedForThread } = deps;
@@ -211,7 +213,18 @@ export function makeEventBusListeners(
       );
     }
 
-    const enabled = input.enabled ?? (existing ? existing.enabled === 1 : true);
+    const enabledRequested =
+      input.enabled ??
+      (existing ? existing.enabled === 1 || existing.automation_suspended === 1 : true);
+    const nextAutomationId =
+      input.automationId !== undefined ? input.automationId : (existing?.automation_id ?? null);
+    const automationRow =
+      nextAutomationId !== null
+        ? yield* loadAccessibleAutomation(AutomationId.make(nextAutomationId), options.authority)
+        : null;
+    const automationEnabled = automationRow === null || automationRow.enabled === 1;
+    const enabled = automationEnabled ? enabledRequested : false;
+    const automationSuspended = !automationEnabled && enabledRequested ? 1 : 0;
     const once = input.once ?? (existing ? existing.once === 1 : false);
     const current = existing ? listenerSettings(existing) : null;
     const awaitMode = input.awaitMode ?? current?.awaitMode ?? "none";
@@ -357,10 +370,10 @@ export function makeEventBusListeners(
     let discarded: Effect.Success<ReturnType<typeof discardBacklog>> | undefined;
     let bindingChanged = false;
     if (existing === null) {
-      const userPaused = enabled ? 0 : 1;
+      const userPaused = enabledRequested ? 0 : 1;
       yield* sql`
             INSERT INTO event_listeners (
-              listener_id, name, enabled, user_paused, revision, flush_attempts,
+              listener_id, automation_id, automation_suspended, name, enabled, user_paused, revision, flush_attempts,
               paused_by_archive, paused_by_unlink, quarantined, once,
               await_mode, blocking, pause_behavior, debounce_ms, max_wait_ms,
               debounce_started_at, debounce_flush_at, system_kind,
@@ -370,7 +383,7 @@ export function makeEventBusListeners(
               action_kind, action_config_json, runtime_mode_ceiling, interaction_mode_ceiling,
               last_triggered_at, trigger_count, created_at, updated_at
             ) VALUES (
-              ${listenerId}, ${input.name}, ${enabled ? 1 : 0}, ${userPaused}, 1, 0,
+              ${listenerId}, ${nextAutomationId}, ${automationSuspended}, ${input.name}, ${enabled ? 1 : 0}, ${userPaused}, 1, 0,
               0, 0, 0, ${once ? 1 : 0},
               ${awaitMode}, ${blocking ? 1 : 0}, ${pauseBehavior}, ${debounceMs}, ${maxWaitMs},
               NULL, NULL, ${systemKind},
@@ -383,7 +396,11 @@ export function makeEventBusListeners(
             )
           `.pipe(mapEventError("Could not create event listener."));
     } else {
-      const userPaused = enabled ? 0 : input.enabled === false ? 1 : (existing.user_paused ?? 0);
+      const userPaused = enabledRequested
+        ? 0
+        : input.enabled === false
+          ? 1
+          : (existing.user_paused ?? 0);
       bindingChanged =
         (existing.source_environment_id ?? null) !== sourceEnvironmentId ||
         (existing.source_id ?? null) !== localSourceId ||
@@ -401,7 +418,9 @@ export function makeEventBusListeners(
         enabled || input.enabled === true ? 0 : (existing.paused_by_unlink ?? 0);
       yield* sql`
             UPDATE event_listeners
-            SET name = ${input.name},
+            SET automation_id = ${nextAutomationId},
+                automation_suspended = ${automationSuspended},
+                name = ${input.name},
                 enabled = ${enabled ? 1 : 0},
                 user_paused = ${userPaused},
                 revision = revision + 1,
@@ -671,6 +690,17 @@ export function makeEventBusListeners(
         if (input.enabled) {
           yield* validateActiveListener(decoded, "plan");
           yield* validateLocalSourceBinding(decoded);
+          if (existing.automation_id) {
+            const automation = yield* loadAccessibleAutomation(
+              AutomationId.make(existing.automation_id),
+              options.authority,
+            );
+            if (automation.enabled !== 1) {
+              return yield* eventBusError(
+                "Automation is paused. Resume it before enabling this event listener.",
+              );
+            }
+          }
         }
         // Validate remote discard frontier against the exact listener revision and peer BEFORE
         // discarding any local buffered rows, then commit discard + cursor + enable atomically.
@@ -727,6 +757,7 @@ export function makeEventBusListeners(
               yield* sql`
                 UPDATE event_listeners
                 SET enabled = ${input.enabled ? 1 : 0},
+                    automation_suspended = 0,
                     user_paused = ${input.enabled ? 0 : 1},
                     revision = revision + 1,
                     flush_attempts = 0,

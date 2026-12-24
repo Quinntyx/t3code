@@ -225,6 +225,18 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
 
   // Unified top-down Event Bus: Event Sources -> Scoped Event Stream -> Filter Listeners.
   yield* sql`
+    CREATE TABLE IF NOT EXISTS event_automations (
+      automation_id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      owner_kind TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      created_by_agent INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `;
+  yield* sql`
     CREATE TABLE IF NOT EXISTS event_sources (
       source_id TEXT PRIMARY KEY,
       kind TEXT NOT NULL,
@@ -363,6 +375,8 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
     forecast_json: "TEXT",
     icon: "TEXT",
     default_urgency: "INTEGER NOT NULL DEFAULT 3",
+    automation_id: "TEXT REFERENCES event_automations(automation_id) ON DELETE SET NULL",
+    automation_suspended: zeroDefault,
   });
   // Upgrade legacy single-column PK (thread_id) to composite PK (environment_key, thread_id)
   // atomically inside a transaction so a crash mid-migration can never drop or corrupt assignments.
@@ -499,7 +513,17 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
     min_urgency: "INTEGER NOT NULL DEFAULT 1",
     interaction_mode_ceiling: "TEXT NOT NULL DEFAULT 'default'",
     user_paused: zeroDefault,
+    automation_id: "TEXT REFERENCES event_automations(automation_id) ON DELETE SET NULL",
+    automation_suspended: zeroDefault,
   });
+  yield* sql`
+    CREATE INDEX IF NOT EXISTS idx_event_listeners_automation
+    ON event_listeners(automation_id)
+  `;
+  yield* sql`
+    CREATE INDEX IF NOT EXISTS idx_event_sources_automation
+    ON event_sources(automation_id)
+  `;
   yield* sql`
     CREATE INDEX IF NOT EXISTS idx_event_listeners_owner
     ON event_listeners(owner_kind, owner_id)
@@ -524,6 +548,86 @@ const bootstrapSchema = Effect.fn("BotDatabase.bootstrapSchema")(function* (
     CREATE INDEX IF NOT EXISTS idx_event_listeners_source_env
     ON event_listeners(source_environment_id) WHERE source_environment_id IS NOT NULL
   `;
+
+  // Fold pre-automation sources and listeners into containers so existing events stay visible.
+  const legacySources = yield* sql<{
+    readonly source_id: string;
+    readonly name: string;
+    readonly scope_kind: string;
+    readonly scope_id: string | null;
+    readonly created_at: string;
+    readonly updated_at: string;
+  }>`
+    SELECT source_id, name, scope_kind, scope_id, created_at, updated_at
+    FROM event_sources
+    WHERE automation_id IS NULL
+      AND quarantined = 0
+      AND kind NOT IN ('quota_refill', 'peer_link', 'thread_watch')
+  `;
+  for (const row of legacySources) {
+    const automationId = `evtauto:legacy:source:${row.source_id}`;
+    const ownerKind =
+      row.scope_kind === "thread"
+        ? "thread"
+        : row.scope_kind === "bot"
+          ? "bot"
+          : row.scope_kind === "channel"
+            ? "room"
+            : "global";
+    const ownerId = row.scope_id ?? (ownerKind === "global" ? "global" : "");
+    yield* sql`
+      INSERT OR IGNORE INTO event_automations (
+        automation_id, name, enabled, owner_kind, owner_id, created_by_agent, created_at, updated_at
+      ) VALUES (
+        ${automationId}, ${row.name}, 1, ${ownerKind}, ${ownerId}, 0, ${row.created_at}, ${row.updated_at}
+      )
+    `;
+    yield* sql`
+      UPDATE event_sources SET automation_id = ${automationId} WHERE source_id = ${row.source_id}
+    `;
+  }
+  const legacyListeners = yield* sql<{
+    readonly listener_id: string;
+    readonly name: string;
+    readonly owner_kind: string;
+    readonly owner_id: string;
+    readonly source_id: string | null;
+    readonly created_at: string;
+    readonly updated_at: string;
+  }>`
+    SELECT listener_id, name, owner_kind, owner_id, source_id, created_at, updated_at
+    FROM event_listeners
+    WHERE automation_id IS NULL
+      AND quarantined = 0
+      AND system_kind IS NULL
+      AND listener_id NOT LIKE 'evtlis:lifetime:%'
+      AND listener_id NOT LIKE 'evtlis:pr:%'
+      AND listener_id NOT LIKE 'evtlis:thread_watch:%'
+      AND listener_id NOT LIKE 'evtlis:quota_resume:%'
+      AND listener_id NOT LIKE 'evtlis:snooze:%'
+  `;
+  for (const row of legacyListeners) {
+    let automationId: string | null = null;
+    if (row.source_id !== null) {
+      const sourceRows = yield* sql<{ readonly automation_id: string | null }>`
+        SELECT automation_id FROM event_sources WHERE source_id = ${row.source_id}
+      `;
+      automationId = sourceRows[0]?.automation_id ?? null;
+    }
+    if (automationId === null) {
+      automationId = `evtauto:legacy:listener:${row.listener_id}`;
+      yield* sql`
+        INSERT OR IGNORE INTO event_automations (
+          automation_id, name, enabled, owner_kind, owner_id, created_by_agent, created_at, updated_at
+        ) VALUES (
+          ${automationId}, ${row.name}, 1, ${row.owner_kind}, ${row.owner_id}, 0, ${row.created_at}, ${row.updated_at}
+        )
+      `;
+    }
+    yield* sql`
+      UPDATE event_listeners SET automation_id = ${automationId} WHERE listener_id = ${row.listener_id}
+    `;
+  }
   yield* sql`
     CREATE TABLE IF NOT EXISTS event_thread_flush_retries (
       thread_id TEXT PRIMARY KEY,
