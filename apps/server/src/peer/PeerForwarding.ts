@@ -1,15 +1,11 @@
 import {
   type EnvironmentId,
-  ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
-  ORCHESTRATOR_MCP_THREAD_WATCH_NEXT,
   OrchestratorMcpFailure,
   type OrchestratorMcpEnvironmentLinksResult,
   OrchestratorMcpThreadInterruptInput,
   OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadReadInput,
   OrchestratorMcpThreadReadResult,
-  OrchestratorMcpThreadWaitInput,
-  OrchestratorMcpThreadWaitResult,
   type PeerLinkError,
   RuntimeMode,
 } from "@t3tools/contracts";
@@ -21,24 +17,16 @@ import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import type * as Tool from "effect/ai/Tool";
 
-import * as EventBusService from "../bots/EventBusService.ts";
 import { runtimeModeRank } from "../mcp/delegatedTaskModes.ts";
 import { assertNotLinked } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { readCaller, unavailable } from "../mcp/threadAccess.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
-import {
-  AGENT_THREAD_WAIT_MS,
-  registerThreadWatchOnEventBus,
-} from "../orchestration-v2/threadWatch.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
-
-// Match local waits: return before MCP client timeouts and T3 Connect's ~100 s idle drop.
-const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
-const MAX_WAIT_TIMEOUT_MS = 45_000;
 
 type Scope = McpInvocationContext.McpInvocationScope;
 
@@ -51,10 +39,7 @@ type Scope = McpInvocationContext.McpInvocationScope;
 export class PeerForwarding extends Context.Service<
   PeerForwarding,
   {
-    /**
-     * Runs `tool` in the linked environment `environmentId` with `params`. A
-     * `t3_thread_wait` goes in pieces short enough to survive any route.
-     */
+    /** Runs `tool` in the linked environment `environmentId` with `params`. */
     readonly call: <T extends Tool.Any>(
       scope: Scope,
       tool: T,
@@ -73,12 +58,13 @@ export class PeerForwarding extends Context.Service<
       environmentId: EnvironmentId,
       input: OrchestratorMcpThreadInterruptInput,
     ) => Effect.Effect<OrchestratorMcpThreadInterruptResult, OrchestratorMcpFailure>;
-    /** `t3_thread_wait` there, bounded like a local wait. */
-    readonly waitForThread: (
+    /** Subscribes to SEP-3415 `events/stream` on the linked environment. */
+    readonly streamEvents?: (
       scope: Scope,
       environmentId: EnvironmentId,
-      input: OrchestratorMcpThreadWaitInput,
-    ) => Effect.Effect<OrchestratorMcpThreadWaitResult, OrchestratorMcpFailure>;
+      name: string,
+      args?: Record<string, unknown>,
+    ) => Stream.Stream<string, OrchestratorMcpFailure>;
     /** The environments this one links to, as an agent sees them. */
     readonly links: (
       scope: Scope,
@@ -124,7 +110,6 @@ const make = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
   const crypto = yield* Digest.Digest;
   const threads = yield* ThreadManagement.ThreadManagementService;
-  const eventBusOption = yield* Effect.serviceOption(EventBusService.EventBusService);
 
   /**
    * The caller's own limits and thread, which travel with every forwarded call: the peer sees only the
@@ -240,88 +225,11 @@ const make = Effect.gen(function* () {
       input,
     );
 
-  const waitForThread: PeerForwarding["Service"]["waitForThread"] = (scope, environmentId, input) =>
-    forward<OrchestratorMcpThreadWaitResult>(
-      scope,
-      "t3_thread_wait",
-      OrchestratorMcpThreadWaitInput,
-      OrchestratorMcpThreadWaitResult,
-      environmentId,
-      {
-        ...input,
-        timeoutMs: Math.min(
-          MAX_WAIT_TIMEOUT_MS,
-          Math.max(1, input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
-        ),
-      },
-    );
-
   // While the beta is off, agents start nothing over links. Tasks already running there keep
-  // following through readThread, waitForThread and interruptThread, so they still finish.
+  // following through readThread and interruptThread, so they still finish.
   const requireEnabled = links.enabled.pipe(
     Effect.flatMap((enabled) => (enabled ? Effect.void : Effect.fail(linkedEnvironmentsOff))),
   );
-
-  /**
-   * An agent's wait there, bounded like one here; then a watch here follows it and
-   * wakes the agent. A task delegated there is followed already, so its wait gets no watch.
-   */
-  const agentWaitForThread = Effect.fn("PeerForwarding.agentWaitForThread")(function* (
-    scope: Scope,
-    environmentId: EnvironmentId,
-    input: OrchestratorMcpThreadWaitInput,
-  ) {
-    const watcherThreadId = scope.thread?.threadId;
-    if (
-      watcherThreadId === undefined ||
-      scope.thread?.subagent === true ||
-      input.untilDelegatedWorkSettled === true ||
-      input.untilOutput === true
-    ) {
-      return yield* waitForThread(scope, environmentId, input);
-    }
-    const waitStartedAt = DateTime.formatIso(yield* DateTime.now);
-    const result = yield* waitForThread(scope, environmentId, {
-      ...input,
-      timeoutMs: Math.min(
-        MAX_WAIT_TIMEOUT_MS,
-        AGENT_THREAD_WAIT_MS,
-        Math.max(1, input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
-      ),
-    });
-    if (!result.timedOut || result.runId === null) return result;
-    const delegated = yield* threads
-      .getThreadRecords(watcherThreadId, ["subagents"])
-      .pipe(Effect.mapError(unavailable));
-    if (
-      delegated.subagents.some(
-        (task) =>
-          task.result === null &&
-          task.remoteChild?.environmentId === environmentId &&
-          task.remoteChild.threadId === input.threadId,
-      )
-    ) {
-      return { ...result, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT };
-    }
-    if (
-      Option.isNone(eventBusOption) ||
-      result.eventLogId === undefined ||
-      result.eventSeq === undefined
-    ) {
-      return result;
-    }
-    yield* registerThreadWatchOnEventBus(eventBusOption.value, {
-      watcherThreadId,
-      targetThreadId: input.threadId,
-      targetEnvironmentId: environmentId,
-      targetRunId: result.runId,
-      waitStartedAt,
-      initialCursor: { remoteLogId: result.eventLogId, lastSeenSeq: result.eventSeq },
-      runtimeMode: delegated.thread.runtimeMode,
-      interactionMode: delegated.thread.interactionMode,
-    }).pipe(Effect.mapError(unavailable));
-    return { ...result, next: ORCHESTRATOR_MCP_THREAD_WATCH_NEXT };
-  });
 
   // A peer pages a client's cursorless read forward; an agent's gets the newest page, as it does here.
   const newestPageForAgent = (scope: Scope, toolName: string, params: unknown) => {
@@ -338,18 +246,10 @@ const make = Effect.gen(function* () {
     ): Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure> =>
       forward(scope, tool.name, tool.parametersSchema, tool.successSchema, environmentId, args);
     const newest = newestPageForAgent(scope, tool.name, params);
-    const forwarded: Effect.Effect<
-      Tool.Success<typeof tool>,
-      OrchestratorMcpFailure
-    > = tool.name === "t3_thread_wait"
-      ? (agentWaitForThread(
-          scope,
-          environmentId,
-          params as OrchestratorMcpThreadWaitInput,
-        ) as Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure>)
-      : newest === undefined
-        ? forwardTool(params)
-        : readNewestOrRetry(forwardTool, newest, params);
+    const forwarded: Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure> = newest ===
+    undefined
+      ? forwardTool(params)
+      : readNewestOrRetry(forwardTool, newest, params);
     return Effect.andThen(requireEnabled, forwarded);
   };
 
@@ -380,11 +280,30 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const streamEvents: NonNullable<PeerForwarding["Service"]["streamEvents"]> = (
+    scope,
+    environmentId,
+    name,
+    args,
+  ) =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        const { limits } = yield* forwardingCaller(scope);
+        if (peers.streamEvents === undefined) return Stream.empty;
+        return peers.streamEvents({
+          environmentId,
+          name,
+          ...(args === undefined ? {} : { arguments: args }),
+          limits,
+        });
+      }),
+    );
+
   return PeerForwarding.of({
     call,
     readThread,
     interruptThread,
-    waitForThread,
+    streamEvents,
     links: listLinks,
   });
 });

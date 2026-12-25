@@ -470,7 +470,7 @@ it.effect("an agent here works on a linked environment's threads within its own 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("keeps a forwarded wait short and its retries scoped to the caller", () =>
+it.effect("keeps forwarded send retries scoped to the caller", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const seen = yield* Ref.make<Seen>(nothingSeen);
@@ -479,20 +479,6 @@ it.effect("keeps a forwarded wait short and its retries scoped to the caller", (
       const a = yield* makeLaptop;
       yield* linkTo(a.links, b, "auto");
       yield* Ref.set(linkSession, (yield* b.linkedSessions)[0]!.sessionId);
-
-      const waited = yield* a.call("thread:laptop-full", "t3_thread_wait", {
-        environmentId: box.environmentId,
-        threadId: boxThread,
-        timeoutMs: 600_000,
-      });
-      expect(waited.structuredContent).toEqual({
-        threadId: boxThread,
-        runId: boxRun,
-        status: "completed",
-        timedOut: false,
-      });
-      // One capped piece, so the caller's MCP request returns before its client times out.
-      expect((yield* Ref.get(seen)).waits.map(({ timeoutMs }) => timeoutMs)).toEqual([45_000]);
 
       const send = (caller: string, clientRequestId: string) =>
         a.call(caller, "t3_thread_send", {
@@ -692,7 +678,6 @@ it.effect("refuses what a linked environment cannot take before anything leaves"
         ["t3_project_list", { environmentId: box.environmentId }],
         ["t3_thread_list", { environmentId: box.environmentId, projectId: boxProject }],
         ["t3_thread_read", { environmentId: box.environmentId, threadId: boxThread }],
-        ["t3_thread_wait", { environmentId: box.environmentId, threadId: boxThread }],
         [
           "t3_thread_send",
           { environmentId: box.environmentId, threadId: boxThread, message: "Carry on there." },

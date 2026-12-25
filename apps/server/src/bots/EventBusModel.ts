@@ -96,7 +96,6 @@ export type EventCallerAuthority =
       readonly owner: EventListenerOwner;
       readonly runtimeMode: RuntimeMode;
       readonly interactionMode: ProviderInteractionMode;
-      readonly forbidGlobalScope?: boolean;
       readonly forbidThreadSpawning?: boolean;
     };
 
@@ -152,15 +151,19 @@ export const REMOTE_THREAD_WATCH_LIFECYCLE_EVENTS: ReadonlySet<string> = new Set
   "thread.interrupted",
   "thread.queued_cancelled",
   "thread.needs_input",
+  "thread.output_submitted",
   "thread.deleted",
 ]);
 
 export function buildEventFilterContext(event: StreamEvent): Record<string, unknown> {
   // Spread payload first so untrusted payload fields can NEVER forge or override
-  // authoritative server-side event identity or provenance (eventId/createdBy*/isWebhook).
+  // authoritative server-side event identity or provenance (eventId/scope*/createdBy*/isWebhook).
+  const scopeCols = encodeScopeColumns(event.scope);
   return {
     ...event.payload,
     eventId: event.id,
+    scopeKind: scopeCols.scopeKind,
+    scopeId: scopeCols.scopeId,
     createdBySystem: event.createdBySystem === true,
     isWebhook: event.isWebhook === true,
     createdByThreadId: event.createdByThreadId ?? null,
@@ -174,7 +177,9 @@ export function eventMatchesListener(
   event: StreamEvent,
   options?: { readonly ignoreScope?: boolean },
 ): boolean {
-  if (!options?.ignoreScope) {
+  // Global listeners see all events on the bus regardless of scope; non-global scopes act
+  // as a default visibility filter so listeners are not flooded with unrelated events.
+  if (!options?.ignoreScope && listener.scope.kind !== "global") {
     const lScope = encodeScopeColumns(listener.scope);
     const eScope = encodeScopeColumns(event.scope);
     if (lScope.scopeKind !== eScope.scopeKind || lScope.scopeId !== eScope.scopeId) {

@@ -582,21 +582,17 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
   );
 
   /**
-   * Structural scope isolation enforced at registration and dispatch: threads may only listen to
-   * `thread:<self>` or `global`; rooms may listen to `channel:<self>` or `global`; bots may listen
-   * to `bot:<self>`, `channel:*` they belong to, `global`, or owned threads.
+   * Action-target integrity checks for listeners. Scope itself is a default visibility filter,
+   * never an access fence, so any owner may subscribe to global or any explicit scope.
    */
   const assertListenerScopeAllowed = Effect.fn("EventBusService.assertListenerScopeAllowed")(
     function* (
       owner: EventListenerOwner,
       scope: EventScope,
       action: EventListenerAction,
-      options?: { readonly allowRemoteThreadScope?: boolean },
+      _options?: { readonly allowRemoteThreadScope?: boolean },
     ) {
       if (owner.kind === "global") {
-        if (scope.kind !== "global") {
-          return yield* eventBusError("Global listeners may only subscribe to global events.");
-        }
         if (action.kind !== "spawn_thread") {
           return yield* eventBusError(
             "Global listeners may only spawn standalone threads; use a bot, channel, or thread listener for other actions.",
@@ -605,20 +601,6 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
         return;
       }
       if (owner.kind === "thread") {
-        if (scope.kind === "thread") {
-          if (
-            options?.allowRemoteThreadScope !== true &&
-            (scope.threadId !== owner.threadId || scope.environmentId !== undefined)
-          ) {
-            return yield* eventBusError(
-              "Thread listeners cannot subscribe to another thread's local events.",
-            );
-          }
-        } else if (scope.kind !== "global") {
-          return yield* eventBusError(
-            "Thread listeners may only subscribe to their own thread-local scope or global events.",
-          );
-        }
         switch (action.kind) {
           case "thread_wake":
           case "thread_interrupt":
@@ -650,14 +632,6 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
         `.pipe(mapEventError("Could not check channel listener room."));
         if (!roomRows[0] || roomRows[0].archived === 1) {
           return yield* eventBusError("Channel not found or archived.");
-        }
-        if (
-          scope.kind !== "global" &&
-          !(scope.kind === "channel" && scope.roomId === owner.roomId)
-        ) {
-          return yield* eventBusError(
-            "Channel listeners may only subscribe to global events or this channel's scope.",
-          );
         }
         if (action.kind !== "room_message" || action.roomId !== owner.roomId) {
           return yield* eventBusError(
@@ -695,28 +669,6 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
         },
       );
 
-      if (scope.kind === "bot" && scope.botId !== owner.botId) {
-        return yield* eventBusError(
-          "A bot listener cannot subscribe to another bot's private scope.",
-        );
-      }
-      if (scope.kind === "channel") {
-        yield* assertBotRoomMembership(
-          scope.roomId,
-          "A bot listener may only subscribe to channels the bot belongs to.",
-        );
-      }
-      if (scope.kind === "thread") {
-        const scopeEnvKey = scope.environmentId ?? "";
-        const rows = yield* sql<{ readonly bot_id: string }>`
-          SELECT bot_id FROM bot_thread_assignments WHERE environment_key = ${scopeEnvKey} AND thread_id = ${scope.threadId}
-        `.pipe(mapEventError("Could not check thread ownership."));
-        if (rows[0]?.bot_id !== owner.botId) {
-          return yield* eventBusError(
-            "A bot listener may only subscribe to thread-local events for threads it owns.",
-          );
-        }
-      }
       switch (action.kind) {
         case "room_message":
           return yield* eventBusError(
@@ -752,18 +704,18 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
         case "thread_wake":
         case "thread_interrupt":
         case "thread_unsnooze": {
-          const targetEnvKey = scope.kind === "thread" ? (scope.environmentId ?? "") : "";
+          // Only inherit scope.environmentId when the listener targets that same remote thread
+          // (e.g. remote worker lifetime deadline); otherwise verify ownership against the bot's local thread.
+          const targetEnvKey =
+            scope.kind === "thread" && scope.threadId === action.threadId
+              ? (scope.environmentId ?? "")
+              : "";
           const targetRows = yield* sql<{ readonly bot_id: string }>`
             SELECT bot_id FROM bot_thread_assignments WHERE environment_key = ${targetEnvKey} AND thread_id = ${action.threadId}
           `.pipe(mapEventError("Could not check target thread ownership."));
           if (targetRows[0]?.bot_id !== owner.botId) {
             return yield* eventBusError(
               "A bot listener may only target threads owned by that bot.",
-            );
-          }
-          if (scope.kind === "thread" && action.threadId !== scope.threadId) {
-            return yield* eventBusError(
-              "A thread-scoped listener cannot target a different thread.",
             );
           }
           return;
@@ -807,8 +759,8 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
       }
       const scopeCols = encodeScopeColumns(decoded.scope);
       if (
-        sourceRow.scope_kind !== scopeCols.scopeKind ||
-        sourceRow.scope_id !== scopeCols.scopeId
+        scopeCols.scopeKind !== "global" &&
+        (sourceRow.scope_kind !== scopeCols.scopeKind || sourceRow.scope_id !== scopeCols.scopeId)
       ) {
         return yield* eventBusError("Listener scope must match the bound event source scope.");
       }
@@ -964,53 +916,12 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
     );
 
   const assertOwnerCanReadEventRow = Effect.fn("EventBusService.assertOwnerCanReadEventRow")(
-    function* (owner: EventListenerOwner, row: StreamEventRow, authority?: EventCallerAuthority) {
-      if (owner.kind === "global") return;
-      if (row.scope_kind === "global") {
-        if (authority?.kind === "agent" && authority.forbidGlobalScope === true) {
-          return yield* eventBusError(
-            "This caller is fenced to a linked environment and cannot copy or access global events.",
-          );
-        }
-        return;
-      }
-      if (owner.kind === "thread") {
-        if (row.scope_kind === "thread" && row.scope_id === owner.threadId) return;
-        return yield* eventBusError("You cannot copy or access an event outside your scope.");
-      }
-      if (owner.kind === "room") {
-        if (row.scope_kind === "channel" && row.scope_id === owner.roomId) return;
-        return yield* eventBusError("You cannot copy or access an event outside this channel.");
-      }
-      // owner.kind === "bot"
-      if (row.scope_kind === "bot" && row.scope_id === owner.botId) return;
-      if (row.scope_kind === "channel" && row.scope_id !== null) {
-        const memberRows = yield* sql<{ readonly ok: number }>`
-          SELECT 1 AS ok FROM bot_rooms r
-          WHERE r.room_id = ${row.scope_id}
-            AND r.archived = 0
-            AND (
-              r.lead_bot_id = ${owner.botId}
-              OR EXISTS (
-                SELECT 1 FROM bot_room_members m
-                WHERE m.room_id = r.room_id AND m.bot_id = ${owner.botId}
-              )
-            )
-        `.pipe(mapEventError("Could not check channel visibility."));
-        if (memberRows.length > 0) return;
-      }
-      if (row.scope_kind === "thread" && row.scope_id !== null) {
-        const decoded = decodeScopeColumns(row.scope_kind, row.scope_id);
-        if (decoded.kind === "thread") {
-          const envKey = decoded.environmentId ?? "";
-          const ownedRows = yield* sql<{ readonly bot_id: string }>`
-            SELECT bot_id FROM bot_thread_assignments
-            WHERE environment_key = ${envKey} AND thread_id = ${decoded.threadId}
-          `.pipe(mapEventError("Could not check thread visibility."));
-          if (ownedRows[0]?.bot_id === owner.botId) return;
-        }
-      }
-      return yield* eventBusError("You cannot copy or access an event outside your scope.");
+    function* (
+      _owner: EventListenerOwner,
+      _row: StreamEventRow,
+      _authority?: EventCallerAuthority,
+    ) {
+      // Scope is a default visibility filter, not an access fence.
     },
   );
 
@@ -1029,19 +940,15 @@ export function makeEventBusGuards(rt: EventBusRuntime) {
     ) {
       if (authority.kind === "system" || authority.kind === "user" || authority.kind === "source")
         return;
+      // Listening is read-only observation; scope never fences which events a listener can see.
+      if (operation === "listener_upsert") {
+        return;
+      }
       if (scope.kind === "global") {
-        if (authority.forbidGlobalScope === true) {
-          return yield* eventBusError(
-            "This caller is fenced to a linked environment and cannot access global-scope events or sources.",
-          );
-        }
         if (authority.interactionMode === "plan") {
           return yield* eventBusError(
-            "Plan mode callers cannot subscribe to, emit, schedule, modify, delete, or trigger global-scope events or sources.",
+            "Plan mode callers cannot emit, schedule, modify, delete, or trigger global-scope events or sources.",
           );
-        }
-        if (operation === "listener_upsert") {
-          return;
         }
         if (authority.runtimeMode !== "full-access") {
           return yield* eventBusError(

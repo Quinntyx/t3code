@@ -14,6 +14,7 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
@@ -21,8 +22,11 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 
-/** The only MCP protocol version a T3 Code `/mcp` registers. */
+/** The stateful MCP protocol version used for T3 Code `/mcp` tool sessions. */
 const PROTOCOL_VERSION = "2025-06-18";
+
+/** The stateless MCP protocol version that serves SEP-3415 `events/stream`. */
+const EVENTS_PROTOCOL_VERSION = "2026-07-28";
 
 /** A title can be any length; the header carrying it stays well under HTTP header limits. */
 const SENDER_TITLE_MAX_LENGTH = 200;
@@ -51,6 +55,13 @@ export class PeerMcpClient extends Context.Service<
       readonly sender?: OrchestrationV2LinkedSender;
       readonly success: S;
     }) => Effect.Effect<S["Type"], OrchestratorMcpFailure>;
+    /** Opens a SEP-3415 `events/stream` SSE subscription on the peer. */
+    readonly streamEvents?: (input: {
+      readonly environmentId: EnvironmentId;
+      readonly name: string;
+      readonly arguments?: Record<string, unknown>;
+      readonly limits: PeerCallLimits;
+    }) => Stream.Stream<string, OrchestratorMcpFailure>;
   }
 >()("t3/peer/PeerMcpClient") {}
 
@@ -323,7 +334,89 @@ const make = Effect.gen(function* () {
       ),
   );
 
-  return PeerMcpClient.of({ call });
+  const streamEvents: NonNullable<PeerMcpClient["Service"]["streamEvents"]> = (input) =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        const resolved = yield* links
+          .resolve(input.environmentId)
+          .pipe(Effect.mapError(fromLinkError));
+        const limitHeader = {
+          [McpInvocationContext.MODE_LIMIT_HEADER]: `${input.limits.runtimeMode}/${input.limits.interactionMode}`,
+        };
+        const response = yield* post(
+          resolved.url,
+          resolved.token,
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "events/stream",
+            params: {
+              name: input.name,
+              cursor: null,
+              ...(input.arguments === undefined ? {} : { arguments: input.arguments }),
+              _meta: {
+                "io.modelcontextprotocol/protocolVersion": EVENTS_PROTOCOL_VERSION,
+                "io.modelcontextprotocol/clientCapabilities": {
+                  extensions: { "io.modelcontextprotocol/events": {} },
+                },
+                "io.modelcontextprotocol/clientInfo": { name: "t3code-peer", version: "1" },
+              },
+            },
+          },
+          {
+            ...limitHeader,
+            "mcp-method": "events/stream",
+            "mcp-name": input.name,
+            "mcp-protocol-version": EVENTS_PROTOCOL_VERSION,
+          },
+        ).pipe(Effect.timeout(PeerLinks.probeTimeout(resolved.url)));
+        if (response.status === 401) {
+          yield* response.text.pipe(Effect.ignore);
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message:
+              "The linked environment no longer accepts this link. It may have been revoked there; link it again.",
+          });
+        }
+        if (response.status === 403) {
+          yield* response.text.pipe(Effect.ignore);
+          return yield* linkedEnvironmentsOffThere;
+        }
+        if (response.status !== 200) {
+          yield* response.text.pipe(Effect.ignore);
+          return yield* new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: `The linked environment answered HTTP ${response.status} for events/stream.`,
+          });
+        }
+        if (response.headers["content-type"]?.includes("text/event-stream") !== true) {
+          yield* response.text.pipe(Effect.ignore);
+          return yield* new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "The linked environment did not open an event stream for events/stream.",
+          });
+        }
+        yield* recordLinkExpiry(resolved.link, response.headers);
+        yield* links.recordOutcome(input.environmentId, { error: null });
+        return response.stream.pipe(
+          Stream.decodeText(),
+          Stream.splitLines,
+          Stream.filter((line) => line.startsWith("data: ")),
+          Stream.map((line) => line.slice("data: ".length)),
+          Stream.mapError(() => stoppedAnswering),
+        );
+      }).pipe(
+        Effect.catchTags({
+          HttpClientError: () => Effect.fail(stoppedAnswering),
+          TimeoutError: () => Effect.fail(stoppedAnswering),
+        }),
+        Effect.tapError((error) =>
+          links.recordOutcome(input.environmentId, { error: error.message }),
+        ),
+      ),
+    );
+
+  return PeerMcpClient.of({ call, streamEvents });
 });
 
 export const layer = Layer.effect(PeerMcpClient, make);

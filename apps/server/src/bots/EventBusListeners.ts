@@ -266,11 +266,6 @@ export function makeEventBusListeners(
       if (localEnvironmentId !== null && sourceEnvironmentId === localEnvironmentId) {
         return yield* eventBusError("Cannot subscribe to the local environment as a remote peer.");
       }
-      if (systemKind !== "thread_watch" && input.scope.kind !== "global") {
-        return yield* eventBusError(
-          "Remote peer event subscriptions must use global scope (thread-scoped peer pulls are reserved for thread watches).",
-        );
-      }
       if (peerLinksOption._tag === "Some" && options.authority?.kind !== "system") {
         const peerLinkOpt = yield* peerLinksOption.value
           .get(EnvironmentId.make(sourceEnvironmentId))
@@ -284,15 +279,6 @@ export function makeEventBusListeners(
     }
 
     yield* assertEventCallerAuthority(options.authority, "listener_upsert", input.scope);
-    if (
-      options.authority.kind === "agent" &&
-      options.authority.forbidGlobalScope === true &&
-      sourceEnvironmentId !== null
-    ) {
-      return yield* eventBusError(
-        "This caller is fenced to a linked environment and cannot subscribe to another peer's events.",
-      );
-    }
     if (
       options.authority.kind === "agent" &&
       options.authority.forbidThreadSpawning === true &&
@@ -326,8 +312,8 @@ export function makeEventBusListeners(
         return yield* eventBusError("Selected event source not found.");
       }
       if (
-        sourceRow.scope_kind !== scopeCols.scopeKind ||
-        sourceRow.scope_id !== scopeCols.scopeId
+        scopeCols.scopeKind !== "global" &&
+        (sourceRow.scope_kind !== scopeCols.scopeKind || sourceRow.scope_id !== scopeCols.scopeId)
       ) {
         return yield* eventBusError(
           "Event listener scope must match the selected event source scope.",

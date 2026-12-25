@@ -17,6 +17,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { Tool, Toolkit } from "effect/ai";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
@@ -446,4 +447,88 @@ it.effect("bounds the session handshake, not a tool call that waits longer", () 
     yield* Deferred.succeed(answer, undefined);
     expect(yield* Fiber.join(waiting)).toEqual({ modes: "approval-required/plan" });
   }),
+);
+
+it.effect(
+  "streamEvents parses SSE frames, rejects non-SSE HTTP 200 responses, and records outcomes",
+  () =>
+    Effect.gen(function* () {
+      const outcomes: Array<string | null> = [];
+      let callCount = 0;
+      const http = HttpClient.make((request) =>
+        Effect.sync(() => {
+          const index = callCount++;
+          if (index === 0) {
+            return HttpClientResponse.fromWeb(
+              request,
+              new Response(
+                'data: {"method":"notifications/events/active"}\n\ndata: {"method":"notifications/events/event","params":{"runId":"r1"}}\n\n',
+                { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8" } },
+              ),
+            );
+          }
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response('{"error":{"code":-32601,"message":"Unsupported"}}', {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        }),
+      );
+      const box = descriptorOf("environment-sse", "SSE Box");
+      const context = yield* Layer.build(
+        PeerMcpClient.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(HttpClient.HttpClient, http),
+              Layer.mock(PeerLinks.PeerLinks)({
+                resolve: () =>
+                  Effect.succeed({
+                    link: {
+                      environmentId: box.environmentId,
+                      label: box.label,
+                      urls: ["https://peer.example"],
+                      access: "auto",
+                      linkedAt: DateTime.makeUnsafe(0),
+                      expiresAt: DateTime.makeUnsafe(1),
+                      lastReachedAt: null,
+                      lastError: null,
+                    },
+                    url: "https://peer.example",
+                    token: "fixture",
+                    capabilities: box.capabilities,
+                  }),
+                recordOutcome: (_, outcome) => Effect.sync(() => outcomes.push(outcome.error)),
+                recordExpiry: () => Effect.void,
+              }),
+            ),
+          ),
+        ),
+      );
+      const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+      const frames = yield* Stream.runCollect(
+        client.streamEvents!({
+          environmentId: box.environmentId,
+          name: "thread.run_settled",
+          arguments: { threadIds: ["t1"] },
+          limits: { runtimeMode: "approval-required", interactionMode: "plan" },
+        }),
+      );
+      expect(Array.from(frames)).toEqual([
+        '{"method":"notifications/events/active"}',
+        '{"method":"notifications/events/event","params":{"runId":"r1"}}',
+      ]);
+
+      const nonSseError = yield* Stream.runCollect(
+        client.streamEvents!({
+          environmentId: box.environmentId,
+          name: "thread.run_settled",
+          arguments: { threadIds: ["t1"] },
+          limits: { runtimeMode: "approval-required", interactionMode: "plan" },
+        }),
+      ).pipe(Effect.flip);
+      expect(nonSseError.code).toBe("orchestration_error");
+      expect(outcomes).toEqual([null, nonSseError.message]);
+    }),
 );

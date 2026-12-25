@@ -1,6 +1,7 @@
 import {
   CommandId,
   type EnvironmentId,
+  followRunContinuations,
   NodeId,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
@@ -24,10 +25,13 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -51,8 +55,14 @@ import { forkParked } from "../serverActivation.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 
-/** How long one follow of a remote task waits on its thread there before checking again. */
-const FOLLOW_WAIT_MS = 10 * 60 * 1_000;
+/** Fallback poll interval when the peer's SSE stream drops or is unavailable. */
+const FOLLOW_POLL_INTERVAL = Duration.seconds(2);
+
+/** Safety-net recheck interval while a healthy SSE stream is open (catches non-milestone edges like rollback/delete). */
+const FOLLOW_STREAM_SAFETY_POLL_INTERVAL = Duration.seconds(30);
+
+/** Upper bound for waiting on `notifications/events/active` before doing the initial read. */
+const FOLLOW_STREAM_READY_TIMEOUT = Duration.seconds(5);
 /** A linked environment that stops answering is retried, backing off to this. */
 const FOLLOW_MAX_BACKOFF = Duration.minutes(5);
 /** A follower that hits this many defects in a row fails its task instead of retrying. */
@@ -841,77 +851,192 @@ const make = Effect.gen(function* () {
           Option.isSome(ended) ? Effect.succeed({ endedHere: true } as const) : Effect.never,
         ),
       );
-    const waited = yield* forwarding
-      .waitForThread(scope, remote.environmentId, {
-        threadId: remote.threadId,
-        ...(remote.runId === undefined ? {} : { runId: remote.runId }),
-        timeoutMs: FOLLOW_WAIT_MS,
-        // A thread there whose run ended may still be waiting on its own
-        // tasks to wake it for the answer, which a task here waits for too.
-        // An older peer ignores this and reports the run alone.
-        untilDelegatedWorkSettled: true,
-      })
-      .pipe(Effect.raceFirst(endedHere));
-    // The next look reads the result and stops it there.
-    if ("endedHere" in waited) return false;
-    if (waited.timedOut) return false;
-    // A task recorded without its run waits on the thread's latest; a
-    // thread there with none has nothing left to wait for.
-    if (waited.runId === null) {
-      const reply = yield* lastReply(scope, remote, null);
-      yield* complete(
-        parentThreadId,
-        taskId,
-        reply.text === undefined ? "failed" : "completed",
-        reply.text ?? "The thread in the linked environment has no run to follow.",
-        "ran-out",
-      );
-      return yield* settled(parentThreadId, taskId);
+    // Subscribe to SEP-3415 thread.run_settled events before reading so completions wake
+    // immediately without missing a transition; fall back to FOLLOW_POLL_INTERVAL if the stream drops.
+    const wakes = yield* Queue.unbounded<"event" | "stream_ended">();
+    const streamReady = yield* Deferred.make<void>();
+    let streamEnded = forwarding.streamEvents === undefined;
+    if (streamEnded) {
+      yield* Deferred.succeed(streamReady, undefined);
     }
-    if (!isTerminal(waited.status)) return false;
-    // A later run's answer there may be another open follow-up's, or its restart, which no run id
-    // here names; concurrent sends may record here out of their order there. Then this task's
-    // answer is its own run's latest restart, the one waited on.
-    const sharedThread =
-      waited.resultRun !== undefined &&
-      waited.resultRun.runId !== waited.runId &&
-      (yield* threads.getThreadRecords(parentThreadId, ["subagents"]).pipe(
-        Effect.map(({ subagents }) => {
-          const recordedAt = subagents.find((task) => task.id === taskId)?.startedAt ?? null;
-          return subagents.some(
-            (other) =>
-              other.id !== taskId &&
-              other.remoteChild?.environmentId === remote.environmentId &&
-              other.remoteChild.threadId === remote.threadId &&
-              // One that settled before this was recorded ran before it there.
-              (recordedAt === null ||
-                other.completedAt === null ||
-                DateTime.isGreaterThan(other.completedAt, recordedAt)),
+    const streamFiber =
+      forwarding.streamEvents === undefined
+        ? null
+        : yield* Stream.runForEach(
+            forwarding.streamEvents(scope, remote.environmentId, "thread.run_settled", {
+              threadIds: [remote.threadId],
+              includeSubagentChildren: true,
+            }),
+            (frame) => {
+              if (typeof frame === "string" && frame.includes('"notifications/events/heartbeat"')) {
+                return Effect.void;
+              }
+              if (typeof frame === "string" && frame.includes('"notifications/events/active"')) {
+                return Deferred.succeed(streamReady, undefined).pipe(Effect.asVoid);
+              }
+              return Deferred.succeed(streamReady, undefined).pipe(
+                Effect.andThen(Queue.offer(wakes, "event")),
+                Effect.asVoid,
+              );
+            },
+          ).pipe(
+            Effect.ignore,
+            Effect.ensuring(
+              Effect.sync(() => {
+                streamEnded = true;
+              }).pipe(
+                Effect.andThen(Deferred.succeed(streamReady, undefined)),
+                Effect.andThen(Queue.offer(wakes, "stream_ended")),
+                Effect.asVoid,
+              ),
+            ),
+            Effect.forkChild,
           );
+
+    const waitNext = Effect.gen(function* () {
+      const signal = yield* Queue.take(wakes).pipe(
+        Effect.timeoutOrElse({
+          duration: FOLLOW_STREAM_SAFETY_POLL_INTERVAL,
+          orElse: () => Effect.succeed("timeout" as const),
         }),
-      ));
-    const resultRun =
-      waited.resultRun !== undefined && !sharedThread
-        ? waited.resultRun
-        : { runId: waited.runId, status: waited.status };
-    const result = yield* lastReply(
-      scope,
-      remote,
-      resultRun.runId,
-      resultRun.status === "failed",
-      resultRun.status === "completed",
+        Effect.raceFirst(endedHere),
+      );
+      if (typeof signal === "object" && "endedHere" in signal) return "endedHere" as const;
+      return signal;
+    });
+
+    return yield* Effect.ensuring(
+      Effect.gen(function* () {
+        const ready = yield* Deferred.await(streamReady).pipe(
+          Effect.timeoutOrElse({
+            duration: FOLLOW_STREAM_READY_TIMEOUT,
+            orElse: () => Effect.void,
+          }),
+          Effect.raceFirst(endedHere),
+        );
+        if (ready !== undefined && typeof ready === "object" && "endedHere" in ready) return false;
+        let sawStreamWake = false;
+        while (true) {
+          const read = yield* forwarding
+            .readThread(scope, remote.environmentId, {
+              threadId: remote.threadId,
+              limit: 1,
+              runLimit: 50,
+              includeSettlement: true,
+              ...(remote.runId === undefined ? {} : { settlementRunId: remote.runId }),
+            })
+            .pipe(Effect.raceFirst(endedHere));
+          // The next look reads the result and stops it there.
+          if ("endedHere" in read) return false;
+          const selectedRun =
+            remote.runId === undefined
+              ? read.recentRuns[0]
+              : read.recentRuns.find((run) => run.runId === remote.runId);
+          // A task recorded without its run waits on the thread's latest; a
+          // thread there with none has nothing left to wait for.
+          if (selectedRun === undefined) {
+            if (remote.runId !== undefined) {
+              if (read.thread.activeRunId !== null) {
+                if (sawStreamWake) return false;
+                if (streamEnded) {
+                  yield* endedHere.pipe(
+                    Effect.timeoutOrElse({
+                      duration: FOLLOW_POLL_INTERVAL,
+                      orElse: () => Effect.void,
+                    }),
+                  );
+                  return false;
+                }
+                const wake = yield* waitNext;
+                if (wake === "endedHere") return false;
+                if (wake === "event" || wake === "stream_ended") sawStreamWake = true;
+                continue;
+              }
+              return yield* new OrchestratorMcpFailure({
+                code: "run_not_found",
+                message: `Run ${remote.runId} was not found on thread ${remote.threadId} in ${remote.label}.`,
+              });
+            }
+            const reply = yield* lastReply(scope, remote, null);
+            yield* complete(
+              parentThreadId,
+              taskId,
+              reply.text === undefined ? "failed" : "completed",
+              reply.text ?? "The thread in the linked environment has no run to follow.",
+              "ran-out",
+            );
+            return yield* settled(parentThreadId, taskId);
+          }
+          const chain = followRunContinuations(read.recentRuns, selectedRun);
+          const effectiveRun = chain.at(-1) ?? selectedRun;
+          if (
+            !isTerminal(effectiveRun.status) ||
+            effectiveRun.continuationPending === true ||
+            read.thread.delegatedWorkSettled === false
+          ) {
+            if (sawStreamWake) return false;
+            if (streamEnded) {
+              yield* endedHere.pipe(
+                Effect.timeoutOrElse({
+                  duration: FOLLOW_POLL_INTERVAL,
+                  orElse: () => Effect.void,
+                }),
+              );
+              return false;
+            }
+            const wake = yield* waitNext;
+            if (wake === "endedHere") return false;
+            if (wake === "event" || wake === "stream_ended") sawStreamWake = true;
+            continue;
+          }
+          // A later run's answer there may be another open follow-up's, or its restart, which no run id
+          // here names; concurrent sends may record here out of their order there. Then this task's
+          // answer is its own run's latest restart, the one waited on.
+          const settledResultRun = read.thread.settledResultRun;
+          const sharedThread =
+            settledResultRun !== undefined &&
+            settledResultRun.runId !== effectiveRun.runId &&
+            (yield* threads.getThreadRecords(parentThreadId, ["subagents"]).pipe(
+              Effect.map(({ subagents }) => {
+                const recordedAt = subagents.find((task) => task.id === taskId)?.startedAt ?? null;
+                return subagents.some(
+                  (other) =>
+                    other.id !== taskId &&
+                    other.remoteChild?.environmentId === remote.environmentId &&
+                    other.remoteChild.threadId === remote.threadId &&
+                    // One that settled before this was recorded ran before it there.
+                    (recordedAt === null ||
+                      other.completedAt === null ||
+                      DateTime.isGreaterThan(other.completedAt, recordedAt)),
+                );
+              }),
+            ));
+          const resultRun =
+            effectiveRun.status === "completed" && settledResultRun !== undefined && !sharedThread
+              ? settledResultRun
+              : { runId: effectiveRun.runId, status: effectiveRun.status };
+          const result = yield* lastReply(
+            scope,
+            remote,
+            resultRun.runId,
+            resultRun.status === "failed",
+            resultRun.status === "completed",
+          );
+          yield* complete(
+            parentThreadId,
+            taskId,
+            terminalStatus(resultRun.status),
+            result.text ?? noReply,
+            "ran-out",
+            undefined,
+            result.executedModel,
+            resultRun.status === "failed" ? result.failure : undefined,
+          );
+          return yield* settled(parentThreadId, taskId);
+        }
+      }),
+      streamFiber === null ? Effect.void : Fiber.interrupt(streamFiber),
     );
-    yield* complete(
-      parentThreadId,
-      taskId,
-      terminalStatus(resultRun.status),
-      result.text ?? noReply,
-      "ran-out",
-      undefined,
-      result.executedModel,
-      resultRun.status === "failed" ? result.failure : undefined,
-    );
-    return yield* settled(parentThreadId, taskId);
   });
 
   /**

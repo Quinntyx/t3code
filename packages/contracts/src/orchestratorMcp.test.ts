@@ -4,12 +4,12 @@ import * as Schema from "effect/Schema";
 import {
   OrchestratorMcpDelegateTaskInput,
   OrchestratorMcpDelegateTaskResult,
-  OrchestratorMcpThreadWaitResult,
+  OrchestratorMcpThreadRun,
 } from "./orchestratorMcp.ts";
 
 const decodeDelegateTaskInput = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskInput);
 const decodeDelegateTaskResult = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskResult);
-const decodeThreadWaitResult = Schema.decodeUnknownSync(OrchestratorMcpThreadWaitResult);
+const decodeThreadRun = Schema.decodeUnknownSync(OrchestratorMcpThreadRun);
 
 describe("orchestrator MCP contracts", () => {
   it("decodes cross-provider delegated task requests and durable results", () => {
@@ -69,16 +69,20 @@ describe("orchestrator MCP contracts", () => {
     ).toThrow();
   });
 
-  it("decodes a running-task next written by another version", () => {
-    const next = "Completion wakes this thread, so end your turn. Do not wait on it or poll it.";
-    expect(
-      decodeThreadWaitResult({
-        threadId: "thread-child-1",
-        runId: "run-child-1",
-        status: "running",
-        timedOut: true,
-        next,
-      }).next,
-    ).toBe(next);
+  it("decodes thread run structured output and continuation links", () => {
+    const run = decodeThreadRun({
+      runId: "run-child-2",
+      ordinal: 2,
+      status: "completed",
+      providerInstanceId: "claudeAgent",
+      model: "claude-sonnet-4-6",
+      requestedAt: "2026-01-01T00:00:00.000Z",
+      startedAt: "2026-01-01T00:00:01.000Z",
+      completedAt: "2026-01-01T00:00:02.000Z",
+      output: { ok: true },
+      restartContinuationOfRunId: "run-child-1",
+    });
+    expect(run.output).toEqual({ ok: true });
+    expect(run.restartContinuationOfRunId).toBe("run-child-1");
   });
 });

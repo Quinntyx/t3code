@@ -17,9 +17,6 @@ import * as Effect from "effect/Effect";
 import type * as EventBusService from "../bots/EventBusService.ts";
 import { peerSubscriptionCursorKey } from "../bots/EventBusModel.ts";
 
-/** Long enough for a quick child to finish in-call; anything longer becomes a watch. */
-export const AGENT_THREAD_WAIT_MS = 60_000;
-
 export type ThreadWatchOutcome =
   | { readonly kind: "ended"; readonly status: OrchestrationV2Run["status"] }
   | { readonly kind: "needs_input" }
@@ -207,7 +204,7 @@ export function threadWatchWake(
         }
       : outcome.kind === "needs_input"
         ? {
-            text: `${name} you waited on (${target}) stopped to ask for input. Read it with t3_thread_read. Answer it with t3_pending_request if the answer follows from your task, otherwise ask the user. Call t3_thread_wait again to keep waiting.`,
+            text: `${name} you waited on (${target}) stopped to ask for input. Read it with t3_thread_read. Answer it with t3_pending_request if the answer follows from your task, otherwise ask the user. Call event_listen again to keep waiting.`,
             outcome: "updated" as const,
             summary: `${label} needs input`,
           }

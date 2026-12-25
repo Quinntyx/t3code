@@ -1,7 +1,10 @@
 import {
   EventPeerPullResult,
+  followRunContinuations,
+  OrchestratorMcpFailure,
   OrchestratorMcpThreadReadResult,
-  OrchestratorMcpThreadWaitResult,
+  type OrchestratorMcpThreadRun,
+  type RunId,
   StreamEventId,
   type EnvironmentId,
   type EventGroupGap,
@@ -17,6 +20,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
@@ -31,6 +35,16 @@ import * as PeerMcpClient from "./PeerMcpClient.ts";
 
 const PULL_PAGE_LIMIT = 100;
 const MAX_PAGES_PER_PULL = 5;
+
+const TERMINAL_RUN_STATUSES = new Set<OrchestratorMcpThreadRun["status"]>([
+  "completed",
+  "failed",
+  "cancelled",
+  "interrupted",
+  "rolled_back",
+]);
+
+const isMcpFailure = Schema.is(OrchestratorMcpFailure);
 
 export { peerLinkSourceId } from "@t3tools/contracts";
 
@@ -120,27 +134,40 @@ const make = Effect.gen(function* () {
   const resolveWatch = Effect.fn("PeerEventSync.resolveWatch")(
     function* (environmentId: EnvironmentId, threadId: ThreadId, runId?: string) {
       const limits = { runtimeMode: "approval-required", interactionMode: "plan" } as const;
-      if (runId !== undefined) {
-        const result = yield* peerMcp.call({
-          environmentId,
-          tool: "t3_thread_wait",
-          arguments: { threadId, runId, timeoutMs: 1 },
-          limits,
-          success: OrchestratorMcpThreadWaitResult,
-        });
-        if (result.status === "waiting") return "thread.needs_input";
-        if (result.timedOut) return null;
-        return result.status === "idle"
-          ? "thread.deleted"
-          : threadWatchOutcomeEventType({ kind: "ended", status: result.status });
-      }
-      const { thread } = yield* peerMcp.call({
+      const { thread, recentRuns } = yield* peerMcp.call({
         environmentId,
         tool: "t3_thread_read",
-        arguments: { threadId, limit: 1 },
+        arguments: {
+          threadId,
+          limit: 1,
+          runLimit: 50,
+          ...(runId === undefined ? {} : { settlementRunId: runId as RunId }),
+        },
         limits,
         success: OrchestratorMcpThreadReadResult,
       });
+      if (runId !== undefined) {
+        const matched = recentRuns.find((run) => run.runId === (runId as RunId));
+        if (matched !== undefined) {
+          const current = followRunContinuations(recentRuns, matched).at(-1) ?? matched;
+          if (current.continuationPending === true) return null;
+          if (TERMINAL_RUN_STATUSES.has(current.status)) {
+            return threadWatchOutcomeEventType({ kind: "ended", status: current.status });
+          }
+          if (thread.pendingRequestCount > 0) return "thread.needs_input";
+          return null;
+        }
+        if (thread.pendingRequestCount > 0) return "thread.needs_input";
+        if (
+          !thread.archived &&
+          ["running", "queued", "preparing", "starting"].includes(thread.status)
+        ) {
+          return null;
+        }
+        return thread.status === "idle"
+          ? "thread.deleted"
+          : threadWatchOutcomeEventType({ kind: "ended", status: thread.status });
+      }
       if (thread.pendingRequestCount > 0) return "thread.needs_input";
       if (
         !thread.archived &&
@@ -152,7 +179,9 @@ const make = Effect.gen(function* () {
         : threadWatchOutcomeEventType({ kind: "ended", status: thread.status });
     },
     Effect.catchIf(
-      (error) => /not found/i.test(String(error)),
+      (error) =>
+        (isMcpFailure(error) && error.code === "thread_not_found") ||
+        /not found|no longer available/i.test(String(error)),
       () => Effect.succeed("thread.deleted"),
     ),
   );

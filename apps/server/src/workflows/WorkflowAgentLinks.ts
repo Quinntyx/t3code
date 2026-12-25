@@ -1,18 +1,24 @@
 // Agent steps in a linked environment: the same three operations, as that environment's T3 tools.
 import {
   type EnvironmentId,
+  EventPeerPullResult,
+  followRunContinuations,
   OrchestratorMcpFailure,
   OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadReadResult,
   OrchestratorMcpThreadSendResult,
-  OrchestratorMcpThreadWaitResult,
+  type RunId,
 } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import type * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -30,8 +36,11 @@ import {
 // only ceiling on what it starts there is the access the link was paired with.
 const LIMITS = { runtimeMode: "full-access", interactionMode: "default" } as const;
 
-// T3 Connect's edge drops a request that is idle for about 100 s, so a wait goes out in pieces.
-const WAIT_PIECE = Duration.seconds(50);
+// Poll interval between fallback event_pull checks when SSE stream is unavailable.
+const POLL_INTERVAL = Duration.seconds(2);
+const STREAM_SAFETY_POLL_INTERVAL = Duration.seconds(30);
+const STREAM_READY_TIMEOUT = Duration.seconds(5);
+const MAX_EVENT_PULL_PAGES = 5;
 
 /** The link is gone or the thread is: asking again cannot help. */
 const isFinal = (error: OrchestratorMcpFailure) =>
@@ -225,77 +234,219 @@ export const make = Effect.gen(function* () {
     options?: { readonly quiet?: Duration.Duration | undefined },
   ): Effect.fn.Return<AgentResult, WorkflowAgentError> {
     const ended = new Set(["completed", "failed", "interrupted", "cancelled", "rolled_back"]);
+    let afterSeq = 0;
+    let expectedLogId: string | undefined;
+
+    const pullThreadEvents = Effect.fn("WorkflowAgentLinks.pullThreadEvents")(function* () {
+      const collected: Array<EventPeerPullResult["events"][number]> = [];
+      for (let page = 0; page < MAX_EVENT_PULL_PAGES; page++) {
+        const pulled = yield* peers
+          .call({
+            environmentId: environment as EnvironmentId,
+            tool: "event_pull",
+            arguments: {
+              scope: { kind: "thread", threadId: turn.threadId },
+              afterSeq,
+              ...(expectedLogId === undefined ? {} : { expectedLogId }),
+              limit: 50,
+            },
+            limits: LIMITS,
+            success: EventPeerPullResult,
+          })
+          .pipe(Effect.option);
+        if (Option.isNone(pulled)) break;
+        const pageData = pulled.value;
+        expectedLogId = pageData.logId;
+        if (pageData.logReset) {
+          afterSeq = pageData.latestSeq;
+        } else if (pageData.latestSeq > afterSeq) {
+          afterSeq = pageData.latestSeq;
+        }
+        for (const evt of pageData.events) {
+          collected.push(evt);
+          if ((evt.seq ?? 0) > afterSeq) afterSeq = evt.seq ?? 0;
+        }
+        if (!pageData.hasMore || pageData.events.length === 0) break;
+      }
+      return collected;
+    });
+
+    const readRuns = () =>
+      call(environment, "t3_thread_read", OrchestratorMcpThreadReadResult, {
+        threadId: turn.threadId,
+        limit: 1,
+        runLimit: 50,
+        settlementRunId: turn.turnId as RunId,
+      });
+
     /** The result a later turn submits, or nothing once the thread has been quiet. */
     const owed = Effect.fn("WorkflowAgentLinks.owed")(function* (quiet: Duration.Duration) {
       let left = Duration.toMillis(quiet);
       // The newest turn already seen to end without the result, so quiet is not restarted by it.
       let counted = turn.turnId;
       while (true) {
-        const piece = Math.min(left, Duration.toMillis(WAIT_PIECE));
-        const waited = yield* call(environment, "t3_thread_wait", OrchestratorMcpThreadWaitResult, {
-          threadId: turn.threadId,
-          runId: turn.turnId,
-          untilOutput: true,
-          timeoutMs: piece,
+        const read = yield* readRuns();
+        const startIdx = read.recentRuns.findIndex((run) => run.runId === turn.turnId);
+        const start = startIdx === -1 ? undefined : read.recentRuns[startIdx];
+        const earlierRunIds = new Set<string>();
+        if (start !== undefined) {
+          const chain = followRunContinuations(read.recentRuns, start);
+          const submitted = chain.findLast((run) => run.output !== undefined)?.output;
+          if (submitted !== undefined) return Option.some(submitted);
+          for (let i = 0; i < read.recentRuns.length; i++) {
+            const candidate = read.recentRuns[i]!;
+            if (
+              (typeof start.ordinal === "number" &&
+                typeof candidate.ordinal === "number" &&
+                candidate.ordinal < start.ordinal) ||
+              (typeof start.ordinal !== "number" && i > startIdx)
+            ) {
+              earlierRunIds.add(candidate.runId);
+            }
+          }
+        }
+        const events = yield* pullThreadEvents();
+        const submittedEvt = events.find((evt) => {
+          if (evt.eventType !== "thread.output_submitted" || evt.payload.output === undefined) {
+            return false;
+          }
+          const evtRunId = typeof evt.payload.runId === "string" ? evt.payload.runId : undefined;
+          return evtRunId === undefined || !earlierRunIds.has(evtRunId);
         });
-        if (waited.output !== undefined) return Option.some(waited.output);
-        // An environment that does not know `untilOutput` answers at once: nothing to wait on.
-        if (!waited.timedOut) return Option.none<Schema.Json>();
-        left -= piece;
-        if (left > 0) continue;
-        const read = yield* call(environment, "t3_thread_read", OrchestratorMcpThreadReadResult, {
-          threadId: turn.threadId,
-          limit: 1,
-          runLimit: 1,
-        });
+        if (submittedEvt !== undefined) {
+          return Option.some(submittedEvt.payload.output as Schema.Json);
+        }
         const latest = read.recentRuns[0];
-        if (latest === undefined || latest.runId === counted) return Option.none<Schema.Json>();
-        // Quiet is counted from the thread's last turn: one under way, or one not yet counted.
-        if (ended.has(latest.status)) counted = latest.runId;
-        left = Duration.toMillis(quiet);
+        if (latest !== undefined && latest.runId !== counted) {
+          if (ended.has(latest.status)) counted = latest.runId;
+          left = Duration.toMillis(quiet);
+        }
+        if (left <= 0) return Option.none<Schema.Json>();
+        const step = Math.min(left, Duration.toMillis(POLL_INTERVAL));
+        yield* Effect.sleep(Duration.millis(step));
+        left -= step;
       }
     });
-    while (true) {
-      const waited = yield* call(environment, "t3_thread_wait", OrchestratorMcpThreadWaitResult, {
-        threadId: turn.threadId,
-        runId: turn.turnId,
-        timeoutMs: Duration.toMillis(WAIT_PIECE),
-      });
-      if (waited.timedOut) continue;
-      const read = yield* call(environment, "t3_thread_read", OrchestratorMcpThreadReadResult, {
-        threadId: turn.threadId,
-        limit: 1,
-        runLimit: 50,
-      });
-      const status = read.recentRuns.find((run) => run.runId === turn.turnId)?.status;
-      if (status === undefined) {
-        return yield* new WorkflowAgentError({
-          reason: `Thread ${turn.threadId} in ${environment} no longer lists turn ${turn.turnId}.`,
-        });
-      }
-      if (status === "completed") {
-        const output =
-          waited.output !== undefined || options?.quiet === undefined
-            ? Option.fromUndefinedOr(waited.output)
-            : yield* owed(options.quiet);
-        return {
-          ending: "completed",
-          detail: "",
-          reply: yield* reply(turn, environment),
-          ...(Option.isNone(output) ? {} : { output: output.value }),
-        };
-      }
-      if (
-        status === "failed" ||
-        status === "interrupted" ||
-        status === "cancelled" ||
-        status === "rolled_back"
-      ) {
-        return { ending: status === "failed" ? "failed" : "stopped", detail: status, reply: "" };
-      }
-      // The wait answered for a turn that has not ended. Asking again at once would spin.
-      yield* Effect.sleep("5 seconds");
+
+    // Subscribe to SEP-3415 thread.run_settled events when the peer client supports streaming
+    // so remote workflow runs wake immediately without 2s polling; fall back cleanly to event_pull.
+    const wakes = yield* Queue.unbounded<void>();
+    const streamReady = yield* Deferred.make<void>();
+    let streamEnded = peers.streamEvents === undefined;
+    if (streamEnded) {
+      yield* Deferred.succeed(streamReady, undefined);
     }
+    const streamFiber =
+      peers.streamEvents === undefined
+        ? null
+        : yield* Stream.runForEach(
+            peers.streamEvents({
+              environmentId: environment as EnvironmentId,
+              name: "thread.run_settled",
+              arguments: { threadIds: [turn.threadId], includeSubagentChildren: true },
+              limits: LIMITS,
+            }),
+            (frame) => {
+              if (typeof frame === "string" && frame.includes('"notifications/events/heartbeat"')) {
+                return Effect.void;
+              }
+              if (typeof frame === "string" && frame.includes('"notifications/events/active"')) {
+                return Deferred.succeed(streamReady, undefined).pipe(Effect.asVoid);
+              }
+              return Deferred.succeed(streamReady, undefined).pipe(
+                Effect.andThen(Queue.offer(wakes, undefined)),
+                Effect.asVoid,
+              );
+            },
+          ).pipe(
+            Effect.ignore,
+            Effect.ensuring(
+              Effect.sync(() => {
+                streamEnded = true;
+              }).pipe(
+                Effect.andThen(Deferred.succeed(streamReady, undefined)),
+                Effect.andThen(Queue.offer(wakes, undefined)),
+                Effect.asVoid,
+              ),
+            ),
+            Effect.forkChild,
+          );
+
+    return yield* Effect.ensuring(
+      Effect.gen(function* () {
+        yield* Deferred.await(streamReady).pipe(
+          Effect.timeoutOrElse({
+            duration: STREAM_READY_TIMEOUT,
+            orElse: () => Effect.void,
+          }),
+        );
+        // Seed the event_pull cursor so fallback pulls and `owed()` only observe subsequent events.
+        yield* pullThreadEvents();
+
+        while (true) {
+          const read = yield* readRuns();
+          const start = read.recentRuns.find((run) => run.runId === turn.turnId);
+          if (start === undefined) {
+            return yield* new WorkflowAgentError({
+              reason: `Thread ${turn.threadId} in ${environment} no longer lists turn ${turn.turnId}.`,
+            });
+          }
+          const chain = followRunContinuations(read.recentRuns, start);
+          const effective = chain.at(-1) ?? start;
+          const status = effective.status;
+          if (effective.continuationPending !== true) {
+            if (status === "completed") {
+              const submitted = chain.findLast((run) => run.output !== undefined)?.output;
+              const output =
+                submitted !== undefined || options?.quiet === undefined
+                  ? Option.fromUndefinedOr(submitted)
+                  : yield* owed(options.quiet);
+              return {
+                ending: "completed" as const,
+                detail: "",
+                reply: yield* reply({ ...turn, turnId: effective.runId }, environment),
+                ...(Option.isNone(output) ? {} : { output: output.value }),
+              } satisfies AgentResult;
+            }
+            if (
+              status === "failed" ||
+              status === "interrupted" ||
+              status === "cancelled" ||
+              status === "rolled_back"
+            ) {
+              const ending: AgentResult["ending"] = status === "failed" ? "failed" : "stopped";
+              return {
+                ending,
+                detail: status,
+                reply: "",
+              } satisfies AgentResult;
+            }
+          }
+          if (!streamEnded) {
+            yield* Queue.take(wakes).pipe(
+              Effect.timeoutOrElse({
+                duration: STREAM_SAFETY_POLL_INTERVAL,
+                orElse: () => Effect.void,
+              }),
+            );
+            continue;
+          }
+          const events = yield* pullThreadEvents();
+          const hasLifecycleUpdate = events.some(
+            (evt) =>
+              evt.eventType === "thread.completed" ||
+              evt.eventType === "thread.failed" ||
+              evt.eventType === "thread.interrupted" ||
+              evt.eventType === "thread.output_submitted" ||
+              evt.eventType === "thread.deleted",
+          );
+          if (!hasLifecycleUpdate) {
+            yield* Effect.sleep(POLL_INTERVAL);
+          }
+        }
+      }),
+      streamFiber === null ? Effect.void : Fiber.interrupt(streamFiber),
+    );
   });
 
   const interrupt = (threadId: string, environment: string, runId?: string) =>

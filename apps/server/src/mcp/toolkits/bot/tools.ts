@@ -36,6 +36,7 @@ import {
   PositiveInt,
   ProjectId,
   ProviderInteractionMode,
+  RunId,
   RuntimeMode,
   StreamEvent,
   StreamEventId,
@@ -401,10 +402,11 @@ const EventEditTool = Tool.make("event_edit", {
 
 const EventListenTool = Tool.make("event_listen", {
   description:
-    "Register a filter-based event listener for this thread or bot (`minUrgency` 1..5 filters by event urgency). For bot sessions, `whenIdleMinUrgency` (default 3, null disables) and `interruptMinUrgency` (default 5, null disables) control bot wake behavior. Threads may listen to `self` or `global` scopes (`once: true` by default), and may pass `spawnThread` to launch a standalone thread when matching events fire.",
+    "Register a filter-based event listener for this thread or bot (`minUrgency` 1..5 filters by event urgency). All events flow through the Event Bus; `scopeKind` is a visibility filter (`global` sees all events across all scopes including `thread.completed`/`thread.failed`/`thread.interrupted`/`thread.needs_input`/`thread.output_submitted`/`thread.deleted`, `self` sees only your own scope, `thread` with `threadId` sees one thread's events, `channel` with `roomId` sees one channel's events). For threads, `once: true` and `await: true` by default; end your turn after registering and T3 wakes you when a matching event fires. When awaiting a local thread that has already settled, returns `alreadySettled` instead of arming a stale listener. For bot sessions, `whenIdleMinUrgency` (default 3, null disables) and `interruptMinUrgency` (default 5, null disables) control bot wake behavior. Pass `spawnThread` to launch a standalone thread when matching events fire.",
   parameters: Schema.Struct({
     name: TrimmedNonEmptyString.check(Schema.isMaxLength(EVENT_LISTENER_NAME_MAX_CHARS)),
-    scopeKind: Schema.Literals(["self", "global", "channel"]),
+    scopeKind: Schema.Literals(["self", "global", "thread", "channel"]),
+    threadId: Schema.optional(ThreadId),
     roomId: Schema.optional(BotRoomId),
     sourceEnvironmentId: Schema.optional(EnvironmentId),
     sourceId: Schema.optional(EventSourceId),
@@ -444,6 +446,14 @@ const EventListenTool = Tool.make("event_listen", {
   }),
   success: Schema.Struct({
     listener: EventListener,
+    alreadySettled: Schema.optional(
+      Schema.Struct({
+        threadId: ThreadId,
+        runId: Schema.NullOr(RunId),
+        status: Schema.String,
+        pendingRequestCount: NonNegativeInt,
+      }),
+    ),
   }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",

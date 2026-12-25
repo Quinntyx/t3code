@@ -10,7 +10,6 @@ import {
   type ModelPreferences,
   NodeId,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
-  ORCHESTRATOR_MCP_THREAD_WATCH_NEXT,
   TurnItemId,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
@@ -45,8 +44,6 @@ import {
   type OrchestratorMcpThreadSendInput,
   type OrchestratorMcpThreadSendResult,
   type OrchestratorMcpThreadTimelineItem,
-  type OrchestratorMcpThreadWaitInput,
-  type OrchestratorMcpThreadWaitResult,
   type ProviderInstanceId,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
@@ -120,7 +117,6 @@ import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingEr
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as BotService from "../bots/BotService.ts";
-import * as EventBusService from "../bots/EventBusService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import {
@@ -146,10 +142,6 @@ import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./t
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
-import {
-  AGENT_THREAD_WAIT_MS,
-  registerThreadWatchOnEventBus,
-} from "../orchestration-v2/threadWatch.ts";
 
 // Return recoverable handles before common MCP client timeouts expire.
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
@@ -229,10 +221,6 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadSendInput,
   ) => Effect.Effect<OrchestratorMcpThreadSendResult, OrchestratorMcpFailure>;
-  readonly waitForThread: (
-    scope: McpInvocationScope,
-    input: OrchestratorMcpThreadWaitInput,
-  ) => Effect.Effect<OrchestratorMcpThreadWaitResult, OrchestratorMcpFailure>;
   readonly interruptThread: (
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadInterruptInput,
@@ -1065,6 +1053,13 @@ function threadRun(
     requestedAt: DateTime.formatIso(run.requestedAt),
     startedAt: run.startedAt === null ? null : DateTime.formatIso(run.startedAt),
     completedAt: run.completedAt === null ? null : DateTime.formatIso(run.completedAt),
+    ...(run.output === undefined ? {} : { output: run.output.value }),
+    ...(run.restartContinuationOfRunId === undefined
+      ? {}
+      : { restartContinuationOfRunId: run.restartContinuationOfRunId }),
+    ...(run.stallContinuationOfRunId === undefined
+      ? {}
+      : { stallContinuationOfRunId: run.stallContinuationOfRunId }),
   };
 }
 
@@ -1279,7 +1274,6 @@ function timelineItemsWithinBudget(
 const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
-  const eventBusOption = yield* Effect.serviceOption(EventBusService.EventBusService);
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const projects = yield* ProjectService.ProjectService;
@@ -3462,7 +3456,23 @@ const make = Effect.gen(function* () {
         { concurrency: 1 },
       );
       const messagesByThreadId = new Map(sourceMessages);
-      const thread = threadDetail(
+      const wantsSettlement =
+        input.includeSettlement === true || input.settlementRunId !== undefined;
+      const settledPeek = wantsSettlement
+        ? yield* Effect.suspend(() =>
+            threadManagement.waitForThread({
+              projectId: target.thread.projectId,
+              threadId,
+              ...(input.settlementRunId === undefined ? {} : { runId: input.settlementRunId }),
+              timeoutMs: 0,
+              ...(input.includeSettlement === true ? { untilDelegatedWorkSettled: true } : {}),
+            }),
+          ).pipe(
+            Effect.orElseSucceed(() => null),
+            Effect.catchDefect(() => Effect.succeed(null)),
+          )
+        : null;
+      const baseThread = threadDetail(
         scope,
         target,
         runCount,
@@ -3473,10 +3483,32 @@ const make = Effect.gen(function* () {
           input.itemId === undefined &&
           (input.beforePosition === undefined || input.beforePosition >= timeline.totalItems),
       );
+      const thread: OrchestratorMcpThreadDetail =
+        input.includeSettlement === true && settledPeek !== null
+          ? {
+              ...baseThread,
+              delegatedWorkSettled: !settledPeek.timedOut,
+              ...(settledPeek.resultRun === undefined
+                ? {}
+                : {
+                    settledResultRun: {
+                      runId: settledPeek.resultRun.id,
+                      status: runOutcome(settledPeek.resultRun),
+                    },
+                  }),
+            }
+          : baseThread;
+      const pendingContinuationRunId =
+        settledPeek?.continuationPending === true ? (settledPeek.run?.id ?? null) : null;
       const recentRuns = target.runs
         .toSorted((left, right) => right.ordinal - left.ordinal)
         .slice(0, runLimit)
-        .map((run) => threadRun(target, run));
+        .map((run) => {
+          const entry = threadRun(target, run);
+          return pendingContinuationRunId !== null && entry.runId === pendingContinuationRunId
+            ? { ...entry, continuationPending: true }
+            : entry;
+        });
       const { items, start } = timelineItemsWithinBudget(
         { thread, recentRuns, nextPosition: null, hasMore: false, earlierPosition: null },
         timeline.items.map((row) => ({
@@ -3601,150 +3633,6 @@ const make = Effect.gen(function* () {
         status: result.run.status,
         delivery: result.delivery,
       } satisfies OrchestratorMcpThreadSendResult;
-    }),
-    waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
-      const { parent, target } = yield* loadScopedThread(scope, input.threadId, []);
-      // An agent's turn should not sit in a tool call; past the wait window it waits as a watch.
-      // Settled-work and structured-output waits follow more than run completion, which a watch
-      // does not. A delegated child that ended its turn to wait would hand its parent an unfinished result.
-      const watcher =
-        parent !== undefined &&
-        parent.thread.id !== input.threadId &&
-        scope.thread?.subagent !== true &&
-        input.untilDelegatedWorkSettled !== true &&
-        input.untilOutput !== true
-          ? parent
-          : null;
-      const waitStartedAt = DateTime.formatIso(yield* DateTime.now);
-      // Read the thread-scoped lifecycle frontier (matching pullEventsForPeer's authorized view)
-      // so fenced linked peers never observe global Event Bus activity sequence numbers.
-      const preWaitFrontier = Option.isSome(eventBusOption)
-        ? yield* eventBusOption.value
-            .getScopedStreamFrontier(
-              { kind: "thread", threadId: input.threadId },
-              { systemLifecycleOnly: true },
-            )
-            .pipe(Effect.orElseSucceed(() => null))
-        : null;
-      const result = yield* threadManagement
-        .waitForThread({
-          projectId: target.thread.projectId,
-          threadId: input.threadId,
-          ...(input.runId === undefined ? {} : { runId: input.runId }),
-          timeoutMs: Math.min(
-            watcher === null
-              ? MAX_WAIT_TIMEOUT_MS
-              : Math.min(MAX_WAIT_TIMEOUT_MS, AGENT_THREAD_WAIT_MS),
-            Math.max(1, input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
-          ),
-          ...(input.untilDelegatedWorkSettled === true ? { untilDelegatedWorkSettled: true } : {}),
-          ...(input.untilOutput === true ? { untilOutput: true } : {}),
-        })
-        .pipe(Effect.mapError(threadManagementFailure));
-      const status = result.run === null ? "idle" : runOutcome(result.run);
-      // A task's first run carries no task id; the child's untagged runs continue that task
-      // until it has a result.
-      const taskId =
-        result.run?.delegatedTaskId ??
-        (target.thread.forkedFrom?.type === "node" ? target.thread.forkedFrom.nodeId : undefined);
-      const ownedTask =
-        result.timedOut &&
-        parent !== undefined &&
-        taskId !== undefined &&
-        (yield* loadTasks(parent.thread.id, [taskId])).some(
-          (task) =>
-            task.id === taskId &&
-            task.origin === "app_owned" &&
-            task.threadId === parent.thread.id &&
-            task.childThreadId === input.threadId &&
-            task.completionDelivery?.state !== "disposed" &&
-            (result.run?.delegatedTaskId !== undefined || task.result === null),
-        );
-      // A child waiting on a question or approval needs an answer, not a wake.
-      const childRequests =
-        ownedTask && status !== "waiting"
-          ? (yield* threadManagement
-              .getThreadRecords(input.threadId, ["runtimeRequests"])
-              .pipe(Effect.mapError(threadManagementFailure))).runtimeRequests
-          : [];
-      const wakesCaller =
-        ownedTask &&
-        status !== "waiting" &&
-        !childRequests.some(
-          (request) => request.status === "pending" && request.responseCapability.type === "live",
-        );
-      // Its delegated task's completion already wakes the caller.
-      const watches =
-        result.timedOut &&
-        !ownedTask &&
-        watcher !== null &&
-        result.run !== null &&
-        Option.isSome(eventBusOption);
-      let remotePullGrantReady = scope.client?.linked !== true;
-      if (
-        scope.client?.linked === true &&
-        Option.isSome(eventBusOption) &&
-        result.timedOut &&
-        !ownedTask &&
-        result.run !== null &&
-        input.untilDelegatedWorkSettled !== true &&
-        input.untilOutput !== true
-      ) {
-        if (preWaitFrontier !== null) {
-          // Persist a thread-scoped, frontier-bounded lifecycle pull grant ONLY when a linked
-          // peer's wait transitions to watching an unowned active run with a valid frontier.
-          const granted = yield* eventBusOption.value
-            .grantPeerThreadPullAccess(
-              scope.client.sessionId,
-              input.threadId,
-              preWaitFrontier.latestSeq,
-              preWaitFrontier.logId,
-            )
-            .pipe(Effect.result);
-          if (granted._tag === "Success") {
-            remotePullGrantReady = true;
-          } else {
-            yield* Effect.logWarning("orchestrator.mcp.wait.grant-persist-failed", {
-              threadId: input.threadId,
-              sessionId: scope.client.sessionId,
-              message: granted.failure.message,
-            });
-          }
-        } else {
-          yield* Effect.logWarning("orchestrator.mcp.wait.missing-pre-wait-frontier", {
-            threadId: input.threadId,
-            sessionId: scope.client.sessionId,
-          });
-        }
-      }
-      if (watches && Option.isSome(eventBusOption)) {
-        yield* registerThreadWatchOnEventBus(eventBusOption.value, {
-          watcherThreadId: watcher.thread.id,
-          targetThreadId: input.threadId,
-          targetRunId: result.run.id,
-          targetTitle: target.thread.title,
-          waitStartedAt,
-          runtimeMode: watcher.thread.runtimeMode,
-          interactionMode: watcher.thread.interactionMode,
-        }).pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
-      }
-      return {
-        threadId: input.threadId,
-        runId: result.run?.id ?? null,
-        status,
-        timedOut: result.timedOut,
-        ...(wakesCaller ? { next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } : {}),
-        ...(watches ? { next: ORCHESTRATOR_MCP_THREAD_WATCH_NEXT } : {}),
-        ...(result.resultRun === undefined
-          ? {}
-          : {
-              resultRun: { runId: result.resultRun.id, status: runOutcome(result.resultRun) },
-            }),
-        ...(result.run?.output === undefined ? {} : { output: result.run.output.value }),
-        ...(result.timedOut && preWaitFrontier !== null && remotePullGrantReady
-          ? { eventLogId: preWaitFrontier.logId, eventSeq: preWaitFrontier.latestSeq }
-          : {}),
-      } satisfies OrchestratorMcpThreadWaitResult;
     }),
     interruptThread: Effect.fn("OrchestratorMcpService.interruptThread")(function* (scope, input) {
       const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);

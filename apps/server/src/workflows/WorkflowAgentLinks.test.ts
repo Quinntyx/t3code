@@ -57,7 +57,6 @@ const input = {
   thread: undefined,
 };
 const run = (status: string) => ({ recentRuns: [{ runId: "turn-1", status }], items: [] });
-const waited = { threadId: "thread-1", runId: "turn-1", status: "idle" };
 
 it.effect("starts a thread there by the project's folder, with the step's key as the request", () =>
   Effect.gen(function* () {
@@ -150,55 +149,67 @@ it.effect("does not start anything while linked environments is off", () =>
   }),
 );
 
-it.effect("waits in pieces, rides out a dropped route, and returns the output and reply", () =>
-  Effect.gen(function* () {
-    const there = peer({
-      t3_thread_wait: [
-        { ...waited, timedOut: true },
-        new OrchestratorMcpFailure({ code: "orchestration_error", message: "unreachable" }),
-        { ...waited, timedOut: false, output: { branch: "fix/1" } },
-      ],
-      t3_thread_read: [
-        run("completed"),
-        {
-          recentRuns: [],
-          hasMore: false,
-          nextPosition: null,
-          items: [
-            { type: "assistant_message", runId: "turn-0", text: "earlier", textTruncated: false },
-            {
-              type: "assistant_message",
-              runId: "turn-1",
-              itemId: "item-9",
-              text: "Done, ",
-              textTruncated: true,
-              nextTextOffset: 6,
-            },
-          ],
-        },
-        { recentRuns: [], items: [{ text: "pushed.", textTruncated: false }] },
-      ],
-    });
-    const result = yield* Effect.provide(
-      Effect.flatMap(WorkflowAgentLinks.make, (links) =>
-        links.result({ threadId: "thread-1", turnId: "turn-1" }, "env-b"),
-      ),
-      there.layer,
-    ).pipe(Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))));
-    assert.deepStrictEqual(result, {
-      ending: "completed",
-      detail: "",
-      reply: "Done, pushed.",
-      output: { branch: "fix/1" },
-    });
-    assert.equal(there.calls.filter((call) => call.tool === "t3_thread_wait").length, 3);
-  }),
+const emptyPull = {
+  logId: "log-1",
+  oldestAvailableSeq: 0,
+  latestSeq: 0,
+  logReset: false,
+  retentionGap: false,
+  events: [],
+  hasMore: false,
+};
+
+it.effect(
+  "follows remote runs via events and reads, riding out a dropped route, and returns output and reply",
+  () =>
+    Effect.gen(function* () {
+      const there = peer({
+        event_pull: [emptyPull, emptyPull, emptyPull],
+        t3_thread_read: [
+          run("running"),
+          new OrchestratorMcpFailure({ code: "orchestration_error", message: "unreachable" }),
+          {
+            recentRuns: [{ runId: "turn-1", status: "completed", output: { branch: "fix/1" } }],
+            items: [],
+          },
+          {
+            recentRuns: [],
+            hasMore: false,
+            nextPosition: null,
+            items: [
+              { type: "assistant_message", runId: "turn-0", text: "earlier", textTruncated: false },
+              {
+                type: "assistant_message",
+                runId: "turn-1",
+                itemId: "item-9",
+                text: "Done, ",
+                textTruncated: true,
+                nextTextOffset: 6,
+              },
+            ],
+          },
+          { recentRuns: [], items: [{ text: "pushed.", textTruncated: false }] },
+        ],
+      });
+      const result = yield* Effect.provide(
+        Effect.flatMap(WorkflowAgentLinks.make, (links) =>
+          links.result({ threadId: "thread-1", turnId: "turn-1" }, "env-b"),
+        ),
+        there.layer,
+      ).pipe(Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))));
+      assert.deepStrictEqual(result, {
+        ending: "completed",
+        detail: "",
+        reply: "Done, pushed.",
+        output: { branch: "fix/1" },
+      });
+    }),
 );
 
 it.effect("a turn someone stopped there is stopped, and a refused link fails at once", () =>
   Effect.gen(function* () {
     const stopped = peer({
-      t3_thread_wait: [{ ...waited, timedOut: false }],
+      event_pull: [emptyPull],
       t3_thread_read: [run("interrupted")],
       t3_thread_interrupt: [{ threadId: "thread-1", runId: "turn-1", status: "interrupted" }],
     });
@@ -219,7 +230,8 @@ it.effect("a turn someone stopped there is stopped, and a refused link fails at 
     assert.deepInclude(stopped.calls.at(-1)?.arguments, { threadId: "thread-1", runId: "turn-1" });
 
     const revoked = peer({
-      t3_thread_wait: [
+      event_pull: [emptyPull],
+      t3_thread_read: [
         new OrchestratorMcpFailure({ code: "capability_denied", message: "link revoked" }),
       ],
     });
@@ -230,51 +242,75 @@ it.effect("a turn someone stopped there is stopped, and a refused link fails at 
       revoked.layer,
     ).pipe(Effect.flip);
     assert.match(error.reason, /link revoked/);
-    assert.equal(revoked.calls.length, 1);
+    assert.equal(revoked.calls.filter((call) => call.tool === "t3_thread_read").length, 1);
   }),
 );
 
 it.effect("a turn that ended without its result is waited past until a later turn gives it", () =>
   Effect.gen(function* () {
     const there = peer({
-      t3_thread_wait: [
-        // The turn ended. The agent is waiting to be woken, and has submitted nothing.
-        { ...waited, timedOut: false },
-        // Quiet for five minutes, in pieces. A turn that woke in between is under way...
-        ...Array.from({ length: 6 }, () => ({ ...waited, timedOut: true })),
-        // ...so the wait starts over, and that turn submits.
-        { ...waited, timedOut: false, output: { head: "abc" } },
+      event_pull: [
+        emptyPull,
+        emptyPull,
+        {
+          ...emptyPull,
+          latestSeq: 1,
+          events: [
+            {
+              id: "evt:out-1",
+              eventType: "thread.output_submitted",
+              scope: { kind: "thread", threadId: "thread-1" },
+              urgency: 3,
+              title: "Output",
+              payload: { threadId: "thread-1", runId: "turn-1", output: { head: "abc" } },
+              status: "delivered",
+              createdAt: "2026-01-01T00:00:00.000Z",
+              deliverAt: "2026-01-01T00:00:00.000Z",
+              deliveredAt: "2026-01-01T00:00:00.000Z",
+              seq: 1,
+            },
+          ],
+        },
       ],
       t3_thread_read: [
         run("completed"),
-        { recentRuns: [{ runId: "turn-2", status: "running" }], items: [] },
+        {
+          recentRuns: [
+            { runId: "turn-2", status: "running" },
+            { runId: "turn-1", status: "completed" },
+          ],
+          items: [],
+        },
+        {
+          recentRuns: [
+            { runId: "turn-2", status: "completed" },
+            { runId: "turn-1", status: "completed" },
+          ],
+          items: [],
+        },
         { recentRuns: [], hasMore: false, nextPosition: null, items: [] },
       ],
     });
     const result = yield* Effect.provide(
       Effect.flatMap(WorkflowAgentLinks.make, (links) =>
         links.result({ threadId: "thread-1", turnId: "turn-1" }, "env-b", {
-          quiet: Duration.minutes(5),
+          quiet: Duration.seconds(4),
         }),
       ),
       there.layer,
     ).pipe(Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))));
     assert.deepStrictEqual(result.output, { head: "abc" });
-    const waits = there.calls.filter((call) => call.tool === "t3_thread_wait");
-    assert.isTrue(waits.slice(1).every((call) => call.arguments.untilOutput === true));
   }),
 );
 
 it.effect("a thread that stays quiet gives the turn back without a result", () =>
   Effect.gen(function* () {
     const there = peer({
-      t3_thread_wait: [
-        { ...waited, timedOut: false },
-        ...Array.from({ length: 6 }, () => ({ ...waited, timedOut: true })),
-      ],
+      event_pull: [emptyPull, emptyPull, emptyPull, emptyPull],
       t3_thread_read: [
         run("completed"),
-        // Nothing has run since the turn the step knows.
+        run("completed"),
+        run("completed"),
         run("completed"),
         { recentRuns: [], hasMore: false, nextPosition: null, items: [] },
       ],
@@ -282,11 +318,57 @@ it.effect("a thread that stays quiet gives the turn back without a result", () =
     const result = yield* Effect.provide(
       Effect.flatMap(WorkflowAgentLinks.make, (links) =>
         links.result({ threadId: "thread-1", turnId: "turn-1" }, "env-b", {
-          quiet: Duration.minutes(5),
+          quiet: Duration.seconds(4),
         }),
       ),
       there.layer,
     ).pipe(Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))));
     assert.deepStrictEqual(result, { ending: "completed", detail: "", reply: "" });
+  }),
+);
+
+it.effect("waits past continuationPending and reads reply from the continuation run", () =>
+  Effect.gen(function* () {
+    const there = peer({
+      event_pull: [emptyPull, emptyPull],
+      t3_thread_read: [
+        {
+          recentRuns: [{ runId: "turn-1", status: "failed", continuationPending: true }],
+          items: [],
+        },
+        {
+          recentRuns: [
+            { runId: "turn-2", status: "completed", stallContinuationOfRunId: "turn-1" },
+            { runId: "turn-1", status: "failed" },
+          ],
+          items: [],
+        },
+        {
+          recentRuns: [],
+          hasMore: false,
+          nextPosition: null,
+          items: [
+            { type: "assistant_message", runId: "turn-1", text: "partial", textTruncated: false },
+            {
+              type: "assistant_message",
+              runId: "turn-2",
+              text: "recovered reply",
+              textTruncated: false,
+            },
+          ],
+        },
+      ],
+    });
+    const result = yield* Effect.provide(
+      Effect.flatMap(WorkflowAgentLinks.make, (links) =>
+        links.result({ threadId: "thread-1", turnId: "turn-1" }, "env-b"),
+      ),
+      there.layer,
+    ).pipe(Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))));
+    assert.deepStrictEqual(result, {
+      ending: "completed",
+      detail: "",
+      reply: "recovered reply",
+    });
   }),
 );

@@ -86,6 +86,11 @@ export interface McpToolSession {
     tool: string,
     args: Readonly<Record<string, unknown>>,
   ) => Effect.Effect<unknown, AcpMcpBridgeError>;
+  /** Streams SEP-3415 `events/stream` envelopes for an MCP event type. */
+  readonly streamEvents?: (
+    name: string,
+    args?: Readonly<Record<string, unknown>>,
+  ) => Stream.Stream<unknown, AcpMcpBridgeError>;
 }
 
 /**
@@ -177,11 +182,65 @@ export const mcpToolSession = (
       clientInfo: { name: options.clientName, version: "0.0.0" },
     });
     yield* send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    const streamEvents = (
+      name: string,
+      args?: Readonly<Record<string, unknown>>,
+    ): Stream.Stream<unknown, AcpMcpBridgeError> =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          const id = `t3-cli-evt-${nextId++}`;
+          const eventsProtocolVersion = "2026-07-28";
+          const response = yield* Effect.tryPromise({
+            try: (signal) =>
+              fetchImplementation(options.endpoint, {
+                method: "POST",
+                headers: {
+                  accept: "application/json, text/event-stream",
+                  authorization: options.authorization,
+                  "content-type": "application/json",
+                  "mcp-method": "events/stream",
+                  "mcp-name": name,
+                  "mcp-protocol-version": eventsProtocolVersion,
+                },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  method: "events/stream",
+                  params: {
+                    name,
+                    cursor: null,
+                    ...(args === undefined ? {} : { arguments: args }),
+                    _meta: {
+                      "io.modelcontextprotocol/protocolVersion": eventsProtocolVersion,
+                      "io.modelcontextprotocol/clientCapabilities": {
+                        extensions: { "io.modelcontextprotocol/events": {} },
+                      },
+                      "io.modelcontextprotocol/clientInfo": {
+                        name: options.clientName,
+                        version: "0.0.0",
+                      },
+                    },
+                  },
+                }),
+                signal,
+              }),
+            catch: bridgeError,
+          });
+          if (!response.ok) {
+            yield* discardResponseBody(response);
+            return yield* new AcpMcpBridgeError({
+              message: `T3 Code MCP events/stream responded with HTTP ${response.status}.`,
+            });
+          }
+          return responsePayloads(response, bridgeError);
+        }),
+      );
     return {
       call: (tool, args) =>
         request("tools/call", { name: tool, arguments: args }).pipe(
           Effect.map((envelope) => envelope.result),
         ),
+      streamEvents,
     } satisfies McpToolSession;
   });
 };

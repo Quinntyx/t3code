@@ -1048,9 +1048,10 @@ export function makeEventBusSources(
             OR (action_kind = 'room_message' AND json_extract(action_config_json, '$.roomId') = ${scope.roomId})`;
           break;
         case "thread":
-          waitListeners = sql`owner_id = ${scope.threadId}`;
-          removedListeners = sql`(owner_kind = 'thread' AND ${waitListeners})
-            OR (${inScope} AND source_environment_id IS NULL) OR ${activeSources}`;
+          // Only remove listeners owned by the deleted thread or bound to its own deleted sources;
+          // cross-thread observers stay intact so they can receive `thread.deleted` and never strand Working waits.
+          waitListeners = sql`owner_id = ${scope.threadId} OR ${activeSources}`;
+          removedListeners = sql`(owner_kind = 'thread' AND owner_id = ${scope.threadId}) OR ${activeSources}`;
           break;
       }
       const affected = yield* sql<{
@@ -1120,9 +1121,13 @@ export function makeEventBusSources(
                 AND quarantined = 0
                 -- Worker deadlines keep running while archived, just like their expiry events.
                 AND listener_id NOT LIKE ${LIFETIME_LISTENER_PREFIX + "%"}
+                -- Pause only listeners owned by the archived thread or bound to its paused sources.
                 AND (
                   (owner_kind = 'thread' AND owner_id = ${threadId})
-                  OR (scope_kind = 'thread' AND scope_id = ${threadId} AND source_environment_id IS NULL)
+                  OR source_id IN (
+                    SELECT source_id FROM event_sources
+                    WHERE scope_kind = 'thread' AND scope_id = ${threadId} AND enabled = 1 AND quarantined = 0
+                  )
                 )
             `.pipe(mapEventError("Could not inspect thread listeners for archive."));
             yield* releaseThreadWaitsForListeners(
@@ -1182,7 +1187,10 @@ export function makeEventBusSources(
               AND quarantined = 0
               AND (
                 (owner_kind = 'thread' AND owner_id = ${threadId})
-                OR (scope_kind = 'thread' AND scope_id = ${threadId} AND source_environment_id IS NULL)
+                OR source_id IN (
+                  SELECT source_id FROM event_sources
+                  WHERE scope_kind = 'thread' AND scope_id = ${threadId} AND paused_by_archive = 1 AND quarantined = 0
+                )
               )
           `.pipe(mapEventError("Could not load archive-paused thread listeners."));
 
@@ -1267,7 +1275,16 @@ export function makeEventBusSources(
             )
             .pipe(mapEventError("Could not restore unarchived thread events."));
           if (listenersToRestore.length > 0) {
-            yield* reconcileThreadWaitProjection(threadId);
+            const restoredSet = new Set(listenersToRestore);
+            const affectedThreadOwners = new Set<ThreadId>([threadId]);
+            for (const row of pausedListeners) {
+              if (row.owner_kind === "thread" && restoredSet.has(row.listener_id)) {
+                affectedThreadOwners.add(ThreadId.make(row.owner_id));
+              }
+            }
+            for (const ownerThreadId of affectedThreadOwners) {
+              yield* reconcileThreadWaitProjection(ownerThreadId);
+            }
           }
           yield* notifyChanged;
         }),
@@ -1288,26 +1305,14 @@ export function makeEventBusSources(
       return true;
     }
     const listenerRows = yield* sql<{
-      readonly owner_kind: string;
       readonly owner_id: string;
-      readonly scope_kind: string;
-      readonly scope_id: string | null;
     }>`
-      SELECT owner_kind, owner_id, scope_kind, scope_id FROM event_listeners
+      SELECT owner_id FROM event_listeners
       WHERE enabled = 1
         AND quarantined = 0
-        AND (
-          (scope_kind = 'thread' AND scope_id IS NOT NULL)
-          OR owner_kind = 'thread'
-        )
+        AND owner_kind = 'thread'
     `.pipe(mapEventError("Could not query active thread event listeners."));
-    if (
-      listenerRows.some(
-        (row) =>
-          (row.scope_kind === "thread" && row.scope_id !== null && wanted.has(row.scope_id)) ||
-          (row.owner_kind === "thread" && wanted.has(row.owner_id)),
-      )
-    ) {
+    if (listenerRows.some((row) => wanted.has(row.owner_id))) {
       return true;
     }
     const eventRows = yield* sql<{ readonly scope_id: string | null }>`

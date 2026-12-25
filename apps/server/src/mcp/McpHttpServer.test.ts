@@ -313,7 +313,6 @@ const layerRecordingTools = (calls: Array<unknown>) => {
     OrchestratorToolkit.tools.delegate_task,
     OrchestratorToolkit.tools.t3_thread_list,
     OrchestratorToolkit.tools.t3_thread_read,
-    OrchestratorToolkit.tools.t3_thread_wait,
     ProjectToolkit.tools.t3_project_list,
     ProjectToolkit.tools.t3_project_update,
     ThreadToolkit.tools.t3_queue,
@@ -333,7 +332,6 @@ const layerRecordingTools = (calls: Array<unknown>) => {
       delegate_task: record,
       t3_thread_list: record,
       t3_thread_read: record,
-      t3_thread_wait: record,
       t3_project_list: record,
       t3_project_update: record,
       t3_queue: record,
@@ -717,13 +715,13 @@ it.effect("rejects arguments a tool does not declare instead of dropping them", 
     const launch = yield* Effect.flip(
       callTool("t3_thread_launch", { title: "Repro", scratch: true, prompt: "say hi" }),
     );
-    const wait = yield* Effect.flip(
-      callTool("t3_thread_wait", { threadId: "thread-excess-arguments", timeout: 5_000 }),
+    const read = yield* Effect.flip(
+      callTool("t3_thread_read", { threadId: "thread-excess-arguments", timeout: 5_000 }),
     );
 
     expect(calls).toEqual([]);
     expect(launch.message).toContain('Unknown argument "prompt"');
-    expect(wait.message).toContain('Unknown argument "timeout"');
+    expect(read.message).toContain('Unknown argument "timeout"');
   }).pipe(Effect.provide(layerRecordingTools(calls)));
 });
 

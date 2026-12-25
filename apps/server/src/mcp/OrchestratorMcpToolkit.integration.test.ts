@@ -652,43 +652,6 @@ describe("orchestrator MCP toolkit", () => {
             return span;
           },
         });
-        const wait = yield* invoke(
-          "t3_thread_wait",
-          { threadId: delegated.childThreadId, runId: queuedFollowup.runId },
-          { ...invocation, thread: undefined },
-        ).pipe(Effect.withTracer(tracer));
-        expect(wait.isError).not.toBe(true);
-        const expectedWait = {
-          threadId: delegated.childThreadId,
-          runId: queuedFollowup.runId,
-          status: "completed",
-          timedOut: false,
-        };
-        expect(wait.structuredContent).toEqual(expectedWait);
-        expect(messageReads).toEqual([]);
-        expect(transferReads).toHaveLength(0);
-        const settledWait = yield* invoke(
-          "t3_thread_wait",
-          {
-            threadId: delegated.childThreadId,
-            runId: queuedFollowup.runId,
-            untilDelegatedWorkSettled: true,
-          },
-          { ...invocation, thread: undefined },
-        ).pipe(Effect.withTracer(tracer));
-        expect(settledWait.isError).not.toBe(true);
-        expect(settledWait.structuredContent).toMatchObject({
-          ...expectedWait,
-          resultRun: { runId: queuedFollowup.runId, status: "completed" },
-        });
-        expect(messageReads.length).toBeGreaterThan(0);
-        expect(
-          messageReads.filter((query) => query.includes("$.notification.source.kind")),
-        ).toHaveLength(1);
-        // The orchestrator's restart-continuation guard still reads its own records.
-        expect(
-          messageReads.filter((query) => !query.includes("$.notification.source.kind")),
-        ).toHaveLength(1);
         const parentlessRead = yield* invoke(
           "t3_thread_read",
           {
@@ -700,6 +663,26 @@ describe("orchestrator MCP toolkit", () => {
         ).pipe(Effect.withTracer(tracer));
         expect(parentlessRead.isError).not.toBe(true);
         expect(transferReads).toHaveLength(0);
+        expect(messageReads.length).toBeGreaterThan(0);
+        expect(
+          messageReads.filter((query) => query.includes("$.notification.source.kind")),
+        ).toHaveLength(0);
+        const settlementRead = yield* invoke(
+          "t3_thread_read",
+          {
+            threadId: delegated.childThreadId,
+            limit: 1,
+            includeSettlement: true,
+          },
+          { ...invocation, thread: undefined },
+        );
+        expect(settlementRead.isError).not.toBe(true);
+        expect(settlementRead.structuredContent).toMatchObject({
+          thread: {
+            delegatedWorkSettled: true,
+            settledResultRun: { runId: queuedFollowup.runId, status: "completed" },
+          },
+        });
         const afterParentlessRead = yield* orchestrator.getThreadProjection(parentThreadId);
         expect(
           afterParentlessRead.subagents.find((task) => task.id === queuedFollowup.taskId)

@@ -89,8 +89,8 @@ list, but calling one returns an error saying it needs an agent running inside
 T3 Code.
 
 - To hand off work, start a thread with `t3_thread_launch`, then follow it with
-  `t3_thread_wait` or `t3_thread_read`, instead of `create_threads` or
-  `delegate_task`.
+  MCP event streams (`thread.run_settled`, `thread.needs_input`) and `t3_thread_read`,
+  instead of `create_threads` or `delegate_task`.
 - Tools that default to the caller's own project or thread need an explicit
   `projectId` or `threadId`.
 - To list threads across projects, call `t3_thread_list` with

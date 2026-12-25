@@ -78,7 +78,7 @@ Unlinking on the linking side only forgets the token.
 
 - **The Linked environments beta (`linkedEnvironmentsEnabled`) gates both
   sides.** Off on the linking side, `PeerLinks.link`, link requests and
-  `PeerForwarding.call`/`links` refuse; `readThread`, `waitForThread` and
+  `PeerForwarding.call`/`links` refuse; `readThread`, `streamEvents` and
   `interruptThread` do not, so a remote task already running still completes
   and can still be cancelled. Off on the receiving side, link registrations are
   refused and link sessions get a 403, which the linking side reports as

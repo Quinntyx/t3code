@@ -565,6 +565,7 @@ const RESERVED_SYSTEM_EVENT_TYPES = new Set([
   "thread.queued_cancelled",
   "thread.stopped",
   "thread.needs_input",
+  "thread.output_submitted",
   "thread.settled",
   "thread.deleted",
   "thread.lifetime_expired",

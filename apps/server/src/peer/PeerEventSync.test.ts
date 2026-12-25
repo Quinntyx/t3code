@@ -38,10 +38,6 @@ const makePeerSyncLayer = (options: {
     environmentId: EnvironmentId,
     threadId: ThreadId,
   ) => Effect.Effect<unknown, string>;
-  readonly onWaitThread?: (
-    environmentId: EnvironmentId,
-    args: { readonly threadId: ThreadId; readonly runId?: string },
-  ) => Effect.Effect<unknown, string>;
 }) => {
   const peerLinksLayer = Layer.mock(PeerLinks.PeerLinks)({
     enabled: Effect.succeed(true),
@@ -66,10 +62,6 @@ const makePeerSyncLayer = (options: {
       if (req.tool === "t3_thread_read" && options.onReadThread !== undefined) {
         const args = req.arguments as { readonly threadId: ThreadId };
         return options.onReadThread(req.environmentId, args.threadId) as never;
-      }
-      if (req.tool === "t3_thread_wait" && options.onWaitThread !== undefined) {
-        const args = req.arguments as { readonly threadId: ThreadId; readonly runId?: string };
-        return options.onWaitThread(req.environmentId, args) as never;
       }
       return Effect.die(`Unexpected peer tool call: ${req.tool}`) as never;
     },
@@ -508,14 +500,33 @@ it.effect(
       const remoteThreadId = ThreadId.make("thread:target-remote");
       const remoteRunId = RunId.make("run:remote-1");
 
-      let pending = true;
+      let phase: "pending_continuation" | "running_continuation" | "completed" =
+        "pending_continuation";
+      const continuationRunId = RunId.make("run:remote-2");
       const syncLayer = makePeerSyncLayer({
-        onWaitThread: (_env, args) =>
+        onReadThread: (_env, threadId) =>
           Effect.succeed({
-            threadId: args.threadId,
-            runId: args.runId,
-            status: pending ? "failed" : "completed",
-            timedOut: pending,
+            thread: {
+              threadId,
+              status: phase === "completed" ? "completed" : "running",
+              pendingRequestCount: 0,
+              archived: false,
+            },
+            recentRuns:
+              phase === "pending_continuation"
+                ? [{ runId: remoteRunId, ordinal: 1, status: "failed", continuationPending: true }]
+                : [
+                    {
+                      runId: continuationRunId,
+                      ordinal: 2,
+                      status: phase === "completed" ? "completed" : "running",
+                      stallContinuationOfRunId: remoteRunId,
+                    },
+                    { runId: remoteRunId, ordinal: 1, status: "failed" },
+                  ],
+            items: [],
+            nextPosition: null,
+            hasMore: false,
           }),
         peers: [{ environmentId: peerEnv, label: "Remote Worker" }],
         onPull: (_env, input) => {
@@ -558,7 +569,10 @@ it.effect(
 
         yield* sync.pullPeerSubscriptions(peerEnv, "resumed");
         expect(wakes).toHaveLength(0);
-        pending = false;
+        phase = "running_continuation";
+        yield* sync.pullPeerSubscriptions(peerEnv, "resumed");
+        expect(wakes).toHaveLength(0);
+        phase = "completed";
         yield* sync.pullPeerSubscriptions(peerEnv, "resumed");
         expect(wakes).toHaveLength(1);
         expect(wakes[0]?.group.events[0]?.eventType).toBe("thread.completed");
@@ -929,13 +943,6 @@ it.effect(
             nextPosition: null,
             hasMore: false,
           }),
-        onWaitThread: (_env, args) =>
-          Effect.succeed({
-            threadId: args.threadId,
-            runId: args.runId ?? null,
-            status: "running",
-            timedOut: true,
-          }),
       });
 
       yield* Effect.gen(function* () {
@@ -1242,9 +1249,15 @@ it.effect(
               : remoteEvent(2, "evt:after-resume", "drop.new", { createdAt: afterResumeTs }),
           );
         },
-        onWaitThread: (_env, args) => {
+        onReadThread: (_env, threadId) => {
           if (++readThreadAttempts === 1) return Effect.fail("transient peer connection timeout");
-          return Effect.succeed({ ...args, status: "completed", timedOut: false });
+          return Effect.succeed({
+            thread: { threadId, status: "completed", pendingRequestCount: 0, archived: false },
+            recentRuns: [{ runId: watchedRemoteRun, ordinal: 1, status: "completed" }],
+            items: [],
+            nextPosition: null,
+            hasMore: false,
+          });
         },
       });
 
@@ -1286,7 +1299,7 @@ it.effect(
         // enabling, the backlog event (seq 1) is discarded and the post-resume event (seq 2) is
         // delivered on the very first sweep even with a skewed clock!
         dropPhase = "post_resume";
-        // First sweep hits a transient t3_thread_wait error during gap reconciliation: cursor
+        // First sweep hits a transient t3_thread_read error during gap reconciliation: cursor
         // MUST stay at seq 5 instead of advancing past the gap, and watch stays armed.
         yield* sync.sweep;
         expect(dropDelivered).toEqual(["evt:after-resume"]);
@@ -1482,14 +1495,14 @@ it.effect(
 );
 
 it.effect(
-  "reconciles exact targetRunId via t3_thread_wait on retention gap instead of misattributing a newer run's status",
+  "reconciles exact targetRunId via t3_thread_read on retention gap instead of misattributing a newer run's status",
   () =>
     Effect.gen(function* () {
       const peerEnv = EnvironmentId.make("env:peer-exact-run-gap");
       const watcherThread = ThreadId.make("thread:watcher-exact-run");
       const remoteThread = ThreadId.make("thread:remote-exact-run");
       const runA = RunId.make("run:old-watched-a");
-      const waitCalls: Array<{ readonly threadId: ThreadId; readonly runId?: string }> = [];
+      const readCalls: Array<ThreadId> = [];
       const syncLayer = makePeerSyncLayer({
         peers: [{ environmentId: peerEnv, label: "Peer" }],
         onPull: () =>
@@ -1500,13 +1513,17 @@ it.effect(
             events: [],
             retentionGap: true,
           }),
-        onWaitThread: (_envId, args) => {
-          waitCalls.push(args);
+        onReadThread: (_envId, threadId) => {
+          readCalls.push(threadId);
           return Effect.succeed({
-            threadId: args.threadId,
-            runId: runA,
-            status: "completed",
-            timedOut: false,
+            thread: { threadId, status: "running", pendingRequestCount: 0, archived: false },
+            recentRuns: [
+              { runId: RunId.make("run:newer-b"), ordinal: 2, status: "running" },
+              { runId: runA, ordinal: 1, status: "completed" },
+            ],
+            items: [],
+            nextPosition: null,
+            hasMore: false,
           });
         },
       });
@@ -1529,7 +1546,7 @@ it.effect(
           initialCursor: { remoteLogId: "log:exact-run", lastSeenSeq: 1 },
         });
         yield* sync.sweep;
-        expect(waitCalls).toEqual([{ threadId: remoteThread, runId: runA, timeoutMs: 1 }]);
+        expect(readCalls).toEqual([remoteThread]);
         expect(deliveredTypes).toEqual(["thread.completed"]);
       }).pipe(Effect.provide(syncLayer));
     }),

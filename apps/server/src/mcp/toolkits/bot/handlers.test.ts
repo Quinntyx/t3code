@@ -296,6 +296,36 @@ it.effect(
         sourceId: globalSrc.id,
       });
       expect(lowGlobalDelete.isFailure).toBe(true);
+
+      // 7. Non-member bots can listen to a channel without fencing (routing wakes to DM inbox),
+      //    and event_source_list returns channel sources without scope fencing.
+      const outsiderListenChannel = yield* callAs(outsiderThread, toolkit, "event_listen", {
+        name: "Observe ops channel",
+        scopeKind: "channel",
+        roomId,
+        eventTypePattern: "ops.*",
+      });
+      expect(outsiderListenChannel.isFailure, JSON.stringify(outsiderListenChannel.result)).toBe(
+        false,
+      );
+      const outsiderListener = (
+        outsiderListenChannel.result as {
+          listener: { action: { kind: string; roomId?: string | null } };
+        }
+      ).listener;
+      expect(outsiderListener.action).toMatchObject({ kind: "bot_inbox", roomId: null });
+
+      const listedChannelSources = yield* callAs(ordinaryThread, toolkit, "event_source_list", {
+        scopeKind: "channel",
+      });
+      expect(listedChannelSources.isFailure, JSON.stringify(listedChannelSources.result)).toBe(
+        false,
+      );
+      expect(
+        (
+          listedChannelSources.result as { sources: ReadonlyArray<{ scope: { kind: string } }> }
+        ).sources.some((s) => s.scope.kind === "channel"),
+      ).toBe(true);
     }).pipe(Effect.provide(handlersLayer(mockThreadManagement, mockBots)));
   },
 );
@@ -499,21 +529,16 @@ it.effect(
       });
       expect(threadPullAttempt.isFailure).toBe(true);
 
-      // 5. event_listen enforces forbidGlobalScope and blocks cross-peer subscriptions for fenced linked callers.
+      // 5. Scope is a visibility filter, not an access fence: linked callers can subscribe to
+      //    global events and list global sources, and any thread can listen to another thread's
+      //    lifecycle events (with immediate alreadySettled detection when already idle/terminal).
       const linkedListenGlobal = yield* callAs(linkedThread, toolkit, "event_listen", {
-        name: "Global spy",
+        name: "Global observer",
         scopeKind: "global",
-        eventTypePattern: "*",
+        eventTypePattern: "thread.*",
+        await: false,
       });
-      expect(linkedListenGlobal.isFailure).toBe(true);
-
-      const linkedListenPeer = yield* callAs(linkedThread, toolkit, "event_listen", {
-        name: "Transitive peer spy",
-        scopeKind: "global",
-        sourceEnvironmentId: EnvironmentId.make("env:third-peer"),
-        eventTypePattern: "*",
-      });
-      expect(linkedListenPeer.isFailure).toBe(true);
+      expect(linkedListenGlobal.isFailure, JSON.stringify(linkedListenGlobal.result)).toBe(false);
 
       const linkedSourceList = yield* callAs(linkedThread, toolkit, "event_source_list", {
         scopeKind: "all",
@@ -522,7 +547,29 @@ it.effect(
       const listedSources = (
         linkedSourceList.result as { sources: ReadonlyArray<{ scope: { kind: string } }> }
       ).sources;
-      expect(listedSources.some((src) => src.scope.kind === "global")).toBe(false);
+      expect(listedSources.some((src) => src.scope.kind === "global")).toBe(true);
+
+      // Awaiting a thread whose runs are already idle/terminal short-circuits with alreadySettled
+      // instead of arming a stale Working listener.
+      const settledListen = yield* callAs(fullThread, toolkit, "event_listen", {
+        name: "Wait for already idle thread",
+        scopeKind: "thread",
+        threadId: planThread,
+        eventTypePattern: "thread.*",
+        await: true,
+      });
+      expect(settledListen.isFailure, JSON.stringify(settledListen.result)).toBe(false);
+      expect(settledListen.result).toMatchObject({
+        listener: { enabled: false },
+        alreadySettled: { threadId: planThread, status: "idle" },
+      });
+      const listenersAfterSettled = yield* bus.listListenersForOwner({
+        kind: "thread",
+        threadId: fullThread,
+      });
+      expect(listenersAfterSettled.some((l) => l.name === "Wait for already idle thread")).toBe(
+        false,
+      );
 
       // 6. Agents cannot spoof reserved system lifecycle event types or create thread_watch sources.
       const spoofCompleted = yield* callAs(fullThread, toolkit, "event_emit", {
@@ -581,10 +628,10 @@ it.effect(
       });
       expect(cancelThreadWatch.isFailure).toBe(true);
 
-      // 9. Fenced linked peer event_pull succeeds for a thread with a persisted wait grant
-      //    even after the thread shell disappears (deleted), and denies ungranted threads!
-      const deletedTargetId = ThreadId.make("thread:deleted-fenced-target");
-      const fencedSessionId = "link:fenced-pull-session";
+      // 9. Linked peer event_pull reads events across scopes without fencing (both explicit thread
+      //    scope and global scope, which returns events across all scopes).
+      const deletedTargetId = ThreadId.make("thread:deleted-target");
+      const linkedSessionId = "link:pull-session";
       yield* bus.emit(
         {
           eventType: "thread.deleted",
@@ -594,8 +641,10 @@ it.effect(
         },
         { authority: { kind: "system" } },
       );
-      const callAsFencedPeer = (threadId: ThreadId) =>
-        toolkit.handle("event_pull", { scope: { kind: "thread", threadId }, afterSeq: 0 }).pipe(
+      const callAsLinkedPeer = (
+        scope: { kind: "global" } | { kind: "thread"; threadId: ThreadId },
+      ) =>
+        toolkit.handle("event_pull", { scope, afterSeq: 0 }).pipe(
           Stream.unwrap,
           Stream.runCollect,
           Effect.map((chunk) => chunk.at(-1)!),
@@ -606,7 +655,7 @@ it.effect(
             requestNamespace: "test",
             thread: undefined,
             client: {
-              sessionId: fencedSessionId,
+              sessionId: linkedSessionId,
               label: "Remote Peer",
               access: {
                 runtimeMode: "full-access",
@@ -617,12 +666,130 @@ it.effect(
             },
           }),
         );
-      const deniedBeforeGrant = yield* callAsFencedPeer(deletedTargetId);
-      expect(deniedBeforeGrant.isFailure).toBe(true);
+      const threadPulled = yield* callAsLinkedPeer({ kind: "thread", threadId: deletedTargetId });
+      expect(threadPulled.isFailure, JSON.stringify(threadPulled.result)).toBe(false);
+      expect(
+        (threadPulled.result as { events: ReadonlyArray<{ eventType: string }> }).events.some(
+          (e) => e.eventType === "thread.deleted",
+        ),
+      ).toBe(true);
 
-      yield* bus.grantPeerThreadPullAccess(fencedSessionId, deletedTargetId);
-      const allowedAfterGrant = yield* callAsFencedPeer(deletedTargetId);
-      expect(allowedAfterGrant.isFailure, JSON.stringify(allowedAfterGrant.result)).toBe(false);
+      const globalPulled = yield* callAsLinkedPeer({ kind: "global" });
+      expect(globalPulled.isFailure, JSON.stringify(globalPulled.result)).toBe(false);
+      expect(
+        (globalPulled.result as { events: ReadonlyArray<{ eventType: string }> }).events.some(
+          (e) => e.eventType === "thread.deleted",
+        ),
+      ).toBe(true);
+    }).pipe(Effect.provide(handlersLayer(mockThreadManagement, mockBots)));
+  },
+);
+
+it.effect(
+  "event_listen alreadySettled honors eventTypePattern, minUrgency, and continuationPending",
+  () => {
+    const watcherThread = ThreadId.make("thread:watcher-settled");
+    const completedTarget = ThreadId.make("thread:completed-target");
+    const pendingContTarget = ThreadId.make("thread:pending-cont-target");
+
+    const mockThreadManagement = Layer.mock(ThreadManagementService.ThreadManagementService)({
+      getThreadShell: (threadId) =>
+        Effect.succeed(
+          McpToolAccessTestkit.liveThreadShell(threadId, { runtimeMode: "full-access" }),
+        ),
+      getThreadRecords: (threadId) =>
+        Effect.succeed({
+          thread: {
+            id: threadId,
+            deletedAt: null,
+            archivedAt: null,
+            runtimeMode: "full-access",
+            awaitedEventListenerIds: [],
+            activeRunId: null,
+            latestRunId: threadId === pendingContTarget ? "run:pc-1" : "run:c-1",
+            status: threadId === pendingContTarget ? "failed" : "completed",
+            title: "Target",
+          },
+          runs: [
+            {
+              id: threadId === pendingContTarget ? "run:pc-1" : "run:c-1",
+              ordinal: 1,
+              status: threadId === pendingContTarget ? "failed" : "completed",
+            },
+          ],
+          liveInputs: [],
+        } as never),
+      waitForThread: (input) =>
+        Effect.succeed({
+          threadId: input.threadId,
+          run: {
+            id: input.threadId === pendingContTarget ? "run:pc-1" : "run:c-1",
+            status: input.threadId === pendingContTarget ? "failed" : "completed",
+          },
+          timedOut: input.threadId === pendingContTarget,
+          continuationPending: input.threadId === pendingContTarget,
+        } as never),
+      dispatch: () => Effect.succeed({} as never),
+    });
+    const mockBots = Layer.mock(BotService.BotService)({
+      getSessionByProviderThreadId: () => Effect.succeed(null),
+    });
+
+    return Effect.gen(function* () {
+      const toolkit = yield* BotToolkit;
+
+      // Listening for thread.failed on a completed thread MUST arm a listener, not short-circuit.
+      const waitForFailure = yield* callAs(watcherThread, toolkit, "event_listen", {
+        name: "Wait only for failure",
+        scopeKind: "thread",
+        threadId: completedTarget,
+        eventTypePattern: "thread.failed",
+        await: true,
+      });
+      expect(waitForFailure.isFailure, JSON.stringify(waitForFailure.result)).toBe(false);
+      expect(
+        (waitForFailure.result as { alreadySettled?: unknown }).alreadySettled,
+      ).toBeUndefined();
+
+      // Listening for thread.completed with minUrgency 5 MUST NOT short-circuit (canonical urgency is 3).
+      const highUrgencyWait = yield* callAs(watcherThread, toolkit, "event_listen", {
+        name: "High urgency only",
+        scopeKind: "thread",
+        threadId: completedTarget,
+        eventTypePattern: "thread.completed",
+        minUrgency: 5,
+        await: true,
+      });
+      expect(highUrgencyWait.isFailure, JSON.stringify(highUrgencyWait.result)).toBe(false);
+      expect(
+        (highUrgencyWait.result as { alreadySettled?: unknown }).alreadySettled,
+      ).toBeUndefined();
+
+      // Listening for thread.completed with default urgency DOES short-circuit on a completed thread.
+      const waitCompleted = yield* callAs(watcherThread, toolkit, "event_listen", {
+        name: "Wait completed",
+        scopeKind: "thread",
+        threadId: completedTarget,
+        eventTypePattern: "thread.completed",
+        await: true,
+      });
+      expect(waitCompleted.isFailure, JSON.stringify(waitCompleted.result)).toBe(false);
+      expect(
+        (waitCompleted.result as { alreadySettled?: { status: string } }).alreadySettled?.status,
+      ).toBe("completed");
+
+      // Listening for thread.* on a thread with continuationPending MUST NOT short-circuit.
+      const waitPendingCont = yield* callAs(watcherThread, toolkit, "event_listen", {
+        name: "Wait through pending continuation",
+        scopeKind: "thread",
+        threadId: pendingContTarget,
+        eventTypePattern: "thread.*",
+        await: true,
+      });
+      expect(waitPendingCont.isFailure, JSON.stringify(waitPendingCont.result)).toBe(false);
+      expect(
+        (waitPendingCont.result as { alreadySettled?: unknown }).alreadySettled,
+      ).toBeUndefined();
     }).pipe(Effect.provide(handlersLayer(mockThreadManagement, mockBots)));
   },
 );

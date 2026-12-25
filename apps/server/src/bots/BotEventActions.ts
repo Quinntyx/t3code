@@ -188,14 +188,29 @@ export function makeBotEventActions(
                 : typeof event.payload.body === "string"
                   ? event.payload.body
                   : safeJsonPreview(event.payload, 4_000);
-            const resolvedRoomId =
+            let resolvedRoomId =
               action.roomId !== undefined
                 ? action.roomId
                 : verifiedOriginRoomId !== null
                   ? verifiedOriginRoomId
-                  : event.scope.kind === "channel"
-                    ? event.scope.roomId
-                    : null;
+                  : null;
+            if (
+              resolvedRoomId === null &&
+              action.roomId === undefined &&
+              event.scope.kind === "channel"
+            ) {
+              const scopeRoom = yield* getRoom(event.scope.roomId).pipe(
+                Effect.orElseSucceed(() => null),
+              );
+              if (
+                scopeRoom !== null &&
+                !scopeRoom.archived &&
+                (scopeRoom.leadBotId === action.botId ||
+                  scopeRoom.memberBotIds.includes(action.botId))
+              ) {
+                resolvedRoomId = event.scope.roomId;
+              }
+            }
             // Map the highest event urgency in the group (1..5) through the bot listener's cutoffs.
             const effectiveUrgency = group.events.reduce(
               (max, item) => (item.urgency > max ? item.urgency : max),

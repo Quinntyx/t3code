@@ -530,8 +530,10 @@ export function makeEventBusDispatch(rt: EventBusRuntime, guards: EventBusGuards
                   AND paused_by_archive = 0
                   AND source_environment_id IS NULL
                   AND (enabled = 1 OR (user_paused = 1 AND pause_behavior = 'buffer'))
-                  AND scope_kind = ${scopeCols.scopeKind}
-AND scope_id IS ${scopeCols.scopeId}
+                  AND (
+                    scope_kind = 'global'
+                    OR (scope_kind = ${scopeCols.scopeKind} AND scope_id IS ${scopeCols.scopeId})
+                  )
 `.pipe(mapEventError("Could not query event listeners."));
           const retryEventIds = new Set<StreamEventId>();
           for (const row of candidateRows) {

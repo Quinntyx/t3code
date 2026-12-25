@@ -662,29 +662,29 @@ describe("EventBusService hardening invariants", () => {
           .pipe(Effect.result);
         expect(reenableUnlinked._tag).toBe("Failure");
 
-        // 4. Fenced linked callers cannot clone global events via copyFromEventId or spawn threads.
-        const globalEvt = (yield* bus.emitGlobal("secret.global", "Sensitive global event", {
-          payload: { secret: "top-secret" },
+        // 4. Linked callers can still read/copy events across scopes (scope is not a fence),
+        //    while forbidThreadSpawning still blocks deferred spawn_thread actions.
+        const globalEvt = (yield* bus.emitGlobal("shared.global", "Shared global event", {
+          payload: { note: "visible" },
         })).event;
-        const fencedAuth = {
+        const linkedAuth = {
           kind: "agent" as const,
           owner: { kind: "thread" as const, threadId },
           runtimeMode: "full-access" as const,
           interactionMode: "default" as const,
-          forbidGlobalScope: true,
           forbidThreadSpawning: true,
         };
-        const fencedCopy = yield* bus
+        const linkedCopy = yield* bus
           .emit(
             {
               copyFromEventId: globalEvt.id,
               scope: { kind: "thread", threadId },
               deliverAt: futureIso,
             },
-            { authority: fencedAuth },
+            { authority: linkedAuth },
           )
           .pipe(Effect.result);
-        expect(fencedCopy._tag).toBe("Failure");
+        expect(linkedCopy._tag).toBe("Success");
 
         const fencedSpawnListener = yield* bus
           .upsertListener(
@@ -695,7 +695,7 @@ describe("EventBusService hardening invariants", () => {
               eventTypePattern: "ping",
               action: { kind: "spawn_thread", promptTemplate: "Spawned" },
             },
-            { authority: fencedAuth },
+            { authority: linkedAuth },
           )
           .pipe(Effect.result);
         expect(fencedSpawnListener._tag).toBe("Failure");

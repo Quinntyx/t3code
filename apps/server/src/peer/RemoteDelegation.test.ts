@@ -6,6 +6,7 @@ import {
   CommandId,
   EventId,
   MessageId,
+  MilestoneId,
   type ModelSelection,
   NodeId,
   type OrchestrationV2Run,
@@ -42,6 +43,7 @@ import { McpSchema, McpServer } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as MilestoneHub from "../milestones/MilestoneHub.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
@@ -245,7 +247,9 @@ const boxToolkitLayer = (thread: BoxThread) => {
   const interrupts = new Set<string>();
   const shellOf = (threadId: ThreadId) =>
     Effect.gen(function* () {
-      if ((yield* Ref.get(thread.launched)) !== threadId) return null;
+      if ((yield* Ref.get(thread.gone)) || (yield* Ref.get(thread.launched)) !== threadId) {
+        return null;
+      }
       const linkOrigin = yield* Ref.get(thread.linkOrigin);
       return {
         ...liveThreadShell(threadId, { runtimeMode: "full-access" }),
@@ -253,33 +257,97 @@ const boxToolkitLayer = (thread: BoxThread) => {
         ...(linkOrigin === null ? {} : { linkOrigin }),
       };
     });
-  const runOf = (status: OrchestrationV2Run["status"]) =>
+  const makeRun = (
+    id: RunId,
+    ordinal: number,
+    status: OrchestrationV2Run["status"],
+    extra?: { readonly restartContinuationOfRunId?: RunId },
+  ) =>
     ({
-      id: runId,
+      id,
       threadId: ThreadId.make("thread:box"),
-      ordinal: 1,
+      ordinal,
       status,
       modelSelection,
-      activeAttemptId: "attempt:box",
-      requestedAt: DateTime.makeUnsafe(0),
-      startedAt: DateTime.makeUnsafe(0),
-      completedAt: null,
+      activeAttemptId: id === runId ? "attempt:box" : `attempt:${id}`,
+      requestedAt: DateTime.makeUnsafe(ordinal),
+      startedAt: DateTime.makeUnsafe(ordinal),
+      completedAt:
+        status === "completed" ||
+        status === "failed" ||
+        status === "interrupted" ||
+        status === "cancelled" ||
+        status === "rolled_back"
+          ? DateTime.makeUnsafe(ordinal + 1)
+          : null,
+      ...extra,
     }) as unknown as OrchestrationV2Run;
   const projectionOf = (threadId: ThreadId) =>
     Effect.gen(function* () {
       const shell = yield* shellOf(threadId);
+      if (shell === null) return null as never;
       const status = yield* Ref.get(thread.status);
       const runless = yield* Ref.get(thread.runless);
       const model = yield* Ref.get(thread.executedModel);
-      return shell === null
-        ? (null as never)
-        : {
-            ...idleThreadProjection(shell),
-            runs: runless ? [] : [runOf(status)],
-            providerTurns: (model === null
-              ? []
-              : [{ runAttemptId: "attempt:box", ordinal: 1, model }]) as never,
-          };
+      const finished = yield* Deferred.isDone(thread.finished);
+      const laterFinished = yield* Deferred.isDone(thread.laterFinished);
+      const laterReply = yield* Ref.get(thread.laterReply);
+      const queuedReply = yield* Ref.get(thread.queuedReply);
+      const sent = yield* Ref.get(thread.sent);
+      const restart = yield* Ref.get(thread.restart);
+      const runs: Array<OrchestrationV2Run> = [];
+      if (!runless) {
+        const primaryStatus: OrchestrationV2Run["status"] = finished
+          ? status
+          : status === "starting" || status === "queued" || status === "preparing"
+            ? status
+            : "running";
+        if (restart?.of === runId) {
+          runs.push(makeRun(runId, 1, "interrupted"));
+          runs.push(
+            makeRun(continuationOf(runId), 2, primaryStatus, {
+              restartContinuationOfRunId: runId,
+            }),
+          );
+        } else {
+          runs.push(makeRun(runId, 1, primaryStatus));
+        }
+        if (laterReply !== null || sent.length > 0 || laterFinished) {
+          const laterStatus: OrchestrationV2Run["status"] =
+            laterFinished || (sent.length === 0 && laterReply !== null) ? "completed" : "running";
+          if (restart?.of === boxLaterRunId) {
+            runs.push(makeRun(boxLaterRunId, 3, "interrupted"));
+            runs.push(
+              makeRun(continuationOf(boxLaterRunId), 4, laterStatus, {
+                restartContinuationOfRunId: boxLaterRunId,
+              }),
+            );
+          } else {
+            runs.push(makeRun(boxLaterRunId, 3, laterStatus));
+          }
+        }
+        if (queuedReply !== null || sent.length > 1) {
+          const queuedStatus: OrchestrationV2Run["status"] =
+            queuedReply !== null ? "completed" : "queued";
+          if (restart?.of === boxQueuedRunId) {
+            runs.push(makeRun(boxQueuedRunId, 5, "interrupted"));
+            runs.push(
+              makeRun(continuationOf(boxQueuedRunId), 6, queuedStatus, {
+                restartContinuationOfRunId: boxQueuedRunId,
+              }),
+            );
+          } else {
+            runs.push(makeRun(boxQueuedRunId, 5, queuedStatus));
+          }
+        }
+      }
+      return {
+        ...idleThreadProjection(shell),
+        runs,
+        providerTurns: (model === null
+          ? []
+          : [{ runAttemptId: "attempt:box", ordinal: 1, model }]) as never,
+      };
     });
   // One record per command id, as its receipt replays a repeat.
   const recordStop = (commandId: string, kind: "interrupt" | "thread.stop" | "delegated-tasks") =>
@@ -292,6 +360,8 @@ const boxToolkitLayer = (thread: BoxThread) => {
         yield* Deferred.succeed(thread.interruptedOnce, undefined);
       }
     });
+  let stillRunningMilestoneSeq = 0;
+  let boxHub: MilestoneHub.MilestoneHub["Service"] | null = null;
   const layerBoxThreads = Layer.mock(ThreadManagement.ThreadManagementService)({
     getThreadShell: shellOf,
     getProjectThreadRecords: (input) => projectionOf(input.threadId),
@@ -300,8 +370,6 @@ const boxToolkitLayer = (thread: BoxThread) => {
       projectionOf(threadId).pipe(Effect.map((projection) => projection.runs.length)),
     waitForThread: (input) =>
       Effect.gen(function* () {
-        yield* Ref.update(thread.waitedFor, (seen) => [...seen, input.runId]);
-        // A thread with no run has nothing to wait for.
         if (yield* Ref.get(thread.runless)) {
           return { threadId: input.threadId, run: null, timedOut: false };
         }
@@ -311,68 +379,61 @@ const boxToolkitLayer = (thread: BoxThread) => {
             threadId: input.threadId,
           });
         }
-        // The queued run's own task stays open while the follow-up ahead of it settles.
-        if (input.runId === boxQueuedRunId) return yield* Effect.never;
-        if (input.runId === boxLaterRunId) {
-          const laterDone = yield* Deferred.await(thread.laterFinished).pipe(
-            Effect.timeoutOption(input.timeoutMs),
-          );
-          // Settled, the thread's answer is the run queued behind it, once there is one.
-          const queued =
-            Option.isSome(laterDone) &&
-            input.untilDelegatedWorkSettled === true &&
-            (yield* Ref.get(thread.queuedReply)) !== null;
-          // A restarted run is reported as its continuation, as the box follows the chain.
-          const restarted = (yield* Ref.get(thread.restart))?.of;
-          const latest = (runId: RunId) => (runId === restarted ? continuationOf(runId) : runId);
-          return {
-            threadId: input.threadId,
-            run: {
-              id: latest(boxLaterRunId),
-              status: Option.isSome(laterDone) ? "completed" : "running",
-            } as OrchestrationV2Run,
-            timedOut: Option.isNone(laterDone),
-            ...(queued
-              ? {
-                  resultRun: {
-                    id: latest(boxQueuedRunId),
-                    status: "completed",
-                  } as OrchestrationV2Run,
-                }
-              : {}),
-          };
-        }
-        const done = yield* Deferred.await(thread.finished).pipe(
-          Effect.timeoutOption(input.timeoutMs),
-        );
-        // Only a waiter that asks waits past the run for the thread's own task.
+        const finished = yield* Deferred.isDone(thread.finished);
+        const laterFinished = yield* Deferred.isDone(thread.laterFinished);
+        const restarted = (yield* Ref.get(thread.restart))?.of;
+        const latest = (id: RunId) => (id === restarted ? continuationOf(id) : id);
         if (
-          Option.isSome(done) &&
+          finished &&
           input.untilDelegatedWorkSettled === true &&
           (yield* Ref.get(thread.nested))
         ) {
           yield* Deferred.succeed(thread.nestedWaiting, undefined);
-          const settled = yield* Deferred.await(thread.nestedSettled).pipe(
-            Effect.timeoutOption(input.timeoutMs),
-          );
+          const settled = yield* Deferred.isDone(thread.nestedSettled);
           return {
             threadId: input.threadId,
             run: { id: runId, status: yield* Ref.get(thread.status) } as OrchestrationV2Run,
-            timedOut: Option.isNone(settled),
-            ...(Option.isSome(settled)
+            timedOut: !settled,
+            ...(settled
               ? { resultRun: { id: boxLaterRunId, status: "completed" } as OrchestrationV2Run }
               : {}),
           };
         }
-        // Unpinned, a wait reports the latest run: a later one once there is one.
-        const later = input.runId === undefined && (yield* Ref.get(thread.laterReply)) !== null;
+        const queued =
+          laterFinished &&
+          input.untilDelegatedWorkSettled === true &&
+          (yield* Ref.get(thread.queuedReply)) !== null;
+        if (queued) {
+          return {
+            threadId: input.threadId,
+            run: { id: latest(boxLaterRunId), status: "completed" } as OrchestrationV2Run,
+            timedOut: false,
+            resultRun: { id: latest(boxQueuedRunId), status: "completed" } as OrchestrationV2Run,
+          };
+        }
+        const currentStatus = yield* Ref.get(thread.status);
+        if (finished && currentStatus === "running" && boxHub !== null) {
+          stillRunningMilestoneSeq += 1;
+          yield* boxHub.publish({
+            id: MilestoneId.make(`thread.run_settled:still-running:${stillRunningMilestoneSeq}`),
+            type: "thread.run_settled",
+            occurredAt: "2026-10-01T00:00:00.000Z",
+            projectId: boxProject,
+            threadId: input.threadId,
+            parentThreadId: null,
+            actor: { type: "agent", id: instanceId },
+            isSubagentChild: false,
+            runId: latest(runId),
+            outcome: "completed",
+          });
+        }
         return {
           threadId: input.threadId,
           run: {
-            id: later ? boxLaterRunId : runId,
-            status: later ? "completed" : yield* Ref.get(thread.status),
+            id: latest(runId),
+            status: finished ? currentStatus : "running",
           } as OrchestrationV2Run,
-          timedOut: Option.isNone(done),
+          timedOut: !finished,
         };
       }),
     getTimelinePage: (threadId, options) =>
@@ -509,7 +570,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
       }),
     interruptThread: (input) =>
       recordStop(input.commandId, "interrupt").pipe(
-        Effect.as({ type: "interrupt_requested", run: runOf("running") } as never),
+        Effect.as({ type: "interrupt_requested", run: makeRun(runId, 1, "running") } as never),
       ),
     dispatch: (command) =>
       command.type === "thread.stop"
@@ -576,10 +637,49 @@ const boxToolkitLayer = (thread: BoxThread) => {
         ),
       ),
   });
-  return Layer.merge(
+  const layerBoxMilestonePublisher = Layer.effectDiscard(
+    Effect.gen(function* () {
+      const hub = yield* MilestoneHub.MilestoneHub;
+      boxHub = hub;
+      const publishSettled = (tag: string, targetRunId: RunId) =>
+        Effect.gen(function* () {
+          const launchedId = yield* Ref.get(thread.launched);
+          if (launchedId === null) return;
+          yield* hub.publish({
+            id: MilestoneId.make(`thread.run_settled:${tag}:${targetRunId}`),
+            type: "thread.run_settled",
+            occurredAt: "2026-10-01T00:00:00.000Z",
+            projectId: boxProject,
+            threadId: launchedId,
+            parentThreadId: null,
+            actor: { type: "agent", id: instanceId },
+            isSubagentChild: false,
+            runId: targetRunId,
+            outcome: "completed",
+          });
+        });
+      yield* Effect.forkScoped(
+        Deferred.await(thread.finished).pipe(Effect.andThen(publishSettled("primary", runId))),
+      );
+      yield* Effect.forkScoped(
+        Deferred.await(thread.laterFinished).pipe(
+          Effect.andThen(publishSettled("later", boxLaterRunId)),
+        ),
+      );
+      yield* Effect.forkScoped(
+        Deferred.await(thread.nestedSettled).pipe(
+          Effect.andThen(publishSettled("nested", boxLaterRunId)),
+        ),
+      );
+    }),
+  );
+  return Layer.mergeAll(
     McpHttpServer.layerOrchestratorToolkit,
     McpHttpServer.layerProjectRegistration,
+    McpHttpServer.layerMilestoneEvents,
+    layerBoxMilestonePublisher,
   ).pipe(
+    Layer.provide(MilestoneHub.layer),
     Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
     Layer.provide(NodeCrypto.layer),
     Layer.provide(layerBoxThreads),
@@ -1500,10 +1600,6 @@ it.effect("a task's result is its own run's whole last reply, not a later run's"
         status: "completed",
         executedModel: "gpt-5.4-mini",
       });
-      // Every wait was for the run the launch started.
-      const waits = yield* Ref.get(thread.waitedFor);
-      expect(waits.length).toBeGreaterThan(0);
-      expect(waits.every((runId) => runId === boxRunId)).toBe(true);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -1657,7 +1753,6 @@ it.effect.each([false, true])(
             ? error
             : "(The thread in the linked environment ended without a reply.)",
         });
-        expect(yield* Ref.get(thread.waitedFor)).toEqual([boxRunId]);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -1924,7 +2019,7 @@ it.effect("fails the task when its thread there is gone, or the link here is", (
       const gone = yield* delegateToBox(a);
       const failed = yield* taskResult(a, gone.taskId);
       expect(failed?.status).toBe("failed");
-      expect(failed?.result).toContain("was not found");
+      expect(failed?.result).toMatch(/was not found|is no longer available/);
 
       // The link is forgotten here while the task runs there.
       yield* Ref.set(thread.gone, false);
@@ -1954,11 +2049,21 @@ it.effect("cancel ends the task here even when the link is gone", () =>
         ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
       >([]);
       const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
+      const retries = yield* steppedRetries;
+      const a = yield* makeLaptop(database, offers).pipe(
+        Effect.provideService(RemoteDelegation.FollowRetrySchedule, retries.schedule),
+      );
       yield* linkTo(a.links, b, "full-access");
       yield* seedParent(a);
 
+      // The box becomes unreachable right after launch so the follower backs off rather than
+      // receiving an immediate stream-revoked termination before cancel runs.
+      yield* Ref.set(
+        thread.afterLaunch,
+        Ref.set(b.descriptor, descriptorOf("environment-elsewhere", "Elsewhere")),
+      );
       const delegated = yield* delegateToBox(a);
+      yield* Queue.take(retries.failed);
       yield* a.links.unlink(box.environmentId);
       const cancel = yield* a.call("task_cancel", { taskId: delegated.taskId });
       expect(cancel.structuredContent).toEqual({
@@ -2770,8 +2875,6 @@ it.effect("a task whose thread there has no run ends with its last reply", () =>
         status: "completed",
         result: "Done before it was followed.",
       });
-      // One look, not a loop.
-      expect(yield* Ref.get(thread.waitedFor)).toEqual([undefined]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

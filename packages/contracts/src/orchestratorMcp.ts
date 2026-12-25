@@ -203,10 +203,6 @@ export const ORCHESTRATOR_MCP_RUNNING_TASK_NEXT =
 // A string, not a literal: linked environments on other versions send their own wording.
 const OrchestratorMcpRunningTaskNext = Schema.String;
 
-// Set on an agent's wait that timed out on a thread it does not own: T3 now watches it.
-export const ORCHESTRATOR_MCP_THREAD_WATCH_NEXT =
-  "T3 watches this thread and wakes you when its run ends, so end your turn. Do not wait on it or poll it.";
-
 // Optional: linked environments on older versions omit it.
 const OrchestratorMcpExecutedModel = Schema.NullOr(Schema.String).annotate({
   description:
@@ -471,6 +467,10 @@ export const OrchestratorMcpThreadReadInput = Schema.Struct({
   maxCharsPerItem: Schema.optional(clampedPositiveInt(20_000)).annotate({
     description: "Max 20000.",
   }),
+  /** Include delegated/background settlement status (adds an extra projection check). */
+  includeSettlement: Schema.optional(Schema.Boolean),
+  /** Check pending restart/stall continuation and settlement for this specific run. */
+  settlementRunId: Schema.optional(RunId),
 });
 export type OrchestratorMcpThreadReadInput = typeof OrchestratorMcpThreadReadInput.Type;
 
@@ -515,6 +515,12 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   blockedOnThreadWait: Schema.optional(Schema.Boolean),
   /** Absent from linked environments that predate it. */
   pendingBackgroundTasks: Schema.optional(Schema.Array(OrchestratorMcpThreadBackgroundTask)),
+  /** True when the thread's latest run and its delegated/background work have settled. */
+  delegatedWorkSettled: Schema.optional(Schema.Boolean),
+  /** Once delegated/background work has settled, the run holding the thread's final reply. */
+  settledResultRun: Schema.optional(
+    Schema.Struct({ runId: RunId, status: OrchestrationV2RunStatus }),
+  ),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
 });
@@ -530,8 +536,42 @@ export const OrchestratorMcpThreadRun = Schema.Struct({
   requestedAt: IsoDateTime,
   startedAt: Schema.NullOr(IsoDateTime),
   completedAt: Schema.NullOr(IsoDateTime),
+  /** Structured output returned against the `outputSchema` the run was sent with. */
+  output: Schema.optional(Schema.Json),
+  /** Earlier run this run continued after a server restart. */
+  restartContinuationOfRunId: Schema.optional(RunId),
+  /** Earlier run this run continued after an overload stall retry. */
+  stallContinuationOfRunId: Schema.optional(RunId),
+  /** True when a restart continuation or overload stall retry is still pending for this run. */
+  continuationPending: Schema.optional(Schema.Boolean),
 });
 export type OrchestratorMcpThreadRun = typeof OrchestratorMcpThreadRun.Type;
+
+/** Follows restart/stall continuations from `start`, returning the ordered chain starting with `start`. */
+export function followRunContinuations<
+  T extends {
+    readonly runId: RunId;
+    readonly restartContinuationOfRunId?: RunId | undefined;
+    readonly stallContinuationOfRunId?: RunId | undefined;
+  },
+>(runs: ReadonlyArray<T>, start: T): ReadonlyArray<T> {
+  const chain: Array<T> = [start];
+  const seen = new Set<RunId>([start.runId]);
+  let current = start;
+  for (let hops = 0; hops < runs.length; hops++) {
+    const next = runs.find(
+      (candidate) =>
+        !seen.has(candidate.runId) &&
+        (candidate.restartContinuationOfRunId === current.runId ||
+          candidate.stallContinuationOfRunId === current.runId),
+    );
+    if (next === undefined) break;
+    seen.add(next.runId);
+    chain.push(next);
+    current = next;
+  }
+  return chain;
+}
 
 export const OrchestratorMcpThreadTimelineItem = Schema.Struct({
   position: NonNegativeInt,
@@ -580,7 +620,7 @@ export const OrchestratorMcpThreadSendInput = Schema.Struct({
   outputSchema: Schema.optional(
     Schema.Record(Schema.String, Schema.Json).annotate({
       description:
-        "JSON Schema for a result the turn must return as data, read back as `output` from `t3_thread_wait`. Never steers.",
+        "JSON Schema for a result the turn must return as data, read back as `output` on the run from `t3_thread_read` (and emitted in `thread.output_submitted`). Never steers.",
     }),
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
@@ -597,42 +637,6 @@ export const OrchestratorMcpThreadSendResult = Schema.Struct({
   delivery: Schema.Literals(["started", "queued", "steered", "restarted"]),
 });
 export type OrchestratorMcpThreadSendResult = typeof OrchestratorMcpThreadSendResult.Type;
-
-export const OrchestratorMcpThreadWaitInput = Schema.Struct({
-  environmentId: OrchestratorMcpEnvironmentTarget,
-  threadId: ThreadId,
-  runId: Schema.optional(RunId),
-  timeoutMs: Schema.optional(Schema.Finite),
-  untilDelegatedWorkSettled: Schema.optional(
-    Schema.Boolean.annotate({
-      description:
-        "Also wait for its delegated and background tasks and their completions to settle. `resultRun` then names the run with its final answer.",
-    }),
-  ),
-  untilOutput: Schema.optional(
-    Schema.Boolean.annotate({
-      description:
-        "Also wait for the `output` the run was asked for, which a later turn may submit.",
-    }),
-  ),
-});
-export type OrchestratorMcpThreadWaitInput = typeof OrchestratorMcpThreadWaitInput.Type;
-
-export const OrchestratorMcpThreadWaitResult = Schema.Struct({
-  threadId: ThreadId,
-  runId: Schema.NullOr(RunId),
-  status: OrchestratorMcpThreadStatus,
-  timedOut: Schema.Boolean,
-  next: Schema.optional(OrchestratorMcpRunningTaskNext),
-  /** With untilDelegatedWorkSettled, once settled: the run whose reply is the thread's result. */
-  resultRun: Schema.optional(Schema.Struct({ runId: RunId, status: OrchestrationV2RunStatus })),
-  /** What the run returned against the `outputSchema` it was sent with. Absent until submitted. */
-  output: Schema.optional(Schema.Json),
-  /** Event Bus log frontier when the wait started, used by remote thread_watch to avoid replaying pre-wait history. */
-  eventLogId: Schema.optional(Schema.String),
-  eventSeq: Schema.optional(NonNegativeInt),
-});
-export type OrchestratorMcpThreadWaitResult = typeof OrchestratorMcpThreadWaitResult.Type;
 
 export const OrchestratorMcpThreadInterruptInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,

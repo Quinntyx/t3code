@@ -597,7 +597,8 @@ it.effect(
       yield* bus.attachHeartbeatPreset({ botId: ops.id, everyMinutes: 15 });
       expect((yield* bots.get(ops.id))?.hasActiveHeartbeat).toBe(true);
 
-      // Non-member bot MUST be blocked from posting or listening in a channel it does not belong to!
+      // Non-member bot MUST be blocked from posting in a channel it does not belong to,
+      // while scope itself is a visibility filter (not an access fence) so listening is allowed.
       const outsider = yield* createBot("Outsider Bot", "outsider");
       const outsiderPostErr = yield* bots
         .recordBotMessage({
@@ -607,16 +608,15 @@ it.effect(
         })
         .pipe(Effect.flip);
       expect(outsiderPostErr.message).toContain("not a member");
-      const outsiderListenErr = yield* bus
-        .upsertListener({
-          name: "outsider-listen",
-          owner: { kind: "bot", botId: outsider.id },
-          scope: { kind: "channel", roomId: room.id },
-          eventTypePattern: "*",
-          action: { kind: "bot_inbox", botId: outsider.id, urgency: "silent" },
-        })
-        .pipe(Effect.flip);
-      expect(outsiderListenErr.message).toContain("belongs to");
+      const outsiderListener = yield* bus.upsertListener({
+        name: "outsider-listen",
+        owner: { kind: "bot", botId: outsider.id },
+        scope: { kind: "channel", roomId: room.id },
+        eventTypePattern: "*",
+        action: { kind: "bot_inbox", botId: outsider.id, urgency: "silent" },
+      });
+      expect(outsiderListener.listener.scope).toEqual({ kind: "channel", roomId: room.id });
+      yield* bus.deleteListener({ listenerId: outsiderListener.listener.id });
 
       // Non-member bot CANNOT route a self/global listener action into a foreign room OR reset its context OR view its upcoming channel events!
       const outsiderActionRoomErr = yield* bus

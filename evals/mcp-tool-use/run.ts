@@ -45,7 +45,6 @@ import * as Contracts from "@t3tools/contracts";
 import {
   EnvironmentId,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
-  ORCHESTRATOR_MCP_THREAD_WATCH_NEXT,
   PullRequestState,
   ThreadId,
 } from "@t3tools/contracts";
@@ -57,6 +56,7 @@ import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server
 import { makeSideChatContext } from "../../apps/server/src/orchestration-v2/ContextHandoffService.ts";
 import { withInlineContext } from "../../apps/server/src/orchestration-v2/ContextHandoffDelivery.ts";
 import { AttachmentToolkit } from "../../apps/server/src/mcp/toolkits/attachment/tools.ts";
+import { BotToolkit } from "../../apps/server/src/mcp/toolkits/bot/tools.ts";
 import { ConnectorsToolkit } from "../../apps/server/src/mcp/toolkits/connectors/tools.ts";
 import { DeviceToolkit } from "../../apps/server/src/mcp/toolkits/device/tools.ts";
 import { FeedbackToolkit } from "../../apps/server/src/mcp/toolkits/feedback/tools.ts";
@@ -518,6 +518,7 @@ const t3SourceTools: ReadonlyArray<Tool.Any> = [
   DeviceToolkit,
   HtmlToolkit,
   MessageToolkit,
+  BotToolkit,
 ].flatMap((toolkit): ReadonlyArray<Tool.Any> => Object.values(toolkit.tools));
 // McpHttpServer decodes arguments with each tool's JSON codec, which drops undeclared keys.
 const t3InputDecoders = new Map(
@@ -581,6 +582,8 @@ const hiddenWithoutForge = enabledWhen(McpInvocationContext.hiddenWithoutForge);
 const hiddenWhileEmailOff = enabledWhen(McpInvocationContext.hiddenWhileEmailOff);
 const hiddenWhileInboxOff = enabledWhen(McpInvocationContext.hiddenWhileInboxOff);
 const hiddenWhileTaggingOff = enabledWhen(McpInvocationContext.hiddenWhileEmailTaggingOff);
+const onlyInBotSessions = enabledWhen(McpInvocationContext.onlyInBotSessions);
+const hiddenFromThreads = enabledWhen(McpInvocationContext.hiddenFromThreads);
 /**
  * `tools` is T3 as shipped. `raw` takes away T3's PR, CI and issue tools and their instructions,
  * so the agent works the forge with CLIs alone, to measure what the tools save.
@@ -613,6 +616,8 @@ const visibleT3Tools = (options: {
       (options.email?.inbox === true || !hiddenWhileInboxOff.has(tool.name)) &&
       ((options.email?.inbox === true && options.email.tagging) ||
         !hiddenWhileTaggingOff.has(tool.name)) &&
+      !onlyInBotSessions.has(tool.name) &&
+      !hiddenFromThreads.has(tool.name) &&
       !(options.subagent === true && hiddenFromSubagents.has(tool.name)),
   );
 
@@ -1872,11 +1877,6 @@ const withProductFields = (name: string, value: unknown, child: boolean): unknow
       const task = linked(value, "childThreadId") as Record<string, unknown>;
       const running = task.status === "running" && task.next === undefined;
       return running ? { ...task, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } : task;
-    }
-    case "t3_thread_wait": {
-      // A top-level agent's timed-out wait on a thread becomes a watch; a child keeps blocking.
-      const watched = value.timedOut === true && value.next === undefined && !child;
-      return watched ? { ...value, next: ORCHESTRATOR_MCP_THREAD_WATCH_NEXT } : value;
     }
     case "t3_thread_read":
       return { ...value, thread: linked(value.thread) };

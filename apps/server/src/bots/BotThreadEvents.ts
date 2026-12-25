@@ -291,6 +291,7 @@ export function makeBotThreadEvents(rt: BotRuntime, operations: BotOperations) {
         | "thread.queued_cancelled"
         | "thread.interrupted"
         | "thread.needs_input"
+        | "thread.output_submitted"
         | "thread.deleted";
       readonly urgency: 3 | 4;
       readonly title: string;
@@ -699,6 +700,25 @@ export function makeBotThreadEvents(rt: BotRuntime, operations: BotOperations) {
               : hasRemainingTime
                 ? `Turn completed while unsettled (${remainingLabel} left of ${assignment.lifetime_minutes}m budget). Inspect with t3_thread_read: respond on the user's behalf, bubble up a question, or settle it if done.`
                 : "Run completed. Use t3_thread_read if you want to inspect the result.",
+      });
+      return;
+    }
+
+    // 2b. Structured run output submitted: emit canonical thread.output_submitted so listeners
+    // waiting for a run's output observe it immediately.
+    if (event.type === "run.output-submitted") {
+      yield* emitCanonicalThreadLifecycle({
+        threadId: event.threadId,
+        eventType: "thread.output_submitted",
+        urgency: 3,
+        title: `Thread output submitted: ${event.threadId}`,
+        payload: {
+          threadId: event.threadId,
+          runId: event.payload.runId,
+          output: event.payload.output.value,
+        },
+        runId: event.payload.runId,
+        orchestrationSequence,
       });
       return;
     }

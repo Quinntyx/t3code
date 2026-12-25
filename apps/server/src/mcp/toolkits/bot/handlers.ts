@@ -1,5 +1,6 @@
 import {
   type BotRoomId,
+  type EventFilterPredicate,
   type EventListenerAwaitMode,
   CommandId,
   resolveBotInboxThresholds,
@@ -9,6 +10,7 @@ import {
   MessageId,
   OrchestratorMcpFailure,
   type RuntimeMode,
+  ThreadId,
   isProtectedSystemListenerId,
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -17,7 +19,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 
 import * as BotService from "../../../bots/BotService.ts";
-import { buildWorkerThreadBotContext } from "../../../bots/BotPrompts.ts";
+import { buildWorkerThreadBotContext, matchesEventPattern } from "../../../bots/BotPrompts.ts";
 import * as EventBusService from "../../../bots/EventBusService.ts";
 import * as ThreadLaunchService from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -79,28 +81,43 @@ const eventCaller = Effect.fn("BotToolkit.eventCaller")(function* (operation: st
     owner,
     runtimeMode: callerRuntimeMode,
     interactionMode: callerInteractionMode,
-    forbidGlobalScope: fenced,
     forbidThreadSpawning: fenced,
   };
 
   const resolveScope = Effect.fn("BotToolkit.resolveScope")(function* (input: {
-    readonly scopeKind?: "global" | "self" | "channel" | undefined;
+    readonly scopeKind?: "global" | "self" | "thread" | "channel" | undefined;
+    readonly threadId?: ThreadId | undefined;
     readonly roomId?: BotRoomId | undefined;
   }) {
+    if (input.scopeKind === "thread") {
+      return { kind: "thread", threadId: input.threadId ?? threadId } as const;
+    }
     const channel = input.scopeKind === "channel";
     if (!botSession) {
-      if (channel)
+      if (channel) {
+        if (operation === "event_listen") {
+          if (input.roomId === undefined) {
+            return yield* mcpError(
+              "invalid_request",
+              "roomId is required for channel-scoped listeners.",
+            );
+          }
+          return { kind: "channel", roomId: input.roomId } as const;
+        }
         return yield* mcpError(
           "invalid_request",
           "Threads may only use their own thread scope ('self') or 'global'.",
         );
+      }
     } else {
       const roomId = input.roomId ?? botSession.roomId;
       if (channel && roomId === null)
         return yield* mcpError("invalid_request", "roomId is required for channel-scoped events.");
       if (
         roomId !== null &&
-        (operation === "event_listen" || (channel && operation !== "event_emit"))
+        channel &&
+        operation !== "event_emit" &&
+        operation !== "event_listen"
       ) {
         const room = yield* bots
           .getRoom(roomId)
@@ -131,6 +148,16 @@ const eventCaller = Effect.fn("BotToolkit.eventCaller")(function* (operation: st
       .awaitListeners({ threadId, listenerIds: [listenerId], awaitMode })
       .pipe(Effect.result);
     if (result._tag === "Success" && !result.success.unmatched.includes(listenerId)) return;
+    if (result._tag === "Success") {
+      // A one-shot listener may have fired and auto-disabled between upsertListener and
+      // awaitListeners; that means the wake is already delivered, not an invalid listener.
+      const current = yield* eventBus
+        .getListener(listenerId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (current !== null && current.once && !current.enabled && current.triggerCount > 0) {
+        return;
+      }
+    }
     yield* eventBus.deleteListener({ listenerId }, { authority }).pipe(Effect.ignore);
     return yield* result._tag === "Failure"
       ? mcpError("orchestration_error", result.failure.message)
@@ -641,15 +668,6 @@ const handlers = {
       } = yield* eventCaller("event_listen");
       const remoteSourceEnvironmentId =
         PeerForwarding.remoteTarget(scope, input.sourceEnvironmentId) ?? null;
-      if (remoteSourceEnvironmentId !== null) {
-        yield* assertNotLinked(caller, "subscribe to another peer's event stream");
-        if (input.scopeKind !== "global") {
-          return yield* mcpError(
-            "invalid_request",
-            "Cross-environment subscriptions via event_listen require scopeKind: 'global'.",
-          );
-        }
-      }
 
       let resolvedSpawnAction:
         | Extract<EventListenerAction, { readonly kind: "spawn_thread" }>
@@ -673,6 +691,18 @@ const handlers = {
       }
 
       const listenerScope = yield* resolveScope(input);
+      let botActionRoomId: BotRoomId | null = botSession?.roomId ?? null;
+      if (botSession !== null && botActionRoomId === null && input.roomId !== undefined) {
+        const bots = yield* BotService.BotService;
+        const room = yield* bots.getRoom(input.roomId).pipe(Effect.orElseSucceed(() => null));
+        if (
+          room !== null &&
+          !room.archived &&
+          (room.leadBotId === botSession.bot.id || room.memberBotIds.includes(botSession.bot.id))
+        ) {
+          botActionRoomId = input.roomId;
+        }
+      }
       const action: EventListenerAction =
         resolvedSpawnAction ??
         (botSession
@@ -680,7 +710,7 @@ const handlers = {
               kind: "bot_inbox",
               botId: botSession.bot.id,
               ...resolveBotInboxThresholds(input),
-              roomId: input.roomId ?? botSession.roomId,
+              roomId: botActionRoomId,
               ...(input.promptTemplate === undefined ? {} : { promptPrefix: input.promptTemplate }),
             }
           : {
@@ -694,6 +724,7 @@ const handlers = {
         action.kind !== "thread_wake"
           ? "none"
           : (input.awaitMode ?? (input.await === false ? "none" : "working"));
+      const filters = input.filters ?? [];
       const created = yield* eventBus
         .upsertListener(
           {
@@ -715,7 +746,7 @@ const handlers = {
             sourceId: input.sourceId ?? null,
             eventTypePattern: input.eventTypePattern,
             ...(input.minUrgency === undefined ? {} : { minUrgency: input.minUrgency }),
-            filters: input.filters ?? [],
+            filters,
             action,
             runtimeModeCeiling: callerRuntimeMode,
             interactionModeCeiling: callerInteractionMode,
@@ -723,6 +754,70 @@ const handlers = {
           { authority },
         )
         .pipe(Effect.mapError((error) => mcpError("invalid_request", error.message)));
+
+      // Race-free check: when an agent awaits a one-shot thread lifecycle event on another local
+      // thread, verify after registration whether that thread/run has already settled so we never
+      // leave a dangling Working wait for an event that already fired.
+      if (
+        botSession === null &&
+        remoteSourceEnvironmentId === null &&
+        resolvedAwaitMode !== "none" &&
+        created.listener.once &&
+        action.kind === "thread_wake"
+      ) {
+        const targetThreadId = threadLifecycleTargetId(listenerScope, filters);
+        const watchesThreadLifecycle =
+          targetThreadId !== null &&
+          targetThreadId !== threadId &&
+          (matchesEventPattern(input.eventTypePattern, "thread.completed") ||
+            matchesEventPattern(input.eventTypePattern, "thread.failed") ||
+            matchesEventPattern(input.eventTypePattern, "thread.interrupted") ||
+            matchesEventPattern(input.eventTypePattern, "thread.needs_input") ||
+            matchesEventPattern(input.eventTypePattern, "thread.output_submitted") ||
+            matchesEventPattern(input.eventTypePattern, "thread.deleted"));
+        if (watchesThreadLifecycle) {
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          const targetRecords = yield* threads
+            .getThreadRecords(targetThreadId, ["runs", "runtimeRequests"])
+            .pipe(Effect.orElseSucceed(() => null));
+          const requestedRunId = filterEqualsString(filters, "runId");
+          const waitPeek =
+            targetRecords === null || targetRecords.thread.deletedAt !== null
+              ? null
+              : yield* Effect.suspend(() =>
+                  threads.waitForThread({
+                    projectId: targetRecords.thread.projectId,
+                    threadId: targetThreadId,
+                    ...(requestedRunId === null
+                      ? {}
+                      : { runId: requestedRunId as import("@t3tools/contracts").RunId }),
+                    timeoutMs: 0,
+                  }),
+                ).pipe(
+                  Effect.orElseSucceed(() => null),
+                  Effect.catchDefect(() => Effect.succeed(null)),
+                );
+          const settled = resolveAlreadySettledThread(
+            targetThreadId,
+            targetRecords,
+            requestedRunId,
+            input.eventTypePattern,
+            input.minUrgency ?? 1,
+            filters,
+            waitPeek?.continuationPending === true ? (waitPeek.run?.id ?? null) : null,
+          );
+          if (settled !== null) {
+            yield* eventBus
+              .deleteListener({ listenerId: created.listener.id }, { authority })
+              .pipe(Effect.ignore);
+            return {
+              listener: { ...created.listener, enabled: false },
+              alreadySettled: settled,
+            };
+          }
+        }
+      }
+
       yield* awaitListener(created.listener.id, resolvedAwaitMode);
       return created;
     }),
@@ -847,18 +942,17 @@ const handlers = {
   event_source_list: McpToolAccess.readsAsCaller((input) =>
     Effect.gen(function* () {
       const { threadId, botSession, eventBus } = yield* eventContext("event_source_list");
-      const caller = yield* loadCaller();
       const snap = yield* eventBus
-        .snapshot(botSession ? { botId: botSession.bot.id } : { threadId })
+        .snapshot()
         .pipe(Effect.mapError((error) => mcpError("orchestration_error", error.message)));
-      const isFenced = fencingLinkOrigin(caller) !== undefined;
       const filterKind = input.scopeKind ?? "all";
       const sources = snap.sources.filter((src) => {
-        if (isFenced && src.scope.kind === "global") return false;
         if (filterKind === "all") return true;
         if (filterKind === "global") return src.scope.kind === "global";
         if (filterKind === "channel") return src.scope.kind === "channel";
-        return botSession !== null ? src.scope.kind === "bot" : src.scope.kind === "thread";
+        return botSession !== null
+          ? src.scope.kind === "bot" && src.scope.botId === botSession.bot.id
+          : src.scope.kind === "thread" && src.scope.threadId === threadId;
       });
       return { sources };
     }),
@@ -893,67 +987,214 @@ const handlers = {
         );
       }
       const eventBus = yield* EventBusService.EventBusService;
-      let restriction:
-        | {
-            readonly minSeq?: number;
-            readonly logId?: string | null;
-            readonly systemLifecycleOnly?: boolean;
-          }
-        | undefined;
-      if (scope.client?.linked === true) {
-        const caller = yield* loadCaller();
-        const fencing = fencingLinkOrigin(caller);
-        if (fencing !== undefined) {
-          // Fenced linked peers cannot read global/bot/channel scopes at all — only threads
-          // started by that link or explicitly granted via a timed-out watch transition.
-          if (input.scope?.kind !== "thread") {
-            return yield* mcpError(
-              "capability_denied",
-              "Fenced linked peers cannot pull global events; specify an authorized thread scope.",
-            );
-          }
-          const threads = yield* ThreadManagementService.ThreadManagementService;
-          const targetRecords = yield* threads
-            .getThreadRecords(input.scope.threadId, [])
-            .pipe(Effect.orElseSucceed(() => null));
-          const targetThread = targetRecords?.thread ?? null;
-          const startedByThisLink = targetThread?.linkOrigin?.sessionId === fencing.sessionId;
-          if (startedByThisLink) {
-            // Always pass a restriction so pullEventsForPeer computes watermarks strictly inside
-            // this thread's authorized view instead of exposing environment-wide latestSeq.
-            restriction =
-              targetThread?.deletedAt !== null
-                ? { minSeq: 0, systemLifecycleOnly: true }
-                : { minSeq: 0 };
-          } else {
-            const grant =
-              (yield* eventBus
-                .getPeerThreadPullGrant(scope.client.sessionId, input.scope.threadId)
-                .pipe(Effect.orElseSucceed(() => null))) ??
-              (fencing.sessionId !== scope.client.sessionId
-                ? yield* eventBus
-                    .getPeerThreadPullGrant(fencing.sessionId, input.scope.threadId)
-                    .pipe(Effect.orElseSucceed(() => null))
-                : null);
-            if (grant === null) {
-              return yield* mcpError(
-                "capability_denied",
-                "Fenced linked peers may only pull thread-local events for threads started or waited on by that link.",
-              );
-            }
-            restriction = {
-              minSeq: grant.minSeq,
-              logId: grant.logId,
-              systemLifecycleOnly: true,
-            };
-          }
-        }
-      }
       return yield* eventBus
-        .pullEventsForPeer(input, scope.environmentId, restriction)
+        .pullEventsForPeer(input, scope.environmentId)
         .pipe(Effect.mapError((error) => mcpError("invalid_request", error.message)));
     }),
   ),
 } satisfies McpToolAccess.Handlers<typeof BotToolkit.tools>;
+
+function filterEqualsString(
+  filters: ReadonlyArray<EventFilterPredicate>,
+  fieldPath: string,
+): string | null {
+  for (const predicate of filters) {
+    if (predicate.fieldPath === fieldPath && typeof predicate.equals === "string") {
+      return predicate.equals;
+    }
+  }
+  return null;
+}
+
+function threadLifecycleTargetId(
+  scope: EventScope,
+  filters: ReadonlyArray<EventFilterPredicate>,
+): ThreadId | null {
+  if (scope.kind === "thread") return scope.threadId;
+  const fromFilter = filterEqualsString(filters, "threadId");
+  return fromFilter !== null && fromFilter.length > 0 ? ThreadId.make(fromFilter) : null;
+}
+
+function resolveAlreadySettledThread(
+  targetThreadId: ThreadId,
+  records: {
+    readonly thread: { readonly deletedAt: unknown };
+    readonly runs: ReadonlyArray<{
+      readonly id: import("@t3tools/contracts").RunId;
+      readonly ordinal: number;
+      readonly status: string;
+      readonly output?: unknown;
+      readonly outputSchema?: unknown;
+      readonly restartContinuationOfRunId?: import("@t3tools/contracts").RunId | undefined;
+      readonly stallContinuationOfRunId?: import("@t3tools/contracts").RunId | undefined;
+    }>;
+    readonly runtimeRequests: ReadonlyArray<{
+      readonly runId?: import("@t3tools/contracts").RunId | null | undefined;
+      readonly status: string;
+      readonly kind: string;
+      readonly responseCapability: { readonly type: string };
+    }>;
+  } | null,
+  requestedRunId: string | null,
+  eventTypePattern: string,
+  minUrgency: number,
+  filters: ReadonlyArray<{ readonly fieldPath: string }>,
+  pendingContinuationRunId: import("@t3tools/contracts").RunId | null,
+): {
+  readonly threadId: ThreadId;
+  readonly runId: import("@t3tools/contracts").RunId | null;
+  readonly status: string;
+  readonly pendingRequestCount: number;
+} | null {
+  // Don't short-circuit when the caller placed arbitrary payload filters we can't evaluate here.
+  const hasUnsupportedFilters = filters.some(
+    (filter) =>
+      filter.fieldPath !== "threadId" &&
+      filter.fieldPath !== "runId" &&
+      filter.fieldPath !== "scopeKind" &&
+      filter.fieldPath !== "scopeId",
+  );
+  if (hasUnsupportedFilters) return null;
+
+  const eventMatches = (eventType: string, urgency: number) =>
+    urgency >= minUrgency && matchesEventPattern(eventTypePattern, eventType);
+
+  if (records === null || records.thread.deletedAt !== null) {
+    if (!eventMatches("thread.deleted", 3)) return null;
+    return {
+      threadId: targetThreadId,
+      runId: null,
+      status: "deleted",
+      pendingRequestCount: 0,
+    };
+  }
+  const runs = records.runs ?? [];
+  const liveInputs = (records.runtimeRequests ?? []).filter(
+    (request) =>
+      request.status === "pending" &&
+      request.kind !== "auth_refresh" &&
+      request.responseCapability.type === "live",
+  );
+  const countLiveInputsFor = (runIds: ReadonlySet<string> | null) =>
+    runIds === null
+      ? liveInputs.length
+      : liveInputs.filter((request) => request.runId != null && runIds.has(request.runId)).length;
+  const isTerminal = (status: string) =>
+    status === "completed" ||
+    status === "failed" ||
+    status === "cancelled" ||
+    status === "interrupted" ||
+    status === "rolled_back";
+
+  const terminalMatchFor = (run: (typeof runs)[number]): boolean => {
+    if (pendingContinuationRunId !== null && run.id === pendingContinuationRunId) return false;
+    if (run.status === "completed") {
+      if (run.output !== undefined && eventMatches("thread.output_submitted", 3)) return true;
+      // If the run declared outputSchema and has not submitted output yet, don't short-circuit
+      // callers waiting for output_submitted (unless they also explicitly watch thread.completed
+      // without outputSchema owed).
+      if (
+        run.outputSchema !== undefined &&
+        run.output === undefined &&
+        matchesEventPattern(eventTypePattern, "thread.output_submitted")
+      ) {
+        return false;
+      }
+      return eventMatches("thread.completed", 3);
+    }
+    if (run.status === "failed") return eventMatches("thread.failed", 4);
+    if (
+      run.status === "interrupted" ||
+      run.status === "cancelled" ||
+      run.status === "rolled_back"
+    ) {
+      return eventMatches("thread.interrupted", 3);
+    }
+    return false;
+  };
+
+  if (requestedRunId !== null) {
+    let run = runs.find((candidate) => candidate.id === requestedRunId);
+    if (run === undefined) {
+      return eventMatches("thread.deleted", 3)
+        ? {
+            threadId: targetThreadId,
+            runId: null,
+            status: "not_found",
+            pendingRequestCount: countLiveInputsFor(null),
+          }
+        : null;
+    }
+    const chainIds = new Set<string>([run.id]);
+    // Follow restart/stall continuations so a cut run does not look prematurely settled.
+    for (let hops = 0; hops < runs.length; hops++) {
+      const next = runs.find(
+        (candidate) =>
+          !chainIds.has(candidate.id) &&
+          (candidate.restartContinuationOfRunId === run!.id ||
+            candidate.stallContinuationOfRunId === run!.id),
+      );
+      if (next === undefined) break;
+      chainIds.add(next.id);
+      run = next;
+    }
+    const scopedPendingInputs = countLiveInputsFor(chainIds);
+    if (isTerminal(run.status)) {
+      return terminalMatchFor(run)
+        ? {
+            threadId: targetThreadId,
+            runId: run.id,
+            status: run.status,
+            pendingRequestCount: scopedPendingInputs,
+          }
+        : null;
+    }
+    if (scopedPendingInputs > 0 && eventMatches("thread.needs_input", 4)) {
+      return {
+        threadId: targetThreadId,
+        runId: run.id,
+        status: "waiting",
+        pendingRequestCount: scopedPendingInputs,
+      };
+    }
+    return null;
+  }
+
+  const active = runs
+    .filter((run) => !isTerminal(run.status))
+    .toSorted((left, right) => right.ordinal - left.ordinal)[0];
+  const allPendingInputs = countLiveInputsFor(null);
+  if (active === undefined) {
+    const latest = runs.toSorted((left, right) => right.ordinal - left.ordinal)[0];
+    if (latest === undefined) {
+      // An idle thread with no runs only counts as already settled for broad completion watches,
+      // never for targeted failure/deleted/needs_input/output_submitted listeners.
+      if (!eventMatches("thread.completed", 3)) return null;
+      return {
+        threadId: targetThreadId,
+        runId: null,
+        status: "idle",
+        pendingRequestCount: allPendingInputs,
+      };
+    }
+    return terminalMatchFor(latest)
+      ? {
+          threadId: targetThreadId,
+          runId: latest.id,
+          status: latest.status,
+          pendingRequestCount: allPendingInputs,
+        }
+      : null;
+  }
+  if (allPendingInputs > 0 && eventMatches("thread.needs_input", 4)) {
+    return {
+      threadId: targetThreadId,
+      runId: active.id,
+      status: "waiting",
+      pendingRequestCount: allPendingInputs,
+    };
+  }
+  return null;
+}
 
 export const layer = McpToolAccess.toLayer(BotToolkit, handlers);

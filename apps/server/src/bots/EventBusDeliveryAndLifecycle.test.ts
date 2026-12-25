@@ -1934,4 +1934,88 @@ describe("EventBus sequencing, redaction, remote peer pulls, and source guards",
         expect((yield* bus.getSource(autoSched.source.id))?.enabled).toBe(true);
       }).pipe(Effect.provide(makeEventBusTestLayer())),
   );
+
+  it.effect(
+    "delivers thread-scoped events to global listeners and cross-thread listeners while keeping self-scoped listeners isolated from noise",
+    () =>
+      Effect.gen(function* () {
+        const bus = yield* userEventBus;
+        const watcherThread = ThreadId.make("thread:watcher-global-vis");
+        const targetThread = ThreadId.make("thread:target-global-vis");
+        const bystanderThread = ThreadId.make("thread:bystander-global-vis");
+
+        const deliveries: Array<{ readonly listener: string; readonly eventType: string }> = [];
+        yield* bus.registerActionExecutor(({ listener, event }) =>
+          Effect.sync(() => {
+            deliveries.push({ listener: listener.name, eventType: event.eventType });
+            return "handled" as const;
+          }),
+        );
+
+        // Global listener filtering on target threadId sees thread-scoped lifecycle events.
+        yield* bus.listenForWake(watcherThread, "global-watcher", "thread.*", {
+          scope: { kind: "global" },
+          filters: [
+            { fieldPath: "threadId", equals: targetThread },
+            { fieldPath: "scopeKind", equals: "thread" },
+          ],
+        });
+        // Explicit cross-thread listener scoped directly to targetThread also sees them.
+        const directWatcher = (yield* bus.listenForWake(
+          watcherThread,
+          "direct-thread-watcher",
+          "thread.*",
+          {
+            scope: { kind: "thread", threadId: targetThread },
+            once: false,
+          },
+        )).listener;
+        // Bystander scoped to its own thread is NOT flooded by targetThread's events.
+        yield* bus.listenForWake(bystanderThread, "bystander-self-watcher", "thread.*", {
+          scope: { kind: "thread", threadId: bystanderThread },
+        });
+
+        // Cross-thread listeners owned by watcherThread do not count as targetThread's own schedules.
+        expect(yield* bus.hasActiveThreadSchedule([targetThread])).toBe(false);
+        expect(yield* bus.hasActiveThreadSchedule([watcherThread])).toBe(true);
+
+        // Archiving targetThread must NOT pause watcherThread's cross-thread listener.
+        yield* bus.onThreadLifecycle(targetThread, "archived");
+        expect((yield* bus.getListener(directWatcher.id))?.enabled).toBe(true);
+
+        yield* bus.emit(
+          {
+            eventType: "thread.completed",
+            scope: { kind: "thread", threadId: targetThread },
+            title: "Target finished",
+            payload: { threadId: targetThread, runId: "run:1", status: "completed" },
+          },
+          SYSTEM_AUTH,
+        );
+
+        expect(deliveries.map((d) => d.listener).toSorted()).toEqual([
+          "direct-thread-watcher",
+          "global-watcher",
+        ]);
+
+        // Deleting targetThread cleans up targetThread's own state without deleting watcherThread's
+        // cross-thread listener, so watcherThread can still observe thread.deleted.
+        yield* bus.cleanupScope({ kind: "thread", threadId: targetThread });
+        expect((yield* bus.getListener(directWatcher.id))?.enabled).toBe(true);
+        yield* bus.emit(
+          {
+            eventType: "thread.deleted",
+            scope: { kind: "thread", threadId: targetThread },
+            title: "Target deleted",
+            payload: { threadId: targetThread },
+          },
+          SYSTEM_AUTH,
+        );
+        expect(
+          deliveries.some(
+            (d) => d.listener === "direct-thread-watcher" && d.eventType === "thread.deleted",
+          ),
+        ).toBe(true);
+      }).pipe(Effect.provide(makeEventBusTestLayer())),
+  );
 });

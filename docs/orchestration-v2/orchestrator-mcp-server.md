@@ -63,14 +63,14 @@ Codex gets T3's MCP server in each thread's `thread/start`, `thread/resume`,
 and `thread/fork` config, with the provider-session token in an
 `Authorization` header. The same server is registered twice:
 
-- `t3-code`: every tool except `t3_thread_wait` and `delegate_task`.
-- `t3-code-direct`: only `t3_thread_wait` and `delegate_task`, with
+- `t3-code`: every tool except `delegate_task`.
+- `t3-code-direct`: only `delegate_task`, with
   `omit_tools_from = ["code_mode", "deferred"]`.
 
 Code Mode yields a script after about 30 seconds, so the model polls a blocking
-`t3_thread_wait` or `delegate_task` with `mode: "wait"`, resending its context
-on each poll. The second entry makes both direct tool calls, like Codex's own
-wait tools. Codex reports calls as `<server>.<tool>`, so
+`delegate_task` with `mode: "wait"`, resending its context on each poll. The
+second entry makes it a direct tool call, like Codex's own wait tools. Codex
+reports calls as `<server>.<tool>`, so
 `packages/shared/src/t3McpToolPresentation.ts` must resolve both server names.
 Tool display and pending-work detection depend on it.
 
@@ -469,28 +469,8 @@ that turn was sent with. A turn that was asked for nothing answers for the
 newest turn that was asked and has not answered yet, which is how an agent that
 ended its turn to wait gives its result after it is woken. A rejection names what did not fit, so the agent can
 correct it and call again; a later accepted submission replaces an earlier one.
-
-### `t3_thread_wait`
-
-Waits for a selected run to become `completed`, `failed`, `cancelled`,
-`interrupted`, or `rolled_back`. Without `runId`, it pins the latest run at call
-time; an idle thread returns immediately. A timeout reports the latest durable
-status and does not cancel work. `output` carries what the run submitted
-against its `outputSchema`; with `untilOutput`, a completed run that has not
-submitted yet is waited on until it has.
-
-A caller with its own thread waits at most a minute, so its turn does not sit in
-a tool call. If the run is still going, the wait records a thread watch on the
-caller and returns `next` telling it to end its turn. `ThreadWatchReactor` wakes
-the caller once when that run ends or the thread is deleted, then drops the
-watch. A thread here also wakes it when it asks a blocking question raised since
-the wait began, so waiting again after that wake does not repeat it. A thread in
-a linked environment is followed over the link until its run ends. Watches show
-as awaited background work, and Stop ends them. Waits on a task the caller
-delegated, waits from a delegated child, and waits with
-`untilDelegatedWorkSettled` or `untilOutput` get no watch. CLI and
-linked-environment callers have no thread to wake, so they block for the whole
-timeout as before.
+The submitted value is emitted in `thread.output_submitted` and exposed as `output`
+on the run in `t3_thread_read`.
 
 ### `t3_workflow`
 
@@ -519,7 +499,10 @@ tools rather than a separate scheduler:
   pending event the caller owns.
 - `event_listen` registers a listener with `minUrgency` and (for bot inbox listeners)
   `whenIdleMinUrgency` / `interruptMinUrgency` threshold cutoffs, or `await: true` on
-  thread listeners.
+  thread listeners. Scope acts as a default visibility filter (`global` sees all events
+  on the bus including `thread.*` lifecycle events; `self`, `thread`, and `channel`
+  filter to one scope). When awaiting a local thread that already settled, `event_listen`
+  returns `alreadySettled` instead of arming a stale wait.
 - `event_source_upsert`, `event_source_list`, `event_source_delete`, and
   `event_source_trigger` manage recurring interval, fixed-time, and webhook sources.
   Thread-scoped sources (`scopeKind: "self"`) with `autoListen: true` create a

@@ -291,70 +291,62 @@ const scriptedTools = (script: Record<string, Array<unknown>>) => {
 it.effect("--wait follows the sent run to its continuation's terminal status", () =>
   Effect.gen(function* () {
     const continuation = RunId.make("run-2");
-    const { tools, calls } = scriptedTools({
-      t3_thread_wait: [
-        { threadId, runId, status: "running", timedOut: true },
-        { threadId, runId: continuation, status: "failed", timedOut: false },
+    const { tools } = scriptedTools({
+      t3_thread_read: [
+        {
+          thread: { pendingRequestCount: 0, activeRunId: runId },
+          recentRuns: [{ runId, ordinal: 1, status: "running" }],
+        },
+        {
+          thread: { pendingRequestCount: 0, activeRunId: null },
+          recentRuns: [
+            {
+              runId: continuation,
+              ordinal: 2,
+              status: "failed",
+              restartContinuationOfRunId: runId,
+            },
+            { runId, ordinal: 1, status: "interrupted" },
+          ],
+        },
       ],
-      t3_thread_read: [{ thread: { pendingRequestCount: 0 } }],
     });
 
-    const outcome = yield* waitForRun(tools, threadId, runId);
+    const fiber = yield* Effect.forkChild(waitForRun(tools, threadId, runId));
+    yield* TestClock.adjust("2 seconds");
+    const outcome = yield* Fiber.join(fiber);
 
     assert.deepStrictEqual(outcome, { type: "ended", runId: continuation, status: "failed" });
-    assert.deepStrictEqual(
-      calls.filter((entry) => entry.tool === "t3_thread_wait").map((entry) => entry.args),
-      [
-        { threadId, runId, timeoutMs: 15_000 },
-        { threadId, runId, timeoutMs: 15_000 },
-      ],
-    );
   }),
 );
-
-/** The reads that ask whether a run after `runId` holds a message someone sent. */
-const laterRunReads = (
-  laterRun: RunId,
-  items: ReadonlyArray<{ readonly runId: RunId; readonly type: string }>,
-) => [
-  {
-    recentRuns: [
-      { runId, ordinal: 1 },
-      { runId: laterRun, ordinal: 2 },
-    ],
-  },
-  { thread: {}, items, nextPosition: null, hasMore: false },
-];
 
 it.effect("--wait lasts until background work the agent waits on wakes it and that run ends", () =>
   Effect.gen(function* () {
     const wakeRun = RunId.make("run-2");
-    const { tools, calls } = scriptedTools({
-      t3_thread_wait: [
-        { threadId, runId, status: "completed", timedOut: false },
+    const { tools } = scriptedTools({
+      t3_thread_read: [
         {
-          threadId,
-          runId,
-          status: "completed",
-          timedOut: false,
-          resultRun: { runId: wakeRun, status: "completed" },
-          // The wake run submits the result the first run owes, which the server stores there.
-          output: { head: "abc" },
+          thread: { pendingRequestCount: 0, activeRunId: null, delegatedWorkSettled: false },
+          recentRuns: [{ runId, ordinal: 1, status: "completed" }],
         },
+        {
+          thread: {
+            pendingRequestCount: 0,
+            activeRunId: null,
+            delegatedWorkSettled: true,
+            settledResultRun: { runId: wakeRun, status: "completed" },
+          },
+          recentRuns: [
+            { runId: wakeRun, ordinal: 2, status: "completed" },
+            { runId, ordinal: 1, status: "completed", output: { head: "abc" } },
+          ],
+        },
+        { thread: {}, items: [], nextPosition: null, hasMore: false },
       ],
-      // The wake run starts from a notification, which the messages view leaves out.
-      t3_thread_read: laterRunReads(wakeRun, []),
     });
 
     const outcome = yield* waitForRun(tools, threadId, runId, true);
 
-    assert.deepStrictEqual(
-      calls.filter((entry) => entry.tool === "t3_thread_wait").map((entry) => entry.args),
-      [
-        { threadId, runId, timeoutMs: 15_000 },
-        { threadId, runId, timeoutMs: 15_000, untilDelegatedWorkSettled: true },
-      ],
-    );
     assert.deepStrictEqual(outcome, {
       type: "ended",
       runId: wakeRun,
@@ -369,9 +361,20 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const wakeRun = RunId.make("run-2");
-      const ownOnly = { recentRuns: [{ runId, ordinal: 1, status: "completed" }] };
+      const ownOnly = {
+        thread: { pendingRequestCount: 0, activeRunId: null, delegatedWorkSettled: true },
+        recentRuns: [{ runId, ordinal: 1, status: "completed" }],
+      };
       const withWake = (status: string) => [
         {
+          thread: {
+            pendingRequestCount: 0,
+            activeRunId: status === "completed" ? null : wakeRun,
+            delegatedWorkSettled: status === "completed",
+            ...(status === "completed"
+              ? { settledResultRun: { runId: wakeRun, status: "completed" } }
+              : {}),
+          },
           recentRuns: [
             { runId, ordinal: 1, status: "completed" },
             { runId: wakeRun, ordinal: 2, status },
@@ -380,35 +383,28 @@ it.effect(
         { thread: {}, items: [], nextPosition: null, hasMore: false },
       ];
       const { tools } = scriptedTools({
-        t3_thread_wait: [
-          { threadId, runId, status: "completed", timedOut: false },
-          { threadId, runId, status: "completed", timedOut: true },
-          // The work ended, and the run it wakes is not recorded yet.
-          {
-            threadId,
-            runId,
-            status: "completed",
-            timedOut: false,
-            resultRun: { runId, status: "completed" },
-          },
-          {
-            threadId,
-            runId,
-            status: "completed",
-            timedOut: false,
-            resultRun: { runId: wakeRun, status: "completed" },
-          },
-        ],
         t3_thread_read: [
+          // ownRun finishes
+          {
+            thread: { pendingRequestCount: 0, activeRunId: null, delegatedWorkSettled: false },
+            recentRuns: [{ runId, ordinal: 1, status: "completed" }],
+          },
+          // followWakes iter 1: readState (unsettled, reuses recentRuns in runsAfter)
+          {
+            thread: { pendingRequestCount: 0, activeRunId: null, delegatedWorkSettled: false },
+            recentRuns: [{ runId, ordinal: 1, status: "completed" }],
+          },
+          // followWakes iter 2: readState (work ended, wake run not recorded yet)
           ownOnly,
-          { thread: { pendingRequestCount: 0 } },
-          ownOnly,
+          // wakeRunRecorded polls after 500ms and sees wake run
           ...withWake("running"),
+          // followWakes iter 3: readState (wake run completed, reuses recentRuns in runsAfter) + timeline read
           ...withWake("completed"),
         ],
       });
 
       const fiber = yield* Effect.forkChild(waitForRun(tools, threadId, runId, true));
+      yield* TestClock.adjust("2 seconds");
       yield* TestClock.adjust("500 millis");
 
       assert.deepStrictEqual(yield* Fiber.join(fiber), {
@@ -425,18 +421,30 @@ it.effect(
     Effect.gen(function* () {
       const sentRun = RunId.make("run-2");
       const { tools } = scriptedTools({
-        t3_thread_wait: [
-          { threadId, runId, status: "completed", timedOut: false },
+        t3_thread_read: [
           {
-            threadId,
-            runId,
-            status: "completed",
-            timedOut: false,
-            resultRun: { runId: sentRun, status: "failed" },
-            output: { head: "abc" },
+            thread: { pendingRequestCount: 0, activeRunId: null, delegatedWorkSettled: true },
+            recentRuns: [{ runId, ordinal: 1, status: "completed", output: { head: "abc" } }],
+          },
+          {
+            thread: {
+              pendingRequestCount: 0,
+              activeRunId: null,
+              delegatedWorkSettled: true,
+              settledResultRun: { runId: sentRun, status: "failed" },
+            },
+            recentRuns: [
+              { runId: sentRun, ordinal: 2, status: "failed" },
+              { runId, ordinal: 1, status: "completed", output: { head: "abc" } },
+            ],
+          },
+          {
+            thread: {},
+            items: [{ runId: sentRun, type: "user_message" }],
+            nextPosition: null,
+            hasMore: false,
           },
         ],
-        t3_thread_read: laterRunReads(sentRun, [{ runId: sentRun, type: "user_message" }]),
       });
 
       assert.deepStrictEqual(yield* waitForRun(tools, threadId, runId, true), {
@@ -451,11 +459,12 @@ it.effect(
 it.effect("--wait stops when the thread waits for an answer instead of polling forever", () =>
   Effect.gen(function* () {
     const { tools } = scriptedTools({
-      t3_thread_wait: [
-        { threadId, runId, status: "queued", timedOut: true },
-        { threadId, runId, status: "queued", timedOut: true },
+      t3_thread_read: [
+        {
+          thread: { pendingRequestCount: 1, activeRunId: runId },
+          recentRuns: [{ runId, ordinal: 1, status: "queued" }],
+        },
       ],
-      t3_thread_read: [{ thread: { pendingRequestCount: 1 } }],
     });
 
     assert.deepStrictEqual(yield* waitForRun(tools, threadId, runId), { type: "needs_input" });
@@ -465,11 +474,15 @@ it.effect("--wait stops when the thread waits for an answer instead of polling f
 it.effect("--wait reports its run's result when a later run is the one waiting", () =>
   Effect.gen(function* () {
     const { tools } = scriptedTools({
-      t3_thread_wait: [
-        { threadId, runId, status: "running", timedOut: true },
-        { threadId, runId, status: "completed", timedOut: false },
+      t3_thread_read: [
+        {
+          thread: { pendingRequestCount: 1, activeRunId: RunId.make("run-2") },
+          recentRuns: [
+            { runId: RunId.make("run-2"), ordinal: 2, status: "running" },
+            { runId, ordinal: 1, status: "completed" },
+          ],
+        },
       ],
-      t3_thread_read: [{ thread: { pendingRequestCount: 1 } }],
     });
 
     assert.deepStrictEqual(yield* waitForRun(tools, threadId, runId), {
@@ -478,6 +491,47 @@ it.effect("--wait reports its run's result when a later run is the one waiting",
       status: "completed",
     });
   }),
+);
+
+it.effect(
+  "--wait waits past continuationPending and fails when a run disappears on an idle thread",
+  () =>
+    Effect.gen(function* () {
+      const continuation = RunId.make("run-2");
+      const { tools: contTools } = scriptedTools({
+        t3_thread_read: [
+          {
+            thread: { pendingRequestCount: 0, activeRunId: null },
+            recentRuns: [{ runId, ordinal: 1, status: "failed", continuationPending: true }],
+          },
+          {
+            thread: { pendingRequestCount: 0, activeRunId: null },
+            recentRuns: [
+              {
+                runId: continuation,
+                ordinal: 2,
+                status: "completed",
+                stallContinuationOfRunId: runId,
+              },
+              { runId, ordinal: 1, status: "failed" },
+            ],
+          },
+        ],
+      });
+      const fiber = yield* Effect.forkChild(waitForRun(contTools, threadId, runId));
+      yield* TestClock.adjust("2 seconds");
+      assert.deepStrictEqual(yield* Fiber.join(fiber), {
+        type: "ended",
+        runId: continuation,
+        status: "completed",
+      });
+
+      const { tools: missingTools } = scriptedTools({
+        t3_thread_read: [{ thread: { pendingRequestCount: 0, activeRunId: null }, recentRuns: [] }],
+      });
+      const missingErr = yield* waitForRun(missingTools, threadId, runId).pipe(Effect.flip);
+      assert.match(missingErr.message, /was not found on thread/);
+    }),
 );
 
 it.effect("start sends each --option as a typed model option", () =>

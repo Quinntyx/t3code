@@ -109,11 +109,7 @@ export function makeEventBusPeer(
     restriction?: PeerPullRestriction,
   ): Effect.fn.Return<EventPeerPullResult, ReturnType<typeof eventBusError>> {
     const scope = input.scope ?? { kind: "global" as const };
-    if (scope.kind !== "global" && scope.kind !== "thread") {
-      return yield* eventBusError(
-        "Peer event pull only supports global or explicit thread scopes.",
-      );
-    }
+    const isGlobalScope = scope.kind === "global";
     const scopeCols = encodeScopeColumns(scope);
     const limit = Math.min(Math.max(1, input.limit ?? DEFAULT_PULL_LIMIT), MAX_PULL_LIMIT);
 
@@ -140,18 +136,26 @@ export function makeEventBusPeer(
             WHERE scope_kind = ${scopeCols.scopeKind} AND scope_key = ${scopeKey}
             LIMIT 1
           `;
-          const scopePrunedThroughSeq = scopePruneRows[0]?.pruned_through_seq ?? 0;
+          const scopePrunedThroughSeq = isGlobalScope
+            ? globalPrunedThroughSeq
+            : (scopePruneRows[0]?.pruned_through_seq ?? 0);
           const scopePrunedSystemLifecycleSeq = scopePruneRows[0]?.pruned_system_lifecycle_seq ?? 0;
           const sourcePrunedThroughSeq =
             input.sourceId !== undefined
-              ? ((yield* sql<{ readonly pruned_through_seq: number }>`
-                    SELECT pruned_through_seq
-                    FROM event_stream_source_prunes
-                    WHERE scope_kind = ${scopeCols.scopeKind}
-                      AND scope_key = ${scopeKey}
-                      AND source_id = ${input.sourceId}
-                    LIMIT 1
-                  `)[0]?.pruned_through_seq ?? 0)
+              ? isGlobalScope
+                ? ((yield* sql<{ readonly pruned_through_seq: number | null }>`
+                      SELECT MAX(pruned_through_seq) AS pruned_through_seq
+                      FROM event_stream_source_prunes
+                      WHERE source_id = ${input.sourceId}
+                    `)[0]?.pruned_through_seq ?? 0)
+                : ((yield* sql<{ readonly pruned_through_seq: number }>`
+                      SELECT pruned_through_seq
+                      FROM event_stream_source_prunes
+                      WHERE scope_kind = ${scopeCols.scopeKind}
+                        AND scope_key = ${scopeKey}
+                        AND source_id = ${input.sourceId}
+                      LIMIT 1
+                    `)[0]?.pruned_through_seq ?? 0)
               : 0;
 
           const originClause =
@@ -169,10 +173,14 @@ export function makeEventBusPeer(
             restriction?.logId == null || restriction.logId === logId;
           const grantMinSeq = grantAppliesToCurrentLog ? (restriction?.minSeq ?? 0) : 0;
           const effectiveAfterSeq = Math.max(logReset ? 0 : input.afterSeq, grantMinSeq);
-          const scopeClause =
-            scopeCols.scopeId === null
-              ? sql`scope_id IS NULL`
-              : sql`scope_id = ${scopeCols.scopeId}`;
+          const scopeFilterClauses = isGlobalScope
+            ? []
+            : [
+                sql`scope_kind = ${scopeCols.scopeKind}`,
+                scopeCols.scopeId === null
+                  ? sql`scope_id IS NULL`
+                  : sql`scope_id = ${scopeCols.scopeId}`,
+              ];
           const lifecycleRestrictionClauses =
             restriction?.systemLifecycleOnly === true
               ? [
@@ -190,8 +198,7 @@ export function makeEventBusPeer(
             // (never unrelated environment activity or pruning metadata prior to grantMinSeq).
             const authorizedBoundConditions = [
               sql`seq > ${grantMinSeq}`,
-              sql`scope_kind = ${scopeCols.scopeKind}`,
-              scopeClause,
+              ...scopeFilterClauses,
               sql`status <> 'cancelled'`,
               originClause,
               nonQuarantinedClause,
@@ -247,19 +254,23 @@ export function makeEventBusPeer(
                 AND ${originClause}
                 AND ${nonQuarantinedClause}
             `;
+            const scopeBoundConditions = [
+              sql`seq > 0`,
+              ...scopeFilterClauses,
+              sql`status <> 'cancelled'`,
+              originClause,
+              nonQuarantinedClause,
+              ...(input.sourceId !== undefined
+                ? [sql`COALESCE(published_source_id, source_id) = ${input.sourceId}`]
+                : []),
+            ];
             const scopeBoundsRows = yield* sql<{
               readonly min_seq: number | null;
               readonly max_seq: number | null;
             }>`
               SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq
               FROM event_stream
-              WHERE seq > 0
-                AND scope_kind = ${scopeCols.scopeKind}
-                AND ${scopeClause}
-                AND status <> 'cancelled'
-                AND ${originClause}
-                AND ${nonQuarantinedClause}
-                ${input.sourceId !== undefined ? sql`AND COALESCE(published_source_id, source_id) = ${input.sourceId}` : sql``}
+              WHERE ${sql.and(scopeBoundConditions)}
             `;
             const minScopeSurvivingSeq = scopeBoundsRows[0]?.min_seq ?? 0;
             const effectiveScopePrunedThrough =
@@ -305,8 +316,7 @@ export function makeEventBusPeer(
           const queryLimit = limit + 1;
           const conditions = [
             sql`seq > ${effectiveAfterSeq}`,
-            sql`scope_kind = ${scopeCols.scopeKind}`,
-            scopeClause,
+            ...scopeFilterClauses,
             sql`status <> 'cancelled'`,
             originClause,
             nonQuarantinedClause,

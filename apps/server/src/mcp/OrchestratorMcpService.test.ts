@@ -12,7 +12,6 @@ import {
   MessageId,
   NodeId,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
-  ORCHESTRATOR_MCP_THREAD_WATCH_NEXT,
   type OrchestratorMcpCapabilitiesResult,
   OrchestratorMcpTarget,
   type OrchestrationV2Command,
@@ -765,40 +764,11 @@ describe("OrchestratorMcpService", () => {
         const running = yield* service.taskStatus(scope, taskId);
         assert.equal(running.status, "running");
         assert.equal(running.next, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
-        const waiting = yield* service.waitForThread(scope, { threadId: childThreadId });
-        assert.isTrue(waiting.timedOut);
-        assert.equal(waiting.next, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
 
-        // A child waiting on a question or approval needs an answer, not a wake.
-        pendingRequest = "live";
-        const asking = yield* service.waitForThread(scope, { threadId: childThreadId });
-        assert.isTrue(asking.timedOut);
-        assert.notProperty(asking, "next");
-
-        // A question answered by message does not stop the child.
-        pendingRequest = "message";
-        const working = yield* service.waitForThread(scope, { threadId: childThreadId });
-        assert.equal(working.next, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
-        pendingRequest = null;
-
-        firstRun = true;
-        const first = yield* service.waitForThread(scope, { threadId: childThreadId });
-        assert.equal(first.next, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
-
-        // An untagged run after the task has its result is no longer that task;
-        // waiting on it starts a thread watch instead of claiming the old task wakes it.
         finished = true;
-        const followUp = yield* service.waitForThread(scope, { threadId: childThreadId });
-        assert.isTrue(followUp.timedOut);
-        assert.equal(followUp.next, ORCHESTRATOR_MCP_THREAD_WATCH_NEXT);
-        firstRun = false;
-
         const completed = yield* service.taskStatus(scope, taskId);
         assert.equal(completed.status, "completed");
         assert.notProperty(completed, "next");
-        const waited = yield* service.waitForThread(scope, { threadId: childThreadId });
-        assert.equal(waited.status, "completed");
-        assert.notProperty(waited, "next");
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
     }),
   );
@@ -1963,9 +1933,6 @@ describe("OrchestratorMcpService provider resolution", () => {
           type: "delegated_task.wake-policy",
           completionWake: "always",
         });
-
-        yield* service.waitForThread(scope, { threadId: parentThreadId, ...budget });
-        assert.deepEqual(yield* Ref.get(threadWaitBudgets), [scenario.budgetMs]);
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
     }),
   );
@@ -4890,15 +4857,14 @@ describe("OrchestratorMcpService thread lookup", () => {
         const send = yield* mcp
           .sendToThread(client, { threadId: bareId, message: "hello" })
           .pipe(Effect.flip);
-        const wait = yield* mcp.waitForThread(client, { threadId: bareId }).pipe(Effect.flip);
-        return { read, send, wait, sends: yield* Ref.get(sent) };
+        return { read, send, sends: yield* Ref.get(sent) };
       }).pipe(Effect.provide(service(shells, sent)));
     });
 
   it.effect("points a bare uuid at the mcp: thread it belongs to", () =>
     Effect.gen(function* () {
-      const { read, send, wait, sends } = yield* failuresFor([launched]);
-      for (const error of [read, send, wait]) {
+      const { read, send, sends } = yield* failuresFor([launched]);
+      for (const error of [read, send]) {
         assert.equal(error.code, "thread_not_found");
         assert.include(error.message, `mcp:${bareId}`);
       }
@@ -4932,22 +4898,19 @@ describe("OrchestratorMcpService thread lookup", () => {
 
   it.effect("keeps the plain message for an id that matches nothing", () =>
     Effect.gen(function* () {
-      const { read, send, wait } = yield* failuresFor([]);
+      const { read, send } = yield* failuresFor([]);
       assert.equal(read.code, "thread_not_found");
       assert.equal(read.message, `Thread ${bareId} is no longer available.`);
       assert.equal(send.code, "thread_not_found");
       assert.equal(send.message, `Thread ${bareId} was not found.`);
-      assert.equal(wait.code, "thread_not_found");
-      assert.equal(wait.message, send.message);
     }),
   );
 
   it.effect("does not name an mcp: thread that was deleted", () =>
     Effect.gen(function* () {
-      const { read, send, wait } = yield* failuresFor([deletedLaunched]);
+      const { read, send } = yield* failuresFor([deletedLaunched]);
       assert.equal(read.message, `Thread ${bareId} is no longer available.`);
       assert.equal(send.message, `Thread ${bareId} was not found.`);
-      assert.equal(wait.message, send.message);
     }),
   );
 
@@ -5027,60 +4990,6 @@ describe("OrchestratorMcpService thread lookup", () => {
       assert.deepStrictEqual(fromLink?.linkedSender, sender);
       assert.isUndefined(fromLink?.senderThreadId);
       assert.isUndefined((yield* sendAs(linked()))?.linkedSender);
-    }),
-  );
-
-  it.effect("refuses waiting without orchestration capability before reading the target", () =>
-    Effect.gen(function* () {
-      const sent = yield* Ref.make(0);
-      return yield* Effect.gen(function* () {
-        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
-        const error = yield* mcp
-          .waitForThread({ ...client, capabilities: new Set() }, { threadId: bareId })
-          .pipe(Effect.flip);
-        assert.equal(error.code, "capability_denied");
-      }).pipe(
-        Effect.provide(
-          service([], sent, {
-            getThreadShell: () => Effect.die("Unauthorized target access"),
-          }),
-        ),
-      );
-    }),
-  );
-
-  it.effect("waits on the caller's own thread without a separate shell lookup", () =>
-    Effect.gen(function* () {
-      const sent = yield* Ref.make(0);
-      return yield* Effect.gen(function* () {
-        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
-        const result = yield* mcp.waitForThread(
-          {
-            ...client,
-            thread: {
-              threadId: launched.id,
-              providerSessionId: "provider-session:wait-self",
-              providerInstanceId: ProviderInstanceId.make("codex"),
-            },
-          },
-          { threadId: launched.id },
-        );
-        assert.deepEqual(result, {
-          threadId: launched.id,
-          runId: null,
-          status: "idle",
-          timedOut: false,
-        });
-      }).pipe(
-        Effect.provide(
-          service([], sent, {
-            getThreadShell: () => Effect.die("Unexpected shell lookup for the caller"),
-            getThreadRecords: () => Effect.succeed(idleThreadProjection(launched)),
-            waitForThread: () =>
-              Effect.succeed({ threadId: launched.id, run: null, timedOut: false }),
-          }),
-        ),
-      );
     }),
   );
 });

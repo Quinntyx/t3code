@@ -1,9 +1,9 @@
 import {
+  followRunContinuations,
   OrchestratorMcpFailure,
   OrchestratorMcpThreadListResult,
   OrchestratorMcpThreadReadResult,
   OrchestratorMcpThreadSendResult,
-  OrchestratorMcpThreadWaitResult,
   ProjectId,
   RunId,
   ThreadId,
@@ -16,11 +16,14 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Console from "effect/Console";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as References from "effect/References";
 import * as Runtime from "effect/Runtime";
 import * as Schema from "effect/Schema";
@@ -36,11 +39,12 @@ import * as ProcessRunner from "../processRunner.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 
-/**
- * Short enough that a run which stops to ask the user something is noticed
- * soon, since `t3_thread_wait` only returns on a terminal run.
- */
-const WAIT_SLICE_MS = 15_000;
+/** Fallback check interval if the event stream drops or is unavailable. */
+const WAIT_POLL_MS = 2_000;
+/** Safety-net recheck interval while at least one SSE stream is healthy. */
+const WAIT_STREAM_SAFETY_POLL_MS = 30_000;
+/** Upper bound for waiting on `notifications/events/active` before the first read. */
+const WAIT_STREAM_READY_TIMEOUT_MS = 5_000;
 const WAKE_GRACE_MS = 10_000;
 const WAKE_POLL_MS = 500;
 const TERMINAL_RUN_STATUSES = new Set<OrchestratorMcpThreadRun["status"]>([
@@ -240,6 +244,11 @@ const makeThreadTools = (session: McpToolSession, origin: string) => {
         Effect.mapError(() => unexpected(tool)),
       );
     }),
+    ...(session.streamEvents === undefined
+      ? {}
+      : {
+          streamEvents: session.streamEvents,
+        }),
   };
 };
 export type ThreadTools = ReturnType<typeof makeThreadTools>;
@@ -578,12 +587,14 @@ const threadIsIdle = Effect.fn("cli.thread.threadIsIdle")(function* (
   tools: ThreadTools,
   threadId: ThreadId,
 ) {
-  const waited = yield* tools.call(
-    "t3_thread_wait",
-    { threadId, timeoutMs: 1, untilDelegatedWorkSettled: true },
-    OrchestratorMcpThreadWaitResult,
+  const { thread, recentRuns } = yield* tools.call(
+    "t3_thread_read",
+    { threadId, limit: 1, runLimit: 1, includeSettlement: true },
+    OrchestratorMcpThreadReadResult,
   );
-  return !waited.timedOut;
+  if (thread.activeRunId !== null || thread.delegatedWorkSettled === false) return false;
+  const latest = recentRuns[0];
+  return latest === undefined || TERMINAL_RUN_STATUSES.has(latest.status);
 });
 
 /**
@@ -595,12 +606,15 @@ const runsAfter = Effect.fn("cli.thread.runsAfter")(function* (
   tools: ThreadTools,
   threadId: ThreadId,
   runId: RunId,
+  knownRecentRuns?: ReadonlyArray<OrchestratorMcpThreadRun>,
 ) {
-  const { recentRuns } = yield* tools.call(
-    "t3_thread_read",
-    { threadId, limit: 1, runLimit: 50 },
-    OrchestratorMcpThreadReadResult,
-  );
+  const recentRuns =
+    knownRecentRuns ??
+    (yield* tools.call(
+      "t3_thread_read",
+      { threadId, limit: 1, runLimit: 50 },
+      OrchestratorMcpThreadReadResult,
+    )).recentRuns;
   const own = recentRuns.find((run) => run.runId === runId);
   if (own === undefined) return { later: [], sent: true };
   const later = recentRuns.filter((run) => run.ordinal > own.ordinal);
@@ -613,10 +627,9 @@ const runsAfter = Effect.fn("cli.thread.runsAfter")(function* (
 });
 
 /**
- * Waits for this exact run, following a restart to its continuation, so a
- * message another client sends meanwhile cannot stand in for its result.
- * With `followWakes`, a completed run is followed further to the runs its
- * background work wakes, as long as no one else sends to the thread.
+ * Waits for this run via MCP event streams and `t3_thread_read`, following
+ * restart continuations. With `followWakes`, also follows background-work wakes
+ * until another user message is sent or work settles.
  */
 export const waitForRun = Effect.fn("cli.thread.waitForRun")(function* (
   tools: ThreadTools,
@@ -624,90 +637,165 @@ export const waitForRun = Effect.fn("cli.thread.waitForRun")(function* (
   runId: RunId,
   followWakes = false,
 ) {
-  const waitSlice = (timeoutMs: number, untilDelegatedWorkSettled?: true) =>
+  const readState = () =>
     tools.call(
-      "t3_thread_wait",
+      "t3_thread_read",
       {
         threadId,
-        runId,
-        timeoutMs,
-        ...(untilDelegatedWorkSettled ? { untilDelegatedWorkSettled } : {}),
+        limit: 1,
+        runLimit: 50,
+        settlementRunId: runId,
+        ...(followWakes ? { includeSettlement: true } : {}),
       },
-      OrchestratorMcpThreadWaitResult,
-    );
-  const ended = (waited: OrchestratorMcpThreadWaitResult) =>
-    ({
-      type: "ended",
-      runId: waited.runId,
-      status: waited.status,
-      ...(waited.output === undefined ? {} : { output: waited.output }),
-    }) satisfies WaitOutcome;
-  const ownRun = Effect.gen(function* () {
-    while (true) {
-      const waited = yield* waitSlice(WAIT_SLICE_MS);
-      if (!waited.timedOut) return ended(waited);
-      // A pending request on this run, or on an earlier run this one is queued
-      // behind, blocks it until someone answers.
-      const { thread } = yield* tools.call(
-        "t3_thread_read",
-        { threadId, limit: 1, runLimit: 1 },
-        OrchestratorMcpThreadReadResult,
-      );
-      if (thread.pendingRequestCount > 0) {
-        // The count is thread-wide: if this run ended since the slice, the
-        // request belongs to a later run.
-        const recheck = yield* waitSlice(1);
-        return recheck.timedOut ? ({ type: "needs_input" } satisfies WaitOutcome) : ended(recheck);
-      }
-    }
-  });
-  const outcome = yield* ownRun;
-  if (!followWakes || outcome.type !== "ended" || outcome.status !== "completed") return outcome;
-  const finalRunId = outcome.runId ?? runId;
-  // A provider records the run that background work wakes only after that
-  // work has ended, so the thread briefly looks settled in between.
-  const wakeRunRecorded = Effect.gen(function* () {
-    for (let waited = 0; waited < WAKE_GRACE_MS; waited += WAKE_POLL_MS) {
-      yield* Effect.sleep(WAKE_POLL_MS);
-      const after = yield* runsAfter(tools, threadId, finalRunId);
-      if (after.sent) return false;
-      if (after.later.length > 0) return true;
-    }
-    return false;
-  });
-  let workOutlivedRun = false;
-  while (true) {
-    const waited = yield* waitSlice(WAIT_SLICE_MS, true);
-    // `resultRun` is the thread's latest finished run, whoever sent it.
-    const result = waited.timedOut ? undefined : waited.resultRun;
-    // A later run can submit the result the asked run owes, so read it again.
-    const settled = waited.output === undefined ? outcome : { ...outcome, output: waited.output };
-    const after = yield* runsAfter(tools, threadId, finalRunId);
-    if (after.sent) return settled;
-    if (!waited.timedOut) {
-      if (result !== undefined && after.later.some((run) => run.runId === result.runId)) {
-        // A run that work woke was not asked for the result; the run before it holds it.
-        return {
-          type: "ended",
-          runId: result.runId,
-          status: result.status,
-          ...(settled.output === undefined ? {} : { output: settled.output }),
-        } satisfies WaitOutcome;
-      }
-      if (!workOutlivedRun) return settled;
-      if (after.later.some((run) => !TERMINAL_RUN_STATUSES.has(run.status))) continue;
-      if (after.later.length === 0 && (yield* wakeRunRecorded)) continue;
-      return settled;
-    }
-    workOutlivedRun = true;
-    const { thread } = yield* tools.call(
-      "t3_thread_read",
-      { threadId, limit: 1, runLimit: 1 },
       OrchestratorMcpThreadReadResult,
     );
-    // Earlier runs have ended, so the request is on a run this one's work woke.
-    if (thread.pendingRequestCount > 0) return { type: "needs_input" } satisfies WaitOutcome;
+
+  // Subscribe to SEP-3415 milestone streams when supported so wakes happen immediately
+  // without polling; fall back cleanly to WAIT_POLL_MS if streams close or aren't mocked.
+  const wakes = yield* Queue.unbounded<void>();
+  const streamReady = yield* Deferred.make<void>();
+  const streamFibers: Array<Fiber.Fiber<void, never>> = [];
+  let activeStreams = 0;
+  if (tools.streamEvents !== undefined) {
+    const subscriptions = [
+      {
+        name: "thread.run_settled" as const,
+        args: { threadIds: [threadId], includeSubagentChildren: true },
+      },
+      { name: "thread.needs_input" as const, args: { threadIds: [threadId] } },
+    ] as const;
+    activeStreams = subscriptions.length;
+    for (const sub of subscriptions) {
+      const fiber = yield* Stream.runForEach(tools.streamEvents(sub.name, sub.args), (payload) => {
+        if (typeof payload === "object" && payload !== null && "method" in payload) {
+          if (payload.method === "notifications/events/heartbeat") return Effect.void;
+          if (payload.method === "notifications/events/active") {
+            return Deferred.succeed(streamReady, undefined).pipe(Effect.asVoid);
+          }
+        }
+        return Deferred.succeed(streamReady, undefined).pipe(
+          Effect.andThen(Queue.offer(wakes, undefined)),
+          Effect.asVoid,
+        );
+      }).pipe(
+        Effect.ignore,
+        Effect.ensuring(
+          Effect.sync(() => {
+            activeStreams = Math.max(0, activeStreams - 1);
+          }).pipe(
+            Effect.andThen(Deferred.succeed(streamReady, undefined)),
+            Effect.andThen(Queue.offer(wakes, undefined)),
+            Effect.asVoid,
+          ),
+        ),
+        Effect.forkChild,
+      );
+      streamFibers.push(fiber);
+    }
+  } else {
+    yield* Deferred.succeed(streamReady, undefined);
   }
+  const waitForNextSignal = Effect.suspend(() =>
+    Queue.take(wakes).pipe(
+      Effect.timeoutOrElse({
+        duration: activeStreams > 0 ? WAIT_STREAM_SAFETY_POLL_MS : WAIT_POLL_MS,
+        orElse: () => Effect.void,
+      }),
+    ),
+  );
+
+  return yield* Effect.ensuring(
+    Effect.gen(function* () {
+      yield* Deferred.await(streamReady).pipe(
+        Effect.timeoutOrElse({
+          duration: WAIT_STREAM_READY_TIMEOUT_MS,
+          orElse: () => Effect.void,
+        }),
+      );
+      const ownRun = Effect.gen(function* () {
+        while (true) {
+          const { thread, recentRuns } = yield* readState();
+          const start = recentRuns.find((run) => run.runId === runId);
+          if (start !== undefined) {
+            const chain = followRunContinuations(recentRuns, start);
+            const current = chain.at(-1) ?? start;
+            const output = chain.findLast((run) => run.output !== undefined)?.output;
+            if (TERMINAL_RUN_STATUSES.has(current.status) && current.continuationPending !== true) {
+              return {
+                type: "ended",
+                runId: current.runId,
+                status: current.status,
+                ...(output === undefined ? {} : { output }),
+              } satisfies WaitOutcome;
+            }
+          } else if (thread.activeRunId === null && thread.pendingRequestCount === 0) {
+            return yield* new ThreadToolFailedError({
+              tool: "t3_thread_read",
+              detail: `Run ${runId} was not found on thread ${threadId}.`,
+            });
+          }
+          if (thread.pendingRequestCount > 0) {
+            return { type: "needs_input" } satisfies WaitOutcome;
+          }
+          yield* waitForNextSignal;
+        }
+      });
+
+      const outcome = yield* ownRun;
+      if (!followWakes || outcome.type !== "ended" || outcome.status !== "completed")
+        return outcome;
+      const finalRunId = outcome.runId ?? runId;
+      // A provider records the run that background work wakes only after that
+      // work has ended, so the thread briefly looks settled in between.
+      const wakeRunRecorded = Effect.gen(function* () {
+        for (let waited = 0; waited < WAKE_GRACE_MS; waited += WAKE_POLL_MS) {
+          yield* Effect.sleep(WAKE_POLL_MS);
+          const after = yield* runsAfter(tools, threadId, finalRunId);
+          if (after.sent) return false;
+          if (after.later.length > 0) return true;
+        }
+        return false;
+      });
+
+      let workOutlivedRun = false;
+      while (true) {
+        const { thread, recentRuns } = yield* readState();
+        const start = recentRuns.find((run) => run.runId === runId);
+        const chainOutput =
+          start === undefined
+            ? undefined
+            : followRunContinuations(recentRuns, start).findLast((run) => run.output !== undefined)
+                ?.output;
+        const settled = chainOutput === undefined ? outcome : { ...outcome, output: chainOutput };
+        const after = yield* runsAfter(tools, threadId, finalRunId, recentRuns);
+        if (after.sent) return settled;
+
+        const isSettled = thread.delegatedWorkSettled !== false && thread.activeRunId === null;
+        if (isSettled) {
+          const result = thread.settledResultRun;
+          if (result !== undefined && after.later.some((run) => run.runId === result.runId)) {
+            return {
+              type: "ended",
+              runId: result.runId,
+              status: result.status,
+              ...(settled.output === undefined ? {} : { output: settled.output }),
+            } satisfies WaitOutcome;
+          }
+          if (!workOutlivedRun) return settled;
+          if (after.later.some((run) => !TERMINAL_RUN_STATUSES.has(run.status))) {
+            yield* waitForNextSignal;
+            continue;
+          }
+          if (after.later.length === 0 && (yield* wakeRunRecorded)) continue;
+          return settled;
+        }
+        workOutlivedRun = true;
+        if (thread.pendingRequestCount > 0) return { type: "needs_input" } satisfies WaitOutcome;
+        yield* waitForNextSignal;
+      }
+    }),
+    Effect.forEach(streamFibers, Fiber.interrupt, { discard: true }),
+  );
 });
 
 /**
