@@ -196,7 +196,7 @@ export const listen: Effect.Effect<
   const failureRef = yield* Ref.make(Option.none<BackendStartupFailure>());
   const renderedHtmlRef = yield* Ref.make("");
   const checkedRef = yield* Ref.make(false);
-  let backendHasStarted = false;
+  let backendHasStarted = (yield* SubscriptionRef.get(primaryBackendStartup))._tag === "Ready";
   const { latest, changes: updateChanges } = yield* updates.subscribe;
   const updateStateRef = yield* Ref.make(latest);
 

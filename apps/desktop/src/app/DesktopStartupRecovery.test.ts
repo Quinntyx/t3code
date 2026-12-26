@@ -284,6 +284,10 @@ it.effect("shows an incompatible database refusal without promising a retry", ()
     Effect.gen(function* () {
       const shown = yield* Deferred.make<string>();
       const closed = yield* Deferred.make<void>();
+      const main = {
+        isDestroyed: () => false,
+        isVisible: () => true,
+      } as unknown as Electron.BrowserWindow;
       const recovery = {
         isDestroyed: () => false,
         close: () => Deferred.doneUnsafe(closed, Effect.void),
@@ -315,7 +319,7 @@ it.effect("shows an incompatible database refusal without promising a retry", ()
               shouldUseDarkColors: Effect.succeed(false),
             } as ElectronTheme.ElectronTheme["Service"]),
             Layer.succeed(ElectronWindow.ElectronWindow, {
-              main: Effect.succeedNone,
+              main: Effect.succeedSome(main),
               create: () => Effect.succeed(recovery),
               reveal: () => Effect.void,
             } as unknown as ElectronWindow.ElectronWindow["Service"]),
