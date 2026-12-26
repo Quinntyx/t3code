@@ -212,7 +212,7 @@ it.layer(layerTest)("CursorDriver", (it) => {
       );
       const threadId = ThreadId.make("cursor-turn-start-scope-thread");
       const modelSelection = { instanceId, model: "auto" };
-      const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
         runtimeMode: "full-access",
         interactionMode: "default",
         cwd: process.cwd(),
