@@ -91,6 +91,7 @@ describe("V2 preview upgrade", () => {
         [108, "AgentFeedback"],
         [109, "IssueTrackerAccounts"],
         [110, "Workflows"],
+        [116, "ForkHistoryMembership"],
         [129, "PendingSettleScripts"],
         ...forkMigrationManifest,
       ]);
@@ -226,6 +227,7 @@ describe("V2 preview upgrade", () => {
         [108, "AgentFeedback"],
         [109, "IssueTrackerAccounts"],
         [110, "Workflows"],
+        [116, "ForkHistoryMembership"],
         [129, "PendingSettleScripts"],
         ...forkMigrationManifest,
       ]);
