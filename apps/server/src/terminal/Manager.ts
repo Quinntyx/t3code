@@ -1822,7 +1822,7 @@ function stripAppImageRuntimeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
       if (value === undefined) continue;
       const kept = value
         .split(":")
-        .filter((segment) => segment.length > 0 && !isPathSegmentUnderAppDir(segment, appDir));
+        .filter((segment) => segment.length === 0 || !isPathSegmentUnderAppDir(segment, appDir));
       if (kept.length > 0) {
         scrubbed[key] = kept.join(":");
       } else {

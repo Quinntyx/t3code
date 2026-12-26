@@ -315,7 +315,10 @@ it.effect.each([
   }).pipe(Effect.provide(requiredChecksLayer(Effect.succeed({}), statuses))),
 );
 
-const forgejoMergeProvider = (repository: Effect.Effect<string, ForgejoCli.ForgejoCliError>) => {
+const forgejoMergeProvider = (
+  repository: Effect.Effect<string, ForgejoCli.ForgejoCliError>,
+  pull: Record<string, unknown> = {},
+) => {
   const writes: Array<ForgejoCli.ForgejoApiInput> = [];
   const provider = makePullRequestProvider.pipe(
     Effect.provide(
@@ -327,7 +330,7 @@ const forgejoMergeProvider = (repository: Effect.Effect<string, ForgejoCli.Forge
               ? repository
               : Effect.succeed(
                   input.path === "repos/reviewer/project/pulls/1"
-                    ? encodeJson({ ...requiredChecksPullRequest, number: 1 })
+                    ? encodeJson({ ...requiredChecksPullRequest, number: 1, ...pull })
                     : "",
                 )
           ).pipe(
@@ -378,6 +381,7 @@ it.effect("follows the Forgejo repository's delete-branch-after-merge setting", 
     }
     const { provider, writes } = forgejoMergeProvider(
       Effect.succeed(JSON.stringify({ full_name: "reviewer/project" })),
+      { head: { ...requiredChecksPullRequest.head, sha: "0a1b2c3d4" } },
     );
     yield* (yield* provider).runAction({ ...forgejoMergeInput, expectedHeadSha: "0a1b2c3d4" });
     assert.deepStrictEqual(writes[0]?.body, {
@@ -2210,6 +2214,20 @@ it.effect(
           process: {
             run: (input) => {
               if (input.command === "git") return Effect.succeed(processOutput(""));
+              if (input.command === "fj")
+                return Effect.fail(
+                  new VcsProcessSpawnError({
+                    operation: input.operation,
+                    command: input.command,
+                    cwd: input.cwd,
+                    cause: PlatformError.systemError({
+                      _tag: "NotFound",
+                      module: "ChildProcess",
+                      method: "spawn",
+                      pathOrDescriptor: input.command,
+                    }),
+                  }),
+                );
               assert.strictEqual(input.command, "gt");
               if (version === "answered" && input.args[0] === "version")
                 return Effect.succeed(processOutput("gt version 2.0.0 (2026-11-18)"));
