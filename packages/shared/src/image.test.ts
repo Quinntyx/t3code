@@ -18,3 +18,9 @@ describe("isSvgAttachment", () => {
     expect(isSvgAttachment({ name: "photo.png", mimeType: "image/png" })).toBe(false);
   });
 });
+
+describe("imageMimeType", () => {
+  it("maps image/jpg to image/jpeg", () => {
+    expect(imageMimeType({ name: "photo.jpg", mimeType: "image/jpg" })).toBe("image/jpeg");
+  });
+});
