@@ -834,7 +834,7 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           profileDirectory: profile,
           rootSessionId: ROOT,
           toolCallIds: [callId, `call_launch_${done.slice(0, 4)}`],
-        }),
+        }).pipe(Effect.map((report) => report.atWork)),
       ).toEqual([callId]);
       expect(
         yield* readAntigravityDetachedChildrenAtWork({
@@ -842,7 +842,13 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           rootSessionId: ROOT,
         }),
       ).toEqual([
-        { nativeTaskId: callId, childSessionId: CHILD, title: LAUNCH.role, prompt: LAUNCH.prompt },
+        {
+          nativeTaskId: callId,
+          childSessionId: CHILD,
+          title: LAUNCH.role,
+          prompt: LAUNCH.prompt,
+          parked: false,
+        },
       ]);
     }),
   );
@@ -938,7 +944,7 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
             profileDirectory: profile,
             rootSessionId: ROOT,
             toolCallIds: ["call_batch", "call_retired"],
-          }),
+          }).pipe(Effect.map((report) => report.atWork)),
         ).toEqual(["call_batch"]);
 
         // Once shard-2 posts a board notification to the coordinator inbox, its live members.json
@@ -985,7 +991,7 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
             profileDirectory: profile,
             rootSessionId: ROOT,
             toolCallIds: ["call_batch", "call_retired", "call_classic"],
-          }),
+          }).pipe(Effect.map((report) => report.atWork)),
         ).toEqual(["call_batch"]);
 
         // Parking shard-2 (`anything`) or killing it removes call_batch from atWork.
@@ -1012,7 +1018,7 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
             profileDirectory: profile,
             rootSessionId: ROOT,
             toolCallIds: ["call_batch", "call_retired", "call_classic"],
-          }),
+          }).pipe(Effect.map((report) => report.atWork)),
         ).toEqual([]);
 
         const batchChildren = yield* read(profile, "call_batch");
@@ -1063,8 +1069,8 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
             profileDirectory: profile,
             rootSessionId: ROOT,
             toolCallIds: ["call_worker_1"],
-            childSessionIds: new Map([["call_worker_1", workingWorker]]),
-          }),
+            childSessionIds: new Map([["call_worker_1", [workingWorker]]]),
+          }).pipe(Effect.map((report) => report.atWork)),
         ).toEqual(["call_worker_1"]);
 
         // Add an active classic invoke_subagent child; 64 roster entries must not displace it.
@@ -1095,8 +1101,8 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
             profileDirectory: profile,
             rootSessionId: ROOT,
             toolCallIds: ["call_worker_1", "call_classic"],
-            childSessionIds: new Map([["call_worker_1", workingWorker]]),
-          }),
+            childSessionIds: new Map([["call_worker_1", [workingWorker]]]),
+          }).pipe(Effect.map((report) => report.atWork)),
         ).toEqual(["call_worker_1", "call_classic"]);
 
         // A malformed coordinator inbox message fails closed for classic children only,
@@ -1107,8 +1113,8 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
             profileDirectory: profile,
             rootSessionId: ROOT,
             toolCallIds: ["call_worker_1", "call_classic"],
-            childSessionIds: new Map([["call_worker_1", workingWorker]]),
-          }),
+            childSessionIds: new Map([["call_worker_1", [workingWorker]]]),
+          }).pipe(Effect.map((report) => report.atWork)),
         ).toEqual(["call_worker_1"]);
       }),
   );
@@ -1258,7 +1264,7 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           launch: { title: LAUNCH.role, prompt: LAUNCH.prompt },
           siblings: [],
         });
-        expect(transcript.entries.map((entry) => entry.kind)).toEqual(["assistant_message"]);
+        expect(transcript.map((entry) => entry.kind)).toEqual(["assistant_message"]);
 
         // An unread high-priority wake past 260 read messages still holds the turn open.
         yield* writeJson([ROOT, ".system_generated", "messages", "wake-high.json"], {
@@ -1859,7 +1865,7 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
             [CHILD, ".system_generated", "logs", "transcript.jsonl"],
             steps.map((line) => JSON.stringify(line)).join("\n") + "\n",
           );
-          const { entries } = yield* readAntigravitySubagentTranscript({
+          const entries = yield* readAntigravitySubagentTranscript({
             profileDirectory: profile,
             rootSessionId: ROOT,
             nativeTaskId: "call_sub_1",

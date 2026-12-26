@@ -3400,7 +3400,7 @@ describe("AcpAdapterV2", () => {
 
   // regression: #21499 turns blocked only on T3 thread waits must show as waiting
   it.effect.each(["agent_message_chunk"] as const)(
-    "keeps named ACP %s open while deriving thread wait execution state",
+    "completes named ACP %s before deriving thread wait execution state",
     (sessionUpdate) =>
       Effect.gen(function* () {
         type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
@@ -3514,7 +3514,7 @@ describe("AcpAdapterV2", () => {
             [
               [
                 sessionUpdate === "agent_message_chunk" ? "assistant_message" : "reasoning",
-                "running",
+                "completed",
               ],
             ],
           );
@@ -5540,7 +5540,7 @@ describe("AcpAdapterV2", () => {
       const search = items.find((item) => item.type === "file_search");
       assert.deepEqual(
         search?.type === "file_search" ? { title: search.title, pattern: search.pattern } : null,
-        { title: "Searched TODO in web", pattern: "apps/web" },
+        { title: "Searched TODO in web", pattern: "TODO" },
       );
       const fileSearch = (nativeId: string) => {
         const item = items.find(
@@ -5559,6 +5559,13 @@ describe("AcpAdapterV2", () => {
       assert.deepEqual(fileSearch("structured-search-query-only"), {
         pattern: "TODO",
         results: [{ fileName: "TODO", preview: "src/a.ts: TODO" }],
+      });
+      assert.deepEqual(fileSearch("structured-search-grep-output"), {
+        pattern: "needle",
+        results: [
+          { fileName: "src/a.ts", line: 3, preview: "const needle = 1;" },
+          { fileName: "src/b.ts", line: 9, preview: "needle();" },
+        ],
       });
       assert.deepEqual(fileSearch("structured-search-query-no-output"), {
         pattern: "FIXME",
@@ -6475,7 +6482,6 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
-  D;
   it.effect("fails a silent prompt with the failure its outcome check recorded", () =>
     Effect.gen(function* () {
       const badGateway = {

@@ -2600,9 +2600,10 @@ describe("AcpRegistryAdapterV2", () => {
           },
         ],
       );
-      const { threadId, modelSelection, runtimePolicy } = session.turnInput(1);
+      const { modelSelection, runtimePolicy } = session.turnInput(1);
+      const replacementThreadId = ThreadId.make("thread-claude-lifecycle-replacement");
       const replaceThread = {
-        threadId,
+        threadId: replacementThreadId,
         modelSelection,
         runtimePolicy,
         forceNewNativeThread: true,
@@ -2610,7 +2611,17 @@ describe("AcpRegistryAdapterV2", () => {
       const pendingWork = session.runtime.hasPendingBackgroundWork ?? Effect.succeed(false);
       assert.isFalse(yield* pendingWork);
       const providerThread = yield* session.runtime.ensureThread(replaceThread);
-      yield* session.runtime.startTurn({ ...session.turnInput(1), providerThread });
+      const replacementTurn = session.turnInput(1);
+      yield* session.runtime.startTurn({
+        ...replacementTurn,
+        threadId: replacementThreadId,
+        appThread: {
+          ...replacementTurn.appThread,
+          id: replacementThreadId,
+          activeProviderThreadId: providerThread.id,
+        },
+        providerThread,
+      });
       assert.equal((yield* session.terminal).status, "completed");
 
       gate.release("process-exit");

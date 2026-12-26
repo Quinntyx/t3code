@@ -36,6 +36,7 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -1910,7 +1911,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
                             Effect.tap((working) =>
                               Effect.gen(function* () {
                                 if (
-                                  working.length > 0 &&
+                                  working.atWork.length > 0 &&
                                   (yield* Deferred.isDone(trailingTranscriptGate.reached))
                                 ) {
                                   yield* Deferred.succeed(
@@ -6419,6 +6420,8 @@ describe("AntigravityAdapterV2 silent compaction", () => {
           })
           .pipe(Effect.forkChild);
         yield* Deferred.await(steerBusyHit);
+        // The held prompt finishes before the busy rejection reaches its retry wait.
+        yield* TestClock.adjust("1 second");
         yield* TestClock.adjust("1 second");
         yield* TestClock.adjust("1 second");
         yield* Fiber.join(steerFiber);
