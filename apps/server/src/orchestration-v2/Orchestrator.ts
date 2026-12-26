@@ -1777,7 +1777,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
-  const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+  const worktreeSetupTracker = yield* Effect.serviceOption(
+    WorktreeSetupTracker.WorktreeSetupTracker,
+  );
   const projectionStore = yield* ProjectionStoreV2;
   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
   const nextTurnItemOrdinal = (
@@ -3737,10 +3739,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // waits for it, outside the thread lock the bind needs, rather than start in the checkout.
   const awaitLaunchWorktree = Effect.fn("Orchestrator.awaitLaunchWorktree")(
     function* (threadId: ThreadId) {
-      if (!(yield* worktreeSetupTracker.workspaceIsHeld(threadId))) return;
+      const tracker = Option.getOrUndefined(worktreeSetupTracker);
+      if (tracker === undefined || !(yield* tracker.workspaceIsHeld(threadId))) return;
       const { thread, runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
       if (thread.worktreePath !== null || runs.some(isActiveRun)) return;
-      yield* worktreeSetupTracker.awaitWorkspaceRelease(threadId);
+      yield* tracker.awaitWorkspaceRelease(threadId);
     },
     (effect) => Effect.ignore(effect),
   );
@@ -3749,7 +3752,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: Extract<DispatchCommand, { readonly type: "message.dispatch" }>,
   ) {
     yield* awaitLaunchWorktree(command.threadId);
-    const failure = yield* worktreeSetupTracker.workspaceFailure(command.threadId);
+    const failure = yield* Option.match(worktreeSetupTracker, {
+      onNone: () => Effect.succeed<string | null>(null),
+      onSome: (tracker) => tracker.workspaceFailure(command.threadId),
+    });
     if (failure === null) return;
     const { thread } = yield* projectionStore
       .getThreadRecords(command.threadId, [])
@@ -18018,7 +18024,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // A continuation would hold off the purge, and a late title would bring text back.
           // A start still opening its session would attach it after the detach above ran.
           cancelUnsettledEffects: {
-            threadIds: [command.threadId, ...cascadeIds],
+            threadIds: [command.threadId, ...sideChatIds],
             effectTypes: [
               "provider-runtime.continue",
               "thread-title.generate",
@@ -19708,7 +19714,6 @@ export const layer: Layer.Layer<
   | ServerSettings.ServerSettingsService
   | TaskFolderStore.TaskFolderStore
   | ThreadForkServiceV2
-  | WorktreeSetupTracker.WorktreeSetupTracker
 > = Layer.effect(OrchestratorV2, makeOrchestrator()).pipe(
   Layer.provide(ThreadCommandExecutor.layer),
 );

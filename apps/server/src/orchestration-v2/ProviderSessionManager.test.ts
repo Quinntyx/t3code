@@ -6150,7 +6150,7 @@ it.effect(
         yield* Queue.offer(adapterQueue, {
           type: "provider_session.updated",
           driver: CODEX_DRIVER,
-          providerSession: { ...runtime.providerSession, startupPhase: "mcp", updatedAt: now },
+          providerSession: { ...runtime.providerSession, updatedAt: now },
         });
         yield* updates.events.pipe(Stream.runHead);
 

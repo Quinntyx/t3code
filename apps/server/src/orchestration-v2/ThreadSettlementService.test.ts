@@ -3,7 +3,6 @@ import { assert, describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import {
   DEFAULT_SERVER_SETTINGS,
-  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   EventListenerId,
   GitManagerError,
@@ -799,7 +798,6 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
   });
 
   const layerDependencies = Layer.mergeAll(
-    PendingSettleScripts.layer,
     Layer.mock(ProjectStore.ProjectStoreV2)({
       listShells: () => Ref.get(snapshots).pipe(Effect.map((snapshot) => snapshot.projects)),
       getShell: (projectId) =>
@@ -943,7 +941,11 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
     layer: Layer.effect(
       ThreadSettlementService.ThreadSettlementServiceV2,
       ThreadSettlementService.make,
-    ).pipe(Layer.provide(layerDependencies), Layer.provideMerge(previewLayer)),
+    ).pipe(
+      Layer.provideMerge(PendingSettleScripts.layer),
+      Layer.provide(layerDependencies),
+      Layer.provideMerge(previewLayer),
+    ),
   };
 });
 
@@ -2990,7 +2992,7 @@ describe("ThreadSettlementServiceV2 terminals", () => {
           [],
         );
       }).pipe(Effect.provide(fixture.layer));
-    }),
+    }).pipe(Effect.provide(projectionStoreSql)),
   );
 
   it.effect("retries the settle script on a re-emitted settlement after a failed start", () =>

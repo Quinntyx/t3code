@@ -27,6 +27,7 @@ import {
   latestRunError,
   launchModelSelection,
   readLatestMessages,
+  readOutputSchema,
   resolveProject,
   threadCommand,
   type ThreadTools,

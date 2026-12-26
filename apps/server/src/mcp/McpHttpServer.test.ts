@@ -2322,6 +2322,7 @@ it.effect("admits an MCP request while the thread's forge lookup has not answere
             McpToolAccessTestkit.liveThreadsLayer,
             Layer.mock(ProjectService.ProjectService)({}),
             Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({}),
+            Layer.mock(PullRequestStackService.PullRequestStackService)({}),
             // A `gh auth token` stuck on the secret service never hands back an answer in time.
             Layer.mock(PullRequestService.PullRequestService)({
               servesProject: () =>
