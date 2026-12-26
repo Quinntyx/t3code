@@ -9,11 +9,22 @@ import {
   toKeyboardInputEvents,
 } from "./GuestInput.ts";
 
-const makeGuest = ({ focused }: { readonly focused: boolean }) => {
-  // No frame holds the page's focus.
-  const sendCommand = vi.fn(async (_method: string, _params?: Record<string, unknown>) => ({
-    result: { type: "object", subtype: "null", value: null },
-  }));
+const makeGuest = ({
+  focused,
+  focusedDocument = true,
+}: {
+  readonly focused: boolean;
+  readonly focusedDocument?: boolean;
+}) => {
+  // A focused document is the page's own; otherwise focus is in a cross-site frame.
+  const sendCommand = vi.fn(async (method: string) => {
+    if (!focusedDocument) {
+      if (method === "Runtime.evaluate") return { result: { type: "object", objectId: "frame" } };
+      if (method === "DOM.describeNode") return { node: { frameId: "cross-site" } };
+      if (method === "Runtime.releaseObject") return {};
+    }
+    return { result: { type: "object", subtype: "null", value: null } };
+  });
   const webContents = {
     focusedFrame: focused ? {} : null,
     insertText: vi.fn(async () => {}),
@@ -70,9 +81,15 @@ describe("preview guest input", () => {
       },
     };
     const debuggee = {
-      sendCommand: async (_method: string, params: { expression: string }) => ({
-        result: { value: NodeVM.runInContext(params.expression, renderer) },
-      }),
+      sendCommand: async (_method: string, params: { expression: string }) => {
+        const value = NodeVM.runInContext(params.expression, renderer);
+        return {
+          result:
+            value === null
+              ? { type: "object", subtype: "null", value }
+              : { type: typeof value, value },
+        };
+      },
     };
 
     await sendPageCommand(
@@ -441,7 +458,7 @@ describe("preview guest input", () => {
     it("follows a cross-site frame inside another", async () => {
       const guest = makeFramedGuest();
       await guest.click(160, 250);
-      expect(guest.input[0]).toEqual({ sessionId: "session-nested", x: 50, y: 51 });
+      expect(guest.input[0]).toEqual({ sessionId: "session-nested", x: 100, y: 102 });
     });
 
     it("keeps input over the page, a same-site frame or a frame's border on the page", async () => {
