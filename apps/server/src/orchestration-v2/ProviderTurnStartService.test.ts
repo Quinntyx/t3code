@@ -76,6 +76,7 @@ import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import * as ThreadViewers from "./ThreadViewers.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -223,7 +224,9 @@ function startWithMissingWorktree(
             );
           },
         }),
-        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+          holdForTurnStart: (_input, effect) => effect,
+        }),
         Layer.mock(ProviderAuthService.ProviderAuthService)({
           tryHandlePromptCommand: () => Effect.succeed(false),
         }),
@@ -1426,6 +1429,7 @@ function makeLocalCommandHarness(input: {
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           open,
+          holdForTurnStart: (_input, effect) => effect,
           get: () =>
             Effect.succeed(
               input.previousTurn?.liveSession === false
@@ -1495,7 +1499,9 @@ function layerStartEffectWorker(
     Layer.provide(
       Layer.mergeAll(
         harness.layer,
-        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+          holdForTurnStart: (_input, effect) => effect,
+        }),
         Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)(control),
         Layer.mock(RunFinalizationService.RunFinalizationService)({}),
         Layer.mock(CheckpointRollbackService.CheckpointRollbackServiceV2)({}),
@@ -1821,6 +1827,7 @@ effectIt.effect("preserves a replacement committed before exhausted start settle
           }),
           IdAllocator.layer,
           ThreadCommandExecutor.layer,
+          ThreadViewers.layer,
           Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
             ingestNormalized: () =>
               Effect.sync(() => {

@@ -62,6 +62,7 @@ import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import * as ThreadViewers from "./ThreadViewers.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 
 const mockEventSink = (implementation: Partial<EventSink.EventSinkV2["Service"]>) =>
@@ -96,6 +97,7 @@ const layerRunExecutionTest = RunExecutionService.layer.pipe(
       mockEventSink({}),
       IdAllocator.layer,
       ThreadCommandExecutor.layer,
+      ThreadViewers.layer,
       Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
         ingestNormalized: () => Effect.succeed([]),
       }),
@@ -1156,6 +1158,7 @@ it.effect("passes the thread's MCP app context to the provider under a safe key"
             mockEventSink({}),
             IdAllocator.layer,
             ThreadCommandExecutor.layer,
+            ThreadViewers.layer,
             Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
               ingestNormalized: () => Effect.succeed([]),
             }),
@@ -1191,6 +1194,7 @@ it.effect("fails the run when its ownership check cannot be read before calling 
           }),
           IdAllocator.layer,
           ThreadCommandExecutor.layer,
+          ThreadViewers.layer,
           Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
             ingestNormalized: () => Effect.succeed([]),
           }),
@@ -1404,6 +1408,7 @@ it.effect("starts the provider when checkpoint baseline capture fails", () =>
           }),
           IdAllocator.layer,
           ThreadCommandExecutor.layer,
+          ThreadViewers.layer,
           Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
             ingestNormalized: () => Effect.succeed([]),
           }),
@@ -1506,6 +1511,7 @@ it.effect("prompts the provider only after a forked baseline capture finishes", 
           mockEventSink({}),
           IdAllocator.layer,
           ThreadCommandExecutor.layer,
+          ThreadViewers.layer,
           Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
             ingestNormalized: () => Effect.succeed([]),
           }),
@@ -1619,6 +1625,7 @@ it.effect.each(["failure", "interruption", "stale-attempt", "start-guard"] as co
             }),
             IdAllocator.layer,
             ThreadCommandExecutor.layer,
+            ThreadViewers.layer,
             Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
               ingestNormalized: () => Effect.succeed([]),
             }),
@@ -1789,6 +1796,7 @@ it.effect("ingests new member threads of an owned child after the root turn term
           }),
           IdAllocator.layer,
           ThreadCommandExecutor.layer,
+          ThreadViewers.layer,
           Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
             ingestNormalized: (input) =>
               Effect.gen(function* () {
@@ -2017,6 +2025,7 @@ it.effect("ends a nested native subagent and its thread when the root run is int
           }),
           IdAllocator.layer,
           ThreadCommandExecutor.layer,
+          ThreadViewers.layer,
           Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
             ingestNormalized: () => Effect.succeed([]),
           }),
@@ -2636,6 +2645,7 @@ it.effect(
             }),
             IdAllocator.layer,
             ThreadCommandExecutor.layer,
+            ThreadViewers.layer,
             Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
               ingestNormalized: (input) =>
                 Ref.update(ingested, (current) => [...current, input.event]).pipe(Effect.as([])),
@@ -3073,6 +3083,7 @@ it.effect("settles native subagents when a workspace handoff completes the root 
           }),
           IdAllocator.layer,
           ThreadCommandExecutor.layer,
+          ThreadViewers.layer,
           Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
             ingestNormalized: () => Effect.succeed([]),
           }),
@@ -3546,10 +3557,11 @@ it.effect.each(["failure", "defect", "interrupt-failure", "ownership-lost"] as c
         const error = written.find((item) => item.type === "error");
         assert.include(error?.failure.message ?? "", "(SQLITE_CANTOPEN)");
         const repaired = finalEvents.find((event) => event.type === "provider-turn.updated");
+        assert.equal(repaired?.payload.id, ids.rootProviderTurnId);
         if (failureMode === "interrupt-failure") {
-          assert.isUndefined(repaired);
+          assert.equal(repaired?.payload.status, "running");
+          assert.isNull(repaired?.payload.completedAt);
         } else {
-          assert.equal(repaired?.payload.id, ids.rootProviderTurnId);
           assert.equal(repaired?.payload.status, "interrupted");
           assert.isNotNull(repaired?.payload.completedAt);
         }
@@ -3563,7 +3575,7 @@ it.effect.each([
   { status: "completed", failure: "terminal-ingest", interrupt: "succeeds" },
   { status: "completed", failure: "terminal-ingest", interrupt: "fails" },
 ] as const)(
-  "stores a $status root provider turn snapshot after a $failure failure only if the interrupt succeeds (it $interrupt)",
+  "replays the latest $status root provider turn snapshot after a $failure failure (interrupt $interrupt)",
   ({ status, failure, interrupt }) =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
@@ -3651,9 +3663,8 @@ it.effect.each([
       assert.deepEqual(observed, ["run:failed", "pull-requests-refreshed"]);
       assert.isTrue(finalEvents.some((event) => event.type === "run.updated"));
       const durable = (yield* Ref.get(durableTurns)).get(ids.rootProviderTurnId);
-      // A failed interrupt keeps the stored turn running for the next start to retry.
-      assert.equal(durable?.status, interrupt === "fails" ? "running" : status);
-      assert.deepEqual(durable?.completedAt, interrupt === "fails" ? null : terminalAt);
+      assert.equal(durable?.status, status);
+      assert.deepEqual(durable?.completedAt, terminalAt);
     }),
 );
 
@@ -4361,6 +4372,7 @@ function captureRootRunTermination(input: {
           }),
           IdAllocator.layer,
           ThreadCommandExecutor.layer,
+          ThreadViewers.layer,
           Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
             ingestNormalized: (request) =>
               store(request.event).pipe(
@@ -4933,6 +4945,7 @@ function runBackgroundItemScenario(
           }),
           IdAllocator.layer,
           ThreadCommandExecutor.layer,
+          ThreadViewers.layer,
           Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
             ingestNormalized: (input) => {
               const write = Effect.gen(function* () {

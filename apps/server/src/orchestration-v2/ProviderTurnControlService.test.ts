@@ -135,6 +135,7 @@ function layerProjectionStore(
     ProjectionStore.ProjectionStoreV2,
     ProjectionStore.ProjectionStoreV2.of({
       apply: () => Effect.void,
+      applyStoredEvents: () => Effect.void,
       getUsageLimitFailuresWithoutReset: () =>
         Effect.die("unused getUsageLimitFailuresWithoutReset"),
       getStallRecoveryCandidates: () => Effect.die("unused getStallRecoveryCandidates"),

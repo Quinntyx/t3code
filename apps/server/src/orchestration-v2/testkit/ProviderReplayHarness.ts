@@ -474,6 +474,7 @@ export function layerWithRegistry<Error>(
         layerServerSettings,
         layerStores,
         ThreadCommandExecutor.layer,
+        ThreadViewers.layer,
       ),
     ),
   );
