@@ -258,6 +258,15 @@ describe("parseGrokLine", () => {
     expect(
       parseGrokLine(
         turnCompleted({
+          usage: {
+            inputTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0,
+            cachedReadTokens: 0,
+            cacheCreationTokens: 0,
+            reasoningTokens: 0,
+            costUsdTicks: 0,
+          },
           modelUsage: {
             "grok-4.5-build": {
               inputTokens: 0,
