@@ -108,7 +108,9 @@ it.effect(
 
 it.effect("keeps a browser's session cookie out of the webhook request a task reads", () =>
   Effect.gen(function* () {
-    const received: Array<{ headers: Record<string, string> }> = [];
+    const received: Array<{
+      headers: Readonly<Record<string, string | undefined>>;
+    }> = [];
     const { handler, dispose } = makeWebHandler({
       handleWebhook: (req) =>
         Effect.sync(() => {
