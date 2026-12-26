@@ -7,6 +7,7 @@ import {
   type OrchestrationV2ShellStreamItem,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import { sameData } from "./sameData.ts";
 
 const sameThreadShell = Schema.toEquivalence(OrchestrationV2ThreadShell);
 const sameProjectShell = Schema.toEquivalence(OrchestrationProjectShell);
@@ -169,7 +170,6 @@ export function mergeShellSnapshotProjects(
     projects.every((project, index) => project === previous.projects[index]);
   return { ...next, projects: unchanged ? previous.projects : projects };
 }
-
 
 export function applyShellStreamEvent(
   snapshot: OrchestrationV2ShellSnapshot,

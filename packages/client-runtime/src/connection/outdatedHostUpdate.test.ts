@@ -14,7 +14,6 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Socket from "effect/socket/Socket";
 
-import { resolveDirectBearerWebSocketConnection } from "../authorization/remote.ts";
 import type { ConnectionCatalogEntry } from "./catalog.ts";
 import { orchestrationProtocolCompatibilityError } from "./compatibility.ts";
 import { PrimaryConnectionTarget } from "./model.ts";
@@ -178,11 +177,6 @@ describe("updateOutdatedHost", () => {
 
       const sockets: Array<OutdatedHostSocket> = [];
       let served: ExecutionEnvironmentDescriptor = descriptor(undefined, "0.0.45");
-      const socketConnection = yield* resolveDirectBearerWebSocketConnection({
-        wsBaseUrl: TARGET.wsBaseUrl,
-        bearerToken: "paired-token",
-        connectionMethod: "direct",
-      });
       const entries = yield* SubscriptionRef.make<
         ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>
       >(
@@ -217,7 +211,7 @@ describe("updateOutdatedHost", () => {
                 environmentId: TARGET.environmentId,
                 label: TARGET.label,
                 httpBaseUrl: TARGET.httpBaseUrl,
-                ...socketConnection,
+                socketUrl: "wss://build.example.test/ws?wsTicket=ticket",
                 httpAuthorization: null,
                 target: TARGET,
               },
@@ -249,11 +243,8 @@ describe("updateOutdatedHost", () => {
               }),
             ),
             Layer.succeed(HttpClient.HttpClient, httpClient),
-            Layer.succeed(Socket.WebSocketConstructor, (url, options) => {
-              const authorized =
-                typeof options === "object" &&
-                !Array.isArray(options) &&
-                options.headers?.authorization === "Bearer paired-token";
+            Layer.succeed(Socket.WebSocketConstructor, (url) => {
+              const authorized = url.includes("wsTicket=ticket");
               const socket = new OutdatedHostSocket(
                 url,
                 () => {
@@ -271,6 +262,7 @@ describe("updateOutdatedHost", () => {
 
       expect(served.serverVersion).toBe("0.0.46");
       if (result._tag === "Failure") return yield* result.failure;
+      expect(sockets[0]?.url).toContain("wsTicket=ticket");
       expect(sockets[0]?.url).not.toContain("orchestrationProtocol");
       expect(sockets[0]?.requests.map((request) => request.tag)).toEqual([
         WS_METHODS.serverUpdateServer,

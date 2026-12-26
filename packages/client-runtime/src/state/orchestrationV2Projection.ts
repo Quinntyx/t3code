@@ -38,7 +38,7 @@ export function getProjectionArrayReplacementIndex(
   return arrayReplacements.get(previous)?.get(next);
 }
 
-export function recordProjectionArrayReplacement(
+function recordProjectionArrayReplacement(
   previous: ReadonlyArray<unknown>,
   next: ReadonlyArray<unknown>,
   index: number,
@@ -529,4 +529,3 @@ export function applyOrchestrationV2ProjectionEvent(
       return { ...base, contextTransfers: upsertEntity(base.contextTransfers, event.payload) };
   }
 }
-

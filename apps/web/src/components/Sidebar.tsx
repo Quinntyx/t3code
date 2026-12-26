@@ -409,7 +409,7 @@ function SidebarSortableContext({
     ...(activeOrder === undefined ? {} : { activeOrder }),
     settledExpanded,
     settledVisibleCount,
-    routeThreadKey,
+    ...(routeThreadKey === undefined ? {} : { routeThreadKey }),
     snoozedThreadCount,
   });
   return (
