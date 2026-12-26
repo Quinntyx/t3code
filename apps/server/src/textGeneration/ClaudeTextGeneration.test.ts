@@ -275,7 +275,7 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
               },
             })
             .pipe(Effect.ensuring(fs.remove(imagePath).pipe(Effect.ignore)));
-      ),
+        }),
     ),
   );
 
