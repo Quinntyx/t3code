@@ -4131,9 +4131,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 processQueues.push(processMessages);
                 return {
                   messages,
-                  offer: (message: SDKUserMessage) =>
+                  offer: (message: SDKUserMessage, onQueued?: () => void) =>
                     Effect.sync(() => {
                       offeredMessages.push(message);
+                      onQueued?.();
                     }).pipe(Effect.andThen(changes.notify)),
                   setModel: () => Effect.void,
                   applyFlagSettings: () => Effect.void,
@@ -4163,9 +4164,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               processQueues.push(sdkMessages);
               return {
                 messages,
-                offer: (message) =>
+                offer: (message, onQueued?: () => void) =>
                   Effect.sync(() => {
                     offeredMessages.push(message);
+                    onQueued?.();
                   }).pipe(
                     Effect.andThen(changes.notify),
                     Effect.andThen(options?.offer?.(message) ?? Effect.void),
@@ -4884,6 +4886,15 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             session_id: WAKE_NATIVE_SESSION,
           }),
         );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "status",
+            status: "compacting",
+            uuid: "00000000-0000-4000-8000-000000000812",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
         const steer = harness.runtime.steerTurn({
           threadId: harness.threadId,
           runId: input.runId,
@@ -4901,17 +4912,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           },
         });
         const pending = yield* Effect.forkScoped(steer);
+        yield* TestClock.adjust("3 seconds");
         yield* Deferred.await(backgrounding);
-        assert.lengthOf(harness.offeredMessages, 1);
-        yield* harness.offerAndWait(
-          claudeSdkFrame({
-            type: "system",
-            subtype: "status",
-            status: "compacting",
-            uuid: "00000000-0000-4000-8000-000000000812",
-            session_id: WAKE_NATIVE_SESSION,
-          }),
-        );
+        assert.lengthOf(harness.offeredMessages, 2);
         if (outcome === "release-before") {
           yield* Deferred.succeed(release, undefined);
           yield* Fiber.join(pending);
@@ -4926,8 +4929,18 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           }),
         );
         if (outcome === "cancel-after") {
-          yield* Fiber.interrupt(pending);
-          assert.isTrue(Exit.hasInterrupts(yield* Fiber.await(pending)));
+          const steerUuid = harness.offeredMessages[1]?.uuid;
+          assert.isDefined(steerUuid);
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "command_lifecycle",
+              command_uuid: steerUuid,
+              state: "cancelled",
+              uuid: "00000000-0000-4000-8000-000000000815",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+          yield* Fiber.join(pending);
         } else if (outcome === "release-after") {
           yield* Deferred.succeed(release, undefined);
           yield* Fiber.join(pending);
@@ -4947,7 +4960,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           yield* encodeProviderThreadJson(updates.at(-1)!),
         );
         const usage = persisted.nativeMetadata?.claudeAttachmentBudget;
-        const undelivered = outcome === "cancel-after" || outcome === "resume-pending";
+        const undelivered = outcome === "cancel-after";
         assert.equal(usage?.pagesUsed, undelivered ? 0 : 60);
         if (undelivered) assert.equal(usage?.bytesUsed, 0);
         else assert.isAbove(usage?.bytesUsed ?? 0, 25 * 1024 * 1024);
@@ -4957,7 +4970,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ? yield* next.runtime.resumeThread({ providerThread: persisted })
             : persisted;
         if (outcome === "resume-pending") {
-          assert.lengthOf(harness.offeredMessages, 1);
+          assert.lengthOf(harness.offeredMessages, 2);
           yield* fileSystem.copyFile(
             path.join(harness.attachmentsDir, attachmentRelativePath(document)!),
             path.join(next.attachmentsDir, attachmentRelativePath(document)!),
@@ -4978,13 +4991,15 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         if (outcome === "resume-pending") {
           assert.equal(next.getOpenedOptions()?.resume, WAKE_NATIVE_SESSION);
         }
-        const delivered = next.offeredMessages.slice(outcome === "resume-pending" ? 0 : 1);
+        const delivered = next.offeredMessages.slice(
+          outcome === "cancel-after" ? 2 : outcome === "resume-pending" ? 0 : 1,
+        );
         const documents = delivered.flatMap((message) =>
           Array.isArray(message.message.content)
             ? message.message.content.filter((block) => block.type === "document")
             : [],
         );
-        assert.lengthOf(documents, 1);
+        assert.lengthOf(documents, outcome === "resume-pending" ? 0 : 1);
         assert.isBelow(
           Buffer.byteLength(encodeJsonString(delivered.map((message) => message.message.content))),
           32_000_000,
@@ -25215,7 +25230,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           .filter((event) => event.type === "subagent.updated")
           .at(-1)?.subagent;
         assert.equal(subagent?.result, reply);
-      }).pipe(Effect.provide(layerAdapterTest)),
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
   );
 
   it.effect("shows a forked skill's work from its transcript while it runs, once", () =>
@@ -26075,7 +26099,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           assert.notInclude(subagentResults(), "/code-review");
           assert.equal(subagents().at(-1)?.status, outcome === "stopped" ? "cancelled" : outcome);
         }
-      }).pipe(Effect.provide(layerAdapterTest)),
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
     ),
   );
 
