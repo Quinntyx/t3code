@@ -281,6 +281,9 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
           Effect.flip,
         );
         assert.equal(shortfall._tag, "DatabaseInsufficientSpaceError");
+        if (shortfall._tag !== "DatabaseInsufficientSpaceError") {
+          throw new Error(`Unexpected error: ${shortfall._tag}`);
+        }
         assert.isAtLeast(shortfall.neededBytes, huge);
         assert.isBelow(shortfall.freeBytes, huge);
       }),
