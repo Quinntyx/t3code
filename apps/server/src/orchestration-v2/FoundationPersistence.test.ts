@@ -930,7 +930,7 @@ it.effect.each([false, true])("groups shutdown commits with rollback=%s", (fail)
       Effect.provideService(
         EffectWorker.OrchestrationEffectWorkerV2,
         EffectWorker.OrchestrationEffectWorkerV2.of({
-          awaitWork: Effect.void,
+          awaitWork: () => Effect.void,
           runRecoveryOnce: Effect.succeed(false),
           runOnce: () => Effect.succeed(false),
           nextClaimableAt: () => Effect.succeedNone,
@@ -2191,7 +2191,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
         })).committed,
       );
       assert.isTrue(Option.isSome(yield* outbox.get(captureEffect.id)));
-      yield* outbox.awaitAvailable;
+      yield* outbox.awaitAvailable("housekeeping");
       const staleCaptureEffect = { ...captureEffect, id: "effect:foundation-stale-capture" };
 
       const reachedPrecommitGap = yield* Deferred.make<void>();
@@ -3160,7 +3160,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
       });
       yield* outbox.signalCancellations(cancelledEffectIds);
 
-      const wake = yield* outbox.awaitAvailable.pipe(Effect.forkChild);
+      const wake = yield* outbox.awaitAvailable("housekeeping").pipe(Effect.forkChild);
       yield* Effect.yieldNow;
       assert.isDefined(wake.pollUnsafe());
 
@@ -3357,7 +3357,9 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
       );
 
       yield* Effect.gen(function* () {
-        yield* EffectWorker.runDaemonWithOptions({ concurrency: 2 }).pipe(Effect.forkScoped);
+        yield* EffectWorker.runDaemonWithOptions({ lanes: { turns: { concurrency: 2 } } }).pipe(
+          Effect.forkScoped,
+        );
         yield* Effect.yieldNow;
         yield* Effect.yieldNow;
         yield* outbox.enqueue([
@@ -3389,7 +3391,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
             },
           },
         ]);
-        yield* outbox.notifyAvailable(3);
+        yield* outbox.notifyAvailable(["turns"], 3);
 
         yield* Effect.all([Deferred.await(startedA1), Deferred.await(startedB1)]);
         assert.isFalse(yield* Deferred.isDone(startedA2));
@@ -3408,7 +3410,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
     }),
   );
 
-  it.effect("keeps both turn slots available while limiting slow title generations", () =>
+  it.effect("starts turns while slow title generations hold every title slot", () =>
     Effect.gen(function* () {
       const outbox = yield* EffectOutbox.EffectOutboxV2;
       const commandId = CommandId.make("command:foundation-title-starvation");
@@ -3457,12 +3459,16 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
             },
           })),
         ];
-        yield* EffectWorker.runDaemonWithOptions({ concurrency: 2 }).pipe(Effect.forkScoped);
+        yield* EffectWorker.runDaemonWithOptions({ lanes: { turns: { concurrency: 2 } } }).pipe(
+          Effect.forkScoped,
+        );
         yield* outbox.enqueue(effects);
-        yield* outbox.notifyAvailable(effects.length);
-        assert.deepEqual((yield* Queue.takeN(started, 3)).toSorted(), [
+        yield* outbox.notifyAvailable(EffectOutbox.EFFECT_LANES, effects.length);
+        assert.deepEqual((yield* Queue.takeN(started, 5)).toSorted(), [
           "provider-turn.start",
           "provider-turn.start",
+          "thread-title.generate",
+          "thread-title.generate",
           "thread-title.generate",
         ]);
 
@@ -3472,10 +3478,9 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
     }),
   );
 
-  it.effect("holds pending titles at the running-title cap without waking idle workers", () =>
+  it.effect("reports and claims title work in the titles lane", () =>
     Effect.gen(function* () {
       const outbox = yield* EffectOutbox.EffectOutboxV2;
-      const cap = { maxRunningTitleGenerations: 1 };
       const title = (name: string) => ({
         id: `effect:foundation-title-cap:${name}`,
         commandId: CommandId.make(`command:foundation-title-cap:${name}`),
@@ -3483,20 +3488,18 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
         request: { type: "thread-title.generate" as const, kind: { type: "regenerate" as const } },
       });
       yield* outbox.enqueue([title("first"), title("second")]);
-      const first = yield* outbox.claimNext({ workerId: "title-cap-worker", ...cap });
+      assert.isTrue(Option.isNone(yield* outbox.nextClaimableAt({ lane: "turns" })));
+      assert.isTrue(Option.isSome(yield* outbox.nextClaimableAt({ lane: "titles" })));
+      const first = yield* outbox.claimNext({ workerId: "title-cap-worker", lane: "titles" });
       assert.strictEqual(Option.getOrUndefined(first)?.id, title("first").id);
 
       assert.isTrue(
-        Option.isNone(yield* outbox.claimNext({ workerId: "title-cap-worker", ...cap })),
+        Option.isNone(yield* outbox.claimNext({ workerId: "title-cap-worker", lane: "turns" })),
       );
-      assert.isTrue(
-        Option.isNone(yield* outbox.nextClaimableAt(cap)),
-        "a capped title must not report a past deadline, or idle workers re-poll every 25 ms",
-      );
-      assert.isTrue(Option.isSome(yield* outbox.nextClaimableAt()));
+      assert.isTrue(Option.isSome(yield* outbox.nextClaimableAt({ lane: "titles" })));
 
       yield* outbox.succeed({ effectId: title("first").id, workerId: "title-cap-worker" });
-      const second = yield* outbox.claimNext({ workerId: "title-cap-worker", ...cap });
+      const second = yield* outbox.claimNext({ workerId: "title-cap-worker", lane: "titles" });
       assert.strictEqual(Option.getOrUndefined(second)?.id, title("second").id);
       yield* outbox.succeed({ effectId: title("second").id, workerId: "title-cap-worker" });
     }),
@@ -3613,7 +3616,9 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
         );
 
         yield* Effect.gen(function* () {
-          yield* EffectWorker.runDaemonWithOptions({ concurrency: 2 }).pipe(Effect.forkScoped);
+          yield* EffectWorker.runDaemonWithOptions({ lanes: { turns: { concurrency: 2 } } }).pipe(
+            Effect.forkScoped,
+          );
           yield* Deferred.await(stopStarted);
           yield* outbox.enqueue([
             {
@@ -3706,9 +3711,9 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
         );
 
         yield* Effect.gen(function* () {
-          yield* EffectWorker.runDaemonWithOptions({ concurrency: wedgedThreadIds.length }).pipe(
-            Effect.forkScoped,
-          );
+          yield* EffectWorker.runDaemonWithOptions({
+            lanes: { turns: { concurrency: wedgedThreadIds.length } },
+          }).pipe(Effect.forkScoped);
           yield* Deferred.await(wedgedStarted);
           yield* outbox.enqueue([
             {
@@ -3986,7 +3991,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
         Effect.provideService(
           EffectWorker.OrchestrationEffectWorkerV2,
           EffectWorker.OrchestrationEffectWorkerV2.of({
-            awaitWork: Effect.void,
+            awaitWork: () => Effect.void,
             runRecoveryOnce: Effect.succeed(false),
             runOnce: () => Effect.succeed(false),
             nextClaimableAt: () => Effect.succeedNone,
@@ -4203,7 +4208,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
         Effect.provideService(
           EffectWorker.OrchestrationEffectWorkerV2,
           EffectWorker.OrchestrationEffectWorkerV2.of({
-            awaitWork: Effect.void,
+            awaitWork: () => Effect.void,
             runRecoveryOnce: Effect.succeed(false),
             runOnce: () => Effect.succeed(false),
             nextClaimableAt: () => Effect.succeedNone,
