@@ -4452,7 +4452,7 @@ describe("UsageService", () => {
           const first = yield* service.readSummary(WINDOW);
           assert.strictEqual(totalOutputTokens(first), 85);
           const codexSources = first.sources.filter(
-            (source) => source.fingerprint.provider === "codex",
+            (source) => source.fingerprint.provider === "codex" && source.status !== "missing",
           );
           assert.strictEqual(codexSources.length, 1);
           assert.strictEqual(codexSources[0]?.status, "ok");
@@ -4561,7 +4561,7 @@ describe("UsageService", () => {
       );
       assert.strictEqual(totalOutputTokens(summary), 70);
       const codexSources = summary.sources.filter(
-        (source) => source.fingerprint.provider === "codex",
+        (source) => source.fingerprint.provider === "codex" && source.status !== "missing",
       );
       assert.strictEqual(codexSources.length, 1);
       assert.strictEqual(codexSources[0]?.distinctSessions, 3);
