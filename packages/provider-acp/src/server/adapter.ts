@@ -210,6 +210,7 @@ function sendPromptWhenIdle<A>(
   turn: { readonly interrupted: boolean; readonly finalized: boolean },
   prompt: () => Effect.Effect<A, EffectAcpErrors.AcpError>,
   superseded: () => boolean = () => false,
+  waitForRetry?: () => Effect.Effect<void>,
 ): Effect.Effect<A, EffectAcpErrors.AcpError> {
   // A Stop or a prompt-steer can land during the wait, so both are rechecked before each resend.
   const stopped = () => turn.interrupted || turn.finalized || superseded();
@@ -217,10 +218,12 @@ function sendPromptWhenIdle<A>(
     Effect.catchIf(
       (error) => isAgentBusyPromptError(error) && !stopped(),
       (error) =>
-        Effect.sleep(ACP_BUSY_PROMPT_RETRY_INTERVAL).pipe(
+        (waitForRetry?.() ?? Effect.sleep(ACP_BUSY_PROMPT_RETRY_INTERVAL)).pipe(
           Effect.andThen(
             Effect.suspend(() =>
-              stopped() ? Effect.fail(error) : sendPromptWhenIdle(turn, prompt, superseded),
+              stopped()
+                ? Effect.fail(error)
+                : sendPromptWhenIdle(turn, prompt, superseded, waitForRetry),
             ),
           ),
         ),
@@ -1015,6 +1018,8 @@ export interface AcpAdapterV2Options {
     readonly afterPromptWireSettled?: () => Effect.Effect<void>;
     readonly afterPromptSettledWithBackgroundWork?: () => Effect.Effect<void>;
     readonly afterPromptCallback?: () => Effect.Effect<void>;
+    /** Replaces the busy-retry delay so tests can synchronize the retry. */
+    readonly waitForPromptBusyRetry?: () => Effect.Effect<void>;
     readonly onNativeResponseLifecycle?: (event: {
       readonly generation?: number;
       readonly requestId?: string;
@@ -12804,6 +12809,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                           );
                         }),
                       superseded,
+                      options.testHooks?.waitForPromptBusyRetry,
                     )
                   : Deferred.succeed(context.promptDispatched, undefined).pipe(
                       Effect.andThen(compactSession.compact(runtime, requestedSessionId)),
@@ -13158,6 +13164,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                             ),
                           ),
                         superseded,
+                        options.testHooks?.waitForPromptBusyRetry,
                       ).pipe(
                         Effect.tapError(() =>
                           trackSteer && context.steerBoundary !== undefined && superseded()

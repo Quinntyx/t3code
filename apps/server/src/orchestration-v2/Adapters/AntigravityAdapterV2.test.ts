@@ -6091,6 +6091,8 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         const releaseSteeredPrompt = yield* Deferred.make<void>();
         const steeredPromptFinished = yield* Deferred.make<void>();
         const steerBusyHit = yield* Deferred.make<void>();
+        const busyRetryWaitStarted = yield* Deferred.make<void>();
+        const releaseBusyRetry = yield* Deferred.make<void>();
         const coldSlashStarted = yield* Deferred.make<void>();
         const releaseColdSlash = yield* Deferred.make<void>();
         const coldSlashFinished = yield* Deferred.make<void>();
@@ -6187,6 +6189,12 @@ describe("AntigravityAdapterV2 silent compaction", () => {
             ),
           withProcess: (_stop, task) => task,
           defaultModel: Effect.undefined,
+          testHooks: {
+            waitForPromptBusyRetry: () =>
+              Deferred.succeed(busyRetryWaitStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseBusyRetry)),
+              ),
+          },
         });
         const workspace = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ag-silent-ws-" });
         const threadId = ThreadId.make("thread-antigravity-silent-compaction");
@@ -6420,10 +6428,8 @@ describe("AntigravityAdapterV2 silent compaction", () => {
           })
           .pipe(Effect.forkChild);
         yield* Deferred.await(steerBusyHit);
-        // The held prompt finishes before the busy rejection reaches its retry wait.
-        yield* TestClock.adjust("1 second");
-        yield* TestClock.adjust("1 second");
-        yield* TestClock.adjust("1 second");
+        yield* Deferred.await(busyRetryWaitStarted);
+        yield* Deferred.succeed(releaseBusyRetry, undefined);
         yield* Fiber.join(steerFiber);
         const ninth = yield* Fiber.join(ninthEventsFiber);
         yield* Deferred.await(steeredPromptFinished);
