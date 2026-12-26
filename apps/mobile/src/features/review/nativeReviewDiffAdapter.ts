@@ -1,5 +1,4 @@
 import { cutLineNoteStart } from "@t3tools/shared/diffCutLines";
-import { diffChangeMarker } from "@t3tools/shared/diffExcerpt";
 import type { NativeReviewDiffRow, NativeReviewDiffTheme } from "../diffs/nativeReviewDiffSurface";
 import type { NativeReviewDiffFile } from "../diffs/nativeReviewDiffTypes";
 import * as Arr from "effect/Array";
@@ -31,6 +30,12 @@ const NATIVE_RGBA_COLOR =
   /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/;
 
 export const NATIVE_REVIEW_DIFF_CONTENT_WIDTH = 2_800;
+
+function diffChangeMarker(change: "context" | "add" | "delete"): string {
+  if (change === "add") return "+";
+  if (change === "delete") return "-";
+  return " ";
+}
 
 export function buildNativeReviewSnippetRows(
   comment: Pick<ReviewInlineComment, "id" | "diff" | "fenceLanguage">,

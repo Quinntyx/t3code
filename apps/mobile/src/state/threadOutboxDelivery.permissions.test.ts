@@ -156,14 +156,10 @@ vi.mock("./thread-outbox-removal", () => ({
   removeThreadOutboxMessage: (message: QueuedThreadMessage, revision?: number) =>
     state.manager.remove(message, revision),
 }));
-vi.mock("./use-thread-outbox", async () => {
+vi.mock("./use-thread-outbox", async (importOriginal) => {
   const { Atom } = await import("effect/reactivity");
   return {
-    editingQueuedMessageIdsAtom: Atom.make({}).pipe(Atom.keepAlive),
-    dispatchingQueuedMessageIdsAtom: Atom.make<Readonly<Record<MessageId, true>>>({}).pipe(
-      Atom.keepAlive,
-    ),
-    retryingQueuedMessageIdsAtom: Atom.make({}).pipe(Atom.keepAlive),
+    ...(await importOriginal<typeof import("./use-thread-outbox")>()),
     threadOutboxShellStatusesAtom: Atom.make(new Map([["secondary", "live"]])),
   };
 });
@@ -173,12 +169,15 @@ vi.mock("./use-composer-drafts", async () => {
     composerDraftsAtom: Atom.make({}),
     removeDeliveredCloudQueuedMessage: async () => {},
     appendComposerDraftAttachments: vi.fn(),
+    clearComposerDraft: vi.fn(),
+    clearComposerDraftContent: vi.fn(),
     flushComposerDrafts: vi.fn(async () => {}),
     getComposerDraftSnapshot: vi.fn(() => ({ text: state.draftText, attachments: [] })),
     mergeComposerDraftContent: vi.fn(async (_key: string, input: { text: string }) => {
       state.draftText += `\n${input.text}`;
     }),
     replaceComposerDraftAttachments: vi.fn(),
+    scheduleUnusedComposerAttachmentCleanup: vi.fn(),
     setFreshSessionPending: vi.fn(),
     undoComposerDraftMerge: vi.fn(),
     updateComposerDraftSettings: vi.fn(),

@@ -28,6 +28,25 @@ export const isNonBlank = Schema.makeFilter((value: string) => value.trim().leng
 });
 export const TrimmedNonEmptyString = TrimmedString.check(isNonBlank);
 
+const isNonBlankGitRefName = Schema.makeFilter(
+  (value: string) => trimAsciiWhitespace(value).length > 0,
+  {
+    expected: "a non-blank string",
+    toJsonSchema: () => [{ minLength: 1 }, true],
+    arbitraryConstraint: { minLength: 1 },
+  },
+);
+/** A branch, ref or remote name. Unlike `TrimmedNonEmptyString`, it keeps Unicode whitespace. */
+export const GitRefName = Schema.String.pipe(
+  Schema.decodeTo(
+    Schema.String,
+    SchemaTransformation.transformEffect({
+      decode: (value) => Effect.succeed(trimAsciiWhitespace(value)),
+      encode: (value) => Effect.succeed(trimAsciiWhitespace(value)),
+    }),
+  ),
+).check(isNonBlankGitRefName);
+
 // Git forbids ASCII space and control characters in ref names but allows Unicode whitespace such
 // as U+00A0 and U+3000, which `String.prototype.trim` would strip from a name's edges.
 export function trimAsciiWhitespace(value: string): string {

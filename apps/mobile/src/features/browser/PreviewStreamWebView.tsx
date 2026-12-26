@@ -432,6 +432,7 @@ function PreviewStreamDocumentView({
   readonly accessPending: boolean;
   readonly authRefused: boolean;
   readonly initialConfiguration: string;
+  readonly interactive: boolean;
   /** The live tab mute; it reaches the page through the bridge, never through the document. */
   readonly audioMuted: boolean;
   readonly background: string;

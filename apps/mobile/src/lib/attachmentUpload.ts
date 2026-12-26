@@ -288,6 +288,11 @@ async function uploadFileBytes(
       clearTimeout(stallTimer);
     }
     if (result.status < 200 || result.status >= 300) {
+      const detail = m(
+        msg("Upload failed for ''{name}'' ({status}).", {
+          name: attachment.name,
+          status: String(result.status),
+        }),
       );
       if (RETRYABLE_UPLOAD_STATUSES.has(result.status)) {
         throw new ConnectionTransientError({

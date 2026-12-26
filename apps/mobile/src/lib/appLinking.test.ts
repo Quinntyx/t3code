@@ -9,12 +9,6 @@ import {
   shouldHandleAppLink,
   updateLinkedRoute,
 } from "./appLinking";
-  findLinkedRoute,
-  findStackRoute,
-  restoreDraftLinkState,
-  shouldHandleAppLink,
-  updateLinkedRoute,
-} from "./appLinking";
 
 describe("shouldHandleAppLink", () => {
   it.each(["t3code://", "t3code:///", "t3code-dev://", "t3code-preview://"])(
@@ -33,7 +27,12 @@ describe("shouldHandleAppLink", () => {
     expect(shouldHandleAppLink(url, true)).toBe(true);
   });
 
-
+  it.each(["t3code://expo-development-client/?url=x", "t3code://expo-sharing/anything"])(
+    "ignores lifecycle URL %s",
+    (url) => {
+      expect(shouldHandleAppLink(url, true)).toBe(false);
+    },
+  );
 });
 
 describe("consumeInitialAppURL", () => {
@@ -129,8 +128,6 @@ describe("consumeInitialAppURL", () => {
       warn.mockRestore();
     }
   });
-});
-
 });
 
 describe("cloud-only deep links", () => {

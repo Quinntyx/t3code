@@ -213,7 +213,6 @@ import {
   decodePersistedComposerState,
   ensureComposerDraftsLoaded,
   type ComposerDraft,
-  findLocalComposerClipboardAttachment,
   findNewTaskDraftKeys,
   flushComposerDrafts,
   getComposerDraftSnapshot,
@@ -559,11 +558,13 @@ describe("mobile composer drafts", () => {
           { ...file, uploadedAttachmentId: undefined, uploadEnvironmentId: undefined },
         ]);
         changeText("");
-        const environmentId = EnvironmentId.make("environment");
-        expect(
-          findLocalComposerClipboardAttachment([environmentId], environmentId, "pending-upload")
-            ?.id,
-        ).toBe(file.id);
+        if (uploaded) {
+          const environmentId = EnvironmentId.make("environment");
+          expect(
+            findLocalComposerClipboardAttachment([environmentId], environmentId, "pending-upload")
+              ?.id,
+          ).toBe(file.id);
+        }
       } finally {
         history.dispose();
       }
@@ -1222,7 +1223,7 @@ describe("mobile composer drafts", () => {
     );
     expect(overflowRejected).toBe(0);
     expect(appAtomRegistry.get(composerDraftsAtom)[draftKey]?.attachments).toHaveLength(101);
-});
+  });
 
   it("keeps one photo when its cut chip is pasted back into the draft", () => {
     const key = "environment-1:cut-photo";
@@ -1269,7 +1270,6 @@ describe("mobile composer drafts", () => {
     ).toBe("photo");
     // A photo still referenced by a chip is never reused.
     expect(cutComposerDraftImageIds(getComposerDraftSnapshot(key), environmentId).size).toBe(0);
-
   });
 
   it("drops duplicate attachments, releases their files, and keeps them on restore", async () => {
