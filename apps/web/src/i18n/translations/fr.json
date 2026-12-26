@@ -720,6 +720,11 @@
   "3fa8dd65853cde4a": "Le relais a refusé l’association : ce compte a déjà atteint son maximum de {maxTunnels} tunnels gérés. Dissociez un environnement pour en libérer un.",
   "5860595dfbdb353d": "Le relais a rejeté une preuve de publication d’activité d’agent expirée.",
   "a9c2a00bd53a7ad6": "Le relais a rejeté la preuve de publication d’activité d’agent ({reason}).",
+  "42515e833d35ed9b": "This machine's key changed. Refresh and compare the code again.",
+  "c6406628da4f2e2b": "Relay rejected the machine request ({reason}).",
+  "1f55e867eeadaebf": "This machine request no longer exists.",
+  "0c3cef7307c9d93d": "This machine request was already handled.",
+  "6bd0598165655762": "Too many machines are waiting for this address.",
   "d4258d4b87cf0ab1": "Le relais a rencontré une erreur interne ({reason}).",
   "796de796c15cf68f": "Le relais a expiré avant de terminer la requête (HTTP 504). Réessayez dans quelques minutes. Si l’échec persiste, copiez l’ID de trace lorsque vous le signalez.",
   "34e963f61ae55b28": "Le relais a renvoyé un HTTP {status} inattendu.",
@@ -740,6 +745,9 @@
   "97a0e5a3bfc39f01": "Délai dépassé pour la recherche de l’association T3 Chat du relais.",
   "90942977620bfa54": "Délai dépassé pour la demande d’association T3 Chat du relais.",
   "89b6523bc5027dec": "Délai dépassé pour la dissociation de T3 Chat du relais.",
+  "31fe35316bfaecf5": "Loading machine requests timed out.",
+  "b846549fec71c0ec": "Adding the machine timed out.",
+  "5d10e6eb3d40be70": "Rejecting the machine timed out.",
   "1b131f4a1e385e63": "L’URL du relais doit être une origine HTTPS absolue et sécurisée.",
   "b78ffb07a78ccdaa": "Impossible d’échanger le jeton d’accès DPoP du relais.",
   "dcb4e4eac85cd701": "Impossible d’échanger le jeton d’accès DPoP du relais :",
@@ -771,6 +779,12 @@
   "a2ff94aae58fa7a5": "Impossible de lancer l’association à T3 Chat :",
   "cc1e2c278f47a9a3": "Impossible de dissocier le compte T3 Chat.",
   "ba8abde6fed6eae8": "Impossible de dissocier le compte T3 Chat :",
+  "42b6749ca69f1893": "Could not load machine requests.",
+  "f3fc644d3e9f94a7": "Could not load machine requests:",
+  "67f15e94e992cdf0": "Could not add the machine.",
+  "1640dc0cdf6b11b4": "Could not add the machine:",
+  "2170390a5873a7ea": "Could not reject the machine.",
+  "d8ffe87dfa01f8d0": "Could not reject the machine:",
   "60f753a10ca45e3b": "Le relais a accordé des portées inattendues au jeton d’accès DPoP.",
   "db175ac741d0a3c8": "Impossible de créer la preuve DPoP du jeton du relais.",
   "f8a02d02a4ccb3a2": "Impossible de créer la preuve DPoP de la requête au relais.",
@@ -780,6 +794,7 @@
   "7ae7e15d1b04a4cb": "Connectez-vous à T3 Connect avant de désinscrire un environnement.",
   "c175918da3a2e468": "Connectez-vous à T3 Connect avant d’associer T3 Chat.",
   "6d028a6f416e215c": "Connectez-vous à T3 Connect avant de dissocier T3 Chat.",
+  "a0d571484bff953a": "Sign in to T3 Connect before adding or rejecting a machine.",
   "def33d4903a2ac9b": "Connectez-vous à T3 Connect avant de charger les données du relais.",
   "853e3f409434d20f": "Impossible de charger les données T3 Connect.",
   "815d11d0059f89b0": "Cette connexion nécessite {scope}.",
@@ -3068,16 +3083,6 @@
   "defc13aaa8300e5f": "{total, plural, one {{kept} titre conservé sur {total}} other {{kept} titres conservés sur {total}}}",
   "f2c78c403cd0b45d": "Les titres actuels conviennent déjà à ces fils.",
   "80e26bf40e263cbc": "Ces titres conviennent déjà à leurs fils.",
-  "e171ad5dd254389e": "Impossible de préparer l’environnement SSH : {message}",
-  "e0465384c9425d24": "L’environnement SSH n’a pas émis d’identifiant d’appairage.",
-  "69c97cece949d88c": "Cet hôte mène à {label}, une autre machine. Ajoutez-la plutôt comme environnement à part entière.",
-  "2e79897eb713ed26": "{label} exécute T3 Code {serverVersion}, mais cette app desktop est en {appVersion}, et ce serveur n’a pas pu accepter l’appairage. Redémarrez le serveur T3 sur {label} pour qu’il exécute {appVersion}, puis réessayez.",
-  "e6d4dfcbbe956abf": "Connectez-vous à T3 Connect pour connecter cet environnement.",
-  "e28e8b992d54132a": "La session T3 Connect est indisponible.",
-  "4701a911bb621b61": "Impossible de charger l’identifiant principal de l’app desktop : {cause}",
-  "70fc0bfa77ec5d79": "Les environnements SSH ne sont disponibles que dans l’app desktop.",
-  "eb9e273f3a52e731": "Impossible de déconnecter l’environnement SSH : {cause}",
-  "f5b5eed69b0beadc": "Le backend local de l’app desktop {id} n’est pas encore prêt.",
   "52b467e6c8988759": "Impossible d’ouvrir le catalogue de connexions local : {cause}",
   "d5bc91690b0b97ab": "Impossible de lire le catalogue de connexions local : {cause}",
   "489da3999cb70d95": "Impossible d’écrire le catalogue de connexions local : {cause}",
@@ -5982,6 +5987,52 @@
   "21d0ab2cb7685f9c": "Pas maintenant",
   "fb4516dffeebe159": "Terminé",
   "a4461ecfdea68985": "Aucun autre environnement n’est encore publié sur votre compte. Publiez-en un depuis un autre appareil et il apparaîtra ici.",
+  "8d17db2c47de1283": "Could not add machine",
+  "4fb22dac862ad776": "Could not reject machine",
+  "178c1f055cbd6eaf": "Try again in a moment.",
+  "cd54512f1e4f9f95": "Machines waiting to join",
+  "2cb7bc44ba203cf8": [
+    "Reported: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    ", T3 Code",
+    " ",
+    {
+      "i": 3,
+      "k": "_gt_value_3",
+      "v": "v"
+    }
+  ],
+  "483c1491f116279e": [
+    "Seen from ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "d0d56b6bdc59db3a": [
+    "Requested ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "b8cdfff5c128f754": "Reject",
+  "826346d0d6895dd7": "Add machine",
+  "60886391b6fa0380": "This request's key does not match. Reject it.",
+  "53d86c6c1d6bd54c": "Add it only if the machine shows this code.",
+  "ed5a32eddd489a9d": "Waiting for the machine to connect",
   "45fb5ac2c21df202": "Vérification de l’installation actuelle",
   "0afc8b32e04965cf": "En attente de l’installateur",
   "08e68823178c1e89": "Téléchargement du client relais",

@@ -682,6 +682,10 @@
     "./scratchDocument": {
       "types": "./src/scratchDocument.ts",
       "import": "./src/scratchDocument.ts"
+    },
+    "./hostRequest": {
+      "types": "./src/hostRequest.ts",
+      "import": "./src/hostRequest.ts"
     }
   },
   "scripts": {
