@@ -3137,15 +3137,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   )
                 : [];
               const existing = existingRows[0];
-              const payloadJson = yield* encodeProviderThreadPayload(
-                attributePendingBackgroundTasks(
-                  event.payload,
-                  existing === undefined
-                    ? undefined
-                    : yield* decodeProviderThreadPayload(existing.payload_json),
-                  event.runId,
-                ),
+              const attributed = attributePendingBackgroundTasks(
+                event.payload,
+                existing === undefined
+                  ? undefined
+                  : yield* decodeProviderThreadPayload(existing.payload_json),
+                event.runId,
               );
+              const payloadJson = yield* encodeProviderThreadPayload({
+                ...attributed,
+                pendingBackgroundTasks: attributed.pendingBackgroundTasks ?? [],
+                contextUsage: attributed.contextUsage ?? null,
+                nativeMetadata: attributed.nativeMetadata ?? null,
+                goal: attributed.goal ?? null,
+              });
               const payload = parseEncodedPayload(payloadJson);
               writes.push(sql`
               INSERT INTO orchestration_v2_projection_provider_threads (

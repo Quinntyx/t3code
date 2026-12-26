@@ -1145,7 +1145,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
       assert.strictEqual(otherLive[0], live[0]);
       assert.lengthOf(
         stringify.mock.calls.filter(([value]) => value === live[0] || value === otherLive[0]),
-        1,
+        0,
       );
       assert.isBelow(Buffer.byteLength(yield* encodeJson(live)), 4_000);
       for (const stored of [...replay, ...live]) {

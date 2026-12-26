@@ -52,10 +52,20 @@ export function queuedRunsInDeliveryOrder(
       | undefined;
     for (const lane of lanes) {
       const run = lane.runs[lane.index];
+      if (run === undefined) continue;
+      if (next === undefined) {
+        next = { lane, run };
+        continue;
+      }
+      const runRequestedAt = DateTime.toEpochMillis(run.requestedAt);
+      const nextRequestedAt = DateTime.toEpochMillis(next.run.requestedAt);
+      const runPosition = run.queuePosition ?? run.ordinal;
+      const nextPosition = next.run.queuePosition ?? next.run.ordinal;
       if (
-        run !== undefined &&
-        (next === undefined ||
-          DateTime.toEpochMillis(run.requestedAt) < DateTime.toEpochMillis(next.run.requestedAt))
+        runRequestedAt < nextRequestedAt ||
+        (runRequestedAt === nextRequestedAt &&
+          (runPosition < nextPosition ||
+            (runPosition === nextPosition && run.ordinal < next.run.ordinal)))
       ) {
         next = { lane, run };
       }

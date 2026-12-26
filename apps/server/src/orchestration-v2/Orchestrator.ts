@@ -1778,9 +1778,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
-  const worktreeSetupTracker = yield* Effect.serviceOption(
-    WorktreeSetupTracker.WorktreeSetupTracker,
-  );
+  const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const projectionStore = yield* ProjectionStoreV2;
   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
   const nextTurnItemOrdinal = (
@@ -3746,23 +3744,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // waits for it, outside the thread lock the bind needs, rather than start in the checkout.
   const awaitLaunchWorktree = Effect.fn("Orchestrator.awaitLaunchWorktree")(
     function* (threadId: ThreadId) {
-      const tracker = Option.getOrUndefined(worktreeSetupTracker);
-      if (tracker === undefined || !(yield* tracker.workspaceIsHeld(threadId))) return;
+      if (!(yield* worktreeSetupTracker.workspaceIsHeld(threadId))) return false;
       const { thread, runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
-      if (thread.worktreePath !== null || runs.some(isActiveRun)) return;
-      yield* tracker.awaitWorkspaceRelease(threadId);
+      if (runs.some(isActiveRun)) return false;
+      if (thread.worktreePath !== null) return true;
+      yield* worktreeSetupTracker.awaitWorkspaceRelease(threadId);
+      return false;
     },
-    (effect) => Effect.ignore(effect),
+    (effect) => Effect.orElseSucceed(effect, () => false),
   );
 
   const ensureLaunchWorktree = Effect.fn("Orchestrator.ensureLaunchWorktree")(function* (
     command: Extract<DispatchCommand, { readonly type: "message.dispatch" }>,
   ) {
-    yield* awaitLaunchWorktree(command.threadId);
-    const failure = yield* Option.match(worktreeSetupTracker, {
-      onNone: () => Effect.succeed<string | null>(null),
-      onSome: (tracker) => tracker.workspaceFailure(command.threadId),
-    });
+    const setupInProgress = yield* awaitLaunchWorktree(command.threadId);
+    if (setupInProgress) {
+      return yield* new OrchestratorCommandRejectedError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause:
+          "This thread is still preparing its worktree. Wait for setup to finish, then send the message again.",
+      });
+    }
+    const failure = yield* worktreeSetupTracker.workspaceFailure(command.threadId);
     if (failure === null) return;
     const { thread } = yield* projectionStore
       .getThreadRecords(command.threadId, [])
@@ -18051,8 +18055,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 "subagents",
                 "providerSessions",
               ],
-              // The plan cancels only active runs' work, so finished runs' history stays unread.
-              { recentCommandRuns: { keepRunIds: [] }, runtimeRequestStatuses: ["pending"] },
+              // The plan cancels only active runs' work, so pending runtime requests are enough.
+              { runtimeRequestStatuses: ["pending"] },
             )
             .pipe(
               Effect.mapError(
@@ -19867,6 +19871,7 @@ export const layer: Layer.Layer<
   | ServerSettings.ServerSettingsService
   | TaskFolderStore.TaskFolderStore
   | ThreadForkServiceV2
+  | WorktreeSetupTracker.WorktreeSetupTracker
 > = Layer.effect(OrchestratorV2, makeOrchestrator()).pipe(
   Layer.provide(ThreadCommandExecutor.layer),
 );

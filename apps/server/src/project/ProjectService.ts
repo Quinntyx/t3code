@@ -690,8 +690,8 @@ export const make = Effect.gen(function* () {
         "subagents",
         "providerSessions",
       ],
-      // The plan cancels only active runs' work, so finished runs' history stays unread.
-      { recentCommandRuns: { keepRunIds: [] }, runtimeRequestStatuses: ["pending"] },
+      // The plan cancels only active runs' work, so pending runtime requests are enough.
+      { runtimeRequestStatuses: ["pending"] },
     );
     if (projection.thread.deletedAt !== null || projection.thread.projectId !== input.projectId) {
       return;

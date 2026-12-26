@@ -212,6 +212,9 @@ function resolveDeliveryIntent(
 
   const activeRun = projection.runs.findLast(isActiveRun);
   if (activeRun === undefined) return { type: "start_immediately" };
+  if (deliveryIntent === "auto" && requestedMode.type === "queue_after_active") {
+    return requestedMode;
+  }
   if (deliveryIntent === "steer") {
     return { type: "steer_active", targetRunId: activeRun.id };
   }
