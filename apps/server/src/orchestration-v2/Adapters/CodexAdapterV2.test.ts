@@ -919,7 +919,7 @@ function withConfigReadBeforeTurnStart(
           { config: {}, origins: {} },
         ]);
       }
-      if (frame.method === "turn/start") {
+      if (frame.method === "turn/start" && entry.label !== "turn/start-without-config-read") {
         if (!namedThreads.has(params.threadId)) {
           namedThreads.add(params.threadId);
           exchanges.push(["thread/name/set", { threadId: params.threadId, name: threadName }, {}]);
@@ -1072,7 +1072,10 @@ describe("CodexAdapterV2 process exit", () => {
       });
       const eventReader = yield* runtime.events.pipe(
         Stream.runForEach((event) =>
-          Effect.sync(() => events.push(event)).pipe(
+          Effect.sync(() => {
+            events.push(event);
+            if (event.type === "turn_item.updated") runtime.onTurnItemDelivered?.(event.turnItem);
+          }).pipe(
             Effect.andThen(
               event.type === "provider_turn.updated" && event.providerTurn.status === "running"
                 ? Deferred.succeed(turnStarted, undefined)
@@ -1214,7 +1217,6 @@ describe("CodexAdapterV2 process exit", () => {
       oomKilled: () => Effect.succeed(false),
       stop: (unit) => Effect.sync(() => void stoppedUnits.push(unit)),
       kill: () => Effect.succeed(false),
-      controlGroups: Effect.undefined,
       clear: () => Effect.void,
     };
     const factoryLayer = CodexAdapterV2.layerAppServerClientFactory.pipe(
@@ -1928,6 +1930,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Stream.runForEach((event) =>
           Effect.sync(() => {
             events.push(event);
+            if (event.type === "turn_item.updated") runtime.onTurnItemDelivered?.(event.turnItem);
           }).pipe(
             Effect.andThen(
               event.type === "turn.terminal"
@@ -12787,6 +12790,25 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               type: "expect_outbound",
               frame: {
                 id: 4,
+                method: "config/read",
+                params: { cwd: "/workspace", includeLayers: false },
+              },
+            },
+            { type: "emit_inbound", frame: { id: 4, result: { config: {}, origins: {} } } },
+            {
+              type: "expect_outbound",
+              frame: {
+                id: 5,
+                method: "turn/interrupt",
+                params: { threadId: RESUME_CHILD_THREAD, turnId: RESUME_CHILD_TURN_1 },
+              },
+            },
+            { type: "emit_inbound", frame: { id: 5, result: {} } },
+            {
+              type: "expect_outbound",
+              label: "turn/start-without-config-read",
+              frame: {
+                id: 6,
                 method: "turn/start",
                 params: {
                   threadId: RESUME_NATIVE_THREAD,
@@ -12803,17 +12825,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             },
             {
               type: "emit_inbound",
-              frame: { id: 4, error: { code: -32603, message: "Start failed" } },
+              frame: { id: 6, error: { code: -32603, message: "Start failed" } },
             },
-            {
-              type: "expect_outbound",
-              frame: {
-                id: 5,
-                method: "turn/interrupt",
-                params: { threadId: RESUME_CHILD_THREAD, turnId: RESUME_CHILD_TURN_1 },
-              },
-            },
-            { type: "emit_inbound", frame: { id: 5, result: {} } },
             {
               type: "emit_inbound",
               frame: {
@@ -16250,7 +16263,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ? "What is the status?"
           : active
             ? `${restartText}\n\nThis thread's goal was not paused or changed, and it is still active. Do not call create_goal. For context, the goal is: ${objective}`
-            : undefined;
+            : restartText;
         const turnStart = yield* CodexAdapterV2.buildCodexTurnStartParams({
           nativeThreadId,
           codexInput: text === undefined ? [] : [{ type: "text", text }],
@@ -16542,9 +16555,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         const text =
           pauseFails === "turn" || reloads
             ? "What is the status?"
-            : ends || unsupported || pauseFails !== undefined
+            : pauseFails !== undefined
               ? undefined
-              : goalMessage;
+              : ends || unsupported
+                ? restartText
+                : goalMessage;
         const turnStart = yield* CodexAdapterV2.buildCodexTurnStartParams({
           nativeThreadId,
           codexInput: text === undefined ? [] : [{ type: "text", text }],
