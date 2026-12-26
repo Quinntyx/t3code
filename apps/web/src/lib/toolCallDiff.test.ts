@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { getRenderablePatch, resolveFileDiffPath } from "./diffRendering";
+import { getDiffLineStat, getRenderablePatch, resolveFileDiffPath } from "./diffRendering";
 import { toolCallDiff } from "./toolCallDiff";
 
 describe("toolCallDiff", () => {
@@ -222,7 +222,6 @@ describe("toolCallDiff", () => {
       {
         fileName: "/w/odd\u0007name.txt",
         diffStr,
-        status: "completed",
         changes: [
           { operation: "add", path: "/w/odd\u0007name.txt" },
           { operation: "add", path: "/w/z-normal.txt" },

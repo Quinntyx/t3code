@@ -326,11 +326,10 @@ export const make = Effect.gen(function* () {
     interval.pipe(
       Effect.tap((wait) => Ref.set(lastInterval, Duration.toMillis(wait))),
       Effect.flatMap((wait) =>
-        // oxlint-disable-next-line effecttsgo/race-first-with-sleep-to-timeout -- races the interval against a settings-change signal, not a timeout
-        Effect.raceFirst(
-          Effect.sleep(Duration.isPositive(wait) ? wait : "60 seconds").pipe(Effect.as(true)),
-          Queue.take(intervalChanges).pipe(Effect.as(false)),
-        ),
+        Effect.timeoutOrElse(Queue.take(intervalChanges).pipe(Effect.as(false)), {
+          duration: Duration.isPositive(wait) ? wait : "60 seconds",
+          orElse: () => Effect.succeed(true),
+        }),
       ),
       Effect.flatMap((elapsed) => (elapsed ? interval : Effect.succeed(Duration.zero))),
       Effect.flatMap((current) =>

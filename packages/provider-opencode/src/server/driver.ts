@@ -15,6 +15,7 @@ import * as Option from "effect/Option";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -38,6 +39,7 @@ import { loadOpenCode2Catalog, loadOpenCode2DirectoryCatalog } from "./openCode2
 import {
   checkOpenCodeProviderStatus,
   loadOpenCode2Workspace,
+  makeOpenCode2CatalogWatch,
   makeOpenCode2ModelLoader,
   makePendingOpenCodeProvider,
   openCode2CommandsToServerProviderSlashCommands,
@@ -47,6 +49,8 @@ import {
   openCodeCommandsToServerProviderSlashCommands,
   openCodeProviderModels,
   readSettledOpenCode2Catalog,
+  withOpenCode2Catalog,
+  type OpenCode2Model,
 } from "./status.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
@@ -397,11 +401,15 @@ export const OpenCodeDriver: ProviderDriver<
         Effect.provideService(OpenCode2Server.OpenCode2Server, openCode2Server),
       ),
     });
+    const catalogWatch = yield* makeOpenCode2CatalogWatch();
     const loadOpenCode2Models = yield* makeOpenCode2ModelLoader(
       // An external server may not have the host's cwd; without a location it uses its own default.
-      openCode2Server.withConnection(({ client, external }) =>
-        loadOpenCode2Catalog(client, external ? undefined : host.paths.cwd),
-      ),
+      openCode2Server.withConnection(({ client, events, external, url }) => {
+        const directory = external ? undefined : host.paths.cwd;
+        return catalogWatch
+          .follow(url, events, loadOpenCode2DirectoryCatalog(client, directory))
+          .pipe(Effect.andThen(loadOpenCode2Catalog(client, directory)));
+      }),
       processEnv,
     );
     const listOpenCode2Workspace = (cwd: string) =>
@@ -740,18 +748,29 @@ export const OpenCodeDriver: ProviderDriver<
                     [
                       snapshot.getSnapshot,
                       // A project's opencode.jsonc can define its own providers.
-                      readSettledOpenCode2Catalog(
-                        openCode2Server.withConnection(({ client }) =>
-                          loadOpenCode2DirectoryCatalog(client, cwd),
-                        ),
-                        processEnv,
-                      ).pipe(
-                        Effect.map(
-                          Option.map((catalog) =>
-                            openCode2ProviderModels(effectiveConfig, catalog),
+                      openCode2Server
+                        .withConnection(({ client, events, url }) => {
+                          const read = loadOpenCode2DirectoryCatalog(client, cwd);
+                          return readSettledOpenCode2Catalog(read, processEnv).pipe(
+                            Effect.tap((settled) =>
+                              catalogWatch.follow(url, events, read, {
+                                cwd,
+                                ...Option.match(settled, {
+                                  onNone: () => ({}),
+                                  onSome: (catalog) => ({ settled: catalog }),
+                                }),
+                              }),
+                            ),
+                          );
+                        })
+                        .pipe(
+                          Effect.orElseSucceed(() => Option.none<ReadonlyArray<OpenCode2Model>>()),
+                          Effect.map(
+                            Option.map((catalog) =>
+                              openCode2ProviderModels(effectiveConfig, catalog),
+                            ),
                           ),
                         ),
-                      ),
                       listOpenCode2Workspace(cwd).pipe(
                         // Leaves room for the reads around the scan wait, which uses the same override.
                         Effect.timeout(
@@ -811,6 +830,7 @@ export const OpenCodeDriver: ProviderDriver<
                 }),
               ),
             ),
+      workspaceRescans: catalogWatch.rescans,
       invalidateCaches: openCode2Server.forget,
       afterUpdate,
       orchestrationAdapter,

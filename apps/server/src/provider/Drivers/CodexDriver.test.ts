@@ -1125,6 +1125,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
       yield* Queue.take(probes);
 
       // The original watch follows the moved folder and reports nothing about auth.json at the path.
+      yield* fs.rename(codexHome, `${codexHome}-moved`);
+      yield* fs.makeDirectory(codexHome);
       parentWatches.get(parent)?.("rename", "home");
       const replacement = yield* Queue.take(watches);
 
@@ -1239,7 +1241,6 @@ it.layer(layerTest)("CodexDriver", (it) => {
             return ChildProcessSpawner.makeHandle({
               pid: ChildProcessSpawner.ProcessId(1),
               exitCode: Effect.succeed(code),
-              exitStatus: Effect.succeed({ _tag: "Exited", code } as const),
               isRunning: Effect.succeed(false),
               kill: () => Effect.void,
               unref: Effect.succeed(Effect.void),
@@ -1265,7 +1266,6 @@ it.layer(layerTest)("CodexDriver", (it) => {
           return ChildProcessSpawner.makeHandle({
             pid: ChildProcessSpawner.ProcessId(900_000 + skillHelpers.length + 1),
             exitCode: Deferred.await(exited),
-            exitStatus: Effect.map(Deferred.await(exited), (code) => ({ _tag: "Exited", code })),
             isRunning: Effect.map(Deferred.isDone(exited), (done) => !done),
             kill: () => close,
             unref: Effect.succeed(Effect.void),

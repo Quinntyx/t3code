@@ -110,6 +110,38 @@ type HistoryMessage = Omit<AgentSessionScanner.AgentSessionThreadMessage, "role"
   readonly role: AgentSessionScanner.AgentSessionThreadMessage["role"] | "reasoning";
 };
 
+function historyTruncatedEvent(input: {
+  readonly threadId: ThreadId;
+  readonly at: DateTime.Utc;
+  readonly omittedMessageCount: number;
+}): OrchestrationV2DomainEvent {
+  const id = EventId.make(`${IMPORT_EVENT_PREFIX}:history-truncated:${input.threadId}`);
+  return {
+    id,
+    type: "turn-item.updated",
+    threadId: input.threadId,
+    occurredAt: input.at,
+    payload: {
+      id: TurnItemId.make(`${IMPORT_EVENT_PREFIX}:history-truncated:${input.threadId}`),
+      threadId: input.threadId,
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 0,
+      status: "completed",
+      title: null,
+      startedAt: input.at,
+      completedAt: input.at,
+      updatedAt: input.at,
+      type: "system_notice",
+      message: `${input.omittedMessageCount} earlier ${input.omittedMessageCount === 1 ? "message was" : "messages were"} not imported. This thread keeps the first user message and the most recent history. The original session transcript is unchanged.`,
+    },
+  };
+}
+
 function messageEvents(input: {
   readonly threadId: ThreadId;
   readonly index: number;

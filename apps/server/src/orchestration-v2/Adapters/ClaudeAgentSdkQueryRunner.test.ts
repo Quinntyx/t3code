@@ -252,6 +252,7 @@ it.effect("finds a subagent's launch call under the instance's own CLAUDE_CONFIG
       assert.equal(toolUseId, "toolu_launch");
     }),
   ).pipe(
+    // @effect-diagnostics-next-line multipleEffectProvide:off -- test layer keeps Node services separately.
     Effect.provide(forkRunnerLayer),
     Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   ),
