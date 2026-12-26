@@ -2468,8 +2468,28 @@ describe("CursorAdapterV2", () => {
         [
           { toolCall: { readToolCall: { args: { path: "one.json" }, result: { success: {} } } } },
           { toolCall: { readToolCall: { args: { path: "two.json" }, result: { success: {} } } } },
-          { type: "toolCall", message: readTool("three.json", "{}") },
-          { type: "toolCall", message: readTool("four.json", "{}") },
+          {
+            type: "toolCall",
+            message: {
+              type: "read",
+              args: { path: "three.json" },
+              result: {
+                status: "success",
+                value: { fileSize: 2, content: "{}", totalLines: 1 },
+              },
+            },
+          },
+          {
+            type: "toolCall",
+            message: {
+              type: "read",
+              args: { path: "four.json" },
+              result: {
+                status: "success",
+                value: { fileSize: 2, content: "{}", totalLines: 1 },
+              },
+            },
+          },
           {
             toolCall: {
               toolCallId: "1",
@@ -2493,7 +2513,12 @@ describe("CursorAdapterV2", () => {
         "Read two.json",
       ]);
       assert.equal(new Set(itemIdsByTitle.values()).size, 5);
-    }).pipe(Effect.scoped, Effect.provide(CURSOR_TEST_LAYER)),
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+      ),
+    ),
   );
 
   it.effect("keeps the last 256 KiB of streamed shell output when the result carries none", () =>
