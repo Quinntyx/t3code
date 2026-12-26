@@ -1833,6 +1833,7 @@ it.layer(
 
       expect(spans - before).toBeLessThan(chunks);
     }).pipe(Effect.provide(TestClock.layer())),
+  );
 
   it.effect.each([
     ["zsh", "\r\x1b[0m\x1b[27m\x1b[24m\x1b[J% \x1b[K", "\x1b[?1h\x1b=\x1b[?2004h"],

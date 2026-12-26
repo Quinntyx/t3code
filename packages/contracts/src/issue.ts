@@ -131,6 +131,9 @@ export const IssueListEntry = Schema.Struct({
 });
 export type IssueListEntry = typeof IssueListEntry.Type;
 
+export const IssueCommentAudience = Schema.Literals(["internal", "public"]);
+export type IssueCommentAudience = typeof IssueCommentAudience.Type;
+
 export const IssueComment = Schema.Struct({
   id: TrimmedNonEmptyString,
   author: Schema.NullOr(IssueActor),
