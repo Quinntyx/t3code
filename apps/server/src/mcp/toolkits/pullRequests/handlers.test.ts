@@ -232,6 +232,33 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
       pullRequestDetail: ({ reference }) =>
         options.pullRequests?.detail?.({ ...reference, allowStale: false }) ??
         Effect.die("pullRequests.detail is not mocked"),
+      pullRequestRead: ({ cwd, reference, diff }) =>
+        Effect.gen(function* () {
+          const detail = yield* (
+            options.git?.pullRequestDetail?.({ cwd, reference }) ??
+              options.pullRequests?.detail?.({
+                ...reference,
+                allowStale: false,
+              }) ??
+              Effect.die("pullRequests.detail is not mocked")
+          );
+          const activity = yield* (
+            options.pullRequests?.activity?.(reference) ??
+              Effect.die("pullRequests.activity is not mocked")
+          );
+          const diffResult =
+            diff === undefined
+              ? Option.none()
+              : Option.some(
+                  yield* (
+                    options.pullRequests?.diff?.({
+                      ...reference,
+                      ...(diff.cursor === undefined ? {} : { cursor: diff.cursor }),
+                    }) ?? Effect.die("pullRequests.diff is not mocked")
+                  ),
+                );
+          return { detail, activity, diff: diffResult };
+        }),
       ...options.git,
     }),
     Layer.succeed(SecureRandom.SecureRandom, testCrypto),
@@ -1583,5 +1610,4 @@ describe("source control tools", () => {
       expect(error.message).toContain("Requests resume at 2026-11-30 18:05:00 UTC.");
     }),
   );
-
 });

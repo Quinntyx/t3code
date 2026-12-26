@@ -501,7 +501,10 @@ const make = Effect.gen(function* () {
     const branchRepository =
       project.repositoryIdentity == null
         ? undefined
-        : (sourceControlDefinitions.repositorySelector(project.repositoryIdentity) ?? undefined);
+        : ((String(project.repositoryIdentity.provider ?? "") === "azure-devops"
+            ? project.repositoryIdentity.displayName?.toLowerCase()
+            : sourceControlDefinitions.repositorySelector(project.repositoryIdentity)) ??
+          undefined);
     const named =
       input.number !== undefined
         ? { number: input.number, repository: input.repository ?? branchRepository }
@@ -558,22 +561,13 @@ const make = Effect.gen(function* () {
   ) {
     const wants = (section: PullRequestReadSection) => sections.includes(section);
     const diffCursor = cursor !== undefined && "diff" in cursor ? cursor.diff : undefined;
-    // Detail first: when the checkout's own push left its cached head behind, the read that
-    // refreshes it also clears the activity and diff read after it.
-    const detail = yield* git
-      .pullRequestDetail({ cwd, reference: ref })
+    const { detail, activity, diff } = yield* git
+      .pullRequestRead({
+        cwd,
+        reference: ref,
+        diff: wants("diff") ? { cursor: diffCursor } : undefined,
+      })
       .pipe(Effect.mapError(forgeFailure));
-    const [activity, diff] = yield* Effect.all(
-      [
-        pullRequests.activity(ref),
-        wants("diff")
-          ? pullRequests
-              .diff({ ...ref, ...(diffCursor === undefined ? {} : { cursor: diffCursor }) })
-              .pipe(Effect.asSome)
-          : Effect.succeedNone,
-      ],
-      { concurrency: "unbounded" },
-    ).pipe(Effect.mapError(forgeFailure));
     const wantsThreads = wants("threads");
     const wantsComments = wants("comments");
     const page =
@@ -1058,17 +1052,14 @@ const make = Effect.gen(function* () {
         }
         const target = yield* resolveTarget({ url: created.url }, project);
         yield* linkToThread(thread, target);
-        const notes = [
-          ...(created.notDrafted === undefined
-            ? []
-            : [
-                `It is open, and was not made a draft: ${created.notDrafted} Say so, and leave it open.`,
-              ]),
-        ];
+        const note =
+          created.notDrafted === undefined
+            ? undefined
+            : `It is open, and was not made a draft: ${created.notDrafted} Say so, and leave it open.`;
         return {
           ...identityOf(target),
           created: created.status === "created",
-          ...(notes.length === 0 ? {} : { note: notes.join(" ") }),
+          ...(note === undefined ? {} : { note }),
           ...(thread.lineage.relationshipToParent === "subagent"
             ? { next: CHILD_PULL_REQUEST_REPORT_NEXT }
             : {}),
