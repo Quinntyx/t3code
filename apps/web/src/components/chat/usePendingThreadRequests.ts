@@ -64,6 +64,7 @@ import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { toastManager } from "../ui/toast";
+import { notifyIfDraftWorkPending } from "./pendingDraftWork";
 
 import type { ChatComposerHandle } from "./ChatComposer";
 
