@@ -86,6 +86,9 @@ const layerThreadToolkit = McpHttpServer.layerThreadToolkit.pipe(
   Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
   Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
   Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+  Layer.provide(
+    Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+  ),
 );
 
 const threadId = ThreadId.make("mcp-core-thread");
@@ -378,6 +381,40 @@ it.effect("returns an HTML render reference that Codex and Claude tool rows both
       expect(yield* byPath(name, scope), name).toContain("only full-access threads");
       expect(yield* byPath(name, fullAccess), name).toContain("not a readable HTML document");
     }
+    // Inlining a local image is a read the server does for the caller as well, however the
+    // reference is spelled.
+    const withLocalImage = (
+      name: string,
+      caller: McpInvocationContext.McpInvocationScope,
+      html: string,
+    ) =>
+      server
+        .callTool({
+          name,
+          arguments: {
+            html,
+            ...(name === "html_render" ? { title: "Revenue", height: 240 } : {}),
+          },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, caller),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.map((result) => (result.isError ? JSON.stringify(result.content) : undefined)),
+        );
+    const localImagePages = [
+      '<img src="/t3-missing-dir/private.png">',
+      '<p title="<head>">"/t3-missing-dir/private.png"</p>',
+    ];
+    for (const name of ["html_preview", "html_render"]) {
+      for (const html of localImagePages) {
+        expect(yield* withLocalImage(name, scope, html), `${name}: ${html}`).toContain(
+          "Only full-access threads may pass a local image path",
+        );
+      }
+    }
+    expect(yield* withLocalImage("html_render", fullAccess, localImagePages[0]!)).toContain(
+      "could not be read: /t3-missing-dir/private.png",
+    );
   }).pipe(
     Effect.provide(
       McpHttpServer.layerHtmlToolkit.pipe(
@@ -823,6 +860,7 @@ it.effect("search names the calling thread, so an agent can tell its own match a
   }).pipe(
     Effect.provide(
       McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provide(Layer.mock(ProviderRegistry.ProviderRegistry)({})),
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(NodeCrypto.layer),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
@@ -918,6 +956,82 @@ it.effect("a read-only client reads threads and is refused every write before it
   ),
 );
 const dispatched: Array<string> = [];
+
+it.effect("only a full-access client may change a thread's own agent mode", () =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const picks: Array<unknown> = [];
+    const configure = (access: "approval-required" | "full-access", mode: string) =>
+      server
+        .callTool({
+          name: "t3_thread_configure",
+          arguments: {
+            threadId: "agent-thread",
+            modelSelection: {
+              instanceId: "acp-agent",
+              model: "default",
+              options: [{ id: "_t3/session-mode", value: mode }],
+            },
+          },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, clientScope(access)),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.provideService(
+            ThreadManagement.ThreadManagementService,
+            ThreadManagement.ThreadManagementService.of({
+              getThreadShell: () =>
+                Effect.succeed({
+                  id: ThreadId.make("agent-thread"),
+                  projectId: "project",
+                  runtimeMode: "approval-required",
+                  interactionMode: "default",
+                  deletedAt: null,
+                } as never),
+              getProjectThreadRecords: () =>
+                Effect.succeed({
+                  thread: {
+                    id: ThreadId.make("agent-thread"),
+                    projectId: "project",
+                    providerInstanceId: "acp-agent",
+                    modelSelection: {
+                      instanceId: "acp-agent",
+                      model: "default",
+                      options: [{ id: "_t3/session-mode", value: "ask" }],
+                    },
+                    runtimeMode: "approval-required",
+                    interactionMode: "default",
+                    deletedAt: null,
+                  },
+                } as never),
+              dispatch: (command: { readonly modelSelection?: unknown }) =>
+                Effect.sync(() => {
+                  picks.push(command.modelSelection);
+                  return { sequence: 7 } as never;
+                }),
+            } as never),
+          ),
+        );
+
+    expect(declaredFailure(yield* configure("approval-required", "yolo"))).toMatchObject({
+      code: "runtime_mode_escalation_denied",
+    });
+    expect(picks).toEqual([]);
+
+    // The mode the thread already runs in can be sent again.
+    expect((yield* configure("approval-required", "ask")).isError).toBe(false);
+    expect((yield* configure("full-access", "yolo")).isError).toBe(false);
+    expect(picks).toHaveLength(2);
+  }).pipe(
+    Effect.provide(
+      layerThreadToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(Layer.mock(ThreadManagement.ThreadManagementService)({})),
+      ),
+    ),
+  ),
+);
 
 it.effect("hides act-as-caller tools from a client caller", () =>
   Effect.gen(function* () {

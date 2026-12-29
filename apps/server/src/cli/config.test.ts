@@ -867,6 +867,34 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     lan: Option.none<boolean>(),
   });
 
+  it.effect("binds, selects a port for and announces 127.0.0.1 when the host is localhost", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* FileSystem.FileSystem.pipe(
+        Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix: "t3-cli-localhost-host-" })),
+      );
+      const selected: Array<string | undefined> = [];
+      const config = yield* resolveServerConfig(
+        { ...minimalWebFlags(baseDir), port: Option.none(), host: Option.some("localhost") },
+        Option.none(),
+        {
+          selectAutomaticPort: (_preferred, host) =>
+            Effect.sync(() => {
+              selected.push(host);
+              return 50_123;
+            }),
+        },
+      ).pipe(
+        Effect.provide(
+          Layer.merge(NetService.layer, ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))),
+        ),
+      );
+
+      expect(config.host).toBe("127.0.0.1");
+      expect(selected).toEqual(["127.0.0.1"]);
+      expect(config.port).toBe(50_123);
+    }),
+  );
+
   it.effect("uses the automatic port selector only when no port is configured", () =>
     Effect.gen(function* () {
       const baseDir = yield* FileSystem.FileSystem.pipe(

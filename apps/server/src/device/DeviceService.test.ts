@@ -430,6 +430,50 @@ const fixture = Effect.fn("fixture")(function* (
 });
 
 describe("device setup consent", () => {
+  it.effect("stops helpers started before the settings notification arrives", () =>
+    Effect.gen(function* () {
+      const { service, settings, starts, agentStops } = yield* fixture();
+      yield* Ref.update(settings, (current) => ({ ...current, enableDeviceSupport: true }));
+      yield* service.readiness();
+      yield* service.configure({ enabled: false });
+      expect(starts).toEqual(["start", "stop"]);
+
+      yield* service.configure({ enabled: true });
+      yield* Ref.update(settings, (current) => ({ ...current, enableAgentDeviceAccess: true }));
+      expect(yield* service.agentReadinessIfSupported()).not.toBeNull();
+      yield* service.configure({ agentAccessEnabled: false });
+      expect(agentStops).toEqual(["stop"]);
+    }),
+  );
+
+  it.effect("applies direct settings changes to the running service", () =>
+    Effect.gen(function* () {
+      const { service, settings, starts, agentStops } = yield* fixture();
+      yield* Ref.update(settings, (current) => ({
+        ...current,
+        enableDeviceSupport: true,
+        enableAgentDeviceAccess: true,
+        deviceOnboardingCompleted: true,
+      }));
+      const enabled = yield* service.list;
+      expect(enabled.agentAccessEnabled).toBe(true);
+      expect(enabled.onboardingCompleted).toBe(true);
+      yield* Ref.update(settings, (current) => ({
+        ...current,
+        enableAgentDeviceAccess: false,
+      }));
+      expect((yield* service.list).agentAccessEnabled).toBe(false);
+      expect(agentStops).toEqual(["stop"]);
+      yield* Ref.update(settings, (current) => ({ ...current, enableDeviceSupport: false }));
+      expect(yield* service.list).toMatchObject({
+        hostStatus: "disabled",
+        devices: [],
+        sessions: [],
+      });
+      expect(starts.at(-1)).toBe("stop");
+    }),
+  );
+
   it.effect("exposes daemon startup diagnostics through agent readiness and host status", () =>
     Effect.gen(function* () {
       const startupError = new DeviceHost.AgentDeviceStartError({

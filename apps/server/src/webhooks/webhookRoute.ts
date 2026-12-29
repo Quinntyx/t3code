@@ -92,7 +92,10 @@ export const layer = HttpApiBuilder.group(
 
       const headers: Record<string, string> = {};
       for (const [name, value] of Object.entries(request.headers)) {
-        if (typeof value === "string") headers[name.toLowerCase()] = value;
+        // Webhook senders do not use cookies, so the request a task reads carries none.
+        if (typeof value === "string" && name.toLowerCase() !== "cookie") {
+          headers[name.toLowerCase()] = value;
+        }
       }
       const queryIndex = request.url.indexOf("?");
       const rawRequestPath = queryIndex === -1 ? request.url : request.url.slice(0, queryIndex);

@@ -1562,6 +1562,7 @@ const make = Effect.gen(function* () {
                 root: taskFolder.root,
                 force: false,
                 forget: deleted,
+                projectCommands: TaskFolders.linkRunsProjectCommands(thread.linkOrigin),
                 inspect: (checkout) =>
                   inspectCheckout(
                     checkout.worktreePath,
