@@ -86,6 +86,8 @@ export const ProviderAdapterV2TurnMessage = Schema.Struct({
   triggerEventId: OrchestrationV2ConversationMessage.fields.triggerEventId,
   scheduledTaskId: OrchestrationV2ConversationMessage.fields.scheduledTaskId,
   senderThreadId: OrchestrationV2ConversationMessage.fields.senderThreadId,
+  /** Pending steers included in this prompt, in delivery order. */
+  carriedSteerMessageIds: Schema.optional(Schema.Array(MessageId)),
 });
 export type ProviderAdapterV2TurnMessage = typeof ProviderAdapterV2TurnMessage.Type;
 
@@ -122,13 +124,14 @@ export const ProviderAdapterV2Event = Schema.Union([
     sessionScoped: Schema.optional(Schema.Boolean),
     retainedNativeTurnIds: Schema.optional(Schema.Array(Schema.String)),
   }),
-  /** The agent changed selected options itself, such as leaving plan mode once its plan ran. */
+  /** The agent changed its model or options itself: a refusal fallback, or leaving plan mode. */
   Schema.Struct({
     type: Schema.Literal("thread_model_selection.updated"),
     driver: ProviderDriverKind,
     threadId: ThreadId,
     instanceId: ProviderInstanceId,
     /** Applies only where the thread still holds `from`, so newer user picks win. */
+    modelChange: Schema.optional(Schema.Struct({ from: Schema.String, to: Schema.String })),
     changes: Schema.Array(
       Schema.Struct({ id: Schema.String, from: Schema.String, to: Schema.String }),
     ),
@@ -240,6 +243,8 @@ export const ProviderAdapterV2Event = Schema.Union([
     providerTurnId: ProviderTurnId,
     runOrdinal: PositiveInt,
     failureItemOrdinal: PositiveInt,
+    /** The row the failure lands on; defaults to the turn's `terminal-failure` row. */
+    failureItemId: Schema.optional(TurnItemId),
     status: Schema.Literal("failed"),
     failure: OrchestrationV2ProviderFailure,
     retry: Schema.optional(OrchestrationV2ProviderRetry),
@@ -617,6 +622,11 @@ export interface ProviderAdapterV2TurnInput {
   readonly loadPendingCompaction?: Effect.Effect<
     ReadonlyArray<Extract<OrchestrationV2TurnItem, { readonly type: "compaction" }>>
   >;
+  /** The highest stored turn ordinal of a provider thread in an app thread, or 0. */
+  readonly readLatestProviderTurnOrdinal?: (input: {
+    readonly threadId: ThreadId;
+    readonly providerThreadId: ProviderThreadId;
+  }) => Effect.Effect<number>;
 }
 
 export type ProviderAdapterV2ResumeTurnInput = Omit<
@@ -786,7 +796,11 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly providerSession: OrchestrationV2ProviderSession;
   /** False keeps conversations alive when the provider cannot restore them after a restart. */
   readonly canResumeAfterRestart?: boolean;
+  /** How long an idle session stays open, when the provider does useful work while idle. */
+  readonly idleTimeoutMs?: number;
   readonly events: Stream.Stream<ProviderAdapterV2Event, ProviderAdapterV2Error>;
+  /** Called with the original item after the event pump has persisted or forwarded its update. */
+  readonly onTurnItemDelivered?: (item: OrchestrationV2TurnItem) => void;
   /** Manager runtimes broadcast independent subscriptions; adapters may expose only a single-consumer stream. */
   readonly subscribeEvents?: Effect.Effect<ProviderAdapterV2EventSubscription>;
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
@@ -826,7 +840,26 @@ export interface ProviderAdapterV2SessionRuntime {
     readonly runtimePolicy?: ProviderAdapterV2RuntimePolicy;
     /** The native session is the only copy of the thread's imported history: fail when it is gone. */
     readonly importedNativeSession?: boolean;
+    /** The run this load is for, when it continues a run a server restart cut off. */
+    readonly restartContinuationRunId?: RunId;
   }) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;
+  /**
+   * Stops what a restart load keeps running for `runId`, once that run ended for good before
+   * its turn started. A load for another run is left alone.
+   */
+  readonly endRestartLoad?: (input: {
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly runId: RunId;
+  }) => Effect.Effect<void>;
+  /**
+   * Hands the restart load of `runId` to `retryRunId`, the run that retries its failed start.
+   * A session that still has the thread loaded gets no second load to learn this from.
+   */
+  readonly retryRestartLoad?: (input: {
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly runId: RunId;
+    readonly retryRunId: RunId;
+  }) => Effect.Effect<void>;
   /** False means the native protocol explicitly does not support history injection. */
   readonly injectHistory?: (
     input: ProviderAdapterV2HistoricalContext & {
@@ -842,6 +875,8 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly compactThread?: (
     input: ProviderAdapterV2TurnInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
+  /** Whether the running provider can confirm which restart prompt it recorded. */
+  readonly supportsRestartSteerReceipts?: () => boolean;
   readonly steerTurn: (
     input: ProviderAdapterV2SteerInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
@@ -879,9 +914,13 @@ export interface ProviderAdapterV2SessionRuntime {
   }) => Effect.Effect<void | ProviderAdapterV2SubagentOutcome, ProviderAdapterV2Error>;
   readonly unloadThread?: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
+    /** Wait for native unload before another runtime takes over this thread. */
+    readonly awaitClosed?: boolean;
     /** Also hide it from the provider's own clients where it can; resuming it must restore it. */
     readonly archive?: boolean;
   }) => Effect.Effect<void, ProviderAdapterV2Error>;
+  /** True while an archive by `unloadThread` holds, so the thread is unloaded and asking again is futile. */
+  readonly isThreadArchived?: (providerThread: OrchestrationV2ProviderThread) => boolean;
   readonly respondToRuntimeRequest: (
     input: ProviderAdapterV2RuntimeRequestResponseInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
@@ -904,6 +943,12 @@ export interface ProviderAdapterV2SessionRuntime {
   ) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;
 }
 
+export interface ViewedIdlePolicy {
+  readonly timeoutMs: number;
+  /** Completes when keeping this session warm would reuse stale state. */
+  readonly invalidated: Effect.Effect<void>;
+}
+
 export class ProviderAdapterV2 extends Context.Service<
   ProviderAdapterV2,
   {
@@ -914,6 +959,10 @@ export class ProviderAdapterV2 extends Context.Service<
      * skips its own check, which only knows the version from the last status probe.
      */
     readonly checksVersionAtHandshake?: boolean;
+    /** The running process loads helpers from the installation that an update replaces. */
+    readonly requiresInstallationWhileRunning?: boolean;
+    /** Captured before opening each shared runtime. */
+    readonly viewedIdlePolicy?: () => ViewedIdlePolicy;
     readonly getCapabilities: () => Effect.Effect<
       OrchestrationV2ProviderCapabilities,
       ProviderAdapterV2Error

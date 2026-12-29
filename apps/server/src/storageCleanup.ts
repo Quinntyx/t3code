@@ -1224,11 +1224,6 @@ const make = Effect.gen(function* () {
         Effect.succeed({ keep: cleanupFailureReason(error), force: false, bytes: null }),
       ),
     );
-    const snapshot = yield* readThreads();
-    const threadsById = new Map(snapshot.threads.map((thread) => [thread.id, thread]));
-    // Failures are cached too, so one broken repository costs one fetch per sweep.
-    const refreshedDefaultRefs = new Map<string, Map<string, Exit.Exit<void, GitCommandError>>>();
-    const defaultBranches = new Map<string, string | null>();
     // Threads may store one checkout through different symlinked spellings; compare real paths.
     // Keys are only compared, never opened, so they take pathKey's Windows case folding.
     const canonicalPaths = new Map<string, string>();
@@ -1266,9 +1261,14 @@ const make = Effect.gen(function* () {
                 ),
               ),
     );
+    const snapshot = yield* readThreads();
+    const threadsById = new Map(snapshot.threads.map((thread) => [thread.id, thread]));
     const projectsById = new Map(snapshot.projects.map((entry) => [entry.id, entry]));
     // Pre-lease screening caches project realPaths per sweep; under-lease checks always resolve afresh.
     const projectRealPaths = new Map<string, string>();
+    // Failures are cached too, so one broken repository costs one fetch per sweep.
+    const refreshedDefaultRefs = new Map<string, Map<string, Exit.Exit<void, GitCommandError>>>();
+    const defaultBranches = new Map<string, string | null>();
     // A cwd in a deleted folder cannot be resolved, so stored spellings are compared too.
     const occupies = Effect.fnUntraced(function* (
       worktreePaths: ReadonlyArray<string>,

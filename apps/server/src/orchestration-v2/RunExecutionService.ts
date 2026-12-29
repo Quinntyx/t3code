@@ -658,6 +658,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
   >;
   readonly relatedThreadIds?: ReadonlyArray<ThreadId>;
   readonly relatedProviderThreadIds?: ReadonlyArray<ProviderThreadId>;
+  readonly readLatestProviderTurnOrdinal?: ProviderAdapter.ProviderAdapterV2TurnInput["readLatestProviderTurnOrdinal"];
   readonly shouldStartProviderTurn?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly shouldFinalizeRun?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
@@ -1003,6 +1004,9 @@ export const layer: Layer.Layer<
                     providerInstanceId: input.run.providerInstanceId,
                     occurredAt: completedAt,
                     payload: makeProviderFailureTurnItem({
+                      ...(input.terminal.failureItemId === undefined
+                        ? {}
+                        : { id: input.terminal.failureItemId }),
                       driver: input.terminal.driver,
                       threadId: input.run.threadId,
                       runId: input.run.id,
@@ -2379,6 +2383,9 @@ export const layer: Layer.Layer<
           ...(input.loadPendingCompaction === undefined
             ? {}
             : { loadPendingCompaction: input.loadPendingCompaction }),
+          ...(input.readLatestProviderTurnOrdinal === undefined
+            ? {}
+            : { readLatestProviderTurnOrdinal: input.readLatestProviderTurnOrdinal }),
         };
         const compact =
           input.message.attachments.length === 0 &&

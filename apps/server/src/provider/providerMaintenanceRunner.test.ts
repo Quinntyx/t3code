@@ -209,6 +209,7 @@ function makeRegistry(
       refreshInstance: () => Ref.get(providersRef),
       reloadSecretsAndRefresh: () => Ref.get(providersRef),
       applySecretAndRefresh: () => Ref.get(providersRef),
+      prepareUpdate: () => Effect.void,
       refreshAfterUpdate: () => {
         const version = options?.installedVersionAfterUpdate;
         if (version === undefined) {
@@ -224,6 +225,7 @@ function makeRegistry(
       refreshWorkspaceSnapshot: () => Ref.get(providersRef),
       invalidateModelCaches: () => Effect.void,
       refreshModelCatalog: Effect.void,
+      refreshUsageLimits: () => Effect.void,
       getProviderMaintenanceCapabilitiesForInstance: (_instanceId, provider) =>
         Effect.succeed(lifecycleFor(provider)),
       setProviderMaintenanceActionState,
@@ -517,6 +519,7 @@ describe("providerMaintenanceRunner", () => {
         const { registry, providersRef } = yield* makeRegistry(baseNativeCliProvider);
         const updater = yield* makeTestRunner({
           ...registry,
+          prepareUpdate: () => Effect.void,
           refreshAfterUpdate: () =>
             Ref.updateAndGet(providersRef, (providers) =>
               providers.map((provider) => ({ ...provider, installed: true, version: null })),
@@ -1092,6 +1095,7 @@ describe("providerMaintenanceRunner", () => {
 
   it.effect("holds every instance that shares the updated installation", () => {
     const CODEX_WORK_INSTANCE_ID = ProviderInstanceId.make("codex_work");
+    const localAccount = ProviderInstanceId.make("codex_local_account");
     const updateStarted = Deferred.makeUnsafe<void>();
     const log: Array<string> = [];
     return Effect.gen(function* () {
@@ -1099,12 +1103,21 @@ describe("providerMaintenanceRunner", () => {
         [
           baseProvider,
           { ...baseProvider, instanceId: CODEX_WORK_INSTANCE_ID },
+          { ...baseProvider, instanceId: localAccount },
           baseOpenCodeProvider,
         ],
         { installedVersionAfterUpdate: "1.0.0" },
       );
       // OpenCode installs into the same npm prefix, so it shares the lock key but not the package.
-      const updater = yield* makeTestRunner(registry);
+      const updater = yield* makeTestRunner({
+        ...registry,
+        getProviderMaintenanceCapabilitiesForInstance: (instanceId, provider) =>
+          Effect.succeed({
+            ...lifecycleFor(provider),
+            ...(instanceId === localAccount ? { update: null } : {}),
+            ...(instanceId === CODEX_WORK_INSTANCE_ID ? {} : { installPath: "/bin/codex" }),
+          }),
+      });
       const gate = yield* ProviderInstallationGate.ProviderInstallationGate;
 
       const update = yield* updater.updateProvider(CODEX_DRIVER).pipe(Effect.forkScoped);
@@ -1113,6 +1126,12 @@ describe("providerMaintenanceRunner", () => {
         .execute(
           CODEX_WORK_INSTANCE_ID,
           Effect.sync(() => log.push("shared installation ran")),
+        )
+        .pipe(Effect.forkScoped);
+      const local = yield* gate
+        .execute(
+          localAccount,
+          Effect.sync(() => log.push("local installation ran")),
         )
         .pipe(Effect.forkScoped);
       const other = yield* gate
@@ -1124,11 +1143,12 @@ describe("providerMaintenanceRunner", () => {
       yield* TestClock.adjust("1 minute");
       yield* Fiber.join(update);
       yield* Fiber.join(shared);
+      yield* Fiber.join(local);
       yield* Fiber.join(other);
 
-      assert.deepStrictEqual(log, [
-        "other driver ran",
-        "update command exited",
+      assert.deepStrictEqual(log.slice(0, 2), ["other driver ran", "update command exited"]);
+      assert.deepStrictEqual(log.slice(2).sort(), [
+        "local installation ran",
         "shared installation ran",
       ]);
     }).pipe(
@@ -1352,6 +1372,7 @@ it.effect.each([
               })),
             ),
           getProviderMaintenanceCapabilitiesForInstance: () => Effect.succeed(pinnedCapabilities),
+          prepareUpdate: () => Effect.void,
           refreshAfterUpdate: () =>
             Effect.gen(function* () {
               assert.strictEqual(calls.length, 1);

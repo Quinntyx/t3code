@@ -1,4 +1,4 @@
-import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
+import { classifyCodexManagedError, isCodexRejectedAudioInput } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
@@ -8,6 +8,7 @@ import {
   idleCompactionOf,
   isVerifiedHumanMessage,
   latestProviderTurnForAttempt,
+
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ConversationMessage,
@@ -72,6 +73,7 @@ import {
 import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { restartSteerPrompt } from "./restartSteerPrompt.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -426,6 +428,7 @@ export interface ProviderTurnStartServiceV2Shape {
     readonly runId: RunId;
     readonly attemptId: RunAttemptId;
     readonly rootNodeId: NodeId;
+    readonly message?: string;
   }) => Effect.Effect<void, ProviderTurnStartError | ProviderTurnStartRunStateMissingError>;
 }
 
@@ -508,6 +511,26 @@ export const layer: Layer.Layer<
               }),
             ),
             Effect.catchCause(() => Effect.succeed(input.inheritedBackgroundTurnItems)),
+          ),
+        readLatestProviderTurnOrdinal: (turn: {
+          readonly threadId: ThreadId;
+          readonly providerThreadId: OrchestrationV2ProviderThread["id"];
+        }) =>
+          projectionStore.getThreadRecords(turn.threadId, ["providerTurns"]).pipe(
+            Effect.map((records) =>
+              Math.max(
+                0,
+                ...records.providerTurns
+                  .filter((stored) => stored.providerThreadId === turn.providerThreadId)
+                  .map((stored) => stored.ordinal),
+              ),
+            ),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to read stored provider turn ordinals.", {
+                threadId: turn.threadId,
+                cause,
+              }).pipe(Effect.as(0)),
+            ),
           ),
         shouldStartProviderTurn: () => isCurrentAttemptInStatus("running"),
         shouldFinalizeRun: () => isCurrentAttemptIn(["starting", "running"]),
@@ -1332,16 +1355,26 @@ export const layer: Layer.Layer<
           ? (yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null)))
               ?.proceduralPromptMaxChars
           : undefined;
+      const { promptText, promptAttachments, carriedSteerMessageIds } = yield* restartSteerPrompt({
+        attempt,
+        attempts: projection.attempts,
+        providerMessage,
+        manualResume,
+        supportsReceipts: session.supportsRestartSteerReceipts?.() === true,
+      }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
       // Part of the user text, so every way a turn starts carries it, after the user's own words.
-      const userText = yield* assembleProviderMessageText({
-        threadId: input.threadId,
-        message: providerMessage,
-        requiredSuffix,
-        maxChars,
-        attachmentsDir: serverConfig.attachmentsDir,
-        fileSystem,
-        path,
-      });
+      const userText =
+        carriedSteerMessageIds.length === 0
+          ? yield* assembleProviderMessageText({
+              threadId: input.threadId,
+              message: providerMessage,
+              requiredSuffix,
+              maxChars,
+              attachmentsDir: serverConfig.attachmentsDir,
+              fileSystem,
+              path,
+            })
+          : `${promptText}${requiredSuffix === undefined || requiredSuffix.length === 0 ? "" : `\n\n${requiredSuffix}`}`;
       // The provider turn marks cancellation work delivered; restart continuations use their own text or resume natively.
       const noteContinuation = isRestartNoteContinuation(
         run,
@@ -1547,7 +1580,7 @@ export const layer: Layer.Layer<
               tokenCap,
               modelContextWindow,
               userText: restartNote === "" ? userText : `${restartNote}\n\n${userText}`,
-              attachments: providerMessage.attachments,
+              attachments: promptAttachments,
               providerThread: budgetProviderThread,
               nativeContextEstimate:
                 budgetProviderThread.contextUsage?.usedTokens === undefined
@@ -2029,13 +2062,16 @@ export const layer: Layer.Layer<
           )
             return false;
           // The native resume RPC can succeed while persisted input still rejects every turn.
-          return (yield* projectionStore.getTurnStartHistory(input.threadId, [previous.id])).some(
+          return (yield* projectionStore.getNodeErrorItems(
+            input.threadId,
+            previous.id,
+            previous.rootNodeId,
+          )).some(
             (item) =>
-              item.type === "error" &&
-              item.nodeId === previous.rootNodeId &&
-              (item.failure.code === "invalid_encrypted_content" ||
-                classifyCodexManagedError(item.failure.message)?.code ===
-                  "invalid_encrypted_content"),
+              item.failure.code === "invalid_encrypted_content" ||
+              classifyCodexManagedError(item.failure.message)?.code ===
+                "invalid_encrypted_content" ||
+              isCodexRejectedAudioInput(item.failure),
           );
         });
         // A fresh session would orphan background work still running on the native thread.
@@ -2082,6 +2118,18 @@ export const layer: Layer.Layer<
             (handoff) =>
               handoff.delivery?.nativeThreadId === providerThread.nativeThreadRef?.nativeId,
           );
+        // The failed start that this run retries can leave the thread loaded, and then no load
+        // tells the provider which run its restart load is for.
+        if (
+          run.restartContinuationOfRunId !== undefined &&
+          session.retryRestartLoad !== undefined
+        ) {
+          yield* session.retryRestartLoad({
+            providerThread,
+            runId: run.restartContinuationOfRunId,
+            retryRunId: run.id,
+          });
+        }
         const resumed = yield* Effect.result(
           uncertainDelivery ||
             (nativeSessionLacksKeptTurns && !nativeSessionUnprompted) ||
@@ -2105,6 +2153,9 @@ export const layer: Layer.Layer<
                 modelSelection: run.modelSelection,
                 runtimePolicy: resolvedRuntimePolicy,
                 importedNativeSession,
+                ...(run.restartContinuationOfRunId === undefined
+                  ? {}
+                  : { restartContinuationRunId: run.id }),
               }),
         );
         if (resumed._tag === "Success" && nativeSessionLacksKeptTurns) {
@@ -2730,6 +2781,7 @@ export const layer: Layer.Layer<
           (legacyInputRunIds.size > 0 &&
             sameNativeThread &&
             !acceptedAttempts.some((source) => source.nativeThreadId !== undefined)),
+        readLatestProviderTurnOrdinal: runControls.readLatestProviderTurnOrdinal,
         shouldStartProviderTurn: runControls.shouldStartProviderTurn,
         shouldFinalizeRun: runControls.shouldFinalizeRun,
         hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,
@@ -2746,7 +2798,8 @@ export const layer: Layer.Layer<
         message: {
           messageId: message.id,
           text: userText,
-          attachments: providerMessage.attachments,
+          attachments: promptAttachments,
+          ...(carriedSteerMessageIds.length === 0 ? {} : { carriedSteerMessageIds }),
           createdBy: message.createdBy,
           creationSource: message.creationSource,
           ...(message.triggerEventId === undefined
@@ -2842,7 +2895,7 @@ export const layer: Layer.Layer<
           ),
       ),
       failStartingRun: Effect.fn("ProviderTurnStartService.failStartingRun")(
-        function* ({ threadId, runId, attemptId, rootNodeId }) {
+        function* ({ threadId, runId, attemptId, rootNodeId, message }) {
           const projection = yield* projectionStore.getTurnStartContext(threadId, runId);
           const run = projection.runs.find((candidate) => candidate.id === runId);
           if (
@@ -2872,7 +2925,7 @@ export const layer: Layer.Layer<
             item: {
               type: "error",
               title: "Turn failed to start",
-              failure: makeProviderFailure({ message: START_GAVE_UP_MESSAGE }),
+              failure: makeProviderFailure({ message: message ?? START_GAVE_UP_MESSAGE }),
             },
           });
         },

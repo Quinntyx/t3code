@@ -49,6 +49,8 @@ class HostedChild
   started = false;
   /** No longer awaited: its spawn failed, timed out or it exited. */
   settled = false;
+  /** Its reply was late; kill the process if it starts and ignore its handoff. */
+  abandoned = false;
   readonly launcher: Launcher;
   /** The fds requested as pipes, each of which must arrive before the child counts as started. */
   readonly pipes: ReadonlyArray<number>;
@@ -122,6 +124,8 @@ interface Launcher {
   closed: boolean;
   /** Counts messages from the launcher, so a slow server is not mistaken for a hung launcher. */
   heard: number;
+  /** Replaced after a late spawn reply; its running children keep using it until they exit. */
+  retired: boolean;
 }
 
 const syncRef = (launcher: Launcher) => {
@@ -218,6 +222,18 @@ export const make = Effect.fn("ProcessLauncher.make")(function* (
       socket?.destroy();
       return;
     }
+    if (child.abandoned) {
+      if (event.type === "pid") {
+        killGroup(event.pid);
+      } else if (event.type === "stdio") {
+        socket?.destroy();
+      } else if (event.type === "exit" || event.type === "error") {
+        launcher.children.delete(event.id);
+        syncRef(launcher);
+        if (launcher.retired && launcher.children.size === 0) close(launcher);
+      }
+      return;
+    }
     switch (event.type) {
       case "stdio":
         if (child.settled) socket?.destroy();
@@ -249,11 +265,13 @@ export const make = Effect.fn("ProcessLauncher.make")(function* (
         launcher.children.delete(event.id);
         syncRef(launcher);
         if (!child.settled) child.exit(event.code, event.signal);
+        if (launcher.retired && launcher.children.size === 0) close(launcher);
         break;
       case "error":
         if (child.pid !== undefined || child.settled) break;
         launcher.children.delete(event.id);
         syncRef(launcher);
+        if (launcher.retired && launcher.children.size === 0) close(launcher);
         child.fail(Object.assign(new Error(event.error.message), event.error));
         break;
     }
@@ -284,6 +302,7 @@ export const make = Effect.fn("ProcessLauncher.make")(function* (
       ready: Deferred.makeUnsafe(),
       closed: false,
       heard: 0,
+      retired: false,
     };
     worker.unref();
     worker.channel?.unref();
@@ -295,6 +314,25 @@ export const make = Effect.fn("ProcessLauncher.make")(function* (
     worker.once("exit", () => close(launcher));
     current = launcher;
     return launcher;
+  };
+
+  // A late reply fails only its own spawn; a slow launcher is not a dead one, so its running
+  // children keep going. With no other child it is stopped, since nothing else depends on it.
+  const abandonSpawn = (launcher: Launcher, id: number, child: HostedChild) => {
+    if (launcher.children.size <= 1) {
+      close(launcher, true);
+      return;
+    }
+    child.abandoned = true;
+    if (child.pid !== undefined) killGroup(child.pid);
+    for (const stream of child.stdio) stream?.destroy();
+    child.fail(
+      Object.assign(new Error(`The process launcher did not respond to spawn ${id}.`), {
+        code: "ETIMEDOUT",
+      }),
+    );
+    launcher.retired = true;
+    if (current === launcher) current = undefined;
   };
 
   const spawnProcess = (
@@ -334,7 +372,7 @@ export const make = Effect.fn("ProcessLauncher.make")(function* (
         () =>
           setImmediate(() => {
             if (child.started || child.settled) return;
-            if (launcher.heard === heard) close(launcher, true);
+            if (launcher.heard === heard) abandonSpawn(launcher, id, child);
             else watch(launcher.heard);
           }),
         Duration.toMillis(replyTimeout),

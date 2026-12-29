@@ -144,6 +144,7 @@ function makeTestAdapter(input: {
   // ACP cannot truncate, so its rollback answers with a fresh, empty native session.
   readonly rollback?: "truncates" | "replaces_native_thread";
   readonly beforeForcedNativeThread?: Effect.Effect<void>;
+  readonly unloadThread?: ProviderAdapter.ProviderAdapterV2SessionRuntime["unloadThread"];
 }): ProviderAdapter.ProviderAdapterV2["Service"] {
   return {
     instanceId: input.instanceId,
@@ -186,6 +187,7 @@ function makeTestAdapter(input: {
           providerSessionId: sessionInput.providerSessionId,
           providerSession,
           events: Stream.fromPubSub(events),
+          ...(input.unloadThread === undefined ? {} : { unloadThread: input.unloadThread }),
           ...(input.backgroundTasksEndWithProcess === undefined
             ? {}
             : { backgroundTasksEndWithProcess: input.backgroundTasksEndWithProcess }),
@@ -1680,7 +1682,8 @@ describe("orchestration v2 provider switching", () => {
     "other-error",
     "repaired-native",
     "background",
-  ] as const)("recovers invalid encrypted Codex history on the next prompt: %s", (scenario) =>
+    "audio-too-long",
+  ] as const)("recovers rejected Codex history on the next prompt: %s", (scenario) =>
     Effect.scoped(
       Effect.gen(function* () {
         const cwd = yield* checkpointWorkspace("codex-rejected-history");
@@ -1694,7 +1697,9 @@ describe("orchestration v2 provider switching", () => {
             ? "other"
             : scenario === "other-error"
               ? "serverOverloaded"
-              : "invalid_encrypted_content";
+              : scenario === "audio-too-long"
+                ? "badRequest"
+                : "invalid_encrypted_content";
         const registry = ProviderAdapterRegistry.layerFromAdapters([
           makeTestAdapter({
             instanceId: CODEX_MODEL_SELECTION.instanceId,
@@ -1718,7 +1723,9 @@ describe("orchestration v2 provider switching", () => {
                         message: "Encrypted content could not be verified",
                       },
                     })
-                  : "Encrypted content could not be verified",
+                  : scenario === "audio-too-long"
+                    ? "The audio input is too long. Please remove or replace the affected audio attachment and try again."
+                    : "Encrypted content could not be verified",
               class: "provider_error",
             }),
             responseByRunOrdinal: { 1: "BASELINE_OK", 3: "RECOVERY_OK", 4: "FOLLOWUP_OK" },
@@ -3989,10 +3996,17 @@ describe("orchestration v2 provider switching", () => {
     }),
   );
 
-  it.live("resumes a queued account switch without requiring a portable handoff", () =>
+  it.live.each([
+    {
+      name: "resumes a queued account switch without requiring a portable handoff",
+      released: true,
+    },
+    { name: "rejects a queued account switch when the old writer does not close", released: false },
+  ])("$name", ({ released }) =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("queued-account-switch");
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const destinationSessions = yield* Ref.make<ReadonlyArray<string>>([]);
       const started = yield* Deferred.make<void>();
       const alternateSelection: ModelSelection = {
         ...CODEX_MODEL_SELECTION,
@@ -4011,6 +4025,15 @@ describe("orchestration v2 provider switching", () => {
           responseByRunOrdinal: {},
           capturedTurns,
           holdFirstTurn: started,
+          unloadThread: ({ awaitClosed }) =>
+            !released && awaitClosed
+              ? Effect.fail(
+                  new ProviderAdapter.ProviderAdapterProtocolError({
+                    driver: CODEX_DRIVER,
+                    detail: "The source thread never closed.",
+                  }),
+                )
+              : Effect.void,
         }),
         makeTestAdapter({
           instanceId: alternateSelection.instanceId,
@@ -4019,6 +4042,7 @@ describe("orchestration v2 provider switching", () => {
           modelSelection: alternateSelection,
           responseByRunOrdinal: { 2: "Alternate account complete" },
           capturedTurns,
+          runtimeStarts: destinationSessions,
         }),
       ];
       const layerRegistry = Layer.succeed(
@@ -4055,6 +4079,7 @@ describe("orchestration v2 provider switching", () => {
       const projection = yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
         yield* orchestrator.dispatch({
           type: "thread.create",
@@ -4125,11 +4150,21 @@ describe("orchestration v2 provider switching", () => {
             (event) =>
               event.event.type === "run.updated" &&
               event.event.runId === queued.runs[1]?.id &&
-              event.event.payload.status === "completed",
+              event.event.payload.status === (released ? "completed" : "failed"),
           ),
           Stream.runHead,
         );
         yield* worker.drain();
+        const effects = yield* outbox.listByCommandId(
+          CommandId.make(`command:system:start-queued:${queued.runs[1]!.id}`),
+        );
+        const detach = effects.find((effect) => effect.request.type === "provider-session.detach");
+        assert.deepEqual(
+          detach?.request.type === "provider-session.detach"
+            ? detach.request.handoffProviderThread?.nativeThreadRef
+            : undefined,
+          sourceNativeRef,
+        );
         const delivered = yield* orchestrator.getThreadProjection(queuedThreadId);
         const targetNativeRef = delivered.providerThreads.find(
           (providerThread) => providerThread.id === delivered.runs[1]?.providerThreadId,
@@ -4159,14 +4194,15 @@ describe("orchestration v2 provider switching", () => {
         projection.runs.map((run) => [run.providerInstanceId, run.status]),
         [
           [CODEX_MODEL_SELECTION.instanceId, "completed"],
-          [alternateSelection.instanceId, "completed"],
+          [alternateSelection.instanceId, released ? "completed" : "failed"],
         ],
       );
       assert.lengthOf(projection.contextHandoffs, 0);
       assert.deepEqual(
         (yield* Ref.get(capturedTurns)).map((turn) => turn.text),
-        ["First account turn", "Alternate account turn"],
+        released ? ["First account turn", "Alternate account turn"] : ["First account turn"],
       );
+      assert.lengthOf(yield* Ref.get(destinationSessions), released ? 1 : 0);
     }),
   );
 

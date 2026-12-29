@@ -70,7 +70,14 @@ by the permission mode. See [ACP Registry permissions](./providers-acp.md#permis
 
 In **Full access**, commands that Codex's dangerous-command check would ask about run without
 asking. Codex still asks before network access its managed network settings don't allow, unless
-you already allowed commands for the session.
+you already allowed commands for the session. Codex offers only the modes your organization's
+`requirements.toml` or device management allows. If it rules out `danger-full-access`, **Full
+access** is unavailable and a thread already set to it runs in **Supervised**; if it also rules out
+`read-only`, pick a mode Codex offers. This covers sandbox requirements only, not approval-policy
+requirements, and when Codex can't report its requirements every mode stays offered.
+
+In **Auto**, Claude asks you about the actions its review leaves open. Where Claude's settings turn
+its Auto mode off, or the model has none, a Claude thread set to **Auto** asks like **Supervised**.
 
 Claude can still ask in **Full access** when its settings disable bypass permissions or require
 approval for an action. Dangerous-removal safety checks in bypass mode reject the command with

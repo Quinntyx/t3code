@@ -6,6 +6,7 @@ import {
   BUNDLED_CLAUDE_MODEL_CATALOG,
   capClaudeCatalogEffort,
   type ClaudeModelCatalog,
+  claudeReportedModels,
   formatClaudeVersionUpgradeMessage,
   getClaudeCatalogModelCapabilities,
   normalizeClaudeCatalogEffort,
@@ -206,6 +207,74 @@ describe("Claude model catalog", () => {
       "claude-synthetic-next[large]",
     );
   });
+
+  it("counts a configured gateway alias as reported even when it resolves to a catalog model", () => {
+    const catalog = catalogFromManifest(manifest());
+    const reported = [
+      {
+        value: "gateway/current[1m]",
+        resolvedModel: "claude-synthetic-next",
+        displayName: "Current",
+        description: "",
+      },
+    ];
+
+    assert.deepStrictEqual(claudeReportedModels(catalog, ["GATEWAY/current"], reported), {
+      models: [],
+      hasNonCatalogModels: true,
+    });
+    assert.deepStrictEqual(claudeReportedModels(catalog, [], reported), {
+      models: [],
+      hasNonCatalogModels: false,
+    });
+  });
+
+  it("lists a modelPicker model that the family aliases resolve to", () => {
+    // Claude Code 2.1.337 folds the picker row into opus/sonnet/haiku when ANTHROPIC_DEFAULT_*_MODEL names it.
+    const reported = [
+      { value: "default", resolvedModel: "codex-2/gpt-6.1-sol[1m]", displayName: "Default" },
+      { value: "opus", resolvedModel: "codex-2/gpt-6.1-sol", displayName: "codex-2/gpt-6.1-sol" },
+      { value: "sonnet", resolvedModel: "codex-2/gpt-6.1-sol", displayName: "codex-2/gpt-6.1-sol" },
+      { value: "haiku", resolvedModel: "codex-2/gpt-6.1-sol", displayName: "codex-2/gpt-6.1-sol" },
+      {
+        value: "codex-2/gpt-6-astra",
+        resolvedModel: "codex-2/gpt-6-astra",
+        displayName: "codex-2/gpt-6-astra",
+      },
+    ].map((model) => ({ ...model, description: "" }));
+
+    const slugs = claudeReportedModels(BUNDLED_CLAUDE_MODEL_CATALOG, [], reported).models.map(
+      (model) => model.slug,
+    );
+
+    assert.include(slugs, "codex-2/gpt-6-astra");
+    assert.include(slugs, "codex-2/gpt-6.1-sol");
+  });
+
+  it.each([
+    ["synthetic", "gateway/current", ["synthetic"], true],
+    ["synthetic", "gateway/current", ["gateway/current"], true],
+    ["synthetic", "gateway/current", [], false],
+    ["synthetic", "", ["synthetic"], false],
+    ["synthetic", "SYNTHETIC[1m]", ["synthetic"], false],
+    ["synthetic", "claude-synthetic-next", ["synthetic"], false],
+    ["synthetic", "global.anthropic.claude-synthetic-next-v1:0[1m]", ["synthetic"], false],
+    ["sonnet", "gateway/current", ["sonnet"], false],
+    ["sonnet", "gateway/current", ["gateway/current"], false],
+    ["sonnet", "global.anthropic.claude-sonnet-5-5[1m]", ["sonnet"], false],
+  ])(
+    "checks gateway inventory for %s resolving to %s with custom models %j",
+    (value, resolvedModel, customModels, hasNonCatalogModels) => {
+      const catalog =
+        value === "sonnet" ? BUNDLED_CLAUDE_MODEL_CATALOG : catalogFromManifest(manifest());
+      const reported = [{ value, resolvedModel, displayName: "", description: "" }];
+
+      assert.strictEqual(
+        claudeReportedModels(catalog, customModels, reported).hasNonCatalogModels,
+        hasNonCatalogModels,
+      );
+    },
+  );
 
   it("appends custom models with their own descriptors and keeps bare slugs opaque", () => {
     const catalog = scopeClaudeModelCatalog(catalogFromManifest(manifest()), [

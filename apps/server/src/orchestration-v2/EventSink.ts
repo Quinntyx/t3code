@@ -467,7 +467,6 @@ const layerBase: Layer.Layer<
       }
       return event;
     });
-
     const normalizeEvents = (
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
       moveTurnItemToEnd?: OrchestrationV2TurnItem["id"],
