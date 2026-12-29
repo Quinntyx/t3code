@@ -91,6 +91,9 @@ describe("V2 preview upgrade", () => {
         [108, "AgentFeedback"],
         [109, "IssueTrackerAccounts"],
         [110, "Workflows"],
+        [116, "ForkHistoryMembership"],
+        [133, "StripStoredToolOutputImageBytes"],
+        [139, "TurnItemFoldPlanningIndexes"],
         ...forkMigrationManifest,
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
@@ -225,6 +228,9 @@ describe("V2 preview upgrade", () => {
         [108, "AgentFeedback"],
         [109, "IssueTrackerAccounts"],
         [110, "Workflows"],
+        [116, "ForkHistoryMembership"],
+        [133, "StripStoredToolOutputImageBytes"],
+        [139, "TurnItemFoldPlanningIndexes"],
         ...forkMigrationManifest,
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),

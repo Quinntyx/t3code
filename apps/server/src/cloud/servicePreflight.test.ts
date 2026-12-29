@@ -6,11 +6,8 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
-import {
-  BUILD_MIGRATION_HEAD,
-  databaseMigrationHead,
-} from "../persistence/databaseMigrationHead.ts";
-import { migrationManifest } from "../persistence/Migrations.ts";
+import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
+import { BUILD_MIGRATION_HEAD, migrationManifest } from "../persistence/Migrations.ts";
 
 import { runServicePreflight } from "./servicePreflight.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
@@ -141,7 +138,7 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
         invalidForkPreflight.status === "blocked" ? invalidForkPreflight.reason : "",
       ).toContain("83_CommandReadIndexes");
 
-      const newerId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
+      const newerId = BUILD_MIGRATION_HEAD + 1;
       db.exec("DELETE FROM effect_sql_migrations WHERE migration_id >= 111");
       for (const last of ["AwaitedEventListenersIndex", "ProxyUsageRequests"]) {
         for (const [index, name] of [
