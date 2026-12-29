@@ -497,6 +497,7 @@ const make = Effect.gen(function* () {
 
   const forgeFailure = (error: { readonly message: string }) =>
     new PullRequestForgeError({ detail: error.message, cause: error });
+  const isPullRequestNotOpened = Schema.is(GitManager.GitPullRequestNotOpenedError);
 
   /** A login or org/team, matched to the host's own reviewer id. */
   const reviewerNamed = (ref: PullRequestRef, name: string) =>
@@ -578,7 +579,10 @@ const make = Effect.gen(function* () {
     const branchRepository =
       project.repositoryIdentity == null
         ? undefined
-        : (sourceControlDefinitions.repositorySelector(project.repositoryIdentity) ?? undefined);
+        : ((String(project.repositoryIdentity.provider ?? "") === "azure-devops"
+            ? project.repositoryIdentity.displayName?.toLowerCase()
+            : sourceControlDefinitions.repositorySelector(project.repositoryIdentity)) ??
+          undefined);
     const named =
       input.number !== undefined
         ? { number: input.number, repository: input.repository ?? branchRepository }
@@ -628,25 +632,20 @@ const make = Effect.gen(function* () {
 
   const readSections = Effect.fn("PullRequestsToolkit.readSections")(function* (
     ref: PullRequestRef,
+    cwd: string,
     sections: ReadonlyArray<PullRequestReadSection>,
     includeResolved: boolean,
     cursor: ReadCursor | undefined,
   ) {
     const wants = (section: PullRequestReadSection) => sections.includes(section);
     const diffCursor = cursor !== undefined && "diff" in cursor ? cursor.diff : undefined;
-    const [detail, activity, diff] = yield* Effect.all(
-      [
-        // Agents pin merges to this headSha, so it must not come from a stale snapshot.
-        pullRequests.detail({ ...ref, allowStale: false }),
-        pullRequests.activity(ref),
-        wants("diff")
-          ? pullRequests
-              .diff({ ...ref, ...(diffCursor === undefined ? {} : { cursor: diffCursor }) })
-              .pipe(Effect.asSome)
-          : Effect.succeedNone,
-      ],
-      { concurrency: "unbounded" },
-    ).pipe(Effect.mapError(forgeFailure));
+    const { detail, activity, diff } = yield* git
+      .pullRequestRead({
+        cwd,
+        reference: ref,
+        diff: wants("diff") ? { cursor: diffCursor } : undefined,
+      })
+      .pipe(Effect.mapError(forgeFailure));
     const wantsThreads = wants("threads");
     const wantsComments = wants("comments");
     const page =
@@ -1029,7 +1028,7 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const cursor =
           input.cursor === undefined ? undefined : yield* readCursors.decode(input.cursor);
-        const { target, ref } = yield* locate(input);
+        const { thread, project, target, ref } = yield* locate(input);
         // A cursor continues the one section it came from, with that read's options.
         const sections: ReadonlyArray<PullRequestReadSection> =
           cursor === undefined
@@ -1046,7 +1045,13 @@ const make = Effect.gen(function* () {
             : input.includeResolved === true;
         return {
           ...identityOf(target),
-          ...(yield* readSections(ref, sections, includeResolved, cursor)),
+          ...(yield* readSections(
+            ref,
+            thread.worktreePath ?? project.workspaceRoot,
+            sections,
+            includeResolved,
+            cursor,
+          )),
         };
       }),
     ),
@@ -1117,7 +1122,14 @@ const make = Effect.gen(function* () {
             })
             .pipe(
               Effect.mapError((error) =>
-                isPushHooksUnapproved(error) ? error : forgeFailure(error),
+                isPushHooksUnapproved(error)
+                  ? error
+                  : isPullRequestNotOpened(error)
+                    ? new PullRequestForgeError({
+                        detail: `${error.message} ${error.cause.message}`,
+                        cause: error,
+                      })
+                    : forgeFailure(error),
               ),
             );
         // The repository's push hooks are its owner's code. Below Full access the agent's own
@@ -1184,16 +1196,22 @@ const make = Effect.gen(function* () {
           : createOnceApproved;
         if (created.url === undefined) {
           return yield* new PullRequestForgeError({
-            detail:
-              "The host accepted the PR but does not list it yet. Find it with pull_request_list.",
+            detail: `The host accepted the PR but does not list it yet. Find it with pull_request_list.${created.notDrafted === undefined ? "" : " It was not made a draft."}`,
           });
         }
         const target = yield* resolveTarget({ url: created.url }, project);
         yield* linkToThread(thread, target);
+        const note =
+          created.notDrafted === undefined
+            ? undefined
+            : `It is open, and was not made a draft: ${created.notDrafted} Say so, and leave it open.`;
+        const combinedNote =
+          [note, hooksSkipped ? PUSH_HOOKS_SKIPPED : undefined].filter(Boolean).join(" ") ||
+          undefined;
         return {
           ...identityOf(target),
           created: created.status === "created",
-          ...(hooksSkipped ? { note: PUSH_HOOKS_SKIPPED } : {}),
+          ...(combinedNote === undefined ? {} : { note: combinedNote }),
           ...(thread.lineage.relationshipToParent === "subagent"
             ? { next: CHILD_PULL_REQUEST_REPORT_NEXT }
             : {}),
@@ -1359,10 +1377,18 @@ const make = Effect.gen(function* () {
             })
             .pipe(Effect.mapError(forgeFailure));
         }
-        const after = yield* pullRequests
-          .summary({ ...ref, allowStale: false })
-          .pipe(Effect.mapError(forgeFailure));
-        return { ...identityOf(target), state: after.state };
+        // The host has acted by now, so a failed read is not a failed merge: an error here
+        // would invite a second merge.
+        return yield* pullRequests.summary({ ...ref, allowStale: false }).pipe(
+          Effect.match({
+            onSuccess: (after) => ({ ...identityOf(target), state: after.state }),
+            onFailure: (error) => ({
+              ...identityOf(target),
+              state: null,
+              note: `${input.auto === true ? "Auto-merge is on" : "The host accepted the merge"}, but reading the PR afterwards failed: ${error.message} Do not ${input.auto === true ? "enable it" : "merge"} again. pull_request_read shows its state.`,
+            }),
+          }),
+        );
       }),
     ),
     ci_logs: McpToolAccess.reads((input) =>

@@ -15,10 +15,10 @@ import type {
   ProjectId,
   ServerSettings,
   ServerSettingsError,
-  TerminalSummary,
   WorktreeCleanupRules,
   StorageCleanupReport,
   StorageCleanupReportEntry,
+  TaskFolder,
   ThreadId,
 } from "@t3tools/contracts";
 import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
@@ -340,14 +340,7 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const taskFolders = yield* TaskFolders.TaskFolders;
-  const liveTerminals = new Map<string, Map<string, TerminalSummary>>();
   const orphanSizes = new Map<string, number | null>();
-  const noteTerminal = (terminal: TerminalSummary) => {
-    const threadTerminals =
-      liveTerminals.get(terminal.threadId) ?? new Map<string, TerminalSummary>();
-    threadTerminals.set(terminal.terminalId, terminal);
-    liveTerminals.set(terminal.threadId, threadTerminals);
-  };
 
   const isWindows = yield* HostProcess.isWindows;
   const pathKey = (target: string) => {
@@ -1195,10 +1188,16 @@ const make = Effect.gen(function* () {
         branch: string | null,
         rules: WorktreeCleanupRules,
         settingsChanged: Effect.Effect<boolean, ServerSettingsError>,
+        expectedHead?: string,
       ) {
         const reason =
           (yield* worktreePathReason(checkoutPath)) ??
           ((yield* branchChanged(checkoutPath, branch)) ? "repository or branch changed" : null) ??
+          (expectedHead !== undefined &&
+          (yield* git.resolveCommit({ cwd: checkoutPath, revision: "HEAD" })).commitSha !==
+            expectedHead
+            ? "commit changed since check"
+            : null) ??
           (yield* localChangesReason(checkoutPath, rules));
         if (reason !== null) return { keep: reason, force: false, bytes: null };
         const { bytes, reason: measureReason } = yield* measureWorktree(checkoutPath, true);
@@ -1269,6 +1268,34 @@ const make = Effect.gen(function* () {
     // Failures are cached too, so one broken repository costs one fetch per sweep.
     const refreshedDefaultRefs = new Map<string, Map<string, Exit.Exit<void, GitCommandError>>>();
     const defaultBranches = new Map<string, string | null>();
+    const resolveDefaultBranch = Effect.fnUntraced(function* (
+      repositoryCwd: string,
+      remote: string,
+    ) {
+      const defaultBranchKey = `${repositoryCwd}\0${remote}`;
+      let branch = defaultBranches.get(defaultBranchKey);
+      if (branch !== undefined) return branch;
+      branch = yield* git.resolveDefaultBranchName(repositoryCwd, remote);
+      // Without a local HEAD ref, only the remote can identify its default;
+      // a conventional name may be a feature branch.
+      if (branch === null) {
+        branch = yield* git
+          .execute({
+            operation: "StorageCleanup.resolveDefaultBranch",
+            cwd: repositoryCwd,
+            args: ["ls-remote", "--symref", "--", remote, "HEAD"],
+            timeoutMs: 20_000,
+          })
+          .pipe(
+            Effect.map(
+              (result) => /^ref: refs\/heads\/(.+)\tHEAD\r?$/m.exec(result.stdout)?.[1] ?? null,
+            ),
+            Effect.orElseSucceed(() => null),
+          );
+      }
+      defaultBranches.set(defaultBranchKey, branch);
+      return branch;
+    });
     // A cwd in a deleted folder cannot be resolved, so stored spellings are compared too.
     const occupies = Effect.fnUntraced(function* (
       worktreePaths: ReadonlyArray<string>,
@@ -1289,9 +1316,7 @@ const make = Effect.gen(function* () {
       return false;
     });
     const hasTerminal = Effect.fnUntraced(function* (worktreePaths: ReadonlyArray<string>) {
-      for (const terminal of [...liveTerminals.values()].flatMap((entries) => [
-        ...entries.values(),
-      ])) {
+      for (const terminal of yield* terminals.listMetadata) {
         if (terminal.status !== "starting" && terminal.status !== "running") continue;
         if (
           (terminal.worktreePath !== null &&
@@ -1623,10 +1648,10 @@ const make = Effect.gen(function* () {
             }),
           );
         }
-        if (taskFolder !== null) {
-          // Merged and unchanged compare one branch with one default branch; a task folder has
-          // a repository per folder, so only age, settling and deletion remove it.
-          if (!eligible) return keep(notDueReason);
+        const removeTaskFolder = Effect.fnUntraced(function* (
+          taskFolder: TaskFolder,
+          trackedHeads: ReadonlyMap<string, string> | null = null,
+        ) {
           const blockedTaskFolder = yield* blockedSinceCheck(false);
           if (blockedTaskFolder !== null) return keep(blockedTaskFolder);
           return yield* withWorkspaceLease(
@@ -1648,6 +1673,7 @@ const make = Effect.gen(function* () {
                     thread.branch,
                     settings,
                     settingsChangedSinceCheck,
+                    trackedHeads?.get(checkout.worktreePath),
                   ).pipe(
                     Effect.tap(({ bytes }) =>
                       Effect.sync(() => checkoutBytes.set(checkout.worktreePath, bytes)),
@@ -1680,7 +1706,10 @@ const make = Effect.gen(function* () {
               });
             }),
           );
-        }
+        });
+        if (taskFolder !== null && eligible) return yield* removeTaskFolder(taskFolder);
+        if (taskFolder !== null && !taskFolder.projectIsWorktree) return keep(notDueReason);
+        if (taskFolder !== null && !(yield* fs.exists(worktreePath))) return;
         const pathReason = yield* worktreePathReason(worktreePath);
         if (pathReason !== null) return keep(pathReason);
         if (
@@ -1697,6 +1726,7 @@ const make = Effect.gen(function* () {
           return keep("repository or branch changed");
         }
         const head = yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" });
+        let trackedHeads: ReadonlyMap<string, string> | null = null;
         if (!eligible) {
           const repositoryCwd = path.resolve(project.workspaceRoot);
           const remotes = yield* git.execute({
@@ -1710,6 +1740,8 @@ const make = Effect.gen(function* () {
               : yield* git.resolvePrimaryRemoteName(repositoryCwd);
           let branch: string | null | undefined;
           let defaultRef: string;
+          // The project checkout has nothing of its own to ship and no pull request to wait for.
+          let trackedPullRequests = false;
           if (remote === null) {
             if (!unchangedApplies)
               return keep(
@@ -1727,30 +1759,7 @@ const make = Effect.gen(function* () {
             defaultRef = projectHead.stdout.trim();
             branch = defaultRef.slice("refs/heads/".length);
           } else {
-            const defaultBranchKey = `${repositoryCwd}\0${remote}`;
-            branch = defaultBranches.get(defaultBranchKey);
-            if (branch === undefined) {
-              branch = yield* git.resolveDefaultBranchName(repositoryCwd, remote);
-              // Without a local HEAD ref, only the remote can identify its default;
-              // a conventional name may be a feature branch.
-              if (branch === null) {
-                branch = yield* git
-                  .execute({
-                    operation: "StorageCleanup.resolveDefaultBranch",
-                    cwd: repositoryCwd,
-                    args: ["ls-remote", "--symref", "--", remote, "HEAD"],
-                    timeoutMs: 20_000,
-                  })
-                  .pipe(
-                    Effect.map(
-                      (result) =>
-                        /^ref: refs\/heads\/(.+)\tHEAD\r?$/m.exec(result.stdout)?.[1] ?? null,
-                    ),
-                    Effect.orElseSucceed(() => null),
-                  );
-              }
-              defaultBranches.set(defaultBranchKey, branch);
-            }
+            branch = yield* resolveDefaultBranch(repositoryCwd, remote);
             if (branch === null) return keep("default branch is unavailable");
             defaultRef = `refs/remotes/${remote}/${branch}`;
             const refreshed =
@@ -1829,6 +1838,56 @@ const make = Effect.gen(function* () {
               integrated,
             });
             if (eligible) removalReason = "pull request was merged";
+            trackedPullRequests = !eligible && pullRequest === null && integrated;
+          }
+          // A task's pull request can be in a tracked repository while the project checkout has
+          // no commits. Each tracked checkout with a pull request needs it merged at its HEAD.
+          if (trackedPullRequests && thread.branch !== null && taskFolder !== null) {
+            const merged = new Map<string, string>();
+            let unmerged = false;
+            for (const checkout of taskFolder.repositories) {
+              if (!(yield* fs.exists(checkout.worktreePath))) continue;
+              const checkoutRemotes = yield* git.execute({
+                operation: "StorageCleanup.listRemotes",
+                cwd: checkout.worktreePath,
+                args: ["remote"],
+              });
+              if (checkoutRemotes.stdout.trim() === "") continue;
+              unmerged = (yield* branchChanged(checkout.worktreePath, thread.branch)) !== false;
+              if (unmerged) break;
+              // Read before the lookup, so a commit made during it cannot pass as the merged one.
+              const checkoutHead = (yield* git.resolveCommit({
+                cwd: checkout.worktreePath,
+                revision: "HEAD",
+              })).commitSha;
+              const pullRequest = yield* gitManager.branchPullRequest(
+                { cwd: checkout.worktreePath, branch: thread.branch },
+                { refresh: true, includeHeadRepository: true },
+              );
+              if (pullRequest === null) continue;
+              const checkoutDefault =
+                pullRequest.state === "merged"
+                  ? yield* resolveDefaultBranch(
+                      checkout.repositoryPath,
+                      yield* git.resolvePrimaryRemoteName(checkout.repositoryPath),
+                    )
+                  : null;
+              unmerged =
+                checkoutDefault === null ||
+                !storageCleanupPullRequestMerged(pullRequest, {
+                  branch: thread.branch,
+                  defaultBranch: checkoutDefault,
+                  headSha: checkoutHead,
+                  integrated: false,
+                });
+              if (unmerged) break;
+              merged.set(checkout.worktreePath, checkoutHead);
+            }
+            if (!unmerged && merged.size > 0) {
+              eligible = true;
+              removalReason = "pull request was merged";
+              trackedHeads = merged;
+            }
           }
           // Squash and rebase merges leave a subagent's commits off the default branch, so
           // its work counts as shipped when a parent's merged pull request head contains it.
@@ -1867,6 +1926,7 @@ const make = Effect.gen(function* () {
             return keep(integrated ? notDueReason : "has commits beyond the project branch");
         }
         if (!eligible) return keep(notDueReason);
+        if (taskFolder !== null) return yield* removeTaskFolder(taskFolder, trackedHeads);
         // A full status walks the whole checkout, so only a removable worktree pays for it.
         const changes = yield* localChangesReason(worktreePath, settings);
         if (changes !== null) return keep(changes);
@@ -2236,21 +2296,6 @@ const make = Effect.gen(function* () {
   });
 
   const start = Effect.fn("StorageCleanup.start")(function* () {
-    const unsubscribe = yield* terminals.subscribeMetadata((event) =>
-      Effect.sync(() => {
-        if (event.type === "snapshot") {
-          liveTerminals.clear();
-          for (const terminal of event.terminals) noteTerminal(terminal);
-        } else if (event.type === "upsert") {
-          noteTerminal(event.terminal);
-        } else {
-          const threadTerminals = liveTerminals.get(event.threadId);
-          threadTerminals?.delete(event.terminalId);
-          if (threadTerminals?.size === 0) liveTerminals.delete(event.threadId);
-        }
-      }),
-    );
-    yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
     const changes = yield* settingsService.subscribeChanges;
     const events = engine.streamDomainEvents;
     let lastSettings = yield* settingsService.getSettings.pipe(Effect.orDie);

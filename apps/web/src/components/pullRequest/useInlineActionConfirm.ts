@@ -55,13 +55,14 @@ export function useInlineActionConfirm(scopeKey: string) {
 
   return {
     isArmed: (action: string) => active?.action === action,
-    props: (action: string, onConfirm: () => void) => ({
+    props: (action: string, onConfirm: () => void, onArm?: () => void) => ({
       ref: active?.action === action ? active.ref : undefined,
       onClick: (event: MouseEvent<HTMLElement>) => {
         if (active?.action === action && active.element === event.currentTarget) {
           setArmed(null);
           onConfirm();
         } else {
+          onArm?.();
           arm(action, event.currentTarget);
         }
       },
