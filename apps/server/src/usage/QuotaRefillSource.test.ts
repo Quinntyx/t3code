@@ -6,6 +6,7 @@ import {
   ProviderInstanceId,
   RunId,
   ThreadId,
+  UsageLimitSourceId,
   type ServerProvider,
   type ServerProviderUsageLimits,
   type UsageLimitSourceSnapshot,
@@ -43,6 +44,9 @@ import { matchesEventFilters } from "../bots/BotPrompts.ts";
 const NOW_ISO = "2026-12-05T12:00:00.000Z";
 const NOW_MS = Date.parse(NOW_ISO);
 const CLAUDE_ID = ProviderInstanceId.make("claudeAgent");
+const CODEX_ID = ProviderInstanceId.make("codex");
+const HUB_ORIGIN = "http://hub.example:8317";
+const HUB_SOURCE_ID = UsageLimitSourceId.make("hub");
 
 function makeWindow(overrides: Partial<ServerProviderUsageLimits["windows"][number]> = {}) {
   return {
@@ -352,6 +356,184 @@ function quotaRecoveryLayer(
     Layer.succeed(IdAllocator.IdAllocatorV2, {} as unknown as IdAllocator.IdAllocatorV2["Service"]),
   );
 }
+function makeHubCodexProvider(): ServerProvider {
+  return {
+    instanceId: CODEX_ID,
+    driver: ProviderDriverKind.make("codex"),
+    displayName: "Codex",
+    status: "ready",
+    enabled: true,
+    installed: true,
+    auth: { status: "authenticated", endpoint: `${HUB_ORIGIN}/v1` },
+    checkedAt: NOW_ISO,
+    models: [],
+    slashCommands: [],
+    skills: [],
+    usageRoutes: [],
+    usageLimits: {
+      checkedAt: NOW_ISO,
+      windows: [],
+      unavailable: { reason: "unsupported" },
+    },
+  } as unknown as ServerProvider;
+}
+
+function hubCodexWindow(id: "primary" | "secondary", usedPercent: number, resetsAt: string) {
+  return makeWindow({
+    id,
+    kind: id === "primary" ? "session" : "weekly",
+    label: id === "primary" ? "Session" : "Weekly",
+    usedPercent,
+    resetsAt,
+  });
+}
+
+function makeHubSource(
+  accounts: ReadonlyArray<{
+    readonly id: string;
+    readonly windows: ReadonlyArray<ServerProviderUsageLimits["windows"][number]>;
+  }>,
+  checkedAt = NOW_ISO,
+): UsageLimitSourceSnapshot {
+  return {
+    id: HUB_SOURCE_ID,
+    kind: "cliproxy",
+    label: "Hub",
+    origin: HUB_ORIGIN,
+    endpoint: HUB_ORIGIN,
+    checkedAt,
+    accounts: accounts.map((account) => ({
+      id: account.id,
+      driver: ProviderDriverKind.make("codex"),
+      email: `${account.id}@example.com`,
+      models: ["gpt-6.3-astra"],
+      usageLimits: { checkedAt, windows: [...account.windows] },
+    })),
+  };
+}
+
+function hubQuotaLayer(
+  providersRef: Ref.Ref<ReadonlyArray<ServerProvider>>,
+  sourcesRef: Ref.Ref<ReadonlyArray<UsageLimitSourceSnapshot>>,
+  failure?: {
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly resetAt?: string | null;
+  },
+) {
+  const nowDt = DateTime.makeUnsafe(Date.parse(NOW_ISO)) as DateTime.Utc;
+  const mockThreadManagement = Layer.mock(ThreadManagement.ThreadManagementService)({
+    getThreadRecords: (threadId) => {
+      if (failure === undefined || failure.threadId !== threadId) {
+        return Effect.succeed({
+          thread: {
+            id: threadId,
+            providerInstanceId: CODEX_ID,
+            deletedAt: null,
+            archivedAt: null,
+            settledOverride: null,
+            runtimeMode: "full-access",
+            interactionMode: "default" as const,
+            lineage: { parentThreadId: null },
+            activeProviderThreadId: null,
+            pullRequests: [],
+            awaitedEventListeners: [],
+            awaitedEventListenerIds: [],
+          },
+          runs: [],
+          turnItems: [],
+          runtimeRequests: [],
+          providerThreads: [],
+        } as never);
+      }
+      const { runId, resetAt } = failure;
+      return Effect.succeed({
+        thread: {
+          id: threadId,
+          providerInstanceId: CODEX_ID,
+          deletedAt: null,
+          archivedAt: null,
+          settledOverride: null,
+          runtimeMode: "full-access",
+          interactionMode: "default" as const,
+          lineage: { parentThreadId: null },
+          activeProviderThreadId: null,
+          pullRequests: [],
+          awaitedEventListeners: [],
+          awaitedEventListenerIds: [],
+        },
+        runs: [
+          {
+            id: runId,
+            ordinal: 1,
+            rootNodeId: null,
+            status: "failed" as const,
+            providerInstanceId: CODEX_ID,
+            modelSelection: { instanceId: CODEX_ID, model: "gpt-6.3-astra" },
+            startedAt: nowDt,
+            requestedAt: nowDt,
+            completedAt: nowDt,
+          },
+        ],
+        turnItems: [
+          {
+            id: `item:${runId}`,
+            runId,
+            nodeId: null,
+            ordinal: 1,
+            threadId,
+            type: "error" as const,
+            status: "failed" as const,
+            updatedAt: nowDt,
+            failure: {
+              class: "usage_limit" as const,
+              message: "Rate limit exceeded",
+              ...(resetAt === undefined ? {} : { resetAt }),
+            },
+          },
+        ],
+        runtimeRequests: [],
+        providerThreads: [],
+      } as never);
+    },
+    dispatch: () => Effect.succeed({ sequence: 1 } as never),
+  });
+  const baseBusLayer = EventBusService.layer.pipe(
+    Layer.provideMerge(BotDatabase.layerMemory),
+    Layer.provide(NodeCrypto.layer),
+    Layer.provide(mockThreadManagement),
+  );
+  return Layer.mergeAll(
+    baseBusLayer,
+    Layer.succeed(ProviderRegistry.ProviderRegistry, {
+      getProviders: Ref.get(providersRef),
+      streamChanges: Stream.empty,
+    } as unknown as ProviderRegistry.ProviderRegistry["Service"]),
+    Layer.succeed(UsageLimitSources.UsageLimitSources, {
+      current: Ref.get(sourcesRef),
+      streamChanges: Stream.empty,
+      refresh: Effect.void,
+    } as unknown as UsageLimitSources.UsageLimitSources["Service"]),
+    Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+      getUsageLimitFailuresWithoutReset: () => Effect.succeed([]),
+      getShellSnapshot: () => Effect.succeed({ threads: [] }),
+    } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
+    mockThreadManagement,
+    Layer.succeed(Orchestrator.OrchestratorV2, {
+      streamDomainEvents: Stream.empty,
+    } as unknown as Orchestrator.OrchestratorV2["Service"]),
+    Layer.succeed(ServerSettings.ServerSettingsService, {
+      getSettings: Effect.succeed({ autoResumeLimitedThreads: true }),
+    } as unknown as ServerSettings.ServerSettingsService["Service"]),
+    Layer.succeed(
+      ProviderInstanceRegistry.ProviderInstanceRegistry,
+      {} as unknown as ProviderInstanceRegistry.ProviderInstanceRegistry["Service"],
+    ),
+    Layer.succeed(EventSink.EventSinkV2, {} as unknown as EventSink.EventSinkV2["Service"]),
+    Layer.succeed(IdAllocator.IdAllocatorV2, {} as unknown as IdAllocator.IdAllocatorV2["Service"]),
+  );
+}
+
 describe("QuotaRefillSource service invariants", () => {
   it.effect(
     "does not early-resume on a partial post-restart reading omitting the blocked window, resumes on positive evidence, preserves baseline on failed publish, and serializes concurrent syncs",
@@ -865,5 +1047,249 @@ describe("QuotaRefillSource service invariants", () => {
         }).pipe(Effect.provide(unspent));
       }),
     ),
+  );
+
+  it.effect("fires quota.refilled when the first routed hub account becomes usable", () =>
+    Effect.gen(function* () {
+      const nowDt = yield* DateTime.now;
+      const plusHours = (hours: number) =>
+        DateTime.formatIso(DateTime.addDuration(nowDt, Duration.hours(hours)));
+      const nowIso = DateTime.formatIso(nowDt);
+      const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([makeHubCodexProvider()]);
+      const sourcesRef = yield* Ref.make<ReadonlyArray<UsageLimitSourceSnapshot>>([
+        makeHubSource(
+          [
+            {
+              id: "account-a",
+              windows: [
+                hubCodexWindow("primary", 100, plusHours(1)),
+                hubCodexWindow("secondary", 10, plusHours(48)),
+              ],
+            },
+            {
+              id: "account-b",
+              windows: [
+                hubCodexWindow("primary", 100, plusHours(2)),
+                hubCodexWindow("secondary", 10, plusHours(48)),
+              ],
+            },
+            {
+              id: "account-c",
+              windows: [
+                hubCodexWindow("primary", 100, plusHours(3)),
+                hubCodexWindow("secondary", 10, plusHours(48)),
+              ],
+            },
+          ],
+          nowIso,
+        ),
+      ]);
+      const layer = hubQuotaLayer(providersRef, sourcesRef);
+      yield* Effect.gen(function* () {
+        const realBus = yield* EventBusService.EventBusService;
+        const woke: Array<string> = [];
+        yield* realBus.registerActionExecutor(({ listener }) =>
+          Effect.sync(() => {
+            if (listener.action.kind === "thread_wake") {
+              woke.push(listener.action.threadId);
+            }
+            return "handled" as const;
+          }),
+        );
+        const sourceId = quotaRefillSourceId(CODEX_ID);
+        const threadId = ThreadId.make("thread:hub-pool");
+        const worker = yield* makeQuotaRefillSource;
+        yield* realBus.upsertListener(
+          {
+            id: quotaResumeListenerId(threadId),
+            name: "Resume on hub quota refill",
+            enabled: true,
+            once: true,
+            awaitMode: "snoozed",
+            blocking: true,
+            owner: { kind: "thread", threadId },
+            scope: { kind: "global" },
+            sourceId,
+            eventTypePattern: "quota.refilled",
+            filters: [],
+            action: { kind: "thread_wake", threadId },
+          },
+          { systemKind: "quota_resume", authority: { kind: "system" } },
+        );
+
+        const source = yield* realBus.getSource(sourceId);
+        expect(source?.enabled).toBe(true);
+        expect(source?.nextFireAt).toBe(plusHours(1));
+        expect(woke).toEqual([]);
+
+        // A short window reset on an account whose weekly window is still spent is not usable quota.
+        yield* Ref.set(sourcesRef, [
+          makeHubSource(
+            [
+              {
+                id: "account-a",
+                windows: [
+                  hubCodexWindow("primary", 100, plusHours(1)),
+                  hubCodexWindow("secondary", 10, plusHours(48)),
+                ],
+              },
+              {
+                id: "account-b",
+                windows: [
+                  hubCodexWindow("primary", 0, plusHours(5)),
+                  hubCodexWindow("secondary", 100, plusHours(10)),
+                ],
+              },
+              {
+                id: "account-c",
+                windows: [
+                  hubCodexWindow("primary", 100, plusHours(3)),
+                  hubCodexWindow("secondary", 10, plusHours(48)),
+                ],
+              },
+            ],
+            plusHours(1),
+          ),
+        ]);
+        yield* worker.refreshAll;
+        expect(woke).toEqual([]);
+
+        // Account A becomes usable first; the pool must wake instead of waiting for account B/C.
+        yield* Ref.set(sourcesRef, [
+          makeHubSource(
+            [
+              {
+                id: "account-a",
+                windows: [
+                  hubCodexWindow("primary", 0, plusHours(5)),
+                  hubCodexWindow("secondary", 10, plusHours(48)),
+                ],
+              },
+              {
+                id: "account-b",
+                windows: [
+                  hubCodexWindow("primary", 0, plusHours(5)),
+                  hubCodexWindow("secondary", 100, plusHours(10)),
+                ],
+              },
+              {
+                id: "account-c",
+                windows: [
+                  hubCodexWindow("primary", 100, plusHours(3)),
+                  hubCodexWindow("secondary", 10, plusHours(48)),
+                ],
+              },
+            ],
+            plusHours(2),
+          ),
+        ]);
+        yield* worker.refreshAll;
+        expect(woke).toEqual([threadId]);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect(
+    "arms a hub-routed limited thread at the earliest pooled account refill instead of one account cycle",
+    () =>
+      Effect.gen(function* () {
+        const nowDt = yield* DateTime.now;
+        const plusHours = (hours: number) =>
+          DateTime.formatIso(DateTime.addDuration(nowDt, Duration.hours(hours)));
+        const nowIso = DateTime.formatIso(nowDt);
+        const threadId = ThreadId.make("thread:hub-limited");
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          makeHubCodexProvider(),
+        ]);
+        const sourcesRef = yield* Ref.make<ReadonlyArray<UsageLimitSourceSnapshot>>([
+          makeHubSource(
+            [
+              {
+                id: "account-a",
+                windows: [
+                  hubCodexWindow("primary", 100, plusHours(1)),
+                  hubCodexWindow("secondary", 10, plusHours(48)),
+                ],
+              },
+              {
+                id: "account-b",
+                windows: [
+                  hubCodexWindow("primary", 100, plusHours(2)),
+                  hubCodexWindow("secondary", 10, plusHours(48)),
+                ],
+              },
+              {
+                id: "account-c",
+                windows: [
+                  hubCodexWindow("primary", 100, plusHours(3)),
+                  hubCodexWindow("secondary", 10, plusHours(48)),
+                ],
+              },
+            ],
+            nowIso,
+          ),
+        ]);
+        const layer = hubQuotaLayer(providersRef, sourcesRef, {
+          threadId,
+          runId: RunId.make("run:hub-limited-1"),
+          // Proxy error timestamp from a slower account's cycle; must not pin the resume timer.
+          resetAt: plusHours(8),
+        });
+        yield* Effect.gen(function* () {
+          const realBus = yield* EventBusService.EventBusService;
+          const woke: Array<string> = [];
+          yield* realBus.registerActionExecutor(({ listener }) =>
+            Effect.sync(() => {
+              if (listener.action.kind === "thread_wake") {
+                woke.push(listener.action.threadId);
+              }
+              return "handled" as const;
+            }),
+          );
+          const worker = yield* makeQuotaRefillSource;
+          yield* worker.recoveryDone;
+          yield* worker.handleUsageLimitThread(threadId);
+
+          const listener = yield* realBus.getListener(quotaResumeListenerId(threadId));
+          expect(listener?.enabled).toBe(true);
+          expect(listener?.sourceId).toBe(quotaRefillSourceId(CODEX_ID));
+          expect(listener?.filters).toEqual([]);
+          const snap = yield* realBus.snapshot({ threadId });
+          expect(snap.upcomingEvents.some((event) => event.payload.fallbackTimer === true)).toBe(
+            false,
+          );
+
+          yield* Ref.set(sourcesRef, [
+            makeHubSource(
+              [
+                {
+                  id: "account-a",
+                  windows: [
+                    hubCodexWindow("primary", 0, plusHours(5)),
+                    hubCodexWindow("secondary", 10, plusHours(48)),
+                  ],
+                },
+                {
+                  id: "account-b",
+                  windows: [
+                    hubCodexWindow("primary", 100, plusHours(2)),
+                    hubCodexWindow("secondary", 10, plusHours(48)),
+                  ],
+                },
+                {
+                  id: "account-c",
+                  windows: [
+                    hubCodexWindow("primary", 100, plusHours(3)),
+                    hubCodexWindow("secondary", 10, plusHours(48)),
+                  ],
+                },
+              ],
+              plusHours(1),
+            ),
+          ]);
+          yield* worker.refreshAll;
+          expect(woke).toEqual([threadId]);
+        }).pipe(Effect.provide(layer));
+      }),
   );
 });
