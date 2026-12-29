@@ -19,7 +19,7 @@ import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-searc
 import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import { THREAD_LIST_ROW_LAYOUT } from "./threadListAnimations";
 import { useAtomValue } from "@effect/atom-react";
-import { useMemo, useRef, useState } from "react";
+import { use, useMemo, useRef, useState } from "react";
 import { Platform, StyleSheet, View } from "react-native";
 import { GestureDetector, useNativeGesture } from "react-native-gesture-handler";
 import type { SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
@@ -47,6 +47,7 @@ import {
 } from "./thread-list-skeleton-state";
 import { useThreadSearch } from "../../state/queries";
 import { useThreadListV2ShelfPreferences } from "./use-thread-list-v2-shelf-preferences";
+import { showMoreOlderSettled } from "../../state/olderSettledShelf";
 import { useThreadListNow } from "./use-thread-list-now";
 import { usePendingThreadOrder } from "../../state/thread-order";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
@@ -64,6 +65,7 @@ import { useThreadJumpShortcuts } from "../keyboard/threadKeyboardShortcuts";
 import { requestThreadMessageJump } from "./threadMessageJump";
 import { useThreadListSearchMatches } from "./useThreadListSearchMatches";
 import { useHomeListOptions } from "../home/home-list-options";
+import { useAtomValueWhileVisible } from "../home/home-route-visibility";
 import {
   buildHomeListFilterMenuItems,
   homeListFilterEnvironments,
@@ -100,6 +102,7 @@ import {
 } from "./threadListV2";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
+import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
 
 type SidebarListItem =
   | ThreadListV2ListItem
@@ -153,10 +156,11 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const projects = useProjects();
   const freshEnvironmentIds = useAtomValue(steadyFreshEnvironmentIdsAtom);
   const syncingEnvironmentIds = useAtomValue(syncingShellEnvironmentIdsAtom);
-  const threads = filterFreshThreads(
-    useAtomValue(steadyNavigationThreadShellsAtom),
-    freshEnvironmentIds,
+  const rawThreads = useAtomValueWhileVisible(
+    steadyNavigationThreadShellsAtom,
+    use(NativeWorkspaceTabActivityContext)?.active ?? true,
   );
+  const threads = filterFreshThreads(rawThreads, freshEnvironmentIds);
   const selectedThreadKey = useSidebarRowThreadKey(props.selectedThreadKey);
   const selectedThread =
     threads.find(
@@ -311,6 +315,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     items: threadListV2Items,
     contentOnlyThreadKeys,
     olderSettledShelf,
+    olderSettledFailed,
   } = useThreadListV2({
     threads: launchingThreads,
     pendingTasks,
@@ -344,7 +349,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             hiddenCount: threadListV2Layout.hiddenSettledCount,
             ...(olderSettledShelf.loading
               ? { state: "loading" as const }
-              : olderSettledShelf.failed
+              : olderSettledFailed
                 ? { state: "failed" as const }
                 : {}),
           },
@@ -565,10 +570,9 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             pane="sidebar"
             hiddenCount={item.hiddenCount}
             {...(item.state === undefined ? {} : { state: item.state })}
-            onPress={() => {
-              olderSettledShelf.retry();
-              showMoreSettled();
-            }}
+            onPress={() =>
+              showMoreOlderSettled(olderSettledShelf, olderSettledFailed, showMoreSettled)
+            }
           />
         );
     }

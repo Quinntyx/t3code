@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
   ForwardCompatibleOptional,
+  GitRefName,
   NonNegativeInt,
   PositiveInt,
   ProjectId,
@@ -138,6 +139,8 @@ export const GitRunStackedActionInput = Schema.Struct({
   action: GitStackedAction,
   commitMessage: Schema.optional(TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(10_000))),
   featureBranch: Schema.optional(Schema.Boolean),
+  /** The branch the user confirmed; the action fails if the checkout has moved off it. */
+  expectedBranch: Schema.optional(GitRefName),
   filePaths: Schema.optional(Schema.Array(GitFilePath).check(Schema.isMinLength(1))),
   threadId: Schema.optional(ThreadId),
   projectId: Schema.optional(ProjectId),
@@ -545,6 +548,7 @@ const GitActionFailedEvent = Schema.Struct({
   kind: Schema.Literal("action_failed"),
   phase: Schema.NullOr(GitActionProgressPhase),
   message: TrimmedNonEmptyStringSchema,
+  createdBranch: Schema.optional(GitRefName),
 });
 
 export const GitActionProgressEvent = Schema.Union([

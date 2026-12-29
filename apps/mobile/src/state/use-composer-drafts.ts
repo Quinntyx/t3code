@@ -73,7 +73,10 @@ import {
   type QueuedThreadMessage,
 } from "./thread-outbox-model";
 import { flushThreadOutbox, threadOutboxManager } from "./thread-outbox";
-import { composerDraftEnvironmentId } from "../lib/composerAttachmentUploadQueue";
+import {
+  composerAttachmentUploadKey,
+  composerDraftEnvironmentId,
+} from "../lib/composerAttachmentUploadQueue";
 
 const COMPOSER_DRAFTS_SCHEMA_VERSION = 1;
 const COMPOSER_DRAFTS_DIRECTORY = "composer-drafts";
@@ -273,6 +276,29 @@ export function getComposerDraftAfterSelection(
   return draftWithoutInsertionSelection(draftKey, getComposerDraftSnapshot(draftKey), target);
 }
 
+/**
+ * Cutting a photo chip keeps the photo in the draft, so a paste that names it reuses it instead of
+ * copying it. Maps each id a copied chip can carry for such a photo to its draft attachment id.
+ */
+export function cutComposerDraftImageIds(
+  draft: ComposerDraft,
+  environmentId: EnvironmentId | undefined,
+): ReadonlyMap<string, string> {
+  const referencedIds = new Set(
+    draft.context?.records.flatMap((record) =>
+      "attachmentId" in record ? [record.attachmentId] : [],
+    ),
+  );
+  const ids = new Map<string, string>();
+  for (const attachment of draft.attachments) {
+    if (attachment.type !== "image" || referencedIds.has(attachment.id)) continue;
+    ids.set(attachment.id, attachment.id);
+    if (attachment.uploadedAttachmentId && attachment.uploadEnvironmentId === environmentId)
+      ids.set(attachment.uploadedAttachmentId, attachment.id);
+  }
+  return ids;
+}
+
 function withReferencedContextFiles(
   draft: ComposerDraft,
   text: string,
@@ -301,29 +327,45 @@ function withReferencedContextFiles(
   };
 }
 
+type ComposerDraftContextHistoryFiles = Map<
+  string,
+  { attachment: FileBackedComposerAttachment; uploads: Set<string>; release: () => void }
+>;
+// A native cut leaves its file only in undo history; a paste must still find it there.
+const contextHistoryFiles = new Set<ComposerDraftContextHistoryFiles>();
+
 /** Retains file bytes while native text undo can restore their references. */
 export function createComposerDraftContextHistory() {
   const restoreContext = createComposerContextHistory();
-  const files = new Map<
-    string,
-    { attachment: FileBackedComposerAttachment; release: () => void }
-  >();
+  const files: ComposerDraftContextHistoryFiles = new Map();
+  contextHistoryFiles.add(files);
   return {
     restore(text: string, draft: ComposerDraft) {
       for (const attachment of draft.attachments) {
         if (attachment.type !== "file") continue;
         const previous = files.get(attachment.id);
         files.delete(attachment.id);
-        if (previous?.attachment.fileUri === attachment.fileUri) {
-          previous.attachment = attachment;
-          files.set(attachment.id, previous);
+        let entry = previous;
+        if (entry?.attachment.fileUri === attachment.fileUri) {
+          entry.attachment = attachment;
         } else {
           previous?.release();
-          files.set(attachment.id, {
+          entry = {
             attachment,
+            uploads: new Set(),
             release: retainComposerAttachmentFileForPreview(attachment),
-          });
+          };
         }
+        files.set(attachment.id, entry);
+        // A chip on the clipboard keeps its upload id after undo restores the file without it,
+        // and the file may upload again under a new id before the paste.
+        if (attachment.uploadedAttachmentId && attachment.uploadEnvironmentId)
+          entry.uploads.add(
+            composerAttachmentUploadKey(
+              attachment.uploadEnvironmentId,
+              attachment.uploadedAttachmentId,
+            ),
+          );
       }
       const limit = Math.max(COMPOSER_CONTEXT_MAX_RECORDS, draft.attachments.length);
       while (files.size > limit) {
@@ -351,6 +393,7 @@ export function createComposerDraftContextHistory() {
     dispose() {
       for (const file of files.values()) file.release();
       files.clear();
+      contextHistoryFiles.delete(files);
     },
   };
 }
@@ -940,10 +983,18 @@ export function findLocalComposerClipboardAttachment(
     const attachment = draft.attachments.find((entry) => entry.id === id);
     if (attachment) return attachment;
   }
-  return queuedMessages
+  const queued = queuedMessages
     .filter((message) => message.environmentId === environmentId)
     .flatMap((message) => message.attachments)
     .find((attachment) => attachment.id === id);
+  if (queued) return queued;
+  const uploadKey = composerAttachmentUploadKey(environmentId, id);
+  for (const files of contextHistoryFiles) {
+    for (const { attachment, uploads } of files.values()) {
+      if (attachment.id === id || uploads.has(uploadKey)) return attachment;
+    }
+  }
+  return undefined;
 }
 
 function isComposerAttachmentFileReferenced(fileUri: string): boolean {
@@ -1447,6 +1498,8 @@ export function appendComposerDraftAttachments(
     readonly appendReference?: boolean;
     readonly insertion?: ComposerDraftInsertion;
     readonly maxAttachments?: number;
+    /** Leaves the draft unchanged unless every attachment is accepted. */
+    readonly allOrNothing?: boolean;
   },
 ): number {
   if (incoming.length === 0) {
@@ -1484,7 +1537,7 @@ export function appendComposerDraftAttachments(
         : attachments.length;
     const accepted = attachments.slice(0, Math.min(remaining, contextCapacity));
     rejected = attachments.slice(accepted.length);
-    if (accepted.length === 0) {
+    if (accepted.length === 0 || (options?.allOrNothing && rejected.length > 0)) {
       return current;
     }
     let draft = { ...existing, attachments: [...existing.attachments, ...accepted] };
