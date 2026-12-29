@@ -213,9 +213,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
   const storedDisabled = yield* Ref.make<ReadonlySet<EnvironmentId>>(
     new Set(options?.initialDisabled ?? []),
   );
-  const storedLastConnectedRoutes = yield* Ref.make<ReadonlyMap<EnvironmentId, string>>(
-    new Map(),
-  );
+  const storedLastConnectedRoutes = yield* Ref.make<ReadonlyMap<EnvironmentId, string>>(new Map());
   const targetStore = Persistence.ConnectionTargetStore.of({
     list: Ref.get(storedTargets),
     listDisabled: Ref.get(storedDisabled).pipe(Effect.map((ids) => [...ids])),

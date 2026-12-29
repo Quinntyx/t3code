@@ -3220,7 +3220,6 @@ describe("ClaudeAdapterV2 attachments", () => {
       ),
     ),
   );
-
 });
 
 describe("ClaudeAdapterV2 native fork", () => {
@@ -25528,7 +25527,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
-
   it.effect.each([
     {
       source: "custom model",
@@ -25910,8 +25908,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         },
       ],
       expected: "add (line 1)\nmean (line 6)",
-      },
-      {
+    },
+    {
       label: "keeps a direct subagent result that matches the task title",
       content: [{ type: "text", text: "Delegated task" }],
       expected: "Delegated task",

@@ -541,6 +541,14 @@
   "93e37fedae7eaa5b": "T3 Code on {host} was too busy to answer.",
   "5c5941732d5dfac6": "The pairing details are invalid.",
   "b8ca23ad7dda376e": "That address reaches {host}, a different machine. Add it as its own environment instead.",
+  "cfca58c9bfc9aa46": "Only an address T3 Connect found can be paired directly.",
+  "c839abccdbee9580": "Connect to this environment before pairing directly.",
+  "a6fdb8fb378f03a9": "Connect to this environment through T3 Connect before pairing directly.",
+  "cc2436d0021619c3": "Update T3 Code on this environment to pair directly.",
+  "ecffb256f47b0015": "The environment could not issue a pairing code: {cause}",
+  "1ada3e6903ee2e55": "This environment is no longer saved.",
+  "a5f57a74b6607480": "This device could not sign the pairing request.",
+  "905225ca0bcf4377": "You signed out of T3 Connect while pairing.",
   "0c0150a90b582a7a": "The environment URL is invalid.",
   "693cb5c4fb40f109": "Only saved bearer environments can be edited.",
   "5f5844b910cb1544": "The saved bearer credential is unavailable.",
@@ -562,6 +570,7 @@
   "26c3dfb406fb90ad": "Pull request routing preferences are unavailable on this client.",
   "1d195c550f6dea22": "This environment does not have a saved connection endpoint.",
   "c0794944a743d980": "That address claims to be {host}, which is already saved. Add it as a route from that environment's settings instead.",
+  "182268228cc2b061": "This route changed or was removed while pairing.",
   "7eabeed193759388": "The route order must list every saved route once.",
   "18de69e3b6ac3891": "Connection profile {connectionId} is not a bearer connection.",
   "0a84ce2f4fb90d82": "Connection profile {connectionId} is not an SSH connection.",
@@ -3680,6 +3689,7 @@
     },
     " project, then shake to open a new draft with a screenshot and the last 200 mobile log lines. No agent runs until you press Send. Logs are kept only in memory while enabled; review them for sensitive information before sending."
   ],
+  "e4301242f28b48eb": "Could not pair directly",
   "a0e02b39c140831e": "Remove {route}?",
   "987c5623ba70f390": "Routes",
   "8b4eabdfc58b5fa0": "Edit",
@@ -3690,10 +3700,15 @@
   "4b152972f1c26a95": "The host refused this device's sign-in. Pair this address again with Add route.",
   "136b22b496135313": "Remove {route} route",
   "c52212811a42e358": "Found automatically",
+  "92b1b74890f98887": "Paired directly",
+  "e579f899300af005": "Removed when you sign out of T3 Connect or switch accounts.",
   "46e0a0c6ff391521": "In use",
   "e31c7e76ef900ef4": "Sign-in refused",
   "d3eba7e16b39920c": "Route {position} of {count}",
   "d0110e3a6d4e35ef": "{address} · found automatically",
+  "1bc9aa4530c18331": "{address} · paired directly",
+  "1aefbfcbf259e72a": "Pairing…",
+  "3f60f6b330eadfbc": "Pair directly",
   "369d06ab8037283f": "Applies to the route marked In use. Other routes may have different permissions and have not been checked.",
   "6f3a2e63e085cf36": "Update {environment}?",
   "2a7f4a26dd17b132": "Install {product} {version}. {product} restarts on that machine and reconnects. Running threads may be interrupted.",
@@ -4677,15 +4692,6 @@
     },
     " app was closed"
   ],
-  "705cf2b2ee4e0e42": [
-    "The ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    " app left its page and was stopped"
-  ],
   "796b81c4875c4feb": [
     "The ",
     {
@@ -4700,6 +4706,15 @@
       "v": "v"
     },
     " server on this environment. Update the server to use it."
+  ],
+  "705cf2b2ee4e0e42": [
+    "The ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " app left its page and was stopped"
   ],
   "5ef18e4d39b398bf": [
     "Unable to load the ",

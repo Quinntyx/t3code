@@ -541,6 +541,14 @@
   "93e37fedae7eaa5b": "T3 Code auf {host} war zu beschäftigt, um zu antworten.",
   "5c5941732d5dfac6": "Die Kopplungsdaten sind ungültig.",
   "b8ca23ad7dda376e": "Diese Adresse führt zu {host}, einem anderen Rechner. Füge sie stattdessen als eigene Umgebung hinzu.",
+  "cfca58c9bfc9aa46": "Only an address T3 Connect found can be paired directly.",
+  "c839abccdbee9580": "Connect to this environment before pairing directly.",
+  "a6fdb8fb378f03a9": "Connect to this environment through T3 Connect before pairing directly.",
+  "cc2436d0021619c3": "Update T3 Code on this environment to pair directly.",
+  "ecffb256f47b0015": "The environment could not issue a pairing code: {cause}",
+  "1ada3e6903ee2e55": "This environment is no longer saved.",
+  "a5f57a74b6607480": "This device could not sign the pairing request.",
+  "905225ca0bcf4377": "You signed out of T3 Connect while pairing.",
   "0c0150a90b582a7a": "Die URL der Umgebung ist ungültig.",
   "693cb5c4fb40f109": "Nur gespeicherte Bearer-Umgebungen können bearbeitet werden.",
   "5f5844b910cb1544": "Die gespeicherten Bearer-Zugangsdaten sind nicht verfügbar.",
@@ -562,6 +570,7 @@
   "26c3dfb406fb90ad": "Einstellungen für das Pull-Request-Routing sind auf diesem Client nicht verfügbar.",
   "1d195c550f6dea22": "Diese Umgebung hat keinen gespeicherten Verbindungsendpunkt.",
   "c0794944a743d980": "Diese Adresse gibt sich als {host} aus, das bereits gespeichert ist. Füge sie stattdessen in den Einstellungen dieser Umgebung als Route hinzu.",
+  "182268228cc2b061": "This route changed or was removed while pairing.",
   "7eabeed193759388": "Die Routenreihenfolge muss jede gespeicherte Route genau einmal enthalten.",
   "18de69e3b6ac3891": "Verbindungsprofil {connectionId} ist keine Bearer-Verbindung.",
   "0a84ce2f4fb90d82": "Verbindungsprofil {connectionId} ist keine SSH-Verbindung.",
@@ -3678,6 +3687,7 @@
     },
     " aus und schüttle das Gerät, um einen neuen Entwurf mit einem Screenshot und den letzten 200 Mobil-Protokollzeilen zu öffnen. Erst wenn du auf „Senden“ tippst, startet ein Agent. Protokolle werden nur im Arbeitsspeicher behalten, solange dies aktiviert ist; prüfe sie vor dem Senden auf sensible Informationen."
   ],
+  "e4301242f28b48eb": "Could not pair directly",
   "a0e02b39c140831e": "{route} entfernen?",
   "987c5623ba70f390": "Routen",
   "8b4eabdfc58b5fa0": "Bearbeiten",
@@ -3688,10 +3698,15 @@
   "4b152972f1c26a95": "Der Host hat die Anmeldung dieses Geräts abgelehnt. Kopple diese Adresse erneut über „Route hinzufügen“.",
   "136b22b496135313": "Route {route} entfernen",
   "c52212811a42e358": "Automatisch gefunden",
+  "92b1b74890f98887": "Paired directly",
+  "e579f899300af005": "Removed when you sign out of T3 Connect or switch accounts.",
   "46e0a0c6ff391521": "In Verwendung",
   "e31c7e76ef900ef4": "Anmeldung abgelehnt",
   "d3eba7e16b39920c": "Route {position} von {count}",
   "d0110e3a6d4e35ef": "{address} · automatisch gefunden",
+  "1bc9aa4530c18331": "{address} · paired directly",
+  "1aefbfcbf259e72a": "Pairing…",
+  "3f60f6b330eadfbc": "Pair directly",
   "369d06ab8037283f": "Gilt für die als „In Verwendung“ markierte Route. Andere Routen können andere Berechtigungen haben und wurden nicht geprüft.",
   "6f3a2e63e085cf36": "{environment} aktualisieren?",
   "2a7f4a26dd17b132": "{product} {version} installieren. {product} startet auf diesem Rechner neu und verbindet sich wieder. Laufende Threads können unterbrochen werden.",
@@ -4675,15 +4690,6 @@
     },
     " wurde geschlossen"
   ],
-  "705cf2b2ee4e0e42": [
-    "Die App ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    " hat ihre Seite verlassen und wurde gestoppt"
-  ],
   "796b81c4875c4feb": [
     "Die App ",
     {
@@ -4698,6 +4704,15 @@
       "v": "v"
     },
     "-Server in dieser Umgebung. Aktualisiere den Server, um sie zu nutzen."
+  ],
+  "705cf2b2ee4e0e42": [
+    "Die App ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " hat ihre Seite verlassen und wurde gestoppt"
   ],
   "5ef18e4d39b398bf": [
     "Die App ",

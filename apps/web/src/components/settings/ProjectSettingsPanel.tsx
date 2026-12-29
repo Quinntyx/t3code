@@ -380,7 +380,9 @@ function ProjectDetail({
 
   const [pendingRemoval, setPendingRemoval] = useState<{
     readonly members: ReadonlyArray<SidebarProjectGroupMember>;
-    readonly plan: ReturnType<typeof planProjectRemoval<ReturnType<typeof readThreadShells>[number]>>;
+    readonly plan: ReturnType<
+      typeof planProjectRemoval<ReturnType<typeof readThreadShells>[number]>
+    >;
   } | null>(null);
   const [isRemoving, setIsRemoving] = useState(false);
   const removingRef = useRef(false);

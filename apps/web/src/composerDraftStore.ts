@@ -3318,9 +3318,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           if (threadKey.length === 0) {
             return;
           }
-          clearPendingKeysWhere(
-            (key) => key === threadKey || key === composerTargetKey(threadRef),
-          );
+          clearPendingKeysWhere((key) => key === threadKey || key === composerTargetKey(threadRef));
           clearComposerDraftHistory(threadKey);
           clearComposerDraftHistory(composerTargetKey(threadRef));
           set((state) => {

@@ -3954,9 +3954,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         disabled={duplicateNames || !canStorePastedSecrets || savingKeys}
         onClick={secureKeysStable}
       >
-        {keys.length === 1
-          ? gt("Secure key")
-          : gt("Secure all ({count})", { count: keys.length })}
+        {keys.length === 1 ? gt("Secure key") : gt("Secure all ({count})", { count: keys.length })}
       </Button>
     ) : null;
   const composerEditorContents = (

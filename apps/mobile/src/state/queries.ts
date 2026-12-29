@@ -316,7 +316,14 @@ export function usePaginatedBranches(
   const remoteRefsOnly = target.remoteRefsOnly === true;
   const targetKey =
     target.environmentId !== null && target.cwd !== null
-      ? JSON.stringify([target.environmentId, target.cwd, query, refKind, remoteName, remoteRefsOnly])
+      ? JSON.stringify([
+          target.environmentId,
+          target.cwd,
+          query,
+          refKind,
+          remoteName,
+          remoteRefsOnly,
+        ])
       : null;
   const [pagination, setPagination] = useState<{
     readonly targetKey: string | null;

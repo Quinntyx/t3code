@@ -612,7 +612,7 @@ it.effect("force-delete refuses threads that changed after the confirm's snapsho
         .delete({
           commandId: CommandId.make("command:expected-threads:stale"),
           projectId,
-          force: true,
+          threads: { mode: "delete" },
           expectedThreadIds: [shown],
           snapshotSequence: confirmedAt,
         })
@@ -626,7 +626,7 @@ it.effect("force-delete refuses threads that changed after the confirm's snapsho
       yield* service.delete({
         commandId: CommandId.make("command:expected-threads:current"),
         projectId,
-        force: true,
+        threads: { mode: "delete" },
         expectedThreadIds: [shown],
         snapshotSequence: yield* eventSink.latestSequence(),
       });

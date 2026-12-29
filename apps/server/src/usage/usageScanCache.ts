@@ -322,11 +322,9 @@ export function decodeScanCache(
     ) {
       continue;
     }
-    // Keep history for deleted rollouts, but re-parse incompatible reducer state.
-    // v12 normalizes Pi and Muse token subsets; v13 adds Claude 1-hour cache writes;
-    // v14 uses Codex request ledgers; v15 repairs skipped Codex requests whose counters rewound.
-    // v17 keys Grok turns by time, restoring turns previously dropped as repeats.
-    // `grokTurnFallback` distinguishes caches written after all-zero Grok model counts reused totals.
+    // Keep history for deleted rollouts, but re-parse incompatible reducer state:
+    // v12 normalizes Pi/Muse subsets; v13 adds Claude 1h cache writes; v14/v15 fix Codex ledgers;
+    // v17 + `grokTurnFallback` repair Grok turns dropped as repeats or reusing totals.
     const legacy =
       ((entry.p === "pi" || entry.p === "muse") && version < 12) ||
       (entry.p === "claude" && version < 13) ||

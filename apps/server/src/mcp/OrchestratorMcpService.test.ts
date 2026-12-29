@@ -6419,6 +6419,7 @@ describe("OrchestratorMcpService delegate_task forking", () => {
             },
           }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+            isNonGitProject: () => Effect.succeed(false),
             prepareRun: (input) => {
               preparedRuns.push(input);
               return Effect.void;

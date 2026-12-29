@@ -557,7 +557,7 @@ export const make = Effect.gen(function* () {
       terminalId,
       onStartupPrompt: observed?.flushPartialLine ?? Effect.void,
     });
-    const { completionShell, commandLine, shellPid } = yield* Effect.gen(function* () {
+    const { completionShell, commandLine } = yield* Effect.gen(function* () {
       const opened = yield* terminalManager
         .open(
           {
@@ -662,7 +662,7 @@ export const make = Effect.gen(function* () {
           return terminalManager.close({ threadId: input.threadId, terminalId }).pipe(
             Effect.catch((error) =>
               Effect.logWarning("failed to close settle script terminal", {
-errorContext,
+                errorContext,
                 terminalId,
                 error: error.message,
               }),

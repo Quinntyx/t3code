@@ -370,24 +370,25 @@ export const make = Effect.gen(function* () {
     yield* Scope.close(lease.scope, Exit.void);
   });
 
-  const rememberConnectedRoute = Effect.fn("EnvironmentRegistry.rememberConnectedRoute")(
-    function* (environmentId: EnvironmentId, routeId: string) {
-      if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) return;
-      if ((yield* Ref.get(lastConnectedRoutes)).get(environmentId) === routeId) return;
-      yield* Ref.update(lastConnectedRoutes, (current) =>
-        new Map(current).set(environmentId, routeId),
-      );
-      yield* registrations.setLastConnectedRoute(environmentId, routeId).pipe(
-        Effect.catch((error) =>
-          Effect.logWarning("Could not save the last connected route.", {
-            environmentId,
-            routeId,
-            error,
-          }),
-        ),
-      );
-    },
-  );
+  const rememberConnectedRoute = Effect.fn("EnvironmentRegistry.rememberConnectedRoute")(function* (
+    environmentId: EnvironmentId,
+    routeId: string,
+  ) {
+    if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) return;
+    if ((yield* Ref.get(lastConnectedRoutes)).get(environmentId) === routeId) return;
+    yield* Ref.update(lastConnectedRoutes, (current) =>
+      new Map(current).set(environmentId, routeId),
+    );
+    yield* registrations.setLastConnectedRoute(environmentId, routeId).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Could not save the last connected route.", {
+          environmentId,
+          routeId,
+          error,
+        }),
+      ),
+    );
+  });
 
   const forgetLastConnectedRoute = (environmentId: EnvironmentId) =>
     Ref.update(lastConnectedRoutes, (current) => {

@@ -184,7 +184,11 @@ describe("handoff budget", () => {
   });
 
   it("reserves the latest user slot for an instruction before a usage-limit resume", () => {
-    const instruction = message("item:instruction", "user", "Keep the public API unchanged.\n" + "x".repeat(1_000));
+    const instruction = message(
+      "item:instruction",
+      "user",
+      "Keep the public API unchanged.\n" + "x".repeat(1_000),
+    );
     const resume = {
       ...message("item:resume", "user", "Continue where you left off."),
       usageLimitResume: true,

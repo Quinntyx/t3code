@@ -541,6 +541,14 @@
   "93e37fedae7eaa5b": "{host}의 T3 Code가 너무 바빠서 응답하지 못했습니다.",
   "5c5941732d5dfac6": "페어링 정보가 올바르지 않습니다.",
   "b8ca23ad7dda376e": "이 주소는 다른 머신인 {host}에 연결됩니다. 대신 별도의 환경으로 추가하세요.",
+  "cfca58c9bfc9aa46": "Only an address T3 Connect found can be paired directly.",
+  "c839abccdbee9580": "Connect to this environment before pairing directly.",
+  "a6fdb8fb378f03a9": "Connect to this environment through T3 Connect before pairing directly.",
+  "cc2436d0021619c3": "Update T3 Code on this environment to pair directly.",
+  "ecffb256f47b0015": "The environment could not issue a pairing code: {cause}",
+  "1ada3e6903ee2e55": "This environment is no longer saved.",
+  "a5f57a74b6607480": "This device could not sign the pairing request.",
+  "905225ca0bcf4377": "You signed out of T3 Connect while pairing.",
   "0c0150a90b582a7a": "환경 URL이 올바르지 않습니다.",
   "693cb5c4fb40f109": "저장된 bearer 환경만 편집할 수 있습니다.",
   "5f5844b910cb1544": "저장된 bearer 자격 증명을 사용할 수 없습니다.",
@@ -562,6 +570,7 @@
   "26c3dfb406fb90ad": "이 클라이언트에서는 풀 리퀘스트 라우팅 기본 설정을 사용할 수 없습니다.",
   "1d195c550f6dea22": "이 환경에는 저장된 연결 엔드포인트가 없습니다.",
   "c0794944a743d980": "이 주소는 이미 저장된 {host}(이)라고 응답합니다. 대신 해당 환경의 설정에서 경로로 추가하세요.",
+  "182268228cc2b061": "This route changed or was removed while pairing.",
   "7eabeed193759388": "경로 순서에는 저장된 모든 경로가 한 번씩 있어야 합니다.",
   "18de69e3b6ac3891": "연결 프로필 {connectionId}은(는) bearer 연결이 아닙니다.",
   "0a84ce2f4fb90d82": "연결 프로필 {connectionId}은(는) SSH 연결이 아닙니다.",
@@ -3673,6 +3682,7 @@
     },
     " 프로젝트를 선택한 다음, 기기를 흔들어 스크린샷과 최근 모바일 로그 200줄이 포함된 새 초안을 엽니다. 보내기를 누르기 전에는 에이전트가 실행되지 않습니다. 로그는 활성화된 동안 메모리에만 보관되므로 보내기 전에 민감한 정보가 없는지 확인하세요."
   ],
+  "e4301242f28b48eb": "Could not pair directly",
   "a0e02b39c140831e": "{route}을(를) 제거할까요?",
   "987c5623ba70f390": "경로",
   "8b4eabdfc58b5fa0": "편집",
@@ -3683,10 +3693,15 @@
   "4b152972f1c26a95": "호스트가 이 기기의 로그인을 거부했습니다. 경로 추가로 이 주소를 다시 페어링하세요.",
   "136b22b496135313": "{route} 경로 제거",
   "c52212811a42e358": "자동으로 찾음",
+  "92b1b74890f98887": "Paired directly",
+  "e579f899300af005": "Removed when you sign out of T3 Connect or switch accounts.",
   "46e0a0c6ff391521": "사용 중",
   "e31c7e76ef900ef4": "로그인 거부됨",
   "d3eba7e16b39920c": "경로 {count}개 중 {position}번째",
   "d0110e3a6d4e35ef": "{address} · 자동으로 찾음",
+  "1bc9aa4530c18331": "{address} · paired directly",
+  "1aefbfcbf259e72a": "Pairing…",
+  "3f60f6b330eadfbc": "Pair directly",
   "369d06ab8037283f": "사용 중으로 표시된 경로에 적용됩니다. 다른 경로는 권한이 다를 수 있으며 확인하지 않았습니다.",
   "6f3a2e63e085cf36": "{environment}을(를) 업데이트할까요?",
   "2a7f4a26dd17b132": "{product} {version}을(를) 설치합니다. 해당 머신에서 {product}이(가) 다시 시작되고 다시 연결됩니다. 실행 중인 스레드가 중단될 수 있습니다.",
@@ -4667,14 +4682,6 @@
     },
     " 앱이 닫혔습니다"
   ],
-  "705cf2b2ee4e0e42": [
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    " 앱이 페이지를 벗어나 중지되었습니다"
-  ],
   "796b81c4875c4feb": [
     {
       "i": 1,
@@ -4688,6 +4695,14 @@
       "v": "v"
     },
     " 서버가 필요합니다. 사용하려면 서버를 업데이트하세요."
+  ],
+  "705cf2b2ee4e0e42": [
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " 앱이 페이지를 벗어나 중지되었습니다"
   ],
   "5ef18e4d39b398bf": [
     {

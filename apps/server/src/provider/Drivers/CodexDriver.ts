@@ -517,9 +517,9 @@ export const CodexDriver: ProviderDriver<
       snapshot,
       snapshotForCwd,
       consumeResetCredit,
-        invalidateCaches: codexHelper.invalidateAll,
-        // On Windows the idle helper locks the executable the updater must replace.
-        beforeUpdate: codexHelper.invalidateAll,
+      invalidateCaches: codexHelper.invalidateAll,
+      // On Windows the idle helper locks the executable the updater must replace.
+      beforeUpdate: codexHelper.invalidateAll,
       orchestrationAdapter,
       textGeneration,
     } satisfies ProviderInstance;

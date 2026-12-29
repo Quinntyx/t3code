@@ -6890,10 +6890,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             }
           }
         }
-        if (
-          outcome === "late-progress" &&
-          attempt === 1
-        ) {
+        if (outcome === "late-progress" && attempt === 1) {
           entries.push({
             type: "emit_inbound",
             frame: {
@@ -16863,7 +16860,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           },
           { thread: { id: nativeThreadId, updatedAt: 1782622450 } },
         );
-        const goalRead = request(4, "thread/goal/get", { threadId: nativeThreadId }, { goal: null });
+        const goalRead = request(
+          4,
+          "thread/goal/get",
+          { threadId: nativeThreadId },
+          { goal: null },
+        );
         const turnStart = yield* CodexAdapterV2.buildCodexTurnStartParams({
           nativeThreadId,
           codexInput: [{ type: "text", text: restartText }],

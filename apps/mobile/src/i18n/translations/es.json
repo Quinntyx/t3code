@@ -541,6 +541,14 @@
   "93e37fedae7eaa5b": "T3 Code en {host} estaba demasiado ocupado para responder.",
   "5c5941732d5dfac6": "Los datos de emparejamiento no son válidos.",
   "b8ca23ad7dda376e": "Esa dirección lleva a {host}, otra máquina. Añádela como un entorno propio.",
+  "cfca58c9bfc9aa46": "Only an address T3 Connect found can be paired directly.",
+  "c839abccdbee9580": "Connect to this environment before pairing directly.",
+  "a6fdb8fb378f03a9": "Connect to this environment through T3 Connect before pairing directly.",
+  "cc2436d0021619c3": "Update T3 Code on this environment to pair directly.",
+  "ecffb256f47b0015": "The environment could not issue a pairing code: {cause}",
+  "1ada3e6903ee2e55": "This environment is no longer saved.",
+  "a5f57a74b6607480": "This device could not sign the pairing request.",
+  "905225ca0bcf4377": "You signed out of T3 Connect while pairing.",
   "0c0150a90b582a7a": "La URL del entorno no es válida.",
   "693cb5c4fb40f109": "Solo se pueden editar los entornos bearer guardados.",
   "5f5844b910cb1544": "La credencial bearer guardada no está disponible.",
@@ -562,6 +570,7 @@
   "26c3dfb406fb90ad": "Las preferencias de enrutamiento de pull requests no están disponibles en este cliente.",
   "1d195c550f6dea22": "Este entorno no tiene un endpoint de conexión guardado.",
   "c0794944a743d980": "Esa dirección dice ser {host}, que ya está guardado. Añádela como ruta desde los ajustes de ese entorno.",
+  "182268228cc2b061": "This route changed or was removed while pairing.",
   "7eabeed193759388": "El orden de rutas debe incluir cada ruta guardada una vez.",
   "18de69e3b6ac3891": "El perfil de conexión {connectionId} no es una conexión bearer.",
   "0a84ce2f4fb90d82": "El perfil de conexión {connectionId} no es una conexión SSH.",
@@ -3673,6 +3682,7 @@
     },
     " y agita el dispositivo para abrir un borrador nuevo con una captura de pantalla y las últimas 200 líneas de registro móvil. Ningún agente se ejecutará hasta que pulses Enviar. Los registros se guardan solo en memoria mientras esté activado; revísalos por si contienen información sensible antes de enviarlos."
   ],
+  "e4301242f28b48eb": "Could not pair directly",
   "a0e02b39c140831e": "¿Quitar {route}?",
   "987c5623ba70f390": "Rutas",
   "8b4eabdfc58b5fa0": "Editar",
@@ -3683,10 +3693,15 @@
   "4b152972f1c26a95": "El host rechazó el inicio de sesión de este dispositivo. Vuelve a emparejar esta dirección con Añadir ruta.",
   "136b22b496135313": "Quitar la ruta {route}",
   "c52212811a42e358": "Encontrada automáticamente",
+  "92b1b74890f98887": "Paired directly",
+  "e579f899300af005": "Removed when you sign out of T3 Connect or switch accounts.",
   "46e0a0c6ff391521": "En uso",
   "e31c7e76ef900ef4": "Inicio de sesión rechazado",
   "d3eba7e16b39920c": "Ruta {position} de {count}",
   "d0110e3a6d4e35ef": "{address} · encontrada automáticamente",
+  "1bc9aa4530c18331": "{address} · paired directly",
+  "1aefbfcbf259e72a": "Pairing…",
+  "3f60f6b330eadfbc": "Pair directly",
   "369d06ab8037283f": "Se aplica a la ruta marcada como En uso. Otras rutas pueden tener permisos distintos y no se han comprobado.",
   "6f3a2e63e085cf36": "¿Actualizar {environment}?",
   "2a7f4a26dd17b132": "Instala {product} {version}. {product} se reinicia en esa máquina y se vuelve a conectar. Los hilos en ejecución pueden interrumpirse.",
@@ -4669,15 +4684,6 @@
       "v": "v"
     }
   ],
-  "705cf2b2ee4e0e42": [
-    "La app ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    " salió de su página y se detuvo"
-  ],
   "796b81c4875c4feb": [
     "La app ",
     {
@@ -4692,6 +4698,15 @@
       "v": "v"
     },
     " más reciente en este entorno. Actualiza el servidor para usarla."
+  ],
+  "705cf2b2ee4e0e42": [
+    "La app ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " salió de su página y se detuvo"
   ],
   "5ef18e4d39b398bf": [
     "No se puede cargar la app ",

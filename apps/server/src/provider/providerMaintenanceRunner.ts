@@ -687,7 +687,14 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               if (!alreadyCurrent) {
                 const result = yield* command
                   ? setRunningMessage("Waiting for running provider work to finish.").pipe(
-                      Effect.andThen(instancesSharingInstallation(instanceId, provider, lockKey, fresh.installPath)),
+                      Effect.andThen(
+                        instancesSharingInstallation(
+                          instanceId,
+                          provider,
+                          lockKey,
+                          fresh.installPath,
+                        ),
+                      ),
                       Effect.flatMap((sharingInstances) =>
                         installationGate.update(
                           sharingInstances,

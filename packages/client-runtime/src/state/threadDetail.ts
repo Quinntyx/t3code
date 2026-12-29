@@ -255,10 +255,6 @@ function sameVisibleTurnItemStructure(before: VisibleTurnItem, after: VisibleTur
   );
 }
 
-function isStreamingAssistantMessage(visibleItem: VisibleTurnItem): boolean {
-  return visibleItem.item.type === "assistant_message" && visibleItem.item.streaming;
-}
-
 /** Whether `next` only streams more text into assistant messages that were already streaming. */
 function sameApartFromStreamedAssistantText(
   previous: OrchestrationV2ThreadProjection["visibleTurnItems"],

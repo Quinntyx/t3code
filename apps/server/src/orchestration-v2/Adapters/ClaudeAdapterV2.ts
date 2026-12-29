@@ -2433,32 +2433,32 @@ export const layerQueryRunner: Layer.Layer<
       } satisfies ClaudeAgentSdkQuerySession;
     });
 
-      const readSubagentMessages = Effect.fnUntraced(function* (
-        input: ClaudeAgentSdkSubagentLookupInput,
-        limit?: number,
-      ) {
-        const options = {
-          ...(input.dir === null ? {} : { dir: input.dir }),
-          ...(limit === undefined ? {} : { limit }),
-        };
-        if (yield* sharesServerClaudeHome(path, input.environment)) {
-          return yield* Effect.tryPromise({
-            try: () => getSubagentMessages(input.sessionId, input.agentId, options),
-            catch: (cause) => queryRunnerError(cause, "getSubagentMessages"),
-          });
-        }
-        return yield* runClaudeWorker({
-          method: "getSubagentMessages",
-          sessionId: input.sessionId,
-          options: { ...options, agentId: input.agentId },
-          environment: input.environment,
-        }).pipe(
-          Effect.flatMap(decodeClaudeSubagentMessages),
-          Effect.mapError((cause) => queryRunnerError(cause, "getSubagentMessages")),
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-          Effect.provideService(Path.Path, path),
-        );
-      });
+    const readSubagentMessages = Effect.fnUntraced(function* (
+      input: ClaudeAgentSdkSubagentLookupInput,
+      limit?: number,
+    ) {
+      const options = {
+        ...(input.dir === null ? {} : { dir: input.dir }),
+        ...(limit === undefined ? {} : { limit }),
+      };
+      if (yield* sharesServerClaudeHome(path, input.environment)) {
+        return yield* Effect.tryPromise({
+          try: () => getSubagentMessages(input.sessionId, input.agentId, options),
+          catch: (cause) => queryRunnerError(cause, "getSubagentMessages"),
+        });
+      }
+      return yield* runClaudeWorker({
+        method: "getSubagentMessages",
+        sessionId: input.sessionId,
+        options: { ...options, agentId: input.agentId },
+        environment: input.environment,
+      }).pipe(
+        Effect.flatMap(decodeClaudeSubagentMessages),
+        Effect.mapError((cause) => queryRunnerError(cause, "getSubagentMessages")),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(Path.Path, path),
+      );
+    });
     return ClaudeAgentSdkQueryRunner.of({
       allocateSessionId: random.uuidV4(),
       open: Effect.fn("ClaudeAgentSdkQueryRunner.open")(function* (

@@ -28,7 +28,6 @@ import {
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthTerminalOperateScope,
-  TerminalProcessChangedError,
   type TerminalWriteInput,
   type ContextMenuItem,
   type ProviderInstanceId,
@@ -442,8 +441,6 @@ function terminalContextMenuItems(options: {
     { id: "scroll-to-bottom", label: m(msg("Jump to latest")) },
   ];
 }
-
-const isTerminalProcessChanged = Schema.is(TerminalProcessChangedError);
 
 /**
  * A writable session's output generation. A new one is a fresh PTY (or a

@@ -22,6 +22,8 @@ import { ChildProcessSpawner } from "effect/process";
 import * as Scope from "effect/Scope";
 
 import * as ServerConfig from "../config.ts";
+import * as GitManager from "../git/GitManager.ts";
+import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -38,6 +40,12 @@ import * as ManagedProjectFolders from "./ManagedProjectFolders.ts";
 
 const layerVcsRegistry = (vcsProcess?: Layer.Layer<VcsProcess.VcsProcess>) =>
   VcsDriverRegistry.layer.pipe(Layer.provide(vcsProcess ?? VcsProcess.layer));
+
+const layerGitWorkflow = (vcsProcess?: Layer.Layer<VcsProcess.VcsProcess>) =>
+  GitWorkflow.layer.pipe(
+    Layer.provideMerge(layerVcsRegistry(vcsProcess)),
+    Layer.provide(Layer.mock(GitManager.GitManager)({})),
+  );
 
 const layerEnrichment = ProjectEnrichmentService.layer.pipe(
   Layer.provide(
@@ -76,7 +84,7 @@ const layer = (baseDir: string, options?: HarnessOptions) =>
     Layer.provideMerge(RuntimeLayer.layerProjectService),
     Layer.provideMerge(layerEnrichment),
     Layer.provideMerge(WorkspacePaths.layer),
-    Layer.provideMerge(layerVcsRegistry(options?.vcsProcess)),
+    Layer.provideMerge(layerGitWorkflow(options?.vcsProcess)),
     Layer.provideMerge(options?.git ?? layerRealGit),
     Layer.provideMerge(SqlitePersistence.layerMemory),
     Layer.provideMerge(ServerSettings.layerTest()),

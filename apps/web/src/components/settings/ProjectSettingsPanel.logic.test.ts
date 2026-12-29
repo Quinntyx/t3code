@@ -192,7 +192,14 @@ describe("project removal confirmation", () => {
       groupMemberCount: 1,
       hasOtherMembers: false,
       displayName: "Repo",
-      threads: [{ environmentId: local.environmentId, projectId: local.id, lineage: listed }],
+      threads: [
+        {
+          id: listed.rootThreadId,
+          environmentId: local.environmentId,
+          projectId: local.id,
+          lineage: listed,
+        },
+      ],
       canKeepThreads: true,
     });
     expect(plan.canKeepThreads).toBe(true);

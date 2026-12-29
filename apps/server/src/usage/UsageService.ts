@@ -453,9 +453,7 @@ export const make = Effect.gen(function* () {
     );
     // The retired ACP driver still has transcripts on disk.
     const grokInstances: ReadonlyArray<Pick<ProviderInstanceConfig, "environment">> = [
-      ...Object.values(settings.providerInstances).filter(
-        (instance) => instance.driver === "grok",
-      ),
+      ...Object.values(settings.providerInstances).filter((instance) => instance.driver === "grok"),
       // History in the driver's default home stays counted after every instance moves elsewhere.
       {},
     ];

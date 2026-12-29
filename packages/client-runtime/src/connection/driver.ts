@@ -135,11 +135,12 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
 
   const tryTier = Effect.fnUntraced(function* (
     tierRoutes: ReadonlyArray<ConnectionRoute>,
+    initialHasTransient = false,
   ): Effect.fn.Return<EnvironmentConnectionLease | undefined, ConnectionAttemptError, R> {
     if (tierRoutes.length === 0) return undefined;
     // Scoped to this tier so a transient error in the non-cooled tier never skips silent fallbacks
     // in the cooled tier.
-    let tierHasTransient = false;
+    let tierHasTransient = initialHasTransient;
     const attemptInTier = (route: ConnectionRoute) =>
       attempt(route).pipe(
         Effect.tap((result) =>
@@ -150,14 +151,20 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
           }),
         ),
       );
-    if (tierRoutes.length === 1 && (blocked === undefined || transient !== undefined)) {
+    if (
+      tierRoutes.length === 1 &&
+      !initialHasTransient &&
+      (blocked === undefined || transient !== undefined)
+    ) {
       const result = yield* attemptInTier(tierRoutes[0]!);
       if (result._tag === "Success")
         return { ...result.success, refusedRouteIds, attemptedRouteIds };
       if (result.failure.reason === "unsupported") return yield* result.failure;
       return undefined;
     }
-    const checks = yield* Effect.forEach(tierRoutes, (route) => Effect.forkChild(checkRoute(route)));
+    const checks = yield* Effect.forEach(tierRoutes, (route) =>
+      Effect.forkChild(checkRoute(route)),
+    );
     const headStart = yield* Effect.forkChild(Effect.sleep(ROUTE_CHECK_HEAD_START_MS));
     const silent: Array<{ readonly route: ConnectionRoute; readonly index: number }> = [];
     const stillSilent: typeof silent = [];
@@ -265,6 +272,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
   });
 
   let routes: ReadonlyArray<ConnectionRoute> = allRoutes;
+  let skippedFirstFailedTransient = false;
   if (
     options?.skipRouteCheckForId !== undefined &&
     allRoutes.length > 0 &&
@@ -272,9 +280,9 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
   ) {
     const first = allRoutes[0]!;
     const result = yield* attempt(first);
-    if (result._tag === "Success")
-      return { ...result.success, refusedRouteIds, attemptedRouteIds };
+    if (result._tag === "Success") return { ...result.success, refusedRouteIds, attemptedRouteIds };
     if (result.failure.reason === "unsupported") return yield* result.failure;
+    skippedFirstFailedTransient = result.failure._tag === "ConnectionTransientError";
     routes = allRoutes.slice(1);
   }
   const cooledIds = options?.cooledDownRouteIds;
@@ -287,8 +295,8 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
           return ready.length === 0 || cooled.length === 0 ? [routes] : [ready, cooled];
         })();
 
-  for (const tier of tiers) {
-    const connected = yield* tryTier(tier);
+  for (const [tierIndex, tier] of tiers.entries()) {
+    const connected = yield* tryTier(tier, tierIndex === 0 && skippedFirstFailedTransient);
     if (connected !== undefined) return connected;
   }
 

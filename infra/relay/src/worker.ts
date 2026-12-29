@@ -1,5 +1,4 @@
 import * as Alchemy from "alchemy";
-import * as RemovalPolicy from "alchemy/RemovalPolicy";
 import * as Axiom from "@alchemy.run/axiom";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Drizzle from "@alchemy.run/drizzle/Postgres";
@@ -110,10 +109,7 @@ const layerRelayApi = Layer.mergeAll(
   RelayHttpApi.layerHostEnrollmentApi,
 );
 
-// Replacing the pair invalidates every token it has signed, so prod refuses to plan it.
-const CloudMintKeyPair = Alchemy.KeyPair("CloudMintKeyPair").pipe(
-  RemovalPolicy.protect(Effect.map(Alchemy.Stack, ({ stage }) => stage === "prod")),
-);
+const CloudMintKeyPair = Alchemy.KeyPair("CloudMintKeyPair");
 const ApnsDeliveryJobSigningSecret = Alchemy.makeRandom("ApnsDeliveryJobSigningSecret", {
   bytes: 32,
 });

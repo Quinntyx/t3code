@@ -649,9 +649,6 @@ const cleanupFixture = (
       setDuringPullRequestLookup: (next: typeof duringPullRequestLookup) => {
         duringPullRequestLookup = next;
       },
-      setBranchPullRequests: (next: typeof branchPullRequests) => {
-        branchPullRequests = next;
-      },
       setDeletedThreads: (next: OrchestrationV2ThreadShell[]) => {
         deletedThreads = next;
       },
@@ -1201,6 +1198,7 @@ it.live.each([
         branch: "task",
         projectStart: { refName: "main", baseRefName: "main" },
         startFromOrigin: false,
+        projectCommands: true,
       });
       const root = taskFolder.root;
       const projectCheckout = taskFolder.projectPath;

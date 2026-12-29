@@ -224,7 +224,7 @@ export class ForgejoCli extends Context.Service<
     /** The token the CLI holds for `login`, renewed first for fj, for a request the CLI cannot make itself, such as a binary download. */
     readonly token?: (input: {
       readonly cwd: string;
-      readonly command: "fj" | "tea";
+      readonly command: "fj" | "gt";
       readonly login: { readonly name: string; readonly url: string };
     }) => Effect.Effect<string | undefined, ForgejoCliError>;
     readonly getAccount?: (input: {

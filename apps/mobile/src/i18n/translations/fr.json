@@ -541,6 +541,14 @@
   "93e37fedae7eaa5b": "T3 Code sur {host} était trop occupé pour répondre.",
   "5c5941732d5dfac6": "Les informations d’appairage ne sont pas valides.",
   "b8ca23ad7dda376e": "Cette adresse mène à {host}, une autre machine. Ajoutez-la plutôt comme environnement distinct.",
+  "cfca58c9bfc9aa46": "Only an address T3 Connect found can be paired directly.",
+  "c839abccdbee9580": "Connect to this environment before pairing directly.",
+  "a6fdb8fb378f03a9": "Connect to this environment through T3 Connect before pairing directly.",
+  "cc2436d0021619c3": "Update T3 Code on this environment to pair directly.",
+  "ecffb256f47b0015": "The environment could not issue a pairing code: {cause}",
+  "1ada3e6903ee2e55": "This environment is no longer saved.",
+  "a5f57a74b6607480": "This device could not sign the pairing request.",
+  "905225ca0bcf4377": "You signed out of T3 Connect while pairing.",
   "0c0150a90b582a7a": "L’URL de l’environnement n’est pas valide.",
   "693cb5c4fb40f109": "Seuls les environnements bearer enregistrés peuvent être modifiés.",
   "5f5844b910cb1544": "Les identifiants bearer enregistrés ne sont pas disponibles.",
@@ -562,6 +570,7 @@
   "26c3dfb406fb90ad": "Les préférences de routage des pull requests ne sont pas disponibles sur ce client.",
   "1d195c550f6dea22": "Cet environnement n’a pas de point de terminaison de connexion enregistré.",
   "c0794944a743d980": "Cette adresse prétend être {host}, déjà enregistré. Ajoutez-la plutôt comme route depuis les paramètres de cet environnement.",
+  "182268228cc2b061": "This route changed or was removed while pairing.",
   "7eabeed193759388": "L’ordre des routes doit lister chaque route enregistrée une seule fois.",
   "18de69e3b6ac3891": "Le profil de connexion {connectionId} n’est pas une connexion bearer.",
   "0a84ce2f4fb90d82": "Le profil de connexion {connectionId} n’est pas une connexion SSH.",
@@ -3673,6 +3682,7 @@
     },
     ", puis secouez l’appareil pour ouvrir un nouveau brouillon contenant une capture d’écran et les 200 dernières lignes de journal mobile. Aucun agent ne se lance tant que vous n’appuyez pas sur Envoyer. Les journaux sont conservés uniquement en mémoire tant que l’option est activée ; vérifiez qu’ils ne contiennent aucune information sensible avant l’envoi."
   ],
+  "e4301242f28b48eb": "Could not pair directly",
   "a0e02b39c140831e": "Supprimer {route} ?",
   "987c5623ba70f390": "Routes",
   "8b4eabdfc58b5fa0": "Modifier",
@@ -3683,10 +3693,15 @@
   "4b152972f1c26a95": "L’hôte a refusé la connexion de cet appareil. Appairez à nouveau cette adresse avec Ajouter une route.",
   "136b22b496135313": "Supprimer la route {route}",
   "c52212811a42e358": "Trouvée automatiquement",
+  "92b1b74890f98887": "Paired directly",
+  "e579f899300af005": "Removed when you sign out of T3 Connect or switch accounts.",
   "46e0a0c6ff391521": "Utilisée",
   "e31c7e76ef900ef4": "Connexion refusée",
   "d3eba7e16b39920c": "Route {position} sur {count}",
   "d0110e3a6d4e35ef": "{address} · trouvée automatiquement",
+  "1bc9aa4530c18331": "{address} · paired directly",
+  "1aefbfcbf259e72a": "Pairing…",
+  "3f60f6b330eadfbc": "Pair directly",
   "369d06ab8037283f": "S’applique à la route marquée Utilisée. Les autres routes peuvent avoir des autorisations différentes et n’ont pas été vérifiées.",
   "6f3a2e63e085cf36": "Mettre à jour {environment} ?",
   "2a7f4a26dd17b132": "Installer {product} {version}. {product} redémarre sur cette machine et se reconnecte. Les fils en cours peuvent être interrompus.",
@@ -4670,15 +4685,6 @@
     },
     " a été fermée"
   ],
-  "705cf2b2ee4e0e42": [
-    "L’app ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    " a quitté sa page et a été arrêtée"
-  ],
   "796b81c4875c4feb": [
     "L’app ",
     {
@@ -4693,6 +4699,15 @@
       "v": "v"
     },
     " plus récent sur cet environnement. Mettez à jour le serveur pour l’utiliser."
+  ],
+  "705cf2b2ee4e0e42": [
+    "L’app ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " a quitté sa page et a été arrêtée"
   ],
   "5ef18e4d39b398bf": [
     "Impossible de charger l’app ",

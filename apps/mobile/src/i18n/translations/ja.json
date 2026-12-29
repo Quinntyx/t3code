@@ -541,6 +541,14 @@
   "93e37fedae7eaa5b": "{host} の T3 Code はビジー状態で応答できませんでした。",
   "5c5941732d5dfac6": "ペアリングの詳細が無効です。",
   "b8ca23ad7dda376e": "そのアドレスは別のマシンである {host} につながります。代わりに独立した環境として追加してください。",
+  "cfca58c9bfc9aa46": "Only an address T3 Connect found can be paired directly.",
+  "c839abccdbee9580": "Connect to this environment before pairing directly.",
+  "a6fdb8fb378f03a9": "Connect to this environment through T3 Connect before pairing directly.",
+  "cc2436d0021619c3": "Update T3 Code on this environment to pair directly.",
+  "ecffb256f47b0015": "The environment could not issue a pairing code: {cause}",
+  "1ada3e6903ee2e55": "This environment is no longer saved.",
+  "a5f57a74b6607480": "This device could not sign the pairing request.",
+  "905225ca0bcf4377": "You signed out of T3 Connect while pairing.",
   "0c0150a90b582a7a": "環境の URL が無効です。",
   "693cb5c4fb40f109": "編集できるのは保存済みのベアラー環境のみです。",
   "5f5844b910cb1544": "保存済みのベアラー資格情報は利用できません。",
@@ -562,6 +570,7 @@
   "26c3dfb406fb90ad": "このクライアントではプルリクエストのルーティング設定を利用できません。",
   "1d195c550f6dea22": "この環境には保存された接続エンドポイントがありません。",
   "c0794944a743d980": "そのアドレスは保存済みの {host} を名乗っています。代わりにその環境の設定からルートとして追加してください。",
+  "182268228cc2b061": "This route changed or was removed while pairing.",
   "7eabeed193759388": "ルートの順序には、保存されたすべてのルートを 1 回ずつ含める必要があります。",
   "18de69e3b6ac3891": "接続プロファイル {connectionId} はベアラー接続ではありません。",
   "0a84ce2f4fb90d82": "接続プロファイル {connectionId} は SSH 接続ではありません。",
@@ -3669,6 +3678,7 @@
     },
     " プロジェクトを選択してから端末をシェイクすると、スクリーンショットと直近 200 行のモバイルログを添付した新しい下書きを開けます。「送信」を押すまでエージェントは実行されません。ログは有効な間メモリ上にのみ保持されます。送信前に機密情報が含まれていないか確認してください。"
   ],
+  "e4301242f28b48eb": "Could not pair directly",
   "a0e02b39c140831e": "{route} を削除しますか？",
   "987c5623ba70f390": "ルート",
   "8b4eabdfc58b5fa0": "編集",
@@ -3679,10 +3689,15 @@
   "4b152972f1c26a95": "ホストがこのデバイスのサインインを拒否しました。「ルートを追加」でこのアドレスを再度ペアリングしてください。",
   "136b22b496135313": "ルート {route} を削除",
   "c52212811a42e358": "自動検出",
+  "92b1b74890f98887": "Paired directly",
+  "e579f899300af005": "Removed when you sign out of T3 Connect or switch accounts.",
   "46e0a0c6ff391521": "使用中",
   "e31c7e76ef900ef4": "サインインが拒否されました",
   "d3eba7e16b39920c": "ルート {position} / {count}",
   "d0110e3a6d4e35ef": "{address} · 自動検出",
+  "1bc9aa4530c18331": "{address} · paired directly",
+  "1aefbfcbf259e72a": "Pairing…",
+  "3f60f6b330eadfbc": "Pair directly",
   "369d06ab8037283f": "「使用中」と表示されたルートに適用されます。他のルートでは権限が異なる場合があり、確認されていません。",
   "6f3a2e63e085cf36": "{environment} を更新しますか？",
   "2a7f4a26dd17b132": "{product} {version} をインストールします。{product} はそのマシンで再起動して再接続します。実行中のスレッドが中断される場合があります。",
@@ -4663,14 +4678,6 @@
     },
     " アプリが閉じられました"
   ],
-  "705cf2b2ee4e0e42": [
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    " アプリがページを離れたため停止しました"
-  ],
   "796b81c4875c4feb": [
     {
       "i": 1,
@@ -4684,6 +4691,14 @@
       "v": "v"
     },
     " サーバーが必要です。使うにはサーバーを更新してください。"
+  ],
+  "705cf2b2ee4e0e42": [
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " アプリがページを離れたため停止しました"
   ],
   "5ef18e4d39b398bf": [
     {

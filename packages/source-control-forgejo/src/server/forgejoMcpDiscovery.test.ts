@@ -64,7 +64,7 @@ const discovery = (
         : Effect.fail(
             found ??
               new ForgejoCli.ForgejoCliError({
-                command: "tea",
+                command: "gt",
                 cwd: input.cwd,
                 reason: "not-found",
                 detail: `Unexpected request ${input.path}`,

@@ -366,7 +366,7 @@ describe("mobile context clipboard imports", () => {
     expect(
       collectComposerContextReferences(result!.text).map((reference) => reference.contextId),
     ).toEqual(result!.context.records.map((record) => record.contextId));
-});
+  });
 
   it("reuses a photo the destination draft already holds and copies a same-sized other photo", async () => {
     const other = {
@@ -396,7 +396,6 @@ describe("mobile context clipboard imports", () => {
       result!.context.records.map((record) => "attachmentId" in record && record.attachmentId),
     ).toEqual([image.attachmentId, result!.attachments[0]!.id]);
     expect(result!.attachments).toHaveLength(1);
-
   });
 
   it("pastes a thread link as a chip only where the destination's agent reads its machine", async () => {

@@ -1,4 +1,7 @@
-import { classifyCodexManagedError, isCodexRejectedAudioInput } from "../provider/CodexManagedErrors.ts";
+import {
+  classifyCodexManagedError,
+  isCodexRejectedAudioInput,
+} from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
@@ -8,7 +11,6 @@ import {
   idleCompactionOf,
   isVerifiedHumanMessage,
   latestProviderTurnForAttempt,
-
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ConversationMessage,

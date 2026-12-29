@@ -358,9 +358,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const currentEntry = yield* Ref.make(entry);
   const currentRoutes = Ref.get(currentEntry).pipe(Effect.map(connectionRoutes));
   const preferredRouteId = yield* Ref.make(Option.none<string>());
-  const startupRouteId = yield* Ref.make(
-    options?.initialPreferredRouteId ?? Option.none<string>(),
-  );
+  const startupRouteId = yield* Ref.make(options?.initialPreferredRouteId ?? Option.none<string>());
   // Set when replacing a silent socket whose host just answered on its active route;
   // kept separate from preferredRouteId so a failed replacement does not trigger route cooldown.
   const replacementRouteId = yield* Ref.make(Option.none<string>());

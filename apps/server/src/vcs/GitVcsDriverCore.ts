@@ -4300,103 +4300,111 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.gen(function* () {
         const snapshot = options?.stage !== undefined ? yield* snapshotCommitIndex(cwd) : undefined;
         return yield* Effect.gen(function* () {
-      const partialCommitPaths =
-        options?.stage !== undefined
-          ? yield* stageCommitChanges(cwd, options.stage.filePaths)
-          : undefined;
-        if (snapshot) yield* snapshot.recordStaged;
-      // Preserved unselected conflicts always show as index changes, so only selected paths count.
-      const selectedPaths = partialCommitPaths && new Set(options?.stage?.filePaths);
-      const hasStagedChanges = selectedPaths
-        ? (yield* runGitStdoutWithOptions(
-            "GitVcsDriver.commit.stagedChanges",
-            cwd,
-            [...diffCached, "--no-renames", "--name-only", "-z"],
-            { maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES },
-          ))
-            .split("\0")
-            .some((file) => file.length > 0 && selectedPaths.has(file))
-        : (yield* executeGit("GitVcsDriver.commit.stagedChanges", cwd, [...diffCached, "--quiet"], {
-            allowNonZeroExit: true,
-          })).exitCode !== 0;
-      if (!hasStagedChanges) {
-        // Like git commit, a merge resolved to HEAD's tree still records its merge commit.
-        const mergeHeadPath = yield* runGitStdout("GitVcsDriver.commit.mergeHead", cwd, [
-          "rev-parse",
-          "--git-path",
-          "MERGE_HEAD",
-        ]);
-        const merging = yield* fileSystem.realPath(cwd).pipe(
-          Effect.orElseSucceed(() => cwd),
-          Effect.flatMap((physicalCwd) =>
-            fileSystem.exists(path.resolve(physicalCwd, mergeHeadPath.trim())),
-          ),
-          Effect.mapError(
-            (cause) =>
-              new GitCommandError({
-                operation: "GitVcsDriver.commit.mergeHead",
-                command: "git commit",
+          const partialCommitPaths =
+            options?.stage !== undefined
+              ? yield* stageCommitChanges(cwd, options.stage.filePaths)
+              : undefined;
+          if (snapshot) yield* snapshot.recordStaged;
+          // Preserved unselected conflicts always show as index changes, so only selected paths count.
+          const selectedPaths = partialCommitPaths && new Set(options?.stage?.filePaths);
+          const hasStagedChanges = selectedPaths
+            ? (yield* runGitStdoutWithOptions(
+                "GitVcsDriver.commit.stagedChanges",
                 cwd,
-                detail: "Could not check whether a merge is in progress.",
-                cause,
-              }),
-          ),
-        );
-        if (!merging) {
-          return yield* new GitVcsDriver.GitNothingToCommitError({
-            operation: "GitVcsDriver.commit",
-            cwd,
-            detail: "Staging found no changes.",
-          });
-        }
-      }
-      const args = ["commit", "-m", subject];
-      const trimmedBody = body.trim();
-      if (trimmedBody.length > 0) {
-        args.push("-m", trimmedBody);
-      }
-      const onlyFromStdin = partialCommitPaths ? yield* supportsPathspecFromFile(cwd) : false;
-      const onlyPathspecArgs = onlyFromStdin
-        ? ["--pathspec-from-file=-", "--pathspec-file-nul"]
-        : ["--", ...(partialCommitPaths ?? [])];
-      const onlyPathspecStdin =
-        partialCommitPaths && onlyFromStdin
-          ? { stdin: partialCommitPaths.map((pathspec) => `${pathspec}\0`).join("") }
-          : {};
-      if (partialCommitPaths) {
-        args.push("--only", ...onlyPathspecArgs);
-      }
-      const progress =
-        options?.progress?.onOutputLine === undefined
-          ? options?.progress
-          : {
-              ...options.progress,
-              onStdoutLine: (line: string) =>
-                options.progress?.onOutputLine?.({ stream: "stdout", text: line }) ?? Effect.void,
-              onStderrLine: (line: string) =>
-                options.progress?.onOutputLine?.({ stream: "stderr", text: line }) ?? Effect.void,
-            };
-      yield* executeGit("GitVcsDriver.commit.commit", cwd, args, {
-        maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES,
-        ...onlyPathspecStdin,
-        ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-        ...(progress ? { progress } : {}),
-      }).pipe(Effect.asVoid);
-      if (partialCommitPaths) {
-        // --only runs hooks on a temporary index, so a hook's `git add` never reaches the real one.
-        yield* runGit(
-          "GitVcsDriver.commit.syncSelectedIndex",
-          cwd,
-          ["reset", "--quiet", "HEAD", ...onlyPathspecArgs],
-          onlyPathspecStdin,
-        );
-      }
-      const commitSha = yield* runGitStdout("GitVcsDriver.commit.revParseHead", cwd, [
-        "rev-parse",
-        "HEAD",
-      ]).pipe(Effect.map((stdout) => stdout.trim()));
+                [...diffCached, "--no-renames", "--name-only", "-z"],
+                { maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES },
+              ))
+                .split("\0")
+                .some((file) => file.length > 0 && selectedPaths.has(file))
+            : (yield* executeGit(
+                "GitVcsDriver.commit.stagedChanges",
+                cwd,
+                [...diffCached, "--quiet"],
+                {
+                  allowNonZeroExit: true,
+                },
+              )).exitCode !== 0;
+          if (!hasStagedChanges) {
+            // Like git commit, a merge resolved to HEAD's tree still records its merge commit.
+            const mergeHeadPath = yield* runGitStdout("GitVcsDriver.commit.mergeHead", cwd, [
+              "rev-parse",
+              "--git-path",
+              "MERGE_HEAD",
+            ]);
+            const merging = yield* fileSystem.realPath(cwd).pipe(
+              Effect.orElseSucceed(() => cwd),
+              Effect.flatMap((physicalCwd) =>
+                fileSystem.exists(path.resolve(physicalCwd, mergeHeadPath.trim())),
+              ),
+              Effect.mapError(
+                (cause) =>
+                  new GitCommandError({
+                    operation: "GitVcsDriver.commit.mergeHead",
+                    command: "git commit",
+                    cwd,
+                    detail: "Could not check whether a merge is in progress.",
+                    cause,
+                  }),
+              ),
+            );
+            if (!merging) {
+              return yield* new GitVcsDriver.GitNothingToCommitError({
+                operation: "GitVcsDriver.commit",
+                cwd,
+                detail: "Staging found no changes.",
+              });
+            }
+          }
+          const args = ["commit", "-m", subject];
+          const trimmedBody = body.trim();
+          if (trimmedBody.length > 0) {
+            args.push("-m", trimmedBody);
+          }
+          const onlyFromStdin = partialCommitPaths ? yield* supportsPathspecFromFile(cwd) : false;
+          const onlyPathspecArgs = onlyFromStdin
+            ? ["--pathspec-from-file=-", "--pathspec-file-nul"]
+            : ["--", ...(partialCommitPaths ?? [])];
+          const onlyPathspecStdin =
+            partialCommitPaths && onlyFromStdin
+              ? { stdin: partialCommitPaths.map((pathspec) => `${pathspec}\0`).join("") }
+              : {};
+          if (partialCommitPaths) {
+            args.push("--only", ...onlyPathspecArgs);
+          }
+          const progress =
+            options?.progress?.onOutputLine === undefined
+              ? options?.progress
+              : {
+                  ...options.progress,
+                  onStdoutLine: (line: string) =>
+                    options.progress?.onOutputLine?.({ stream: "stdout", text: line }) ??
+                    Effect.void,
+                  onStderrLine: (line: string) =>
+                    options.progress?.onOutputLine?.({ stream: "stderr", text: line }) ??
+                    Effect.void,
+                };
+          yield* executeGit("GitVcsDriver.commit.commit", cwd, args, {
+            maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES,
+            ...onlyPathspecStdin,
+            ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+            ...(progress ? { progress } : {}),
+          }).pipe(Effect.asVoid);
+          if (partialCommitPaths) {
+            // --only runs hooks on a temporary index, so a hook's `git add` never reaches the real one.
+            yield* runGit(
+              "GitVcsDriver.commit.syncSelectedIndex",
+              cwd,
+              ["reset", "--quiet", "HEAD", ...onlyPathspecArgs],
+              onlyPathspecStdin,
+            );
+          }
+          const commitSha = yield* runGitStdout("GitVcsDriver.commit.revParseHead", cwd, [
+            "rev-parse",
+            "HEAD",
+          ]).pipe(Effect.map((stdout) => stdout.trim()));
 
-      return { commitSha };        }).pipe(Effect.onError(() => snapshot?.restore ?? Effect.void));
+          return { commitSha };
+        }).pipe(Effect.onError(() => snapshot?.restore ?? Effect.void));
       }),
     );
     return { commitSha };

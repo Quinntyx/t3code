@@ -320,18 +320,6 @@ export interface ProviderSessionManagerV2Shape {
     readonly detail?: string;
   }) => Effect.Effect<boolean, ProviderSessionManagerV2Error>;
   /**
-   * Holds the session busy for the run's turn while `effect` runs, so a start still waiting on
-   * its checkpoint baseline is not released as idle.
-   */
-  readonly holdForTurnStart: <A, E, R>(
-    input: {
-      readonly providerSessionId: ProviderSessionId;
-      readonly providerThreadId: ProviderThreadId;
-      readonly runOrdinal: number;
-    },
-    effect: Effect.Effect<A, E, R>,
-  ) => Effect.Effect<A, E, R>;
-  /**
    * Other threads with a run or background work on this session's shared process; empty when
    * it serves one thread.
    */
