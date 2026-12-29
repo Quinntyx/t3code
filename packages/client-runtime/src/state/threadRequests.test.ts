@@ -15,7 +15,10 @@ import {
 import { describe, expect, it, vi } from "vite-plus/test";
 import { Atom, AtomRegistry, AsyncResult } from "effect/reactivity";
 import * as Cause from "effect/Cause";
-import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
+import {
+  applyOrchestrationV2ProjectionEvent,
+  getProjectionArrayReplacementIndex,
+} from "./orchestrationV2Projection.ts";
 import { v2Now, v2Projection, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import {
   createQuestionHistoryProjector,
@@ -27,9 +30,11 @@ import {
   pushHooksApprovalRows,
   makeThreadRequestsResolvedAnnouncer,
   onThreadRequestsResolved,
+  appendUnsentAnswers,
   pruneResolvedUserInputDrafts,
   resolvedQuestionDraftKeys,
   seedUserInputDraftAnswers,
+  unsentCustomAnswers,
   userInputDraftKey,
   type ApprovalResponder,
   type ThreadRequestsResolved,
@@ -234,6 +239,27 @@ describe("resolved question draft keys", () => {
       key("pending-2", "first"),
       key("answered", "first"),
     ]);
+  });
+});
+
+describe("returning unsent answers", () => {
+  it("takes only the typed answers of the unanswered requests on that thread", () => {
+    const drafts = {
+      [userInputDraftKey("env", "thread", "stopped")]: {
+        color: { customAnswer: "  Deep teal " },
+        size: { selectedOptionValues: ["Large"] },
+      },
+      [userInputDraftKey("env", "thread", "answered")]: { color: { customAnswer: "Red" } },
+      [userInputDraftKey("env", "thread-2", "stopped")]: { color: { customAnswer: "Blue" } },
+    };
+    expect(unsentCustomAnswers(drafts, "env", "thread", ["stopped"])).toEqual(["Deep teal"]);
+  });
+
+  it("puts them after the composer's own text", () => {
+    expect(appendUnsentAnswers("", ["Deep teal"])).toBe("Deep teal");
+    expect(appendUnsentAnswers("my draft\n", ["Deep teal", "Large"])).toBe(
+      "my draft\n\nDeep teal\n\nLarge",
+    );
   });
 });
 
@@ -616,6 +642,7 @@ describe("question history through exact row replacements", () => {
     const whileOverlaid = step(updated(current, assistantItem(2, "Hello there")));
     expect(whileOverlaid[0]).toBe(answered[0]);
     expect(whileOverlaid[3]).toBe(answered[3]);
+    expect(getProjectionArrayReplacementIndex(answered, whileOverlaid)).toBe(2);
 
     const changedAnswer = step({
       ...current,

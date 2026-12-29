@@ -1,13 +1,11 @@
 import {
-  OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
-  OrchestrationV2TurnItem,
   type OrchestrationV2ThreadProjection,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
 import { AsyncResult, Atom } from "effect/reactivity";
+import { sameDataIgnoring } from "./sameData.ts";
 
 import {
   deriveThreadQueueWorkflowState,
@@ -95,6 +93,37 @@ type AppThread = OrchestrationV2ThreadProjection["thread"];
 const structureTurnItems = new WeakMap<TurnItem, ThreadStructureTurnItem>();
 const structureVisibleTurnItems = new WeakMap<VisibleTurnItem, ThreadStructureVisibleTurnItem>();
 
+function isNonWorkflowMessageReplacement(
+  previous: ReadonlyArray<OrchestrationV2ConversationMessage>,
+  next: ReadonlyArray<OrchestrationV2ConversationMessage>,
+  workflow: ThreadQueueWorkflowState | null,
+): boolean {
+  const replacedIndex = getProjectionArrayReplacementIndex(previous, next);
+  if (replacedIndex === undefined) return false;
+  const before = previous[replacedIndex]!;
+  const after = next[replacedIndex]!;
+  if (
+    before.id !== after.id ||
+    (before.delegatedCompletion !== undefined) !== (after.delegatedCompletion !== undefined) ||
+    (before.notification !== undefined) !== (after.notification !== undefined)
+  ) {
+    return false;
+  }
+  if (workflow === null) return true;
+  if (workflow.activeRun?.userMessageId === after.id) return false;
+  for (const queued of workflow.queuedRuns) {
+    if (queued.messageId === after.id) return false;
+  }
+  return true;
+}
+
+function isPendingRequestItem(item: TurnItem, pendingIds: ReadonlySet<string>): boolean {
+  return (
+    (item.type === "approval_request" || item.type === "user_input_request") &&
+    pendingIds.has(item.requestId)
+  );
+}
+
 // Queued text, attachments and attribution all come from the message, so its identity covers them.
 function queueWorkflowStatesEqual(
   left: ThreadQueueWorkflowState,
@@ -162,31 +191,32 @@ function toThreadStructure(projection: OrchestrationV2ThreadProjection): ThreadS
   };
 }
 
-const sameTurnItem = Schema.toEquivalence(OrchestrationV2TurnItem);
-const sameAppThread = Schema.toEquivalence(OrchestrationV2AppThread);
-const sameMessage = Schema.toEquivalence(OrchestrationV2ConversationMessage);
+const STREAMED_TEXT_IGNORED_KEYS: ReadonlySet<string> = new Set(["text", "updatedAt"]);
+const THREAD_STRUCTURE_IGNORED_KEYS: ReadonlySet<string> = new Set([
+  "updatedAt",
+  "lastVisitedAt",
+  "opens",
+]);
 
-// Overlays previous's structure on next, so the fields the strip functions
-// remove are exactly the ones ignored here.
-function sameApartFromStripped<T extends object>(
-  same: (left: T, right: T) => boolean,
-  previous: T,
-  previousStructure: object,
-  next: T,
-): boolean {
-  return (
-    Object.keys(previous).length === Object.keys(next).length &&
-    same(Object.assign({}, next, previousStructure), next)
-  );
+function isBlankText(text: string): boolean {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 32 || (code >= 9 && code <= 13)) continue;
+    if (code < 128 || !/\s/.test(text[index]!)) return false;
+  }
+  return true;
 }
 
 function sameTurnItemStructure(previous: TurnItem, next: TurnItem): boolean {
   if (previous === next) return true;
-  const structure = toThreadStructureTurnItem(previous);
-  if (previous.id !== next.id || previous.type !== next.type || structure === previous) {
+  if (
+    previous.id !== next.id ||
+    previous.type !== next.type ||
+    (previous.type !== "assistant_message" && previous.type !== "reasoning")
+  ) {
     return false;
   }
-  return sameApartFromStripped(sameTurnItem, previous, structure, next);
+  return sameDataIgnoring(previous, next, STREAMED_TEXT_IGNORED_KEYS);
 }
 
 // A streaming reply's text also lands on its message; readers of that text read the live thread.
@@ -196,8 +226,7 @@ function sameMessageStructure(
 ): boolean {
   if (previous === next) return true;
   if (!previous.streaming || !next.streaming || previous.id !== next.id) return false;
-  const { text: _text, updatedAt: _updatedAt, ...structure } = previous;
-  return sameApartFromStripped(sameMessage, previous, structure, next);
+  return sameDataIgnoring(previous, next, STREAMED_TEXT_IGNORED_KEYS);
 }
 
 function sameProjectionArray<T>(
@@ -209,7 +238,10 @@ function sameProjectionArray<T>(
   if (previous.length !== next.length) return false;
   const replacedIndex = getProjectionArrayReplacementIndex(previous, next);
   if (replacedIndex !== undefined) return same(previous[replacedIndex]!, next[replacedIndex]!);
-  return previous.every((item, index) => same(item, next[index]!));
+  for (let index = 0; index < previous.length; index += 1) {
+    if (!same(previous[index]!, next[index]!)) return false;
+  }
+  return true;
 }
 
 function sameVisibleTurnItemStructure(before: VisibleTurnItem, after: VisibleTurnItem): boolean {
@@ -237,8 +269,12 @@ function sameApartFromStreamedAssistantText(
     next,
     (before, after) =>
       before === after ||
-      (isStreamingAssistantMessage(before) &&
-        isStreamingAssistantMessage(after) &&
+      (before.item.type === "assistant_message" &&
+        before.item.streaming &&
+        after.item.type === "assistant_message" &&
+        after.item.streaming &&
+        // An empty message can be absent from the feed until its first visible text.
+        isBlankText(before.item.text) === isBlankText(after.item.text) &&
         sameVisibleTurnItemStructure(before, after)),
   );
 }
@@ -254,7 +290,7 @@ export function sameThreadStructure(
   next: OrchestrationV2ThreadProjection,
 ): boolean {
   if (previous === next) return true;
-  for (const key of Object.keys(next) as Array<keyof OrchestrationV2ThreadProjection>) {
+  for (const key in next) {
     if (
       key === "thread" ||
       key === "messages" ||
@@ -264,16 +300,16 @@ export function sameThreadStructure(
     ) {
       continue;
     }
-    if (previous[key] !== next[key]) return false;
+    if (
+      previous[key as keyof OrchestrationV2ThreadProjection] !==
+      next[key as keyof OrchestrationV2ThreadProjection]
+    ) {
+      return false;
+    }
   }
   if (
     previous.thread !== next.thread &&
-    !sameApartFromStripped(
-      sameAppThread,
-      previous.thread,
-      toThreadStructureThread(previous.thread),
-      next.thread,
-    )
+    !sameDataIgnoring(previous.thread, next.thread, THREAD_STRUCTURE_IGNORED_KEYS)
   ) {
     return false;
   }
@@ -470,16 +506,21 @@ export function createEnvironmentThreadDetailAtoms<E>(
         previous === null ||
         projection.thread !== previous.thread ||
         projection.runs !== previous.runs ||
-        projection.messages !== previous.messages ||
         projection.providerThreads !== previous.providerThreads ||
         projection.providerSessions !== previous.providerSessions ||
-        projection.providerTurns !== previous.providerTurns
+        projection.providerTurns !== previous.providerTurns ||
+        (projection.messages !== previous.messages &&
+          (value === null ||
+            !isNonWorkflowMessageReplacement(previous.messages, projection.messages, value)))
       ) {
         const next = deriveThreadQueueWorkflowState(projection);
         if (value === null || !queueWorkflowStatesEqual(value, next)) value = next;
         const { thread, runs, messages, providerThreads, providerSessions, providerTurns } =
           projection;
         previous = { thread, runs, messages, providerThreads, providerSessions, providerTurns };
+      } else if (projection.messages !== previous.messages) {
+        // Keep the latest messages reference so consecutive streamed replacements stay linked.
+        previous = { ...previous, messages: projection.messages };
       }
       return value;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-queue:${key}`));
@@ -518,10 +559,17 @@ export function createEnvironmentThreadDetailAtoms<E>(
       if (projection === null) {
         previous = null;
         count = 0;
-      } else if (projection.runs !== previous?.runs || projection.messages !== previous?.messages) {
+      } else if (
+        previous === null ||
+        projection.runs !== previous.runs ||
+        (projection.messages !== previous.messages &&
+          !isNonWorkflowMessageReplacement(previous.messages, projection.messages, null))
+      ) {
         const { runs, messages } = projection;
         previous = { runs, messages };
         count = getUserQueuedThreadRuns(previous).length;
+      } else if (projection.messages !== previous.messages) {
+        previous = { runs: projection.runs, messages: projection.messages };
       }
       return count;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-queue-count:${key}`));
@@ -598,34 +646,61 @@ export function createEnvironmentThreadDetailAtoms<E>(
     ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-worktree:${key}`)),
   );
   const pendingRequestsAtomFamily = Atom.family((key: string) => {
+    let previousSourceRequests: OrchestrationV2ThreadProjection["runtimeRequests"] | null = null;
+    let previousSourceTurnItems: OrchestrationV2ThreadProjection["turnItems"] | null = null;
+    let pendingRequests: OrchestrationV2ThreadProjection["runtimeRequests"] = [];
+    let pendingIds = new Set<string>();
     let previous: Pick<OrchestrationV2ThreadProjection, "runtimeRequests" | "turnItems"> | null =
       null;
     let value: PendingThreadRequests | null = null;
     return Atom.make((get) => {
       const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
       if (projection === null) {
+        previousSourceRequests = null;
+        previousSourceTurnItems = null;
+        pendingRequests = [];
+        pendingIds = new Set();
         previous = null;
         value = null;
         return value;
       }
-      const runtimeRequests = projection.runtimeRequests.filter(
-        (request) => request.status === "pending",
-      );
-      const ids = new Set(runtimeRequests.map((request) => request.id));
+      const sameRequests = projection.runtimeRequests === previousSourceRequests;
+      if (sameRequests && previous !== null) {
+        if (pendingIds.size === 0 || projection.turnItems === previousSourceTurnItems) {
+          previousSourceTurnItems = projection.turnItems;
+          return value;
+        }
+        const replacedIndex =
+          previousSourceTurnItems === null
+            ? undefined
+            : getProjectionArrayReplacementIndex(previousSourceTurnItems, projection.turnItems);
+        if (
+          replacedIndex !== undefined &&
+          !isPendingRequestItem(previousSourceTurnItems![replacedIndex]!, pendingIds) &&
+          !isPendingRequestItem(projection.turnItems[replacedIndex]!, pendingIds)
+        ) {
+          previousSourceTurnItems = projection.turnItems;
+          return value;
+        }
+      }
+      if (!sameRequests) {
+        previousSourceRequests = projection.runtimeRequests;
+        pendingRequests = projection.runtimeRequests.filter(
+          (request) => request.status === "pending",
+        );
+        pendingIds = new Set(pendingRequests.map((request) => request.id));
+      }
+      previousSourceTurnItems = projection.turnItems;
       const turnItems =
-        ids.size === 0
+        pendingIds.size === 0
           ? []
-          : projection.turnItems.filter(
-              (item) =>
-                (item.type === "approval_request" || item.type === "user_input_request") &&
-                ids.has(item.requestId),
-            );
+          : projection.turnItems.filter((item) => isPendingRequestItem(item, pendingIds));
       if (
         previous === null ||
-        !arrayElementsEqual(previous.runtimeRequests, runtimeRequests) ||
+        !arrayElementsEqual(previous.runtimeRequests, pendingRequests) ||
         !arrayElementsEqual(previous.turnItems, turnItems)
       ) {
-        previous = { runtimeRequests, turnItems };
+        previous = { runtimeRequests: pendingRequests, turnItems };
         value = derivePendingThreadRequests(previous);
       }
       return value;

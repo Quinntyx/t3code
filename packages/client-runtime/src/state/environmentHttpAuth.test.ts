@@ -556,6 +556,32 @@ describe("authenticated environment HTTP requests", () => {
       }),
   );
 
+  it.effect("waits for an older history page that takes longer than a few seconds to arrive", () =>
+    Effect.gen(function* () {
+      const requests = yield* Queue.unbounded<number>();
+      let answer: () => void = () => {};
+      const answered = new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      const harness = makeHarness((requestNumber) => {
+        Queue.offerUnsafe(requests, requestNumber);
+        return answered.then(() => Response.json(THREAD_HISTORY));
+      });
+      const load = yield* fetchEnvironmentThreadHistoryPage({
+        ...harness.input,
+        threadId: THREAD.projection.thread.id,
+        cursor: "older-page",
+      }).pipe(Effect.provide(harness.httpLayer), Effect.forkChild({ startImmediately: true }));
+
+      yield* Queue.take(requests);
+      yield* TestClock.adjust("20 seconds");
+      answer();
+
+      expect(yield* Fiber.await(load)).toStrictEqual(Exit.succeed(THREAD_HISTORY));
+      expect(harness.calls).toHaveLength(1);
+    }),
+  );
+
   it.effect("gives up on session permissions once a 60 second wait also times out", () =>
     Effect.gen(function* () {
       const requests = yield* Queue.unbounded<number>();
