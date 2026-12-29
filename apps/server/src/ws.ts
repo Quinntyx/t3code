@@ -125,6 +125,8 @@ import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
 import * as McpSignIn from "./mcpApps/McpSignIn.ts";
+import * as ExternalMcpServers from "./mcp/ExternalMcpServers.ts";
+import * as McpCatalogService from "./mcp/McpCatalogService.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
 import * as MachineHandoffService from "./orchestration-v2/MachineHandoffService.ts";
@@ -1532,6 +1534,11 @@ export const layerWsRpc = (
       const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
       const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
       const acpRegistryCatalog = yield* AcpRegistrySupport.AcpRegistryCatalog;
+      const externalMcpServers = yield* ExternalMcpServers.ExternalMcpServers;
+      const mcpCatalog = yield* McpCatalogService.McpCatalogService;
+      const mcpServerStates = externalMcpServers.states.pipe(
+        Effect.map((servers) => ({ servers: servers.map(ExternalMcpServers.runtimeStateOf) })),
+      );
       const acpRegistryRuntimeCoordinator =
         yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
       const acpRegistrySessions = yield* AcpRegistrySessions.AcpRegistrySessions;
@@ -1978,7 +1985,12 @@ export const layerWsRpc = (
       );
 
       const mutateProject = Effect.fn("ws.projects.mutate")(function* (mutation: ProjectMutation) {
-        return yield* mutateProjectWithClone(projectService, projectCloneTracker, mutation);
+        return yield* mutateProjectWithClone(
+          projectService,
+          projectCloneTracker,
+          mutation,
+          managedFolders,
+        );
       });
 
       const handlers = ServerWsRpcGroup.of({
@@ -2474,6 +2486,43 @@ export const layerWsRpc = (
             workspaceSnapshotsOnDemand: false,
             deferNetworkDiscovery: false,
           }),
+        [WS_METHODS.serverSearchMcpCatalog]: (input) => mcpCatalog.search(input),
+        [WS_METHODS.serverInstallMcpServer]: (input) =>
+          Effect.annotateCurrentSpan({ "mcp.server_id": input.id }).pipe(
+            Effect.andThen(mcpCatalog.install(input)),
+          ),
+        [WS_METHODS.serverUpdateMcpServer]: (input) =>
+          Effect.annotateCurrentSpan({ "mcp.server_id": input.id }).pipe(
+            Effect.andThen(mcpCatalog.update(input)),
+          ),
+        [WS_METHODS.serverListMcpServerUpdates]: () =>
+          mcpCatalog.updates.pipe(Effect.map((updates) => ({ updates }))),
+        [WS_METHODS.serverRemoveMcpServer]: (input) =>
+          Effect.annotateCurrentSpan({ "mcp.server_id": input.id }).pipe(
+            Effect.andThen(mcpCatalog.remove(input.id)),
+            Effect.as({}),
+          ),
+        [WS_METHODS.serverRestartMcpServer]: (input) =>
+          externalMcpServers.restart(input.id).pipe(Effect.as({})),
+        [WS_METHODS.serverSubscribeMcpServerStates]: () =>
+          Stream.unwrap(
+            Effect.gen(function* () {
+              const changes = yield* externalMcpServers.subscribeChanges;
+              const initial = yield* mcpServerStates;
+              return Stream.concat(
+                Stream.make(initial),
+                changes.pipe(Stream.mapEffect(() => mcpServerStates)),
+              );
+            }),
+          ),
+        [WS_METHODS.serverMcpServerSignInStart]: (input) =>
+          externalMcpServers
+            .signInStart(input.id)
+            .pipe(Effect.map((authorizationUrl) => ({ authorizationUrl }))),
+        [WS_METHODS.serverMcpServerSignInComplete]: (input) =>
+          externalMcpServers.signInComplete(input.id, input.callbackUrl).pipe(Effect.as({})),
+        [WS_METHODS.serverMcpServerSignOut]: (input) =>
+          externalMcpServers.signOut(input.id).pipe(Effect.as({})),
         [WS_METHODS.serverSearchAcpRegistry]: (input) =>
           acpRegistryCatalog
             .search(input)
@@ -3103,6 +3152,14 @@ export const layerWsRpc = (
         [WS_METHODS.projectsCreateFromThread]: (input) =>
           scratchThreadPromotion
             .promote(input)
+            .pipe(
+              Effect.mapError(
+                (cause) => new OrchestrationDispatchCommandError({ message: cause.message, cause }),
+              ),
+            ),
+        [WS_METHODS.projectsMoveThread]: (input) =>
+          scratchThreadPromotion
+            .moveToProject(input)
             .pipe(
               Effect.mapError(
                 (cause) => new OrchestrationDispatchCommandError({ message: cause.message, cause }),

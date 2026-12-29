@@ -1,4 +1,10 @@
 import {
+  isListedThreadLineage,
+  type ProjectMoveThreadInput,
+  type ProjectMoveThreadResult,
+  type ThreadId,
+} from "@t3tools/contracts";
+import {
   isExplicitRelativePath,
   isUncPath,
   isWindowsAbsolutePath,
@@ -144,6 +150,263 @@ export function isScratchProject(
     (scratchWorkspaceRoot != null &&
       findProjectByPath([project], scratchWorkspaceRoot) !== undefined)
   );
+}
+
+/** True when `folderPath` sits directly inside `scratchWorkspaceRoot` (a thread's own scratch folder). */
+function isDirectScratchFolder(
+  folderPath: string | null | undefined,
+  scratchWorkspaceRoot: string | null | undefined,
+): boolean {
+  if (!folderPath || !scratchWorkspaceRoot) return false;
+  const parent = getBrowseParentPath(folderPath);
+  return (
+    parent !== null &&
+    normalizeProjectPathForComparison(parent) ===
+      normalizeProjectPathForComparison(scratchWorkspaceRoot)
+  );
+}
+
+/** True when `project` can be deleted while moving its threads to No project. */
+export function canKeepThreadsOnProjectDelete(
+  project: { readonly workspaceRoot?: string; readonly isScratch?: boolean } | null | undefined,
+  serverConfig:
+    | {
+        readonly scratchWorkspaceRoot?: string | null;
+        readonly environment: {
+          readonly capabilities: { readonly projectDeleteKeepThreads?: boolean };
+        };
+      }
+    | null
+    | undefined,
+): boolean {
+  if (project?.isScratch === true) return false;
+  if (
+    project?.workspaceRoot !== undefined &&
+    serverConfig?.scratchWorkspaceRoot != null &&
+    findProjectByPath(
+      [{ workspaceRoot: project.workspaceRoot }],
+      serverConfig.scratchWorkspaceRoot,
+    ) !== undefined
+  ) {
+    return false;
+  }
+  return (
+    serverConfig?.environment.capabilities.projectDeleteKeepThreads === true &&
+    serverConfig.scratchWorkspaceRoot != null
+  );
+}
+
+/** True when a No project thread sits in its own direct scratch folder and can become a project. */
+export function canTurnThreadIntoProject(
+  thread: { readonly worktreePath: string | null },
+  project: { readonly workspaceRoot?: string; readonly isScratch?: true } | null | undefined,
+  serverConfig:
+    | {
+        readonly scratchWorkspaceRoot?: string | null;
+        readonly environment: {
+          readonly capabilities: { readonly threadProjectFromScratch?: boolean };
+        };
+      }
+    | null
+    | undefined,
+): boolean {
+  const inScratch =
+    project != null &&
+    (project.isScratch === true ||
+      (project.workspaceRoot !== undefined &&
+        isScratchProject(
+          {
+            workspaceRoot: project.workspaceRoot,
+            ...(project.isScratch ? { isScratch: true } : {}),
+          },
+          serverConfig?.scratchWorkspaceRoot,
+        )));
+  return (
+    inScratch &&
+    thread.worktreePath !== null &&
+    serverConfig?.environment.capabilities.threadProjectFromScratch === true &&
+    isDirectScratchFolder(thread.worktreePath, serverConfig.scratchWorkspaceRoot)
+  );
+}
+
+/** Active non-scratch projects on `environmentId` that a thread can move into, pinned first. */
+function listMoveTargetProjects<
+  T extends {
+    readonly id: string;
+    readonly environmentId: string;
+    readonly workspaceRoot: string;
+    readonly title: string;
+    readonly archivedAt?: unknown;
+    readonly pinnedAt?: unknown;
+    readonly isScratch?: true;
+  },
+>(
+  projects: ReadonlyArray<T>,
+  environmentId: string,
+  scratchWorkspaceRoot: string | null | undefined,
+  options?: { readonly excludeProjectId?: string },
+): ReadonlyArray<T> {
+  const excludeProjectId = options?.excludeProjectId;
+  return projects
+    .filter(
+      (project) =>
+        project.environmentId === environmentId &&
+        project.archivedAt == null &&
+        project.id !== excludeProjectId &&
+        !isScratchProject(project, scratchWorkspaceRoot),
+    )
+    .sort((left, right) => {
+      const leftPinned = left.pinnedAt != null ? 0 : 1;
+      const rightPinned = right.pinnedAt != null ? 0 : 1;
+      if (leftPinned !== rightPinned) return leftPinned - rightPinned;
+      return left.title.localeCompare(right.title);
+    });
+}
+
+export interface ThreadMoveDestinations<TProject> {
+  readonly projects: ReadonlyArray<TProject>;
+  readonly includeNoProject: boolean;
+  readonly lockedToWorktree: boolean;
+}
+
+function worktreeRepositoryMatchesProject(
+  projectWorkspaceRoot: string,
+  worktreeRepositoryRoot: string,
+): boolean {
+  const projectPath = normalizeProjectPathForComparison(projectWorkspaceRoot);
+  const repositoryPath = normalizeProjectPathForComparison(worktreeRepositoryRoot);
+  if (projectPath === repositoryPath) return true;
+  // Bare worktree containers (<root>) and their normalized main checkouts (<root>/main) share ownership.
+  return projectPath === `${repositoryPath}/main` || repositoryPath === `${projectPath}/main`;
+}
+
+/**
+ * Single source of truth for where a top-level thread can be moved on its environment
+ * (used for both action availability and move pickers on web and mobile).
+ */
+export function resolveThreadMoveDestinations<
+  TProject extends {
+    readonly id: string;
+    readonly environmentId: string;
+    readonly workspaceRoot: string;
+    readonly title: string;
+    readonly archivedAt?: unknown;
+    readonly pinnedAt?: unknown;
+    readonly isScratch?: true;
+  },
+>(
+  thread: {
+    readonly environmentId: string;
+    readonly projectId: string;
+    readonly worktreePath: string | null;
+    readonly worktreeRepositoryRoot: string | null;
+    readonly lineage: Parameters<typeof isListedThreadLineage>[0];
+  },
+  currentProject:
+    | { readonly id: string; readonly workspaceRoot?: string; readonly isScratch?: true }
+    | null
+    | undefined,
+  projects: ReadonlyArray<TProject>,
+  serverConfig:
+    | {
+        readonly scratchWorkspaceRoot?: string | null;
+        readonly environment: {
+          readonly capabilities: { readonly threadMoveToProject?: boolean };
+        };
+      }
+    | null
+    | undefined,
+): ThreadMoveDestinations<TProject> {
+  if (
+    !isListedThreadLineage(thread.lineage) ||
+    currentProject == null ||
+    serverConfig?.environment.capabilities.threadMoveToProject !== true
+  ) {
+    return { projects: [], includeNoProject: false, lockedToWorktree: false };
+  }
+  const inScratch =
+    currentProject.isScratch === true ||
+    (currentProject.workspaceRoot !== undefined &&
+      isScratchProject(
+        {
+          workspaceRoot: currentProject.workspaceRoot,
+          ...(currentProject.isScratch ? { isScratch: true } : {}),
+        },
+        serverConfig.scratchWorkspaceRoot,
+      ));
+  const worktreeInScratch = inScratch && thread.worktreeRepositoryRoot != null;
+  const lockedToWorktree = (!inScratch && thread.worktreePath !== null) || worktreeInScratch;
+  const targetProjects = worktreeInScratch
+    ? listMoveTargetProjects(
+        projects,
+        thread.environmentId,
+        serverConfig.scratchWorkspaceRoot,
+      ).filter((project) =>
+        worktreeRepositoryMatchesProject(project.workspaceRoot, thread.worktreeRepositoryRoot!),
+      )
+    : lockedToWorktree
+      ? []
+      : listMoveTargetProjects(
+          projects,
+          thread.environmentId,
+          serverConfig.scratchWorkspaceRoot,
+          inScratch ? undefined : { excludeProjectId: currentProject.id },
+        );
+  const includeNoProject = !inScratch && serverConfig.scratchWorkspaceRoot != null;
+  return {
+    projects: targetProjects,
+    includeNoProject,
+    lockedToWorktree,
+  };
+}
+
+/** True when a top-level thread has at least one valid project (or No project) destination on its environment. */
+export function canMoveThreadToProject(
+  thread: {
+    readonly environmentId: string;
+    readonly projectId: string;
+    readonly worktreePath: string | null;
+    readonly worktreeRepositoryRoot: string | null;
+    readonly lineage: Parameters<typeof isListedThreadLineage>[0];
+  },
+  project:
+    | { readonly id: string; readonly workspaceRoot?: string; readonly isScratch?: true }
+    | null
+    | undefined,
+  projects: ReadonlyArray<{
+    readonly id: string;
+    readonly environmentId: string;
+    readonly workspaceRoot: string;
+    readonly title: string;
+    readonly archivedAt?: unknown;
+    readonly pinnedAt?: unknown;
+    readonly isScratch?: true;
+  }>,
+  serverConfig:
+    | {
+        readonly scratchWorkspaceRoot?: string | null;
+        readonly environment: {
+          readonly capabilities: { readonly threadMoveToProject?: boolean };
+        };
+      }
+    | null
+    | undefined,
+): boolean {
+  const destinations = resolveThreadMoveDestinations(thread, project, projects, serverConfig);
+  return destinations.projects.length > 0 || destinations.includeNoProject;
+}
+
+/** Builds the server-validated Undo RPC input from a completed `projects.moveThread` result. */
+export function buildMoveThreadUndoInput(
+  threadId: ThreadId,
+  result: ProjectMoveThreadResult,
+): ProjectMoveThreadInput | null {
+  if (result.undo === undefined) return null;
+  return {
+    threadId,
+    projectId: result.undo.projectId,
+    undoToken: result.undo.token,
+  };
 }
 
 export function inferProjectTitleFromPath(value: string): string {

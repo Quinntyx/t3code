@@ -568,6 +568,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(TrimmedNonEmptyString),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+  /** Owning Git repository root preserved when a linked worktree thread lives in No project. */
+  worktreeRepositoryRoot: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   /** The branch this thread's worktree started from. A thread on another thread's branch is stacked on it. */
   baseBranch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
@@ -955,6 +957,7 @@ export const OrchestrationV2Run = Schema.Struct({
   ),
   delegatedCompletion: Schema.optional(OrchestrationV2DelegatedCompletionCohort),
   workspacePreparation: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
+  workspaceCheckpointRef: Schema.optional(CheckpointRef),
   /** Starts a new provider conversation; earlier runs stay visible but never reach the provider. */
   freshContext: Schema.optional(Schema.Boolean),
   /** The JSON Schema of the result this run was asked to return as data. */
@@ -2688,6 +2691,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(TrimmedNonEmptyString),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+  worktreeRepositoryRoot: OrchestrationV2AppThread.fields.worktreeRepositoryRoot,
   baseBranch: OrchestrationV2AppThread.fields.baseBranch,
   linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   pullRequests: Schema.optional(Schema.Array(ThreadPullRequestLink)),
@@ -3966,6 +3970,7 @@ export const OrchestrationV2Command = Schema.Union([
       Schema.Struct({
         type: Schema.Literal("defer_start"),
         workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
+        workspaceCheckpointRef: Schema.optional(CheckpointRef),
       }),
       Schema.Struct({ type: Schema.Literal("steer_active"), targetRunId: RunId }),
       Schema.Struct({ type: Schema.Literal("restart_active"), targetRunId: RunId }),
@@ -4117,10 +4122,12 @@ export const OrchestrationV2Command = Schema.Union([
     parentNodeId: NodeId,
     task: TrimmedNonEmptyString,
     title: Schema.optional(TrimmedNonEmptyString),
+    forkFromTaskId: Schema.optional(NodeId),
     modelSelection: ModelSelection,
     runtimeMode: RuntimeMode,
     interactionMode: ProviderInteractionMode,
     workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
+    workspaceCheckpointRef: Schema.optional(CheckpointRef),
     // Defaults to settled_only; fire-and-forget wakes require always.
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
     wakePolicy: Schema.optional(OrchestrationV2DelegatedTaskWakePolicy),
@@ -4227,6 +4234,38 @@ const OrchestrationV2InternalCommand = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     projectId: ProjectId,
+  }),
+  /** Moves an idle thread to another project, detaching live provider sessions if its cwd changes. */
+  Schema.Struct({
+    type: Schema.Literal("thread.project.move"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    projectId: ProjectId,
+    sourceIsScratch: Schema.Boolean,
+    targetIsScratch: Schema.Boolean,
+    expectedSourceProjectId: Schema.optional(ProjectId),
+    targetBranch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+    /** Optimistic snapshot of the move family validated by the service before dispatch. */
+    expectedMembers: Schema.optional(
+      Schema.Array(
+        Schema.Struct({
+          threadId: ThreadId,
+          worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+        }),
+      ),
+    ),
+    /** Per-thread workspace overrides for Undo restoration or preserving an owning repo's worktree. */
+    threadOverrides: Schema.optional(
+      Schema.Array(
+        Schema.Struct({
+          threadId: ThreadId,
+          worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+          worktreeRepositoryRoot: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+          branch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+          baseBranch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+        }),
+      ),
+    ),
   }),
   /**
    * After a push, the thread's watches forget whether their checks were running, since the push

@@ -179,13 +179,12 @@ function SettingsContentLayout() {
 }
 
 /**
- * Pages whose settings belong to one machine: providers and secrets, plus registered MCP servers,
- * which T3 launches on the environment that owns them, so a save must never reach every one.
+ * Pages whose settings belong to one machine: providers and secrets, plus one registered MCP
+ * server's page, which T3 launches on the environment that owns it.
  */
 const SINGLE_ENVIRONMENT_PATHS: ReadonlyArray<string> = [
   "/settings/providers",
   "/settings/secrets",
-  "/settings/capabilities",
 ];
 
 const isSingleEnvironmentPath = (pathname: string) =>

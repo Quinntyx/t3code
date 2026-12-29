@@ -141,6 +141,7 @@ import {
   useThreadSelectionStore,
 } from "../threadSelectionStore";
 import {
+  canMoveThreadToProject,
   canTurnThreadIntoProject,
   useAcknowledgeThreadWoke,
   useContinueThread,
@@ -1187,7 +1188,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     unpinThread,
     confirmAndUnpinThread,
     setThreadAutoSettle,
-    turnThreadIntoProject,
+    turnThreadIntoProjectWithToast,
+    moveThreadToProjectWithPicker,
     reorderPinnedThread,
     reorderActiveThread,
     markThreadUnread,
@@ -3141,6 +3143,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               canShareWithGuest: appAtomRegistry.get(
                 canShareWithGuestAtom(threadRef.environmentId),
               ),
+              canMoveToProject: canMoveThreadToProject(threadRef),
               canTurnIntoProject: canTurnThreadIntoProject(threadRef),
               canRename: !fromSearch,
               supports: {
@@ -3244,24 +3247,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           case "unpin":
             attemptUnpin(threadRef);
             return;
+          case "move-to-project": {
+            await moveThreadToProjectWithPicker(threadRef);
+            return;
+          }
           case "turn-into-project": {
-            const result = await turnThreadIntoProject(threadRef);
-            if (result._tag === "Success") {
-              toastManager.add({
-                type: "success",
-                title: gt("Project created"),
-                description: thread.title,
-              });
-            } else if (!isAtomCommandInterrupted(result)) {
-              const error = squashAtomCommandFailure(result);
-              toastManager.add(
-                stackedThreadToast({
-                  type: "error",
-                  title: gt("Could not turn thread into a project"),
-                  description: thrownErrorMessage(error, m) ?? gt("An error occurred."),
-                }),
-              );
-            }
+            await turnThreadIntoProjectWithToast(threadRef);
             return;
           }
           case "auto-settle:enabled":

@@ -31,7 +31,11 @@ import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.t
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import { projectMutationOperation } from "../project/ProjectMutation.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -207,8 +211,17 @@ const projectCommandUuid = SecureRandom.SecureRandom.pipe(
   ),
 );
 
-const makeProjectCliRuntimeLayer = (layerProjectService: typeof RuntimeLayer.layerProjectService) =>
-  layerProjectService.pipe(
+const makeProjectCliRuntimeLayer = (
+  layerProjectService: typeof RuntimeLayer.layerProjectService,
+) => {
+  const layerGitVcs = GitVcsDriver.layer.pipe(Layer.provide(VcsProcess.layer));
+  const layerVcsRegistry = VcsDriverRegistry.layer.pipe(
+    Layer.provide(Layer.merge(layerGitVcs, VcsProcess.layer)),
+  );
+  const layerManagedFolders = ManagedProjectFolders.layer.pipe(
+    Layer.provide(Layer.mergeAll(layerProjectService, layerVcsRegistry, layerGitVcs)),
+  );
+  return Layer.merge(layerProjectService, layerManagedFolders).pipe(
     Layer.provideMerge(ProjectEnrichmentService.layer),
     Layer.provideMerge(RepositoryIdentityResolver.layer),
     Layer.provideMerge(
@@ -226,6 +239,7 @@ const makeProjectCliRuntimeLayer = (layerProjectService: typeof RuntimeLayer.lay
     // Built after acquireServerOwnership; layerCliConfig would contend with this process's own lock.
     Layer.provideMerge(SqlitePersistence.layerConfig),
   );
+};
 
 const normalizeWorkspaceRootForProjectCommand = Effect.fn(
   "normalizeWorkspaceRootForProjectCommand",
@@ -382,10 +396,11 @@ const runProjectMutation = Effect.fn("runProjectMutation")(function* (
         Effect.flatMap(({ layerProjectService }) =>
           Effect.gen(function* () {
             const projects = yield* ProjectService.ProjectService;
+            const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
             return yield* run({
               snapshot: yield* projects.snapshot,
               dispatch: (command) =>
-                projectMutationOperation(projects, command).pipe(Effect.asVoid),
+                projectMutationOperation(projects, command, managedFolders).pipe(Effect.asVoid),
             });
           }).pipe(
             Effect.provide(
@@ -539,6 +554,10 @@ const projectRemoveCommand = Command.make("remove", {
     Flag.withDescription("Delete the project and all of its threads."),
     Flag.withDefault(false),
   ),
+  keepThreads: Flag.Boolean("keep-threads").pipe(
+    Flag.withDescription("Move the project's threads to No project instead of deleting them."),
+    Flag.withDefault(false),
+  ),
 }).pipe(
   Command.withDescription("Remove a project."),
   Command.withHandler((flags) =>
@@ -561,7 +580,8 @@ const projectRemoveCommand = Command.make("remove", {
           type: "project.delete",
           commandId: CommandId.make(yield* projectCommandUuid),
           projectId: project.id,
-          force: flags.force,
+          ...(flags.force ? { force: true } : {}),
+          ...(flags.keepThreads ? { keepThreads: true } : {}),
         });
         return `Removed project ${project.id} (${project.title}).`;
       }),

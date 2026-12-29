@@ -294,12 +294,32 @@ export function peekAssetObjectUrl(key: string): string | null {
 
 /**
  * Copies an asset an element just loaded from its signed URL into the byte cache. The
- * request is answered from the HTTP cache, so the first view keeps native lazy loading.
+ * element must load with `crossOrigin="anonymous"` so this CORS fetch hits the HTTP cache.
  */
 export function cacheLoadedAsset(key: string, src: string): void {
-  if (src.startsWith("blob:")) return;
+  if (src.startsWith("blob:") || src.startsWith("data:")) return;
   void loadAssetBlob(key, src.split("#", 1)[0] ?? src, new AbortController().signal).catch(() => {
     // Caching is best effort; the element already shows the image.
+  });
+}
+
+/** Stores already-fetched bytes (e.g. from Save/Copy) into memory and Cache Storage. */
+export function storeAssetBlob(key: string, blob: Blob): void {
+  const target = cacheEntryThreadTarget(key);
+  if (target !== null && evictingTargets.has(target)) return;
+  const generation = generationFor(key);
+  remember(key, blob);
+  void openCache().then((cache) => {
+    if (cache === null || !isCurrentGeneration(key, generation)) return;
+    const write = cache
+      .put(
+        cacheRequest(key),
+        new Response(blob, blob.type ? { headers: { "content-type": blob.type } } : undefined),
+      )
+      .catch(() => {
+        // Best-effort cache write.
+      });
+    trackWrite(key, write);
   });
 }
 

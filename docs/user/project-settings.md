@@ -220,18 +220,21 @@ either location, set **Settings → Worktrees → Worktree location** to an abso
 are, and automatic cleanup covers the default and configured locations, not sibling worktrees
 in your own project folder.
 
-## Fast worktree checkout on macOS
+## Fast worktree checkout
 
-Fast worktree checkout is a beta. Turn it on for each Mac in **Settings → Labs → Fast worktree
-checkout**. T3 Code then keeps a few recent checkouts of each repository in the `caches` folder of
-the T3 home directory. A new worktree is cloned from one of them with APFS copy-on-write, which is
-about twice as fast as writing every file and makes the first `git status` in it fast as well.
-Turning it off deletes the cache.
+On Linux and macOS, turn on **Settings → Labs → Fast worktree checkout** to share file data
+between worktrees. The first checkout uses Git and fills a private cache. Later worktrees can
+clone those files with copy-on-write. Editing a clone leaves the other worktrees alone.
+Turning the setting off deletes the cached checkouts.
 
-The first worktree of a repository uses Git's normal checkout and fills the cache. It needs Git 2.42
-or newer. Git's normal checkout is also used for worktrees on a different drive from the T3 home
-directory, sparse checkouts, repositories whose attributes use filters such as Git LFS, and
-repositories whose checkout settings changed.
+This needs Git 2.42 or newer and a cache on the same filesystem as the new worktrees.
+On macOS, use APFS. On Linux, use a filesystem that supports reflinks, such as Btrfs,
+and GNU `cp` with `--reflink=always` and `--update=none-fail`. To keep the Linux cache on
+another drive, link `~/.t3/caches/worktree-checkouts` to a dedicated directory on that
+drive before turning the setting on. T3 stores its checkouts in the `linux` subdirectory.
+
+T3 uses a normal Git checkout when cloning is unavailable, for sparse checkouts, and when
+checkout settings or filters such as Git LFS prevent reuse.
 
 ## Storage cleanup
 

@@ -8,6 +8,7 @@ import * as Path from "effect/Path";
 import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { OtlpEndpointSource } from "@t3tools/contracts";
 import { sweepStalePendingAttachments } from "./attachmentStore.ts";
 import { markNoCopyOnWrite } from "./noCopyOnWrite.ts";
@@ -163,7 +164,11 @@ export const deriveServerPaths = Effect.fn(function* (
     providerStatusCacheDir,
     worktreesDir: join(baseDir, "worktrees"),
     workflowsDir: join(baseDir, "workflows"),
-    worktreeCheckoutCacheDir: join(providerStatusCacheDir, "worktree-checkouts"),
+    // Linux users can symlink the parent onto a reflink volume. Clearing the cache keeps the link.
+    worktreeCheckoutCacheDir:
+      (yield* HostProcess.Platform) === "linux"
+        ? join(providerStatusCacheDir, "worktree-checkouts", "linux")
+        : join(providerStatusCacheDir, "worktree-checkouts"),
     attachmentsDir,
     browserArtifactsDir: join(stateDir, "browser-artifacts"),
     logsDir,

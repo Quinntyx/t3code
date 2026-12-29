@@ -18,6 +18,10 @@ import { MediaActionsMenu } from "../../components/MediaActionsMenu";
 import { PresentationSource } from "../../components/ui/NativePresentation";
 import { useMediaActions } from "../../state/mediaActions";
 import type { MediaActionsSource } from "../../lib/mediaActionsSource";
+import {
+  CHAT_IMAGE_PREVIEW_MAX_WIDTH,
+  withImagePreviewWidth,
+} from "@t3tools/client-runtime/state/assets";
 import { useAssetUrlState } from "../../state/assets";
 import { useCachedAssetImageUri } from "../../state/cached-asset-image";
 import { WorkspaceMutationIdContext } from "./workspaceMutationIdContext";
@@ -293,10 +297,19 @@ export function ThreadMarkdownImage(props: {
     props.resource,
     props.resource._tag === "media-file" ? workspaceMutationId : undefined,
   );
+  const previewUrl =
+    assetUrl._tag === "Success"
+      ? withImagePreviewWidth(assetUrl.url, CHAT_IMAGE_PREVIEW_MAX_WIDTH)
+      : null;
+  const previewWidth =
+    assetUrl._tag === "Success" && previewUrl !== assetUrl.url
+      ? CHAT_IMAGE_PREVIEW_MAX_WIDTH
+      : undefined;
   const uri = useCachedAssetImageUri(
     props.environmentId,
     props.resource,
-    assetUrl._tag === "Success" ? assetUrl.url + (props.srcFragment ?? "") : null,
+    previewUrl !== null ? previewUrl + (props.srcFragment ?? "") : null,
+    previewWidth,
   );
   const resourceKey =
     props.resource._tag === "attachment"
@@ -318,6 +331,7 @@ export function ThreadMarkdownImage(props: {
         props.environmentId,
         props.resource,
         assetUrl._tag === "Success" ? assetUrl.fileRevision : undefined,
+        previewWidth,
       )}
       sourceKey={sourceKey}
       sourceIdentifier={filePreviewSourceIdentifier({

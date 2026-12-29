@@ -3,6 +3,7 @@ import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay
 import * as Random from "effect/Random";
 import * as EnvironmentKeys from "./cloud/environmentKeys.ts";
 import * as AssetSigner from "./assets/AssetSigner.ts";
+import * as ImagePreviewService from "./assets/ImagePreviewService.ts";
 import * as WorkspacePreviewRevisions from "./assets/WorkspacePreviewRevisions.ts";
 import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
@@ -100,6 +101,9 @@ import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as DiscoveryHost from "./discover/DiscoveryHost.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
 import * as ExternalMcpServers from "./mcp/ExternalMcpServers.ts";
+import * as McpRemoteAuth from "./mcp/McpRemoteAuth.ts";
+import * as McpBundleInstaller from "./mcp/McpBundleInstaller.ts";
+import * as McpCatalogService from "./mcp/McpCatalogService.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as PeerThreadCache from "./peer/PeerThreadCache.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
@@ -760,10 +764,16 @@ const layerServerRestart = Layer.effect(
 // The registered MCP servers live beside settings and the shared spawner, so /mcp and Settings
 // read the same instance and their children share the server's own process lifetime.
 const layerExternalMcpServers = ExternalMcpServers.layer.pipe(
+  Layer.provide(McpRemoteAuth.layer.pipe(Layer.provide(ServerSecretStore.layer))),
   Layer.provideMerge(layerServerSettings),
 );
 const layerExternalMcpServersStartUp = ExternalMcpServers.layerReconciler.pipe(
   Layer.provide(layerExternalMcpServers),
+);
+const layerMcpCatalogService = McpCatalogService.layer.pipe(
+  Layer.provide(McpBundleInstaller.layer),
+  Layer.provide(layerSourceControlProviderRegistry),
+  Layer.provideMerge(layerExternalMcpServers),
 );
 
 const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
@@ -895,11 +905,17 @@ const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
   Layer.provideMerge(layerServerEnvironment),
   Layer.provideMerge(layerAuth),
   Layer.provideMerge(
-    Layer.mergeAll(AssetSigner.layer, EnvironmentKeys.layer, WorkspacePreviewRevisions.layer),
+    Layer.mergeAll(
+      AssetSigner.layer,
+      EnvironmentKeys.layer,
+      ImagePreviewService.layer,
+      WorkspacePreviewRevisions.layer,
+    ),
   ),
   Layer.provideMerge(ServerSecretStore.layer),
   Layer.provideMerge(layerExternalMcpServers),
   Layer.provideMerge(layerExternalMcpServersStartUp),
+  Layer.provideMerge(layerMcpCatalogService),
   Layer.provideMerge(
     Layer.mergeAll(
       CloudCliTokenManager.layer.pipe(

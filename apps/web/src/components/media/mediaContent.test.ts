@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vite-plus/test";
 
-import { readMediaPng } from "./mediaContent";
+import { mediaBlobToPng, readMediaPng } from "./mediaContent";
 
 const PNG_BYTES = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
@@ -73,4 +73,13 @@ it("reads media the renderer cannot fetch through the desktop main process", asy
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it("passes through PNG bytes with a generic MIME type without re-encoding on canvas", async () => {
+  const genericBlob = new Blob([new Uint8Array(PNG_BYTES)], { type: "application/octet-stream" });
+
+  const png = await mediaBlobToPng(genericBlob);
+
+  expect(png.type).toBe("image/png");
+  expect([...new Uint8Array(await png.arrayBuffer())]).toEqual(PNG_BYTES);
 });

@@ -21,6 +21,8 @@ export function planProjectRemoval<
     readonly unloadedThreadCount?: number;
     /** The shell sequence `threads` were read at, per environment. */
     readonly snapshotSequence?: (environmentId: EnvironmentId) => number | undefined;
+    /** Whether the server can move the project's threads to No project instead of deleting them. */
+    readonly canKeepThreads?: boolean;
   },
   resolve: MFunctionType = mFallback,
 ) {
@@ -37,6 +39,25 @@ export function planProjectRemoval<
   const targetKind = hasOtherMembers || !isWholeGroup ? "checkout" : "project";
   const singleMember = members.length === 1 ? members[0]! : null;
   const targetLabel = singleMember?.title ?? displayName;
+  const canKeepThreads = options.canKeepThreads === true;
+  const locationLines = singleMember
+    ? [
+        resolve(msg("Path: {path}", { path: singleMember.workspaceRoot })),
+        ...(singleMember.environmentLabel
+          ? [
+              resolve(
+                msg("Environment: {environment}", {
+                  environment: singleMember.environmentLabel,
+                }),
+              ),
+            ]
+          : []),
+      ]
+    : [resolve(msg("This removes {count} grouped project entries.", { count: members.length }))];
+  const diskLine =
+    isWholeGroup && !hasOtherMembers
+      ? resolve(msg("This removes only the project entries, not the files on disk."))
+      : resolve(msg("Other entries in this grouped project are unaffected."));
   const confirmationMessage = [
     threadCount > 0
       ? targetKind === "checkout"
@@ -55,20 +76,7 @@ export function planProjectRemoval<
       : targetKind === "checkout"
         ? resolve(msg('Remove checkout "{label}"?', { label: targetLabel }))
         : resolve(msg('Remove project "{label}"?', { label: targetLabel })),
-    ...(singleMember
-      ? [
-          resolve(msg("Path: {path}", { path: singleMember.workspaceRoot })),
-          ...(singleMember.environmentLabel
-            ? [
-                resolve(
-                  msg("Environment: {environment}", {
-                    environment: singleMember.environmentLabel,
-                  }),
-                ),
-              ]
-            : []),
-        ]
-      : [resolve(msg("This removes {count} grouped project entries.", { count: members.length }))]),
+    ...locationLines,
     ...(threadCount > 0
       ? [
           resolve(
@@ -82,9 +90,7 @@ export function planProjectRemoval<
             msg("Any archived threads are deleted from T3 Code. Provider sessions are kept."),
           ),
         ]),
-    isWholeGroup && !hasOtherMembers
-      ? resolve(msg("This removes only the project entries, not the files on disk."))
-      : resolve(msg("Other entries in this grouped project are unaffected.")),
+    diskLine,
     resolve(msg("This action cannot be undone.")),
   ].join("\n");
 
@@ -110,5 +116,37 @@ export function planProjectRemoval<
         };
   };
 
-  return { projectThreads, isWholeGroup, targetKind, confirmationMessage, confirmedThreads };
+  const choiceTitle =
+    targetKind === "checkout"
+      ? resolve(msg('Remove checkout "{label}"?', { label: targetLabel }))
+      : resolve(msg('Remove project "{label}"?', { label: targetLabel }));
+  const choiceDescription = [
+    threadCount > 0
+      ? resolve(
+          msg(
+            "{count, plural, one {Choose whether to move its {count} thread (and any archived threads) to No project or delete them from T3 Code.} other {Choose whether to move its {count} threads (and any archived threads) to No project or delete them from T3 Code.}}",
+            { count: threadCount },
+          ),
+        )
+      : resolve(
+          msg(
+            "Choose whether to move any archived threads to No project or delete them from T3 Code.",
+          ),
+        ),
+    ...locationLines,
+    diskLine,
+  ].join("\n");
+
+  return {
+    projectThreads,
+    threadCount,
+    isWholeGroup,
+    targetKind,
+    targetLabel,
+    canKeepThreads,
+    confirmationMessage,
+    confirmedThreads,
+    choiceTitle,
+    choiceDescription,
+  };
 }

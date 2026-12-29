@@ -1426,7 +1426,7 @@ export const ServerSettings = Schema.Struct({
   ),
 
   worktreesDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
-  /** macOS only, Labs beta: clone new worktrees from a cached checkout instead of writing every file. */
+  /** Labs beta on Linux and macOS. Clone new worktrees from a cached checkout instead of writing every file. */
   fastWorktreeCheckout: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Server-maintained history keeps old worktrees eligible for cleanup and review diffs. */
   previousWorktreesDirectories: Schema.Array(TrimmedString).pipe(
@@ -2052,12 +2052,9 @@ export const ServerSettingsPatch = Schema.Struct({
   emailNotmuchConfigFile: Schema.optionalKey(TrimmedString),
   emailInboxAccounts: Schema.optionalKey(Schema.Array(EmailInboxAccountConfig)),
   emailRefreshCommand: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
-  /** Per id, keeping list order: a whole entry adds or replaces, an edit merges, null removes. */
+  /** Per id, merged into an existing entry; one that no longer exists is left alone. */
   registeredMcpServers: Schema.optionalKey(
-    Schema.Record(
-      RegisteredMcpServerEntry.fields.id,
-      Schema.NullOr(Schema.Union([RegisteredMcpServerEntry, RegisteredMcpServerEdit])),
-    ),
+    Schema.Record(RegisteredMcpServerEntry.fields.id, RegisteredMcpServerEdit),
   ),
   ghqCloneLayout: Schema.optionalKey(Schema.Boolean),
   textGenerationModelSelection: Schema.optionalKey(ModelSelectionPatch),

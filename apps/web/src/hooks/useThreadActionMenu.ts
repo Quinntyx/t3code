@@ -53,7 +53,12 @@ import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import { useCopyToClipboard } from "./useCopyToClipboard";
 import { useNewThreadHandler } from "./useHandleNewThread";
 import { useClientSettings } from "./useSettings";
-import { canTurnThreadIntoProject, useContinueThread, useThreadActions } from "./useThreadActions";
+import {
+  canMoveThreadToProject,
+  canTurnThreadIntoProject,
+  useContinueThread,
+  useThreadActions,
+} from "./useThreadActions";
 
 function failureToast(title: string, error: unknown) {
   toastManager.add(
@@ -93,7 +98,8 @@ export function useThreadActionMenu(input: {
     archiveThread,
     deleteThread,
     markThreadUnread,
-    turnThreadIntoProject,
+    turnThreadIntoProjectWithToast,
+    moveThreadToProjectWithPicker,
   } = useThreadActions();
   const continueThread = useContinueThread();
   const regenerateThreadTitle = useOrchestrationCommand(threadEnvironment.regenerateTitle, {
@@ -159,6 +165,7 @@ export function useThreadActionMenu(input: {
         supports,
         snoozePresets,
         canShareWithGuest,
+        canMoveToProject: canMoveThreadToProject(threadRef),
         canTurnIntoProject: canTurnThreadIntoProject(threadRef),
       });
       const clicked = await settlePromise(() => api.contextMenu.show(items, position));
@@ -288,20 +295,12 @@ export function useThreadActionMenu(input: {
         case "share-guest":
           openGuestShareDialog(threadRef);
           return;
+        case "move-to-project": {
+          await moveThreadToProjectWithPicker(threadRef);
+          return;
+        }
         case "turn-into-project": {
-          const result = await turnThreadIntoProject(threadRef);
-          if (result._tag === "Success") {
-            toastManager.add({
-              type: "success",
-              title: m(msg("Project created")),
-              description: thread.title,
-            });
-          } else if (!isAtomCommandInterrupted(result)) {
-            failureToast(
-              m(msg("Could not turn thread into a project")),
-              squashAtomCommandFailure(result),
-            );
-          }
+          await turnThreadIntoProjectWithToast(threadRef);
           return;
         }
         case "copy-path": {

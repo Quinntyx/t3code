@@ -94,7 +94,7 @@ interface CacheEntry {
 }
 
 /**
- * Clones a private, Git-written checkout with APFS copy-on-write, then rewrites the index's stat
+ * Clones a private, Git-written checkout with copy-on-write, then rewrites the index's stat
  * data so Git trusts the clones without re-reading them. An older cached checkout is moved to the
  * requested tree with `read-tree -m -u`. Undefined where the platform cannot clone a folder.
  */
@@ -114,6 +114,16 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
   // Bumped by `clear`, so a build that started before it does not publish its result.
   let generation = 0;
   const { cacheDir, execute } = input;
+
+  // Probe a real file before spending a full checkout on a cache the volume cannot clone.
+  const canClone = yield* Effect.cached(
+    Effect.gen(function* () {
+      const folder = yield* fileSystem.makeTempDirectoryScoped({ directory: cacheDir });
+      const source = path.join(folder, "source");
+      yield* fileSystem.writeFileString(source, "probe");
+      yield* clone(source, path.join(folder, "copy"));
+    }).pipe(Effect.scoped, Effect.isSuccess),
+  );
 
   const git = (
     operation: string,
@@ -709,6 +719,12 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     const entryFingerprint = yield* fingerprint(worktreePath, target.commonDir);
     if (entryFingerprint === null) return;
     const entryName = `${target.tree}-${entryFingerprint}`;
+    yield* fileSystem.makeDirectory(cacheDir, { recursive: true });
+    const [cacheInfo, worktreeInfo] = yield* Effect.all([
+      fileSystem.stat(cacheDir),
+      fileSystem.stat(worktreePath),
+    ]);
+    if (cacheInfo.dev !== worktreeInfo.dev || !(yield* canClone)) return;
     yield* fileSystem.makeDirectory(target.bucket, { recursive: true });
     const entries = yield* listEntries(target.bucket);
     const compatible = entries.filter((entry) => entry.fingerprint === entryFingerprint);

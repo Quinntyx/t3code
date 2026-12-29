@@ -2,6 +2,7 @@ import {
   CommandId,
   isListedThreadLineage,
   type OrchestrationProjectShell,
+  type OrchestrationV2AppThread,
   PROJECT_TRACKED_FOLDERS_MAX,
   ProjectId,
   type Project,
@@ -40,6 +41,11 @@ import {
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import { planThreadDeletion } from "../orchestration-v2/ThreadDeletion.ts";
+import {
+  checkThreadMovable,
+  orderThreadsParentFirst,
+  planThreadProjectMove,
+} from "../orchestration-v2/ThreadProjectMove.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { deletedProjectOverridePatch } from "../provider/ProjectSettingsOverrideSweep.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
@@ -70,10 +76,19 @@ export interface ProjectUpdateInput extends ProjectUpdatePayload {
 
 export interface ProjectBootstrapInput extends ProjectCreateInput {}
 
+export type ProjectDeleteThreadsStrategy =
+  | { readonly mode: "reject" }
+  | { readonly mode: "delete" }
+  | {
+      readonly mode: "move";
+      /** Lazily resolves the destination project when moving active and archived threads instead of deleting them. */
+      readonly resolveTargetProjectId: Effect.Effect<ProjectId, ProjectInvalidError>;
+    };
+
 export interface ProjectDeleteInput {
   readonly commandId: CommandId;
   readonly projectId: ProjectId;
-  readonly force?: boolean;
+  readonly threads?: ProjectDeleteThreadsStrategy;
   readonly expectedThreadIds?: ReadonlyArray<ThreadId>;
   readonly snapshotSequence?: number;
 }
@@ -128,6 +143,7 @@ export class ProjectOperationError extends Schema.TaggedError<ProjectOperationEr
       "list-projects",
       "list-threads",
       "delete-thread",
+      "move-thread",
       "dispatch-project-command",
     ]),
     projectId: Schema.optional(ProjectId),
@@ -748,7 +764,7 @@ export const make = Effect.gen(function* () {
     const projectThreads = [...snapshot.threads, ...snapshot.archivedThreads].sort(
       (a, b) => DateTime.toEpochMillis(b.createdAt) - DateTime.toEpochMillis(a.createdAt),
     );
-    if (projectThreads.length > 0 && input.force !== true) {
+    if (projectThreads.length > 0 && input.threads?.mode !== "delete") {
       return yield* new ProjectNotEmptyError({ projectId });
     }
     // A thread the client did not list was either counted unloaded at its snapshot or changed since.
@@ -808,6 +824,195 @@ export const make = Effect.gen(function* () {
       ),
     );
 
+  const moveChildThreads = Effect.fn("ProjectService.moveChildThreads")(function* (
+    input: ProjectDeleteInput,
+    resolveTargetProjectId: Effect.Effect<ProjectId, ProjectInvalidError>,
+    sourceWorkspaceRoot: string,
+  ) {
+    const { projectId } = input;
+    const readProjectThreads = threadProjections.getShellSnapshot({ projectId }).pipe(
+      Effect.map((snapshot) => [...snapshot.threads, ...snapshot.archivedThreads]),
+      Effect.mapError(
+        (cause) => new ProjectOperationError({ operation: "list-threads", projectId, cause }),
+      ),
+    );
+
+    const readReadyThreads = Effect.fnUntraced(function* (
+      candidates: ReadonlyArray<{ readonly id: ThreadId }>,
+    ): Effect.fn.Return<
+      Array<OrchestrationV2AppThread>,
+      ProjectInvalidError | ProjectOperationError
+    > {
+      const readyThreads: Array<OrchestrationV2AppThread> = [];
+      for (const thread of candidates) {
+        yield* legacyImporter.ensureTranscript(thread.id).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProjectOperationError({
+                operation: "move-thread",
+                projectId,
+                cause,
+              }),
+          ),
+        );
+        const projection = yield* threadProjections
+          .getThreadRecords(thread.id, ["runs", "runtimeRequests", "subagents"], {
+            turnItemTypes: [],
+            omitSettledSubagentRecords: true,
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProjectOperationError({
+                  operation: "move-thread",
+                  projectId,
+                  cause,
+                }),
+            ),
+          );
+        if (projection.thread.deletedAt !== null || projection.thread.projectId !== projectId) {
+          continue;
+        }
+        const movable = checkThreadMovable(projection);
+        if (!movable.ok) {
+          return yield* new ProjectInvalidError({
+            projectId,
+            detail: `"${projection.thread.title}" ${movable.reason}`,
+          });
+        }
+        readyThreads.push(projection.thread);
+      }
+      return readyThreads;
+    });
+
+    // Preflight emptiness and movability before lazily resolving/creating the destination project
+    // so external filesystem/git/project-store work never runs under the global deletion lock.
+    const preflightThreads = orderThreadsParentFirst(yield* readProjectThreads);
+    if (preflightThreads.length === 0) {
+      return;
+    }
+    const preflightReady = yield* readReadyThreads(preflightThreads);
+    if (preflightReady.length === 0) {
+      return;
+    }
+
+    const targetProjectId = yield* resolveTargetProjectId;
+    if (targetProjectId === projectId) {
+      return yield* new ProjectInvalidError({
+        projectId,
+        detail: "Cannot move threads into the project being deleted.",
+      });
+    }
+    const target = yield* readRow(targetProjectId);
+    if (Option.isNone(target)) {
+      return yield* new ProjectInvalidError({
+        projectId,
+        detail: `Destination project ${targetProjectId} was not found.`,
+      });
+    }
+
+    return yield* threadCommands.withDeletionLock(
+      Effect.gen(function* () {
+        const initialThreads = orderThreadsParentFirst(yield* readProjectThreads);
+        if (initialThreads.length === 0) {
+          return;
+        }
+        const lockedIds = new Set(initialThreads.map((thread) => thread.id));
+
+        const moveAllUnderLocks = Effect.gen(function* () {
+          const currentThreads = yield* readProjectThreads;
+          if (currentThreads.some((thread) => !lockedIds.has(thread.id))) {
+            return yield* new ProjectInvalidError({
+              projectId,
+              detail: "A new thread was added to this project while removing it. Try again.",
+            });
+          }
+
+          const readyThreads = yield* readReadyThreads(initialThreads);
+          if (readyThreads.length === 0) {
+            return;
+          }
+
+          const batchCommandId = CommandId.make(`${input.commandId}:move-threads`);
+          const now = yield* DateTime.now;
+          const plans = yield* Effect.forEach(readyThreads, (thread, index) => {
+            const memberCommandId =
+              index === 0
+                ? batchCommandId
+                : CommandId.make(`${input.commandId}:move-thread:${thread.id}`);
+            // Preserve the thread's cwd and owning repository so live sessions and worktree recovery keep working.
+            const nextWorktreePath = thread.worktreePath ?? sourceWorkspaceRoot;
+            const nextWorktreeRepositoryRoot =
+              thread.worktreePath !== null
+                ? (thread.worktreeRepositoryRoot ?? sourceWorkspaceRoot)
+                : undefined;
+            return planThreadProjectMove({
+              commandId: memberCommandId,
+              thread,
+              targetProjectId,
+              worktreePath: nextWorktreePath,
+              worktreeRepositoryRoot: nextWorktreeRepositoryRoot,
+              now,
+              idAllocator,
+            }).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProjectOperationError({
+                    operation: "move-thread",
+                    projectId,
+                    cause,
+                  }),
+              ),
+            );
+          });
+
+          const primaryThreadId = readyThreads[0]!.id;
+          const committed = yield* eventSink
+            .commitCommand({
+              commandId: batchCommandId,
+              commandType: "thread.project.move",
+              threadId: primaryThreadId,
+              acceptedAt: now,
+              events: plans.flatMap((plan) => plan.events),
+              effects: plans.flatMap((plan) => plan.effects),
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProjectOperationError({
+                    operation: "move-thread",
+                    projectId,
+                    cause,
+                  }),
+              ),
+            );
+          if (
+            committed.receipt.threadId !== primaryThreadId ||
+            committed.receipt.commandType !== "thread.project.move"
+          ) {
+            return yield* new ProjectOperationError({
+              operation: "move-thread",
+              projectId,
+              cause: "The thread move command ID belongs to a different command.",
+            });
+          }
+          if (committed.receipt.status === "rejected") {
+            return yield* new ProjectOperationError({
+              operation: "move-thread",
+              projectId,
+              cause: committed.receipt.error ?? "Thread move was previously rejected.",
+            });
+          }
+        });
+
+        yield* initialThreads.reduceRight(
+          (locked, thread) => threadCommands.withLock(thread.id, locked),
+          moveAllUnderLocks,
+        );
+      }),
+    );
+  });
+
   const deleteProject: ProjectService["Service"]["delete"] = Effect.fn("ProjectService.delete")(
     function* (input) {
       const { projectId } = input;
@@ -819,7 +1024,15 @@ export const make = Effect.gen(function* () {
 
       const isFirstDelete = existing.value.deletedAt === null;
       if (isFirstDelete) {
-        yield* deleteChildThreads(input);
+        if (input.threads?.mode === "move") {
+          yield* moveChildThreads(
+            input,
+            input.threads.resolveTargetProjectId,
+            existing.value.workspaceRoot,
+          );
+        } else {
+          yield* deleteChildThreads(input);
+        }
       }
       yield* commit({ type: "project.delete", commandId: input.commandId, projectId });
       if (isFirstDelete) {

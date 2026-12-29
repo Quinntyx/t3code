@@ -5,13 +5,18 @@ import * as Path from "effect/Path";
 export const makeResolveMainCheckout = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  return Effect.fn("worktreeLayout.resolveMainCheckout")(function* (workspaceRoot: string) {
+  return Effect.fn("worktreeLayout.resolveMainCheckout")(function* (
+    workspaceRoot: string,
+    registeredWorktrees?: Effect.Effect<ReadonlyArray<string>>,
+  ) {
     const main = path.join(workspaceRoot, "main");
     const gitEntry = yield* fs.stat(path.join(main, ".git")).pipe(Effect.orElseSucceed(() => null));
     if (gitEntry?.type !== "Directory" && gitEntry?.type !== "File") return workspaceRoot;
 
-    // A folder holding sibling standalone git repositories is a multi-repo workspace, not a
-    // single-repo worktree container (where sibling worktrees have a `.git` file, not directory).
+    // A standalone clone makes the parent ambiguous. Only placement for a known repository
+    // can confirm that it already has linked worktrees here.
+    let hasStandaloneSibling = false;
+    const linkedCandidates = new Set<string>();
     const entries = yield* fs
       .readDirectory(workspaceRoot)
       .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
@@ -20,7 +25,16 @@ export const makeResolveMainCheckout = Effect.gen(function* () {
       const siblingGit = yield* fs
         .stat(path.join(workspaceRoot, entry, ".git"))
         .pipe(Effect.orElseSucceed(() => null));
-      if (siblingGit?.type === "Directory") return workspaceRoot;
+      if (siblingGit?.type === "Directory") {
+        if (!registeredWorktrees) return workspaceRoot;
+        hasStandaloneSibling = true;
+      }
+      if (siblingGit?.type === "File") linkedCandidates.add(path.join(workspaceRoot, entry));
+    }
+    if (hasStandaloneSibling && registeredWorktrees) {
+      if (linkedCandidates.size === 0) return workspaceRoot;
+      const paths = yield* registeredWorktrees;
+      if (!paths.some((p) => linkedCandidates.has(p))) return workspaceRoot;
     }
 
     // A main/ child inside an existing repository is not a worktree container.

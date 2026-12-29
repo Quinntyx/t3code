@@ -1,10 +1,10 @@
 import {
   CommandId,
   GitCommandError,
-  type GitManagerServiceError,
   ProjectId,
   type ProjectCloneLayout,
   type ThreadId,
+  type VcsError,
   VcsProcessSpawnError,
 } from "@t3tools/contracts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -26,8 +26,8 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
-import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as ProjectService from "./ProjectService.ts";
 
 export class ScratchUnavailableError extends Schema.TaggedError<ScratchUnavailableError>()(
@@ -227,17 +227,16 @@ function describeCommitFailure(stderr: string): string {
 
 const isVcsProcessSpawnError = Schema.is(VcsProcessSpawnError);
 
-const isGitMissing = (error: GitManagerServiceError) =>
-  error._tag === "GitManagerError" &&
-  isVcsProcessSpawnError(error.cause) &&
-  PlatformError.isPlatformError(error.cause.cause) &&
-  error.cause.cause.reason._tag === "NotFound";
+const isGitMissing = (error: VcsError) =>
+  isVcsProcessSpawnError(error) &&
+  PlatformError.isPlatformError(error.cause) &&
+  error.cause.reason._tag === "NotFound";
 
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+  const vcsRegistry = yield* VcsDriverRegistry.VcsDriverRegistry;
   const git = yield* GitVcsDriver.GitVcsDriver;
   const projects = yield* ProjectService.ProjectService;
   const random = yield* SecureRandom.SecureRandom;
@@ -264,7 +263,8 @@ const make = Effect.gen(function* () {
 
   // Scratch inside a checkout would inherit its git status and checkpoints; require a data dir outside work trees.
   const [probe, invalidate] = yield* Effect.cachedInvalidateWithTTL(
-    gitWorkflow.repositoryRoot(config.baseDir).pipe(
+    vcsRegistry.detect({ cwd: config.baseDir }).pipe(
+      Effect.map((handle) => (handle?.kind === "git" ? handle.repository.rootPath : null)),
       Effect.catchIf(isGitMissing, () => Effect.succeed(null)),
       Effect.flatMap(
         (repositoryRoot): Effect.Effect<Result.Result<string, ScratchUnavailableError>> => {

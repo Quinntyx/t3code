@@ -72,6 +72,7 @@ import {
   FileSearchIcon,
   FolderGit2Icon,
   FolderIcon,
+  FolderInputIcon,
   BotIcon,
   FolderPlusIcon,
   GitBranchIcon,
@@ -138,6 +139,12 @@ import { useAtomQueryRunner } from "../state/use-atom-query-runner";
 import { useScratchProject } from "../hooks/useScratchProject";
 import { useWorkflowEnvironmentIds } from "./workflows/useWorkflowEnvironmentIds";
 import { useStartTriage } from "../hooks/useStartTriage";
+import {
+  canMoveThreadToProject,
+  canTurnThreadIntoProject,
+  useThreadActions,
+} from "../hooks/useThreadActions";
+import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import { pickTriageEnvironment } from "../lib/triageTarget";
 import { useNewProject } from "../hooks/useNewProject";
 import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
@@ -511,6 +518,7 @@ function OpenCommandPaletteDialog(props: {
   const availableSettingsSearchItems = useAvailableSettingsSearchItems();
   const { activeDraftThread, activeThread, defaultProjectRef, handleNewThread } =
     useHandleNewThread();
+  const { moveThreadToProjectWithPicker, turnThreadIntoProjectWithToast } = useThreadActions();
   const paletteRouteTarget = useThreadRouteTarget();
   const projects = useProjects();
   const referenceThreadRef =
@@ -1573,6 +1581,40 @@ function OpenCommandPaletteDialog(props: {
         openGuestShareDialog(threadRef);
       },
     });
+  }
+
+  if (
+    activeThread != null &&
+    readEnvironmentScope(activeThread.environmentId, AuthOrchestrationOperateScope)
+  ) {
+    const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
+    const activeThreadBusy = !threadRuntimeCanArchive(activeThread.runtime);
+    if (canMoveThreadToProject(threadRef)) {
+      actionItems.push({
+        kind: "action",
+        value: "action:move-thread-to-project",
+        searchTerms: ["move", "project", "no project", "scratch", "reassign"],
+        title: gt("Move thread to project"),
+        disabled: activeThreadBusy,
+        icon: <FolderInputIcon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          await moveThreadToProjectWithPicker(threadRef);
+        },
+      });
+    }
+    if (canTurnThreadIntoProject(threadRef)) {
+      actionItems.push({
+        kind: "action",
+        value: "action:turn-thread-into-project",
+        searchTerms: ["turn", "project", "promote", "scratch", "no project"],
+        title: gt("Turn thread into project"),
+        disabled: activeThreadBusy,
+        icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          await turnThreadIntoProjectWithToast(threadRef);
+        },
+      });
+    }
   }
 
   if (activeThread !== null) {

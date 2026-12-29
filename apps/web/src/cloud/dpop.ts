@@ -36,9 +36,29 @@ function dpopError(message: string, cause?: unknown) {
   return new BrowserDpopError({ message, ...(cause === undefined ? {} : { cause }) });
 }
 
-function openDpopDatabase(): Effect.Effect<IDBDatabase, BrowserDpopError> {
+// Chromium shares one LevelDB across the databases in a bucket. Keep the
+// non-exportable desktop signer out of the bucket that takes cache writes.
+const desktopKeyStore = Effect.fn("dpop.desktopKeyStore")(function* () {
+  if (typeof window === "undefined" || !window.desktopBridge) return undefined;
+  const { storageBuckets } = navigator as Navigator & {
+    storageBuckets?: {
+      open(
+        name: string,
+        options: { durability: "strict"; persisted: boolean },
+      ): Promise<{ indexedDB: IDBFactory }>;
+    };
+  };
+  if (!storageBuckets) return undefined;
+  const bucket = yield* Effect.tryPromise({
+    try: () => storageBuckets.open("t3-identity", { durability: "strict", persisted: true }),
+    catch: (cause) => dpopError(m(msg("Could not open DPoP key storage.")), cause),
+  });
+  return bucket.indexedDB;
+});
+
+function openDpopDatabase(factory: IDBFactory): Effect.Effect<IDBDatabase, BrowserDpopError> {
   return Effect.callback<IDBDatabase, BrowserDpopError>((resume) => {
-    const request = indexedDB.open(DPOP_DATABASE_NAME, DPOP_DATABASE_VERSION);
+    const request = factory.open(DPOP_DATABASE_NAME, DPOP_DATABASE_VERSION);
     request.addEventListener("error", () =>
       resume(
         Effect.fail(
@@ -55,12 +75,14 @@ function openDpopDatabase(): Effect.Effect<IDBDatabase, BrowserDpopError> {
   });
 }
 
-function readStoredBrowserDpopKey(): Effect.Effect<BrowserDpopKey | null, BrowserDpopError> {
+function readStoredBrowserDpopKey(
+  factory: IDBFactory,
+): Effect.Effect<BrowserDpopKey | null, BrowserDpopError> {
   if (typeof indexedDB === "undefined") {
     return Effect.succeed(null);
   }
   return Effect.acquireUseRelease(
-    openDpopDatabase(),
+    openDpopDatabase(factory),
     (database) =>
       Effect.callback<BrowserDpopKey | null, BrowserDpopError>((resume) => {
         const request = database
@@ -80,16 +102,19 @@ function readStoredBrowserDpopKey(): Effect.Effect<BrowserDpopKey | null, Browse
   );
 }
 
-function writeStoredBrowserDpopKey(key: BrowserDpopKey): Effect.Effect<void, BrowserDpopError> {
+function writeStoredBrowserDpopKey(
+  factory: IDBFactory,
+  key: BrowserDpopKey,
+): Effect.Effect<void, BrowserDpopError> {
   if (typeof indexedDB === "undefined") {
     return Effect.void;
   }
   return Effect.acquireUseRelease(
-    openDpopDatabase(),
+    openDpopDatabase(factory),
     (database) =>
       Effect.callback<void, BrowserDpopError>((resume) => {
         const transaction = database.transaction(DPOP_KEY_STORE_NAME, "readwrite");
-        transaction.addEventListener("error", () =>
+        transaction.addEventListener("abort", () =>
           resume(
             Effect.fail(
               dpopError(m(msg("Could not write DPoP key.")), transaction.error ?? undefined),
@@ -144,9 +169,12 @@ const generateBrowserDpopKey = Effect.gen(function* () {
 /** The stored key, or a new one persisted on first use, as a DPoP proof key. */
 export const loadOrCreateProofKey = Effect.fn("dpop.loadOrCreateProofKey")(function* () {
   const signature = yield* Signature.Signature;
-  const stored = yield* readStoredBrowserDpopKey();
-  const browserKey = stored ?? (yield* generateBrowserDpopKey);
-  if (stored === null) yield* writeStoredBrowserDpopKey(browserKey);
+  const dedicated = yield* desktopKeyStore();
+  const factory = dedicated ?? globalThis.indexedDB;
+  const stored = yield* readStoredBrowserDpopKey(factory);
+  const legacy = !stored && dedicated ? yield* readStoredBrowserDpopKey(indexedDB) : null;
+  const browserKey = stored ?? legacy ?? (yield* generateBrowserDpopKey);
+  if (stored === null) yield* writeStoredBrowserDpopKey(factory, browserKey);
   const privateKey = yield* Signature.privateKeyFromCryptoKey(
     Signature.ecdsaP256,
     browserKey.privateKey,

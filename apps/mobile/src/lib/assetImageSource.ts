@@ -15,14 +15,16 @@ export function assetImageCacheKey(
   environmentId: EnvironmentId,
   resource: AssetResource,
   fileRevision?: string,
+  previewWidth?: number,
 ): string | undefined {
+  const suffix = previewWidth === undefined ? "" : `@w=${previewWidth}`;
   switch (resource._tag) {
     case "attachment":
-      return `t3-attachment:${JSON.stringify([environmentId, resource.attachmentId])}`;
+      return `t3-attachment:${JSON.stringify([environmentId, resource.attachmentId])}${suffix}`;
     case SOURCE_CONTROL_MEDIA_ASSET: {
       const media = sourceControlClients.mediaUrl(resource.url);
       return media?.immutable
-        ? `t3-media:${JSON.stringify([environmentId, media.fetchUrl])}`
+        ? `t3-media:${JSON.stringify([environmentId, media.fetchUrl])}${suffix}`
         : undefined;
     }
     case "media-file":
@@ -35,7 +37,7 @@ export function assetImageCacheKey(
             resource._tag === "draft-workspace-file" ? resource.cwd : resource.threadId,
             resource.path,
             fileRevision,
-          ])}`;
+          ])}${suffix}`;
     // A tool can replace the image at its index, and nothing cheap identifies its bytes.
     default:
       return undefined;

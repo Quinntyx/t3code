@@ -1,4 +1,9 @@
 import { mediaFileReference, mediaUrlReference } from "@t3tools/client-runtime/media-reference";
+import {
+  CHAT_IMAGE_PREVIEW_MAX_WIDTH,
+  isSignedAssetUrl,
+  withImagePreviewWidth,
+} from "@t3tools/client-runtime/state/assets";
 import type {
   AssetResource,
   EnvironmentId,
@@ -187,6 +192,8 @@ const CHAT_MARKDOWN_IMAGE_FRAME_CLASS_NAME = cn(
  */
 export function ChatMarkdownImage(props: {
   readonly src: string | null;
+  readonly expandedSrc?: string | null | undefined;
+  readonly crossOrigin?: ComponentProps<"img">["crossOrigin"];
   readonly sourceFailed?: boolean | undefined;
   readonly unavailableDetail?: string | undefined;
   readonly alt: string;
@@ -214,7 +221,7 @@ export function ChatMarkdownImage(props: {
     if (!image) return;
     if (image.complete && image.naturalWidth > 0) setLoadedSrc(image.currentSrc || image.src);
     markdownImageItems.set(image, {
-      src,
+      src: props.expandedSrc ?? src,
       name: props.alt.trim() || "image",
       actionsSource: props.actionsSource,
       ...(props.originalUrl ? { originalUrl: props.originalUrl } : {}),
@@ -239,6 +246,7 @@ export function ChatMarkdownImage(props: {
           {...props.imageProps}
           ref={markLoadedIfComplete}
           src={src}
+          crossOrigin={props.crossOrigin}
           alt={props.alt}
           data-markdown-copy={props.copyMarkdown}
           decoding="async"
@@ -298,6 +306,7 @@ export function ChatMarkdownImage(props: {
           <img
             ref={markLoadedIfComplete}
             src={src}
+            crossOrigin={props.crossOrigin}
             alt={props.alt}
             decoding="async"
             loading="lazy"
@@ -404,6 +413,7 @@ export function assetMediaActionsSource(input: {
   readonly kind: "image" | "video" | "model";
   readonly name: string;
   readonly src: string | null;
+  readonly cacheKey?: string | undefined;
   readonly workspaceRoot?: string | undefined;
   readonly originalUrl?: string | undefined;
   readonly downloadable?: boolean | undefined;
@@ -425,6 +435,7 @@ export function assetMediaActionsSource(input: {
     kind: input.kind,
     name: input.name,
     src: input.src,
+    ...(input.cacheKey ? { cacheKey: input.cacheKey } : {}),
     ...(input.downloadable === false ? {} : { asset: { environmentId, resource } }),
     ...(reference ? { reference } : {}),
     ...(relativePath && (resource._tag === "media-file" || resource._tag === "workspace-file")
@@ -507,7 +518,13 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
       : assetUrl._tag === "Success"
         ? assetUrl.fileRevision
         : undefined;
-  const imageCacheKey =
+  const fullAssetUrl = assetUrl._tag === "Success" ? assetUrl.url : null;
+  const previewAssetUrl =
+    (props.kind ?? "image") === "image" && fallbackSrc === undefined && fullAssetUrl !== null
+      ? withImagePreviewWidth(fullAssetUrl, CHAT_IMAGE_PREVIEW_MAX_WIDTH)
+      : fullAssetUrl;
+  const isResizedPreview = previewAssetUrl !== null && previewAssetUrl !== fullAssetUrl;
+  const fullImageCacheKey =
     (props.kind ?? "image") === "image" &&
     fallbackSrc === undefined &&
     imageThreadId != null &&
@@ -519,14 +536,24 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
           revision: imageRevision,
         })
       : undefined;
+  const imageCacheKey =
+    fullImageCacheKey === undefined
+      ? undefined
+      : isResizedPreview
+        ? createAssetCacheKey({
+            environmentId: props.environmentId,
+            threadId: imageThreadId,
+            resource,
+            revision: `${imageRevision ?? ""}@w=${CHAT_IMAGE_PREVIEW_MAX_WIDTH}`,
+          })
+        : fullImageCacheKey;
   // Bytes are keyed without the fragment; each consumer keeps its own (an SVG view).
-  const cachedImageSrc = useCachedAssetSrc(
-    imageCacheKey,
-    assetUrl._tag === "Success" ? assetUrl.url : null,
-  );
+  const cachedImageSrc = useCachedAssetSrc(imageCacheKey, previewAssetUrl);
   const imageSrc =
     imageCacheKey === undefined
-      ? src
+      ? previewAssetUrl === null
+        ? src
+        : previewAssetUrl + (props.srcFragment ?? "")
       : cachedImageSrc === null
         ? null
         : cachedImageSrc + (props.srcFragment ?? "");
@@ -544,6 +571,7 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
     kind: props.kind ?? "image",
     name: props.alt || (props.kind ?? "image"),
     src,
+    cacheKey: fullImageCacheKey,
     workspaceRoot: props.workspaceRoot,
     originalUrl: props.originalUrl,
     downloadable: fallbackSrc === undefined,
@@ -588,6 +616,8 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
     <ChatMarkdownImage
       key={JSON.stringify([props.environmentId, props.resource, props.srcFragment])}
       src={imageSrc}
+      expandedSrc={src}
+      crossOrigin={isSignedAssetUrl(imageSrc) ? "anonymous" : undefined}
       sourceFailed={assetUrl._tag === "Failure" && fallbackSrc === undefined && imageSrc === null}
       unavailableDetail={unavailableDetail}
       alt={props.alt}

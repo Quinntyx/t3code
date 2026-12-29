@@ -88,6 +88,29 @@ transcription falls behind. The preference is saved on this device and only appl
 to models that support native streaming. Other models can process long recordings in chunks at pauses
 while you record; models with built-in long-form support transcribe when you stop.
 
+### Use Mana for expressive dictation
+
+On x86-64 Linux with glibc, choose the server under **Settings → Voice → Transcribe with**.
+Under **Transcription → Models**, search for **Mana** and download **Mana · Kaomoji**.
+The server installs all three modes together, including the Python worker, CPU
+models, and llama.cpp. Allow about 3 GB of disk space. The server needs Bash,
+curl, tar, and patch. T3 Code starts and stops the worker automatically.
+
+To remove all three modes, delete **Mana · Kaomoji**. To use an existing Mana
+installation instead, set `T3CODE_MANA_DIR` to its absolute path before starting
+the server. T3 Code leaves that directory alone.
+
+On an Apple Silicon Mac, follow [Mana’s setup instructions](https://github.com/milind-soni/mana-voice#run-the-mac-prototype)
+through `fetch.py`. This downloads about 1.6 GB. You can skip the Mac app build.
+Start the T3 Code server with `T3CODE_MANA_DIR` set to the absolute path of that checkout.
+For example, from the Mana directory, run `T3CODE_MANA_DIR="$PWD" t3`.
+
+Choose that environment in **Settings → Voice**, then select a Mana model under
+**Transcription**. **Plain** transcribes the words, **Emphasis** capitalizes stressed
+words, and **Kaomoji** can also add a face. Turn off transcript cleanup to keep
+Mana’s formatting. Use the usual microphone button and speak in English for up to
+20 seconds. Choose another model to switch back.
+
 ## Dictate
 
 Press the microphone in the composer, or `mod+shift+d` (`mod` is Command on

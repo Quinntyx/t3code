@@ -204,4 +204,23 @@ describe("loadAssetBlob", () => {
 
     expect(store.size).toBe(0);
   });
+
+  it("stores fetched blobs via storeAssetBlob and evicts them when the thread settles", async () => {
+    vi.resetModules();
+    const { createAssetCacheKey, evictAssetCacheForThreads, readCachedAssetBlob, storeAssetBlob } =
+      await import("./assetBytesCache");
+    const key = createAssetCacheKey({
+      environmentId: "env-1",
+      threadId: "thread-store",
+      resource: { _tag: "media-file", threadId: "thread-store", path: "/render.png" },
+      revision: "rev-1",
+    });
+    const blob = new Blob([MODEL_BYTES], { type: "image/png" });
+
+    storeAssetBlob(key, blob);
+    expect(await readCachedAssetBlob(key)).toBe(blob);
+
+    await evictAssetCacheForThreads([{ environmentId: "env-1", threadId: "thread-store" }]);
+    expect(await readCachedAssetBlob(key)).toBeNull();
+  });
 });

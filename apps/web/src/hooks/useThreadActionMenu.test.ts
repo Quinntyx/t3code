@@ -127,6 +127,7 @@ vi.mock("./useThreadActions", () => ({
     recordEffect("continue");
     return AsyncResult.success(undefined);
   },
+  canMoveThreadToProject: () => false,
   canTurnThreadIntoProject: () => false,
   useThreadActions: () =>
     Object.fromEntries(
@@ -140,6 +141,8 @@ vi.mock("./useThreadActions", () => ({
         "confirmAndUnpinThread",
         "archiveThread",
         "deleteThread",
+        "turnThreadIntoProjectWithToast",
+        "moveThreadToProjectWithPicker",
       ].map((action) => [
         action,
         async () => {

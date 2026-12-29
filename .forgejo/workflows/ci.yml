@@ -12,7 +12,7 @@ on:
 
 concurrency:
   group: t3code-fork-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changed:
@@ -91,8 +91,10 @@ jobs:
           fi
           node .forgejo/scripts/publish.cjs update-feed t3code-desktop stable
 
+  # All runners share one Docker filesystem. Keep only one desktop build on disk.
   desktop-mac:
-    needs: changed
+    needs: [changed, desktop-linux]
+    if: always() && !cancelled() && needs.changed.result == 'success'
     runs-on: ubuntu-latest
     env:
       GOTOOLCHAIN: local
@@ -158,7 +160,8 @@ jobs:
           node .forgejo/scripts/publish.cjs update-feed t3code-desktop stable
 
   mobile:
-    needs: changed
+    needs: [changed, desktop-linux, desktop-mac]
+    if: always() && !cancelled() && needs.changed.result == 'success'
     uses: ./.forgejo/workflows/mobile.yml
     secrets: inherit
     with:

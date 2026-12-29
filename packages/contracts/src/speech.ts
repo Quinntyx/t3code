@@ -193,6 +193,7 @@ export const EnvironmentSpeechModel = Schema.Struct({
   supportsTranslation: Schema.Boolean,
   active: Schema.Boolean,
   state: EnvironmentSpeechModelState,
+  externallyManaged: Schema.optionalKey(Schema.Boolean),
   downloaded: Schema.optionalKey(Schema.Finite),
   /** The file outside T3 Code's model folder this model is used from. */
   linkedFrom: Schema.optionalKey(Schema.String),

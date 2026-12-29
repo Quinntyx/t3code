@@ -240,6 +240,7 @@ export interface EnvironmentThreadShell {
   readonly interactionMode: OrchestrationV2ThreadShell["interactionMode"];
   readonly branch: string | null;
   readonly worktreePath: string | null;
+  readonly worktreeRepositoryRoot: string | null;
   /** The branch the thread's worktree started from. */
   readonly baseBranch?: string | null;
   readonly lineage: OrchestrationV2ThreadShell["lineage"];
@@ -407,6 +408,7 @@ export function presentThreadShell(
     interactionMode: thread.interactionMode,
     branch: thread.branch,
     worktreePath: thread.worktreePath,
+    worktreeRepositoryRoot: thread.worktreeRepositoryRoot ?? null,
     baseBranch: thread.baseBranch ?? null,
     pullRequests: threadPullRequestsOf(thread),
     linkedPullRequest: thread.linkedPullRequest ?? null,

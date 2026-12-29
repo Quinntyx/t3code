@@ -10,6 +10,7 @@ import {
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
+  ThreadId,
   type AuthEnvironmentScope,
   type AuthSessionState,
 } from "@t3tools/contracts";
@@ -27,6 +28,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
+import "~/index.css";
 import { act, render, type Screen } from "../../../test/render";
 import type { Project } from "../../types";
 
@@ -46,8 +48,20 @@ const state = vi.hoisted(() => ({
       (request: {
         environmentId: EnvironmentId;
         input: DeleteProjectInput;
-      }) => Promise<AsyncResult.Success<void>>
+      }) => Promise<AsyncResult.Success<void> | AsyncResult.Failure<void, Error>>
     >(),
+  threads: [] as Array<{
+    readonly id: ThreadId;
+    readonly environmentId: EnvironmentId;
+    readonly projectId: ProjectId;
+    readonly title: string;
+    readonly lineage: {
+      readonly rootThreadId: ThreadId;
+      readonly parentThreadId: null;
+      readonly relationshipToParent: null;
+      readonly sideChat: false;
+    };
+  }>,
   confirm: vi.fn<() => Promise<boolean>>(),
   releaseUploads: vi.fn(),
   clearDraft: vi.fn(),
@@ -77,7 +91,7 @@ vi.mock(import("~/state/environments"), async (original) => ({
 vi.mock(import("~/state/entities"), async (original) => ({
   ...(await original()),
   useProjects: (() => state.projects) as never,
-  useThreadShells: () => [],
+  useThreadShells: (() => state.threads) as never,
   useServerConfigs: (() =>
     new Map(
       environments.map((environment) => [environment.environmentId, environment.serverConfig]),
@@ -181,6 +195,7 @@ function deferred<T>() {
 function setup() {
   vi.clearAllMocks();
   state.sessions.clear();
+  state.threads = [];
   for (const id of [primaryId, remoteId])
     state.sessions.set(id, Atom.make<SessionResult>(writable()).pipe(Atom.keepAlive));
   state.projects = [primaryId, remoteId].map((environmentId) => ({
@@ -803,6 +818,92 @@ it("returns to the project overview after removal, clearing the selection but ke
     expect(screen.router.state.location.pathname).toBe("/settings/projects");
     expect(screen.router.state.location.search).toEqual({ machine: remoteId });
   });
+});
+
+it("keeps threads in No project without releasing their draft uploads, and closes the dialog on failure", async () => {
+  setup();
+  const remoteEnv = environments.find((env) => env.environmentId === remoteId)!;
+  const previousServerConfig = remoteEnv.serverConfig;
+  remoteEnv.serverConfig = {
+    ...previousServerConfig,
+    scratchWorkspaceRoot: "/home/dev/.t3/scratch",
+    environment: {
+      ...previousServerConfig.environment,
+      capabilities: {
+        ...previousServerConfig.environment.capabilities,
+        projectDeleteKeepThreads: true,
+      },
+    },
+  } as typeof previousServerConfig;
+  try {
+    state.projects = [state.projects[1]!];
+    const keptThreadId = ThreadId.make("kept-thread");
+    state.threads = [
+      {
+        id: keptThreadId,
+        environmentId: remoteId,
+        projectId: state.projects[0]!.id,
+        title: "Keep me",
+        lineage: {
+          rootThreadId: keptThreadId,
+          parentThreadId: null,
+          relationshipToParent: null,
+          sideChat: false,
+        },
+      },
+    ];
+    state.delete.mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Busy thread"))));
+    await using _screen = await mountPanel({ machine: remoteId, checkout: "remote:/work/remote" });
+
+    await userEvent.click(page.getByRole("button", { name: "Remove project", exact: true }));
+    await expect
+      .element(page.getByRole("button", { name: "Keep threads in No project" }))
+      .toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Keep threads in No project" }));
+
+    // Failed removal closes the confirmation dialog cleanly instead of leaving a stale modal open.
+    await vi.waitFor(() =>
+      expect(state.toast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: 'Failed to remove "Shared repo"' }),
+      ),
+    );
+    await expect
+      .element(page.getByRole("button", { name: "Keep threads in No project" }))
+      .not.toBeInTheDocument();
+
+    // Lost environment connection while the dialog is open closes the confirmation dialog cleanly.
+    await userEvent.click(page.getByRole("button", { name: "Remove project", exact: true }));
+    await expect
+      .element(page.getByRole("button", { name: "Keep threads in No project" }))
+      .toBeVisible();
+    remoteEnv.connection.phase = "disconnected";
+    try {
+      await userEvent.click(page.getByRole("button", { name: "Keep threads in No project" }));
+      await expect
+        .element(page.getByRole("button", { name: "Keep threads in No project" }))
+        .not.toBeInTheDocument();
+    } finally {
+      remoteEnv.connection.phase = "connected";
+    }
+
+    // Retrying with success passes keepThreads: true and does not release moved threads' uploads.
+    state.delete.mockResolvedValueOnce(AsyncResult.success(undefined));
+    await userEvent.click(page.getByRole("button", { name: "Remove project", exact: true }));
+    await userEvent.click(page.getByRole("button", { name: "Keep threads in No project" }));
+
+    await vi.waitFor(() =>
+      expect(state.delete).toHaveBeenLastCalledWith({
+        environmentId: remoteId,
+        input: { projectId: state.projects[0]!.id, keepThreads: true },
+      }),
+    );
+    expect(state.releaseUploads).toHaveBeenCalledWith(
+      { environmentId: remoteId, projectId: state.projects[0]!.id },
+      [],
+    );
+  } finally {
+    remoteEnv.serverConfig = previousServerConfig;
+  }
 });
 
 describe("project name composition", () => {

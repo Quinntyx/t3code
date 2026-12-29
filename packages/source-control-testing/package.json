@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./mcpDiscovery": {
+      "types": "./src/mcpDiscovery.ts",
+      "import": "./src/mcpDiscovery.ts"
+    },
     "./fakeSourceControlDriver": {
       "types": "./src/fakeSourceControlDriver.ts",
       "import": "./src/fakeSourceControlDriver.ts"

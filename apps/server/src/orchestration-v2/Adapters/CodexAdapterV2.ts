@@ -26,6 +26,7 @@ import {
 } from "../../provider/CodexTurnTokenUsage.ts";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import type { CodexEffectiveRuntime } from "../../provider/CodexManagedRuntime.ts";
+import { loginCodexApps } from "../../provider/CodexAppsAuth.ts";
 import { classifyCodexManagedError } from "../../provider/CodexManagedErrors.ts";
 import {
   buildCodexInitializeParams,
@@ -1796,6 +1797,7 @@ export interface CodexAppServerClientFactoryShape {
     readonly providerSessionId: OrchestrationV2ProviderSession["id"];
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly settings: CodexSettings;
+    readonly appsAuthFile?: string | undefined;
     readonly environment: NodeJS.ProcessEnv;
   }) => Effect.Effect<
     CodexClient.CodexAppServerClient["Service"],
@@ -2137,12 +2139,16 @@ export const layerAppServerClientFactory: Layer.Layer<
           ...(input.settings.homePath ? { CODEX_HOME: input.settings.homePath } : {}),
         };
         const binaryPath = input.settings.binaryPath || "codex";
-        const args = yield* resolveCodexAppServerArgs({
+        const resolvedArgs = yield* resolveCodexAppServerArgs({
           binaryPath,
           launchArgs: resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),
           cwd: yield* HostProcess.WorkingDirectory,
           environment,
         }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+        const args = [
+          ...resolvedArgs,
+          ...(input.appsAuthFile ? ["-c", 'cli_auth_credentials_store="ephemeral"'] : []),
+        ];
         const { command, unit } = yield* makeCodexAppServerSpawnCommand({
           command: binaryPath,
           args,
@@ -2241,7 +2247,17 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
     launchArgs: codexHomeLaunchArgs(yield* Path.Path, homeLayout, config.launchArgs),
   } satisfies CodexSettings;
 
+  // Only the selected instance can opt in. Never inherit an Apps account from the server shell.
+  const authFile =
+    config.setupMode === "existing"
+      ? environment.find(({ name }) => name === "T3CODE_CODEX_APPS_AUTH_FILE")?.value.trim()
+      : undefined;
+  const appsAuthFile = authFile
+    ? expandHomePath(authFile, yield* HostProcess.HomeDirectory)
+    : undefined;
   return yield* makeCodexAdapterV2({
+    appsAuthFile:
+      appsAuthFile && (yield* Path.Path).isAbsolute(appsAuthFile) ? appsAuthFile : undefined,
     instanceId,
     settings,
     environment: yield* mergeProviderInstanceEnvironment(environment, hostEnvironment),
@@ -2262,6 +2278,7 @@ export interface CodexAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
   readonly settings: CodexSettings;
   readonly environment: NodeJS.ProcessEnv;
+  readonly appsAuthFile?: string | undefined;
   readonly clientFactory: CodexAppServerClientFactoryShape;
   readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
   /** The provider's published models, read per turn for catalog defaults. */
@@ -2323,7 +2340,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     }),
                 ),
               );
+        const appsAuthFile = resolvedRuntime ? undefined : adapterOptions.appsAuthFile;
         const client = yield* clientFactory.open({
+          appsAuthFile,
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
           providerSessionId: input.providerSessionId,
@@ -2447,6 +2466,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               });
             if (refused) return yield* refused;
             yield* client.notify("initialized", undefined);
+            if (appsAuthFile) {
+              yield* loginCodexApps(client, fileSystem, appsAuthFile).pipe(
+                Effect.timeout(CODEX_INITIALIZE_TIMEOUT),
+                Effect.catch(() =>
+                  Effect.logWarning("Codex Apps login failed. Continuing with proxy inference."),
+                ),
+              );
+            }
             yield* Ref.set(initialized, true);
           }),
         );

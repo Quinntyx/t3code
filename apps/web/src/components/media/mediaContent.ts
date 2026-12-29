@@ -68,7 +68,15 @@ async function fetchMediaBlob(src: string): Promise<Blob> {
   );
 }
 
-async function readMediaBlob(src: string): Promise<Blob> {
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+
+async function hasPngSignature(blob: Blob): Promise<boolean> {
+  if (blob.size < PNG_SIGNATURE.length) return false;
+  const header = new Uint8Array(await blob.slice(0, PNG_SIGNATURE.length).arrayBuffer());
+  return PNG_SIGNATURE.every((byte, index) => header[index] === byte);
+}
+
+export async function readMediaBlob(src: string): Promise<Blob> {
   if (/^data:/i.test(src)) return readDataUrlBlob(src);
   const blob = await fetchMediaBlob(src);
   if (blob.type.split(";", 1)[0] === "text/html") {
@@ -79,8 +87,8 @@ async function readMediaBlob(src: string): Promise<Blob> {
   return blob;
 }
 
-export async function downloadMedia(src: string, name: string): Promise<void> {
-  const url = URL.createObjectURL(await readMediaBlob(src));
+export function downloadMediaBlob(blob: Blob, name: string): void {
+  const url = URL.createObjectURL(blob);
   try {
     const anchor = document.createElement("a");
     anchor.href = url;
@@ -91,9 +99,46 @@ export async function downloadMedia(src: string, name: string): Promise<void> {
   }
 }
 
-export async function readMediaPng(src: string): Promise<Blob> {
-  const blob = await readMediaBlob(src);
-  if (blob.type.split(";", 1)[0] === "image/png") return blob;
+async function decodeRasterBlobToPng(blob: Blob): Promise<Blob | null> {
+  if (
+    typeof createImageBitmap !== "function" ||
+    typeof OffscreenCanvas === "undefined" ||
+    blob.type.split(";", 1)[0] === "image/svg+xml"
+  ) {
+    return null;
+  }
+  let bitmap: ImageBitmap;
+  try {
+    bitmap = await createImageBitmap(blob);
+  } catch {
+    return null;
+  }
+  try {
+    const { width, height } = bitmap;
+    if (width <= 0 || height <= 0 || width * height > 64_000_000) {
+      throw new Error(
+        m(msg("This image is too large or has no usable dimensions. Try saving it instead.")),
+      );
+    }
+    const canvas = new OffscreenCanvas(width, height);
+    const context = canvas.getContext("2d");
+    if (!context) return null;
+    context.drawImage(bitmap, 0, 0);
+    return await canvas.convertToBlob({ type: "image/png" });
+  } finally {
+    bitmap.close();
+  }
+}
+
+export async function mediaBlobToPng(blob: Blob): Promise<Blob> {
+  const mime = blob.type.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  if (mime === "image/png") return blob;
+  if ((mime === "" || mime === "application/octet-stream") && (await hasPngSignature(blob))) {
+    return new Blob([blob], { type: "image/png" });
+  }
+
+  const fastPng = await decodeRasterBlobToPng(blob);
+  if (fastPng !== null) return fastPng;
 
   const url = URL.createObjectURL(blob);
   const image = new Image();
@@ -133,4 +178,8 @@ export async function readMediaPng(src: string): Promise<Blob> {
   } finally {
     URL.revokeObjectURL(url);
   }
+}
+
+export async function readMediaPng(src: string): Promise<Blob> {
+  return mediaBlobToPng(await readMediaBlob(src));
 }

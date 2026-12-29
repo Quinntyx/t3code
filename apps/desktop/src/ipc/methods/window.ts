@@ -294,6 +294,25 @@ export const pickProjectFavicon = DesktopIpc.makeIpcMethod({
   }),
 });
 
+export const getThemePreferences = DesktopIpc.makeSyncIpcMethod({
+  channel: IpcChannels.GET_THEME_PREFERENCES_CHANNEL,
+  result: Schema.NullOr(DesktopAppSettings.ThemePreferences),
+  handler: Effect.fn("desktop.ipc.window.getThemePreferences")(function* () {
+    const settings = yield* DesktopAppSettings.DesktopAppSettings;
+    return (yield* settings.get).themePreferences ?? null;
+  }),
+});
+
+export const setThemePreferences = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.SET_THEME_PREFERENCES_CHANNEL,
+  payload: DesktopAppSettings.ThemePreferences,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.window.setThemePreferences")(function* (preferences) {
+    const settings = yield* DesktopAppSettings.DesktopAppSettings;
+    yield* settings.setThemePreferences(preferences);
+  }),
+});
+
 export const setTheme = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.SET_THEME_CHANNEL,
   payload: DesktopThemeSchema,

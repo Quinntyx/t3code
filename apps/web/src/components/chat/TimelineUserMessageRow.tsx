@@ -46,6 +46,7 @@ import {
 } from "lucide-react";
 import { Button, InlineButton } from "../ui/button";
 import { cacheLoadedAsset, createAssetCacheKey } from "../../assets/assetBytesCache";
+import { isSignedAssetUrl } from "@t3tools/client-runtime/state/assets";
 import { FreshSessionRow, ModelSwitchRow } from "./V2LifecycleRow";
 import { useAssetUrlRefresh, useAssetUrls, useAssetUrlState } from "../../assets/assetUrls";
 import { useCachedAssetSrcs } from "../../assets/useCachedAssetSrc";
@@ -844,6 +845,7 @@ function UserTimelineRow({
                   name={image.name}
                   mimeType={image.mimeType}
                   src={image.previewUrl}
+                  crossOrigin={isSignedAssetUrl(image.previewUrl) ? "anonymous" : undefined}
                   alt={image.name}
                   onLoad={() => {
                     const key = previewCacheKeys.get(image.id);
