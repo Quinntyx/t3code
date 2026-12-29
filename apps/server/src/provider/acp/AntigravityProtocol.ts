@@ -4,13 +4,22 @@ import type {
   UserInputQuestion,
 } from "@t3tools/contracts";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
+import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
+import {
+  MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
+  MAX_TOOL_OUTPUT_IMAGES,
+} from "@t3tools/shared/toolOutput";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as AcpWireSchema from "effect-acp/schema-v1";
 
-import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
+import {
+  extractMcpToolCallIdentity,
+  type AcpToolCallState,
+} from "@t3tools/provider-acp/server/runtimeModel";
+import type { AcpPromptSteerBoundary } from "@t3tools/provider-acp/server/adapter";
 
 import {
   ANTIGRAVITY_EDIT_DIFF_OMITTED,
@@ -232,7 +241,17 @@ export const isCutAntigravityToolText = (text: string) => text.includes(TOOL_TEX
 interface ToolPayloadBudget {
   nodes: number;
   text: number;
+  images: number;
 }
+
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+
+const isKeptImageData = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value.length > 0 &&
+  value.length <= MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH &&
+  value.length % 4 === 0 &&
+  BASE64_PATTERN.test(value);
 
 function sanitizeToolValue(
   value: unknown,
@@ -274,6 +293,12 @@ function sanitizeToolValue(
   const entries: Array<readonly [string, unknown]> = [];
   for (const [key, entry] of Object.entries(value)) {
     if (budget.nodes <= 0) break;
+    // Screenshot tools return their result as image bytes; keep them outside the text budget.
+    if (value.type === "image" && key === "data" && budget.images > 0 && isKeptImageData(entry)) {
+      budget.images -= 1;
+      entries.push([key, entry]);
+      continue;
+    }
     if (
       (value.type === "image" && (key === "data" || key === "blob")) ||
       (key === "blob" &&
@@ -291,7 +316,11 @@ function sanitizeToolValue(
 }
 
 export function sanitizeAntigravityToolPayload(payload: unknown): unknown {
-  return sanitizeToolValue(payload, { nodes: 512, text: 64_000 }, 0);
+  return sanitizeToolValue(
+    payload,
+    { nodes: 512, text: 64_000, images: MAX_TOOL_OUTPUT_IMAGES },
+    0,
+  );
 }
 const isJsonRecord = Schema.is(Schema.Record(Schema.String, Schema.Json));
 
@@ -376,6 +405,75 @@ export function makeAntigravityReadRepair() {
   };
 }
 
+const omitToolSummary = (record: Record<string, unknown>): Record<string, unknown> => {
+  if (!("toolSummary" in record)) return record;
+  const { toolSummary: _toolSummary, ...rest } = record;
+  return rest;
+};
+
+const stripProxyArgumentsToolSummary = (
+  record: Record<string, unknown>,
+): Record<string, unknown> => {
+  let next = omitToolSummary(record);
+  if (
+    typeof next.name === "string" &&
+    Predicate.isObject(next.arguments) &&
+    !Array.isArray(next.arguments) &&
+    "toolSummary" in next.arguments
+  ) {
+    next = {
+      ...next,
+      arguments: omitToolSummary(next.arguments as Record<string, unknown>),
+    };
+  }
+  return next;
+};
+
+function stripAntigravityToolSummary(value: unknown): unknown {
+  if (!Predicate.isObject(value) || Array.isArray(value)) return value;
+  let next = stripProxyArgumentsToolSummary(value as Record<string, unknown>);
+  if (Predicate.isObject(next.Arguments) && !Array.isArray(next.Arguments)) {
+    const strippedArgs = stripProxyArgumentsToolSummary(next.Arguments as Record<string, unknown>);
+    if (strippedArgs !== next.Arguments) {
+      next = { ...next, Arguments: strippedArgs };
+    }
+  }
+  return next;
+}
+
+/**
+ * agy adds its own `toolSummary` to MCP call arguments. T3 records its MCP results under the
+ * arguments it received, so the summary is dropped before the shared adapter matches them.
+ * Untitled updates cannot be identified and are stripped too; titled non-T3 calls keep it.
+ */
+function withoutT3McpToolSummary(
+  update: Extract<
+    EffectAcpSchema.SessionNotification["update"],
+    { readonly sessionUpdate: "tool_call" | "tool_call_update" }
+  >,
+): unknown {
+  const rawInput = update.rawInput;
+  if (!Predicate.isObject(rawInput) || Array.isArray(rawInput)) return rawInput;
+  if (typeof update.title === "string") {
+    const identity = extractMcpToolCallIdentity({
+      toolCallId: update.toolCallId,
+      title: update.title,
+      data: {
+        title: update.title,
+        rawInput,
+        ...(Predicate.isObject(update._meta) ? { meta: update._meta } : {}),
+      },
+    });
+    if (
+      identity === undefined ||
+      resolveT3McpToolId(`${identity.server}.${identity.tool}`) === null
+    ) {
+      return rawInput;
+    }
+  }
+  return stripAntigravityToolSummary(rawInput);
+}
+
 export function normalizeAntigravitySessionUpdate(
   notification: EffectAcpSchema.SessionNotification,
 ): EffectAcpSchema.SessionNotification {
@@ -383,7 +481,7 @@ export function normalizeAntigravitySessionUpdate(
   if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") {
     return notification;
   }
-  const contentBudget = { nodes: 512, text: 32_000 };
+  const contentBudget = { nodes: 512, text: 32_000, images: MAX_TOOL_OUTPUT_IMAGES };
   const content = update.content?.flatMap((entry) => {
     const decoded = Option.getOrUndefined(
       decodeToolCallContent(sanitizeToolValue(entry, contentBudget, 0)),
@@ -398,7 +496,7 @@ export function normalizeAntigravitySessionUpdate(
       ...update,
       ...(typeof update.title === "string" ? { title: boundText(update.title) } : {}),
       ...(update.rawInput !== undefined
-        ? { rawInput: sanitizeAntigravityToolPayload(update.rawInput) }
+        ? { rawInput: sanitizeAntigravityToolPayload(withoutT3McpToolSummary(update)) }
         : {}),
       ...(update.rawOutput !== undefined
         ? { rawOutput: sanitizeAntigravityToolPayload(update.rawOutput) }
@@ -434,6 +532,46 @@ function antigravityUpdateSteps(
   );
 }
 
+const isAntigravityConversationId = Schema.is(Schema.String.check(Schema.isUUID()));
+
+/**
+ * `agy acp` forwards concurrent child subagent tool calls onto the root session with
+ * `toolCallId = "<childConversationId>:<toolCallId>"`. Returns the child conversation ID when
+ * the prefix is a conversation UUID distinct from `sessionId` and followed by a non-empty call ID.
+ */
+export function antigravityChildToolSessionId(
+  toolCallId: string,
+  sessionId: string,
+): string | undefined {
+  const separator = toolCallId.indexOf(":");
+  if (separator <= 0) return undefined;
+  const suffix = toolCallId.slice(separator + 1);
+  if (suffix.trim().length === 0) return undefined;
+  const prefix = toolCallId.slice(0, separator);
+  if (!isAntigravityConversationId(prefix)) return undefined;
+  if (prefix.toLowerCase() === sessionId.trim().toLowerCase()) return undefined;
+  return prefix;
+}
+
+/**
+ * True when an ACP session update carries a forwarded child-conversation tool call
+ * (`tool_call`, `tool_call_update`, or `tool_call_content_chunk`). The child's own transcript
+ * projects its work into the subagent thread, so parent-stream delivery should ignore these.
+ */
+export function isAntigravityForwardedChildToolUpdate(
+  notification: EffectAcpSchema.SessionNotification,
+): boolean {
+  const update = notification.update;
+  if (
+    update.sessionUpdate !== "tool_call" &&
+    update.sessionUpdate !== "tool_call_update" &&
+    update.sessionUpdate !== "tool_call_content_chunk"
+  ) {
+    return false;
+  }
+  return antigravityChildToolSessionId(update.toolCallId, notification.sessionId) !== undefined;
+}
+
 /**
  * agy reports its update_steps checklist only as tool calls, never as ACP `plan` updates. Each
  * call carrying steps becomes a plan update; its other updates name it by id only and are dropped.
@@ -445,6 +583,9 @@ export function makeAntigravityUpdateStepsPlans() {
   ): EffectAcpSchema.SessionNotification | undefined => {
     const update = notification.update;
     if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") {
+      return notification;
+    }
+    if (isAntigravityForwardedChildToolUpdate(notification)) {
       return notification;
     }
     const key = `${notification.sessionId}\u0000${update.toolCallId}`;
@@ -587,8 +728,17 @@ export function normalizeAntigravityToolCall(
       ...(exitCode !== undefined ? { exitCode } : {}),
     };
   }
+  // agy reports run_command as completed even when the shell exits non-zero.
+  const status =
+    kind === "execute" &&
+    toolCall.status === "completed" &&
+    exitCode !== undefined &&
+    exitCode !== 0
+      ? "failed"
+      : toolCall.status;
   const normalized: AcpToolCallState = {
     ...toolCall,
+    ...(status !== undefined ? { status } : {}),
     ...(kind !== undefined ? { kind } : {}),
     ...(command !== undefined ? { command } : {}),
     ...(toolCall.title !== undefined ? { title: boundText(toolCall.title) } : {}),
@@ -879,7 +1029,122 @@ export function classifyAntigravitySubagentToolCall(
   return Predicate.isObject(meta) && meta.is_mcp_tool_call === true ? "mcp" : "subagent";
 }
 
+const ANTIGRAVITY_DETACHED_SUBAGENT_CONTROL_TITLES = new Set([
+  "Run send_message",
+  "Running send_message",
+  "Run send_message?",
+  "Run manage_subagents",
+  "Running manage_subagents",
+  "Run manage_subagents?",
+]);
+
+/** Native swarm and subagent coordination tools that can wake, park, or kill detached children. */
+export function antigravityToolMayChangeOutlivingSubagents(toolCall: AcpToolCallState): boolean {
+  const swarm = identifyAntigravitySwarmToolCall(toolCall);
+  if (swarm !== undefined) return !swarm.mcp;
+  if (
+    toolCall.title === undefined ||
+    !ANTIGRAVITY_DETACHED_SUBAGENT_CONTROL_TITLES.has(toolCall.title.trim())
+  ) {
+    return false;
+  }
+  const meta = readToolMeta(toolCall);
+  return !(Predicate.isObject(meta) && meta.is_mcp_tool_call === true);
+}
+
 export function antigravitySubagentOutput(toolCall: AcpToolCallState): string | undefined {
   const output = toolCall.data.rawOutput;
   return typeof output === "string" && output.trim() ? boundText(output.trim()) : undefined;
+}
+
+/**
+ * Antigravity ends each model reply with `usage_update`. When a prompt-steer arrives while a
+ * reply is in flight, `agy acp` can finish that reply first and then handle the steer in a
+ * follow-up reply within the same turn.
+ */
+export function createAntigravityPromptSteerBoundary(): AcpPromptSteerBoundary {
+  let replyOpen = false;
+  // The first reply after a steer that ends in text answers it; later tool calls must not fold it.
+  let answeringSteer = false;
+  let replyEndsInText = false;
+  // That answer is final, so the adapter no longer reports it as a reply a new steer follows.
+  let answeredSteer = false;
+  return {
+    onSteerQueued: ({ previousPromptSettled, hasPendingSteers, hasAssistantReply }) => {
+      if (!replyOpen && !hasPendingSteers && (hasAssistantReply || answeredSteer)) {
+        answeringSteer = true;
+        return "finalize_prior_reply";
+      }
+      if (replyOpen || hasPendingSteers || !previousPromptSettled) {
+        return "defer";
+      }
+      answeringSteer = true;
+      return "none";
+    },
+    onSessionUpdate: ({
+      notification,
+      ingestsOutput,
+      hasPendingSteers,
+      hasCompletedPreSteerReply,
+      isKnownToolCall,
+    }) => {
+      const update = notification.update;
+      if (update.sessionUpdate === "usage_update") {
+        replyOpen = false;
+        const answered = replyEndsInText;
+        replyEndsInText = false;
+        if (hasPendingSteers) return "mark_reply_complete";
+        if (!answeringSteer || !answered) return "none";
+        answeringSteer = false;
+        answeredSteer = true;
+        return "finalize_reply";
+      }
+      if (
+        !ingestsOutput ||
+        isAntigravityForwardedChildToolUpdate(notification) ||
+        ((update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") &&
+          isKnownToolCall)
+      ) {
+        return "none";
+      }
+      replyOpen = true;
+      answeredSteer = false;
+      if (update.sessionUpdate === "agent_message_chunk") replyEndsInText = true;
+      if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+        replyEndsInText = false;
+      }
+      if (!hasCompletedPreSteerReply || !hasPendingSteers) return "none";
+      answeringSteer = true;
+      return "release_deferred";
+    },
+    onPermissionRequest: ({
+      request,
+      hasPendingSteers,
+      hasCompletedPreSteerReply,
+      isKnownToolCall,
+    }) => {
+      if (
+        isKnownToolCall ||
+        antigravityChildToolSessionId(request.toolCall.toolCallId, request.sessionId) !== undefined
+      ) {
+        return "none";
+      }
+      replyOpen = true;
+      answeredSteer = false;
+      if (!hasCompletedPreSteerReply || !hasPendingSteers) return "none";
+      answeringSteer = true;
+      return "release_deferred";
+    },
+    onUserInputRequest: ({ hasPendingSteers, hasCompletedPreSteerReply }) => {
+      replyOpen = true;
+      answeredSteer = false;
+      if (!hasCompletedPreSteerReply || !hasPendingSteers) return "none";
+      answeringSteer = true;
+      return "release_deferred";
+    },
+    onReplyResumed: () => {
+      replyOpen = true;
+      answeredSteer = false;
+    },
+  };
 }
