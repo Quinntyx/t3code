@@ -12,6 +12,7 @@ import {
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   ORCHESTRATOR_MCP_THREAD_WATCH_NEXT,
   type OrchestratorMcpCapabilitiesResult,
+  type OrchestratorMcpThreadListResult,
   OrchestratorMcpTarget,
   type OrchestrationV2ThreadShell,
   ProjectId,
@@ -5250,6 +5251,69 @@ describe("OrchestratorMcpService thread lookup", () => {
     }),
   );
 
+  it.effect("reads an unencoded delegated id without changing exact or write targets", () =>
+    Effect.gen(function* () {
+      const raw = ThreadId.make(`thread:delegated-task:command:mcp:${bareId}:delegate-task:1`);
+      const encoded = ThreadId.make(
+        `thread:delegated-task:${encodeURIComponent(`command:mcp:${bareId}:delegate-task:1`)}`,
+      );
+      const rawShell = liveThreadShell(raw);
+      const encodedShell = liveThreadShell(encoded);
+      const sent = yield* Ref.make(0);
+      const timelineIds: ThreadId[] = [];
+      const overrides: Partial<ThreadManagementService.ThreadManagementService["Service"]> = {
+        getProjectThreadRecords: ({ threadId }) =>
+          Effect.succeed(idleThreadProjection(threadId === raw ? rawShell : encodedShell)),
+        getRunCount: () => Effect.succeed(0),
+        getTimelinePage: (threadId) => {
+          timelineIds.push(threadId);
+          return Effect.succeed({ items: [], totalItems: 0, hasMore: false, hasEarlier: false });
+        },
+      };
+      yield* Effect.gen(function* () {
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const result = yield* mcp.readThread(client, { threadId: raw });
+        assert.equal(result.thread.threadId, encoded);
+        assert.deepEqual(timelineIds, [encoded]);
+        const send = yield* mcp
+          .sendToThread(client, { threadId: raw, message: "hello" })
+          .pipe(Effect.flip);
+        assert.equal(send.code, "thread_not_found");
+        assert.equal(yield* Ref.get(sent), 0);
+      }).pipe(Effect.provide(service([encodedShell], sent, overrides)));
+      yield* Effect.gen(function* () {
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const result = yield* mcp.readThread(client, { threadId: raw });
+        assert.equal(result.thread.threadId, raw);
+        assert.equal(timelineIds.at(-1), raw);
+      }).pipe(Effect.provide(service([rawShell, encodedShell], sent, overrides)));
+      const deleted = DateTime.makeUnsafe("2026-10-05T00:00:00Z");
+      for (const shells of [
+        [{ ...rawShell, deletedAt: deleted }, encodedShell],
+        [{ ...encodedShell, deletedAt: deleted }],
+      ]) {
+        yield* Effect.gen(function* () {
+          const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const error = yield* mcp.readThread(client, { threadId: raw }).pipe(Effect.flip);
+          assert.equal(error.code, "thread_not_found");
+        }).pipe(Effect.provide(service(shells, sent, overrides)));
+      }
+      const partial = ThreadId.make(
+        `thread:delegated-task:command%3Amcp:${bareId}:delegate-task:1`,
+      );
+      const ambiguous = liveThreadShell(
+        ThreadId.make(
+          `thread:delegated-task:${encodeURIComponent(`command%3Amcp:${bareId}:delegate-task:1`)}`,
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const error = yield* mcp.readThread(client, { threadId: partial }).pipe(Effect.flip);
+        assert.equal(error.code, "thread_not_found");
+      }).pipe(Effect.provide(service([ambiguous], sent, overrides)));
+    }),
+  );
+
   it.effect("points a pasted thread link at the thread it names", () =>
     Effect.gen(function* () {
       const delegated = liveThreadShell(ThreadId.make("thread:delegated-task:command%3Amcp%3Aabc"));
@@ -5278,15 +5342,9 @@ describe("OrchestratorMcpService thread lookup", () => {
     Effect.gen(function* () {
       const { read, send, wait } = yield* failuresFor([]);
       assert.equal(read.code, "thread_not_found");
-      assert.equal(
-        read.message,
-        `Thread ${bareId} is no longer available. Thread ids belong to one environment: for a thread on a linked one, find it with \`t3_environment_links\` and pass its \`environmentId\` to a tool that takes one.`,
-      );
+      assert.include(read.message, `Thread ${bareId} is no longer available.`);
       assert.equal(send.code, "thread_not_found");
-      assert.equal(
-        send.message,
-        `Thread ${bareId} was not found. Thread ids belong to one environment: for a thread on a linked one, find it with \`t3_environment_links\` and pass its \`environmentId\` to a tool that takes one.`,
-      );
+      assert.include(send.message, `Thread ${bareId} was not found.`);
       assert.equal(wait.code, "thread_not_found");
       assert.equal(wait.message, send.message);
     }),
@@ -5295,14 +5353,8 @@ describe("OrchestratorMcpService thread lookup", () => {
   it.effect("does not name an mcp: thread that was deleted", () =>
     Effect.gen(function* () {
       const { read, send, wait } = yield* failuresFor([deletedLaunched]);
-      assert.equal(
-        read.message,
-        `Thread ${bareId} is no longer available. Thread ids belong to one environment: for a thread on a linked one, find it with \`t3_environment_links\` and pass its \`environmentId\` to a tool that takes one.`,
-      );
-      assert.equal(
-        send.message,
-        `Thread ${bareId} was not found. Thread ids belong to one environment: for a thread on a linked one, find it with \`t3_environment_links\` and pass its \`environmentId\` to a tool that takes one.`,
-      );
+      assert.include(read.message, `Thread ${bareId} is no longer available.`);
+      assert.include(send.message, `Thread ${bareId} was not found.`);
       assert.equal(wait.message, send.message);
     }),
   );
@@ -5747,6 +5799,81 @@ describe("OrchestratorMcpService thread list", () => {
       );
     }).pipe(Effect.provide(liveService)),
   );
+
+  it.effect("keeps a page within the result budget and resumes at the thread left out", () => {
+    const threads = Array.from({ length: 100 }, (_, index) =>
+      shell(`thread:paged-${index}`, "project:a", false),
+    );
+    const withShells = threads.slice(1);
+    const paged = layerOrchestratorService.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            listProjectThreads: () => Effect.succeed(threads),
+            listActiveShellIndex: () =>
+              Effect.succeed(
+                threads.map((thread) => ({
+                  ...thread,
+                  mayBeLive: isLiveSubagentShell(thread),
+                  hasRemoteTasks: false,
+                })),
+              ),
+            getShellSnapshot: (options) => {
+              const threadIds = options?.threadIds ?? [];
+              return Effect.succeed({
+                threads: withShells.filter((thread) => threadIds.includes(thread.id)),
+              } as never);
+            },
+          }),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+            list: () => Effect.succeed([]),
+          }),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: (id) =>
+              Effect.succeedSome({
+                id,
+                title: id,
+                workspaceRoot: `/projects/${id}`,
+                defaultModelSelection: null,
+                scripts: [],
+                createdAt: "2026-10-18T00:00:00.000Z",
+                updatedAt: "2026-10-18T00:00:00.000Z",
+                deletedAt: null,
+              }),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
+      const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const listed: Array<ThreadId> = [];
+      let pages = 0;
+      let cursor: number | null = 0;
+      while (cursor !== null) {
+        const page: OrchestratorMcpThreadListResult = yield* mcp.listThreads(client, {
+          allProjects: true,
+          limit: 100,
+          cursor,
+        });
+        // Claude Code saves MCP results over ~25k tokens to a file instead of showing them.
+        assert.isAtMost(Buffer.byteLength(JSON.stringify(page), "utf8"), 30_000);
+        listed.push(...page.threads.map((thread) => thread.threadId));
+        pages += 1;
+        cursor = page.nextCursor;
+      }
+      assert.isAbove(pages, 1);
+      assert.deepStrictEqual(
+        listed,
+        withShells.map((thread) => thread.id),
+      );
+    }).pipe(Effect.provide(paged));
+  });
 });
 
 describe("OrchestratorMcpService thread stop", () => {

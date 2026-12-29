@@ -1,5 +1,6 @@
 import {
   isDeliveredProviderTurn,
+  latestProviderTurnForAttempt,
   type NodeId,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2PendingBackgroundTask,
@@ -151,6 +152,29 @@ export function restartCancelledBackgroundWorkNote(
   ].join("\n");
 }
 
+/** The run's delegated tasks may include ones a Stop interrupted. */
+function cohortWasStopped(run: Pick<OrchestrationV2Run, "delegatedCompletion">): boolean {
+  return (
+    run.delegatedCompletion?.disposition === "stopped" ||
+    run.delegatedCompletion?.reopenedAfterStop === true
+  );
+}
+
+/** Runs on this provider thread whose Stop may have interrupted delegated tasks; a rewind erases them. */
+export function stoppedRunIdsOnProviderThread(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  providerThreadId: OrchestrationV2Run["providerThreadId"],
+): ReadonlyArray<OrchestrationV2Run["id"]> {
+  return runs
+    .filter(
+      (run) =>
+        run.providerThreadId === providerThreadId &&
+        run.status !== "rolled_back" &&
+        cohortWasStopped(run),
+    )
+    .map((run) => run.id);
+}
+
 /**
  * Delegated tasks a Stop on this provider thread interrupted, until a turn requested after they
  * ended completes. A run's turn start reads tasks after its request, but can record startedAt
@@ -164,15 +188,7 @@ export function pendingStoppedDelegatedTasks(input: {
   readonly subagents: ReadonlyArray<OrchestrationV2Subagent>;
   readonly compactionMessageIds: ReadonlySet<string>;
 }): ReadonlyArray<OrchestrationV2Subagent> {
-  const stoppedRunIds = new Set(
-    input.runs
-      .filter(
-        (run) =>
-          run.providerThreadId === input.providerThreadId &&
-          run.delegatedCompletion?.disposition === "stopped",
-      )
-      .map((run) => run.id),
-  );
+  const stoppedRunIds = new Set(stoppedRunIdsOnProviderThread(input.runs, input.providerThreadId));
   if (stoppedRunIds.size === 0) return [];
   const completedAttemptIds = new Set(
     input.providerTurns
@@ -183,6 +199,7 @@ export function pendingStoppedDelegatedTasks(input: {
     .filter(
       (run) =>
         run.providerThreadId === input.providerThreadId &&
+        run.status !== "rolled_back" &&
         !input.compactionMessageIds.has(run.userMessageId) &&
         input.attempts.some(
           (attempt) => attempt.runId === run.id && completedAttemptIds.has(attempt.id),
@@ -221,6 +238,31 @@ export function stoppedDelegatedTasksNote(tasks: ReadonlyArray<OrchestrationV2Su
     ...(omitted > 0 ? [`- and ${omitted} more`] : []),
   ].join("\n");
 }
+
+/**
+ * Whether the run before this one on its provider thread failed and T3 interrupted its turn.
+ * Claude records that interrupt as the user rejecting the running tool, so the next turn corrects it.
+ */
+export function previousTurnInterruptedOnFailure(input: {
+  readonly run: Pick<OrchestrationV2Run, "id" | "providerThreadId">;
+  readonly runs: ReadonlyArray<OrchestrationV2Run>;
+  readonly providerTurns: ReadonlyArray<
+    Pick<OrchestrationV2ProviderTurn, "runAttemptId" | "ordinal" | "status">
+  >;
+}): boolean {
+  const previous = latestStartedRun(
+    input.runs.filter((candidate) => candidate.id !== input.run.id),
+    input.run.providerThreadId,
+  );
+  return (
+    previous?.status === "failed" &&
+    latestProviderTurnForAttempt(input.providerTurns, previous.activeAttemptId)?.status ===
+      "interrupted"
+  );
+}
+
+export const SERVER_FAILURE_INTERRUPT_NOTE =
+  "Note: T3 Code stopped your previous turn because of a server error, not because of the user. A tool call reported as rejected or interrupted by the user in that turn was cut short by that error; no person asked you to stop.";
 
 type ProviderTurnState = Pick<
   OrchestrationV2ProviderTurn,

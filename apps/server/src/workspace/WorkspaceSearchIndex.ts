@@ -509,13 +509,18 @@ function mergeSymlinkMatches(
       ? symlinkByPath.get(indexedEntry.path)
       : indexedEntry;
     if (!entry) continue;
-    const entryScore = score(entry);
-    while (nextPending < pending.length && pending[nextPending]!.score < entryScore) {
-      entries.push(pending[nextPending++]!.entry);
+    if (nextPending < pending.length) {
+      const entryScore = score(entry);
+      while (nextPending < pending.length && pending[nextPending]!.score < entryScore) {
+        entries.push(pending[nextPending++]!.entry);
+      }
     }
     entries.push(entry);
+    if (entries.length > limit) break;
   }
-  for (; nextPending < pending.length; nextPending += 1) entries.push(pending[nextPending]!.entry);
+  for (; nextPending < pending.length && entries.length <= limit; nextPending += 1) {
+    entries.push(pending[nextPending]!.entry);
+  }
   return {
     entries: entries.slice(0, limit),
     truncated: indexed.truncated || entries.length > limit,

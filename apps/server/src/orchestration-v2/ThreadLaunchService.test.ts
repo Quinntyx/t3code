@@ -196,7 +196,6 @@ function makeHarness(options: HarnessOptions = {}) {
     options.generateTitle ?? (() => Effect.succeed({ title: "Generated title" })),
   );
   const layerExternalServices = Layer.mergeAll(
-    WorktreeSetupTracker.layer,
     Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({ get: () => Effect.succeed(null) }),
     Layer.mock(TerminalManager.TerminalManager)({ close: closeTerminal }),
     Layer.mock(CheckpointStore.CheckpointStore)({
@@ -333,6 +332,7 @@ function makeHarness(options: HarnessOptions = {}) {
       layerOutbox,
       layerDatabase,
       layerExternalServices,
+      layerOrchestrator,
     ),
     createWorktree,
     removeWorktree,
@@ -1922,6 +1922,113 @@ it.effect.each(["failed", "interrupted"] as const)(
     }).pipe(Effect.provide(harness.layer));
   },
 );
+
+it.effect("keeps the first message from starting during blocking worktree setup", () =>
+  Effect.gen(function* () {
+    const setupStarted = yield* Deferred.make<void>();
+    const finishSetup = yield* Deferred.make<void>();
+    const harness = makeHarness({
+      runSetup: ({ worktreePath }) =>
+        Effect.succeed({
+          status: "started",
+          scriptId: "prepare",
+          scriptName: "Prepare",
+          scriptCommand: "node setup.cjs",
+          terminalId: "prepare-terminal",
+          cwd: worktreePath,
+          async: false,
+          completion: Deferred.succeed(setupStarted, undefined).pipe(
+            Effect.andThen(Deferred.await(finishSetup)),
+            Effect.as({ exitCode: 0, durationMs: 0 }),
+          ),
+        }),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const { threadId } = yield* launches.launch({
+        ...launchInput({
+          command: "command:launch:empty-worktree",
+          thread: "thread:launch:empty-worktree",
+          workspace: { type: "worktree", baseRef: "main" },
+        }),
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      yield* Deferred.await(setupStarted);
+      const send = (attempt: string) =>
+        threads.sendToThread({
+          commandId: CommandId.make(`command:launch:empty-worktree:${attempt}`),
+          projectId,
+          threadId,
+          messageId: MessageId.make(`message:launch:empty-worktree:${attempt}`),
+          text: "Use the files prepared by setup",
+          attachments: [],
+          mode: "queue",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(send("during-setup"))));
+      assert.deepEqual((yield* threads.getThreadProjection(threadId)).runs, []);
+
+      const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+      yield* Deferred.succeed(finishSetup, undefined);
+      yield* tracker.awaitWorkspaceRelease(threadId);
+      yield* send("after-setup");
+      assert.equal((yield* threads.getThreadProjection(threadId)).runs[0]?.status, "starting");
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
+it.effect("does not run a message in the project root after an empty worktree launch fails", () => {
+  const harness = makeHarness({
+    createWorktree: (input) =>
+      Effect.fail(
+        new GitCommandError({
+          operation: "GitVcsDriver.createWorktree",
+          command: "git worktree add",
+          cwd: input.cwd,
+          detail: "fatal: could not create work tree dir",
+          exitCode: 128,
+        }),
+      ),
+  });
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const { threadId } = yield* launches.launch({
+      ...launchInput({
+        command: "command:launch:empty-worktree-failure",
+        thread: "thread:launch:empty-worktree-failure",
+        workspace: { type: "worktree", baseRef: "main", branch: "feature/failed" },
+      }),
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    yield* tracker.awaitWorkspaceRelease(threadId);
+    const sent = yield* Effect.exit(
+      threads.sendToThread({
+        commandId: CommandId.make("command:send:empty-worktree-failure"),
+        projectId,
+        threadId,
+        messageId: MessageId.make("message:empty-worktree-failure"),
+        text: "Work on the feature",
+        attachments: [],
+        mode: "queue",
+        createdBy: "agent",
+        creationSource: "mcp",
+      }),
+    );
+    if (Exit.isFailure(sent)) return;
+    const { thread, runs } = yield* threads.getThreadProjection(threadId);
+    // The worktree was never made, so the message must not start in the project's own checkout.
+    assert.isFalse(
+      thread.worktreePath === null && runs.some((run) => run.status === "starting"),
+      "the message starts in the project root although its worktree launch failed",
+    );
+  }).pipe(Effect.provide(harness.layer));
+});
 
 it.effect("replays a server-allocated launch", () =>
   Effect.gen(function* () {

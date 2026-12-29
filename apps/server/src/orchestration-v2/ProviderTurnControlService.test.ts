@@ -135,6 +135,7 @@ function layerProjectionStore(
     ProjectionStore.ProjectionStoreV2,
     ProjectionStore.ProjectionStoreV2.of({
       apply: () => Effect.void,
+      applyStoredEvents: () => Effect.void,
       getUsageLimitFailuresWithoutReset: () =>
         Effect.die("unused getUsageLimitFailuresWithoutReset"),
       getStallRecoveryCandidates: () => Effect.die("unused getStallRecoveryCandidates"),
@@ -188,7 +189,7 @@ function layerProjectionStore(
       getRunningTurnContext: () => Effect.die("unused getRunningTurnContext"),
       getThreadProviderContext: () => Effect.die("unused getThreadProviderContext"),
       getRuntimeResponseContext: () => Effect.die("unused getRuntimeResponseContext"),
-      getPendingNativeUserInputs: () => Effect.die("unused getPendingNativeUserInputs"),
+      getPendingNativeRequests: () => Effect.die("unused getPendingNativeRequests"),
       getProviderControlContext,
       getCheckpointContext: () => Effect.die("not used"),
       getCheckpointRollbackContext: () => Effect.die("unused rollback context"),
@@ -229,6 +230,7 @@ function layerSessions(
       otherWorkingThreads: () => Effect.succeed([]),
       releaseUnlessBusy: () => Effect.succeed(true),
       forgetLoadedProviderThread: () => Effect.void,
+      holdForTurnStart: (_input, effect) => effect,
       subscribePromptSuggestion: () => Stream.empty,
     }),
   );
