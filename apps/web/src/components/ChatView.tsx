@@ -100,6 +100,7 @@ import {
   type PreviewAnnotationPayload,
   ProviderInstanceId,
   type ServerProvider,
+  type OrchestrationV2ProjectedTurnItem,
   type ScopedThreadRef,
   type ThreadId,
   ProviderInteractionMode,
@@ -215,7 +216,6 @@ import {
 } from "./preview/ThreadPreviewMiniPlayer";
 import { createChatCanvasStore, resolveChatCanvasModel } from "./chat/canvasStore";
 import { usePreviewSession } from "./preview/usePreviewSession";
-import { getConfiguredPreviewUrls } from "./preview/previewEmptyStateLogic";
 
 import {
   previewMiniPlayerSourceKey,
@@ -227,6 +227,7 @@ import { LinkPullRequestDialogHost } from "./pullRequest/LinkPullRequestDialog";
 import { GuestPendingMessages } from "./chat/GuestShareControls";
 import { useDeviceState } from "~/state/device";
 import { BranchToolbar, type BranchToolbarHandle } from "./BranchToolbar";
+import { pastedSecretReferenceFiles } from "@t3tools/client-runtime/secret-request";
 import { ComposerContextPermissions } from "./ComposerContextPermissions";
 import { makeWorkspaceFileDropHandlers } from "./chat/workspaceFileDrop";
 import { isEditableFocused } from "../lib/editableFocus";
@@ -1286,7 +1287,6 @@ export default function ChatView(props: ChatViewProps) {
     });
   };
   const handleFilePendingChangeStable = useStableCallback(handleFilePendingChange);
-  const configuredPreviewUrls = getConfiguredPreviewUrls(activeProjectScripts);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- drops file surfaces from the right panel store once bootstrap shows the thread has no workspace
   useEffect(() => {
@@ -1400,18 +1400,24 @@ export default function ChatView(props: ChatViewProps) {
     advertisedFileAttachmentBytes === null
       ? null
       : clampFileAttachmentUploadBytes(advertisedFileAttachmentBytes);
-  const envLocked =
+  const hasSecuredKeys = useComposerDraftStore(
+    (store) =>
+      draftId !== null &&
+      pastedSecretReferenceFiles(store.getComposerDraft(draftId)?.prompt ?? "").length > 0,
+  );
+  const workspaceLocked =
     Boolean(activeThread) &&
     isThreadEnvironmentLocked({
       messageCount: activeMessageCount,
       hasRuntime: activeRuntime !== null,
       activeProviderThreadId: serverThread?.activeProviderThreadId ?? null,
     });
-  // onEnvironmentChange only retargets an unsent draft. envLocked alone does not
+  const machineLocked = workspaceLocked || hasSecuredKeys;
+  // onEnvironmentChange only retargets an unsent draft. machineLocked alone does not
   // rule out a started thread: one whose machine is offline never loads its
   // messages, so it would otherwise be offered a machine picker that does nothing.
   const canChangeEnvironment =
-    hasMultipleEnvironments && !envLocked && draftId !== null && !draftThread?.promotedTo;
+    hasMultipleEnvironments && !machineLocked && draftId !== null && !draftThread?.promotedTo;
 
   const loadBalancingSettings = useClientSettings((settings) => ({
     loadBalancingEnabled: settings.loadBalancingEnabled,
@@ -1420,7 +1426,7 @@ export default function ChatView(props: ChatViewProps) {
   const automaticEnvironment = Boolean(
     clientSettingsHydrated &&
     draftId &&
-    !envLocked &&
+    !machineLocked &&
     canAutoBalanceEnvironments &&
     loadBalancingSettings.loadBalancingEnabled &&
     draftThread?.environmentSelection !== "manual" &&
@@ -1683,12 +1689,17 @@ export default function ChatView(props: ChatViewProps) {
           plans: serverProjection.plans,
         }),
   };
-  // The structure has no assistant or reasoning text, so those rows stay out of
-  // ChatView's own entries (anchoring, rewind, prompt history); ThreadTimeline
-  // renders every row from the live turn items.
-  const serverTimelineRows = serverVisibleTurnItems.filter(isCompleteTurnItemRow);
-  const hasStreamedTimelineRows =
-    isServerThread && serverTimelineRows.length !== serverVisibleTurnItems.length;
+  const needsChatViewWorkEntries =
+    timelineAnchorMessageId !== null || anchoredTimelineMessages.length > 0;
+  // ThreadTimeline derives the full work log. ChatView only needs work rows for scroll
+  // anchoring and feedback placement; otherwise keep user messages and question cards (for answer folding).
+  const serverTimelineRows = serverVisibleTurnItems.filter(
+    (row): row is OrchestrationV2ProjectedTurnItem =>
+      isCompleteTurnItemRow(row) &&
+      (needsChatViewWorkEntries ||
+        row.item.type === "user_message" ||
+        row.item.type === "user_input_request"),
+  );
   const serverTimelineEntries = useIncrementalTimelineEntries(activeThreadKey, {
     ...timelineEntriesInput,
     visibleTurnItems: serverTimelineRows,
@@ -1706,7 +1717,6 @@ export default function ChatView(props: ChatViewProps) {
   const timelineMessages = timelineEntries.flatMap((entry) =>
     entry.kind === "message" ? [entry.message] : [],
   );
-  const timelineEmpty = timelineEntries.length === 0 && !hasStreamedTimelineRows;
   const displayedTimelineKey = activeThreadKey ?? routeThreadKey;
   const displayedThreadRef = parseScopedThreadKey(displayedTimelineKey);
   const {
@@ -1736,7 +1746,7 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadKey !== null && dockedDraftHeroThreadKey === activeThreadKey;
   const isDraftHeroState = resolveDraftHeroState({
     isLocalDraftThread,
-    hasTimelineEntries: !timelineEmpty,
+    hasTimelineEntries: draftTimelineEntries.length > 0,
     isWorking,
     draftHeroDockRequested,
     backgroundSubmissionPending,
@@ -1993,7 +2003,7 @@ export default function ChatView(props: ChatViewProps) {
     runContextLayout === "chip" &&
     composerMounted &&
     isServerThread &&
-    envLocked &&
+    workspaceLocked &&
     isGitRepo &&
     !isMobileViewport;
   const showEffectiveComposerContextStrip = showComposerContextStrip && !showRunContextChip;
@@ -2036,7 +2046,7 @@ export default function ChatView(props: ChatViewProps) {
   } = useDraftEnvironmentRouting({
     draftId,
     draftThread,
-    envLocked,
+    envLocked: machineLocked,
     automaticEnvironment,
     logicalProjectEnvironments,
     environmentById,
@@ -2452,7 +2462,7 @@ export default function ChatView(props: ChatViewProps) {
     activeThread &&
     activeMessageCount === 0 &&
     activeThread.worktreePath === null &&
-    !envLocked,
+    !workspaceLocked,
   );
   if (
     !canOverrideServerThreadEnvMode &&
@@ -3868,7 +3878,7 @@ export default function ChatView(props: ChatViewProps) {
       visible={rightPanelOpen}
       composerDraftTarget={composerDraftTarget}
       keybindings={keybindings}
-      configuredPreviewUrls={configuredPreviewUrls}
+      previewScripts={activeProject ? activeProjectScripts : undefined}
       workspaceMutationId={workspaceMutationId}
       workspaceRevision={workspaceRevision.revision}
       getShortcutContext={getShortcutContextStable}
@@ -3965,6 +3975,14 @@ export default function ChatView(props: ChatViewProps) {
     addFiles: addDroppedFilesToComposer,
     addFolders: addDroppedFoldersToComposer,
   });
+
+  // The details fragment's compiler cache depends on these values instead of the whole thread.
+  const {
+    environmentId: detailsEnvironmentId,
+    id: detailsThreadId,
+    projectId: detailsProjectId,
+    worktreePath: detailsWorktreePath,
+  } = activeThread;
 
   const content = (
     <div
@@ -4483,7 +4501,8 @@ export default function ChatView(props: ChatViewProps) {
                                               setPendingServerThreadBranch,
                                           }
                                         : {})}
-                                      envLocked={envLocked}
+                                      envLocked={workspaceLocked}
+                                      machineLocked={machineLocked}
                                       onComposerFocusRequest={scheduleComposerFocusStable}
                                       {...(canCheckoutPullRequestIntoThread
                                         ? {
@@ -4610,7 +4629,8 @@ export default function ChatView(props: ChatViewProps) {
                                           setPendingServerThreadBranch,
                                       }
                                     : {})}
-                                  envLocked={envLocked}
+                                  envLocked={workspaceLocked}
+                                  machineLocked={machineLocked}
                                   onComposerFocusRequest={scheduleComposerFocusStable}
                                   {...(canCheckoutPullRequestIntoThread
                                     ? { onCheckoutPullRequestRequest: openPullRequestDialogStable }
@@ -4621,7 +4641,7 @@ export default function ChatView(props: ChatViewProps) {
                                   autoEnvironmentLabel={autoEnvironmentLabel}
                                   onAutoEnvironment={
                                     draftId &&
-                                    !envLocked &&
+                                    !machineLocked &&
                                     canAutoBalanceEnvironments &&
                                     loadBalancingSettings.loadBalancingEnabled
                                       ? onAutoEnvironmentStable
@@ -4698,10 +4718,10 @@ export default function ChatView(props: ChatViewProps) {
                   anchor={threadPanelPopoverAnchorRef}
                   handle={threadPanelPopoverHandle}
                   forceNewWorktree={multipleModelSelections !== null}
-                  environmentId={activeThread.environmentId}
-                  threadId={activeThread.id}
-                  projectId={activeThread.projectId}
-                  worktreePath={activeThread.worktreePath}
+                  environmentId={detailsEnvironmentId}
+                  threadId={detailsThreadId}
+                  projectId={detailsProjectId}
+                  worktreePath={detailsWorktreePath}
                   isServerThread={isServerThread}
                   {...(draftId ? { draftId } : {})}
                   composerDraftTarget={composerDraftTarget}
@@ -4723,12 +4743,13 @@ export default function ChatView(props: ChatViewProps) {
                   gitCwd={gitCwd}
                   workspaceMutationId={workspaceRevision.revision}
                   isGitRepo={isGitRepo}
-                  envLocked={envLocked}
+                  envLocked={workspaceLocked}
+                  machineLocked={machineLocked}
                   availableEnvironments={logicalProjectEnvironments}
                   autoEnvironmentLabel={autoEnvironmentLabel}
                   onAutoEnvironment={
                     draftId &&
-                    !envLocked &&
+                    !machineLocked &&
                     canAutoBalanceEnvironments &&
                     loadBalancingSettings.loadBalancingEnabled
                       ? onAutoEnvironmentStable
@@ -4771,8 +4792,8 @@ export default function ChatView(props: ChatViewProps) {
 
                 <PullRequestThreadDialogHost
                   threadKey={activeThreadKey}
-                  environmentId={activeThread.environmentId}
-                  threadId={activeThread.id}
+                  environmentId={detailsEnvironmentId}
+                  threadId={detailsThreadId}
                   cwd={activeProject?.workspaceRoot ?? null}
                   onPrepared={handlePreparedPullRequestThreadStable}
                 />

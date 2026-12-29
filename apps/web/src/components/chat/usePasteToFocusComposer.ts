@@ -39,7 +39,7 @@ export function usePasteToFocusComposer(
       pasteAsTextShortcutUntilRef.current = 0;
       if (
         ((readPastedComposerContext(clipboardData)?.records.length ?? 0) === 0 &&
-          composerRef.current?.pasteTextAtEnd(text, { bypassAutoAttachment })) ||
+          composerRef.current?.pasteTextAtEnd(text, { bypassAutoAttachment, clipboardData })) ||
         composerRef.current?.insertTextAtEnd(text, { clipboardData })
       ) {
         event.preventDefault();

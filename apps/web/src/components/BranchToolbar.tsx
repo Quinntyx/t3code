@@ -117,6 +117,7 @@ interface BranchToolbarProps {
   autoEnvironmentLabel?: string | undefined;
   onAutoEnvironment?: (() => void) | undefined;
   envLocked: boolean;
+  machineLocked?: boolean;
   onCheckoutPullRequestRequest?: (reference: string) => void;
   onComposerFocusRequest?: () => void;
   /** Shown at the end of the composer strip, such as the new thread's permissions. */
@@ -654,6 +655,7 @@ export const BranchToolbar = memo(function BranchToolbar({
   autoEnvironmentLabel,
   onAutoEnvironment,
   envLocked,
+  machineLocked = envLocked,
   onCheckoutPullRequestRequest,
   onComposerFocusRequest,
   availableEnvironments,
@@ -715,8 +717,9 @@ export const BranchToolbar = memo(function BranchToolbar({
   const machineHandoffBusy = useMachineHandoffRequest((state) =>
     state.requests.some((attempt) => attempt.status === "running"),
   );
-  const environmentLocked = isServerThread ? machineHandoffBusy : envLocked;
-  const addTargets = useAddProjectTargets(activeProject, availableEnvironments);
+  const environmentLocked = isServerThread ? machineHandoffBusy : machineLocked;
+  const cloneTargets = useAddProjectTargets(activeProject, availableEnvironments);
+  const addTargets = machineLocked ? [] : cloneTargets;
   const onEnvironmentChange = isServerThread
     ? (targetEnvironmentId: EnvironmentId) => {
         if (targetEnvironmentId === environmentId) return;
@@ -740,7 +743,8 @@ export const BranchToolbar = memo(function BranchToolbar({
     });
   // A project on one machine still gets the picker when it can be added to another.
   const hasMultipleEnvironments = (availableEnvironments?.length ?? 0) > 1 || addTargets.length > 0;
-  const showEnvironmentPicker = hasMultipleEnvironments && onEnvironmentChange !== undefined;
+  const showEnvironmentPicker =
+    !machineLocked && hasMultipleEnvironments && onEnvironmentChange !== undefined;
   const activeEnvironmentOption =
     availableEnvironments?.find((env) => env.environmentId === environmentId) ?? null;
   const showEnvironmentIndicator = shouldShowEnvironmentIndicator({

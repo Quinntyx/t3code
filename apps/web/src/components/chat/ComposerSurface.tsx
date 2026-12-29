@@ -91,26 +91,20 @@ function Host({ className, ...props }: ComponentProps<"div">) {
   );
 }
 
-function Main({ className, ...props }: ComponentProps<"div">) {
-  return (
-    <div
-      data-chat-composer-main-surface="true"
-      className={cn(
-        "group relative z-10 rounded-2xl p-px",
-        "[html[data-liquid-glass-effect]_&]:rounded-(--chat-composer-radius)",
-        "[html[data-liquid-glass-effect]_&]:group-data-model-strip-transition/composer-surface:bg-(--chat-composer-glass-fill) [html[data-liquid-glass-effect]_&]:group-data-model-strip-transition/composer-surface:composer-frost",
-        outlineClasses,
-        "after:z-20 after:hidden group-has-data-[composer-banner-surface=attached]/composer-surface:after:block",
-        "group-has-data-[composer-banner-surface=attached]/composer-surface:bg-(--chat-composer-glass-surface)/(--glass-opacity) group-has-data-[composer-banner-surface=attached]/composer-surface:backdrop-blur-(--glass-blur) group-has-data-[composer-banner-surface=attached]/composer-surface:backdrop-saturate-(--glass-saturation)",
-        "group-has-data-[composer-banner-surface=attached]/composer-surface:shadow-composer dark:group-has-data-[composer-banner-surface=attached]/composer-surface:shadow-none",
-        "[html[data-liquid-glass-effect]_&]:group-has-data-[composer-banner-surface=attached]/composer-surface:bg-(--chat-composer-glass-fill) [html[data-liquid-glass-effect]_&]:group-has-data-[composer-banner-surface=attached]/composer-surface:composer-frost [html[data-liquid-glass-effect]_&]:group-has-data-[composer-banner-surface=attached]/composer-surface:shadow-float",
-        "[html[data-liquid-glass-effect]_&]:group-data-[context-row=true]/composer-surface:group-has-data-[composer-banner-surface=attached]/composer-surface:[clip-path:polygon(-100px_-100px,calc(100%_+_100px)_-100px,calc(100%_+_100px)_calc(100%_+_100px),calc(100%-var(--chat-composer-drawer-inset))_calc(100%_+_100px),calc(100%-var(--chat-composer-drawer-inset))_calc(100%-2px),var(--chat-composer-drawer-inset)_calc(100%-2px),var(--chat-composer-drawer-inset)_calc(100%_+_100px),-100px_calc(100%_+_100px))]",
-        "not-supports-[((backdrop-filter:blur(1px))_or_(-webkit-backdrop-filter:blur(1px)))]:group-has-data-[composer-banner-surface=attached]/composer-surface:bg-(--chat-composer-glass-surface)",
-        "group-has-data-[composer-banner-surface=attached]/composer-surface:**:data-[chat-composer-mobile-collapsed=true]:min-h-[calc(1rem+1px)]",
-        className,
-      )}
-      {...props}
-    />
+export function composerMainSurfaceClassName(className?: string) {
+  return cn(
+    "group relative z-10 rounded-2xl p-px",
+    "[html[data-liquid-glass-effect]_&]:rounded-(--chat-composer-radius)",
+    "[html[data-liquid-glass-effect]_&]:group-data-model-strip-transition/composer-surface:bg-(--chat-composer-glass-fill) [html[data-liquid-glass-effect]_&]:group-data-model-strip-transition/composer-surface:composer-frost",
+    outlineClasses,
+    "after:z-20 after:hidden group-has-data-[composer-banner-surface=attached]/composer-surface:after:block",
+    "group-has-data-[composer-banner-surface=attached]/composer-surface:bg-(--chat-composer-glass-surface)/(--glass-opacity) group-has-data-[composer-banner-surface=attached]/composer-surface:backdrop-blur-(--glass-blur) group-has-data-[composer-banner-surface=attached]/composer-surface:backdrop-saturate-(--glass-saturation)",
+    "group-has-data-[composer-banner-surface=attached]/composer-surface:shadow-composer dark:group-has-data-[composer-banner-surface=attached]/composer-surface:shadow-none",
+    "[html[data-liquid-glass-effect]_&]:group-has-data-[composer-banner-surface=attached]/composer-surface:bg-(--chat-composer-glass-fill) [html[data-liquid-glass-effect]_&]:group-has-data-[composer-banner-surface=attached]/composer-surface:composer-frost [html[data-liquid-glass-effect]_&]:group-has-data-[composer-banner-surface=attached]/composer-surface:shadow-float",
+    "[html[data-liquid-glass-effect]_&]:group-data-[context-row=true]/composer-surface:group-has-data-[composer-banner-surface=attached]/composer-surface:[clip-path:polygon(-100px_-100px,calc(100%_+_100px)_-100px,calc(100%_+_100px)_calc(100%_+_100px),calc(100%-var(--chat-composer-drawer-inset))_calc(100%_+_100px),calc(100%-var(--chat-composer-drawer-inset))_calc(100%-2px),var(--chat-composer-drawer-inset)_calc(100%-2px),var(--chat-composer-drawer-inset)_calc(100%_+_100px),-100px_calc(100%_+_100px))]",
+    "not-supports-[((backdrop-filter:blur(1px))_or_(-webkit-backdrop-filter:blur(1px)))]:group-has-data-[composer-banner-surface=attached]/composer-surface:bg-(--chat-composer-glass-surface)",
+    "group-has-data-[composer-banner-surface=attached]/composer-surface:**:data-[chat-composer-mobile-collapsed=true]:min-h-[calc(1rem+1px)]",
+    className,
   );
 }
 
@@ -133,4 +127,4 @@ function ContextStrip({ className, ...props }: ComponentProps<"div">) {
   );
 }
 
-export const ComposerSurface = { Shell, Host, Main, ContextStrip };
+export const ComposerSurface = { Shell, Host, ContextStrip };

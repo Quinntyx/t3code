@@ -289,6 +289,7 @@ import {
 import { SidebarTrack } from "./sidebar/SidebarTrack";
 import { SidebarHeaderIconButton, SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "./ui/tooltip";
+import { hasPendingKeys } from "./chat/pendingKeys";
 import {
   composerDraftHasUserContent,
   DraftId,
@@ -1490,6 +1491,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       }
       if (
         draftTerminalLabel(session, draftTerminalLabels) === null &&
+        !hasPendingKeys(draftKey) &&
         !composerDraftHasUserContent(store.draftsByThreadKey[draftKey])
       ) {
         continue;
@@ -3855,6 +3857,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         ) : null}
         {/* A scope can hide every active thread; say so even when its project still has settled ones. */}
         {!isSearchingThreads &&
+        draftIds.length === 0 &&
         !hasProjectFolders &&
         visibleDraftSessionCount === 0 &&
         pinnedThreads.length +
@@ -3998,6 +4001,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         settlementSupported: serverConfigs.has(thread.environmentId),
                         snoozeSupported: serverConfigs.has(thread.environmentId),
                         pinningSupported: serverConfigs.has(thread.environmentId),
+                        multiplePullRequestsSupported: serverConfigs.has(thread.environmentId),
                         titleRegenerationSupported: serverConfigs.has(thread.environmentId),
                         isPinned: thread.pinnedAt != null,
                         dropVerb:
