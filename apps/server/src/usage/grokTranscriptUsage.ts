@@ -1,19 +1,12 @@
 import type { UsageTokenTotals } from "@t3tools/contracts";
-import * as Effect from "effect/Effect";
-import * as Path from "effect/Path";
 
-import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
   normalizeUsageTokens,
   tokenCount,
   totalTokens,
-  type ProviderUsageReader,
   type TranscriptUsageFormat,
   type UsageRecord,
 } from "@t3tools/provider-core/server/usage";
-
-import type { GrokSettings } from "../settings.ts";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 
 export const GROK_COST_USD_TICKS_PER_DOLLAR = 10_000_000_000;
 
@@ -110,7 +103,7 @@ function parseGrokRecord(parsed: unknown): readonly UsageRecord[] {
     for (const [model, raw] of Object.entries(modelUsage as Record<string, unknown>)) {
       if (model.length === 0) continue;
       const totals = readGrokUsageTotals(raw);
-      if (totals === null) continue;
+      if (totals === null || totalTokens(grokTotalsToUsage(totals)) === 0) continue;
       modelEntries.push({ model, totals });
     }
   }
@@ -137,7 +130,6 @@ function parseGrokRecord(parsed: unknown): readonly UsageRecord[] {
   let untickedTokenDenominator = 0;
   for (const entry of modelEntries) {
     const tokens = totalTokens(grokTotalsToUsage(entry.totals));
-    if (tokens === 0) continue;
     if (entry.totals.costUsdTicks !== null) {
       usedTickedCostUsd += grokCostTicksToUsd(entry.totals.costUsdTicks) ?? 0;
     } else {
@@ -150,7 +142,6 @@ function parseGrokRecord(parsed: unknown): readonly UsageRecord[] {
   const results: UsageRecord[] = [];
   for (const entry of modelEntries) {
     const totals = grokTotalsToUsage(entry.totals);
-    if (totalTokens(totals) === 0) continue;
 
     let reportedCostUsd = grokCostTicksToUsd(entry.totals.costUsdTicks);
     if (reportedCostUsd === null && remainingCostUsd !== null && untickedTokenDenominator > 0) {
@@ -184,20 +175,4 @@ export const grokUsageFormat: TranscriptUsageFormat<void> = {
   usageMarkers: ['"turn_completed"'],
   parseLine: (line) => parseGrokLine(line),
   parseProjected: (projected) => parseGrokRecord(projected),
-};
-
-export const grokUsageReader: ProviderUsageReader<GrokSettings, Path.Path> = {
-  kind: "transcripts",
-  provider: "grok",
-  format: grokUsageFormat,
-  directories: Effect.fn("grokUsageReader.directories")(function* ({ environment }) {
-    const path = yield* Path.Path;
-    const homeDirectory = yield* HostProcess.HomeDirectory;
-    const home = expandHomePath(
-      environment.GROK_HOME?.trim() || path.join(homeDirectory, ".grok"),
-      homeDirectory,
-    );
-    // Only updates.jsonl carries usage; skip large chat_history and events logs.
-    return [{ dir: path.resolve(home, "sessions"), fileName: "updates.jsonl" }];
-  }),
 };

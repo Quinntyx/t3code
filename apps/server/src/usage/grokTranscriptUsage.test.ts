@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import { GROK_COST_USD_TICKS_PER_DOLLAR, parseGrokLine } from "./usage.ts";
+import { GROK_COST_USD_TICKS_PER_DOLLAR, parseGrokLine } from "./grokTranscriptUsage.ts";
 
 describe("parseGrokLine", () => {
   function turnCompleted(overrides?: {
@@ -54,6 +54,13 @@ describe("parseGrokLine", () => {
       },
     });
   }
+
+  it("keeps turn usage when per-model entries contain only zero counters", () => {
+    const modelUsage = { "grok-4.5": { inputTokens: 0, outputTokens: 0 } };
+    expect(parseGrokLine(turnCompleted({ modelUsage }))).toEqual(
+      parseGrokLine(turnCompleted({ modelUsage: null })),
+    );
+  });
 
   it("extracts per-model totals and provider-reported cost ticks", () => {
     const records = parseGrokLine(turnCompleted());
@@ -251,6 +258,15 @@ describe("parseGrokLine", () => {
     expect(
       parseGrokLine(
         turnCompleted({
+          usage: {
+            inputTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0,
+            cachedReadTokens: 0,
+            cacheCreationTokens: 0,
+            reasoningTokens: 0,
+            costUsdTicks: 0,
+          },
           modelUsage: {
             "grok-4.5-build": {
               inputTokens: 0,

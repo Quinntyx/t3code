@@ -116,6 +116,7 @@ function layerExecutorFor(input: {
       ProviderSessionManager.ProviderSessionManagerV2,
       ProviderSessionManager.ProviderSessionManagerV2.of({
         shutdown: Effect.void,
+        checkCompatible: () => Effect.void,
         open: () => Effect.die("unused open"),
         get: () => Effect.succeedNone,
         isLive: () => Effect.succeed(false),
@@ -525,10 +526,14 @@ it.effect.each([
       Layer.provide(Layer.merge(layerOutbox, layerExecutor)),
     );
 
-    const daemon = yield* EffectWorker.runDaemonWithOptions({ concurrency: 1 }).pipe(
-      Effect.provide(layerWorker),
-      Effect.forkChild,
-    );
+    const daemon = yield* EffectWorker.runDaemonWithOptions({
+      lanes: {
+        control: { concurrency: 1 },
+        turns: { concurrency: 1 },
+        titles: { concurrency: 1 },
+        housekeeping: { concurrency: 1 },
+      },
+    }).pipe(Effect.provide(layerWorker), Effect.forkChild);
     yield* Deferred.await(settlementStarted);
     const shutdown = yield* Fiber.interrupt(daemon).pipe(
       Effect.timeoutOption(Duration.millis(100)),

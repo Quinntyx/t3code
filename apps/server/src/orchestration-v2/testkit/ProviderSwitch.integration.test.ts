@@ -7442,7 +7442,6 @@ describe("orchestration v2 provider switching", () => {
       );
     }),
   );
-
   it.effect("resends every stopped request that a closed session was carrying", () =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("stopped-twice-session-closed");

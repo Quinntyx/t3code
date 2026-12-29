@@ -1,4 +1,4 @@
-# Cursor
+# Grok Build
 
 Cursor V2 runs through the official [`@cursor/sdk`](https://cursor.com/docs/api/sdk/typescript)
 TypeScript package. It does not use Cursor's ACP transport for V2 execution.
