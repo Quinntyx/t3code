@@ -45,3 +45,8 @@ it.each([
   ]);
   expect(assetLinks.map((link) => link.target.package_name)).toContain(identifier);
 });
+
+it("sets an explicit Android versionCode above the published preview", async () => {
+  const config = await loadConfig("preview");
+  expect(config.android?.versionCode).toBeGreaterThan(2);
+});

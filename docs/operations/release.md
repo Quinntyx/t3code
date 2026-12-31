@@ -49,6 +49,9 @@ it over the existing Preview app without uninstalling or losing its settings.
 CI verifies the package, display name, and signing certificate before uploading
 `t3code-preview-android-arm64`. Expo OTA updates are disabled for this APK;
 update it by installing a newer Preview APK, not through the production feed.
+Keep the mobile `version` and `android.versionCode` bumps on `main` before tagging a
+release. A bump only on a release tag leaves `main`'s Preview APKs with a lower
+`versionCode` than the published APK, so they cannot install over it.
 
 For a separate native client using those OTA feeds, set `APP_VARIANT=production`,
 `T3CODE_MOBILE_APP_ID=dev.quinntyx.t3code`, and `T3CODE_MOBILE_UPDATE_URL` to
