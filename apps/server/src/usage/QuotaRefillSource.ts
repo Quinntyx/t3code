@@ -20,7 +20,11 @@ import {
   waitingOnAgents,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
-import { resolveUsageLimitResetAt, usageWindowsForModel } from "@t3tools/shared/usageLimits";
+import {
+  resolveProviderUsageTarget,
+  resolveUsageLimitResetAt,
+  usageWindowsForModel,
+} from "@t3tools/shared/usageLimits";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -392,6 +396,99 @@ function providerDisplayLabel(
   );
 }
 
+interface ProviderHubQuotaAccount {
+  readonly key: string;
+  readonly label: string;
+  readonly limits: ServerProviderUsageLimits;
+}
+
+/**
+ * The hub accounts a provider instance routes to, narrowed to readable accounts and filtered
+ * to the windows that meter `model`. Returns null when the instance is not hub-routed.
+ */
+function providerHubQuotaAccounts(
+  provider: ServerProvider,
+  usageSources: ReadonlyArray<UsageLimitSourceSnapshot>,
+  model: string | null = null,
+): ReadonlyArray<ProviderHubQuotaAccount> | null {
+  const target = resolveProviderUsageTarget(usageSources, provider, model);
+  if (target.kind !== "hub") return null;
+  const readable = new Set(target.readableAccounts);
+  const accounts: Array<ProviderHubQuotaAccount> = [];
+  for (const hub of target.hubs) {
+    for (const account of hub.accounts) {
+      if (!readable.has(account)) continue;
+      accounts.push({
+        key: `${hub.id}:${account.id}`,
+        label: account.email ?? account.id,
+        limits: account.usageLimits,
+      });
+    }
+  }
+  return accounts;
+}
+
+function forecastItemForWindow(
+  window: ServerProviderUsageWindow,
+  nowMs: number,
+  summaryPrefix = "",
+): EventSourceForecastItem | null {
+  if (window.resetsAt === undefined) return null;
+  const ms = Date.parse(window.resetsAt);
+  if (!Number.isFinite(ms) || ms <= nowMs) return null;
+  const windowLabel = window.label?.trim() || `${window.kind} window`;
+  return {
+    eventType: "quota.refilled",
+    expectedAt: window.resetsAt,
+    confidence: "exact",
+    summary: `${summaryPrefix}${windowLabel} resets (${Math.round(window.usedPercent)}% used)`,
+    metadata: {
+      windowId: window.id,
+      kind: window.kind,
+      usedPercent: Math.round(window.usedPercent),
+      ...(window.modelIds !== undefined ? { modelIds: window.modelIds } : {}),
+    },
+  };
+}
+
+function buildHubQuotaForecast(
+  provider: Pick<ServerProvider, "driver" | "auth" | "usageLimits" | "usageRoutes">,
+  usageSources: ReadonlyArray<UsageLimitSourceSnapshot>,
+  hubAccounts: ReadonlyArray<ProviderHubQuotaAccount>,
+  nowMs: number,
+): {
+  readonly nextFireAt: string | null;
+  readonly forecast: ReadonlyArray<EventSourceForecastItem>;
+} {
+  const items: Array<EventSourceForecastItem> = [];
+  for (const account of hubAccounts) {
+    const blocking = account.limits.windows.some(spent)
+      ? selectBlockingQuotaWindow(account.limits.windows, null, nowMs)
+      : null;
+    const windows = blocking !== null ? [blocking] : account.limits.windows;
+    for (const window of windows) {
+      const item = forecastItemForWindow(window, nowMs, `${account.label} `);
+      if (item !== null) items.push(item);
+    }
+  }
+  if (items.length === 0) {
+    const fallbackReset = resolveUsageLimitResetAt(usageSources, provider, nowMs, null);
+    if (fallbackReset !== null && Date.parse(fallbackReset) > nowMs) {
+      items.push({
+        eventType: "quota.refilled",
+        expectedAt: fallbackReset,
+        confidence: "estimated",
+        summary: "Hub usage pool resets",
+      });
+    }
+  }
+  items.sort((a, b) => Date.parse(a.expectedAt) - Date.parse(b.expectedAt));
+  return {
+    nextFireAt: items[0]?.expectedAt ?? null,
+    forecast: items,
+  };
+}
+
 export function buildQuotaForecast(
   provider: Pick<ServerProvider, "driver" | "auth" | "usageLimits" | "usageRoutes">,
   usageSources: ReadonlyArray<UsageLimitSourceSnapshot>,
@@ -404,22 +501,8 @@ export function buildQuotaForecast(
   const limits = provider.usageLimits;
   if (limits !== undefined && limits.unavailable === undefined) {
     for (const window of limits.windows) {
-      if (window.resetsAt === undefined) continue;
-      const ms = Date.parse(window.resetsAt);
-      if (!Number.isFinite(ms) || ms <= nowMs) continue;
-      const windowLabel = window.label?.trim() || `${window.kind} window`;
-      items.push({
-        eventType: "quota.refilled",
-        expectedAt: window.resetsAt,
-        confidence: "exact",
-        summary: `${windowLabel} resets (${Math.round(window.usedPercent)}% used)`,
-        metadata: {
-          windowId: window.id,
-          kind: window.kind,
-          usedPercent: Math.round(window.usedPercent),
-          ...(window.modelIds !== undefined ? { modelIds: window.modelIds } : {}),
-        },
-      });
+      const item = forecastItemForWindow(window, nowMs);
+      if (item !== null) items.push(item);
     }
   }
   if (items.length === 0) {
@@ -455,12 +538,19 @@ const logUnlessInterrupted = (message: string) => (cause: Cause.Cause<unknown>) 
 
 interface QuotaTrackerState {
   readonly seen: ReadonlyMap<ProviderInstanceId, ServerProviderUsageLimits>;
+  readonly seenHubAccounts: ReadonlyMap<
+    ProviderInstanceId,
+    ReadonlyMap<string, ServerProviderUsageLimits>
+  >;
   readonly seenWindowIds: ReadonlyMap<ProviderInstanceId, ReadonlySet<string>>;
   readonly lastRefilledAtByWindow: ReadonlyMap<string, number>;
   readonly identities: ReadonlyMap<ProviderInstanceId, ProviderAccountIdentity>;
   readonly syncedSourceIds: ReadonlySet<EventSourceId>;
   readonly emittedExpiryKeys: ReadonlySet<string>;
 }
+
+const isUsableHubAccount = (limits: ServerProviderUsageLimits) =>
+  limits.unavailable === undefined && limits.windows.length > 0 && !limits.windows.some(spent);
 
 const MAX_CONSECUTIVE_ZERO_PROGRESS_RESUMES = 2;
 
@@ -478,6 +568,7 @@ export const make = Effect.gen(function* () {
 
   const stateRef = yield* Ref.make<QuotaTrackerState>({
     seen: new Map(),
+    seenHubAccounts: new Map(),
     seenWindowIds: new Map(),
     lastRefilledAtByWindow: new Map(),
     identities: new Map(),
@@ -508,7 +599,22 @@ export const make = Effect.gen(function* () {
       readonly provider: ServerProvider;
       readonly windowIds: ReadonlyArray<string>;
       readonly newExpiryKeys: ReadonlyArray<string>;
+      readonly refilledBaselineKeys: ReadonlyArray<string>;
     }> = [];
+    const nextSeenHubAccounts = new Map<
+      ProviderInstanceId,
+      ReadonlyMap<string, ServerProviderUsageLimits>
+    >();
+    const providerHubAccounts = new Map<
+      ProviderInstanceId,
+      ReadonlyArray<ProviderHubQuotaAccount> | null
+    >();
+    const clearBaselineKeysByInstance = new Map<ProviderInstanceId, Set<string>>();
+    const addClearBaselineKey = (instanceId: ProviderInstanceId, key: string) => {
+      const keys = clearBaselineKeysByInstance.get(instanceId) ?? new Set<string>();
+      keys.add(key);
+      clearBaselineKeysByInstance.set(instanceId, keys);
+    };
 
     const currentState = yield* Ref.get(stateRef);
     const previousSeen = new Map<ProviderInstanceId, ServerProviderUsageLimits>();
@@ -516,6 +622,10 @@ export const make = Effect.gen(function* () {
     const switchedInstances = new Set<ProviderInstanceId>();
 
     for (const provider of providerList) {
+      providerHubAccounts.set(
+        provider.instanceId,
+        providerHubQuotaAccounts(provider, usageSourceList),
+      );
       if (provider.auth?.status === "unauthenticated" || provider.usageLimits === undefined) {
         continue;
       }
@@ -543,12 +653,23 @@ export const make = Effect.gen(function* () {
 
     for (const provider of providerList) {
       const sourceId = quotaRefillSourceId(provider.instanceId);
-      const hasLiveLimits =
+      const hubAccounts = providerHubAccounts.get(provider.instanceId) ?? null;
+      const hasLocalLiveLimits =
         provider.enabled !== false &&
         provider.auth?.status !== "unauthenticated" &&
         provider.usageLimits !== undefined &&
         provider.usageLimits.unavailable === undefined;
+      const hasHubLiveLimits =
+        provider.enabled !== false && hubAccounts !== null && hubAccounts.length > 0;
+      const useHubForProvider = hasHubLiveLimits && !hasLocalLiveLimits;
+      const hasLiveLimits = hasLocalLiveLimits || hasHubLiveLimits;
       if (!hasLiveLimits) {
+        if (provider.enabled !== false && hubAccounts !== null) {
+          const previousHub = currentState.seenHubAccounts.get(provider.instanceId);
+          if (previousHub !== undefined) {
+            nextSeenHubAccounts.set(provider.instanceId, previousHub);
+          }
+        }
         if (currentState.syncedSourceIds.has(sourceId)) {
           yield* eventBus
             .syncSystemSource({
@@ -568,7 +689,9 @@ export const make = Effect.gen(function* () {
       }
 
       activeSourceIds.add(sourceId);
-      const { nextFireAt, forecast } = buildQuotaForecast(provider, usageSourceList, nowMs);
+      const { nextFireAt, forecast } = hasLocalLiveLimits
+        ? buildQuotaForecast(provider, usageSourceList, nowMs)
+        : buildHubQuotaForecast(provider, usageSourceList, hubAccounts!, nowMs);
       yield* eventBus
         .syncSystemSource({
           id: sourceId,
@@ -583,7 +706,156 @@ export const make = Effect.gen(function* () {
         })
         .pipe(Effect.ignore);
 
-      if (!switchedInstances.has(provider.instanceId)) {
+      if (useHubForProvider && hubAccounts !== null) {
+        const previousHub = currentState.seenHubAccounts.get(provider.instanceId);
+        const currentHubSeen = new Map<string, ServerProviderUsageLimits>();
+        const mergedHubAccounts: Array<{
+          readonly account: ProviderHubQuotaAccount;
+          readonly limits: ServerProviderUsageLimits;
+        }> = [];
+        const hubObservedWindowIds = new Set<string>();
+        const hubExpiryKeys: Array<string> = [];
+        const hubRefilledBaselineKeys = new Set<string>();
+
+        for (const account of hubAccounts) {
+          const prev = previousHub?.get(account.key);
+          const merged = mergeLimits(prev, account.limits);
+          currentHubSeen.set(account.key, merged);
+          mergedHubAccounts.push({ account, limits: merged });
+          if (prev === undefined || prev.unavailable !== undefined) continue;
+          const observed = observedWindowChanges(prev, merged).observed;
+          const currentWindowIds = new Set(merged.windows.map((window) => window.id));
+          const currentSpentIds = new Set(merged.windows.filter(spent).map((window) => window.id));
+          const expiredIds: Array<string> = [];
+          for (const prevWindow of prev.windows) {
+            if (!spent(prevWindow) || prevWindow.resetsAt === undefined) continue;
+            const resetMs = Date.parse(prevWindow.resetsAt);
+            const expiryKey = `${provider.instanceId}:${account.key}:${prevWindow.id}:${prevWindow.resetsAt}`;
+            if (
+              Number.isFinite(resetMs) &&
+              resetMs <= nowMs &&
+              currentWindowIds.has(prevWindow.id) &&
+              !currentSpentIds.has(prevWindow.id) &&
+              !nextEmittedExpiryKeys.has(expiryKey)
+            ) {
+              hubExpiryKeys.push(expiryKey);
+              expiredIds.push(prevWindow.id);
+            }
+          }
+          const accountRefilledIds = [...new Set([...observed, ...expiredIds])];
+          if (accountRefilledIds.length > 0 && isUsableHubAccount(merged)) {
+            for (const windowId of accountRefilledIds) {
+              hubObservedWindowIds.add(windowId);
+            }
+            for (const window of merged.windows) {
+              hubRefilledBaselineKeys.add(`${account.key}:${window.id}`);
+            }
+          } else {
+            for (const windowId of accountRefilledIds) {
+              addClearBaselineKey(provider.instanceId, `${account.key}:${windowId}`);
+            }
+          }
+        }
+        for (const { account, limits } of mergedHubAccounts) {
+          for (const window of limits.windows) {
+            if (spent(window)) {
+              addClearBaselineKey(provider.instanceId, `${account.key}:${window.id}`);
+            }
+          }
+        }
+
+        const hasUnseenHub =
+          previousHub === undefined ||
+          hubAccounts.some((account) => {
+            const prev = previousHub.get(account.key);
+            if (prev === undefined) return true;
+            const prevIds = new Set(prev.windows.map((window) => window.id));
+            return account.limits.windows.some((window) => !prevIds.has(window.id));
+          });
+        if (previousHub === undefined || hasUnseenHub) {
+          const persistedRuntimeJson = yield* eventBus
+            .getSourceRuntimeState(sourceId)
+            .pipe(Effect.orElseSucceed(() => null));
+          const persistedRuntime =
+            persistedRuntimeJson !== null
+              ? decodeQuotaRuntimeStateOption(persistedRuntimeJson)
+              : Option.none();
+          const unspentBaselines = Option.isSome(persistedRuntime)
+            ? persistedRuntime.value.unspentArmBaselines
+            : {};
+          const activeResumeListeners = yield* eventBus
+            .listActiveListenersBySource(sourceId)
+            .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<never>));
+          for (const listener of activeResumeListeners) {
+            if (listener.systemKind !== "quota_resume") continue;
+            const windowFilter = listener.filters.find(
+              (filter) => filter.fieldPath === "windowIds" && typeof filter.equals === "string",
+            );
+            const targetWindowId =
+              windowFilter !== undefined && typeof windowFilter.equals === "string"
+                ? windowFilter.equals
+                : null;
+            for (const { account, limits } of mergedHubAccounts) {
+              if (!isUsableHubAccount(limits)) continue;
+              if (
+                targetWindowId !== null &&
+                !limits.windows.some((window) => window.id === targetWindowId)
+              ) {
+                continue;
+              }
+              const accountBaselines = Object.entries(unspentBaselines).filter(([key]) =>
+                key.startsWith(`${account.key}:`),
+              );
+              if (accountBaselines.length === 0) {
+                for (const window of limits.windows) {
+                  hubObservedWindowIds.add(window.id);
+                }
+                continue;
+              }
+              let resetObserved = false;
+              for (const [key, baseline] of accountBaselines) {
+                const windowId = key.slice(account.key.length + 1);
+                if (targetWindowId !== null && windowId !== targetWindowId) continue;
+                const currentWindow = limits.windows.find((window) => window.id === windowId);
+                if (currentWindow === undefined) continue;
+                const baselineResetMs =
+                  baseline.resetsAt !== undefined ? Date.parse(baseline.resetsAt) : Number.NaN;
+                resetObserved =
+                  windowResetObserved(
+                    {
+                      ...currentWindow,
+                      usedPercent: baseline.usedPercent,
+                      ...(baseline.resetsAt !== undefined ? { resetsAt: baseline.resetsAt } : {}),
+                    },
+                    currentWindow,
+                  ) ||
+                  (Number.isFinite(baselineResetMs) && baselineResetMs <= nowMs);
+                if (resetObserved) break;
+              }
+              if (resetObserved) {
+                for (const window of limits.windows) {
+                  if (targetWindowId === null || window.id === targetWindowId) {
+                    hubObservedWindowIds.add(window.id);
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        nextSeenHubAccounts.set(provider.instanceId, currentHubSeen);
+        const refilledWindowIds = [...hubObservedWindowIds];
+        if (refilledWindowIds.length > 0) {
+          toEmit.push({
+            provider,
+            windowIds: refilledWindowIds,
+            newExpiryKeys: hubExpiryKeys,
+            refilledBaselineKeys: [...hubRefilledBaselineKeys],
+          });
+        }
+      }
+
+      if (!switchedInstances.has(provider.instanceId) && hasLocalLiveLimits) {
         const observed = report.observedWindows.get(provider.instanceId) ?? [];
         const currentWindowIds = new Set(provider.usageLimits.windows.map((w) => w.id));
         // Also emit once when a previously spent window's reset clock passes and the latest live
@@ -692,6 +964,7 @@ export const make = Effect.gen(function* () {
             provider,
             windowIds: refilledWindowIds,
             newExpiryKeys: providerExpiryKeys,
+            refilledBaselineKeys: [],
           });
         }
       }
@@ -731,7 +1004,7 @@ export const make = Effect.gen(function* () {
         nextLastRefilledAtByWindow.set(windowKey, refilledMs);
       }
     }
-    for (const { provider, windowIds, newExpiryKeys } of toEmit) {
+    for (const { provider, windowIds, newExpiryKeys, refilledBaselineKeys } of toEmit) {
       const label = providerDisplayLabel(provider);
       const emitResult = yield* eventBus
         .emit(
@@ -782,6 +1055,12 @@ export const make = Effect.gen(function* () {
               removedAny = true;
             }
           }
+          for (const key of refilledBaselineKeys) {
+            if (key in remainingBaselines) {
+              delete remainingBaselines[key];
+              removedAny = true;
+            }
+          }
           if (removedAny) {
             const encodedOpt = encodeQuotaRuntimeStateOption({
               unspentArmBaselines: remainingBaselines,
@@ -803,6 +1082,12 @@ export const make = Effect.gen(function* () {
     // so a later spent -> refilled restart recovery never compares against an older unspent cycle.
     for (const [instanceId, spentIds] of report.spentWindows) {
       if (spentIds.length === 0) continue;
+      for (const windowId of spentIds) {
+        addClearBaselineKey(instanceId, windowId);
+      }
+    }
+    for (const [instanceId, clearKeys] of clearBaselineKeysByInstance) {
+      if (clearKeys.size === 0) continue;
       const spentSourceId = quotaRefillSourceId(instanceId);
       const existingRuntimeJson = yield* eventBus
         .getSourceRuntimeState(spentSourceId)
@@ -814,9 +1099,9 @@ export const make = Effect.gen(function* () {
       if (Option.isSome(existingRuntime)) {
         const remainingBaselines = { ...existingRuntime.value.unspentArmBaselines };
         let removedAny = false;
-        for (const windowId of spentIds) {
-          if (windowId in remainingBaselines) {
-            delete remainingBaselines[windowId];
+        for (const key of clearKeys) {
+          if (key in remainingBaselines) {
+            delete remainingBaselines[key];
             removedAny = true;
           }
         }
@@ -846,6 +1131,16 @@ export const make = Effect.gen(function* () {
       }
     }
 
+    const committedSeenHubAccounts = new Map(nextSeenHubAccounts);
+    for (const failedId of failedInstances) {
+      const prev = currentState.seenHubAccounts.get(failedId);
+      if (prev !== undefined) {
+        committedSeenHubAccounts.set(failedId, prev);
+      } else {
+        committedSeenHubAccounts.delete(failedId);
+      }
+    }
+
     const committedSeenWindowIds = new Map<ProviderInstanceId, ReadonlySet<string>>();
     for (const [instanceId, ids] of currentState.seenWindowIds) {
       if (!switchedInstances.has(instanceId)) {
@@ -863,6 +1158,7 @@ export const make = Effect.gen(function* () {
 
     yield* Ref.set(stateRef, {
       seen: committedSeen,
+      seenHubAccounts: committedSeenHubAccounts,
       seenWindowIds: committedSeenWindowIds,
       lastRefilledAtByWindow: nextLastRefilledAtByWindow,
       identities: effectiveIdentities,
@@ -881,7 +1177,7 @@ export const make = Effect.gen(function* () {
     const missingResetFailures = yield* projections
       .getUsageLimitFailuresWithoutReset(threadId)
       .pipe(Effect.orElseSucceed(() => []));
-    const usageSourceList = yield* usageSources.current;
+    let usageSourceList = yield* usageSources.current;
     for (const { run, item } of missingResetFailures) {
       yield* Effect.gen(function* () {
         const instance = yield* instances.getInstance(run.providerInstanceId);
@@ -969,10 +1265,35 @@ export const make = Effect.gen(function* () {
     ) {
       return;
     }
+    const sourceId = quotaRefillSourceId(latestExecuted.providerInstanceId);
+    const providerList = yield* providers.getProviders;
+    const provider = providerList.find((p) => p.instanceId === latestExecuted.providerInstanceId);
+    const localHasUsableLimits =
+      provider !== undefined &&
+      provider.usageLimits !== undefined &&
+      provider.usageLimits.unavailable === undefined;
+    if (provider !== undefined && !localHasUsableLimits) {
+      const usageSourcesRefresh = (usageSources as { readonly refresh?: Effect.Effect<void> })
+        .refresh;
+      if (usageSourcesRefresh !== undefined) {
+        yield* usageSourcesRefresh.pipe(Effect.timeout("5 seconds"), Effect.ignore);
+        usageSourceList = yield* usageSources.current;
+      }
+    }
+    const hubQuotaAccounts =
+      provider !== undefined && !localHasUsableLimits
+        ? providerHubQuotaAccounts(provider, usageSourceList, latestExecuted.modelSelection.model)
+        : null;
+    const useHubQuota = hubQuotaAccounts !== null && hubQuotaAccounts.length > 0;
+
     const existingResumeListener = yield* eventBus
       .getListener(quotaResumeListenerId(threadId))
       .pipe(Effect.orElseSucceed(() => null));
-    if (existingResumeListener?.enabled === true) return;
+    if (existingResumeListener?.enabled === true) {
+      // A fallback timer from an older run was keyed to one account's reset cycle.
+      // Re-arm hub-routed threads on the shared hub source instead.
+      if (!(useHubQuota && existingResumeListener.sourceId !== sourceId)) return;
+    }
     if (latestExecuted.completedAt !== null) {
       const completedMs = DateTime.toEpochMillis(latestExecuted.completedAt);
       if (
@@ -1006,7 +1327,6 @@ export const make = Effect.gen(function* () {
     const hasValidFutureReset =
       Number.isFinite(resetMs) && resetMs > runCompletedMs && resetMs > nowMs;
 
-    const sourceId = quotaRefillSourceId(latestExecuted.providerInstanceId);
     const existingRuntimeJson = yield* eventBus
       .getSourceRuntimeState(sourceId)
       .pipe(Effect.orElseSucceed(() => null));
@@ -1029,8 +1349,11 @@ export const make = Effect.gen(function* () {
             count: persistedGuard.count,
           }
         : undefined);
+    const upgradingExistingListener = existingResumeListener?.enabled === true;
+    const upgradingSameRun =
+      upgradingExistingListener && priorGuard?.lastRunId === latestExecuted.id;
     if (priorGuard !== undefined) {
-      if (priorGuard.lastRunId === latestExecuted.id) return;
+      if (priorGuard.lastRunId === latestExecuted.id && !upgradingExistingListener) return;
       if (
         priorGuard.count >= MAX_CONSECUTIVE_ZERO_PROGRESS_RESUMES &&
         (resetAt === null || priorGuard.lastResetAt === resetAt)
@@ -1045,7 +1368,12 @@ export const make = Effect.gen(function* () {
         readonly resetAt: string | null;
         readonly count: number;
         readonly unspentWindow?: ServerProviderUsageWindow | undefined;
+        readonly unspentWindows?: ReadonlyArray<{
+          readonly key: string;
+          readonly window: ServerProviderUsageWindow;
+        }>;
         readonly clearUnspentWindowId?: string | undefined;
+        readonly clearWindowKeys?: ReadonlyArray<string>;
       }) {
         yield* Ref.update(loopGuardRef, (map) => {
           const next = new Map(map);
@@ -1074,8 +1402,17 @@ export const make = Effect.gen(function* () {
               }
             : {}),
         };
+        for (const entry of input.unspentWindows ?? []) {
+          nextBaselines[entry.key] = {
+            usedPercent: entry.window.usedPercent,
+            ...(entry.window.resetsAt !== undefined ? { resetsAt: entry.window.resetsAt } : {}),
+          };
+        }
         if (input.clearUnspentWindowId !== undefined) {
           delete nextBaselines[input.clearUnspentWindowId];
+        }
+        for (const key of input.clearWindowKeys ?? []) {
+          delete nextBaselines[key];
         }
         const nextThreadLoopGuards = {
           ...(Option.isSome(latestDecoded) ? (latestDecoded.value.threadLoopGuards ?? {}) : {}),
@@ -1095,23 +1432,139 @@ export const make = Effect.gen(function* () {
       },
     );
 
-    const providerList = yield* providers.getProviders;
-    const provider = providerList.find((p) => p.instanceId === latestExecuted.providerInstanceId);
-    const modelWindows =
-      provider !== undefined &&
-      provider.usageLimits !== undefined &&
-      provider.usageLimits.unavailable === undefined
-        ? usageWindowsForModel(
-            { driver: provider.driver, usageLimits: provider.usageLimits },
-            latestExecuted.modelSelection.model,
-          )
-        : [];
+    const modelWindows = localHasUsableLimits
+      ? usageWindowsForModel(
+          { driver: provider.driver, usageLimits: provider.usageLimits },
+          latestExecuted.modelSelection.model,
+        )
+      : [];
     const hasLiveUsageWindow = modelWindows.length > 0;
 
     const blockingWindow =
       hasLiveUsageWindow && provider !== undefined
         ? selectBlockingQuotaWindow(modelWindows, resetAt, nowMs)
         : null;
+
+    // Hub-routed provider: resume as soon as ANY routed account has quota, not when one
+    // account's reset cycle (or a proxy error's reset timestamp) finally lands.
+    if (useHubQuota && provider !== undefined && hubQuotaAccounts !== null) {
+      const label = providerDisplayLabel(provider);
+      const accounts = hubQuotaAccounts.filter((account) => account.limits.windows.length > 0);
+      if (accounts.length > 0) {
+        const usableAccounts = accounts.filter((account) => isUsableHubAccount(account.limits));
+        const { nextFireAt, forecast } = buildHubQuotaForecast(
+          provider,
+          usageSourceList,
+          accounts,
+          nowMs,
+        );
+        let earliestPoolResetMs = Number.POSITIVE_INFINITY;
+        for (const account of accounts) {
+          const accountBlocking =
+            selectBlockingQuotaWindow(account.limits.windows, resetAt, nowMs) ?? null;
+          if (accountBlocking?.resetsAt === undefined) continue;
+          const candidateMs = Date.parse(accountBlocking.resetsAt);
+          if (Number.isFinite(candidateMs) && candidateMs < earliestPoolResetMs) {
+            earliestPoolResetMs = candidateMs;
+          }
+        }
+        const poolResetAt = Number.isFinite(earliestPoolResetMs)
+          ? DateTime.formatIso(DateTime.makeUnsafe(earliestPoolResetMs))
+          : null;
+        const listenerNextFireAt =
+          usableAccounts.length > 0
+            ? (poolResetAt ?? nextFireAt)
+            : (poolResetAt ?? (hasValidFutureReset ? resetAt : nextFireAt));
+        yield* eventBus
+          .syncSystemSource({
+            id: sourceId,
+            name: `${label} quota refill`,
+            icon: "gauge",
+            enabled: true,
+            scope: { kind: "global" },
+            config: { kind: "quota_refill", providerInstanceId: provider.instanceId },
+            defaultUrgency: 3,
+            nextFireAt,
+            forecast,
+          })
+          .pipe(Effect.ignore);
+        const upserted = yield* eventBus
+          .upsertListener(
+            {
+              id: quotaResumeListenerId(threadId),
+              name: `Resume after ${label} quota refill`,
+              enabled: true,
+              once: true,
+              awaitMode: "snoozed",
+              blocking: true,
+              owner: { kind: "thread", threadId },
+              scope: { kind: "global" },
+              sourceId,
+              eventTypePattern: "quota.refilled",
+              filters: [],
+              action: {
+                kind: "thread_wake",
+                threadId,
+                promptTemplate: "Continue where you left off.",
+              },
+              runtimeModeCeiling: thread.runtimeMode,
+              interactionModeCeiling: thread.interactionMode,
+            },
+            {
+              systemKind: "quota_resume",
+              pairedEventId: null,
+              nextFireAt: listenerNextFireAt,
+              authority: { kind: "system" },
+            },
+          )
+          .pipe(Effect.result);
+        if (upserted._tag === "Success") {
+          const unspentWindows = usableAccounts.flatMap((account) =>
+            account.limits.windows.map((window) => ({
+              key: `${account.key}:${window.id}`,
+              window,
+            })),
+          );
+          const clearWindowKeys = accounts.flatMap((account) =>
+            account.limits.windows.filter(spent).map((window) => `${account.key}:${window.id}`),
+          );
+          yield* persistLoopGuardAndBaseline({
+            runId: latestExecuted.id,
+            resetAt,
+            count: upgradingSameRun ? (priorGuard?.count ?? 1) : (priorGuard?.count ?? 0) + 1,
+            unspentWindows,
+            clearWindowKeys,
+          });
+          if (usableAccounts.length > 0) {
+            const windowIds = [
+              ...new Set(
+                usableAccounts.flatMap((account) =>
+                  account.limits.windows.map((window) => window.id),
+                ),
+              ),
+            ];
+            yield* eventBus
+              .emit(
+                {
+                  sourceId,
+                  eventType: "quota.refilled",
+                  scope: { kind: "global" },
+                  urgency: 3,
+                  title: `${label} quota refilled`,
+                  payload: {
+                    providerInstanceId: provider.instanceId,
+                    windowIds,
+                    recoveredAfterArm: true,
+                  },
+                },
+                { authority: { kind: "system" } },
+              )
+              .pipe(Effect.ignore);
+          }
+        }
+        return;
+      }
+    }
 
     // Case 1: Spent or observable non-zero Usage window (with no future resetAt) -> bind once:true
     // listener on `blockingWindow.id`; 0%-used windows without a future resetAt fall through to Case 3.
@@ -1180,7 +1633,7 @@ export const make = Effect.gen(function* () {
         yield* persistLoopGuardAndBaseline({
           runId: latestExecuted.id,
           resetAt,
-          count: (priorGuard?.count ?? 0) + 1,
+          count: upgradingSameRun ? (priorGuard?.count ?? 1) : (priorGuard?.count ?? 0) + 1,
           ...(!spent(blockingWindow)
             ? { unspentWindow: blockingWindow }
             : { clearUnspentWindowId: blockingWindow.id }),
