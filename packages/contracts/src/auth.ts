@@ -276,6 +276,19 @@ export const AuthMcpClientAccess = Schema.Literals([
 ]);
 export type AuthMcpClientAccess = typeof AuthMcpClientAccess.Type;
 
+/**
+ * Optional purpose scoping for `t3 pair` / one-time pairing tokens.
+ * Unscoped tokens remain valid for both client pairing and environment linking.
+ */
+export const AuthPairingPurpose = Schema.Literals(["client", "environment-link"]);
+export type AuthPairingPurpose = typeof AuthPairingPurpose.Type;
+
+export const AuthPairingPurposeMismatch = Schema.Struct({
+  tokenPurpose: AuthPairingPurpose,
+  attemptedPurpose: AuthPairingPurpose,
+});
+export type AuthPairingPurposeMismatch = typeof AuthPairingPurposeMismatch.Type;
+
 /** The scopes an agent session gets for an access level, and a pairing code must carry. */
 export const mcpClientScopes = (access: AuthMcpClientAccess): ReadonlyArray<AuthGrantScope> =>
   access === "read-only"

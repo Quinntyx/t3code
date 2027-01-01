@@ -29,6 +29,20 @@ function failure(
   };
 }
 
+const PAIR_CLIENT_CONNECTION_TIMEOUT_MS = 25_000;
+
+function timeoutMessageFor(request: DesktopAppActivationRequest): string {
+  return request.type === "open-workspace"
+    ? "The desktop app did not finish opening the project in time."
+    : "The desktop app did not finish the client connection request in time.";
+}
+
+function closedRendererMessageFor(request: DesktopAppActivationRequest): string {
+  return request.type === "open-workspace"
+    ? "The T3 Code window closed before it opened the project."
+    : "The T3 Code window closed before finishing the client connection request.";
+}
+
 export class DesktopAppActivationBroker {
   readonly #pending = new Map<string, PendingActivation>();
   readonly #requestTimeoutMs: number;
@@ -53,16 +67,15 @@ export class DesktopAppActivationBroker {
       );
     }
 
+    const timeoutMs =
+      request.type === "pair-client-connection"
+        ? Math.max(this.#requestTimeoutMs, PAIR_CLIENT_CONNECTION_TIMEOUT_MS)
+        : this.#requestTimeoutMs;
+
     const response = new Promise<DesktopAppActivationResponse>((resolve) => {
       const timeout = setTimeout(() => {
-        this.#settle(
-          failure(
-            request.requestId,
-            "request-timeout",
-            "The desktop app did not finish opening the project in time.",
-          ),
-        );
-      }, this.#requestTimeoutMs);
+        this.#settle(failure(request.requestId, "request-timeout", timeoutMessageFor(request)));
+      }, timeoutMs);
       this.#pending.set(request.requestId, {
         request,
         resolve,
@@ -71,7 +84,9 @@ export class DesktopAppActivationBroker {
       });
     });
 
-    this.#activate();
+    if (request.type === "open-workspace") {
+      this.#activate();
+    }
     this.#flush();
     return response;
   }
@@ -89,7 +104,7 @@ export class DesktopAppActivationBroker {
           failure(
             pending.request.requestId,
             "renderer-unavailable",
-            "The T3 Code window closed before it opened the project.",
+            closedRendererMessageFor(pending.request),
           ),
         );
       }

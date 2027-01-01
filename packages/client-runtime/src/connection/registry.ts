@@ -127,6 +127,7 @@ export class EnvironmentRegistry extends Context.Service<
     readonly reconcilePlatform: (
       registrations: ReadonlyArray<PlatformConnectionRegistration>,
     ) => Effect.Effect<void>;
+    readonly isPlatformManaged?: (environmentId: EnvironmentId) => Effect.Effect<boolean>;
     readonly remove: (
       environmentId: EnvironmentId,
     ) => Effect.Effect<
@@ -1280,6 +1281,11 @@ export const make = Effect.gen(function* () {
     relayGeneration: Ref.get(relayGeneration),
     assertKnownAddress,
     reconcilePlatform,
+    isPlatformManaged: Effect.fn("EnvironmentRegistry.isPlatformManaged")(function* (
+      environmentId: EnvironmentId,
+    ) {
+      return (yield* Ref.get(platformEnvironmentIds)).has(environmentId);
+    }),
     remove,
     removeRoute,
     reorderRoutes,

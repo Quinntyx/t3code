@@ -53,6 +53,7 @@ export function formatIssuedPairingCredential(
         id: credential.id,
         credential: credential.credential,
         ...(credential.label ? { label: credential.label } : {}),
+        ...(credential.pairingPurpose ? { purpose: credential.pairingPurpose } : {}),
         scopes: credential.scopes,
         expiresAt: toIsoString(credential.expiresAt),
         ...(pairUrl ? { pairUrl } : {}),
@@ -67,6 +68,7 @@ export function formatIssuedPairingCredential(
       `Issued client pairing token ${credential.id}.`,
       `Token: ${credential.credential}`,
       ...(pairUrl ? [`Pair URL: ${pairUrl}`] : []),
+      ...(credential.pairingPurpose ? [`Purpose: ${credential.pairingPurpose}`] : []),
       `Expires at: ${toIsoString(credential.expiresAt)}`,
     ].join(newline) + newline
   );

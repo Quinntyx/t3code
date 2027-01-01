@@ -276,3 +276,82 @@ it.live("checks token-endpoint DPoP proofs without writing replay state", () =>
     );
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
+
+// The web handler runs on its own runtime, so token timestamps need wall-clock time.
+it.live(
+  "returns pairingPurposeMismatch over HTTP when an environment-link token is redeemed for client pairing",
+  () =>
+    Effect.gen(function* () {
+      const authContext = yield* Layer.build(layerEnvironmentAuth);
+      const auth = Context.get(authContext, EnvironmentAuth.EnvironmentAuth);
+      const sharedRoutes = HttpApiBuilder.layer(AuthTestApi).pipe(
+        Layer.provide(AuthHttp.layer),
+        Layer.provide(AuthHttp.layerAuthenticatedAuth),
+        Layer.provide(Layer.succeedContext(authContext)),
+        Layer.provide(layerConfig),
+        Layer.provideMerge(
+          HttpPlatform.layer.pipe(
+            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            Layer.provideMerge(Etag.layerWeak),
+          ),
+        ),
+        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      );
+      const env = yield* Effect.acquireRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(sharedRoutes, { disableLogger: true })),
+        (handled) => Effect.promise(() => handled.dispose()),
+      );
+      const envLinkToken = yield* auth.createPairingLink({ pairingPurpose: "environment-link" });
+      const requestContext = Context.make(
+        ServerSecretStore.ServerSecretStore,
+        ServerSecretStore.ServerSecretStore.of({
+          get: () => Effect.succeedNone,
+          set: () => Effect.void,
+          create: () => Effect.void,
+          getOrCreateRandom: () => Effect.die("Not used by these routes."),
+          remove: () => Effect.void,
+        }),
+      );
+
+      const tokenResponse = yield* Effect.promise(() =>
+        env.handler(
+          new Request("http://127.0.0.1/oauth/token", {
+            method: "POST",
+            headers: { host: "127.0.0.1" },
+            body: new URLSearchParams({
+              grant_type: AuthTokenExchangeGrantType,
+              subject_token: envLinkToken.credential,
+              subject_token_type: AuthEnvironmentBootstrapTokenType,
+              requested_token_type: AuthAccessTokenType,
+            }),
+          }),
+          requestContext,
+        ),
+      );
+      expect(tokenResponse.status).toBe(401);
+      expect(yield* Effect.promise(() => tokenResponse.json())).toMatchObject({
+        code: "auth_invalid",
+        reason: "invalid_credential",
+        pairingPurposeMismatch: {
+          tokenPurpose: "environment-link",
+          attemptedPurpose: "client",
+        },
+      });
+
+      const browserResponse = yield* Effect.promise(() =>
+        env.handler(
+          postJson("/api/auth/browser-session", { credential: envLinkToken.credential }),
+          requestContext,
+        ),
+      );
+      expect(browserResponse.status).toBe(401);
+      expect(yield* Effect.promise(() => browserResponse.json())).toMatchObject({
+        code: "auth_invalid",
+        reason: "invalid_credential",
+        pairingPurposeMismatch: {
+          tokenPurpose: "environment-link",
+          attemptedPurpose: "client",
+        },
+      });
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);

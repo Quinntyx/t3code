@@ -74,4 +74,34 @@ describe("DesktopAppActivationBroker", () => {
     expect(send).toHaveBeenCalledTimes(1);
     broker.close();
   });
+
+  it("does not focus the desktop window for client connection catalog requests", async () => {
+    const activate = vi.fn();
+    const send = vi.fn();
+    const broker = new DesktopAppActivationBroker({ requestTimeoutMs: 1_000, activate });
+    broker.registerRenderer(send);
+
+    const listRequest: DesktopAppActivationRequest = {
+      version: 1,
+      requestId: "list-1",
+      type: "list-client-connections",
+    };
+    const response = broker.request(listRequest);
+    expect(activate).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledWith(listRequest);
+
+    broker.complete({
+      version: 1,
+      requestId: listRequest.requestId,
+      ok: true,
+      type: "list-client-connections",
+      connections: [],
+    });
+    await expect(response).resolves.toMatchObject({
+      ok: true,
+      type: "list-client-connections",
+      connections: [],
+    });
+    broker.close();
+  });
 });

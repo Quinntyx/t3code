@@ -530,6 +530,7 @@
   "b0dd3cd876937ca8": "Connection profile {connectionId} is unavailable.",
   "5ce46783e79ca9d1": "Connection credential {connectionId} is unavailable.",
   "0bda0cac7f5acc20": "Connected environment {actual} does not match {expected}.",
+  "c7be09e6cee5def1": "This pairing code is for linking environments, not pairing a client.",
   "ea0d3e4e51d5706f": "The environment credential is invalid.",
   "7283ebfd16d09677": "The environment credential does not grant the required access.",
   "d3e9a9cb543b4b7b": "The environment rejected the authentication request.",

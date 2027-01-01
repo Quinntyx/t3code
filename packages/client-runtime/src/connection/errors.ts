@@ -242,6 +242,17 @@ export function mapRemoteEnvironmentError(
   const via = connectionMethod === "relay" ? "relay" : "direct";
   switch (error._tag) {
     case "EnvironmentAuthInvalidError":
+      if (error.pairingPurposeMismatch?.tokenPurpose === "environment-link") {
+        return new ConnectionBlockedError({
+          reason: "authentication",
+          ...translatableDetail(
+            msg("This pairing code is for linking environments, not pairing a client."),
+          ),
+          traceId: error.traceId,
+          hop: "server",
+          via,
+        });
+      }
       return new ConnectionBlockedError({
         reason: "authentication",
         ...translatableDetail(msg("The environment credential is invalid.")),

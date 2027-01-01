@@ -1,20 +1,8 @@
-// @effect-diagnostics globalTimers:off -- The Node socket client owns its response deadline and clears it on every completion path.
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect stat follows symlinks; IPC ownership validation requires lstat.
-import * as NodeFSP from "node:fs/promises";
-import * as NodeNet from "node:net";
-import * as NodeOS from "node:os";
-
 import {
   DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
   DesktopAppActivationErrorCode,
-  DesktopAppActivationResponse,
-  type DesktopAppActivationPlatform,
-  type DesktopAppActivationRequest,
+  type DesktopAppOpenWorkspaceRequest,
 } from "@t3tools/contracts";
-import {
-  resolveDesktopAppControlAddress,
-  type DesktopAppControlAddress,
-} from "@t3tools/shared/desktopAppControl";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
 import * as Console from "effect/Console";
@@ -27,10 +15,11 @@ import { Argument, Command } from "effect/cli";
 
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import { baseDirFlag } from "./config.ts";
-
-const CLI_RESPONSE_TIMEOUT_MS = 17_000;
-const MAX_RESPONSE_BYTES = 64 * 1024;
-const isDesktopAppActivationResponse = Schema.is(DesktopAppActivationResponse);
+import {
+  isDesktopPlatform,
+  resolveDesktopAppControlCandidates,
+  sendDesktopAppControlRequest,
+} from "./desktopAppControlClient.ts";
 
 export class DesktopAppSshUnsupportedError extends Schema.TaggedError<DesktopAppSshUnsupportedError>()(
   "DesktopAppSshUnsupportedError",
@@ -78,119 +67,6 @@ export class DesktopAppRequestFailedError extends Schema.TaggedError<DesktopAppR
   }
 }
 
-function isDesktopPlatform(platform: NodeJS.Platform): platform is DesktopAppActivationPlatform {
-  return platform === "darwin" || platform === "linux" || platform === "win32";
-}
-
-async function sendDesktopAppActivationRequest(input: {
-  readonly address: DesktopAppControlAddress;
-  readonly fallbackAddress?: DesktopAppControlAddress;
-  readonly userId: number | undefined;
-  readonly request: DesktopAppActivationRequest;
-  readonly timeoutMs?: number;
-}): Promise<DesktopAppActivationResponse> {
-  if (input.address.directory !== null) {
-    const stat = await NodeFSP.lstat(input.address.directory);
-    if (
-      !stat.isDirectory() ||
-      input.userId === undefined ||
-      stat.uid !== input.userId ||
-      (stat.mode & 0o077) !== 0
-    ) {
-      throw new Error("The desktop app socket directory is not private or owned by this user.");
-    }
-  }
-  return new Promise((resolve, reject) => {
-    const socket = NodeNet.createConnection(input.address.address);
-    socket.setEncoding("utf8");
-    let buffer = "";
-    let settled = false;
-    let connected = false;
-
-    const finish = (
-      result:
-        | { readonly type: "success"; readonly response: DesktopAppActivationResponse }
-        | { readonly type: "failure"; readonly error: Error },
-    ) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      socket.destroy();
-      if (result.type === "success") resolve(result.response);
-      else reject(result.error);
-    };
-
-    const timeout = setTimeout(() => {
-      finish({
-        type: "failure",
-        error: new Error("The desktop app did not respond in time."),
-      });
-    }, input.timeoutMs ?? CLI_RESPONSE_TIMEOUT_MS);
-
-    socket.once("connect", () => {
-      connected = true;
-      socket.write(`${JSON.stringify(input.request)}\n`);
-    });
-    socket.on("data", (chunk) => {
-      buffer += chunk;
-      if (Buffer.byteLength(buffer, "utf8") > MAX_RESPONSE_BYTES) {
-        finish({ type: "failure", error: new Error("The desktop app response is too large.") });
-        return;
-      }
-      const newline = buffer.indexOf("\n");
-      if (newline === -1) return;
-
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(buffer.slice(0, newline));
-      } catch {
-        finish({
-          type: "failure",
-          error: new Error("The desktop app response is not valid JSON."),
-        });
-        return;
-      }
-      if (!isDesktopAppActivationResponse(parsed)) {
-        finish({ type: "failure", error: new Error("The desktop app response is invalid.") });
-        return;
-      }
-      if (parsed.requestId !== input.request.requestId) {
-        finish({
-          type: "failure",
-          error: new Error("The desktop app response did not match this request."),
-        });
-        return;
-      }
-      finish({ type: "success", response: parsed });
-    });
-    socket.once("error", (error: NodeJS.ErrnoException) => {
-      if (
-        !settled &&
-        !connected &&
-        input.fallbackAddress !== undefined &&
-        (error.code === "ENOENT" || error.code === "ECONNREFUSED")
-      ) {
-        settled = true;
-        clearTimeout(timeout);
-        socket.destroy();
-        resolve(
-          sendDesktopAppActivationRequest({
-            address: input.fallbackAddress,
-            userId: input.userId,
-            request: input.request,
-            ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
-          }),
-        );
-        return;
-      }
-      finish({ type: "failure", error });
-    });
-    socket.once("end", () => {
-      finish({ type: "failure", error: new Error("The desktop app closed the connection.") });
-    });
-  });
-}
-
 const appEnvironment = Config.all({
   t3Home: Config.String("T3CODE_HOME").pipe(Config.option, Config.map(Option.getOrUndefined)),
   sshConnection: Config.String("SSH_CONNECTION").pipe(Config.option),
@@ -218,30 +94,27 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
     Option.getOrUndefined(flags.workspaceRoot) ?? (yield* HostProcess.WorkingDirectory);
   const workspaceRoot = path.resolve(yield* expandHomePath(rawWorkspaceRoot));
   const userId = yield* HostProcess.UserId;
-  const resolveAddress = (stateSubdirectory: "userdata" | "dev") =>
-    resolveDesktopAppControlAddress({
-      stateDir: path.join(baseDir, stateSubdirectory),
-      platform: hostPlatform,
-      tempDir: NodeOS.tmpdir(),
-      userId,
-      joinPath: path.join,
-    });
+  const [address, fallbackAddress] = resolveDesktopAppControlCandidates({
+    baseDir,
+    allowDevFallback,
+    platform: hostPlatform,
+    userId,
+    path,
+  });
   const random = yield* SecureRandom.SecureRandom;
   const requestId = yield* random.uuidV4();
-  const request: DesktopAppActivationRequest = {
+  const request: DesktopAppOpenWorkspaceRequest = {
     version: DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
     requestId,
     type: "open-workspace",
     workspaceRoot,
     platform: hostPlatform,
   };
-  const address = resolveAddress("userdata");
-  const fallbackAddress = allowDevFallback ? resolveAddress("dev") : undefined;
 
   const response = yield* Effect.tryPromise({
     try: () =>
-      sendDesktopAppActivationRequest({
-        address,
+      sendDesktopAppControlRequest({
+        address: address!,
         userId,
         ...(fallbackAddress === undefined ? {} : { fallbackAddress }),
         request,
@@ -250,8 +123,8 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
       new DesktopAppUnreachableError({
         candidateAddresses:
           fallbackAddress === undefined
-            ? [address.address]
-            : [address.address, fallbackAddress.address],
+            ? [address!.address]
+            : [address!.address, fallbackAddress.address],
         requestId: request.requestId,
         workspaceRoot,
         cause,

@@ -22,6 +22,10 @@ import {
  */
 export const MCP_APPROVAL_SUBJECT_PREFIX = "mcp-approval:";
 export const PEER_LINK_PAIRING_SUBJECT_PREFIX = `${MCP_APPROVAL_SUBJECT_PREFIX}peer-link:`;
+/** Reserved subject for one-time pairing codes scoped exclusively to UI client pairing. */
+export const CLIENT_PAIRING_SUBJECT = "client-pairing";
+/** Reserved subject for one-time pairing codes scoped exclusively to environment linking at any granted access level. */
+export const PEER_LINK_ANY_ACCESS_SUBJECT = `${PEER_LINK_PAIRING_SUBJECT_PREFIX}any`;
 
 const SqliteFlag = Schema.Literals([0, 1]);
 
@@ -65,6 +69,10 @@ export const ConsumeAuthPairingLinkInput = Schema.Struct({
   requiredScopes: Schema.optionalKey(AuthEnvironmentScopes),
   /** Allow a purpose-bound code only when its subject matches the request. */
   allowedSubject: Schema.optionalKey(Schema.String),
+  /** Additional purpose-bound subjects allowed by this redemption path. */
+  allowedSubjects: Schema.optionalKey(Schema.Array(Schema.String)),
+  /** When false, reject client-only pairing codes without consuming them. Defaults to true. */
+  allowClientPairing: Schema.optionalKey(Schema.Boolean),
   consumedAt: Schema.DateTimeUtcFromString,
   now: Schema.DateTimeUtcFromString,
 });
@@ -233,10 +241,14 @@ export const make = Effect.gen(function* () {
       requestedScopes,
       requiredScopes,
       allowedSubject,
+      allowedSubjects,
+      allowClientPairing,
       consumedAt,
       now,
-    }) =>
-      sql`
+    }) => {
+      const allowed = [...(allowedSubject ? [allowedSubject] : []), ...(allowedSubjects ?? [])];
+      const clientPairingAllowed = allowClientPairing ?? true;
+      return sql`
         UPDATE auth_pairing_links
         SET consumed_at = ${consumedAt}
         WHERE credential = ${credential}
@@ -244,8 +256,12 @@ export const make = Effect.gen(function* () {
           AND consumed_at IS NULL
           AND expires_at > ${now}
           AND (
-            subject NOT LIKE ${`${MCP_APPROVAL_SUBJECT_PREFIX}%`}
-            OR subject = ${allowedSubject ?? null}
+            (
+              subject NOT LIKE ${`${MCP_APPROVAL_SUBJECT_PREFIX}%`}
+              AND subject != ${CLIENT_PAIRING_SUBJECT}
+            )
+            OR (${clientPairingAllowed ? 1 : 0} = 1 AND subject = ${CLIENT_PAIRING_SUBJECT})
+            OR subject IN (SELECT value FROM json_each(${JSON.stringify(allowed)}))
           )
           AND (
             proof_key_thumbprint IS NULL
@@ -287,7 +303,8 @@ export const make = Effect.gen(function* () {
             WHERE auth_connect_devices.proof_key_thumbprint = auth_pairing_links.proof_key_thumbprint
           ) AS "connectApproved",
           requested_client_json AS "requestedClient"
-      `,
+      `;
+    },
   });
 
   const listActivePairingLinkRows = SqlSchema.findAll({

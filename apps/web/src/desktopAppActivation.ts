@@ -1,13 +1,17 @@
+import { PlatformEnvironmentRemovalError } from "@t3tools/client-runtime/connection";
 import type {
+  ClientConnectionSummary,
   DesktopAppActivationFailure,
   DesktopAppActivationRequest,
   DesktopAppActivationResponse,
+  DesktopAppOpenWorkspaceRequest,
   EnvironmentId,
   ExecutionEnvironmentPlatformOs,
   ProjectId,
   ScopedProjectRef,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 
 export interface DesktopAppActivationProject {
   readonly id: ProjectId;
@@ -18,6 +22,19 @@ export interface DesktopAppActivationProject {
 export interface DesktopAppActivationTarget {
   readonly environmentId: EnvironmentId;
   readonly platform: ExecutionEnvironmentPlatformOs;
+}
+
+export interface DesktopAppClientConnectionsDependencies {
+  readonly list: () => Promise<ReadonlyArray<ClientConnectionSummary>>;
+  readonly pair: (input: {
+    readonly pairingUrl?: string;
+    readonly host?: string;
+    readonly pairingCode?: string;
+    readonly expectedEnvironmentId?: EnvironmentId;
+  }) => Promise<ClientConnectionSummary>;
+  readonly remove: (
+    environmentId: EnvironmentId,
+  ) => Promise<{ readonly environmentId: EnvironmentId; readonly removed: boolean }>;
 }
 
 export interface DesktopAppActivationDependencies {
@@ -34,7 +51,10 @@ export interface DesktopAppActivationDependencies {
   readonly openThread: (
     projectRef: ScopedProjectRef,
   ) => Promise<{ readonly threadId: ThreadId } | null>;
+  readonly clientConnections?: DesktopAppClientConnectionsDependencies;
 }
+
+const isPlatformEnvironmentRemovalError = Schema.is(PlatformEnvironmentRemovalError);
 
 function failure(
   requestId: string,
@@ -45,7 +65,7 @@ function failure(
 }
 
 function desktopPlatformToEnvironmentOs(
-  platform: DesktopAppActivationRequest["platform"],
+  platform: DesktopAppOpenWorkspaceRequest["platform"],
 ): ExecutionEnvironmentPlatformOs {
   return platform === "win32" ? "windows" : platform;
 }
@@ -58,6 +78,95 @@ export async function handleDesktopAppActivationRequest(
   request: DesktopAppActivationRequest,
   dependencies: DesktopAppActivationDependencies,
 ): Promise<DesktopAppActivationResponse> {
+  if (request.type === "list-client-connections") {
+    if (!dependencies.clientConnections) {
+      return failure(
+        request.requestId,
+        "catalog-unavailable",
+        "The desktop client connection catalog is not available.",
+      );
+    }
+    try {
+      const connections = await dependencies.clientConnections.list();
+      return {
+        version: 1,
+        requestId: request.requestId,
+        ok: true,
+        type: "list-client-connections",
+        connections,
+      };
+    } catch (error) {
+      return failure(
+        request.requestId,
+        "internal-error",
+        errorMessage(error, "Could not list client connections."),
+      );
+    }
+  }
+
+  if (request.type === "pair-client-connection") {
+    if (!dependencies.clientConnections) {
+      return failure(
+        request.requestId,
+        "catalog-unavailable",
+        "The desktop client connection catalog is not available.",
+      );
+    }
+    try {
+      const connection = await dependencies.clientConnections.pair({
+        ...(request.pairingUrl !== undefined ? { pairingUrl: request.pairingUrl } : {}),
+        ...(request.host !== undefined ? { host: request.host } : {}),
+        ...(request.pairingCode !== undefined ? { pairingCode: request.pairingCode } : {}),
+        ...(request.expectedEnvironmentId !== undefined
+          ? { expectedEnvironmentId: request.expectedEnvironmentId }
+          : {}),
+      });
+      return {
+        version: 1,
+        requestId: request.requestId,
+        ok: true,
+        type: "pair-client-connection",
+        connection,
+      };
+    } catch (error) {
+      return failure(
+        request.requestId,
+        "pairing-failed",
+        errorMessage(error, "Could not pair the remote server."),
+      );
+    }
+  }
+
+  if (request.type === "remove-client-connection") {
+    if (!dependencies.clientConnections) {
+      return failure(
+        request.requestId,
+        "catalog-unavailable",
+        "The desktop client connection catalog is not available.",
+      );
+    }
+    try {
+      const result = await dependencies.clientConnections.remove(request.environmentId);
+      return {
+        version: 1,
+        requestId: request.requestId,
+        ok: true,
+        type: "remove-client-connection",
+        environmentId: result.environmentId,
+        removed: result.removed,
+      };
+    } catch (error) {
+      if (isPlatformEnvironmentRemovalError(error)) {
+        return failure(request.requestId, "connection-not-removable", error.message);
+      }
+      return failure(
+        request.requestId,
+        "internal-error",
+        errorMessage(error, "Could not remove the client connection."),
+      );
+    }
+  }
+
   const target = dependencies.getTarget();
   if (target === null) {
     return failure(

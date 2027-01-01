@@ -6,6 +6,7 @@ import {
   type AuthEnvironmentScope,
   type AuthMcpClientAccess,
   type AuthPairingLink,
+  AuthPairingPurpose,
   mcpApprovalCode,
   PAIRING_CODE_ALPHABET,
   PAIRING_CODE_LENGTH,
@@ -100,12 +101,38 @@ export class BootstrapCredentialConnectApprovalPendingError extends Schema.Tagge
   }
 }
 
+/** A purpose-scoped pairing code was presented to the wrong redemption flow. */
+export class BootstrapCredentialPurposeMismatchError extends Schema.TaggedError<BootstrapCredentialPurposeMismatchError>()(
+  "BootstrapCredentialPurposeMismatchError",
+  {
+    tokenPurpose: AuthPairingPurpose,
+    attemptedPurpose: Schema.Literals(["client", "environment-link", "mcp-approval"]),
+  },
+) {
+  override get message(): string {
+    if (this.tokenPurpose === "environment-link" && this.attemptedPurpose === "client") {
+      return "This pairing code is scoped for environment linking and cannot be used for client pairing. Mint a client pairing code with `t3 pair --purpose client` (or unscoped `t3 pair`).";
+    }
+    if (this.tokenPurpose === "client" && this.attemptedPurpose === "environment-link") {
+      return "That pairing code is scoped for client pairing and cannot be used to link an environment. Mint one with `t3 pair --purpose environment-link` (or unscoped `t3 pair`).";
+    }
+    if (this.tokenPurpose === "client") {
+      return "That pairing code is scoped for client pairing and cannot approve an external agent sign-in.";
+    }
+    return "That pairing code is scoped for environment linking and cannot approve an external agent sign-in.";
+  }
+}
+export const isBootstrapCredentialPurposeMismatchError = Schema.is(
+  BootstrapCredentialPurposeMismatchError,
+);
+
 export const BootstrapCredentialInvalidError = Schema.Union([
   UnknownBootstrapCredentialError,
   ExpiredBootstrapCredentialError,
   BootstrapCredentialProofKeyMismatchError,
   UnavailableBootstrapCredentialError,
   BootstrapCredentialConnectApprovalPendingError,
+  BootstrapCredentialPurposeMismatchError,
 ]);
 export type BootstrapCredentialInvalidError = typeof BootstrapCredentialInvalidError.Type;
 
@@ -303,6 +330,9 @@ export class PairingGrantStore extends Context.Service<
         /** All scopes must be granted; requestedScopes only requires an overlap for OAuth. */
         readonly requiredScopes?: ReadonlyArray<AuthEnvironmentScope>;
         readonly allowedSubject?: string;
+        readonly allowedSubjects?: ReadonlyArray<string>;
+        readonly allowClientPairing?: boolean;
+        readonly attemptedPurpose?: "client" | "environment-link" | "mcp-approval";
       },
     ) => Effect.Effect<BootstrapGrant, BootstrapCredentialError>;
   }
@@ -653,6 +683,10 @@ const make = Effect.gen(function* () {
             : {}),
           ...(input?.requiredScopes !== undefined ? { requiredScopes: input.requiredScopes } : {}),
           ...(input?.allowedSubject ? { allowedSubject: input.allowedSubject } : {}),
+          ...(input?.allowedSubjects ? { allowedSubjects: input.allowedSubjects } : {}),
+          ...(input?.allowClientPairing !== undefined
+            ? { allowClientPairing: input.allowClientPairing }
+            : {}),
           consumedAt: now,
           now,
         })
@@ -698,6 +732,33 @@ const make = Effect.gen(function* () {
         matching.value.proofKeyThumbprint !== input?.proofKeyThumbprint
       ) {
         return yield* new BootstrapCredentialProofKeyMismatchError({});
+      }
+
+      const attemptedPurpose =
+        input?.attemptedPurpose ??
+        (input?.allowClientPairing === false ? "environment-link" : "client");
+      if (
+        matching.value.subject === AuthPairingLinks.CLIENT_PAIRING_SUBJECT &&
+        input?.allowClientPairing === false
+      ) {
+        return yield* new BootstrapCredentialPurposeMismatchError({
+          tokenPurpose: "client",
+          attemptedPurpose,
+        });
+      }
+      const allowedSubjects = new Set([
+        ...(input?.allowedSubject ? [input.allowedSubject] : []),
+        ...(input?.allowedSubjects ?? []),
+      ]);
+      if (
+        matching.value.subject.startsWith(AuthPairingLinks.PEER_LINK_PAIRING_SUBJECT_PREFIX) &&
+        !allowedSubjects.has(matching.value.subject) &&
+        attemptedPurpose !== "environment-link"
+      ) {
+        return yield* new BootstrapCredentialPurposeMismatchError({
+          tokenPurpose: "environment-link",
+          attemptedPurpose,
+        });
       }
 
       if (

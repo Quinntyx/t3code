@@ -1,6 +1,10 @@
 import {
-  type AuthEnvironmentScope,
+  AuthEnvironmentScope,
+  type AuthEnvironmentScope as AuthEnvironmentScopeType,
+  AuthPairingPurpose,
+  type AuthPairingPurpose as AuthPairingPurposeType,
   AuthStandardClientScopes,
+  EnvironmentId,
   ExecutionEnvironmentDescriptor,
   ORCHESTRATION_PROTOCOL_VERSION,
   PortSchema,
@@ -211,26 +215,48 @@ export const resolveTailscaleLocalTarget = (
   return { localPort: state.port };
 };
 
+export const PairCommandJsonOutput = Schema.Struct({
+  id: Schema.String,
+  environmentId: EnvironmentId,
+  serverLabel: Schema.String,
+  origin: Schema.String,
+  pairingBaseUrl: Schema.String,
+  pairingUrl: Schema.String,
+  appLink: Schema.String,
+  token: Schema.String,
+  scopes: Schema.Array(AuthEnvironmentScope),
+  expiresAt: Schema.String,
+  label: Schema.optionalKey(Schema.String),
+  purpose: Schema.optionalKey(AuthPairingPurpose),
+  notes: Schema.Array(Schema.String),
+});
+export type PairCommandJsonOutput = typeof PairCommandJsonOutput.Type;
+
 const formatPairOutput = (input: {
   readonly serverLabel: string;
   readonly origin: string;
   readonly pairingUrl: string;
   readonly token: string;
   readonly expiresAt: DateTime.Utc;
+  readonly purpose?: AuthPairingPurposeType;
+  readonly noQr?: boolean;
   readonly notes: ReadonlyArray<string>;
 }): string =>
   [
     `Pairing with ${input.serverLabel} (${input.origin}).`,
     "",
-    renderTerminalQrCode(input.pairingUrl),
-    "",
+    ...(input.noQr ? [] : [renderTerminalQrCode(input.pairingUrl), ""]),
     `Pairing URL: ${input.pairingUrl}`,
     `App link: ${buildPairingAppLink(input.pairingUrl)}`,
     `Token: ${input.token}`,
     `Expires: ${DateTime.formatIso(input.expiresAt)}`,
+    ...(input.purpose !== undefined ? [`Purpose: ${input.purpose}`] : []),
     ...input.notes.flatMap((note) => ["", `Note: ${note}`]),
     "",
   ].join("\n");
+
+const formatPairJsonOutput = (input: PairCommandJsonOutput): string =>
+  `${JSON.stringify(input, null, 2)}\n`;
 
 type EnvironmentProbeResult =
   | { readonly _tag: "descriptor"; readonly descriptor: ExecutionEnvironmentDescriptor }
@@ -486,17 +512,18 @@ export const resolveTailscalePairingBase = Effect.fn("pair.resolveTailscalePairi
 
 const mintPairingLink = Effect.fn("pair.mintPairingLink")(function* (input: {
   readonly config: ServerConfig.ServerConfig["Service"];
-  readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+  readonly scopes: ReadonlyArray<AuthEnvironmentScopeType>;
   readonly ttl: Option.Option<Duration.Duration>;
   readonly label: Option.Option<string>;
+  readonly purpose: Option.Option<AuthPairingPurposeType>;
 }) {
   return yield* Effect.gen(function* () {
     const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
     return yield* environmentAuth.createPairingLink({
       scopes: input.scopes,
-      subject: "one-time-token",
       label: Option.getOrElse(input.label, () => "t3 pair"),
       ...(Option.isSome(input.ttl) ? { ttl: input.ttl.value } : {}),
+      ...(Option.isSome(input.purpose) ? { pairingPurpose: input.purpose.value } : {}),
     });
   }).pipe(
     Effect.provide(
@@ -521,6 +548,24 @@ const labelFlag = Flag.String("label").pipe(
   Flag.optional,
 );
 
+const purposeFlag = Flag.Literals("purpose", AuthPairingPurpose.literals).pipe(
+  Flag.withAlias("intent"),
+  Flag.withDescription(
+    "Optional intent scoping for the minted token: `client` (UI client pairing only) or `environment-link` (server-to-server linking only). Omit for an unscoped token.",
+  ),
+  Flag.optional,
+);
+
+const jsonFlag = Flag.Boolean("json").pipe(
+  Flag.withDescription("Emit machine-readable JSON instead of human-readable output."),
+  Flag.withDefault(false),
+);
+
+const noQrFlag = Flag.Boolean("no-qr").pipe(
+  Flag.withDescription("Omit the terminal QR code from human-readable output."),
+  Flag.withDefault(false),
+);
+
 const tailscaleFlag = Flag.Boolean("tailscale").pipe(
   Flag.withDescription(
     "Publish the server over Tailscale Serve HTTPS and pair through the tailnet URL.",
@@ -539,6 +584,9 @@ export const pairCommand = Command.make("pair", {
   scopes: authScopesFlag(AuthStandardClientScopes),
   ttl: ttlFlag,
   label: labelFlag,
+  purpose: purposeFlag,
+  json: jsonFlag,
+  noQr: noQrFlag,
   tailscale: tailscaleFlag,
   tailscaleServePort: tailscaleServePortFlag,
 }).pipe(
@@ -548,7 +596,9 @@ export const pairCommand = Command.make("pair", {
   Command.withHandler((flags) =>
     Effect.gen(function* () {
       const cliLogLevel = yield* GlobalFlag.LogLevel;
-      const logLevel = Option.getOrElse(cliLogLevel, () => "Warn" as const);
+      const logLevel = flags.json
+        ? ("Error" as const)
+        : Option.getOrElse(cliLogLevel, () => "Warn" as const);
 
       const explicitBaseDir = Option.getOrUndefined(flags.baseDir);
       const target = yield* discoverPairTarget(explicitBaseDir);
@@ -614,8 +664,31 @@ export const pairCommand = Command.make("pair", {
         scopes: flags.scopes,
         ttl: flags.ttl,
         label: flags.label,
+        purpose: flags.purpose,
       });
       const pairingUrl = buildPairingUrl(pairingBaseUrl, issued.credential);
+      const purpose = Option.getOrUndefined(flags.purpose);
+
+      if (flags.json) {
+        yield* Console.log(
+          formatPairJsonOutput({
+            id: issued.id,
+            environmentId: target.descriptor.environmentId,
+            serverLabel: target.descriptor.label,
+            origin: target.state.origin,
+            pairingBaseUrl,
+            pairingUrl,
+            appLink: buildPairingAppLink(pairingUrl),
+            token: issued.credential,
+            scopes: issued.scopes,
+            expiresAt: DateTime.formatIso(issued.expiresAt),
+            ...(issued.label !== undefined ? { label: issued.label } : {}),
+            ...(purpose !== undefined ? { purpose } : {}),
+            notes,
+          }),
+        );
+        return;
+      }
 
       yield* Console.log(
         formatPairOutput({
@@ -624,6 +697,8 @@ export const pairCommand = Command.make("pair", {
           pairingUrl,
           token: issued.credential,
           expiresAt: issued.expiresAt,
+          ...(purpose !== undefined ? { purpose } : {}),
+          noQr: flags.noQr,
           notes,
         }),
       );
