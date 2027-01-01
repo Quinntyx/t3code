@@ -3,6 +3,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Match from "effect/Match";
+import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 import { ChildProcessSpawner } from "effect/process";
@@ -23,6 +24,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { SourceControlProcessInput } from "@t3tools/source-control-core/server/SourceControlHost";
 
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
+import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 
 export interface VcsProcessInput {
@@ -140,6 +142,39 @@ export const gitConfigEnv = (
 export const explicitBareRepositoryEnv = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) =>
   gitConfigEnv(env, "safe.bareRepository", "explicit", platform);
 
+// A failing `gc --auto` (say, missing objects) reruns after every fetch and strands a full-size
+// `tmp_pack_*` each time, so T3's frequent background Git calls could fill the disk.
+const SERVER_GIT_CONFIG = [
+  ["safe.bareRepository", "explicit"],
+  ["maintenance.auto", "false"],
+  ["gc.auto", "0"],
+] as const;
+
+export const serverGitConfigEnv = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => {
+  const added: NodeJS.ProcessEnv = {};
+  for (const [key, value] of SERVER_GIT_CONFIG) {
+    Object.assign(added, gitConfigEnv({ ...env, ...added }, key, value, platform));
+  }
+  return added;
+};
+
+/**
+ * Stops Git's repository discovery at the T3 home, so No project folders under it never resolve
+ * to a repository around it (say, after `git init ~`). Inherited ceilings still apply.
+ */
+export const ceilingDirectoriesEnv = (
+  env: NodeJS.ProcessEnv,
+  ceiling: string,
+  platform: NodeJS.Platform,
+): NodeJS.ProcessEnv => {
+  const inherited = env.GIT_CEILING_DIRECTORIES;
+  return {
+    GIT_CEILING_DIRECTORIES: inherited
+      ? `${ceiling}${platform === "win32" ? ";" : ":"}${inherited}`
+      : ceiling,
+  };
+};
+
 const REPOSITORY_SELECTORS = new Set([
   "GIT_DIR",
   "GIT_WORK_TREE",
@@ -213,6 +248,11 @@ const canRetryFullFsync = (stderr: string) =>
 export const make = Effect.gen(function* () {
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const hostPlatform = yield* HostProcess.Platform;
+  // Optional only so bare VcsProcess test harnesses build; the server always provides it.
+  const baseDir = Option.map(
+    yield* Effect.serviceOption(ServerConfig.ServerConfig),
+    (config) => config.baseDir,
+  );
   const vcsProcesses = yield* Semaphore.make(VCS_PROCESS_CONCURRENCY);
   const nonGitProcesses = yield* Semaphore.make(NON_GIT_PROCESS_CONCURRENCY);
   const backgroundProcesses = yield* Semaphore.make(NON_GIT_PROCESS_CONCURRENCY - 1);
@@ -248,7 +288,10 @@ export const make = Effect.gen(function* () {
           // LANGUAGE leaves LC_CTYPE, which hooks inherit, alone.
           ...(input.command === "git" ? { LANGUAGE: "C" } : {}),
           ...input.env,
-          ...explicitBareRepositoryEnv({ ...process.env, ...input.env }, hostPlatform),
+          ...serverGitConfigEnv({ ...process.env, ...input.env }, hostPlatform),
+          ...(input.command === "git" && Option.isSome(baseDir)
+            ? ceilingDirectoriesEnv({ ...process.env, ...input.env }, baseDir.value, hostPlatform)
+            : {}),
         },
         timeout: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         maxOutputBytes: input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,

@@ -37,15 +37,18 @@ import { withExecutedModelNote } from "@t3tools/provider-core/server/subagentPro
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import {
+  providerOptionDescriptors,
   resolveInteractionMode,
   resolveRuntimeMode,
   taskPrompt,
+  withoutAgentModePicks,
 } from "../mcp/delegatedTaskModes.ts";
 import { followUpOwnerRun } from "../orchestration-v2/CommandPolicy.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
@@ -53,6 +56,7 @@ import * as PeerLinks from "./PeerLinks.ts";
 
 /** How long one follow of a remote task waits on its thread there before checking again. */
 const FOLLOW_WAIT_MS = 10 * 60 * 1_000;
+const PENDING_WAIT_MS = 15 * 1_000;
 /** A linked environment that stops answering is retried, backing off to this. */
 const FOLLOW_MAX_BACKOFF = Duration.minutes(5);
 /** A follower that hits this many defects in a row fails its task instead of retrying. */
@@ -157,6 +161,7 @@ const make = Effect.gen(function* () {
   const followRetry = yield* FollowRetrySchedule;
   const forwarding = yield* PeerForwarding.PeerForwarding;
   const links = yield* PeerLinks.PeerLinks;
+  const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectService.ProjectService;
@@ -317,11 +322,29 @@ const make = Effect.gen(function* () {
           message: "Pass target.model from orchestrator_capabilities with this environmentId.",
         });
       }
+      const inheritedOptions =
+        instanceId === inherited.instanceId && model === inherited.model
+          ? inherited.options
+          : undefined;
+      // Only full access may pick an agent's own mode there, and the other side cannot see
+      // that this thread already runs in one. Below that the task starts in the agent's default.
       const options =
         target.options ??
-        (instanceId === inherited.instanceId && model === inherited.model
-          ? inherited.options
-          : undefined);
+        (inheritedOptions === undefined ||
+        (parent.thread.runtimeMode === "full-access" &&
+          (yield* links.get(target.environmentId).pipe(
+            Effect.map((link) => Option.getOrUndefined(link)?.access === "full-access"),
+            Effect.orElseSucceed(() => false),
+          )))
+          ? inheritedOptions
+          : withoutAgentModePicks(
+              inheritedOptions,
+              providerOptionDescriptors(
+                (yield* providerRegistry.getProviders).find(
+                  (provider) => provider.instanceId === instanceId,
+                ),
+              ),
+            ));
       // Modes asked for are checked against this thread. Omitted ones are left
       // to the other side, which inherits this thread's modes capped by the
       // link's access, so a narrower link still takes the task.
@@ -488,6 +511,7 @@ const make = Effect.gen(function* () {
             runId: sent.runId,
           },
           completionWake: "always",
+          ...(sent.delivery === "queued" ? { queued: true } : {}),
         })
         .pipe(
           Effect.tapError((cause) =>
@@ -841,11 +865,13 @@ const make = Effect.gen(function* () {
           Option.isSome(ended) ? Effect.succeed({ endedHere: true } as const) : Effect.never,
         ),
       );
+    const pending = task.status === "pending";
     const waited = yield* forwarding
       .waitForThread(scope, remote.environmentId, {
         threadId: remote.threadId,
         ...(remote.runId === undefined ? {} : { runId: remote.runId }),
-        timeoutMs: FOLLOW_WAIT_MS,
+        // A wait there ends only with the run, so a queued one is looked at again soon to see it start.
+        timeoutMs: pending ? PENDING_WAIT_MS : FOLLOW_WAIT_MS,
         // A thread there whose run ended may still be waiting on its own
         // tasks to wake it for the answer, which a task here waits for too.
         // An older peer ignores this and reports the run alone.
@@ -854,7 +880,28 @@ const make = Effect.gen(function* () {
       .pipe(Effect.raceFirst(endedHere));
     // The next look reads the result and stops it there.
     if ("endedHere" in waited) return false;
-    if (waited.timedOut) return false;
+    if (waited.timedOut) {
+      if (pending && waited.status !== "queued") {
+        yield* threads
+          .dispatch({
+            type: "delegated_task.remote.start",
+            commandId: CommandId.make(`command:remote-task-start:${taskId}`),
+            parentThreadId,
+            taskId,
+          })
+          .pipe(
+            // A result or a cancel recorded meanwhile ended it here first.
+            Effect.catch((error) =>
+              readTask(parentThreadId, taskId).pipe(
+                Effect.flatMap(({ task }) =>
+                  task?.status !== "pending" ? Effect.void : Effect.fail(error),
+                ),
+              ),
+            ),
+          );
+      }
+      return false;
+    }
     // A task recorded without its run waits on the thread's latest; a
     // thread there with none has nothing left to wait for.
     if (waited.runId === null) {

@@ -64,6 +64,7 @@ rl.on("line", (line) => {
       return;
     }
     // Emit an early delta before the send response to verify parent buffering/ordering.
+    send({ type: "startupPhase", sendId: req.id, phase: "plugins" });
     send({ type: "delta", sendId: req.id, update: { type: "text-delta", text: "early-" } });
     send({ type: "response", id: req.id, ok: true, result: { runId: "run-worker-1", agentId: "agent-worker-1" } });
     if (mode === "cancel") {
@@ -241,6 +242,21 @@ describe("CursorAgentSdkWorkerProtocol", () => {
     const restoredNullProto = deserializeWorkerError(serializeWorkerError(nullProto));
     assert.equal(restoredNullProto.message, "[Unserializable error]");
   });
+
+  it("keeps the servers a team MCP policy blocked", () => {
+    const blocked = Object.assign(
+      new Error("Inline mcpServers were rejected by team MCP policy and were not started"),
+      {
+        name: "InlineMcpServersBlockedError",
+        servers: [{ name: "t3-code", reason: "teamPolicy", message: "Blocked by team policy" }],
+      },
+    );
+    const wrapped = Object.assign(new Error(blocked.message, { cause: blocked }), {
+      name: "UnknownAgentError",
+    });
+    const restored = deserializeWorkerError(serializeWorkerError(wrapped));
+    assert.deepEqual(CursorAgentSdk.blockedInlineMcpServers(restored), ["t3-code"]);
+  });
 });
 
 describe("CursorAgentSdkProcessRunner", () => {
@@ -308,8 +324,10 @@ describe("CursorAgentSdkProcessRunner", () => {
 
           const receivedDeltas: Array<string> = [];
           const firstDeltaGate = yield* Deferred.make<void>();
+          const startupPhases: Array<string> = [];
           const run = yield* session.send({
             message: "hi",
+            onStartupPhase: (phase) => Effect.sync(() => startupPhases.push(phase)),
             onDelta: (update) =>
               Effect.gen(function* () {
                 const text = (update as { readonly text?: string }).text ?? "";
@@ -320,6 +338,7 @@ describe("CursorAgentSdkProcessRunner", () => {
               }),
           });
           assert.equal(run.runId, "run-worker-1");
+          assert.deepEqual(startupPhases, ["plugins"]);
           yield* Deferred.await(firstDeltaGate);
 
           const steerOutcome = yield* run.steer!("change course");

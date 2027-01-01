@@ -136,6 +136,14 @@ const TranscriptRecord = Schema.Struct({
   isMeta: Schema.optional(Schema.Boolean),
   isCompactSummary: Schema.optional(Schema.Boolean),
   message: Schema.optional(TranscriptMessage),
+  attachment: Schema.optional(
+    Schema.Struct({
+      type: Schema.optional(Schema.String),
+      prompt: TranscriptMessage.fields.content,
+      commandMode: Schema.optional(Schema.String),
+      isMeta: Schema.optional(Schema.Boolean),
+    }),
+  ),
   payload: Schema.optional(
     Schema.Struct({
       id: Schema.optional(Schema.String),
@@ -169,6 +177,17 @@ const decodePiEntryLinks = Schema.decodeUnknownOption(
   }),
 );
 const selectTranscriptPath = createTranscriptJsonSelector(TranscriptRecord);
+// Only the fields extractCwd reads, so a cwd record carrying a large image stays small in memory.
+const selectCwdPath = createTranscriptJsonSelector(
+  Schema.Struct({
+    cwd: Schema.String,
+    type: Schema.String,
+    payload: Schema.Struct({
+      cwd: Schema.String,
+      source: Schema.Struct({ subagent: Schema.Null, subAgent: Schema.Null }),
+    }),
+  }),
+);
 const decodeCodexTurnMetadata = Schema.decodeUnknownOption(CodexTurnMetadata);
 export const decodeImportedTranscriptPayload = Schema.decodeUnknownOption(
   Schema.Struct({
@@ -343,7 +362,13 @@ function codexTurnId(metadata: unknown): string | null {
 }
 
 function isHiddenClaudeRecord(record: DecodedTranscriptRecord): boolean {
-  return record.isSidechain === true || record.isMeta === true || record.isCompactSummary === true;
+  return (
+    record.isSidechain === true ||
+    record.isMeta === true ||
+    record.isCompactSummary === true ||
+    // Claude flags a message another agent sent mid-turn on the attachment, not the record.
+    record.attachment?.isMeta === true
+  );
 }
 
 // Claude repeats session fields on records that need not be retained.
@@ -411,10 +436,36 @@ function codexHistoryBase(records: ReadonlyArray<DecodedTranscriptRecord>) {
     : undefined;
 }
 
+// Where the run of sticky `block` matches at the start of `text` ends.
+function leadingBlocksEnd(text: string, block: RegExp): number {
+  let end = 0;
+  while (block.test(text)) {
+    end = block.lastIndex;
+  }
+  return end;
+}
+
 // Claude Code records its own UI as user turns: slash commands, `!` shell runs and
 // their output, task notifications. Keep what the user typed, as they typed it.
-const CLAUDE_UI_OUTPUT =
-  /^(?:<(?:task-notification|local-command-stdout|local-command-stderr|local-command-caveat|bash-stdout|bash-stderr)>|\[Request interrupted by user(?: for tool use)?\]$)/;
+function claudeUiOutputEnd(text: string): number {
+  return leadingBlocksEnd(
+    text,
+    /<(local-command-stdout|local-command-stderr|local-command-caveat|bash-stdout|bash-stderr)>[\s\S]*?<\/\1>\s*/y,
+  );
+}
+
+// Shell payloads can print closing tags verbatim, so a complete envelope is
+// judged by its outer tags; prose after a quoted block stays visible.
+function isClaudeShellOutput(text: string): boolean {
+  if (text.startsWith("<bash-stderr>")) return text.endsWith("</bash-stderr>");
+  if (!text.startsWith("<bash-stdout>")) return false;
+  return (
+    text.endsWith("</bash-stdout>") ||
+    (text.endsWith("</bash-stderr>") && /<\/bash-stdout>\s*<bash-stderr>/.test(text))
+  );
+}
+
+const CLAUDE_COMMAND_BLOCK = /<command-(name|message|args)>[\s\S]*?<\/command-\1>\s*/y;
 
 /**
  * A slash command as typed. Its arguments may name the thread; a bare command
@@ -422,6 +473,7 @@ const CLAUDE_UI_OUTPUT =
  */
 function claudeCommand(text: string): { readonly text: string; readonly titleText: string } | null {
   if (!/^<command-(?:name|message)>/.test(text)) return null;
+  if (leadingBlocksEnd(text, CLAUDE_COMMAND_BLOCK) !== text.length) return null;
   const name =
     /<command-name>([^<]*)<\/command-name>/.exec(text)?.[1]?.trim() ||
     `/${/<command-message>([^<]*)<\/command-message>/.exec(text)?.[1]?.trim() ?? ""}`;
@@ -431,15 +483,41 @@ function claudeCommand(text: string): { readonly text: string; readonly titleTex
 
 /** What a Claude user turn shows the user typed, and the part of it that may name the thread. */
 function claudeUserText(text: string): { readonly text: string; readonly titleText: string } {
-  if (CLAUDE_UI_OUTPUT.test(text)) return { text: "", titleText: "" };
+  const outputEnd = claudeUiOutputEnd(text);
+  if (
+    outputEnd === text.length ||
+    // Only Claude writes task notifications, sometimes with trailing markup of its own.
+    text.startsWith("<task-notification>") ||
+    isClaudeShellOutput(text) ||
+    /^\[Request interrupted by user(?: for tool use)?\]$/.test(text)
+  ) {
+    return { text: "", titleText: "" };
+  }
   const shellInput = /^<bash-input>([\s\S]*)<\/bash-input>$/.exec(text)?.[1];
   if (shellInput !== undefined) return { text: `!${shellInput}`, titleText: "" };
-  return claudeCommand(text) ?? { text, titleText: text };
+  return (
+    claudeCommand(text) ?? {
+      text,
+      titleText: text.slice(outputEnd || leadingBlocksEnd(text, CLAUDE_COMMAND_BLOCK)),
+    }
+  );
+}
+
+// Claude Code saves a prompt the user sent during a turn as a queued command, not a user turn.
+function claudeRole(record: DecodedTranscriptRecord): "user" | "assistant" | undefined {
+  if (record.type === "user" || record.type === "assistant") return record.type;
+  return record.type === "attachment" &&
+    record.attachment?.type === "queued_command" &&
+    record.attachment.commandMode === "prompt"
+    ? "user"
+    : undefined;
 }
 
 function claudeVisibleText(record: DecodedTranscriptRecord) {
-  const text = extractText(record.message?.content);
-  return record.type === "user" ? claudeUserText(text) : { text, titleText: text };
+  const text = extractText(
+    record.type === "attachment" ? record.attachment?.prompt : record.message?.content,
+  );
+  return claudeRole(record) === "user" ? claudeUserText(text) : { text, titleText: text };
 }
 
 /** Saved titles can be the raw markup of a user turn, such as the command that opened the session. */
@@ -646,18 +724,18 @@ function parseAgentSessionRecords(
       continue;
     }
     if (input.source === "claudeAgent") {
-      if (isHiddenClaudeRecord(record)) continue;
-      if (record.type !== "user" && record.type !== "assistant") continue;
+      const role = claudeRole(record);
+      if (isHiddenClaudeRecord(record) || role === undefined) continue;
       const { text, titleText } = claudeVisibleText(record);
       if (text.length === 0) continue;
-      if (record.type === "assistant") {
+      if (role === "assistant") {
         if (record.message?.model?.trim() === CLAUDE_SYNTHETIC_MODEL)
           hasClaudeSyntheticReply = true;
         else hasClaudeModelReply = true;
       }
       retainMessage(
         {
-          role: record.type,
+          role,
           text,
           createdAt: normalizeTimestamp(record.timestamp, fallbackTimestamp),
           codexResponseUser: false,
@@ -774,7 +852,7 @@ function shouldRetainDecodedRecord(
   // Any Pi entry can be a link on the active branch.
   if (source === "pi") return true;
   if (source === "claudeAgent") {
-    if (isHiddenClaudeRecord(record) || (record.type !== "user" && record.type !== "assistant")) {
+    if (isHiddenClaudeRecord(record) || claudeRole(record) === undefined) {
       return false;
     }
     // Same rule as the parser, so Claude Code's own output never takes a history window slot.
@@ -800,7 +878,7 @@ function createClaudeHistoryWindow() {
   return {
     // Takes a record shouldRetainDecodedRecord kept; returns the bytes it released.
     push: (record: DecodedTranscriptRecord, bytes: number): number => {
-      if (firstUser === undefined && record.type === "user") firstUser = record;
+      if (firstUser === undefined && claudeRole(record) === "user") firstUser = record;
       recent.push({ record, bytes });
       if (recent.length <= MAX_IMPORTED_MESSAGES) return 0;
       const evicted = recent.shift();
@@ -834,13 +912,7 @@ function isT3ManagedWorktree(
 }
 
 // false stops metadata scanning for an excluded rollout, even if later records contain a cwd.
-function extractCwd(line: string, source: AgentSessionSource): string | null | false {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(line);
-  } catch {
-    return null;
-  }
+function extractCwd(parsed: unknown, source: AgentSessionSource): string | null | false {
   if (typeof parsed !== "object" || parsed === null) return null;
 
   const record = parsed as Record<string, unknown>;
@@ -1222,11 +1294,28 @@ export const make = Effect.gen(function* () {
             const size = isCompressedTranscript(transcript.filePath)
               ? Number.POSITIVE_INFINITY
               : transcript.identity.size;
-            const decoder = new TextDecoder();
-            let remaining = "";
             let bytesRead = 0;
             let recordsRead = 0;
-            const maxBytes = Math.min(MAX_TRANSCRIPT_SCAN_BYTES, size);
+            let selectedBytes = 0;
+            const reserveSelected = (bytes: number) => {
+              selectedBytes += bytes;
+              if (selectedBytes > MAX_TRANSCRIPT_SCAN_BYTES) {
+                throw new TranscriptJsonLimitError({
+                  message: "Transcript cwd fields exceed the scan limit",
+                });
+              }
+            };
+            // Claude writes cwd before message, so a record with a large image need not be read to its end.
+            let topLevelCwd: string | null = null;
+            const createReader = () =>
+              createTranscriptJsonReader(reserveSelected, selectCwdPath, {
+                onTopLevelString: (key, value) => {
+                  if (key === "cwd" && value.trim().length > 0) topLevelCwd ??= value;
+                },
+              });
+            let reader = createReader();
+            let decoder = new TextDecoder();
+            let recordStarted = false;
             const reserveRecord = () => {
               if (
                 recordsRead === MAX_METADATA_RECORDS_PER_TRANSCRIPT ||
@@ -1239,13 +1328,43 @@ export const make = Effect.gen(function* () {
               budget.recordsRemaining -= 1;
               return true;
             };
-            const readLastRecord = () => {
-              const record = remaining + decoder.decode();
-              return record.length === 0 || !reserveRecord()
-                ? null
-                : extractCwd(record.trim(), source);
+            const finishRecord = () => {
+              reader.write(decoder.decode());
+              const value = reader.finish();
+              reader = createReader();
+              decoder = new TextDecoder();
+              recordStarted = false;
+              selectedBytes = 0;
+              return extractCwd(value, source);
             };
+            const scanChunk = (chunk: Uint8Array): string | false | null | undefined => {
+              let start = 0;
+              while (start < chunk.byteLength) {
+                const newline = chunk.indexOf(10, start);
+                const end = newline === -1 ? chunk.byteLength : newline;
+                if (end > start) {
+                  recordStarted = true;
+                  reader.write(decoder.decode(chunk.subarray(start, end), { stream: true }));
+                  if (topLevelCwd !== null) return reserveRecord() ? topLevelCwd : null;
+                }
+                if (newline === -1) return undefined;
+                if (!reserveRecord()) return null;
+                const cwd = finishRecord();
+                if (cwd !== null) return cwd;
+                start = newline + 1;
+              }
+              return undefined;
+            };
+            const parse = <A>(f: () => A) =>
+              Effect.try({
+                try: f,
+                catch: (cause) =>
+                  new TranscriptParseError({ filePath: transcript.filePath, cause }),
+              });
+            const readLastRecord = () =>
+              !recordStarted || !reserveRecord() ? null : finishRecord();
 
+            const maxBytes = Math.min(MAX_TRANSCRIPT_SCAN_BYTES, size);
             while (bytesRead < maxBytes) {
               if (budget.bytesRemaining === 0 || budget.operationsRemaining === 0) {
                 budget.truncated = true;
@@ -1260,26 +1379,19 @@ export const make = Effect.gen(function* () {
               budget.bytesRemaining -= readSize;
               const next = yield* readChunk(readSize);
               if (Option.isNone(next)) {
-                return readLastRecord();
+                return yield* parse(readLastRecord);
               }
 
               bytesRead += next.value.byteLength;
-              remaining += decoder.decode(next.value, { stream: true });
-              const lines = remaining.split("\n");
-              remaining = lines.pop() ?? "";
-
-              for (const line of lines) {
-                if (!reserveRecord()) return null;
-                const cwd = extractCwd(line.trim(), source);
-                if (cwd !== null) return cwd;
-              }
+              const result = yield* parse(() => scanChunk(next.value));
+              if (result !== undefined) return result;
             }
 
             if (bytesRead < size) {
               budget.truncated = true;
               return null;
             }
-            return readLastRecord();
+            return yield* parse(readLastRecord);
           }),
         ),
       ),
@@ -1429,14 +1541,14 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const file = yield* fileSystem.open(indexPath, { flag: "r" });
         const size = Number((yield* file.stat).size);
-        const start = Math.max(0, size - MAX_CODEX_SESSION_INDEX_BYTES);
+        const start = Math.max(0, size - MAX_CODEX_SESSION_INDEX_BYTES - 1);
         yield* file.seek(BigInt(start), "start");
         const bytes = yield* file.readAlloc(size - start);
         const contents = Option.match(bytes, {
           onNone: () => "",
           onSome: (value) => new TextDecoder().decode(value),
         });
-        // A tail read can start mid-record.
+        // A tail read starts one byte early so a preceding newline keeps the first complete record.
         return parseCodexThreadNames(
           start > 0 ? contents.slice(contents.indexOf("\n") + 1) : contents,
         );
@@ -2145,28 +2257,51 @@ export const make = Effect.gen(function* () {
     let bytesRemaining = MAX_IMPORT_BYTES;
     let transcriptsRemaining = MAX_IMPORT_TRANSCRIPTS;
     const codexRolloutPaths = new Map<ProviderInstanceId, ReadonlyMap<string, string>>();
-    const codexRolloutPath = (providerInstanceId: ProviderInstanceId, rolloutId: string) => {
+    const codexArchivedRolloutPaths = new Map<string, ReadonlyMap<string, string>>();
+    const indexCodexRollouts = (filePaths: ReadonlyArray<string>) =>
+      new Map(
+        filePaths.flatMap((filePath) => {
+          const match = CODEX_ROLLOUT_ID_PATTERN.exec(filePath);
+          const id = match?.[2] ?? match?.[1];
+          return id === undefined ? [] : [[id, filePath] as const];
+        }),
+      );
+    // A history base may have been archived; archived rollouts are only read as bases, never imported.
+    const codexRolloutPath = Effect.fnUntraced(function* (
+      providerInstanceId: ProviderInstanceId,
+      homePath: string,
+      rolloutId: string,
+    ) {
       let paths = codexRolloutPaths.get(providerInstanceId);
       if (paths === undefined) {
-        paths = new Map(
+        paths = indexCodexRollouts(
           candidates.flatMap((candidate) =>
             candidate.source === "codex" && candidate.providerInstanceId === providerInstanceId
-              ? candidate.transcripts.flatMap((transcript) => {
-                  const match = CODEX_ROLLOUT_ID_PATTERN.exec(transcript.filePath);
-                  const id = match?.[2] ?? match?.[1];
-                  return id === undefined ? [] : [[id, transcript.filePath] as const];
-                })
+              ? candidate.transcripts.map((transcript) => transcript.filePath)
               : [],
           ),
         );
         codexRolloutPaths.set(providerInstanceId, paths);
       }
-      return paths.get(rolloutId);
-    };
+      const found = paths.get(rolloutId);
+      if (found !== undefined) return found;
+      let archived = codexArchivedRolloutPaths.get(homePath);
+      if (archived === undefined) {
+        const archiveDir = path.join(homePath, "archived_sessions");
+        archived = indexCodexRollouts(
+          (yield* listDirectory(archiveDir))
+            .filter((entry) => entry.startsWith("rollout-"))
+            .map((entry) => path.join(archiveDir, entry)),
+        );
+        codexArchivedRolloutPaths.set(homePath, archived);
+      }
+      return archived.get(rolloutId);
+    });
     // Reads the prefixes a rewound rollout inherits, oldest first. Without all of
     // them the rollout is imported on its own, as before.
     const readCodexHistoryBase = Effect.fn("AgentSessionScanner.readCodexHistoryBase")(function* (
       providerInstanceId: ProviderInstanceId,
+      homePath: string,
       records: ReadonlyArray<DecodedTranscriptRecord>,
       historyBytes: number,
     ) {
@@ -2175,7 +2310,7 @@ export const make = Effect.gen(function* () {
       for (let base = codexHistoryBase(records); base !== undefined;) {
         const filePath = visited.has(base.thread_id)
           ? undefined
-          : codexRolloutPath(providerInstanceId, base.thread_id);
+          : yield* codexRolloutPath(providerInstanceId, homePath, base.thread_id);
         if (filePath === undefined || base.end_byte_offset > bytesRemaining) return null;
         visited.add(base.thread_id);
         const stats = yield* statOption(filePath);
@@ -2252,6 +2387,7 @@ export const make = Effect.gen(function* () {
             candidate.source === "codex"
               ? yield* readCodexHistoryBase(
                   candidate.providerInstanceId,
+                  candidate.homePath,
                   snapshot.records,
                   snapshot.historyBytes,
                 )

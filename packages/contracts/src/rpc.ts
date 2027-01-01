@@ -570,7 +570,12 @@ import {
   WorkflowRunsSnapshot,
   WorkflowRunsSubscribeInput,
 } from "./workflow.ts";
-import { SecretRequestAnswerInput, SecretRequestError } from "./secretRequest.ts";
+import {
+  SecretRequestAnswerInput,
+  SecretRequestError,
+  SecretStorePastedInput,
+  SecretStorePastedResult,
+} from "./secretRequest.ts";
 import {
   EmailAccountsReport,
   EmailInboxSearchRpcInput,
@@ -798,6 +803,7 @@ export const WS_METHODS = {
   workflowsDeleteDefinition: "workflows.deleteDefinition",
 
   secretsAnswerRequest: "secrets.answerRequest",
+  secretsStorePasted: "secrets.storePasted",
   emailAnswerRequest: "email.answerRequest",
   emailUpdateDraft: "email.updateDraft",
   emailSearchInbox: "email.searchInbox",
@@ -970,6 +976,12 @@ export const WsServerRefreshProvidersRpc = Rpc.make(WS_METHODS.serverRefreshProv
      * only when it changed. The other fields are ignored and the config stream carries the result.
      */
     modelCatalogOnly: Schema.optional(Schema.Boolean),
+    /**
+     * Usage limits view refreshed: refresh usage limit sources and provider usage limits in
+     * parallel without full provider health checks, PATH/maintenance lookups, or model discovery.
+     * The config stream carries the result.
+     */
+    limitsOnly: Schema.optional(Schema.Boolean),
     /** Read secret references again; unlocking a vault can prompt on the host, so only explicit user refreshes ask. */
     reloadSecrets: Schema.optional(Schema.Boolean),
     /**
@@ -2755,6 +2767,12 @@ const WsSecretsAnswerRequestRpc = Rpc.make(WS_METHODS.secretsAnswerRequest, {
   error: Schema.Union([SecretRequestError, EnvironmentAuthorizationError]),
 });
 
+const WsSecretsStorePastedRpc = Rpc.make(WS_METHODS.secretsStorePasted, {
+  payload: SecretStorePastedInput,
+  success: SecretStorePastedResult,
+  error: Schema.Union([SecretRequestError, EnvironmentAuthorizationError]),
+});
+
 const WsEmailAnswerRequestRpc = Rpc.make(WS_METHODS.emailAnswerRequest, {
   payload: EmailRequestAnswerInput,
   error: Schema.Union([EmailRequestError, EnvironmentAuthorizationError]),
@@ -3138,6 +3156,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsWorkflowsSaveDefinitionRpc,
   WsWorkflowsDeleteDefinitionRpc,
   WsSecretsAnswerRequestRpc,
+  WsSecretsStorePastedRpc,
   WsEmailAnswerRequestRpc,
   WsEmailUpdateDraftRpc,
   WsEmailSearchInboxRpc,

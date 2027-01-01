@@ -6,6 +6,7 @@ import {
   ServerConfigStreamEvent,
   UsageLimitSourceId,
   type ServerProviderUsageWindow,
+  type ServerSettings as ServerSettingsValue,
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
@@ -15,6 +16,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -215,6 +217,81 @@ it.effect("keeps malformed source URLs encodable for config subscribers", () =>
       NodeCrypto.layer,
     ]),
   ),
+);
+
+const countHttpQuotaReadsAfterProfileSwitch = (
+  from: "performance" | "battery-saver",
+  to: "performance" | "battery-saver",
+) => {
+  let requests = 0;
+  const client = HttpClient.make((request) =>
+    Effect.sync(() => {
+      requests += 1;
+      return HttpClientResponse.fromWeb(request, Response.json({ providers: [] }));
+    }),
+  );
+  return Effect.gen(function* () {
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const updates = yield* Queue.unbounded<ServerSettingsValue>();
+    const seen = yield* Queue.unbounded<void>();
+    const select = (profile: "performance" | "battery-saver") =>
+      settings.updateSettings({ backgroundActivity: { profile, schemaVersion: 1, overrides: {} } });
+    yield* select(from);
+    const sources = yield* UsageLimitSources.make.pipe(
+      Effect.provideService(ServerSettings.ServerSettingsService, {
+        ...settings,
+        subscribeChanges: Effect.succeed(
+          Stream.fromQueue(updates).pipe(Stream.tap(() => Queue.offer(seen, undefined))),
+        ),
+      }),
+    );
+    yield* sources.streamChanges.pipe(
+      Stream.filter((rows) => rows.length > 0),
+      Stream.runHead,
+    );
+    yield* TestClock.adjust("10 seconds");
+    yield* Queue.offer(updates, yield* select(to));
+    yield* Queue.take(seen);
+    yield* TestClock.adjust("65 seconds");
+    return requests;
+  }).pipe(
+    Effect.provide([
+      Layer.succeed(SecretResolver.SecretResolver, {
+        label: (provider) => Effect.succeed(provider),
+        read: (references) => Effect.succeed(references.map(() => undefined)),
+        invalidate: () => Effect.void,
+      }),
+      ServerSettings.layerTest({
+        usageLimitSources: {
+          [UsageLimitSourceId.make("quota")]: {
+            kind: "cliproxy",
+            url: "https://quota.test",
+            managementKey: "test-token",
+            enabled: true,
+          },
+        },
+      }),
+      Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+        shouldRunScopeWork: () => Effect.succeed(true),
+      }),
+      Layer.succeed(HttpClient.HttpClient, client),
+      NodeCrypto.layer,
+    ]),
+  );
+};
+
+it.effect("an HTTP quota refresh moves to the shorter interval when the profile speeds up", () =>
+  Effect.gen(function* () {
+    // Battery Saver (15 min) to Performance (1 min) at 10s: the next read lands by 75s.
+    expect(yield* countHttpQuotaReadsAfterProfileSwitch("battery-saver", "performance")).toBe(2);
+  }),
+);
+
+it.effect("an HTTP quota refresh drops the old shorter timer when the profile slows down", () =>
+  Effect.gen(function* () {
+    // Performance to Battery Saver at 10s: the old one-minute timer must not read at 60s.
+    expect(yield* countHttpQuotaReadsAfterProfileSwitch("performance", "battery-saver")).toBe(1);
+  }),
 );
 
 it.effect("reads a management key from its secret provider", () => {
@@ -487,18 +564,6 @@ it.each([
     expected: at(1),
   },
   {
-    name: "a spent Gemini quota does not hold back Claude on Antigravity",
-    accounts: [
-      {
-        driver: "antigravity",
-        models: ["claude-opus-4-6-thinking"],
-        windows: [spent("3p-5h", 1), spent("gemini-5h", 24)],
-      },
-    ],
-    model: "claude-opus-4-6-thinking",
-    expected: at(1),
-  },
-  {
     name: "a hub thinking suffix routes by its base model",
     accounts: [
       { driver: "codex", models: ["gpt-5.2"], windows: [spent("five_hour", 3)] },
@@ -506,24 +571,6 @@ it.each([
     ],
     model: "gpt-5.2(high)",
     expected: at(3),
-  },
-  {
-    name: "a prefixed Gemini model is held back by the Gemini quota",
-    accounts: [
-      {
-        driver: "antigravity",
-        models: ["ag/gemini-3.1-pro-high"],
-        windows: [spent("3p-5h", 1), spent("gemini-5h", 24)],
-      },
-    ],
-    model: "ag/gemini-3.1-pro-high",
-    expected: at(24),
-  },
-  {
-    name: "an alias of unknown family is held back by every Antigravity quota",
-    accounts: [{ driver: "antigravity", models: ["fast"], windows: [spent("gemini-5h", 24)] }],
-    model: "fast",
-    expected: at(24),
   },
   {
     name: "an own-driver account whose model list was unread still counts",
@@ -537,18 +584,6 @@ it.each([
     ],
     model: "claude-sonnet-4-6",
     expected: at(1),
-  },
-  {
-    name: "an Argon model waits only for the Argon quota",
-    accounts: [
-      {
-        driver: "antigravity",
-        models: ["gemini-4-argon-high"],
-        windows: [spent("gemini-argon-5h", 2), spent("gemini-carbon-weekly", 96)],
-      },
-    ],
-    model: "gemini-4-argon-high",
-    expected: at(2),
   },
   {
     name: "a hub thinking suffix matches both base and exact-slug accounts across pools",

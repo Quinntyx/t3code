@@ -46,14 +46,16 @@ import type { ProviderChangeRequestSummary } from "@t3tools/source-control-core/
 
 import type * as GitHubSchema from "../../schema/github.graphql.ts";
 import type {
-  PullRequestSummaryRepositoryPullRequestPullRequest as SummarizedPullRequest,
+  PullRequestSummaryFields,
   PullRequestWatchFingerprintRepositoryPullRequestPullRequest as WatchedPullRequest,
 } from "./pullRequestBatches.graphql.ts";
 import {
   PageInfo as ListingPageInfo,
   PullRequestList,
   PullRequestRow,
+  PullRequestRowStack,
   PullRequestSearch,
+  PullRequestSearchWithStacks,
 } from "./pullRequestListings.graphql.ts";
 import type { PullRequestActionSummary } from "./pullRequestMutations.graphql.ts";
 import type {
@@ -66,10 +68,12 @@ import type {
   PullRequestFilesViewed,
   PullRequestFileStats,
   PullRequestHeads,
+  PullRequestMergeRules,
   PullRequestPreview as PullRequestPreviewQuery,
   PullRequestSubject,
   RepositoryAuthors,
   RepositoryLabels,
+  RepositoryMergeMethods,
   RepositoryReferences,
   ReferenceCandidate,
   ReviewerCandidates,
@@ -280,11 +284,15 @@ export function isSubjectOfPullRequest(result: PullRequestSubject.Result): boole
           ? node.reviewCommentPullRequest.id
           : node.__typename === "PullRequestReview"
             ? node.reviewPullRequest.id
-            : node.id;
+            : node.__typename === "PullRequestReviewThread"
+              ? node.threadPullRequest.id
+              : node.id;
   return expected !== null && actual !== null && expected === actual;
 }
 
 const ReviewSubmissionSchema = Schema.Struct({
+  /** Without it GitHub records the review against whatever the head is when it arrives. */
+  commit_id: Schema.optional(Schema.String),
   event: Schema.Literals(["COMMENT", "APPROVE", "REQUEST_CHANGES"]),
   body: Schema.String,
   comments: Schema.Array(
@@ -325,8 +333,10 @@ export function buildReviewSubmission(input: {
   readonly verdict: PullRequestReviewVerdict;
   readonly body: string;
   readonly comments: ReadonlyArray<PullRequestReviewCommentDraft>;
+  readonly expectedHeadSha?: string | undefined;
 }): typeof ReviewSubmissionSchema.Type {
   return {
+    ...(input.expectedHeadSha === undefined ? {} : { commit_id: input.expectedHeadSha }),
     event: REVIEW_EVENTS[input.verdict],
     body: input.body,
     comments: input.comments.map((comment) => {
@@ -844,6 +854,7 @@ const decodeUnknownList = decodeJsonResult(Schema.Array(Schema.Unknown));
 const decodeWorkflowRuns = decodeJsonResult(RawWorkflowRunsSchema);
 const decodeFileEntry = Schema.decodeUnknownExit(RawPullRequestFileSchema);
 const decodeRow = Schema.decodeUnknownExit(PullRequestRow);
+const decodeRowStack = Schema.decodeUnknownExit(PullRequestRowStack);
 
 /** Decode rows individually so one invalid node cannot blank the entire listing. */
 const LenientRows = Schema.Struct({
@@ -854,6 +865,12 @@ const LenientRows = Schema.Struct({
 export const LenientPullRequestSearch = GraphQL.query(PullRequestSearch.name, {
   document: PullRequestSearch.document,
   variables: PullRequestSearch.variables,
+  result: Schema.Struct({ search: LenientRows }),
+});
+
+export const LenientPullRequestSearchWithStacks = GraphQL.query(PullRequestSearchWithStacks.name, {
+  document: PullRequestSearchWithStacks.document,
+  variables: PullRequestSearchWithStacks.variables,
   result: Schema.Struct({ search: LenientRows }),
 });
 
@@ -897,7 +914,8 @@ function toRow(
   const decodedNode = decodeRow(entry);
   if (!Exit.isSuccess(decodedNode)) return null;
   const node = decodedNode.value;
-  const stack = toStackMembership(node);
+  const decodedStack = decodeRowStack(entry);
+  const stack = Exit.isSuccess(decodedStack) ? toStackMembership(decodedStack.value) : undefined;
   const reviewRequests = nodesOf(node.reviewRequests).flatMap(
     (request): ReadonlyArray<ReviewRequestFields> => {
       const reviewer = request.requestedReviewer;
@@ -994,7 +1012,9 @@ export interface GitHubPullRequestSummary {
   readonly stack?: PullRequestStackMembership | null;
 }
 
-export function toPullRequestSummary(pr: SummarizedPullRequest): GitHubPullRequestSummary {
+export function toPullRequestSummary(
+  pr: PullRequestSummaryFields & Parameters<typeof toStackMembership>[0],
+): GitHubPullRequestSummary {
   return {
     number: pr.number,
     title: pr.title,
@@ -1071,7 +1091,9 @@ export interface GitHubPullRequestCore extends Omit<GitHubPullRequestDetail, "st
   readonly mergeCommitSha?: string | null;
   readonly mergedBy?: PullRequestActor | null;
   readonly reviewRequestTeams: ReadonlyArray<PullRequestActor>;
-  readonly viewerAccess: GitHubViewerAccess & GitHubRepositoryAccess;
+  readonly viewerAccess: GitHubViewerAccess & {
+    readonly mergeCapabilities: PullRequestMergeCapabilities;
+  };
   readonly comparison: GitHubBaseComparison | null;
   readonly checksTruncated: boolean;
 }
@@ -1081,6 +1103,33 @@ type CoreRequestedReviewer = NonNullable<
     NonNullable<NonNullable<PullRequestCore.Result["repository"]>["pullRequest"]>["reviewRequests"]
   >["nodes"]
 >[number];
+
+export function applyPullRequestMergeRules(
+  capabilities: PullRequestMergeCapabilities,
+  rules: PullRequestMergeRules | null | undefined,
+): PullRequestMergeCapabilities {
+  let { merge, squash, rebase } = capabilities;
+  for (const { type, parameters } of nodesOf(rules)) {
+    if (type === "REQUIRED_LINEAR_HISTORY") merge = false;
+    if (parameters?.__typename !== "PullRequestParameters") continue;
+    const { allowedMergeMethods } = parameters;
+    if (allowedMergeMethods === null) continue;
+    merge &&= allowedMergeMethods.includes("MERGE");
+    squash &&= allowedMergeMethods.includes("SQUASH");
+    rebase &&= allowedMergeMethods.includes("REBASE");
+  }
+  return { merge, squash, rebase };
+}
+
+export function toRepositoryMergeCapabilities(
+  repository: RepositoryMergeMethods,
+): PullRequestMergeCapabilities {
+  return {
+    merge: repository.mergeCommitAllowed,
+    squash: repository.squashMergeAllowed,
+    rebase: repository.rebaseMergeAllowed,
+  };
+}
 
 export function toPullRequestCore(result: PullRequestCore.Result): GitHubPullRequestCore | null {
   const repository = result.repository;
@@ -1142,11 +1191,7 @@ export function toPullRequestCore(result: PullRequestCore.Result): GitHubPullReq
       canTriage: toCanTriage(repository.viewerPermission),
       ...toPullRequestViewerFields(pr),
       canMergeNow: IMMEDIATELY_MERGEABLE.has(pr.mergeStateStatus),
-      mergeCapabilities: {
-        merge: repository.mergeCommitAllowed,
-        squash: repository.squashMergeAllowed,
-        rebase: repository.rebaseMergeAllowed,
-      },
+      mergeCapabilities: toRepositoryMergeCapabilities(repository),
       autoMergeAllowed: repository.autoMergeAllowed,
     },
     comparison:
@@ -1563,12 +1608,6 @@ export function toReviewThreadCommentsPage(result: ReviewThreadComments.Result):
   };
 }
 
-export interface GitHubRepositoryAccess {
-  readonly mergeCapabilities: PullRequestMergeCapabilities;
-  readonly autoMergeAllowed: boolean;
-  readonly canWrite: boolean;
-}
-
 /** States in which `gh pr merge --auto` merges at once instead of arming auto-merge. */
 export const IMMEDIATELY_MERGEABLE: ReadonlySet<string> = new Set([
   "CLEAN",
@@ -1791,6 +1830,7 @@ export function buildLabelRequest(labels: ReadonlyArray<string>): {
 }
 
 export interface GitHubViewerAccess {
+  readonly autoMergeAllowed: boolean;
   readonly canWrite: boolean;
   readonly canDeleteBranch?: boolean;
   readonly canTriage: boolean;
@@ -1802,17 +1842,10 @@ export interface GitHubViewerAccess {
   readonly canMergeNow?: boolean;
 }
 
-export function toViewerPermissions(
-  result: ViewerPermissions.Result,
-): (GitHubViewerAccess & GitHubRepositoryAccess) | null {
+export function toViewerPermissions(result: ViewerPermissions.Result): GitHubViewerAccess | null {
   const repository = result.repository;
   if (repository == null) return null;
   return {
-    mergeCapabilities: {
-      merge: repository.mergeCommitAllowed,
-      squash: repository.squashMergeAllowed,
-      rebase: repository.rebaseMergeAllowed,
-    },
     autoMergeAllowed: repository.autoMergeAllowed,
     canWrite: toCanWrite(repository.viewerPermission),
     canDeleteBranch: toCanWrite(repository.pullRequest?.headRepository?.viewerPermission),

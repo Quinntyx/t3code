@@ -24,7 +24,6 @@ import {
   type GitCommandError,
   type GitManagerServiceError,
   TaskFolderError,
-  TextGenerationError,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -132,7 +131,7 @@ export interface ThreadLaunchInput {
 
 type PreparationInput = Pick<
   ThreadLaunchInput,
-  "commandId" | "projectId" | "workspaceStrategy" | "initialMessage"
+  "commandId" | "projectId" | "workspaceStrategy" | "initialMessage" | "linkOrigin"
 > & {
   readonly reusedWorktree?: { readonly baseRef: string };
   readonly restoreCheckpointRef?: CheckpointRef;
@@ -233,6 +232,20 @@ export class ThreadLaunchNotRepositoryError extends Schema.TaggedError<ThreadLau
   }
 }
 
+export class ThreadLaunchRepositoryUnusableError extends Schema.TaggedError<ThreadLaunchRepositoryUnusableError>()(
+  "ThreadLaunchRepositoryUnusableError",
+  {
+    projectId: ProjectId,
+    projectTitle: Schema.String,
+    workspaceRoot: Schema.String,
+    cause: Schema.Defect(),
+  },
+) {
+  override get message(): string {
+    return `Git cannot use the repository of project "${this.projectTitle}" (${this.workspaceRoot}), so it cannot get a worktree. Check the repository's Git configuration, such as a core.worktree that points outside the project folder.`;
+  }
+}
+
 export class ThreadLaunchService extends Context.Service<
   ThreadLaunchService,
   {
@@ -256,6 +269,7 @@ export class ThreadLaunchService extends Context.Service<
       | ThreadLaunchBranchExistsError
       | ThreadLaunchBranchConflictError
       | ThreadLaunchNotRepositoryError
+      | ThreadLaunchRepositoryUnusableError
       | TaskFolderError
     >;
     /** True only when the project's folder is known not to be a Git repository. */
@@ -435,12 +449,14 @@ const make = Effect.gen(function* () {
       ],
       { concurrency: "unbounded" },
     );
-    if (repositoryRoot === null)
-      return yield* new ThreadLaunchNotRepositoryError({
-        projectId: project.id,
-        projectTitle: project.title,
-        workspaceRoot: cwd,
-      });
+    if (repositoryRoot === null) {
+      // The registry reports a repository Git cannot read as none; ask Git whether it is one.
+      const unusable = yield* checkpointStore.isGitRepository(cwd).pipe(Effect.flip, Effect.option);
+      const attributes = { projectId: project.id, projectTitle: project.title, workspaceRoot: cwd };
+      return yield* Option.isSome(unusable)
+        ? new ThreadLaunchRepositoryUnusableError({ ...attributes, cause: unusable.value })
+        : new ThreadLaunchNotRepositoryError(attributes);
+    }
     const baseResolves =
       hasBaseCommit ||
       (yield* Effect.gen(function* () {
@@ -552,6 +568,7 @@ const make = Effect.gen(function* () {
     input: PreparationInput,
     threadId: ThreadId,
     runId: RunId | null,
+    releaseWorkspace: Effect.Effect<void>,
   ) {
     const project = yield* projects.getById(input.projectId).pipe(
       Effect.mapError(mapError(input, "resolve-project", threadId)),
@@ -571,7 +588,7 @@ const make = Effect.gen(function* () {
     let createdTaskFolder: string | null = null;
     let setupTerminalId: string | null = null;
     let workspaceRecorded = false;
-    let runReleased = false;
+    let workspaceReleased = false;
     // Stop background renames before forgetting worktrees; completed renames record them again.
     let branchRename: Fiber.Fiber<unknown> | null = null;
     let stopBranchName: Effect.Effect<void> = Effect.void;
@@ -621,18 +638,9 @@ const make = Effect.gen(function* () {
               ...(message.context ? { context: message.context } : {}),
               modelSelection,
               projectId: input.projectId,
+              responseTimeout: BRANCH_NAME_TIMEOUT,
             })
             .pipe(
-              Effect.timeoutOrElse({
-                duration: BRANCH_NAME_TIMEOUT,
-                orElse: () =>
-                  Effect.fail(
-                    new TextGenerationError({
-                      operation: "generateBranchName",
-                      detail: `Timed out after ${BRANCH_NAME_TIMEOUT}.`,
-                    }),
-                  ),
-              }),
               Effect.map((result) => ({
                 branch: result.branch,
                 exactName: settings.branchNamingMode === "custom",
@@ -862,6 +870,7 @@ const make = Effect.gen(function* () {
                   projectStart: { refName: startRef, baseRefName },
                   baseBranch: input.workspaceStrategy.baseRef,
                   startFromOrigin: input.workspaceStrategy.startFromOrigin === true,
+                  projectCommands: TaskFolders.linkRunsProjectCommands(input.linkOrigin),
                   projectProgress: progress,
                   onClaimed: (taskFolder, claimedBranch) =>
                     Effect.sync(() => {
@@ -1135,24 +1144,20 @@ const make = Effect.gen(function* () {
       if (branchRename !== null) yield* Fiber.join(branchRename);
       yield* setupTracker.markUncancellable(threadId);
       yield* setupTracker.stageStatus(threadId, "agent", "running");
-      if (runId !== null) {
-        yield* threads
-          .dispatch({
-            type: "prepared-run.release",
-            commandId: CommandId.make(`${input.commandId}:release`),
-            threadId,
-            runId,
-          })
-          .pipe(
-            Effect.mapError(mapError(input, "release-run", threadId)),
-            Effect.tap(() =>
-              Effect.sync(() => {
-                runReleased = true;
-              }),
-            ),
-            Effect.uninterruptible,
-          );
-      }
+      yield* Effect.gen(function* () {
+        if (runId !== null) {
+          yield* threads
+            .dispatch({
+              type: "prepared-run.release",
+              commandId: CommandId.make(`${input.commandId}:release`),
+              threadId,
+              runId,
+            })
+            .pipe(Effect.mapError(mapError(input, "release-run", threadId)));
+        }
+        workspaceReleased = true;
+        yield* releaseWorkspace;
+      }).pipe(Effect.uninterruptible);
       yield* setupTracker.stageStatus(threadId, "agent", "done");
       yield* awaitAsyncSetup;
       yield* setupTracker.finish(threadId, "done");
@@ -1174,7 +1179,7 @@ const make = Effect.gen(function* () {
           if (
             tracked &&
             createdWorktreePath &&
-            ((cancelled && !runReleased) || !workspaceRecorded)
+            ((cancelled && !workspaceReleased) || !workspaceRecorded)
           ) {
             if (branchRename !== null) yield* Fiber.interrupt(branchRename);
             yield* stopBranchName;
@@ -1204,6 +1209,7 @@ const make = Effect.gen(function* () {
                       root: removedTaskFolder,
                       force: true,
                       forget: true,
+                      projectCommands: TaskFolders.linkRunsProjectCommands(input.linkOrigin),
                       deleteBranch: removedBranch ?? undefined,
                     })
                     .pipe(
@@ -1343,8 +1349,13 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     runId: RunId | null,
   ) {
+    const holdsWorkspace =
+      input.workspaceStrategy.type === "worktree" || input.reusedWorktree !== undefined;
+    const releaseWorkspace = holdsWorkspace
+      ? yield* setupTracker.holdWorkspace(threadId)
+      : Effect.void;
     const preparation = Effect.gen(function* () {
-      const prepare = prepareInBackground(input, threadId, runId);
+      const prepare = prepareInBackground(input, threadId, runId, releaseWorkspace);
       if (
         runId === null ||
         (input.workspaceStrategy.type !== "worktree" && input.reusedWorktree === undefined)
@@ -1371,15 +1382,21 @@ const make = Effect.gen(function* () {
     });
     yield* preparation.pipe(
       Effect.onError((cause) =>
-        failPreparedRun(
-          input,
-          threadId,
-          runId,
-          Cause.hasInterruptsOnly(cause) ? "Worktree setup cancelled." : Cause.squash(cause),
+        Effect.andThen(
+          // No run carries this failure, so the next message must not start in the checkout.
+          runId === null && holdsWorkspace && !Cause.hasInterruptsOnly(cause)
+            ? setupTracker.failWorkspace(threadId, failureDetail(Cause.squash(cause)))
+            : Effect.void,
+          failPreparedRun(
+            input,
+            threadId,
+            runId,
+            Cause.hasInterruptsOnly(cause) ? "Worktree setup cancelled." : Cause.squash(cause),
+          ),
         ),
       ),
       Effect.ignoreCause,
-      Effect.ensuring(releasePreparation(input.commandId)),
+      Effect.ensuring(Effect.andThen(releaseWorkspace, releasePreparation(input.commandId))),
       Effect.forkIn(preparationScope),
     );
   });
@@ -1735,6 +1752,7 @@ const make = Effect.gen(function* () {
         commandId: input.commandId,
         projectId: thread.projectId,
         workspaceStrategy: reuse?.strategy ?? workspacePreparation,
+        ...(thread.linkOrigin === undefined ? {} : { linkOrigin: thread.linkOrigin }),
         ...(reuse === null ? {} : { reusedWorktree: reuse.reusedWorktree }),
         ...(reuse === null && run.workspaceCheckpointRef !== undefined
           ? { restoreCheckpointRef: run.workspaceCheckpointRef }

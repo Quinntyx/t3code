@@ -183,6 +183,32 @@ describe("handoff budget", () => {
     assert.isAtMost(historyCost(selected.messages, selected.context), 3_000);
   });
 
+  it("reserves the latest user slot for an instruction before a usage-limit resume", () => {
+    const instruction = message(
+      "item:instruction",
+      "user",
+      "Keep the public API unchanged.\n" + "x".repeat(1_000),
+    );
+    const resume = {
+      ...message("item:resume", "user", "Continue where you left off."),
+      usageLimitResume: true,
+    };
+    const candidates = [
+      message("item:intro", "user", "Review the export"),
+      instruction,
+      ...Array.from({ length: 200 }, (_, i) =>
+        message(`item:assistant-${i}`, "assistant", "x".repeat(400)),
+      ),
+      resume,
+    ];
+    const budget = 8_000;
+    const selected = selectHistory({ messages: candidates, coverage: "runs 1-203", budget });
+    assert.isAbove(selected.omittedItems, 0);
+    assert.include(selected.messages, instruction);
+    assert.include(selected.messages, resume);
+    assert.isAtMost(historyCost(selected.messages, selected.context), budget);
+  });
+
   it("points history recovery at the omitted items instead of a read from the thread's start", () => {
     const omitted = message("item:omitted", "assistant", "o".repeat(4_000));
     const selected = selectHistory({
@@ -664,6 +690,32 @@ describe("handoff delivery", () => {
       assert.notInclude(serialized, "Preserve every line");
       assert.equal(serialized.split("Partial work").length - 1, 1);
       assert.include(serialized, "Latest result");
+    }),
+  );
+
+  // https://github.com/pingdotgg/t3code/issues/48600
+  it.effect("fits a short retry handoff into a large window that has not reached compaction", () =>
+    Effect.gen(function* () {
+      const resumed: OrchestrationV2ProviderThread = {
+        ...providerThread,
+        contextUsage: { usedTokens: 789_161, maxTokens: 1_000_000 },
+      };
+      const budget = handoffBudget({
+        tokenCap: 16_000,
+        userText: "Continue",
+        attachments: [],
+        providerThread: resumed,
+        nativeContextEstimate: 0,
+        modelContextWindow: 1_000_000,
+      });
+      const result = yield* deliverContextHandoffs({
+        handoffs: [handoff],
+        providerThread: resumed,
+        budget,
+        alreadyDeliveredItemIds: new Set(),
+        persist: () => Effect.void,
+      }).pipe(Effect.result);
+      assert.equal(result._tag, "Success");
     }),
   );
 

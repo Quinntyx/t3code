@@ -608,10 +608,12 @@ interface EnvironmentQueryError {
   readonly message: string;
 }
 
-interface MergedEnvironmentQueryView<A> {
+interface MergedEnvironmentQueryView<Input, A> {
   readonly observations: ReadonlyArray<readonly [EnvironmentId, A, number]>;
   readonly values: ReadonlyArray<readonly [EnvironmentId, A]>;
   readonly error: EnvironmentQueryError | null;
+  /** Targets whose latest read failed, even when an earlier answer is still shown. */
+  readonly failed: ReadonlyArray<EnvironmentQueryTarget<Input>>;
   readonly isPending: boolean;
 }
 
@@ -646,11 +648,12 @@ function createMergedEnvironmentQuery<Input, A>(
   ) => { readonly value: A; readonly observedAt: number } | undefined,
 ) {
   const family = Atom.family((key: string) =>
-    Atom.make((get): MergedEnvironmentQueryView<A> => {
+    Atom.make((get): MergedEnvironmentQueryView<Input, A> => {
       const targets = JSON.parse(key) as ReadonlyArray<EnvironmentQueryTarget<Input>>;
       const values: Array<readonly [EnvironmentId, A]> = [];
       const observations: Array<readonly [EnvironmentId, A, number]> = [];
       const pendingEnvironments = new Set<EnvironmentId>();
+      const failed: Array<EnvironmentQueryTarget<Input>> = [];
       let error: EnvironmentQueryError | null = null;
       let isPending = false;
       for (const target of targets) {
@@ -665,6 +668,7 @@ function createMergedEnvironmentQuery<Input, A>(
         }
         const value = AsyncResult.getOrElse(result, () => null);
         if (value !== null) values.push([target.environmentId, value]);
+        if (result._tag === "Failure") failed.push(target);
         if (result._tag === "Success") {
           observations.push([target.environmentId, result.value, result.timestamp]);
         } else if (result._tag === "Failure") {
@@ -677,6 +681,7 @@ function createMergedEnvironmentQuery<Input, A>(
       return {
         values,
         error,
+        failed,
         isPending,
         // Another batch can still find a readable checkout on this environment.
         observations: observations.filter(
@@ -685,10 +690,11 @@ function createMergedEnvironmentQuery<Input, A>(
       };
     }).pipe(Atom.withLabel(`${label}:${key}`)),
   );
-  const empty = Atom.make<MergedEnvironmentQueryView<A>>({
+  const empty = Atom.make<MergedEnvironmentQueryView<Input, A>>({
     observations: [],
     values: [],
     error: null,
+    failed: [],
     isPending: false,
   }).pipe(Atom.withLabel(`${label}:empty`));
   return function useMergedQuery(targets: ReadonlyArray<EnvironmentQueryTarget<Input>>) {
@@ -759,6 +765,7 @@ export function usePullRequestTurnRefresh(environmentId: EnvironmentId): number 
 export interface MergedPullRequestListView {
   readonly data: MergedPullRequestList | null;
   readonly error: EnvironmentQueryError | null;
+  readonly failed: ReadonlyArray<EnvironmentQueryTarget<PullRequestListInput>>;
   readonly isPending: boolean;
   readonly observations: ReadonlyArray<readonly [EnvironmentId, PullRequestListResult, number]>;
   readonly refresh: (targets?: ReadonlyArray<EnvironmentQueryTarget<PullRequestListInput>>) => void;
@@ -775,6 +782,7 @@ export function usePullRequestList(
   return {
     data,
     error: query.error,
+    failed: query.failed,
     isPending: query.isPending,
     observations: query.observations,
     refresh: query.refresh,
@@ -790,6 +798,7 @@ export function usePullRequestHostList(
   return {
     data,
     error: query.error,
+    failed: query.failed,
     isPending: query.isPending,
     observations: query.observations,
     refresh: query.refresh,

@@ -105,6 +105,12 @@ export const projectMutationOperation = Effect.fn("projectMutationOperation")(fu
         commandId: mutation.commandId,
         projectId: mutation.projectId,
         ...(mutation.force === true ? { threads: { mode: "delete" as const } } : {}),
+        ...(mutation.expectedThreadIds === undefined
+          ? {}
+          : { expectedThreadIds: mutation.expectedThreadIds }),
+        ...(mutation.snapshotSequence === undefined
+          ? {}
+          : { snapshotSequence: mutation.snapshotSequence }),
       });
     }
   }

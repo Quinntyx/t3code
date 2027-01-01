@@ -131,8 +131,6 @@ describe("drawer Git quick action", () => {
         environmentId: "environment",
         threadId: "thread",
         confirmAction: includesCommit === "true" ? "commit_push" : "push",
-        branchName: "main",
-        includesCommit,
       });
     },
   );

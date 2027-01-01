@@ -61,7 +61,7 @@ is available. T3 checks Google's CLI release channel while provider update check
 are enabled. Installing or reinstalling also checks that channel. Updates keep
 your profile and existing runtime available if the new release fails validation.
 
-T3 needs Antigravity 1.5 or newer and recommends 1.5.12 or newer. Sessions do not
+T3 needs Antigravity 1.5.1 or newer and recommends 1.5.22 or newer. Sessions do not
 start on an older runtime: update the managed runtime here, or update the executable
 a custom binary path or `PATH` points at. You may need to sign in again after
 updating from a runtime older than 1.5. Threads already running finish with their
@@ -100,11 +100,19 @@ legacy `.agent/skills` directory. Among these project locations, the first copy
 wins in this order: `.gemini/skills`, `.agents/skills`, `.agent/skills`. See
 [commands and skills](./composer.md#commands-and-skills) for invoking them.
 
+Global MCP servers in `~/.gemini/config/mcp_config.json` are available in
+Antigravity threads. A new session gives its profile MCP servers up to 10 seconds to
+finish starting before the first turn. While that file lists servers, Antigravity does not write titles or commit
+messages, so T3 Code uses another provider for them when one is ready.
+
 Skills for every project go in `~/.gemini/config/skills` or
 `~/.gemini/antigravity-cli/skills`. Antigravity does not read `~/.agents/skills`
 on its own; to share a folder like that one, list it in `~/.gemini/config/skills.json`
 (or a project's `.agents/skills.json`), and T3 Code shows the skills it declares,
 honoring `inherits`, `include_only`, and `exclude`.
+
+Global rules in `~/.gemini/AGENTS.md`, `~/.gemini/GEMINI.md`, and the rule files
+under `~/.gemini/config/rules` apply to every Antigravity thread.
 
 Antigravity receives images and audio directly, and reads PDFs and text files as
 documents. Other attachments, including videos, are passed as a saved file path for
@@ -154,8 +162,9 @@ T3 does not support Antigravity goal status, pause, resume, or clear commands.
 ## Check access and troubleshoot
 
 Open **Usage > Limits** to see the remaining Gemini and shared Claude/GPT allowances
-for Google sign-ins. Each group has separate five-hour and weekly limits and reset
-times. Limits refresh with provider status and include usage outside T3 Code.
+for Google sign-ins (requires Antigravity 1.5.22 or newer). Each group has separate
+five-hour and weekly limits and reset times read through `agy usage`. Limits refresh
+with provider status and include usage outside T3 Code.
 
 A server restart keeps your Google sign-in. The provider shows the saved account
 until a session, a refresh, or a sign-out reports something new.

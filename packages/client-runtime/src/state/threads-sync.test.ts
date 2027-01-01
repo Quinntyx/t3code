@@ -5,10 +5,13 @@ import {
   MessageId,
   NodeId,
   ORCHESTRATION_V2_WS_METHODS,
+  ProviderDriverKind,
+  ProviderInstanceId,
   RuntimeRequestId,
   RunId,
   ThreadId,
   TurnItemId,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadDetailSnapshot,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem,
@@ -97,6 +100,7 @@ function testSession(
     ready: Effect.void,
     probe: Effect.void,
     inboundFrames: Effect.succeed(0),
+    awaitingReply: Effect.succeed(false),
     closed: Effect.never,
   };
 }
@@ -788,7 +792,39 @@ describe("EnvironmentThreads", () => {
         (value) => value.status === "deleted",
       );
       expect(Option.isNone(state.data)).toBe(true);
-      expect(yield* Ref.get(resumed.loaderCalls)).toBe(0);
+      // One HTTP check, then it parks: the old snapshot stays out and no socket opens.
+      yield* TestClock.adjust("1 minute");
+      expect(yield* Ref.get(resumed.loaderCalls)).toBe(1);
+      expect(yield* SubscriptionRef.get(resumed.subscriptionCount)).toBe(0);
+    }),
+  );
+
+  it.effect("opens a deleted thread again once the server has it back", () =>
+    Effect.gen(function* () {
+      const resumeCache: NonNullable<Parameters<typeof makeEnvironmentThreadState>[1]> = {
+        snapshot: undefined,
+        owner: undefined,
+      };
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const first = yield* makeHarness({ cached: BASE_PROJECTION, resumeCache });
+          const update = deleted();
+          if (update.kind !== "event") return yield* Effect.die("Expected an event");
+          yield* Queue.offer(first.inputs, { ...update, sequence: 8 });
+          yield* awaitThreadState(first.observed, (value) => value.status === "deleted");
+        }),
+      );
+      const resumed = yield* makeHarness({
+        resumeCache,
+        httpSnapshot: {
+          _tag: "present",
+          snapshot: { snapshotSequence: 12, projection: BASE_PROJECTION },
+        },
+      });
+      yield* Queue.offer(resumed.inputs, synchronized());
+      const state = yield* awaitThreadState(resumed.observed, (value) => value.status === "live");
+      expect(Option.getOrThrow(state.data)).toEqual(BASE_PROJECTION);
+      expect(yield* Ref.get(resumed.loaderCalls)).toBe(1);
     }),
   );
 
@@ -970,6 +1006,53 @@ describe("EnvironmentThreads", () => {
       expect(live.sequence).toBe(CACHED_SNAPSHOT_SEQUENCE + 1);
       expect(yield* Ref.get(harness.lastSubscribeAfterSequence)).toBe(CACHED_SNAPSHOT_SEQUENCE);
       expect(yield* Ref.get(harness.loaderCalls)).toBe(0);
+    }),
+  );
+
+  it.effect("opens a cached live subagent with a snapshot instead of resuming (#44183)", () =>
+    Effect.gen(function* () {
+      const at = DateTime.makeUnsafe("2026-06-20T00:00:00.000Z");
+      const waiting: OrchestrationV2Subagent = {
+        id: NodeId.make("subagent"),
+        threadId: THREAD_ID,
+        runId: null,
+        parentNodeId: NodeId.make("parent-node"),
+        origin: "app_owned",
+        createdBy: "agent",
+        driver: ProviderDriverKind.make("opencode"),
+        providerInstanceId: ProviderInstanceId.make("opencode"),
+        providerThreadId: null,
+        childThreadId: ThreadId.make("thread:child"),
+        nativeTaskRef: null,
+        prompt: "Reply pong",
+        title: "Pong response",
+        model: null,
+        status: "waiting",
+        result: null,
+        startedAt: at,
+        completedAt: null,
+        updatedAt: at,
+      };
+      const completed = { ...waiting, status: "completed" as const, completedAt: at };
+      const harness = yield* makeHarness({
+        cached: { ...BASE_PROJECTION, subagents: [waiting] },
+        completionMarker: true,
+      });
+
+      yield* Queue.offer(
+        harness.inputs,
+        snapshot({ ...BASE_PROJECTION, subagents: [completed] }, CACHED_SNAPSHOT_SEQUENCE),
+      );
+      yield* Queue.offer(harness.inputs, synchronized());
+      const live = yield* awaitThreadState(
+        harness.observed,
+        (value) => value.status === "live" && Option.isSome(value.data),
+      );
+
+      expect(yield* Ref.get(harness.lastSubscribeAfterSequence)).toBeUndefined();
+      expect(Option.getOrThrow(live.data).subagents.map((subagent) => subagent.status)).toEqual([
+        "completed",
+      ]);
     }),
   );
 
@@ -2380,6 +2463,73 @@ describe("EnvironmentThreads", () => {
       expect(yield* Ref.get(harness.savedThreads)).toHaveLength(1);
       yield* Scope.close(scope, Exit.void);
       expect(yield* Ref.get(harness.savedThreads)).toHaveLength(1);
+    }),
+  );
+
+  it.effect(
+    "reopening a saved thread advances its warm cursor without rewriting the transcript",
+    () =>
+      Effect.gen(function* () {
+        const resumeCache: NonNullable<Parameters<typeof makeEnvironmentThreadState>[1]> = {
+          snapshot: undefined,
+          owner: undefined,
+        };
+        const visit = (
+          sequence: number,
+          lastVisitedAt: DateTime.Utc,
+        ): OrchestrationV2ThreadStreamItem => ({
+          kind: "event",
+          sequence,
+          event: {
+            id: EventId.make(`open-${sequence}`),
+            type: "thread.visit-recorded",
+            threadId: THREAD_ID,
+            occurredAt: v2Now,
+            payload: { lastVisitedAt, opens: { openedAt: sequence, score: 1, picks: [] } },
+          },
+        });
+        const open = (sequence: number, lastVisitedAt: DateTime.Utc) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const harness = yield* makeHarness({ cached: BASE_PROJECTION, resumeCache });
+              yield* Queue.offer(harness.inputs, visit(sequence, lastVisitedAt));
+              yield* awaitThreadState(harness.observed, (state) => state.sequence === sequence);
+              yield* TestClock.adjust("500 millis");
+              return harness.savedThreads;
+            }),
+          );
+
+        const first = yield* open(8, v2Now);
+        expect(yield* Ref.get(first)).toHaveLength(1);
+        const reopened = yield* open(9, DateTime.makeUnsafe(v2Now.epochMilliseconds));
+        expect(yield* Ref.get(reopened)).toHaveLength(0);
+        expect(resumeCache.snapshot?.sequence).toBe(9);
+        expect(Option.getOrThrow(resumeCache.snapshot!.state.data).thread.opens?.openedAt).toBe(9);
+        const read = yield* open(10, DateTime.add(v2Now, { seconds: 1 }));
+        expect(yield* Ref.get(read)).toMatchObject([{ snapshotSequence: 10 }]);
+      }),
+  );
+
+  it.effect("rewrites an open thread's cache at most every two minutes", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      yield* Queue.offer(harness.inputs, snapshot(BASE_PROJECTION));
+      yield* awaitThreadState(harness.observed, (value) => value.status === "live");
+      yield* TestClock.adjust("500 millis");
+      expect(yield* Ref.get(harness.savedThreads)).toHaveLength(1);
+
+      yield* Queue.offer(harness.inputs, titleUpdated("Settled later"));
+      yield* awaitThreadState(
+        harness.observed,
+        (value) => Option.isSome(value.data) && value.data.value.thread.title === "Settled later",
+      );
+      yield* TestClock.adjust("119 seconds");
+      expect(yield* Ref.get(harness.savedThreads)).toHaveLength(1);
+
+      yield* TestClock.adjust("1 second");
+      const saved = yield* Ref.get(harness.savedThreads);
+      expect(saved).toHaveLength(2);
+      expect(saved[1]?.projection.thread.title).toBe("Settled later");
     }),
   );
 

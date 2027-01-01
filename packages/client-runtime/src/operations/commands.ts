@@ -88,6 +88,8 @@ export interface UpdateProjectInput extends CommandMetadata {
 export interface DeleteProjectInput extends CommandMetadata {
   readonly projectId: ProjectId;
   readonly force?: boolean;
+  readonly expectedThreadIds?: ReadonlyArray<ThreadId>;
+  readonly snapshotSequence?: number;
   readonly keepThreads?: boolean;
 }
 
@@ -438,6 +440,8 @@ const mutateProject = Effect.fn("EnvironmentCommands.mutateProject")(function* (
         readonly commandId: CommandId;
         readonly projectId: ProjectId;
         readonly force?: boolean;
+        readonly expectedThreadIds?: ReadonlyArray<ThreadId>;
+        readonly snapshotSequence?: number;
         readonly keepThreads?: boolean;
       },
 ) {
@@ -499,6 +503,10 @@ export const deleteProject = Effect.fn("EnvironmentCommands.deleteProject")(func
     commandId: yield* allocateCommandId(input),
     projectId: input.projectId,
     ...(input.force === undefined ? {} : { force: input.force }),
+    ...(input.expectedThreadIds === undefined
+      ? {}
+      : { expectedThreadIds: input.expectedThreadIds }),
+    ...(input.snapshotSequence === undefined ? {} : { snapshotSequence: input.snapshotSequence }),
     ...(input.keepThreads === undefined ? {} : { keepThreads: input.keepThreads }),
   });
 });

@@ -135,6 +135,7 @@ function layerProjectionStore(
     ProjectionStore.ProjectionStoreV2,
     ProjectionStore.ProjectionStoreV2.of({
       apply: () => Effect.void,
+      applyStoredEvents: () => Effect.void,
       getUsageLimitFailuresWithoutReset: () =>
         Effect.die("unused getUsageLimitFailuresWithoutReset"),
       getStallRecoveryCandidates: () => Effect.die("unused getStallRecoveryCandidates"),
@@ -150,6 +151,7 @@ function layerProjectionStore(
       listOlderSettledThreads: () => Effect.die("unused listOlderSettledThreads"),
       readShellSnapshot: () => Effect.die("unused readShellSnapshot"),
       getThreadShell: () => Effect.die("unused getThreadShell"),
+      getForkSourceRunIds: () => Effect.die("unused getForkSourceRunIds"),
       getThreadTitles: () => Effect.die("unused getThreadTitles"),
       listPreviousAgents: () => Effect.die("unused listPreviousAgents"),
       getThreadLinkMetadata: () => Effect.die("unused getThreadLinkMetadata"),
@@ -187,7 +189,7 @@ function layerProjectionStore(
       getRunningTurnContext: () => Effect.die("unused getRunningTurnContext"),
       getThreadProviderContext: () => Effect.die("unused getThreadProviderContext"),
       getRuntimeResponseContext: () => Effect.die("unused getRuntimeResponseContext"),
-      getPendingNativeUserInputs: () => Effect.die("unused getPendingNativeUserInputs"),
+      getPendingNativeRequests: () => Effect.die("unused getPendingNativeRequests"),
       getProviderControlContext,
       getCheckpointContext: () => Effect.die("not used"),
       getCheckpointRollbackContext: () => Effect.die("unused rollback context"),
@@ -204,6 +206,7 @@ function layerProjectionStore(
       getThreadSnapshot: () => Effect.die("unused getThreadSnapshot"),
       getThreadSnapshotWindow: () => Effect.die("unused getThreadSnapshotWindow"),
       getPullRequestSnapshot: () => Effect.die("unused getPullRequestSnapshot"),
+      getNodeErrorItems: () => Effect.succeed([]),
       ...overrides,
     }),
   );
@@ -217,6 +220,7 @@ function layerSessions(
     ProviderSessionManager.ProviderSessionManagerV2,
     ProviderSessionManager.ProviderSessionManagerV2.of({
       shutdown: Effect.void,
+      checkCompatible: () => Effect.void,
       open: () => Effect.die("unused open"),
       get: (providerSessionId) =>
         Effect.succeed(providerSessionId === liveSessionId ? Option.some(runtime) : Option.none()),
@@ -228,6 +232,7 @@ function layerSessions(
       otherWorkingThreads: () => Effect.succeed([]),
       releaseUnlessBusy: () => Effect.succeed(true),
       forgetLoadedProviderThread: () => Effect.void,
+      holdForTurnStart: (_input, effect) => effect,
       subscribePromptSuggestion: () => Stream.empty,
     }),
   );

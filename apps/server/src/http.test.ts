@@ -20,6 +20,7 @@ import { openMediaFile } from "./assets/MediaFile.ts";
 import {
   injectMcpAppCsp,
   injectMcpAppCookieBootstrap,
+  injectMcpAppDocumentBootstrap,
   injectMcpAppThemeBootstrap,
   MCP_APP_MAX_HTML_BYTES,
 } from "@t3tools/shared/mcpApp";
@@ -45,22 +46,29 @@ describe("MCP app asset responses", () => {
           undefined,
         );
         yield* fs.writeFileString(file, html);
+        const proof = "document-proof";
+        const asset = {
+          path: file,
+          mimeType: "text/html",
+          renderIntent: "mcp-app" as const,
+          mcpAppDocumentProof: proof,
+        };
         for (const method of ["GET", "HEAD"] as const) {
           const response = HttpServerResponse.toWeb(
-            yield* assetFileResponse(
-              { path: file, mimeType: "text/html", renderIntent: "mcp-app" },
-              "bytes=0-1",
-              undefined,
-              method,
-            ),
+            yield* assetFileResponse(asset, "bytes=0-1", undefined, method, true),
           );
-          const expected = injectMcpAppCookieBootstrap(injectMcpAppThemeBootstrap(html));
+          const expected = injectMcpAppDocumentBootstrap(
+            injectMcpAppCookieBootstrap(injectMcpAppThemeBootstrap(html)),
+            proof,
+          );
           expect(response.status).toBe(200);
           expect(response.headers.get("content-length")).toBe(
             String(new TextEncoder().encode(expected).byteLength),
           );
           expect(response.headers.get("etag")).toBeNull();
           expect(response.headers.get("last-modified")).toBeNull();
+          expect(response.headers.get("cache-control")).toBe("private, no-store");
+          expect(response.headers.get("referrer-policy")).toBe("no-referrer");
           expect(response.headers.get("content-security-policy")).toBe(
             "sandbox allow-scripts allow-forms allow-popups allow-downloads",
           );
@@ -68,6 +76,8 @@ describe("MCP app asset responses", () => {
             method === "HEAD" ? "" : expected,
           );
         }
+        const fetched = HttpServerResponse.toWeb(yield* assetFileResponse(asset));
+        expect(yield* Effect.promise(() => fetched.text())).not.toContain(proof);
         for (const download of [false, true]) {
           const response = HttpServerResponse.toWeb(
             yield* assetFileResponse({
@@ -842,13 +852,43 @@ describe("video asset byte ranges", () => {
 });
 
 describe("assetResponseHeaders", () => {
-  it("sandboxes SVG assets", () => {
+  it("sandboxes SVG and other XML assets", () => {
     expect(assetResponseHeaders("/attachments/user-image.svg")).toMatchObject({
       "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
       "X-Content-Type-Options": "nosniff",
     });
     expect(assetResponseHeaders("/attachments/user-image.SVG")).toHaveProperty(
       "Content-Security-Policy",
+    );
+    for (const name of ["page.xhtml", "page.XHT", "feed.xml", "sheet.xsl", "feed.rss"]) {
+      expect(assetResponseHeaders(`/workspace/${name}`)).toHaveProperty(
+        "Content-Security-Policy",
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+      );
+    }
+    expect(assetResponseHeaders("/workspace/photo.png")).not.toHaveProperty(
+      "Content-Security-Policy",
+    );
+  });
+
+  it("chooses the sandbox from the same type it serves", () => {
+    for (const name of ["page.html", "page.HTM", "page.shtml"]) {
+      expect(assetResponseHeaders(`/workspace/${name}`)).toMatchObject({
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Security-Policy": "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+      });
+    }
+    expect(assetResponseHeaders("/workspace/page.xhtml")).toMatchObject({
+      "Content-Type": "application/xhtml+xml",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+    });
+    expect(assetResponseHeaders("/workspace/report.docx")).toHaveProperty(
+      "Content-Type",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    );
+    expect(assetResponseHeaders("/attachments/upload.bin")).toHaveProperty(
+      "Content-Type",
+      "application/octet-stream",
     );
   });
   it("serves inline attachment documents with their declared mime type", () => {

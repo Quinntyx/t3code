@@ -256,6 +256,19 @@ export function toProgressLine(line: string): string | null {
     : `${text.slice(0, UPDATE_PROGRESS_MAX_LENGTH - 1)}…`;
 }
 
+function updateLockKey(capabilities: ProviderMaintenanceCapabilities): string | null {
+  return capabilities.update?.lockKey ?? capabilities.managedUpdate?.lockKey ?? null;
+}
+
+const MANAGED_UPDATE_SUCCEEDED: ProviderMaintenanceCommandResult = {
+  stdout: "",
+  stderr: "",
+  exitCode: 0,
+  timedOut: false,
+  stdoutTruncated: false,
+  stderrTruncated: false,
+};
+
 function describeCommand(command: ProviderMaintenanceCommandAction): string {
   const executable = command.executable.split(/[\\/]/).pop() || command.executable;
   return [executable, ...command.args].join(" ");
@@ -407,7 +420,12 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
   // lock key names the package manager location, so other drivers there keep their own package.
   const instancesSharingInstallation = Effect.fn(
     "ProviderMaintenanceRunner.instancesSharingInstallation",
-  )(function* (instanceId: ProviderInstanceId, provider: ProviderDriverKind, lockKey: string) {
+  )(function* (
+    instanceId: ProviderInstanceId,
+    provider: ProviderDriverKind,
+    lockKey: string,
+    installPath: string | undefined,
+  ) {
     const providers = yield* providerRegistry.getProviders;
     const shared = yield* Effect.forEach(
       providers.filter(
@@ -418,7 +436,10 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
           .getProviderMaintenanceCapabilitiesForInstance(candidate.instanceId, candidate.driver)
           .pipe(
             Effect.map((capabilities) =>
-              capabilities.update?.lockKey === lockKey ? [candidate.instanceId] : [],
+              capabilities.update?.lockKey === lockKey ||
+              (installPath !== undefined && capabilities.installPath === installPath)
+                ? [candidate.instanceId]
+                : [],
             ),
           ),
       { concurrency: "unbounded" },
@@ -503,8 +524,14 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
       instanceId,
       provider,
     );
-    const update = extensionsOnly ? capabilities.updateExtensions : capabilities.update;
-    if (!update || (extensionsOnly && targetVersion !== undefined)) {
+    const lockKey = extensionsOnly
+      ? (capabilities.updateExtensions?.lockKey ?? null)
+      : updateLockKey(capabilities);
+    if (
+      lockKey === null ||
+      (extensionsOnly && targetVersion !== undefined) ||
+      (capabilities.update === null && targetVersion !== undefined)
+    ) {
       return yield* new ServerProviderUpdateError({
         provider,
         reason: "This provider does not support one-click updates.",
@@ -560,8 +587,10 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               provider,
               { fresh: true },
             );
-            const freshUpdate = extensionsOnly ? fresh.updateExtensions : fresh.update;
-            if (!freshUpdate || freshUpdate.lockKey !== update.lockKey) {
+            const freshLockKey = extensionsOnly
+              ? fresh.updateExtensions?.lockKey
+              : updateLockKey(fresh);
+            if (freshLockKey === null || freshLockKey !== lockKey) {
               return yield* finish(
                 makeUpdateState({
                   status: "failed",
@@ -597,13 +626,14 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                 targetVersion !== undefined
                   ? makeTargetedProviderUpdateAction(fresh, targetVersion)
                   : resolveLatestProviderUpdateAction(fresh, candidateVersion);
+              const managedUpdate = targetVersion === undefined ? fresh.managedUpdate : undefined;
               const rejected =
                 targetVersion !== undefined
                   ? !command ||
                     advisory?.recommendedVersion !== targetVersion ||
                     advisory.status !== "supported"
                   : advisory?.status === "broken" || advisory?.status === "unsupported";
-              if (rejected || !command) {
+              if (rejected || (!command && !managedUpdate)) {
                 return yield* finish(
                   makeUpdateState({
                     status: "failed",
@@ -655,22 +685,36 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               }
 
               if (!alreadyCurrent) {
-                const sharingInstances = yield* instancesSharingInstallation(
-                  instanceId,
-                  provider,
-                  update.lockKey,
-                );
-                yield* setRunningMessage("Waiting for running provider work to finish.");
-                const result = yield* installationGate.update(
-                  sharingInstances,
-                  setRunningMessage(`Running ${describeCommand(command)}`).pipe(
-                    Effect.andThen(runMaintenanceCommand(command, setRunningMessage)),
-                  ),
-                );
+                const result = yield* command
+                  ? setRunningMessage("Waiting for running provider work to finish.").pipe(
+                      Effect.andThen(
+                        instancesSharingInstallation(
+                          instanceId,
+                          provider,
+                          lockKey,
+                          fresh.installPath,
+                        ),
+                      ),
+                      Effect.flatMap((sharingInstances) =>
+                        installationGate.update(
+                          sharingInstances,
+                          Effect.gen(function* () {
+                            yield* providerRegistry.prepareUpdate(sharingInstances);
+                            yield* setRunningMessage(`Running ${describeCommand(command)}`);
+                            return yield* runMaintenanceCommand(command, setRunningMessage);
+                          }),
+                        ),
+                      ),
+                    )
+                  : // A managed install lands beside the runtime that open sessions hold, so nothing drains.
+                    setRunningMessage("Installing the latest version").pipe(
+                      Effect.andThen(fresh.managedUpdate!.run(setRunningMessage)),
+                      Effect.as(MANAGED_UPDATE_SUCCEEDED),
+                    );
                 if (result.timedOut || result.exitCode !== 0) {
                   yield* Effect.logWarning("Provider update command failed", {
                     provider,
-                    command: describeCommand(command),
+                    command: command && describeCommand(command),
                     exitCode: result.exitCode,
                     timedOut: result.timedOut,
                     output: commandOutput(result),
@@ -807,7 +851,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
     return yield* commandCoordinator
       .withCommandLock({
         targetKey,
-        lockKey: update.lockKey,
+        lockKey,
         onQueued: setQueuedState,
         run: runProviderUpdate(),
       })

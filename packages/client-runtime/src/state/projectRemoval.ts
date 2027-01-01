@@ -1,11 +1,11 @@
-import { isListedThreadLineage } from "@t3tools/contracts";
+import { type EnvironmentId, isListedThreadLineage } from "@t3tools/contracts";
 
 import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
 export function planProjectRemoval<
-  Thread extends Pick<EnvironmentThreadShell, "environmentId" | "projectId" | "lineage">,
+  Thread extends Pick<EnvironmentThreadShell, "id" | "environmentId" | "projectId" | "lineage">,
 >(
   options: {
     readonly members: ReadonlyArray<
@@ -19,6 +19,8 @@ export function planProjectRemoval<
     readonly threads: ReadonlyArray<Thread>;
     /** The members' threads this client does not hold: older settled threads its shell left out. */
     readonly unloadedThreadCount?: number;
+    /** The shell sequence `threads` were read at, per environment. */
+    readonly snapshotSequence?: (environmentId: EnvironmentId) => number | undefined;
     /** Whether the server can move the project's threads to No project instead of deleting them. */
     readonly canKeepThreads?: boolean;
   },
@@ -92,6 +94,28 @@ export function planProjectRemoval<
     resolve(msg("This action cannot be undone.")),
   ].join("\n");
 
+  // Read now, with `threads`: a later sequence would vouch for threads this confirm never counted.
+  const sequences = new Map(
+    members.map((member) => [
+      member.environmentId,
+      options.snapshotSequence?.(member.environmentId),
+    ]),
+  );
+  /** What a member's delete sends so the server refuses threads this confirm did not count. */
+  const confirmedThreads = (member: Pick<EnvironmentProject, "id" | "environmentId">) => {
+    const snapshotSequence = sequences.get(member.environmentId);
+    return snapshotSequence === undefined
+      ? {}
+      : {
+          expectedThreadIds: projectThreads.flatMap((thread) =>
+            thread.environmentId === member.environmentId && thread.projectId === member.id
+              ? [thread.id]
+              : [],
+          ),
+          snapshotSequence,
+        };
+  };
+
   const choiceTitle =
     targetKind === "checkout"
       ? resolve(msg('Remove checkout "{label}"?', { label: targetLabel }))
@@ -121,6 +145,7 @@ export function planProjectRemoval<
     targetLabel,
     canKeepThreads,
     confirmationMessage,
+    confirmedThreads,
     choiceTitle,
     choiceDescription,
   };

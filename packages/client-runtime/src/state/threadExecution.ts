@@ -117,19 +117,46 @@ function latestMatchingRun(
   );
 }
 
+// Phases a provider can report while it prepares a turn; an unknown one keeps the plain label.
+function providerStartingPhase(phase: string | undefined, provider: string) {
+  switch (phase) {
+    case "plugins":
+      return msg("Loading {provider} plugins", { provider });
+    case "mcp":
+      return msg("Starting {provider} MCP servers", { provider });
+    case "hooks":
+      return msg("Loading {provider} hooks", { provider });
+    case "skills":
+      return msg("Loading {provider} rules and skills", { provider });
+    case "connecting":
+      return msg("Connecting to {provider}", { provider });
+    default:
+      return msg("Starting {provider}", { provider });
+  }
+}
+
 function providerStarting(
   projection: ThreadStructure,
   run: OrchestrationV2ThreadProjection["runs"][number],
-): Pick<ThreadRunSummary, "providerStartingLabel" | "providerStartingLabelMsg"> {
-  const driver = projection.providerSessions.findLast(
+): Pick<
+  ThreadRunSummary,
+  "providerStartingLabel" | "providerStartingLabelMsg" | "providerStarting"
+> {
+  const session = projection.providerSessions.findLast(
     (session) => session.providerInstanceId === run.providerInstanceId,
-  )?.driver;
-  const name = driver === undefined ? undefined : PROVIDER_DISPLAY_NAMES[driver];
+  );
+  const name = session === undefined ? undefined : PROVIDER_DISPLAY_NAMES[session.driver];
   const label =
     name === undefined
       ? msg("Starting", { $context: "a provider is launching" })
-      : msg("Starting {provider}", { provider: name });
-  return { providerStartingLabel: markedTextEnglish([label]), providerStartingLabelMsg: label };
+      : providerStartingPhase(session?.startupPhase, name);
+  return {
+    providerStartingLabel: markedTextEnglish([label]),
+    providerStartingLabelMsg: label,
+    ...(session === undefined
+      ? {}
+      : { providerStarting: { instanceId: run.providerInstanceId, driver: session.driver } }),
+  };
 }
 
 function summarizeThreadRun(
@@ -427,13 +454,16 @@ export function deriveThreadRuntime(
 export function deriveThreadStructureRuntime(
   projection: ThreadStructure,
 ): ThreadStructureRuntime | null {
-  const latestRun = deriveLatestThreadRun(projection);
   const providerSession = projection.providerSessions.findLast(
     (session) => session.providerInstanceId === projection.thread.providerInstanceId,
   );
-  const usageLimitedRun = presentedUsageLimitRun(projection);
-  const latestRunProjection = presentedLatestRun(projection);
-  const activityRun = deriveThreadActivityRun(projection);
+  const sessionError = providerSession?.lastError ?? null;
+  const usageLimitedRun = usageLimitRunPresentedAsLatest(
+    projection.runs,
+    projection.turnItems,
+    sessionError,
+  );
+  const latestRunProjection = usageLimitedRun ?? latestUnheldRun(projection.runs);
   const liveActivityRun = latestMatchingRun(projection, (run) =>
     ACTIVITY_RUN_STATUSES.has(run.status),
   );
@@ -450,17 +480,17 @@ export function deriveThreadStructureRuntime(
   const backgroundWorkHoldsRun = backgroundWorkHoldsCompletion(pendingBackgroundTasks);
   const agentsHoldRun = waitingOnAgents({ pendingBackgroundTasks });
   // A pull request watch can hold a thread that never ran.
-  if (latestRun === null && !backgroundWorkHoldsRun) return null;
+  if (latestRunProjection === null && !backgroundWorkHoldsRun) return null;
   const activeRunId =
     latestMatchingRun(projection, (run) => INTERRUPTIBLE_RUN_STATUSES.has(run.status))?.id ?? null;
   const failureItem = latestRootProviderFailureItem(latestRunProjection, projection.turnItems);
-  const sessionError = providerSession?.lastError ?? null;
   const stalledRunId = stalledRun(projection.runs, projection.turnItems)?.id ?? null;
   const stalled = presentThreadStall({
     stalled: stalledRunId !== null,
     runId: stalledRunId,
     recovery: projection.thread.stallRecovery,
   });
+  const activityStatus = (liveActivityRun ?? latestRunProjection)?.status ?? "idle";
   return {
     // Active subagents/workflows keep the thread parked in Working (Delegating) and intentionally
     // defer the usage-limit recovery notice until delegated work settles.
@@ -470,7 +500,7 @@ export function deriveThreadStructureRuntime(
         ? "failed"
         : backgroundWorkHoldsRun && latestRunProjection?.status !== "failed"
           ? "idle"
-          : (activityRun?.status ?? "idle"),
+          : activityStatus,
     activeRunId,
     activityStartedAt:
       liveActivityRun === null
@@ -536,10 +566,11 @@ const PROVIDER_LIMIT_NOTICE =
  */
 export function deriveUsageLimitNoticeRows(projection: ThreadStructure): NoticeRows | null {
   const runtime = deriveThreadStructureRuntime(projection);
-  const run = presentedLatestRun(projection);
-  if (runtime?.status !== "failed" || runtime.lastErrorClass !== "usage_limit" || run === null) {
+  if (runtime?.status !== "failed" || runtime.lastErrorClass !== "usage_limit") {
     return null;
   }
+  const run = presentedLatestRun(projection);
+  if (run === null) return null;
   const failure = latestRootProviderFailure(run, projection.turnItems);
   const itemIds = new Set<ThreadStructureTurnItem["id"]>();
   let failedProviderTurnId: ThreadStructureTurnItem["providerTurnId"] = null;

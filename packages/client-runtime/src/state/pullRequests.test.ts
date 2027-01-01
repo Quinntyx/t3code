@@ -512,6 +512,7 @@ function session(client: WsRpcProtocolClient): RpcSession {
     ready: Effect.void,
     probe: Effect.void,
     inboundFrames: Effect.succeed(0),
+    awaitingReply: Effect.succeed(false),
     closed: Effect.never,
   };
 }
@@ -1062,6 +1063,39 @@ it.effect.each(["closed", "draft", "permission", "stack", "method"] as const)(
       expect(results.map((result) => result._tag)).toEqual(["Failure", "Success"]);
       expect(calls).toEqual(["close"]);
     }),
+);
+
+it.effect("pins a quick merge to the head it judged mergeable unless the caller showed one", () =>
+  Effect.gen(function* () {
+    const pinned: Array<string | undefined> = [];
+    const client = {
+      [WS_METHODS.pullRequestsDetail]: () =>
+        Effect.succeed({
+          state: "open",
+          isDraft: false,
+          headSha: "checked-head",
+          capabilities: { actions: ["merge"] },
+          viewerPermissions: { actions: ["merge"] },
+        }),
+      [WS_METHODS.pullRequestsRunAction]: (input: { expectedHeadSha?: string }) =>
+        Effect.sync(() => void pinned.push(input.expectedHeadSha)),
+    } as unknown as WsRpcProtocolClient;
+    const { atoms, registry } = yield* makeTestRuntime(client);
+    const input = {
+      projectId: ProjectId.make("project-1"),
+      repository: "acme/web",
+      number: 1,
+      action: "merge" as const,
+      resolveMergeMethod: () => "squash" as const,
+    };
+    for (const shown of [{}, { expectedHeadSha: "shown-head" }]) {
+      yield* atoms.runAction.run(registry, {
+        environmentId: TARGET.environmentId,
+        input: { ...input, ...shown },
+      });
+    }
+    expect(pinned).toEqual(["checked-head", "shown-head"]);
+  }),
 );
 
 it.effect("keeps a close batch ordered and continues after a refused close", () =>
@@ -2089,6 +2123,7 @@ it.effect("updates cached labels after successful edits without rereading the ho
     let candidateReads = 0;
     let refuse = false;
     let failDetail = false;
+    const applied = new Set(["existing"]);
     const existing = { name: "existing", color: "111111" };
     const addedLabel = { name: "new", color: "abcdef" };
     const detailRefreshStarted = yield* Latch.make();
@@ -2110,14 +2145,24 @@ it.effect("updates cached labels after successful edits without rereading the ho
           candidateReads++;
           return {
             candidates: [
-              { ...existing, description: null, isApplied: true },
-              { ...addedLabel, description: "description", isApplied: false },
+              { ...existing, description: null, isApplied: applied.has("existing") },
+              { ...addedLabel, description: "description", isApplied: applied.has("new") },
             ],
             truncated: false,
           };
         }),
-      [WS_METHODS.pullRequestsSetLabels]: () =>
-        refuse ? Effect.fail(new MutationRefused()) : Effect.void,
+      [WS_METHODS.pullRequestsSetLabels]: (input: {
+        readonly labels: ReadonlyArray<string>;
+        readonly applied: boolean;
+      }) =>
+        Effect.suspend(() => {
+          if (refuse) return Effect.fail(new MutationRefused());
+          for (const name of input.labels) {
+            if (input.applied) applied.add(name);
+            else applied.delete(name);
+          }
+          return Effect.void;
+        }),
     } as unknown as WsRpcProtocolClient;
     const { atoms, registry } = yield* makeTestRuntime(client);
     const target = {
@@ -2178,7 +2223,8 @@ it.effect("updates cached labels after successful edits without rereading the ho
       ]);
     }
     expect(detailReads).toBe(1);
-    expect(candidateReads).toBe(1);
+    // A refused change may have been applied partway, so only it rereads the candidates.
+    expect(candidateReads).toBe(2);
 
     failDetail = true;
     registry.refresh(detail);

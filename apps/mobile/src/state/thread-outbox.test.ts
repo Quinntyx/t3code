@@ -1361,6 +1361,21 @@ describe("thread outbox", () => {
     ).toBe(false);
   });
 
+  it("does not resend a settings change the server already rejected", () => {
+    // A rejected command ID is answered from its receipt forever, so retrying it never succeeds.
+    const rejected = new OrchestrationDispatchCommandError({
+      message:
+        "Command message-1:runtime-mode was previously rejected: Failed to dispatch orchestration command thread.runtime-mode.set (message-1:runtime-mode).",
+    });
+    expect(
+      resolveThreadOutboxFailureAction({
+        stage: "settings-sync",
+        error: rejected,
+        interrupted: false,
+      }),
+    ).toBe("restore");
+  });
+
   it("retries every in-flight transport failure by tag, not by message text", () => {
     const socketReasons = [
       new Socket.SocketReadError({ cause: new Error("The network connection was lost.") }),
@@ -1398,24 +1413,5 @@ describe("thread outbox", () => {
         new EnvironmentNotRegisteredError({ environmentId: EnvironmentId.make("environment-1") }),
       ),
     ).toBe(true);
-  });
-
-  it("retains queued messages when settings synchronization fails before startTurn", () => {
-    const deterministicFailure = new Error("Thread no longer exists");
-
-    expect(
-      resolveThreadOutboxFailureAction({
-        stage: "settings-sync",
-        error: deterministicFailure,
-        interrupted: false,
-      }),
-    ).toBe("retry");
-    expect(
-      resolveThreadOutboxFailureAction({
-        stage: "start-turn",
-        error: deterministicFailure,
-        interrupted: false,
-      }),
-    ).toBe("restore");
   });
 });

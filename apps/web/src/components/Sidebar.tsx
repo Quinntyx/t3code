@@ -90,6 +90,7 @@ import {
   SettingsIcon,
 } from "lucide-react";
 import {
+  memo,
   useEffect,
   useLayoutEffect,
   useReducer,
@@ -289,6 +290,7 @@ import {
 import { SidebarTrack } from "./sidebar/SidebarTrack";
 import { SidebarHeaderIconButton, SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "./ui/tooltip";
+import { hasPendingKeys } from "./chat/pendingKeys";
 import {
   composerDraftHasUserContent,
   DraftId,
@@ -372,6 +374,52 @@ const sidebarProviderEntriesAtom = Atom.make((get) => {
   }
   return !changed && previous !== null ? previous : next;
 }).pipe(Atom.withLabel("sidebar-provider-entries"));
+
+// Most sidebar renders, such as each environment's reconnect, leave a row's props unchanged.
+const MemoSortableThreadRow = memo(SortableThreadRow);
+
+// A new strategy changes SortableContext's value, which re-renders every row. React Compiler can't
+// memoize one built in the sidebar body from the derived drag order, but it memoizes one built here.
+function SidebarSortableContext({
+  children,
+  items,
+  enabled,
+  settledOrder,
+  activeOrder,
+  settledExpanded,
+  settledVisibleCount,
+  routeThreadKey,
+  snoozedThreadCount,
+  boundaryLabelHeight,
+}: {
+  children: ReactNode;
+  items: readonly SidebarListItem[];
+  enabled: boolean;
+  settledOrder: readonly string[];
+  activeOrder?: readonly string[] | undefined;
+  settledExpanded: boolean;
+  settledVisibleCount: number;
+  routeThreadKey: string | null | undefined;
+  snoozedThreadCount: number;
+  boundaryLabelHeight: number;
+}) {
+  const strategy = createSidebarSortingStrategy({
+    items,
+    enabled,
+    boundaryLabelHeight,
+    settledOrder,
+    ...(activeOrder === undefined ? {} : { activeOrder }),
+    settledExpanded,
+    settledVisibleCount,
+    ...(routeThreadKey === undefined ? {} : { routeThreadKey }),
+    snoozedThreadCount,
+  });
+  return (
+    <SortableContext items={items.map(sidebarListItemId)} strategy={strategy}>
+      {children}
+    </SortableContext>
+  );
+}
 
 const EMPTY_PROVIDER_ENTRIES: ReadonlyMap<string, SidebarProviderEntry> = new Map();
 const EMPTY_THREADS: readonly EnvironmentThreadShell[] = [];
@@ -618,7 +666,7 @@ function useSidebarThreads(input: {
     visibleCount: settledVisibleCount,
   });
   const listedSettledThreads = settledThreads.filter(olderSettledShelf.isListed);
-  useOlderSettledShelfGrowth(olderSettledShelf, listedSettledThreads);
+  const olderSettledFailed = useOlderSettledShelfGrowth(olderSettledShelf, listedSettledThreads);
   const settledCount = settledThreads.length + olderSettledShelf.unloadedCount();
   const visibleSettledThreads = (() => {
     const visible = listedSettledThreads.slice(0, settledVisibleCount);
@@ -711,6 +759,7 @@ function useSidebarThreads(input: {
     settledVisibleCount,
     settledCount,
     olderSettledShelf,
+    olderSettledFailed,
     hiddenSettledCount: Math.max(0, settledCount - visibleSettledThreads.length),
     showMoreSettled: () =>
       setSettledTail((current) => ({
@@ -1445,6 +1494,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       }
       if (
         draftTerminalLabel(session, draftTerminalLabels) === null &&
+        !hasPendingKeys(draftKey) &&
         !composerDraftHasUserContent(store.draftsByThreadKey[draftKey])
       ) {
         continue;
@@ -1606,6 +1656,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     settledVisibleCount,
     settledCount,
     olderSettledShelf,
+    olderSettledFailed,
     hiddenSettledCount,
     showMoreSettled,
     settledShelfExpanded,
@@ -2391,17 +2442,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           activeThreads,
           workingShelfEnabled,
         });
-  const sidebarSortingStrategy = createSidebarSortingStrategy({
-    items: sidebarListItems,
-    enabled: !isContextDrag,
-    boundaryLabelHeight: SIDEBAR_DRAG_LABEL_HEIGHT,
-    settledOrder: draggedSettledOrder,
-    ...(draggedActiveOrder === undefined ? {} : { activeOrder: draggedActiveOrder }),
-    settledExpanded: settledShelfExpanded,
-    settledVisibleCount,
-    routeThreadKey: routeRowThreadKey,
-    snoozedThreadCount: snoozedThreads.length,
-  });
   const draggedThreadKey = dragState?.activeKey;
   const draggedFromSection = dragState?.activeSection;
   const dragActivationY = dragState?.activationY;
@@ -3717,8 +3757,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         };
   const renderThreadColumn = (
     listItems: readonly SidebarListItem[],
-    // Built where the list is, so the compiler keeps it stable for dnd-kit's identity check.
-    columnSortableIds: string[],
     options: {
       readonly drafts?: boolean;
       readonly search?: boolean;
@@ -3812,6 +3850,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         ) : null}
         {/* A scope can hide every active thread; say so even when its project still has settled ones. */}
         {!isSearchingThreads &&
+        draftIds.length === 0 &&
         !hasProjectFolders &&
         visibleDraftSessionCount === 0 &&
         pinnedThreads.length +
@@ -3880,7 +3919,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               onDragOver={handleThreadDragOver}
               onDragEnd={handleThreadDragEnd}
             >
-              <SortableContext items={columnSortableIds} strategy={sidebarSortingStrategy}>
+              <SidebarSortableContext
+                items={listItems}
+                enabled={!isContextDrag}
+                settledOrder={draggedSettledOrder}
+                activeOrder={draggedActiveOrder}
+                settledExpanded={settledShelfExpanded}
+                settledVisibleCount={settledVisibleCount}
+                routeThreadKey={routeRowThreadKey}
+                snoozedThreadCount={snoozedThreads.length}
+                boundaryLabelHeight={SIDEBAR_DRAG_LABEL_HEIGHT}
+              >
                 <ul
                   ref={attachTreeRef}
                   // Presentation flattens VoiceOver's list interaction boundary while preserving descendant
@@ -3945,6 +3994,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         settlementSupported: serverConfigs.has(thread.environmentId),
                         snoozeSupported: serverConfigs.has(thread.environmentId),
                         pinningSupported: serverConfigs.has(thread.environmentId),
+                        multiplePullRequestsSupported: serverConfigs.has(thread.environmentId),
                         titleRegenerationSupported: serverConfigs.has(thread.environmentId),
                         isPinned: thread.pinnedAt != null,
                         dropVerb:
@@ -4030,7 +4080,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         return renderThreadStack(node, section, folderRow);
                       }
                       return (
-                        <SortableThreadRow
+                        <MemoSortableThreadRow
                           key={threadKey}
                           sortableId={threadKey}
                           contextDrag={isContextDrag}
@@ -4290,7 +4340,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         onClick={() => {
                           if (olderSettledShelf.loading) return;
                           olderSettledShelf.retry();
-                          showMoreSettled();
+                          // A failed page was already counted when it was first asked for.
+                          if (!olderSettledFailed) showMoreSettled();
                         }}
                         className="flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground aria-disabled:cursor-default"
                       >
@@ -4298,7 +4349,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         <ChevronDownIcon aria-hidden className="size-4 shrink-0" />
                         {olderSettledShelf.loading
                           ? gt("Loading")
-                          : olderSettledShelf.failed
+                          : olderSettledFailed
                             ? gt("Could not load older threads. Retry")
                             : gt(
                                 "{count, plural, one {Show {count} more} other {Show {count} more}}",
@@ -4310,7 +4361,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                     </li>
                   ) : null}
                 </ul>
-              </SortableContext>
+              </SidebarSortableContext>
             </SidebarListDnd>
           </TooltipProvider>
         ) : null}
@@ -4328,10 +4379,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         showMore={{
           count: Math.min(hiddenSettledCount, SETTLED_TAIL_PAGE_COUNT),
           loading: olderSettledShelf.loading,
-          failed: olderSettledShelf.failed,
+          failed: olderSettledFailed,
           run: () => {
             olderSettledShelf.retry();
-            showMoreSettled();
+            if (!olderSettledFailed) showMoreSettled();
           },
         }}
         onUnsettle={(thread) => {
@@ -4347,7 +4398,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         {sidebarSearchRegion.searchRow}
       </SidebarGroup>
     );
-  const sortableIds = sidebarListItems.map(sidebarListItemId);
   const tabbed = sidebarSectionsLayout === "tabs";
   const tabItemsIdle = tabbed
     ? sidebarListItems.filter((item) =>
@@ -4364,9 +4414,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const tabItemsSnoozed = tabbed
     ? sidebarListItems.filter((item) => item.kind === "thread" && item.section === "snoozed")
     : EMPTY_SIDEBAR_LIST_ITEMS;
-  const tabSortableIdsIdle = tabItemsIdle.map(sidebarListItemId);
-  const tabSortableIdsWorking = tabItemsWorking.map(sidebarListItemId);
-  const tabSortableIdsSnoozed = tabItemsSnoozed.map(sidebarListItemId);
   const sidebarTabs = workingShelfEnabled ? SIDEBAR_TABS : SIDEBAR_TABS_WITHOUT_WORKING;
   const chosenTab = followedRoute.tab ?? storedTab;
   // Search results replace the Idle column, so a query keeps that tab in front until it clears.
@@ -4417,13 +4464,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               active={activeTab}
               columns={{
                 // The tabs share the outer DndContext, so the tab and Settled drop targets see every row.
-                idle: renderThreadColumn(tabItemsIdle, tabSortableIdsIdle, { dnd: false }),
-                working: renderThreadColumn(tabItemsWorking, tabSortableIdsWorking, {
+                idle: renderThreadColumn(tabItemsIdle, { dnd: false }),
+                working: renderThreadColumn(tabItemsWorking, {
                   drafts: false,
                   search: false,
                   dnd: false,
                 }),
-                snoozed: renderThreadColumn(tabItemsSnoozed, tabSortableIdsSnoozed, {
+                snoozed: renderThreadColumn(tabItemsSnoozed, {
                   drafts: false,
                   search: false,
                   dnd: false,
@@ -4448,7 +4495,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             className="min-h-full"
             fixedHeader={sidebarFixedHeader}
           >
-            {renderThreadColumn(sidebarListItems, sortableIds)}
+            {renderThreadColumn(sidebarListItems)}
           </SidebarContent>
           <SidebarChromeFooter settled={settledButton} />
         </>

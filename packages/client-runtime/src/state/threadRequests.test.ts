@@ -15,7 +15,10 @@ import {
 import { describe, expect, it, vi } from "vite-plus/test";
 import { Atom, AtomRegistry, AsyncResult } from "effect/reactivity";
 import * as Cause from "effect/Cause";
-import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
+import {
+  applyOrchestrationV2ProjectionEvent,
+  getProjectionArrayReplacementIndex,
+} from "./orchestrationV2Projection.ts";
 import { v2Now, v2Projection, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import {
   createQuestionHistoryProjector,
@@ -24,11 +27,14 @@ import {
   derivePendingThreadRequests,
   declinePendingApprovals,
   sendApprovalFeedback,
+  pushHooksApprovalRows,
   makeThreadRequestsResolvedAnnouncer,
   onThreadRequestsResolved,
+  appendUnsentAnswers,
   pruneResolvedUserInputDrafts,
   resolvedQuestionDraftKeys,
   seedUserInputDraftAnswers,
+  unsentCustomAnswers,
   userInputDraftKey,
   type ApprovalResponder,
   type ThreadRequestsResolved,
@@ -133,6 +139,62 @@ describe("declining approvals before sending", () => {
   });
 });
 
+describe("a push hooks approval", () => {
+  const pushHooks = {
+    branch: "feature/greeting",
+    files: [".husky/pre-push"],
+    commands: [{ name: "checks", command: "pnpm run checks" }],
+  };
+  const pending = (item: { readonly pushHooks: typeof pushHooks } | { readonly appName: string }) =>
+    derivePendingThreadRequests({
+      runtimeRequests: [{ ...projection.runtimeRequests[0]!, kind: "mcp-elicitation" }],
+      turnItems: [
+        {
+          id: TurnItemId.make("push-hooks-approval-item"),
+          threadId: v2Projection.thread.id,
+          runId: null,
+          nodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 0,
+          status: "waiting",
+          title: null,
+          startedAt: v2Now,
+          completedAt: null,
+          updatedAt: v2Now,
+          type: "approval_request",
+          requestId,
+          requestKind: "mcp-elicitation",
+          prompt: "Push feature/greeting and run this repository's hook file .husky/pre-push?",
+          ...item,
+        },
+      ],
+    }).approvals[0]!;
+
+  it("carries what T3 Code names and no app, and another server's request its app", () => {
+    const own = pending({ pushHooks });
+    expect(own.pushHooks).toEqual(pushHooks);
+    expect(own).not.toHaveProperty("appName");
+    expect(own.detail).toBe(
+      "Push feature/greeting and run this repository's hook file .husky/pre-push?",
+    );
+
+    const other = pending({ appName: "deploys" });
+    expect(other.appName).toBe("deploys");
+    expect(other).not.toHaveProperty("pushHooks");
+  });
+
+  it("lists the branch, then each hook file and configured hook", () => {
+    expect(pushHooksApprovalRows(pushHooks)).toEqual([
+      { label: "Branch", code: "feature/greeting" },
+      { label: "Hook file", code: ".husky/pre-push" },
+      { label: "Configured hook", name: "checks", code: "pnpm run checks" },
+    ]);
+  });
+});
+
 describe("pruning resolved user input drafts", () => {
   const answered = userInputDraftKey("env", "thread", "answered");
   const pending = userInputDraftKey("env", "thread", "pending");
@@ -177,6 +239,27 @@ describe("resolved question draft keys", () => {
       key("pending-2", "first"),
       key("answered", "first"),
     ]);
+  });
+});
+
+describe("returning unsent answers", () => {
+  it("takes only the typed answers of the unanswered requests on that thread", () => {
+    const drafts = {
+      [userInputDraftKey("env", "thread", "stopped")]: {
+        color: { customAnswer: "  Deep teal " },
+        size: { selectedOptionValues: ["Large"] },
+      },
+      [userInputDraftKey("env", "thread", "answered")]: { color: { customAnswer: "Red" } },
+      [userInputDraftKey("env", "thread-2", "stopped")]: { color: { customAnswer: "Blue" } },
+    };
+    expect(unsentCustomAnswers(drafts, "env", "thread", ["stopped"])).toEqual(["Deep teal"]);
+  });
+
+  it("puts them after the composer's own text", () => {
+    expect(appendUnsentAnswers("", ["Deep teal"])).toBe("Deep teal");
+    expect(appendUnsentAnswers("my draft\n", ["Deep teal", "Large"])).toBe(
+      "my draft\n\nDeep teal\n\nLarge",
+    );
   });
 });
 
@@ -559,6 +642,7 @@ describe("question history through exact row replacements", () => {
     const whileOverlaid = step(updated(current, assistantItem(2, "Hello there")));
     expect(whileOverlaid[0]).toBe(answered[0]);
     expect(whileOverlaid[3]).toBe(answered[3]);
+    expect(getProjectionArrayReplacementIndex(answered, whileOverlaid)).toBe(2);
 
     const changedAnswer = step({
       ...current,

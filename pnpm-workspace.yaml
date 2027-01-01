@@ -107,6 +107,7 @@ overrides:
   # Pin every patched package, including transitive dependencies, so lockfile-free
   # release installs cannot drift past the patch. Update these with patchedDependencies.
   react-native-image-viewing: 0.2.2
+  "@react-native/normalize-colors": 0.88.1
   mdast-util-math: 3.0.0
   micromark-extension-llm-math: 3.1.0
   micromark: 4.0.2
@@ -115,7 +116,7 @@ overrides:
   expo-audio: 58.0.11
   expo-network: 58.0.4
   "@clerk/expo-native-components": 0.4.4
-  "@cursor/sdk": 1.4.2
+  "@cursor/sdk": 1.5.5
   expo-sharing: 58.0.22
   expo-widgets: 58.0.27
   "@ff-labs/fff-node": 0.11.0
@@ -134,6 +135,7 @@ overrides:
   react-native-svg: 15.16.1
   app-builder-lib: 26.16.1
   electron-updater: 6.8.9
+  "@opencode-ai/sdk": 1.15.13
   expo-modules-core: 58.0.30
   # Keep jsdom's optional peer consistent so Vite+ has one test-runner instance.
   "@exodus/bytes>@noble/hashes": "1.8.0"
@@ -279,10 +281,9 @@ patchedDependencies:
   # Electron net requests never emit "socket", so upstream's idle timeout never fires and a
   # stalled update download hangs forever.
   electron-updater@6.8.9: patches/electron-updater@6.8.9.patch
-  # Local agents honor the attribution settings in the user's Cursor CLI cli-config.json, stream
-  # shell output while it runs, expose agent.resume() (the protocol's ResumeAction), and offer
-  # background shells to the host so they can outlive the run.
-  "@cursor/sdk@1.4.2": patches/@cursor__sdk@1.4.2.patch
+  # Preserve resume for runs saved before 1.5.4. Report startup phases and keep background
+  # shells alive for the host. Refresh model lists on a miss and clone marketplace caches sparsely.
+  "@cursor/sdk@1.5.5": patches/@cursor__sdk@1.5.5.patch
   # A failed Artifacts.cached effect hangs every later caller: https://github.com/alchemy-run/alchemy/issues/2981
   alchemy@2.0.0-beta.85: patches/alchemy@2.0.0-beta.85.patch
   # Android: a marker orient other than "auto" or a number (auto-start-reverse) no longer throws.
@@ -291,6 +292,15 @@ patchedDependencies:
   react-native-pdf-jsi@6.1.0: patches/react-native-pdf-jsi@6.1.0.patch
   # The MCP Events extension (SEP-3415) on effect/ai, until Effect ships it.
   effect@4.1.5: patches/effect@4.1.5.patch
+  # The v2 SSE reader rescanned its whole buffer on every chunk, so one large OpenCode event
+  # (tens of MB) blocked the server's event loop for seconds; it now scans only new text.
+  "@opencode-ai/sdk@1.15.13": patches/@opencode-ai__sdk@1.15.13.patch
+  # Every translated string reparsed its message and re-resolved its locale on each render, which
+  # crosses JNI on Android and stalled taps for seconds; cache both per locale.
+  "@generaltranslation/icu@0.1.2": patches/@generaltranslation__icu@0.1.2.patch
+  # Android: a color cache hit no longer deletes and re-adds its entry, which stalled renders of
+  # SVG icons on Hermes.
+  "@react-native/normalize-colors@0.88.1": patches/@react-native__normalize-colors@0.88.1.patch
 
 # Unmet peers fail resolution, so a pin outside a dependency's peer range is
 # caught when the lockfile changes instead of scrolling past as a warning.
@@ -336,12 +346,12 @@ minimumReleaseAgeExclude:
   - "@anthropic-ai/claude-agent-sdk@0.3.321"
   - "@pierre/diffs@1.7.0-beta.4"
   - "@pierre/highlights@0.5.0"
-  - "@cursor/sdk-darwin-arm64@1.4.1"
-  - "@cursor/sdk-darwin-x64@1.4.1"
-  - "@cursor/sdk-linux-arm64@1.4.1"
-  - "@cursor/sdk-linux-x64@1.4.1"
-  - "@cursor/sdk-win32-x64@1.4.1"
-  - "@cursor/sdk@1.4.1"
+  - "@cursor/sdk-darwin-arm64@1.5.5"
+  - "@cursor/sdk-darwin-x64@1.5.5"
+  - "@cursor/sdk-linux-arm64@1.5.5"
+  - "@cursor/sdk-linux-x64@1.5.5"
+  - "@cursor/sdk-win32-x64@1.5.5"
+  - "@cursor/sdk@1.5.5"
   - "@effect/atom-react@4.1.5"
   - "@effect/graphql-generator@4.1.5"
   - "@effect/openapi-generator@4.1.5"

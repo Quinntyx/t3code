@@ -10,6 +10,10 @@ import {
   type ThreadContextRecord,
 } from "@t3tools/contracts";
 
+import type { Nodes } from "mdast";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
+
 import { expandAssistantCitationsForProvider } from "./assistantCitations.ts";
 import { replaceThreadLinks, threadLinkCandidates } from "./threadLinks.ts";
 
@@ -153,6 +157,45 @@ export interface ComposerContextReferenceOccurrence {
   source: string;
   start: number;
   end: number;
+}
+
+function createMarkdownParser() {
+  return unified().use(remarkParse);
+}
+let markdownParser: ReturnType<typeof createMarkdownParser> | undefined;
+
+// Parsed rather than matched: a fence ends with its list item or blockquote, and a four-space
+// indent is not one.
+function markdownExclusionRanges(markdown: string) {
+  const ranges: Array<{ start: number; end: number }> = [];
+  // Remark omits the leading BOM from its offsets.
+  const sourceOffset = markdown.startsWith("\uFEFF") ? 1 : 0;
+  const visit = (node: Nodes) => {
+    if (
+      node.type === "code" ||
+      node.type === "link" ||
+      node.type === "linkReference" ||
+      node.type === "image" ||
+      node.type === "imageReference"
+    ) {
+      const position = node.position;
+      if (position?.start.offset === undefined || position.end.offset === undefined) return;
+      ranges.push({
+        start: position.start.offset + sourceOffset,
+        end: position.end.offset + sourceOffset,
+      });
+      return;
+    }
+    if ("children" in node) {
+      for (const child of node.children) visit(child);
+    }
+  };
+  visit((markdownParser ??= createMarkdownParser()).parse(markdown));
+  return ranges;
+}
+
+export function markdownLinkExclusionRanges(markdown: string) {
+  return markdownExclusionRanges(markdown);
 }
 
 export function collectComposerContextReferences(

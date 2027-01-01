@@ -27,6 +27,7 @@ import {
   latestRunError,
   launchModelSelection,
   readLatestMessages,
+  readOutputSchema,
   resolveProject,
   threadCommand,
   type ThreadTools,
@@ -136,6 +137,118 @@ it.effect("list includes delegated threads across pages and still leaves out sub
     assert.deepStrictEqual(
       listed.map((entry) => entry.threadId),
       ["root", "delegated"],
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        NetService.layer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+      ),
+    ),
+  ),
+);
+
+it.effect("list --json lists every pull request linked to a thread, not the 5-entry preview", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-list-prs-" });
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port: 3_773,
+      }),
+    });
+    const projectId = ProjectId.make("project-1");
+    const numbers = [1, 2, 3, 4, 5, 6, 7, 8];
+    const entry = (number: number) => ({
+      host: "github.com",
+      repository: "acme/app",
+      number,
+      url: `https://github.com/acme/app/pull/${number}`,
+      source: "agent",
+      state: "open",
+      watching: false,
+      watchStartedAt: null,
+    });
+    // The server previews at most 5 open pull requests in thread results.
+    const thread = {
+      threadId: "thread-1",
+      projectId,
+      title: "Stack",
+      createdBy: "user",
+      creationSource: "web",
+      status: "idle",
+      latestRunId: null,
+      providerInstanceId: "codex",
+      model: "test",
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      linkedPullRequest: null,
+      pullRequests: numbers.slice(0, 5).map(entry),
+      pullRequestCount: numbers.length,
+      openPullRequestCount: numbers.length,
+      settled: false,
+      settledAt: null,
+      snoozed: false,
+      snoozedUntil: null,
+      parentThreadId: null,
+      relationshipToParent: null,
+      itemCount: 0,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
+      Effect.succeed({
+        call: (tool) => {
+          if (tool === "t3_project_list")
+            return Effect.succeed({
+              structuredContent: {
+                projects: [{ id: projectId, title: "Project", workspaceRoot: baseDir }],
+                nextCursor: null,
+              },
+            });
+          if (tool === "t3_thread_list")
+            return Effect.succeed({
+              structuredContent: {
+                projectId,
+                currentThreadId: null,
+                threads: [thread],
+                nextCursor: null,
+                total: 1,
+              },
+            });
+          if (tool === "list_thread_pull_requests")
+            return Effect.succeed({
+              structuredContent: {
+                pullRequests: numbers.map(entry),
+                chains: [],
+                nextCursor: null,
+                total: numbers.length,
+              },
+            });
+          return Effect.die(`unexpected ${tool} call`);
+        },
+      }),
+    );
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+      "list",
+      "--project",
+      projectId,
+      "--json",
+      "--base-dir",
+      baseDir,
+    ]);
+    const listed = JSON.parse(String((yield* TestConsole.logLines).at(-1))) as Array<{
+      pullRequests?: Array<{ number: number }>;
+    }>;
+    assert.deepStrictEqual(
+      (listed[0]?.pullRequests ?? []).map((pr) => pr.number).toSorted((a, b) => a - b),
+      numbers,
     );
   }).pipe(
     Effect.scoped,
@@ -524,17 +637,64 @@ it.effect("start rejects a repeated --option before reaching the server", () =>
   ),
 );
 
-/** Serves t3_thread_read pages the way the server does: positions count every item. */
+it.effect("--output-schema reads a ~/ path from the home directory", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-schema-" });
+    yield* fs.writeFileString(path.join(home, "schema.json"), '{"type":"object"}');
+
+    const output = yield* readOutputSchema(Option.some("~/schema.json")).pipe(
+      Effect.provideService(HostProcess.HomeDirectory, home),
+    );
+
+    assert.deepStrictEqual(output, { outputSchema: { type: "object" } });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("show counts the replacement reply even when a withdrawn draft sorts last", () =>
+  Effect.gen(function* () {
+    const message = { type: "assistant_message", status: "completed", text: "" };
+    const items = [
+      { ...message, position: 0 },
+      { ...message, position: 1, status: "cancelled", text: "Partial" },
+      { ...message, position: 2, text: "Recovered" },
+      { ...message, position: 3, status: "cancelled" },
+    ];
+    const { tools } = scriptedTools({
+      t3_thread_read: [{ thread: { itemCount: items.length } }, { items, hasMore: false }],
+    });
+    const { messages } = yield* readLatestMessages(tools, threadId, 3);
+    assert.deepStrictEqual(
+      messages.map((item) => item.text),
+      ["", "Partial", "Recovered"],
+    );
+  }),
+);
+
+/** Serves t3_thread_read pages the way the server does: positions count every item, and a cursorless read is the newest page. */
 const timelineTools = (types: ReadonlyArray<string>) => {
   const items = types.map((type, position) => ({ position, itemId: `item-${position}`, type }));
   const served: Array<number> = [];
   const call = ((_tool: string, input: unknown) => {
     const args = input as { readonly afterPosition?: number; readonly limit: number };
+    const isMessage = (item: (typeof items)[number]) =>
+      ["user_message", "assistant_message", "proposed_plan"].includes(item.type);
+    if (args.afterPosition === undefined) {
+      const page = items.filter(isMessage).slice(-args.limit);
+      served.push(page.length);
+      return Effect.succeed({
+        thread: { itemCount: items.length },
+        items: page,
+        nextPosition: null,
+        hasMore: false,
+      });
+    }
     // Scanning one match past the page keeps reads of huge fixtures linear.
     const matching: typeof items = [];
-    for (let position = (args.afterPosition ?? -1) + 1; position < items.length; position++) {
+    for (let position = args.afterPosition + 1; position < items.length; position++) {
       const item = items[position]!;
-      if (["user_message", "assistant_message", "proposed_plan"].includes(item.type)) {
+      if (isMessage(item)) {
         matching.push(item);
         if (matching.length > args.limit) break;
       }

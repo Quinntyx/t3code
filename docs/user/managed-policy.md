@@ -255,6 +255,11 @@ so restart T3 Code after that.
   Browser tabs stream from it instead, and port forwarding and **Open on this device** are
   unavailable. This wins over the user's
   [Preview tunnel setting](./remote-access.md#browser-on-a-remote-environment).
+- `linkedEnvironments: false`: disables [linked environments](./remote-access.md#link-another-environment),
+  including existing links: T3 Code stops reading, waiting on, or interrupting threads through them
+  and stops checking whether linked machines are reachable. Users can still unlink and revoke access.
+  Policies that lock the older `linkedEnvironmentsEnabled` setting to `false` keep working and mean
+  the same.
 - `telemetry: false`: the server and desktop app send no [product usage data](./telemetry.md) or
   relay connection traces. A policy cannot turn them on. A browser that opens the server, such as
   app.t3.codes, still sends its own relay traces.

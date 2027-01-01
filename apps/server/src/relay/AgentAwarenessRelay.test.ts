@@ -172,18 +172,21 @@ const makeTestRelay = Effect.fnUntraced(function* (
     readonly readShell?: (threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null>;
     readonly domainEvents?: Stream.Stream<OrchestrationV2DomainEvent>;
     readonly catchUpThreads?: ReadonlyArray<OrchestrationV2ThreadShell>;
+    readonly sharedValues?: Map<string, Uint8Array>;
   } = {},
 ) {
-  const values = new Map<string, Uint8Array>(
-    options.linked === false
-      ? []
-      : [
-          [PUBLISH_AGENT_ACTIVITY_SECRET, new TextEncoder().encode("true")],
-          [RELAY_URL_SECRET, new TextEncoder().encode("https://relay.example.test")],
-          [RELAY_ISSUER_SECRET, new TextEncoder().encode("https://relay.example.test")],
-          [RELAY_ENVIRONMENT_CREDENTIAL_SECRET, new TextEncoder().encode("credential-1")],
-        ],
-  );
+  const values =
+    options.sharedValues ??
+    new Map<string, Uint8Array>(
+      options.linked === false
+        ? []
+        : [
+            [PUBLISH_AGENT_ACTIVITY_SECRET, new TextEncoder().encode("true")],
+            [RELAY_URL_SECRET, new TextEncoder().encode("https://relay.example.test")],
+            [RELAY_ISSUER_SECRET, new TextEncoder().encode("https://relay.example.test")],
+            [RELAY_ENVIRONMENT_CREDENTIAL_SECRET, new TextEncoder().encode("credential-1")],
+          ],
+    );
   const secretReads: string[] = [];
   const secrets = ServerSecretStore.ServerSecretStore.of({
     get: (name) =>
@@ -538,6 +541,84 @@ describe("AgentAwarenessRelay", () => {
         assert.equal(publications.length, 2);
         assert.equal(publications[1]?.state?.phase, "completed");
       }),
+  );
+
+  it.effect("reads a tool completion only when it can end background work", () =>
+    Effect.gen(function* () {
+      const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+      const pulls = yield* Queue.unbounded<void>();
+      const { relay, shellReads, currentShell, publications } = yield* makeTestRelay({
+        domainEvents: Stream.fromEffectRepeat(
+          Queue.offer(pulls, undefined).pipe(Effect.andThen(Queue.take(events))),
+        ),
+      });
+      yield* relay.start();
+      yield* Queue.take(pulls);
+      const send = (event: OrchestrationV2DomainEvent) =>
+        Queue.offer(events, event).pipe(
+          Effect.andThen(Queue.take(pulls)),
+          Effect.andThen(relay.drain),
+        );
+      const now = yield* DateTime.now;
+      const runId = RunId.make("run:foreground");
+      const base = { threadId: THREAD_ID, occurredAt: now };
+      const tool = {
+        ...base,
+        id: EventId.make("event:command"),
+        type: "turn-item.updated",
+        payload: {
+          id: TurnItemId.make("command"),
+          type: "command_execution",
+          threadId: THREAD_ID,
+          runId,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          title: null,
+          input: "pwd",
+          status: "completed",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        },
+      } satisfies OrchestrationV2DomainEvent;
+      const run = {
+        ...base,
+        id: EventId.make("event:running"),
+        type: "run.updated",
+        payload: {
+          id: runId,
+          threadId: THREAD_ID,
+          ordinal: 1,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          modelSelection: shell().modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("message:run"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "running",
+          requestedAt: now,
+          startedAt: now,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      } satisfies OrchestrationV2DomainEvent;
+      yield* send(tool);
+      assert.lengthOf(shellReads, 1);
+      yield* send(run);
+      yield* send(tool);
+      assert.lengthOf(shellReads, 2);
+      yield* send({ ...run, payload: { ...run.payload, status: "completed", completedAt: now } });
+      yield* Ref.set(currentShell, shell({ status: "completed" }));
+      yield* send(tool);
+      yield* TestClock.adjust("5 seconds");
+      yield* relay.drain;
+      assert.equal(publications.at(-1)?.state?.phase, "completed");
+    }),
   );
 
   it.effect("republishes a completed parent for its waiting child after a relink", () =>
@@ -1211,6 +1292,73 @@ describe("AgentAwarenessRelay", () => {
     ),
   );
 });
+
+const runTerminalRestartCase = (phase: "completed" | "failed") =>
+  Effect.gen(function* () {
+    let relayReachable = true;
+    const respond = () =>
+      relayReachable
+        ? Response.json({ ok: true, deliveries: [] })
+        : new Response("unavailable", { status: 503 });
+    const encode = (value: string) => new TextEncoder().encode(value);
+    const sharedValues = new Map<string, Uint8Array>([
+      [PUBLISH_AGENT_ACTIVITY_SECRET, encode("true")],
+      [RELAY_URL_SECRET, encode("https://relay.example.test")],
+      [RELAY_ISSUER_SECRET, encode("https://relay.example.test")],
+      [RELAY_ENVIRONMENT_CREDENTIAL_SECRET, encode("credential-1")],
+    ]);
+    const completedAt = yield* DateTime.now;
+    const terminalShell = shell({
+      status: phase,
+      latestRunId: RunId.make("run-1"),
+      latestRunCompletedAt: completedAt,
+      updatedAt: completedAt,
+    });
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const before = yield* makeTestRelay({ respond, sharedValues });
+        yield* before.relay.publishThread(THREAD_ID);
+        relayReachable = false;
+        yield* Ref.set(before.currentShell, terminalShell);
+        yield* before.relay.publishThread(THREAD_ID);
+        yield* TestClock.adjust("5 seconds");
+        yield* before.relay.drain;
+        assert.equal(before.publications[0]?.state?.phase, "running");
+        assert.equal(before.publications.at(-1)?.state?.phase, phase);
+      }),
+    );
+
+    // Ensure the restarted relay initializes with startedAt > completedAt so startup
+    // cannot rely on terminalWorkSinceStart and must reconcile from persisted state.
+    yield* TestClock.adjust("1 second");
+    relayReachable = true;
+    const after = yield* makeTestRelay({ respond, sharedValues });
+    yield* Ref.set(after.currentShell, terminalShell);
+    yield* after.relay.start();
+    yield* TestClock.adjust("1 second");
+    yield* after.relay.drain;
+    yield* TestClock.adjust("5 seconds");
+    yield* after.relay.drain;
+    assert.deepEqual(
+      after.publications.map((publication) => publication.state?.phase ?? null),
+      [phase],
+    );
+
+    const again = yield* makeTestRelay({ respond, sharedValues });
+    yield* Ref.set(again.currentShell, terminalShell);
+    yield* again.relay.start();
+    yield* TestClock.adjust("6 seconds");
+    yield* again.relay.drain;
+    assert.equal(again.publications.length, 0);
+  });
+
+it.effect("sends an unconfirmed completed update after a restart", () =>
+  runTerminalRestartCase("completed"),
+);
+
+it.effect("sends an unconfirmed failed update after a restart", () =>
+  runTerminalRestartCase("failed"),
+);
 
 it.effect("catches up after startup without polling after success", () =>
   Effect.gen(function* () {

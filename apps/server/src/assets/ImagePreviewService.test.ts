@@ -70,6 +70,7 @@ describe("ImagePreviewService", () => {
               undefined,
               undefined,
               "GET",
+              false,
               1200,
             ),
           );
@@ -100,6 +101,7 @@ describe("ImagePreviewService", () => {
               undefined,
               undefined,
               "GET",
+              false,
               1200,
             ),
           );

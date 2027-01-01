@@ -4,11 +4,11 @@ import {
   fileAttachmentTooLargeMessage,
 } from "@t3tools/client-runtime/state/attachments";
 import {
-  isProviderSendTurnSupportedImageMimeType,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
 } from "@t3tools/contracts";
+import { imageMimeType } from "@t3tools/shared/image";
 import * as Schema from "effect/Schema";
 import type { ResolvedSharePayload, SharePayload } from "expo-sharing";
 import { msg } from "gt-react-native";
@@ -223,11 +223,16 @@ async function releaseOwnedFiles(
   }
 }
 
+function nonBlankName(name: string | null | undefined): string | undefined {
+  return name?.trim() ? name : undefined;
+}
+
 function fallbackName(uri: string, index: number, mimeType: string): string {
   try {
     const pathName = new URL(uri).pathname.split("/").findLast((segment) => segment.length > 0);
-    if (pathName) {
-      return decodeURIComponent(pathName);
+    const name = pathName && nonBlankName(decodeURIComponent(pathName));
+    if (name) {
+      return name;
     }
   } catch {}
   const family = mimeType.split("/")[0]?.toLowerCase();
@@ -292,12 +297,11 @@ export async function buildIncomingShareDraft(input: {
       payload.mimeType ??
       (payload.shareType === "image" ? "image/png" : "application/octet-stream")
     ).toLowerCase();
+    const name =
+      nonBlankName(resolved?.originalName) ??
+      nonBlankName(payload.originalName) ??
+      fallbackName(uri, index, mimeType);
     if (payload.shareType !== "image") {
-      const sharedFileName =
-        typeof payload.originalName === "string" && payload.originalName.trim().length > 0
-          ? payload.originalName
-          : undefined;
-      const name = resolved?.originalName ?? sharedFileName ?? fallbackName(uri, index, mimeType);
       if (!uri) {
         warnings.push(m(msg("One shared file could not be read.")));
         continue;
@@ -385,11 +389,12 @@ export async function buildIncomingShareDraft(input: {
       await releaseOwnedFiles(input.fileReader, [uri, payload.value]);
       continue;
     }
-    if (!isProviderSendTurnSupportedImageMimeType(mimeType)) {
+    const supportedImageMimeType = imageMimeType({ name, mimeType });
+    if (supportedImageMimeType === null) {
       warnings.push(
         m(
           msg("''{name}'' is not a supported image type.", {
-            name: resolved?.originalName ?? fallbackName(uri, index, mimeType),
+            name,
           }),
         ),
       );
@@ -404,28 +409,30 @@ export async function buildIncomingShareDraft(input: {
       warnings.push(
         m(
           msg("''{name}'' exceeds the 10 MB attachment limit.", {
-            name: resolved.originalName ?? fallbackName(uri, index, mimeType),
+            name,
           }),
         ),
       );
       await releaseOwnedFiles(input.fileReader, [uri, payload.value]);
       continue;
     }
-
-    const name = resolved?.originalName ?? fallbackName(uri, index, mimeType);
     let persistedImageUri: string | undefined;
     let retainedImageUri: string | undefined;
     try {
       const sharedBase64 = await input.fileReader.readBase64(uri);
       // Use already-read bytes because native image loaders may not read the provider's file.
       const fitted = await fitComposerImage({
-        uri: `data:${mimeType};base64,${sharedBase64}`,
-        mimeType,
+        uri: `data:${supportedImageMimeType};base64,${sharedBase64}`,
+        mimeType: supportedImageMimeType,
         base64: sharedBase64,
       });
       const base64 = fitted?.base64 ?? sharedBase64;
       const decodedSize = estimateBase64ByteSize(base64);
-      if (decodedSize <= 0 || decodedSize > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
+      if (decodedSize <= 0) {
+        warnings.push(m(msg("''{name}'' is empty or could not be read.", { name })));
+        continue;
+      }
+      if (decodedSize > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
         warnings.push(m(msg("''{name}'' exceeds the 10 MB attachment limit.", { name })));
         continue;
       }
@@ -444,7 +451,7 @@ export async function buildIncomingShareDraft(input: {
           id: `${input.id}-image-${index}`,
           type: "image",
           name,
-          mimeType,
+          mimeType: supportedImageMimeType,
           sizeBytes,
           fileUri: persistedImageUri,
           previewUri: persistedImageUri,
@@ -452,12 +459,12 @@ export async function buildIncomingShareDraft(input: {
         retainedImageUri = persistedImageUri;
         continue;
       }
-      const dataUrl = `data:${mimeType};base64,${base64}`;
+      const dataUrl = `data:${supportedImageMimeType};base64,${base64}`;
       attachments.push({
         id: `${input.id}-image-${index}`,
         type: "image",
         name,
-        mimeType,
+        mimeType: supportedImageMimeType,
         sizeBytes: decodedSize,
         dataUrl,
         // Data-backed previews outlive temporary share files and App Group entries.

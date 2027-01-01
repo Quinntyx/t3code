@@ -795,9 +795,10 @@ function IssueRoute({ params }: { readonly params: IssueParams }) {
               >
                 <IssueCommentComposer
                   ownerKey={`issue-comment:${issueParamsKey(params)}`}
+                  environmentId={target.environmentId}
+                  issueUrl={detail.url}
                   label={issue?.displayKey ?? params.issueKey}
                   blocked={commentBlocked}
-                  posting={busy === "comment"}
                   bottomInset={composerBottomInset}
                   contentMaxWidth={contentMaxWidth}
                   onSubmit={submitComment}

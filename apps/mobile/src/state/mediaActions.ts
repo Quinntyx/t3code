@@ -59,7 +59,10 @@ const MEDIA_TASK_FAILURE_TITLES = {
 export function useMediaActions(
   source: MediaActionsSource | undefined,
   onOpenFile?: () => void,
-  options?: { readonly getSaveImageSignal: () => AbortSignal },
+  options?: {
+    /** Lets a started save finish after the viewer closes; only its result UI stops with unmount. */
+    readonly keepSavingAfterClose?: boolean;
+  },
 ) {
   const navigation = useNavigation();
   const gt = useGT();
@@ -88,14 +91,17 @@ export function useMediaActions(
 
   const run = (
     kind: MediaTask,
-    task: (source: MediaActionsSource, signal: AbortSignal) => Promise<void>,
+    task: (source: MediaActionsSource, signal: AbortSignal, mounted: AbortSignal) => Promise<void>,
   ) => {
     if (!source || controller.current || !canReadHostMedia(hostEnvironmentId)) return;
     const request = new AbortController();
     controller.current = request;
     setBusy(kind);
-    const signal = kind === "save-image" && options ? options.getSaveImageSignal() : request.signal;
-    return task(source, signal)
+    const signal =
+      kind === "save-image" && options?.keepSavingAfterClose
+        ? new AbortController().signal
+        : request.signal;
+    return task(source, signal, request.signal)
       .catch((error: unknown) => {
         if (!signal.aborted) {
           Dialog.alert(

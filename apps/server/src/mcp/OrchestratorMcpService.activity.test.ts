@@ -123,8 +123,17 @@ function makeRun(input: {
   };
 }
 
-it("readThread preserves caller access errors and prefers activity-run status over a newer cancelled queued run", async () => {
+it("readThread preserves caller access errors and matches shell status and latestRunId", async () => {
   let callerUnavailable = false;
+  let shellState: Pick<
+    OrchestrationV2ThreadShell,
+    "status" | "latestRunId" | "activeRunId" | "activityRunStatus"
+  > = {
+    status: "running",
+    latestRunId: activeRunId,
+    activeRunId,
+    activityRunStatus: "running",
+  };
   let pendingBackgroundTasks: OrchestrationV2ThreadShell["pendingBackgroundTasks"] = [
     {
       taskId: "task-subagent",
@@ -210,6 +219,7 @@ it("readThread preserves caller access errors and prefers activity-run status ov
                   threadId === parentThreadId
                     ? ({
                         ...projection.thread,
+                        ...shellState,
                         pinnedAt: now,
                         blockedOnThreadWait: true,
                         pendingBackgroundTasks,
@@ -241,7 +251,7 @@ it("readThread preserves caller access errors and prefers activity-run status ov
     const service = yield* OrchestratorMcpService.OrchestratorMcpService;
     const result = yield* service.readThread(makeScope(), { threadId: parentThreadId });
     expect(result.thread.status).toBe("running");
-    expect(result.thread.latestRunId).toBe(cancelledRunId);
+    expect(result.thread.latestRunId).toBe(activeRunId);
     expect(result.thread.activeRunId).toBe(activeRunId);
     expect(result.thread.pinned).toBe(true);
     expect(result.thread.blockedOnThreadWait).toBe(true);
@@ -271,24 +281,67 @@ it("readThread preserves caller access errors and prefers activity-run status ov
     expect(newestPage.thread.pullRequests?.map((link) => link.number)).toEqual([2, 8, 7, 6, 5]);
 
     Object.assign(projection, {
-      runs: [makeRun({ id: activeRunId, ordinal: 1, status: "completed" })],
+      runs: [
+        makeRun({ id: activeRunId, ordinal: 1, status: "waiting" }),
+        makeRun({ id: cancelledRunId, ordinal: 2, status: "cancelled" }),
+      ],
     });
+    shellState = {
+      status: "waiting",
+      latestRunId: activeRunId,
+      activeRunId: null,
+      activityRunStatus: "waiting",
+    };
+    const waitingRun = yield* service.readThread(makeScope(), { threadId: parentThreadId });
+    expect(waitingRun.thread.status).toBe("waiting");
+    expect(waitingRun.thread.latestRunId).toBe(activeRunId);
+    expect(waitingRun.thread.activeRunId).toBe(activeRunId);
+
+    Object.assign(projection, {
+      runs: [
+        makeRun({ id: activeRunId, ordinal: 1, status: "completed" }),
+        makeRun({ id: cancelledRunId, ordinal: 2, status: "cancelled" }),
+      ],
+    });
+    shellState = {
+      status: "completed",
+      latestRunId: activeRunId,
+      activeRunId: null,
+      activityRunStatus: null,
+    };
     const awaiting = yield* service.readThread(makeScope(), { threadId: parentThreadId });
     expect(awaiting.thread.status).toBe("waiting");
+    expect(awaiting.thread.latestRunId).toBe(activeRunId);
 
     Object.assign(projection, {
       runs: [makeRun({ id: activeRunId, ordinal: 1, status: "failed" })],
     });
+    shellState = {
+      status: "failed",
+      latestRunId: activeRunId,
+      activeRunId: null,
+      activityRunStatus: null,
+    };
     const failed = yield* service.readThread(makeScope(), { threadId: parentThreadId });
     expect(failed.thread.status).toBe("failed");
 
     Object.assign(projection, {
-      runs: [makeRun({ id: activeRunId, ordinal: 1, status: "completed" })],
+      runs: [makeRun({ id: cancelledRunId, ordinal: 2, status: "cancelled" })],
     });
+    shellState = {
+      status: "completed",
+      latestRunId: activeRunId,
+      activeRunId: null,
+      activityRunStatus: null,
+    };
     // An unawaited command (a dev server) does not hold the thread once its turn ends.
     pendingBackgroundTasks = [{ taskId: "dev-server", kind: "command" }];
-    const released = yield* service.readThread(makeScope(), { threadId: parentThreadId });
+    const released = yield* service.readThread(makeScope(), {
+      threadId: parentThreadId,
+      runLimit: 1,
+    });
     expect(released.thread.status).toBe("completed");
+    expect(released.thread.latestRunId).toBe(activeRunId);
 
     callerUnavailable = true;
     const denied = yield* service
@@ -306,6 +359,8 @@ it("readThread preserves caller access errors and prefers activity-run status ov
 it("readThread pages cut-off text without splitting an emoji across pages", async () => {
   const text = "a😀bc";
   const itemId = TurnItemId.make("turn-item-mcp-reasoning");
+  const webhookToolItemId = TurnItemId.make("turn-item-mcp-webhook-tool");
+  const webhookToken = "wJalrXUtnFEMI_K7MDENG-bPxRfiCYEXAMPLEKEY1234";
   const projection = {
     thread: baseThread({
       threadId: parentThreadId,
@@ -344,6 +399,27 @@ it("readThread pages cut-off text without splitting an emoji across pages", asyn
       sourceItemId: TurnItemId.make(`turn-item-mcp-${index}`),
       item: { ...row.item, text: "x".repeat(600) },
     })),
+    {
+      ...row,
+      position: 12,
+      sourceItemId: webhookToolItemId,
+      item: {
+        ...row.item,
+        type: "dynamic_tool",
+        toolName: "schedule_task",
+        input: {
+          prompt: "Triage {{body.action}}",
+          schedule: {
+            type: "webhook",
+            signature: { header: "x-hub-signature-256", encoding: "hex", prefix: "", secret: "s3" },
+          },
+        },
+        output: {
+          webhookUrl: `https://relay.test/v1/hooks/0123456789abcdef/task-1/${webhookToken}`,
+          path: `/api/hooks/task-1/${webhookToken}`,
+        },
+      },
+    },
   ];
 
   const layer = layerOrchestratorService.pipe(
@@ -421,6 +497,18 @@ it("readThread pages cut-off text without splitting an emoji across pages", asyn
     });
     expect(first.items).toHaveLength(10);
     expect(first).toMatchObject({ nextPosition: 9, hasMore: true });
+
+    const webhookTool = yield* service.readThread(makeScope(), {
+      threadId: parentThreadId,
+      view: "activity",
+      itemId: webhookToolItemId,
+      maxCharsPerItem: 2_000,
+    });
+    const webhookToolText = webhookTool.items[0]?.text ?? "";
+    expect(webhookToolText).toContain("/v1/hooks/0123456789abcdef/task-1/[withheld]");
+    expect(webhookToolText).toContain("/api/hooks/task-1/[withheld]");
+    expect(webhookToolText).not.toContain(webhookToken);
+    expect(webhookToolText).not.toContain('"s3"');
   }).pipe(Effect.provide(layer), Effect.runPromise);
 });
 
@@ -626,8 +714,15 @@ it("readThread returns the newest items that fit the response budget", async () 
       maxCharsPerItem: 1_500,
     };
     const result = yield* service.readThread(makeScope(), read);
-    // The CLI reads as a client without a cursor and follows only hasMore.
-    const first = yield* service.readThread({ ...makeScope(), thread: undefined }, read);
+    // An outside MCP client, such as claude.ai, reads without a thread or a link.
+    const outside = yield* service.readThread(
+      {
+        ...makeScope(),
+        thread: undefined,
+        client: { sessionId: "session-1", label: "claude.ai", access: "read-only" },
+      },
+      read,
+    );
     const fromStart = yield* service.readThread(makeScope(), { ...read, afterPosition: -1 });
     const linked = yield* service.readThread(
       {
@@ -645,7 +740,7 @@ it("readThread returns the newest items that fit the response budget", async () 
 
     expect(pageOptions).toEqual([
       { beforePosition: Number.POSITIVE_INFINITY, limit: 100, view: "activity" },
-      { limit: 100, view: "activity" },
+      { beforePosition: Number.POSITIVE_INFINITY, limit: 100, view: "activity" },
       { afterPosition: -1, limit: 100, view: "activity" },
       { beforePosition: Number.POSITIVE_INFINITY, limit: 100, view: "activity" },
     ]);
@@ -655,10 +750,13 @@ it("readThread returns the newest items that fit the response budget", async () 
     expect(result.items.at(-1)?.position).toBe(99);
     expect(result.earlierPosition).toBe(result.items[0]?.position);
     expect(result.hasMore).toBe(false);
-    expect(first.items[0]?.position).toBe(0);
-    expect(first.hasMore).toBe(true);
-    expect(first.nextPosition).toBe(first.items.at(-1)?.position);
+    expect(outside.items.at(-1)?.position).toBe(99);
+    expect(outside.earlierPosition).toBe(outside.items[0]?.position);
+    expect(outside.hasMore).toBe(false);
+    // The t3 thread CLI pages forward from here, following only hasMore.
     expect(fromStart.items[0]?.position).toBe(0);
+    expect(fromStart.hasMore).toBe(true);
+    expect(fromStart.nextPosition).toBe(fromStart.items.at(-1)?.position);
     expect(linked.items.at(-1)?.position).toBe(99);
     expect(linked.earlierPosition).toBe(linked.items[0]?.position);
     expect(linked.hasMore).toBe(false);

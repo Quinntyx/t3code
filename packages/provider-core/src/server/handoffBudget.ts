@@ -120,8 +120,12 @@ export function handoffBudget(input: {
   const native = usage?.usedTokens ?? input.nativeContextEstimate;
   const current =
     Buffer.byteLength(JSON.stringify(input.userText)) + attachmentTokenAllowance(input.attachments);
-  // Small windows would otherwise reserve all of themselves for work.
-  const workReserve = Math.min(Math.max(16_000, Math.ceil(window / 4)), Math.ceil(window / 2));
+  // A measured native session keeps compacting on its own, so it needs room for one turn, not a
+  // quarter of its window. Small windows would otherwise reserve all of themselves for work.
+  const workReserve = Math.min(
+    Math.max(16_000, usage == null ? Math.ceil(window / 4) : 0),
+    Math.ceil(window / 2),
+  );
   return Math.max(
     0,
     Math.min(
@@ -273,9 +277,12 @@ export function selectHistory(input: {
     selected.add(index);
     remaining -= cost;
   };
-  tryAdd(messages.findLastIndex((message) => message.role === "user"));
+  // A usage-limit resume is still history, but it carries no new user instruction.
+  const isInstruction = (message: OrchestrationV2HistoricalMessage) =>
+    message.role === "user" && !message.usageLimitResume;
+  tryAdd(messages.findLastIndex(isInstruction));
   tryAdd(messages.findLastIndex((message) => message.role === "assistant"));
-  tryAdd(messages.findIndex((message) => message.role === "user"));
+  tryAdd(messages.findIndex(isInstruction));
   for (let index = messages.length - 1; index >= 0; index--) tryAdd(index);
   const omittedItemIds = messages
     .filter((_, index) => !selected.has(index))

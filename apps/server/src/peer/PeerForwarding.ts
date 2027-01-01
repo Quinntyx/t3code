@@ -86,11 +86,11 @@ export class PeerForwarding extends Context.Service<
   }
 >()("t3/peer/PeerForwarding") {}
 
-/** What an agent hears when it names another machine while the beta is off here. */
+/** What an agent hears when it names another machine while a managed policy turns links off. */
 export const linkedEnvironmentsOff = new OrchestratorMcpFailure({
   code: "capability_denied",
   message:
-    "Linked environments is off on this machine, so no tool can act on another machine. Leave out environmentId to work here; the user can turn it on in Settings → Labs.",
+    "Linked environments is turned off on this machine by its organization's policy, so no tool can act on another machine. Leave out environmentId to work here.",
 });
 
 const isRuntimeMode = Schema.is(RuntimeMode);
@@ -256,11 +256,10 @@ const make = Effect.gen(function* () {
       },
     );
 
-  // While the beta is off, agents start nothing over links. Tasks already running there keep
-  // following through readThread, waitForThread and interruptThread, so they still finish.
-  const requireEnabled = links.enabled.pipe(
-    Effect.flatMap((enabled) => (enabled ? Effect.void : Effect.fail(linkedEnvironmentsOff))),
-  );
+  // While a policy turns links off, agents start nothing over them. Tasks already running there
+  // keep following through readThread, waitForThread and interruptThread, so they still finish.
+  const requireEnabled =
+    links.disabled === undefined ? Effect.void : Effect.fail(linkedEnvironmentsOff);
 
   /**
    * An agent's wait there, bounded like one here; then a watch here follows it and
@@ -323,9 +322,9 @@ const make = Effect.gen(function* () {
     return { ...result, next: ORCHESTRATOR_MCP_THREAD_WATCH_NEXT };
   });
 
-  // A peer pages a client's cursorless read forward; an agent's gets the newest page, as it does here.
-  const newestPageForAgent = (scope: Scope, toolName: string, params: unknown) => {
-    if (toolName !== "t3_thread_read" || scope.thread === undefined) return undefined;
+  // Older peers page some cursorless reads forward; ask for the newest page, as a read here gets.
+  const newestPage = (toolName: string, params: unknown) => {
+    if (toolName !== "t3_thread_read") return undefined;
     const input = params as OrchestratorMcpThreadReadInput;
     return input.afterPosition === undefined && input.beforePosition === undefined
       ? { ...input, beforePosition: Number.MAX_SAFE_INTEGER }
@@ -337,7 +336,7 @@ const make = Effect.gen(function* () {
       args: unknown,
     ): Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure> =>
       forward(scope, tool.name, tool.parametersSchema, tool.successSchema, environmentId, args);
-    const newest = newestPageForAgent(scope, tool.name, params);
+    const newest = newestPage(tool.name, params);
     const forwarded: Effect.Effect<
       Tool.Success<typeof tool>,
       OrchestratorMcpFailure

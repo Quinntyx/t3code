@@ -52,11 +52,14 @@ export function getProviderSkillsForSlashMenu(
     : [];
 }
 
+/** Claude Code lists each user-invocable skill as a native command too; those stay hidden even when skills are. */
 export function getProviderSlashCommandsForSlashMenu(
   slashCommands: ReadonlyArray<ServerProviderSlashCommand>,
-  visibleSkills: ReadonlyArray<ServerProviderSkill>,
+  skills: ReadonlyArray<ServerProviderSkill>,
 ): ServerProviderSlashCommand[] {
-  const skillNames = new Set(visibleSkills.map((skill) => skill.name.trim().toLowerCase()));
+  const skillNames = new Set(
+    skills.filter(isProviderSkillUserInvocable).map((skill) => skill.name.trim().toLowerCase()),
+  );
   return slashCommands.filter((command) => !skillNames.has(command.name.trim().toLowerCase()));
 }
 
@@ -159,8 +162,9 @@ const WORKSPACE_SNAPSHOT_MAX_ATTEMPTS = 3;
 
 export interface ProviderWorkspaceSnapshotRefreshState {
   /**
-   * When the last scan was requested. A request inside the TTL is not
-   * repeated, so a client clock ahead of the server's cannot loop rescans.
+   * When the last scan was requested. A request inside the TTL (the retry
+   * cooldown for a fallback snapshot) is not repeated, so a client clock
+   * ahead of the server's cannot loop rescans.
    */
   readonly requestedAt: number | null;
   /** A failed scan is not retried before this time. */
@@ -216,9 +220,16 @@ function planProviderWorkspaceSnapshotRefresh(
     hadSnapshot: hasSnapshot,
     snapshotPending: pending,
   };
+  // A fallback snapshot lists another directory's skills because this cwd's folder was missing.
+  // Nothing announces the folder's return, so the next checks ask again; the server answers
+  // from its cached scan while the folder is still gone.
+  const fallback =
+    snapshot?.fallbackCwd !== undefined && state.failedAttempts < WORKSPACE_SNAPSHOT_MAX_ATTEMPTS;
   const refresh =
-    (requestedAt === null || now - requestedAt >= PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS) &&
-    !hasCurrentProviderWorkspaceSnapshot(provider, cwd, now) &&
+    (requestedAt === null ||
+      now - requestedAt >=
+        (fallback ? WORKSPACE_SNAPSHOT_RETRY_COOLDOWN_MS : PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS)) &&
+    (fallback || !hasCurrentProviderWorkspaceSnapshot(provider, cwd, now)) &&
     retryNotBefore === null;
   if (refresh) {
     return { state: { ...state, requestedAt: now }, refresh: true, recheckAt: null };

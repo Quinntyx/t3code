@@ -10,7 +10,7 @@ import { ProjectFaviconPath } from "./project.ts";
 import { ToolActivityNativeAppReference } from "./providerRuntime.ts";
 import { EnvironmentThemeId } from "./server.ts";
 
-const ASSET_PATH_MAX_LENGTH = 1024;
+const ASSET_PATH_MAX_LENGTH = 4096;
 
 /**
  * The wire tag of a source control host's credentialed media. It names GitHub because GitHub had
@@ -50,6 +50,7 @@ export const AssetResource = Schema.Union([
     /** Defaults to download; viewers may request inline after checking the type is safe. */
     disposition: Schema.optionalKey(Schema.Literals(["inline", "attachment"])),
     renderIntent: Schema.optionalKey(Schema.Literal("mcp-app")),
+    mcpAppDocumentId: Schema.optionalKey(Schema.String.check(Schema.isUUID())),
   }),
   Schema.TaggedStruct("tool-output-image", {
     threadId: ThreadId,
@@ -91,8 +92,9 @@ export const AssetImageDimensions = Schema.Struct({
 export type AssetImageDimensions = typeof AssetImageDimensions.Type;
 
 export const AssetCreateUrlResult = Schema.Struct({
+  // The signed token carries the workspace root and path, base64-encoded.
   relativeUrl: TrimmedNonEmptyString.check(
-    Schema.isMaxLength(4096),
+    Schema.isMaxLength(16_384),
     Schema.isPattern(/^\/api\/assets\/(?!\.{1,2}\/)[\w.-]+\/(?!(?:\.|%2[eE]){1,2}$)[^/\\?#\s]+$/u),
   ),
   expiresAt: Schema.Number,
@@ -102,6 +104,7 @@ export const AssetCreateUrlResult = Schema.Struct({
   imageDimensions: Schema.optional(AssetImageDimensions),
   /** Changes only when the file's contents or identity change, unlike `relativeUrl`, which is re-signed on every mint. */
   fileRevision: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
+  mcpAppDocumentProof: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type AssetCreateUrlResult = typeof AssetCreateUrlResult.Type;
 

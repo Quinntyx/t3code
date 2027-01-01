@@ -92,9 +92,7 @@ timestamp shows when the displayed wait started.
 
 ## Steering
 
-A steer waits until Claude finishes the tool calls it is running, then Claude reads it
-in the same turn. The message shows as unread until then. If Claude drops it before
-reading it, the message is sent as the next turn, after any messages queued before it.
+If Claude hasn't read your message and a shell command or subagent has been running for three seconds, T3 asks Claude to move that work to the background. Claude can then read your message while the work continues. Other tools may need to finish first. If Claude drops the message before reading it, the message is sent as the next turn, after any messages queued before it.
 If Claude exits or the server restarts first, the message waits in the queue in that
 same place until you resume it. If you press Stop, T3 Code shows a notice with the text
 of any steer Claude had not read.

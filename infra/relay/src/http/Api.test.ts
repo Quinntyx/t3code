@@ -63,6 +63,7 @@ import * as HookInbox from "../hooks/HookInbox.ts";
 import * as EnvironmentLinks from "../environments/EnvironmentLinks.ts";
 import * as ManagedEndpointAllocations from "../environments/ManagedEndpointAllocations.ts";
 import * as ManagedEndpointProvider from "../environments/ManagedEndpointProvider.ts";
+import * as HostRequests from "../environments/HostRequests.ts";
 import * as ManagedTunnelLimits from "../environments/ManagedTunnelLimits.ts";
 import * as AgentActivityPublisher from "../agentActivity/AgentActivityPublisher.ts";
 import * as EnvironmentPublishSignatures from "../environments/EnvironmentPublishSignatures.ts";
@@ -131,6 +132,7 @@ describe("managed endpoint provisioning errors", () => {
           Layer.mock(Devices.Devices, {}),
           Layer.mock(T3ChatAccounts.T3ChatAccounts, { available: false }),
           Layer.mock(ManagedTunnelLimits.ManagedTunnelLimits, {}),
+          Layer.mock(HostRequests.HostRequests, {}),
         ),
       ),
       Layer.provideMerge(
@@ -243,6 +245,7 @@ describe("device listing compatibility", () => {
           }),
           Layer.mock(T3ChatAccounts.T3ChatAccounts, { available: false }),
           Layer.mock(ManagedTunnelLimits.ManagedTunnelLimits, {}),
+          Layer.mock(HostRequests.HostRequests, {}),
         ),
       ),
       Layer.provideMerge(
@@ -325,6 +328,7 @@ describe("Cloudflare rate-limit retry hint", () => {
           Layer.mock(Devices.Devices, {}),
           Layer.mock(T3ChatAccounts.T3ChatAccounts, { available: false }),
           Layer.mock(ManagedTunnelLimits.ManagedTunnelLimits, {}),
+          Layer.mock(HostRequests.HostRequests, {}),
         ),
       ),
       Layer.provideMerge(
@@ -1387,6 +1391,42 @@ describe("relay request tracing", () => {
         expect(Option.getOrUndefined(spans[1]!.parent)?.spanId).toBe(spans[0]?.spanId);
       }),
   );
+
+  it.effect("keeps the caller's address and user agent out of spans but not the route", () =>
+    Effect.gen(function* () {
+      const spans: Array<Tracer.NativeSpan> = [];
+      const tracer = Tracer.make({
+        span: (options) => {
+          const span = new Tracer.NativeSpan(options);
+          spans.push(span);
+          return span;
+        },
+      });
+      const seen: Array<{ remoteAddress: string | undefined; userAgent: string | undefined }> = [];
+      const endpoint = Effect.gen(function* () {
+        const routed = yield* HttpServerRequest.HttpServerRequest;
+        seen.push({
+          remoteAddress: Option.getOrUndefined(routed.remoteAddress),
+          userAgent: routed.headers["user-agent"],
+        });
+        return HttpServerResponse.empty({ status: 204 });
+      });
+      const request = HttpServerRequest.fromWeb(
+        new Request("https://relay.test/v1/mobile/devices", {
+          method: "POST",
+          headers: { "user-agent": "T3Code/2.3.0 iPhone" },
+        }),
+      ).modify({ remoteAddress: Option.some("203.0.113.9") });
+
+      yield* traceRelayHttpRequestWith(endpoint, Layer.succeed(Tracer.Tracer, tracer)).pipe(
+        Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+      );
+
+      expect(spans[0]?.attributes.get("client.address")).toBeUndefined();
+      expect(spans[0]?.attributes.get("user_agent.original")).toBeUndefined();
+      expect(seen).toEqual([{ remoteAddress: "203.0.113.9", userAgent: "T3Code/2.3.0 iPhone" }]);
+    }),
+  );
 });
 
 describe("relay routing fallback", () => {
@@ -1532,4 +1572,64 @@ const sendRelayRequest = Effect.fnUntraced(function* <E, R>(
     Effect.exit,
   );
   return yield* Deferred.await(sent);
+});
+
+describe("host request creation rate limiting", () => {
+  it.effect("rejects rate-limited client IPs before invoking host request creation", () => {
+    let createCalls = 0;
+    const seenKeys: Array<string> = [];
+    const layerHandlers = RelayHttpApi.layerHostEnrollmentApi.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(RelayConfiguration.RelayConfiguration, relaySettings),
+          Layer.mock(HostRequests.HostRequests, {
+            create: () =>
+              Effect.sync(() => {
+                createCalls += 1;
+                throw new Error("should not reach hostRequests.create");
+              }),
+          }),
+          Layer.succeed(HostRequests.HostRequestRateLimiter, {
+            allowCreate: (key) =>
+              Effect.sync(() => {
+                seenKeys.push(key);
+                return false;
+              }),
+          }),
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
+      const app = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          HttpRouter.toWebHandler(
+            HttpApiBuilder.layer(HttpApi.make("RelayApi").add(RelayApi.groups.hostEnrollment)).pipe(
+              Layer.provide(layerHandlers),
+              Layer.provide(HttpServer.layerServices),
+            ),
+            { disableLogger: true },
+          ),
+        ),
+        (app) => Effect.promise(() => app.dispose()),
+      );
+      const response = yield* Effect.promise(() =>
+        app.handler(
+          new Request("https://relay.example.test/v1/host-requests", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "cf-connecting-ip": "203.0.113.10",
+            },
+            body: JSON.stringify({ proof: "unverified-proof" }),
+          }),
+        ),
+      );
+      expect(response.status).toBe(429);
+      expect(response.headers.get("retry-after")).toBe(
+        String(HostRequests.HOST_REQUEST_CREATE_RATE_LIMIT.periodSeconds),
+      );
+      expect(seenKeys).toEqual(["203.0.113.10"]);
+      expect(createCalls).toBe(0);
+    }).pipe(Effect.scoped);
+  });
 });

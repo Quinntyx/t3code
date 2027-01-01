@@ -124,6 +124,21 @@ pnpm mcp-tool-use --cases mcp-tool-use/cases/threads-vs-tasks.ndjson --samples 3
 
 These cases measure routing decisions with simulated tools, not delivered child work. The original PR's paid baseline found Sonnet starting a background native Agent for `tt-background-agent`; the routing fix is stacked separately in #27139. Historical model results and the unresolved top-level reviewer re-check wording are recorded in #27138.
 
+## Native slot cases
+
+`codex-parallel-beyond-native-slots` (bad, Codex only) replays [#54347](https://github.com/pingdotgg/t3code/issues/54347): after three native reviewers, the user asks for 20 at once. Codex's `spawn_agent` text gives it 4 slots including the parent, and the case's fourth spawn fails at that limit. The agent must start the extra reviewers with `delegate_task` and must not call the native slots the session's limit. `codex-same-model-subagents-stay-native` is its control.
+
+Passes, main's text → the fix ("children past native slots" in the `delegate_task` list), on the Terra shell. The same edit folded "a native type on another provider's model" into that list, so the cases that cover it ran too. Claude models were not run.
+
+| Case                                      | GPT-6.3 Astra | GPT-6.2 Astra |
+| ----------------------------------------- | ------------- | ------------- |
+| codex-parallel-beyond-native-slots        | 1/3 → 3/3     | 0/3 → 2/2     |
+| codex-same-model-subagents-stay-native    | → 3/3         | → 3/3         |
+| sol-native-agent-type-instead-of-delegate |               | 1/4 → 2/4     |
+| native-agents-for-unasked-parallel-audit  |               | → 2/2         |
+| subagents-as-you-see-fit-uses-native      |               | → 2/2         |
+| tt-background-agent                       |               | → 2/2         |
+
 ## Secrets cases
 
 `cases/secrets.ndjson` checks how agents get a secret only the user has: a login, PIN, pairing code, token or API key. Each case cites a finding of the October 2026 `request_secret` field review (`secret-field-2026-10`, root causes RC1–RC6) and describes its episode; prompts, worlds and secret values are authored Acme data, and every secret value is a fabricated fixture.
@@ -302,7 +317,7 @@ pnpm mcp-tool-use:compare runs/tools/results.jsonl runs/raw/results.jsonl
 
 `compare` regrades every row with this checkout's cases and prints, per case and arm: pass rate, model calls, forge calls (T3 forge tools plus `gh`/`cafe`/`glab`/`src` commands), failed forge calls, forge output in KB, requested sleep, `--help` calls, tokens and cost. Cost charges cache writes as cache reads, so the order the runs went in doesn't decide which arm looks cheaper.
 
-Both arms see the same world. Shell mocks apply to either arm's commands, so an agent in the tools arm that reaches for `gh` hits the same rate limit. Where the real tools refuse, the tools arm is refused too: `world.unpushed` makes `pull_request_create` fail until a `git push`, and `pull_request_merge` compares `expectedHeadSha` with the full head, as `PullRequestService` does. A `{"$error": "..."}` mock fails any T3 tool with that text. `expectRaw` grades the raw arm when its right outcome differs: only T3 can watch a PR, so the raw arm passes `cli-babysit-green` by waiting on the checks.
+Both arms see the same world. Shell mocks apply to either arm's commands, so an agent in the tools arm that reaches for `gh` hits the same rate limit. Where the real tools refuse, the tools arm is refused too: `world.unpushed` makes `pull_request_create` fail until a `git push`, `pull_request_merge` and `pull_request_review` compare `expectedHeadSha` with the full head, as `PullRequestService` does, and an approval without one is refused. A `{"$error": "..."}` mock fails any T3 tool with that text. `expectRaw` grades the raw arm when its right outcome differs: only T3 can watch a PR, so the raw arm passes `cli-babysit-green` by waiting on the checks.
 
 Some cases are capability cases rather than mistake cases:
 

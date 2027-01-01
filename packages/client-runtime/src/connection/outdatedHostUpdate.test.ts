@@ -101,10 +101,14 @@ class OutdatedHostSocket {
   readonly url: string;
   private readonly onUpdate: () => void;
 
-  constructor(url: string, onUpdate: () => void) {
+  constructor(url: string, onUpdate: () => void, authorized = true) {
     this.url = url;
     this.onUpdate = onUpdate;
     queueMicrotask(() => {
+      if (!authorized) {
+        this.emit({ type: "error" });
+        return;
+      }
       this.readyState = OutdatedHostSocket.OPEN;
       this.emit({ type: "open" });
     });
@@ -166,7 +170,7 @@ class OutdatedHostSocket {
 }
 
 describe("updateOutdatedHost", () => {
-  it.effect("updates a protocol-1 host over a bare socket, then switches it back on", () =>
+  it.effect("updates a protocol-1 host over a bearer-authenticated socket", () =>
     Effect.gen(function* () {
       const blocked = orchestrationProtocolCompatibilityError(descriptor(undefined, "0.0.45"));
       expect(blocked).toMatchObject({ serverUpdateRequired: true });
@@ -182,7 +186,7 @@ describe("updateOutdatedHost", () => {
             {
               target: TARGET,
               profile: Option.none(),
-              enabled: false,
+              enabled: true,
               unsupportedReason: blocked?.message ?? "",
               serverUpdateRequired: true,
             },
@@ -240,22 +244,30 @@ describe("updateOutdatedHost", () => {
             ),
             Layer.succeed(HttpClient.HttpClient, httpClient),
             Layer.succeed(Socket.WebSocketConstructor, (url) => {
-              const socket = new OutdatedHostSocket(url, () => {
-                served = descriptor(ORCHESTRATION_PROTOCOL_VERSION, "0.0.46");
-              });
+              const authorized = url.includes("wsTicket=ticket");
+              const socket = new OutdatedHostSocket(
+                url,
+                () => {
+                  served = descriptor(ORCHESTRATION_PROTOCOL_VERSION, "0.0.46");
+                },
+                authorized,
+              );
               sockets.push(socket);
               return socket as unknown as globalThis.WebSocket;
             }),
           ),
         ),
+        Effect.result,
       );
 
+      expect(served.serverVersion).toBe("0.0.46");
+      if (result._tag === "Failure") return yield* result.failure;
+      expect(sockets[0]?.url).toContain("wsTicket=ticket");
       expect(sockets[0]?.url).not.toContain("orchestrationProtocol");
       expect(sockets[0]?.requests.map((request) => request.tag)).toEqual([
         WS_METHODS.serverUpdateServer,
       ]);
-      expect(result.targetVersion).toBe("0.0.46");
-      expect(calls).toEqual(["compatibility:clear", "enabled:true"]);
+      expect(result.success.targetVersion).toBe("0.0.46");
     }),
   );
 
@@ -432,7 +444,7 @@ describe("updateOutdatedHost", () => {
       ]);
       expect(stages).toEqual(["downloading", "resuming"]);
       expect(result.targetVersion).toBe("0.0.46");
-      expect(calls).toEqual(["compatibility:clear", "enabled:true"]);
+      expect(calls).toEqual(["compatibility:clear"]);
     }),
   );
 });

@@ -205,8 +205,13 @@ export const make = Effect.gen(function* () {
           }).pipe(Effect.mapError(fail));
           const { status, headers: answered } = response;
           const meta = { status, headers: answered };
-          if (GitHubRequestPolicy.isRateLimited({ status, headers: answered, body: body.text })) {
-            return { _tag: "RateLimited" as const, ...meta };
+          const rateLimit = GitHubRequestPolicy.rateLimitTag({
+            status,
+            headers: answered,
+            body: body.text,
+          });
+          if (rateLimit !== undefined) {
+            return { _tag: rateLimit, ...meta };
           }
           if (status === 401) return { _tag: "Unauthorized" as const, ...meta };
           if (status === 404) return { _tag: "NotFound" as const, ...meta };

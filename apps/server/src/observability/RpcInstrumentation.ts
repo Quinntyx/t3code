@@ -171,6 +171,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.peerThreadsSeed]: "peerThreads",
   [WS_METHODS.peerThreadsRead]: "peerThreads",
   [WS_METHODS.secretsAnswerRequest]: "secrets",
+  [WS_METHODS.secretsStorePasted]: "secrets",
   [WS_METHODS.emailAnswerRequest]: "email",
   [WS_METHODS.emailUpdateDraft]: "email",
   [WS_METHODS.emailSearchInbox]: "email",

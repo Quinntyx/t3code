@@ -34,7 +34,7 @@ import {
   type SidebarProjectSnapshot,
 } from "../../sidebarProjectGrouping";
 import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
-import { useThreadShells, waitForProjectRemoval } from "../../state/entities";
+import { readThreadShells, waitForProjectRemoval } from "../../state/entities";
 import { refreshProjectFaviconUrl } from "../../state/assets";
 import { projectEnvironment } from "../../state/projects";
 import { ProjectFavicon } from "../ProjectFavicon";
@@ -75,6 +75,9 @@ import {
 } from "./ProjectSettingsPanel.logic";
 import { useSettingsProjectGroups } from "./useSettingsProjectGroups";
 import { readUnloadedThreadCount } from "../../state/olderSettledShelf";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { environmentShell } from "../../state/shell";
+import { shellSnapshotSequence } from "@t3tools/client-runtime/state/shell";
 import { settingsScopeEnvironmentLabels } from "./settingsScopeAxis";
 
 const ProjectIconPickerDialog = lazy(() =>
@@ -295,7 +298,6 @@ function ProjectDetail({
     group.memberProjects.find(
       (member) => environmentById.get(member.environmentId)?.serverConfig != null,
     ) ?? group.memberProjects[0]!;
-  const threads = useThreadShells();
   const deleteProject = useOrchestrationCommand(projectEnvironment.delete, {
     reportFailure: false,
   });
@@ -378,14 +380,16 @@ function ProjectDetail({
 
   const [pendingRemoval, setPendingRemoval] = useState<{
     readonly members: ReadonlyArray<SidebarProjectGroupMember>;
-    readonly plan: ReturnType<typeof planProjectRemoval<(typeof threads)[number]>>;
+    readonly plan: ReturnType<
+      typeof planProjectRemoval<ReturnType<typeof readThreadShells>[number]>
+    >;
   } | null>(null);
   const [isRemoving, setIsRemoving] = useState(false);
   const removingRef = useRef(false);
 
   const executeRemoval = (
     members: ReadonlyArray<SidebarProjectGroupMember>,
-    plan: ReturnType<typeof planProjectRemoval<(typeof threads)[number]>>,
+    plan: ReturnType<typeof planProjectRemoval<ReturnType<typeof readThreadShells>[number]>>,
     keepThreads: boolean,
   ) => {
     if (removingRef.current) return Promise.resolve();
@@ -412,7 +416,7 @@ function ProjectDetail({
             environmentId: member.environmentId,
             input: keepThreads
               ? { projectId: member.id, keepThreads: true }
-              : { projectId: member.id, force: true },
+              : { projectId: member.id, force: true, ...plan.confirmedThreads(member) },
           }),
           () => undefined,
         );
@@ -459,6 +463,7 @@ function ProjectDetail({
     if (removingRef.current || isRemoving) return;
     if (checkProjectAccess(members, gt("Failed to remove project"))) return;
     const canKeepThreads = canKeepThreadsForMembers(members);
+    const threads = readThreadShells();
     const plan = planProjectRemoval(
       {
         members,
@@ -467,6 +472,10 @@ function ProjectDetail({
         displayName: group.displayName,
         threads,
         unloadedThreadCount: readUnloadedThreadCount(members, threads),
+        snapshotSequence: (environmentId) =>
+          shellSnapshotSequence(
+            appAtomRegistry.get(environmentShell.stateValueAtom(environmentId)),
+          ),
         canKeepThreads,
       },
       resolveMessage,

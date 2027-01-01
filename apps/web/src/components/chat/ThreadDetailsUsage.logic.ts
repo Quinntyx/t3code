@@ -11,6 +11,7 @@ import {
   type LimitPoolWindow,
   resolveProviderUsageTarget,
   resolveRoutedHubLimitPool,
+  sortUsageWindows,
 } from "@t3tools/shared/usageLimits";
 import { limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 
@@ -38,17 +39,22 @@ export function resolveThreadDetailsLimits(
   }
   if (target.kind === "none") return null;
 
+  const sortLimits = (driver: ServerProvider["driver"], limits: ServerProviderUsageLimits) => {
+    const windows = sortUsageWindows(driver, limits.windows);
+    return windows === limits.windows ? limits : { ...limits, windows };
+  };
+
   if (target.ownLimits && limitsNotice(target.ownLimits) === null) {
     const filtered = filterUsageLimitsForModel(provider.driver, target.ownLimits, model);
     if (limitsNotice(filtered) === null) {
-      return { kind: "instance", limits: filtered };
+      return { kind: "instance", limits: sortLimits(provider.driver, filtered) };
     }
   }
   for (const source of target.nativeSources) {
     if (limitsNotice(source.limits) !== null) continue;
     const filtered = filterUsageLimitsForModel(source.driver, source.limits, model);
     if (limitsNotice(filtered) === null) {
-      return { kind: "instance", limits: filtered };
+      return { kind: "instance", limits: sortLimits(source.driver, filtered) };
     }
   }
 
@@ -64,7 +70,9 @@ export function resolveThreadDetailsLimits(
     ownEntries.find((entry) => entry.driver === quotaDriver)?.limits ??
     null;
   if (matchingOwn) return { kind: "instance", limits: matchingOwn };
-  return target.ownLimits ? { kind: "instance", limits: target.ownLimits } : null;
+  return target.ownLimits
+    ? { kind: "instance", limits: sortLimits(provider.driver, target.ownLimits) }
+    : null;
 }
 
 export function nextPoolReset(window: LimitPoolWindow, now: number) {

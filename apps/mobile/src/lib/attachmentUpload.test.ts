@@ -1,10 +1,14 @@
 import { EnvironmentId, PROVIDER_SEND_TURN_MAX_IMAGE_BYTES } from "@t3tools/contracts";
+import { shouldRetryThreadOutboxDelivery } from "../state/thread-outbox-model";
 import * as Option from "effect/Option";
 import { describe, expect, it } from "@effect/vitest";
 import { beforeEach, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({
   canOperate: true,
+  fileExists: true,
+  fileReadable: true,
+  checkHttpOrigin: Symbol("check-http-origin"),
   documentUri: "file:///documents",
   createAssetUrl: vi.fn(),
   createUploadUrl: Symbol("create-upload-url"),
@@ -67,6 +71,7 @@ vi.mock("../state/attachments", async () => {
           ),
       },
       remove: mocks.removeUpload,
+      checkHttpOrigin: mocks.checkHttpOrigin,
     },
   };
 });
@@ -87,7 +92,9 @@ vi.mock("./uuid", () => ({
 vi.mock("expo-file-system", () => ({
   File: class {
     readonly uri: string;
-    exists = true;
+    get exists() {
+      return mocks.fileExists;
+    }
     constructor(uri: string, name?: string) {
       this.uri = name ? `${uri}/${name}` : uri;
     }
@@ -106,6 +113,11 @@ vi.mock("expo-file-system", () => ({
     upload(url: string, options: unknown) {
       return mocks.upload(this.uri, url, options);
     }
+
+    open() {
+      if (!mocks.fileReadable) throw new Error("EACCES: permission denied");
+      return { close() {} };
+    }
   },
   Paths: {
     cache: "file:///cache",
@@ -113,6 +125,7 @@ vi.mock("expo-file-system", () => ({
       return { uri: mocks.documentUri };
     },
   },
+  FileMode: { ReadOnly: "r" },
   UploadType: { BINARY_CONTENT: 0 },
 }));
 
@@ -198,6 +211,8 @@ function removeCallsFor(attachmentId: string): number {
 describe("prepareTurnAttachments", () => {
   beforeEach(() => {
     mocks.canOperate = true;
+    mocks.fileExists = true;
+    mocks.fileReadable = true;
     mocks.documentUri = "file:///documents";
     mocks.createAssetUrl.mockReset();
     mocks.createAssetUrl.mockImplementation((target: unknown) => target);
@@ -794,15 +809,101 @@ describe("prepareTurnAttachments", () => {
       }),
   );
 
-  it.effect("removes pending uploads when the native HTTP request fails", () =>
+  it.effect.each([
+    { exists: true, readable: true, retry: true },
+    { exists: true, readable: false, retry: false },
+    { exists: false, readable: false, retry: false },
+  ])(
+    "retries a native transfer failure only while the local file is readable (exists: $exists, readable: $readable)",
+    ({ exists, readable, retry }) =>
+      Effect.gen(function* () {
+        mocks.fileExists = exists;
+        mocks.fileReadable = readable;
+        mocks.upload.mockRejectedValueOnce(new Error("Unable to upload a file: Connection reset"));
+        const failure = yield* Effect.flip(
+          prepare({ environmentId, attachments: [fileBackedImage], supportsImageUploads: true }),
+        );
+        expect(shouldRetryThreadOutboxDelivery(failure)).toBe(retry);
+        expect(removeCallsFor(MINTED_ID)).toBe(1);
+        expect(mocks.deleteFile).not.toHaveBeenCalled();
+      }),
+  );
+
+  it.effect.each([
+    { status: 429, retry: true },
+    { status: 503, retry: true },
+    { status: 413, retry: false },
+  ])("cleans up the pending upload after HTTP $status (retry: $retry)", ({ status, retry }) =>
     Effect.gen(function* () {
-      mocks.upload.mockResolvedValue({ status: 500, body: "failed", headers: {} });
+      mocks.upload.mockResolvedValueOnce({ status, body: "failed", headers: {} });
+      const failure = yield* Effect.flip(prepare({ environmentId, attachments: [file] }));
+      expect(failure.message).toContain(`Upload failed for 'report.pdf' (${status}).`);
+      expect(shouldRetryThreadOutboxDelivery(failure)).toBe(retry);
+      expect(removeCallsFor(MINTED_ID)).toBe(1);
+      expect(mocks.runAtomCommand).not.toHaveBeenCalledWith(
+        expect.anything(),
+        mocks.checkHttpOrigin,
+        expect.anything(),
+        expect.anything(),
+      );
+    }),
+  );
+
+  it.effect("checks the HTTP origin when the native upload fails at the transport layer", () =>
+    Effect.gen(function* () {
+      mocks.upload.mockRejectedValue(new Error("Could not resolve host"));
 
       expect(
         (yield* Effect.flip(prepare({ environmentId, attachments: [file] }))).message,
-      ).toContain("Upload failed for 'report.pdf' (500).");
+      ).toContain("Could not resolve host");
       expect(removeCallsFor(MINTED_ID)).toBe(1);
+      expect(mocks.runAtomCommand).toHaveBeenCalledWith(
+        expect.anything(),
+        mocks.checkHttpOrigin,
+        environmentId,
+        { reportFailure: false, reportDefect: false },
+      );
     }),
+  );
+
+  it.effect("checks the HTTP origin while a native upload makes no progress", () =>
+    Effect.gen(function* () {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      let started!: () => void;
+      const uploadStarted = new Promise<void>((resolve) => (started = resolve));
+      let finish = () => {};
+      let reportProgress: (event: { bytesSent: unknown; totalBytes: unknown }) => void = () => {};
+      mocks.upload.mockImplementation(
+        (
+          _uri: string,
+          _url: string,
+          options: { onProgress: (event: { bytesSent: unknown; totalBytes: unknown }) => void },
+        ) => {
+          reportProgress = options.onProgress;
+          started();
+          return new Promise((resolve) => {
+            finish = () => resolve({ status: 204, body: "", headers: {} });
+          });
+        },
+      );
+      const originChecks = () =>
+        mocks.runAtomCommand.mock.calls.filter((call) => call[1] === mocks.checkHttpOrigin).length;
+
+      const fiber = yield* prepare({ environmentId, attachments: [file] }).pipe(Effect.forkChild);
+      yield* Effect.promise(() => uploadStarted);
+      vi.advanceTimersByTime(9_999);
+      reportProgress({ bytesSent: BigInt(1), totalBytes: BigInt(4) });
+      vi.advanceTimersByTime(9_999);
+      expect(originChecks()).toBe(0);
+
+      vi.advanceTimersByTime(1);
+      expect(originChecks()).toBe(1);
+
+      finish();
+      yield* Fiber.join(fiber);
+      vi.advanceTimersByTime(20_000);
+      expect(originChecks()).toBe(1);
+    }).pipe(Effect.ensuring(Effect.sync(() => vi.useRealTimers()))),
   );
 
   it.effect("keeps a previously persisted upload when a later attachment fails", () =>

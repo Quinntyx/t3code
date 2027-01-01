@@ -7,6 +7,7 @@ import { useRef, useState } from "react";
 import { Button } from "../ui/button";
 import { Popover, PopoverClose, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { PullRequestCommentForm } from "./PullRequestCommentForm";
 import { PullRequestReviewForm } from "./PullRequestReviewForm";
 import {
@@ -22,6 +23,7 @@ export function PullRequestComposer({
   environmentId,
   reference,
   detail,
+  shownHeadSha,
   actionPending,
   onCommentAction,
   onCommented,
@@ -31,6 +33,8 @@ export function PullRequestComposer({
   environmentId: EnvironmentId;
   reference: PullRequestRef;
   detail: PullRequestDetailView;
+  /** The head the reader was shown, which a background refresh of `detail` can run ahead of. */
+  shownHeadSha: string | undefined;
   actionPending: boolean;
   onCommentAction: (
     body: string,
@@ -154,16 +158,22 @@ export function PullRequestComposer({
           )}
           <div className="flex items-center gap-1">
             {mode === "review" && pendingComments.length > 0 ? (
-              <Button
-                size="icon-xs"
-                variant="ghost"
-                aria-label={gt("Discard pending line comments")}
-                title={gt("Discard pending line comments")}
-                disabled={reviewPending}
-                onClick={() => clearComments(reviewKey)}
-              >
-                <Trash2Icon className="size-3.5" />
-              </Button>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      size="icon-xs"
+                      variant="ghost"
+                      aria-label={gt("Discard pending line comments")}
+                      disabled={reviewPending}
+                      onClick={() => clearComments(reviewKey)}
+                    >
+                      <Trash2Icon className="size-3.5" />
+                    </Button>
+                  }
+                />
+                <TooltipPopup>{gt("Discard pending line comments")}</TooltipPopup>
+              </Tooltip>
             ) : null}
             <PopoverClose
               render={<Button size="icon-xs" variant="ghost" />}
@@ -180,6 +190,7 @@ export function PullRequestComposer({
               active={open && mode === "review"}
               environmentId={environmentId}
               reference={reference}
+              headSha={shownHeadSha}
               completionScope={pullRequestCompletionScope(detail, environmentId, reference)}
               term={term}
               verdicts={verdicts}
@@ -193,6 +204,8 @@ export function PullRequestComposer({
                 setOpen(false);
                 onReviewSubmitted();
               }}
+              // A refusal usually means new commits, so show what the host has now.
+              onRefused={onReviewSubmitted}
             />
           </div>
         ) : null}

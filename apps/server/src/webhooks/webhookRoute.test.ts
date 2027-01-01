@@ -105,3 +105,33 @@ it.effect(
       }
     }),
 );
+
+it.effect("keeps a browser's session cookie out of the webhook request a task reads", () =>
+  Effect.gen(function* () {
+    const received: Array<{
+      headers: Readonly<Record<string, string | undefined>>;
+    }> = [];
+    const { handler, dispose } = makeWebHandler({
+      handleWebhook: (req) =>
+        Effect.sync(() => {
+          received.push({ headers: req.headers });
+          return { ok: true as const, eventId: StreamEventId.make("evt:accepted") };
+        }),
+    });
+    try {
+      const response = yield* Effect.promise(() =>
+        handler(
+          new Request("http://localhost/api/hooks/evtsrc%3Adeploy/secret-token", {
+            method: "POST",
+            headers: { Cookie: "t3_session=session-secret", "x-github-event": "push" },
+          }),
+        ),
+      );
+      expect(response.status).toBe(202);
+      expect(received[0]?.headers).not.toHaveProperty("cookie");
+      expect(received[0]?.headers["x-github-event"]).toBe("push");
+    } finally {
+      yield* Effect.promise(() => dispose());
+    }
+  }),
+);

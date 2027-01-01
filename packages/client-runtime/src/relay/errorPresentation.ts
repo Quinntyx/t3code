@@ -127,6 +127,16 @@ export function relayProtectedErrorText(error: RelayProtectedError): MarkedText 
           reason: error.reason,
         }),
       ];
+    case "RelayHostRequestInvalidError":
+      return error.reason === "key_mismatch"
+        ? [msg("This machine's key changed. Refresh and compare the code again.")]
+        : [msg("Relay rejected the machine request ({reason}).", { reason: error.reason })];
+    case "RelayHostRequestNotFoundError":
+      return [msg("This machine request no longer exists.")];
+    case "RelayHostRequestConflictError":
+      return [msg("This machine request was already handled.")];
+    case "RelayHostRequestRateLimitedError":
+      return [msg("Too many machines are waiting for this address.")];
     case "RelayInternalError":
       return [msg("Relay encountered an internal error ({reason}).", { reason: error.reason })];
   }

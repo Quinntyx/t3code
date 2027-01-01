@@ -20,6 +20,9 @@ const STATUS_LABEL: Record<
   Exclude<SidebarThreadStatus, "ready">,
   { readonly label: string; readonly className: string }
 > = {
+  connecting: { label: msg("Connecting"), className: "text-muted-foreground" },
+  reconnecting: { label: msg("Reconnecting"), className: "text-muted-foreground" },
+  offline: { label: msg("Offline"), className: "text-muted-foreground" },
   preparing: { label: msg("Setting up"), className: "text-info-foreground" },
   working: { label: msg("Working"), className: "text-info-foreground" },
   stalled: { label: msg("Stalled"), className: "text-info-foreground" },

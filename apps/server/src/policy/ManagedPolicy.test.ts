@@ -44,6 +44,8 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
           settings: {
             "storageCleanup.logsAfterDays": { value: 30, locked: true },
             defaultRuntimeMode: { value: "approval-required", locked: false },
+            // Removed since; locked off, it carries over as the limit.
+            linkedEnvironmentsEnabled: { value: false, locked: true },
           },
         }),
       );
@@ -51,6 +53,7 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
         organization: "Example Corp",
         supportUrl: "https://it.example/t3",
         lockedSettings: ["storageCleanup.logsAfterDays"],
+        limits: { linkedEnvironments: false },
       });
     }),
   );
@@ -426,9 +429,26 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
       });
       assert.equal(
         disallowedDriverReason(policy.summary, ProviderDriverKind.make("cursor")),
-        "Example Corp's policy does not allow the Cursor provider.",
+        "Example Corp's policy does not allow the Grok Build provider.",
       );
       assert.isUndefined(disallowedDriverReason(policy.summary, ProviderDriverKind.make("codex")));
+    }),
+  );
+
+  it.effect("keeps a trailing escaped space in locked Codex launch arguments", () =>
+    Effect.gen(function* () {
+      const launchArgs = "--cloud-skills-snapshot /tmp/skills.json\\ ";
+      const policy = yield* loadFrom(
+        JSON.stringify({
+          schemaVersion: 1,
+          organization: "Acme",
+          limits: { providers: { instances: { codex: { locked: true, launchArgs } } } },
+        }),
+      );
+      const effective = policy.providers.applyLimits(DEFAULT_SERVER_SETTINGS);
+      assert.deepEqual(effective.providerInstances[ProviderInstanceId.make("codex")]?.config, {
+        launchArgs,
+      });
     }),
   );
 

@@ -7,6 +7,7 @@ import {
   type OrchestrationV2ShellStreamItem,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import { sameData } from "./sameData.ts";
 
 const sameThreadShell = Schema.toEquivalence(OrchestrationV2ThreadShell);
 const sameProjectShell = Schema.toEquivalence(OrchestrationProjectShell);
@@ -24,11 +25,13 @@ export function sameThreadPullRequests(
 
 /**
  * Links are compared apart from the rest of the row because a deferred snapshot arrives without
- * them; such a row keeps its links until they fill in.
+ * them; such a row keeps its links until they fill in. Pass `deferredLinks: false` for a snapshot
+ * whose rows carry their links, so an omitted field is not filled from the previous row.
  */
 export function reuseUnchangedThreadShells(
   previous: OrchestrationV2ShellSnapshot | null,
   next: OrchestrationV2ShellSnapshot,
+  deferredLinks = true,
 ): OrchestrationV2ShellSnapshot {
   if (previous === null || previous.threads.length === 0) return next;
   const previousById = new Map(previous.threads.map((thread) => [thread.id, thread] as const));
@@ -37,7 +40,7 @@ export function reuseUnchangedThreadShells(
     const prior = previousById.get(thread.id);
     if (prior === undefined) return thread;
     const candidate =
-      thread.pullRequests === undefined && prior.pullRequests !== undefined
+      deferredLinks && thread.pullRequests === undefined && prior.pullRequests !== undefined
         ? { ...thread, pullRequests: prior.pullRequests }
         : thread;
     const retained = sameThreadShell(prior, candidate) ? prior : candidate;
@@ -47,13 +50,52 @@ export function reuseUnchangedThreadShells(
   return changed ? { ...next, threads } : next;
 }
 
-function upsertById<T extends { readonly id: unknown }>(
+// Records an in-place single-element replacement on shell arrays so derived atoms can fast-path in O(1).
+const shellArrayReplacements = new WeakMap<
+  ReadonlyArray<unknown>,
+  WeakMap<ReadonlyArray<unknown>, number>
+>();
+
+export function getShellArrayReplacementIndex<T>(
+  previous: ReadonlyArray<T>,
+  next: ReadonlyArray<T>,
+): number | undefined {
+  return shellArrayReplacements.get(previous)?.get(next);
+}
+
+function findIndexById<T extends { readonly id: unknown }>(
   items: ReadonlyArray<T>,
-  item: T,
+  id: unknown,
+): number {
+  for (let i = 0; i < items.length; i += 1) {
+    if (items[i]!.id === id) return i;
+  }
+  return -1;
+}
+
+function replaceAt<T>(items: ReadonlyArray<T>, index: number, item: T): ReadonlyArray<T> {
+  const next = items.slice();
+  next[index] = item;
+  let transitions = shellArrayReplacements.get(items);
+  if (transitions === undefined) {
+    transitions = new WeakMap();
+    shellArrayReplacements.set(items, transitions);
+  }
+  transitions.set(next, index);
+  return next;
+}
+
+function removeById<T extends { readonly id: unknown }>(
+  items: ReadonlyArray<T>,
+  id: unknown,
 ): ReadonlyArray<T> {
-  const index = items.findIndex((candidate) => candidate.id === item.id);
-  if (index === -1) return [...items, item];
-  return items.map((candidate, candidateIndex) => (candidateIndex === index ? item : candidate));
+  if (items.length === 0) return items;
+  const index = findIndexById(items, id);
+  if (index === -1) return items;
+  if (items.length === 1) return [];
+  const next = items.slice();
+  next.splice(index, 1);
+  return next;
 }
 
 function retainRepositoryIdentity(
@@ -141,48 +183,55 @@ export function applyShellStreamEvent(
       // repositoryIdentity while an earlier snapshot already resolved it.
       // Keep the prior identity for the same workspace root so multi-env
       // grouping does not split until a full snapshot refresh arrives.
-      const previous = snapshot.projects.find((project) => project.id === event.project.id);
+      const previousIndex = findIndexById(snapshot.projects, event.project.id);
+      const previous = previousIndex === -1 ? undefined : snapshot.projects[previousIndex];
       const project = retainRepositoryIdentity(previous, event.project);
+      if (previous !== undefined && sameData(previous, project)) {
+        return { ...snapshot, snapshotSequence: event.sequence };
+      }
       return {
         ...snapshot,
-        projects: upsertById(snapshot.projects, project),
+        projects:
+          previousIndex === -1
+            ? [...snapshot.projects, project]
+            : replaceAt(snapshot.projects, previousIndex, project),
         snapshotSequence: event.sequence,
       };
     }
     case "project.removed":
       return {
         ...snapshot,
-        projects: snapshot.projects.filter((project) => project.id !== event.projectId),
+        projects: removeById(snapshot.projects, event.projectId),
         snapshotSequence: event.sequence,
       };
     case "thread.updated": {
-      const existing =
-        event.location === "active"
-          ? snapshot.threads.find((thread) => thread.id === event.thread.id)
-          : undefined;
+      const existingIndex =
+        event.location === "active" ? findIndexById(snapshot.threads, event.thread.id) : -1;
+      const existing = existingIndex === -1 ? undefined : snapshot.threads[existingIndex];
       if (existing !== undefined && sameThreadShell(existing, event.thread)) {
         return { ...snapshot, snapshotSequence: event.sequence };
       }
-      const withoutThread = (threads: OrchestrationV2ShellSnapshot["threads"]) =>
-        threads.filter((thread) => thread.id !== event.thread.id);
       return {
         ...snapshot,
         threads:
           event.location === "active"
-            ? upsertById(snapshot.threads, event.thread)
-            : withoutThread(snapshot.threads),
+            ? existingIndex === -1
+              ? [...snapshot.threads, event.thread]
+              : replaceAt(snapshot.threads, existingIndex, event.thread)
+            : removeById(snapshot.threads, event.thread.id),
         // The archive has its own bounded query/subscription. Older servers may
         // still send archive-located deltas here; remove them from the normal
         // shell instead of growing its persisted cache again.
-        archivedThreads: withoutThread(snapshot.archivedThreads),
+        archivedThreads: removeById(snapshot.archivedThreads, event.thread.id),
         snapshotSequence: event.sequence,
       };
     }
+
     case "thread.removed":
       return {
         ...snapshot,
-        threads: snapshot.threads.filter((thread) => thread.id !== event.threadId),
-        archivedThreads: snapshot.archivedThreads.filter((thread) => thread.id !== event.threadId),
+        threads: removeById(snapshot.threads, event.threadId),
+        archivedThreads: removeById(snapshot.archivedThreads, event.threadId),
         snapshotSequence: event.sequence,
       };
     default:

@@ -19,7 +19,7 @@ interface HostLogin {
   readonly host: string;
   /** The login's server URL, without a trailing slash and including any URL mount. */
   readonly url: string;
-  readonly command: "fj" | "tea";
+  readonly command: "fj" | "gt";
   readonly name: string;
 }
 
@@ -48,9 +48,9 @@ export const make = Effect.gen(function* () {
 
   const authenticatedLogins = Effect.gen(function* () {
     const fj = yield* listLogins({ cwd: home, command: "fj" }).pipe(Effect.result);
-    const useTea = fj._tag === "Success" ? !fj.success.length : fj.failure.reason === "missing-cli";
-    const command = useTea ? "tea" : "fj";
-    const entries = useTea
+    const useGt = fj._tag === "Success" ? !fj.success.length : fj.failure.reason === "missing-cli";
+    const command = useGt ? "gt" : "fj";
+    const entries = useGt
       ? yield* listLogins({ cwd: home, command }).pipe(Effect.orElseSucceed(() => []))
       : fj._tag === "Success"
         ? fj.success

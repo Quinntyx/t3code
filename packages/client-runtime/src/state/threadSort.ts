@@ -27,6 +27,26 @@ export type SettledThreadTimestampInput = Pick<
   "settledAt" | "latestUserMessageAt" | "latestRun" | "updatedAt"
 >;
 
+function maxTimestampMs(current: number, iso: string | null | undefined): number {
+  if (iso == null) return current;
+  const parsed = toSortableTimestamp(iso);
+  return parsed !== null && parsed > current ? parsed : current;
+}
+
+function resolveThreadActivityTimestampMs(
+  thread: Pick<EnvironmentThreadShell, "latestUserMessageAt" | "latestRun" | "updatedAt">,
+): number {
+  let latestMs = maxTimestampMs(Number.NEGATIVE_INFINITY, thread.latestUserMessageAt);
+  const run = thread.latestRun;
+  if (run != null) {
+    latestMs = maxTimestampMs(latestMs, run.requestedAt);
+    latestMs = maxTimestampMs(latestMs, run.startedAt);
+    latestMs = maxTimestampMs(latestMs, run.completedAt);
+  }
+  if (latestMs !== Number.NEGATIVE_INFINITY) return latestMs;
+  return toSortableTimestamp(thread.updatedAt) ?? 0;
+}
+
 export function resolveSettledThreadTimestamp(thread: SettledThreadTimestampInput): string | null {
   if (thread.settledAt != null && toSortableTimestamp(thread.settledAt) !== null) {
     return thread.settledAt;
@@ -58,18 +78,31 @@ export function resolveThreadActivityTimestamp(
 export function sortSettledThreads<T extends SettledThreadTimestampInput & { readonly id: string }>(
   threads: readonly T[],
 ): T[] {
-  return threads
-    .map((thread) => {
-      const timestamp = resolveSettledThreadTimestamp(thread);
-      return { thread, timestampMs: timestamp === null ? 0 : Date.parse(timestamp) };
-    })
-    .sort(
-      (left, right) =>
-        right.timestampMs - left.timestampMs ||
-        // Plain order, as the server pages ties (ids mix upper and lower case).
-        (left.thread.id < right.thread.id ? -1 : left.thread.id > right.thread.id ? 1 : 0),
-    )
-    .map(({ thread }) => thread);
+  const len = threads.length;
+  if (len < 2) return [...threads];
+  const decorated = new Array<{ readonly thread: T; readonly timestampMs: number }>(len);
+  for (let i = 0; i < len; i += 1) {
+    const thread = threads[i]!;
+    let timestampMs: number;
+    if (thread.settledAt != null) {
+      const settledMs = toSortableTimestamp(thread.settledAt);
+      timestampMs = settledMs !== null ? settledMs : resolveThreadActivityTimestampMs(thread);
+    } else {
+      timestampMs = resolveThreadActivityTimestampMs(thread);
+    }
+    decorated[i] = { thread, timestampMs };
+  }
+  decorated.sort(
+    (left, right) =>
+      right.timestampMs - left.timestampMs ||
+      // Plain order, as the server pages ties (ids mix upper and lower case).
+      (left.thread.id < right.thread.id ? -1 : left.thread.id > right.thread.id ? 1 : 0),
+  );
+  const result = new Array<T>(len);
+  for (let i = 0; i < len; i += 1) {
+    result[i] = decorated[i]!.thread;
+  }
+  return result;
 }
 
 function getFirstSortableTimestamp(...values: Array<string | null | undefined>): number | null {
