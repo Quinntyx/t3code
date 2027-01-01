@@ -58,7 +58,9 @@ import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import {
   CLIENT_PAIRING_SUBJECT,
+  isHiddenApprovalSubject,
   MCP_APPROVAL_SUBJECT_PREFIX,
+  pairingPurposeFromSubject,
   PEER_LINK_ANY_ACCESS_SUBJECT,
   PEER_LINK_PAIRING_SUBJECT_PREFIX,
 } from "../persistence/AuthPairingLinks.ts";
@@ -1296,12 +1298,13 @@ export const make = Effect.gen(function* () {
         ...(input?.mcpApproval ? { mcpApproval: input.mcpApproval } : {}),
         ...(input?.requiresConnectApproval ? { requiresConnectApproval: true } : {}),
       });
+      const pairingPurpose = pairingPurposeFromSubject(subject);
       return {
         id: issued.id,
         credential: issued.credential,
         scopes: input?.scopes ?? AuthStandardClientScopes,
         subject,
-        ...(input?.pairingPurpose ? { pairingPurpose: input.pairingPurpose } : {}),
+        ...(pairingPurpose ? { pairingPurpose } : {}),
         ...(issued.label ? { label: issued.label } : {}),
         createdAt: DateTime.toUtc(createdAt),
         expiresAt: DateTime.toUtc(issued.expiresAt),
@@ -1333,7 +1336,7 @@ export const make = Effect.gen(function* () {
           .filter(
             (pairingLink) =>
               !excludedSubjects.includes(pairingLink.subject) &&
-              !pairingLink.subject.startsWith(MCP_APPROVAL_SUBJECT_PREFIX),
+              !isHiddenApprovalSubject(pairingLink.subject),
           )
           .map((link) => ({ ...link, ...authScopeResponse(link.scopes) }))
           .toSorted(

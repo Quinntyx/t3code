@@ -66,6 +66,15 @@ export class DesktopAppActivationBroker {
         failure(request.requestId, "invalid-request", "The request id is already in use."),
       );
     }
+    if (request.type !== "open-workspace" && this.#renderer === null) {
+      return Promise.resolve(
+        failure(
+          request.requestId,
+          "renderer-unavailable",
+          "No T3 Code desktop window is open. Open a T3 Code window and try again.",
+        ),
+      );
+    }
 
     const timeoutMs =
       request.type === "pair-client-connection"

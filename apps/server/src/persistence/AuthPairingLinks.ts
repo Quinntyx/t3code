@@ -7,7 +7,11 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
 
-import { AuthClientMetadata, AuthEnvironmentScopes } from "@t3tools/contracts";
+import {
+  AuthClientMetadata,
+  AuthEnvironmentScopes,
+  type AuthPairingPurpose,
+} from "@t3tools/contracts";
 
 import {
   type AuthPairingLinkRepositoryError,
@@ -26,6 +30,22 @@ export const PEER_LINK_PAIRING_SUBJECT_PREFIX = `${MCP_APPROVAL_SUBJECT_PREFIX}p
 export const CLIENT_PAIRING_SUBJECT = "client-pairing";
 /** Reserved subject for one-time pairing codes scoped exclusively to environment linking at any granted access level. */
 export const PEER_LINK_ANY_ACCESS_SUBJECT = `${PEER_LINK_PAIRING_SUBJECT_PREFIX}any`;
+
+export function pairingPurposeFromSubject(subject: string): AuthPairingPurpose | undefined {
+  if (subject === CLIENT_PAIRING_SUBJECT) return "client";
+  if (subject === PEER_LINK_ANY_ACCESS_SUBJECT) return "environment-link";
+  return undefined;
+}
+
+/**
+ * Access-bound MCP approval and peer-link codes stay out of client pairing lists and QR views,
+ * while CLI-minted `environment-link` tokens remain listable so operators can inspect and revoke them.
+ */
+export function isHiddenApprovalSubject(subject: string): boolean {
+  return (
+    subject.startsWith(MCP_APPROVAL_SUBJECT_PREFIX) && subject !== PEER_LINK_ANY_ACCESS_SUBJECT
+  );
+}
 
 const SqliteFlag = Schema.Literals([0, 1]);
 

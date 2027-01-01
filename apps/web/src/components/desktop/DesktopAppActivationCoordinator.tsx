@@ -1,6 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
 import { runAtomCommand, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import type { DesktopAppActivationRequest } from "@t3tools/contracts";
+import type {
+  DesktopAppActivationRequest,
+  DesktopAppOpenWorkspaceRequest,
+} from "@t3tools/contracts";
 import { useEffect, useEffectEvent, useRef } from "react";
 
 import { environmentCatalog } from "../../connection/catalog";
@@ -10,11 +13,10 @@ import {
   removeClientConnectionCommand,
 } from "../../connection/clientCatalog";
 import {
-  handleDesktopAppActivationRequest,
+  handleDesktopAppClientConnectionRequest,
   type DesktopAppClientConnectionsDependencies,
 } from "../../desktopAppActivation";
 import { useOpenLocalWorkspace } from "../../hooks/useOpenLocalWorkspace";
-import { isLocalEnvironmentDisabled } from "../../localEnvironment";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 
 const OPEN_WORKSPACE_READY_WAIT_MS = 10_000;
@@ -66,7 +68,7 @@ export function DesktopAppActivationCoordinator() {
   }, [openLocalWorkspace.ready]);
 
   const awaitLocalWorkspaceReady = useEffectEvent(async () => {
-    if (localWorkspaceReadyRef.current || isLocalEnvironmentDisabled()) return;
+    if (localWorkspaceReadyRef.current) return;
     await new Promise<void>((resolve) => {
       let settled = false;
       const done = () => {
@@ -82,31 +84,33 @@ export function DesktopAppActivationCoordinator() {
     });
   });
 
-  const processRequest = useEffectEvent(async (request: DesktopAppActivationRequest) => {
-    if (request.type === "open-workspace") {
-      await awaitLocalWorkspaceReady();
-      return openLocalWorkspace.open(request);
-    }
-    return handleDesktopAppActivationRequest(request, {
-      getTarget: () => null,
-      findProject: () => null,
-      createProject: async () => {
-        throw new Error("Unexpected workspace operation.");
-      },
-      waitForProject: async () => undefined,
-      openThread: async () => null,
-      clientConnections: clientConnectionsDependencies,
-    });
-  });
+  // Invoked after awaiting readiness so it reads the post-connect `openLocalWorkspace` closure.
+  const openLatestLocalWorkspace = useEffectEvent((request: DesktopAppOpenWorkspaceRequest) =>
+    openLocalWorkspace.open(request),
+  );
+
+  const processRequest = useEffectEvent(
+    async (request: DesktopAppActivationRequest, isSubscribed: () => boolean) => {
+      if (request.type === "open-workspace") {
+        await awaitLocalWorkspaceReady();
+        if (!isSubscribed()) return null;
+        return openLatestLocalWorkspace(request);
+      }
+      return handleDesktopAppClientConnectionRequest(request, clientConnectionsDependencies);
+    },
+  );
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to desktop activation requests over the bridge and marks the renderer ready
   useEffect(() => {
     if (!ready || activation === undefined) return;
 
     let subscribed = true;
+    const isSubscribed = () => subscribed;
     const unsubscribe = activation.onRequest((request) => {
       queueRef.current = queueRef.current.then(async () => {
-        const response = await processRequest(request);
+        if (!subscribed) return;
+        const response = await processRequest(request, isSubscribed);
+        if (!subscribed || response === null) return;
         await activation.complete(response);
       });
       queueRef.current = queueRef.current.catch(() => undefined);

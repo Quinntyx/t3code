@@ -384,6 +384,7 @@ export const AuthPairingLink = Schema.Struct({
   id: TrimmedNonEmptyString,
   ...authScopeResponseFields,
   subject: TrimmedNonEmptyString,
+  purpose: Schema.optionalKey(AuthPairingPurpose),
   label: Schema.optionalKey(TrimmedNonEmptyString),
   createdAt: Schema.DateTimeUtc,
   expiresAt: Schema.DateTimeUtc,

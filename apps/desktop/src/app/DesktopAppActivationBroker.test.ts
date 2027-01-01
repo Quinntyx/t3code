@@ -79,6 +79,19 @@ describe("DesktopAppActivationBroker", () => {
     const activate = vi.fn();
     const send = vi.fn();
     const broker = new DesktopAppActivationBroker({ requestTimeoutMs: 1_000, activate });
+
+    // Without an attached renderer, client-catalog requests fail fast instead of hanging.
+    const noWindowRequest: DesktopAppActivationRequest = {
+      version: 1,
+      requestId: "list-no-window",
+      type: "list-client-connections",
+    };
+    await expect(broker.request(noWindowRequest)).resolves.toMatchObject({
+      ok: false,
+      code: "renderer-unavailable",
+    });
+    expect(activate).not.toHaveBeenCalled();
+
     broker.registerRenderer(send);
 
     const listRequest: DesktopAppActivationRequest = {

@@ -805,11 +805,24 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           );
           expect(clientToken.token_type).toBe("Bearer");
 
-          // Environment-link-scoped token: rejected for client pairing (both token exchange & browser session), then valid for environment linking.
+          // Environment-link-scoped token: visible for listing/revocation, rejected for client pairing (both token exchange & browser session), then valid for environment linking.
           const envLinkOnly = yield* serverAuth.createPairingLink({
             pairingPurpose: "environment-link",
           });
           expect(envLinkOnly.pairingPurpose).toBe("environment-link");
+          expect(
+            (yield* serverAuth.listPairingLinks()).find((link) => link.id === envLinkOnly.id),
+          ).toMatchObject({
+            id: envLinkOnly.id,
+            purpose: "environment-link",
+          });
+
+          // Explicit subject override derives pairingPurpose from the effective subject.
+          const overridden = yield* serverAuth.createPairingLink({
+            subject: "one-time-token",
+            pairingPurpose: "client",
+          });
+          expect(overridden.pairingPurpose).toBeUndefined();
 
           const rejectedTokenExchange = yield* serverAuth
             .exchangeBootstrapCredentialForAccessToken(

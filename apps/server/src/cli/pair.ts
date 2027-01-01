@@ -235,14 +235,28 @@ export type PairCommandJsonOutput = typeof PairCommandJsonOutput.Type;
 const formatPairOutput = (input: {
   readonly serverLabel: string;
   readonly origin: string;
+  readonly pairingBaseUrl: string;
   readonly pairingUrl: string;
   readonly token: string;
   readonly expiresAt: DateTime.Utc;
   readonly purpose?: AuthPairingPurposeType;
   readonly noQr?: boolean;
   readonly notes: ReadonlyArray<string>;
-}): string =>
-  [
+}): string => {
+  if (input.purpose === "environment-link") {
+    return [
+      `Environment link code for ${input.serverLabel} (${input.origin}).`,
+      "",
+      `Server URL: ${input.pairingBaseUrl}`,
+      `Token: ${input.token}`,
+      `Expires: ${DateTime.formatIso(input.expiresAt)}`,
+      `Purpose: ${input.purpose}`,
+      `Link command: t3 environment link ${input.pairingBaseUrl} --pairing-code ${input.token}`,
+      ...input.notes.flatMap((note) => ["", `Note: ${note}`]),
+      "",
+    ].join("\n");
+  }
+  return [
     `Pairing with ${input.serverLabel} (${input.origin}).`,
     "",
     ...(input.noQr ? [] : [renderTerminalQrCode(input.pairingUrl), ""]),
@@ -254,6 +268,7 @@ const formatPairOutput = (input: {
     ...input.notes.flatMap((note) => ["", `Note: ${note}`]),
     "",
   ].join("\n");
+};
 
 const formatPairJsonOutput = (input: PairCommandJsonOutput): string =>
   `${JSON.stringify(input, null, 2)}\n`;
@@ -600,108 +615,114 @@ export const pairCommand = Command.make("pair", {
         ? ("Error" as const)
         : Option.getOrElse(cliLogLevel, () => "Warn" as const);
 
-      const explicitBaseDir = Option.getOrUndefined(flags.baseDir);
-      const target = yield* discoverPairTarget(explicitBaseDir);
-      // Each protocol keeps auth in its own database, so a token minted here
-      // for another protocol's server would never be accepted by it. Refuse
-      // before any local layer opens (and migrates) that database.
-      const serverProtocolVersion = target.descriptor.orchestrationProtocolVersion ?? 1;
-      if (serverProtocolVersion !== ORCHESTRATION_PROTOCOL_VERSION) {
-        const platform = yield* HostProcess.Platform;
-        const baseDirArgs =
-          explicitBaseDir !== undefined && explicitBaseDir.trim().length > 0
-            ? ` --base-dir ${hostShellWord(platform, explicitBaseDir)}`
-            : "";
-        return yield* new IncompatibleServerProtocolError({
-          serverVersion: target.descriptor.serverVersion,
-          serverProtocolVersion,
-          pairCommand: `npx t3@${target.descriptor.serverVersion} pair${baseDirArgs}`,
+      const run = Effect.gen(function* () {
+        const explicitBaseDir = Option.getOrUndefined(flags.baseDir);
+        const target = yield* discoverPairTarget(explicitBaseDir);
+        // Each protocol keeps auth in its own database, so a token minted here
+        // for another protocol's server would never be accepted by it. Refuse
+        // before any local layer opens (and migrates) that database.
+        const serverProtocolVersion = target.descriptor.orchestrationProtocolVersion ?? 1;
+        if (serverProtocolVersion !== ORCHESTRATION_PROTOCOL_VERSION) {
+          const platform = yield* HostProcess.Platform;
+          const baseDirArgs =
+            explicitBaseDir !== undefined && explicitBaseDir.trim().length > 0
+              ? ` --base-dir ${hostShellWord(platform, explicitBaseDir)}`
+              : "";
+          return yield* new IncompatibleServerProtocolError({
+            serverVersion: target.descriptor.serverVersion,
+            serverProtocolVersion,
+            pairCommand: `npx t3@${target.descriptor.serverVersion} pair${baseDirArgs}`,
+          });
+        }
+
+        const notes: Array<string> = [];
+        let pairingBaseUrl: string;
+        if (flags.tailscale) {
+          // Serve stays on after this command exits, so refuse before turning it on.
+          const policy = yield* ManagedPolicy.ManagedPolicy.pipe(
+            Effect.provide(ManagedPolicy.layer),
+          );
+          if (!ManagedLimits.allowsRemoteClients(policy)) {
+            return yield* ManagedLimits.refuseRemoteClients(
+              policy,
+              "so Tailscale Serve cannot be turned on",
+            );
+          }
+          const resolved = yield* resolveTailscalePairingBase({
+            target,
+            servePort: flags.tailscaleServePort,
+          });
+          pairingBaseUrl = resolved.baseUrl;
+          notes.push(...resolved.notes);
+        } else {
+          pairingBaseUrl = resolveDirectPairingBaseUrl(target.state, yield* HostProcess.Platform);
+          if (isLoopbackHost(new URL(pairingBaseUrl).hostname)) {
+            const upCommand = yield* resolveHostCliHint(
+              "up",
+              Option.filter(flags.baseDir, (dir) => dir.trim().length > 0),
+            );
+            notes.push(
+              `This URL is only reachable from this machine. To reach it from your other devices, run \`${upCommand}\`, or re-run with --tailscale.`,
+            );
+          } else if (target.state.privateNetworkOnly) {
+            notes.push(
+              "This URL works only from this machine's local network. From elsewhere, re-run with --tailscale or use T3 Connect.",
+            );
+          }
+          if (target.variant === "dev" && target.state.devUrl === undefined) {
+            notes.push(
+              "This dev server did not record its web URL; restart it so pairing can go through the web origin.",
+            );
+          }
+        }
+
+        const config = yield* makePairServerConfig({ target, logLevel });
+        const issued = yield* mintPairingLink({
+          config,
+          scopes: flags.scopes,
+          ttl: flags.ttl,
+          label: flags.label,
+          purpose: flags.purpose,
         });
-      }
+        const pairingUrl = buildPairingUrl(pairingBaseUrl, issued.credential);
+        const purpose = Option.getOrUndefined(flags.purpose);
 
-      const notes: Array<string> = [];
-      let pairingBaseUrl: string;
-      if (flags.tailscale) {
-        // Serve stays on after this command exits, so refuse before turning it on.
-        const policy = yield* ManagedPolicy.ManagedPolicy.pipe(Effect.provide(ManagedPolicy.layer));
-        if (!ManagedLimits.allowsRemoteClients(policy)) {
-          return yield* ManagedLimits.refuseRemoteClients(
-            policy,
-            "so Tailscale Serve cannot be turned on",
+        if (flags.json) {
+          yield* Console.log(
+            formatPairJsonOutput({
+              id: issued.id,
+              environmentId: target.descriptor.environmentId,
+              serverLabel: target.descriptor.label,
+              origin: target.state.origin,
+              pairingBaseUrl,
+              pairingUrl,
+              appLink: buildPairingAppLink(pairingUrl),
+              token: issued.credential,
+              scopes: issued.scopes,
+              expiresAt: DateTime.formatIso(issued.expiresAt),
+              ...(issued.label !== undefined ? { label: issued.label } : {}),
+              ...(purpose !== undefined ? { purpose } : {}),
+              notes,
+            }),
           );
+          return;
         }
-        const resolved = yield* resolveTailscalePairingBase({
-          target,
-          servePort: flags.tailscaleServePort,
-        });
-        pairingBaseUrl = resolved.baseUrl;
-        notes.push(...resolved.notes);
-      } else {
-        pairingBaseUrl = resolveDirectPairingBaseUrl(target.state, yield* HostProcess.Platform);
-        if (isLoopbackHost(new URL(pairingBaseUrl).hostname)) {
-          const upCommand = yield* resolveHostCliHint(
-            "up",
-            Option.filter(flags.baseDir, (dir) => dir.trim().length > 0),
-          );
-          notes.push(
-            `This URL is only reachable from this machine. To reach it from your other devices, run \`${upCommand}\`, or re-run with --tailscale.`,
-          );
-        } else if (target.state.privateNetworkOnly) {
-          notes.push(
-            "This URL works only from this machine's local network. From elsewhere, re-run with --tailscale or use T3 Connect.",
-          );
-        }
-        if (target.variant === "dev" && target.state.devUrl === undefined) {
-          notes.push(
-            "This dev server did not record its web URL; restart it so pairing can go through the web origin.",
-          );
-        }
-      }
 
-      const config = yield* makePairServerConfig({ target, logLevel });
-      const issued = yield* mintPairingLink({
-        config,
-        scopes: flags.scopes,
-        ttl: flags.ttl,
-        label: flags.label,
-        purpose: flags.purpose,
-      });
-      const pairingUrl = buildPairingUrl(pairingBaseUrl, issued.credential);
-      const purpose = Option.getOrUndefined(flags.purpose);
-
-      if (flags.json) {
         yield* Console.log(
-          formatPairJsonOutput({
-            id: issued.id,
-            environmentId: target.descriptor.environmentId,
+          formatPairOutput({
             serverLabel: target.descriptor.label,
             origin: target.state.origin,
             pairingBaseUrl,
             pairingUrl,
-            appLink: buildPairingAppLink(pairingUrl),
             token: issued.credential,
-            scopes: issued.scopes,
-            expiresAt: DateTime.formatIso(issued.expiresAt),
-            ...(issued.label !== undefined ? { label: issued.label } : {}),
+            expiresAt: issued.expiresAt,
             ...(purpose !== undefined ? { purpose } : {}),
+            noQr: flags.noQr,
             notes,
           }),
         );
-        return;
-      }
-
-      yield* Console.log(
-        formatPairOutput({
-          serverLabel: target.descriptor.label,
-          origin: target.state.origin,
-          pairingUrl,
-          token: issued.credential,
-          expiresAt: issued.expiresAt,
-          ...(purpose !== undefined ? { purpose } : {}),
-          noQr: flags.noQr,
-          notes,
-        }),
-      );
+      }).pipe(Effect.provideService(References.MinimumLogLevel, logLevel));
+      yield* flags.json ? Effect.provideService(run, References.LogToStderr, true) : run;
     }).pipe(Effect.provide(FetchHttpClient.layer)),
   ),
 );

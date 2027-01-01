@@ -63,9 +63,13 @@ export function formatIssuedPairingCredential(
     )}${newline}`;
   }
 
+  const tokenKind =
+    credential.pairingPurpose === "environment-link"
+      ? "environment-link pairing token"
+      : "client pairing token";
   return (
     [
-      `Issued client pairing token ${credential.id}.`,
+      `Issued ${tokenKind} ${credential.id}.`,
       `Token: ${credential.credential}`,
       ...(pairUrl ? [`Pair URL: ${pairUrl}`] : []),
       ...(credential.pairingPurpose ? [`Purpose: ${credential.pairingPurpose}`] : []),
@@ -85,6 +89,7 @@ export function formatPairingCredentialList(
       credentials.map((credential) => ({
         id: credential.id,
         ...(credential.label ? { label: credential.label } : {}),
+        ...(credential.purpose ? { purpose: credential.purpose } : {}),
         scopes: credential.permissions ?? credential.scopes,
         createdAt: toIsoString(credential.createdAt),
         expiresAt: toIsoString(credential.expiresAt),
@@ -103,6 +108,7 @@ export function formatPairingCredentialList(
       .map((credential) =>
         [
           `${credential.id}${credential.label ? ` (${credential.label})` : ""}`,
+          ...(credential.purpose ? [`  purpose: ${credential.purpose}`] : []),
           `  scopes: ${(credential.permissions ?? credential.scopes).join(" ")}`,
           `  created: ${toIsoString(credential.createdAt)}`,
           `  expires: ${toIsoString(credential.expiresAt)}`,

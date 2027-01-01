@@ -86,7 +86,6 @@ export const DesktopAppActivationErrorCode = Schema.Literals([
   "request-timeout",
   "catalog-unavailable",
   "pairing-failed",
-  "connection-not-found",
   "connection-not-removable",
   "internal-error",
 ]);

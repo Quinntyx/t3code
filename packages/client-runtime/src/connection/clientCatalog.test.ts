@@ -11,7 +11,7 @@ import {
   pairClientConnection,
   removeClientConnection,
 } from "./clientCatalog.ts";
-import { mapRemoteEnvironmentError } from "./errors.ts";
+import { mapRemoteDpopEnvironmentError, mapRemoteEnvironmentError } from "./errors.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
   BearerConnectionTarget,
@@ -164,18 +164,21 @@ describe("client connection catalog operations", () => {
   );
 
   it("maps environment-link pairing purpose mismatch errors to a clear client message", () => {
-    const mapped = mapRemoteEnvironmentError(
-      new EnvironmentAuthInvalidError({
-        code: "auth_invalid",
-        reason: "invalid_credential",
-        pairingPurposeMismatch: {
-          tokenPurpose: "environment-link",
-          attemptedPurpose: "client",
-        },
-        traceId: "trace-1",
-      }),
-    );
-    expect(mapped._tag).toBe("ConnectionBlockedError");
-    expect(mapped.message).toContain("linking environments, not pairing a client");
+    const error = new EnvironmentAuthInvalidError({
+      code: "auth_invalid",
+      reason: "invalid_credential",
+      pairingPurposeMismatch: {
+        tokenPurpose: "environment-link",
+        attemptedPurpose: "client",
+      },
+      traceId: "trace-1",
+    });
+    for (const mapped of [
+      mapRemoteEnvironmentError(error),
+      mapRemoteDpopEnvironmentError(error, "direct"),
+    ]) {
+      expect(mapped._tag).toBe("ConnectionBlockedError");
+      expect(mapped.message).toContain("linking environments, not pairing a client");
+    }
   });
 });

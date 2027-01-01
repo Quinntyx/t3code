@@ -355,22 +355,26 @@ type ConsumeResult =
 
 const DEFAULT_ONE_TIME_TOKEN_TTL_MINUTES = Duration.minutes(5);
 
-const toPairingLink = (row: AuthPairingLinks.AuthPairingLinkRecord): AuthPairingLink => ({
-  id: row.id,
-  scopes: row.scopes,
-  subject: row.subject,
-  ...(row.label ? { label: row.label } : {}),
-  createdAt: row.createdAt,
-  expiresAt: row.expiresAt,
-  ...(row.requiresConnectApproval === 1 && row.proofKeyThumbprint
-    ? {
-        connectDeviceRequest: {
-          verificationCode: connectDeviceVerificationCode(row.proofKeyThumbprint),
-          ...(row.requestedClient ? { client: row.requestedClient } : {}),
-        },
-      }
-    : {}),
-});
+const toPairingLink = (row: AuthPairingLinks.AuthPairingLinkRecord): AuthPairingLink => {
+  const purpose = AuthPairingLinks.pairingPurposeFromSubject(row.subject);
+  return {
+    id: row.id,
+    scopes: row.scopes,
+    subject: row.subject,
+    ...(purpose ? { purpose } : {}),
+    ...(row.label ? { label: row.label } : {}),
+    createdAt: row.createdAt,
+    expiresAt: row.expiresAt,
+    ...(row.requiresConnectApproval === 1 && row.proofKeyThumbprint
+      ? {
+          connectDeviceRequest: {
+            verificationCode: connectDeviceVerificationCode(row.proofKeyThumbprint),
+            ...(row.requestedClient ? { client: row.requestedClient } : {}),
+          },
+        }
+      : {}),
+  };
+};
 const DESKTOP_BOOTSTRAP_TTL_HOURS = Duration.hours(24);
 const DEV_STARTUP_TTL_HOURS = Duration.hours(24);
 const PAIRING_TOKEN_REJECTION_LIMIT =
@@ -539,12 +543,14 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
-    // Purpose-bound codes stay out of the pairing links and QR codes that clients show.
-    if (!subject.startsWith(AuthPairingLinks.MCP_APPROVAL_SUBJECT_PREFIX)) {
+    // Access-bound approval codes stay out of the pairing links that clients show.
+    if (!AuthPairingLinks.isHiddenApprovalSubject(subject)) {
+      const purpose = AuthPairingLinks.pairingPurposeFromSubject(subject);
       yield* emitUpsert({
         id,
         scopes: input?.scopes ?? AuthStandardClientScopes,
         subject,
+        ...(purpose ? { purpose } : {}),
         ...(input?.label ? { label: input.label } : {}),
         createdAt: now,
         expiresAt,
@@ -693,7 +699,7 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError((cause) => new BootstrapCredentialConsumeAvailableError({ cause })));
 
       if (Option.isSome(consumed)) {
-        if (!consumed.value.subject.startsWith(AuthPairingLinks.MCP_APPROVAL_SUBJECT_PREFIX)) {
+        if (!AuthPairingLinks.isHiddenApprovalSubject(consumed.value.subject)) {
           yield* emitRemoved(consumed.value.id);
         }
         return {

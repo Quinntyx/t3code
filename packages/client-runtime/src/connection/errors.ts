@@ -338,7 +338,11 @@ export function mapRemoteDpopEnvironmentError(
   error: RemoteEnvironmentAuthError,
   connectionMethod: "relay" | "direct" = "relay",
 ): ConnectionAttemptError {
-  if (error._tag === "EnvironmentAuthInvalidError" && error.reason === "invalid_credential") {
+  if (
+    error._tag === "EnvironmentAuthInvalidError" &&
+    error.reason === "invalid_credential" &&
+    error.pairingPurposeMismatch === undefined
+  ) {
     return new ConnectionBlockedError({
       reason: "authentication",
       ...translatableDetail(

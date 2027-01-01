@@ -701,6 +701,147 @@ describe("t3 pair", () => {
       assert.notInclude(String(error), "by hand to see why");
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
+
+  it.effect("supports --no-qr, --json, and --purpose/--intent on t3 pair", () =>
+    withDescriptorServer((origin) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() =>
+          NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pair-flags-test-")),
+        ),
+        (baseDir) =>
+          Effect.gen(function* () {
+            const port = Number(new URL(origin).port);
+            const statePath = NodePath.join(baseDir, "userdata", "server-runtime.json");
+            yield* persistServerRuntimeState({
+              path: statePath,
+              state: yield* makePersistedServerRuntimeState({
+                config: { host: "127.0.0.1", devUrl: undefined },
+                port,
+              }),
+            });
+
+            const noQrOutput = yield* captureStdout(
+              runCli(["pair", "--base-dir", baseDir, "--no-qr", "--purpose", "client"]),
+            );
+            expect(noQrOutput).toContain(`Pairing with ${testDescriptor.label} (${origin}).`);
+            expect(noQrOutput).toContain(`Pairing URL: ${origin}/pair#token=`);
+            expect(noQrOutput).toContain("Purpose: client");
+            expect(noQrOutput).not.toMatch(/[█▀▄]/u);
+
+            const envLinkTextOutput = yield* captureStdout(
+              runCli([
+                "pair",
+                "--base-dir",
+                baseDir,
+                "--purpose",
+                "environment-link",
+                "--label",
+                "worker-link",
+              ]),
+            );
+            expect(envLinkTextOutput).toContain(
+              `Environment link code for ${testDescriptor.label} (${origin}).`,
+            );
+            expect(envLinkTextOutput).toContain(`Server URL: ${origin}`);
+            expect(envLinkTextOutput).toContain("Purpose: environment-link");
+            expect(envLinkTextOutput).toContain(
+              `Link command: t3 environment link ${origin} --pairing-code `,
+            );
+            expect(envLinkTextOutput).not.toContain("Pairing URL:");
+            expect(envLinkTextOutput).not.toContain("App link:");
+            expect(envLinkTextOutput).not.toMatch(/[█▀▄]/u);
+
+            const unscopedJsonRaw = yield* captureStdout(
+              runCli(["pair", "--base-dir", baseDir, "--json"]),
+            );
+            const unscopedJson = yield* decodePairCommandJsonOutput(unscopedJsonRaw);
+            expect(unscopedJson.environmentId).toBe(testDescriptor.environmentId);
+            expect(unscopedJson.serverLabel).toBe(testDescriptor.label);
+            expect(unscopedJson.origin).toBe(origin);
+            expect(unscopedJson.pairingBaseUrl).toBe(origin);
+            expect(unscopedJson.pairingUrl).toBe(`${origin}/pair#token=${unscopedJson.token}`);
+            expect(unscopedJson.appLink).toBe(buildPairingAppLink(unscopedJson.pairingUrl));
+            expect(unscopedJson.scopes).toEqual(AuthStandardClientScopes);
+            expect(unscopedJson.purpose).toBeUndefined();
+            expect(unscopedJson.label).toBe("t3 pair");
+
+            const scopedJsonRaw = yield* captureStdout(
+              runCli([
+                "pair",
+                "--base-dir",
+                baseDir,
+                "--json",
+                "--intent",
+                "environment-link",
+                "--label",
+                "ci-runner",
+              ]),
+            );
+            const scopedJson = yield* decodePairCommandJsonOutput(scopedJsonRaw);
+            expect(scopedJson.purpose).toBe("environment-link");
+            expect(scopedJson.label).toBe("ci-runner");
+            expect(scopedJson.token).not.toBe(unscopedJson.token);
+
+            const listedRaw = yield* captureStdout(
+              runCli(["auth", "pairing", "list", "--base-dir", baseDir, "--json"]),
+            );
+            const listed = JSON.parse(listedRaw) as ReadonlyArray<{
+              readonly label?: string;
+              readonly purpose?: string;
+            }>;
+            expect(listed.some((entry) => entry.purpose === "client")).toBe(true);
+            expect(
+              listed.some(
+                (entry) => entry.label === "ci-runner" && entry.purpose === "environment-link",
+              ),
+            ).toBe(true);
+            expect(
+              listed.some(
+                (entry) => entry.label === "worker-link" && entry.purpose === "environment-link",
+              ),
+            ).toBe(true);
+            expect(listed.some((entry) => entry.purpose === undefined)).toBe(true);
+          }),
+        (baseDir) => Effect.sync(() => NodeFS.rmSync(baseDir, { recursive: true, force: true })),
+      ),
+    ).pipe(Effect.provide(layerCliRuntime)),
+  );
+
+  it.effect("keeps discovery warnings out of t3 pair --json stdout", () =>
+    withDescriptorServer((origin) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() =>
+          NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pair-json-quiet-test-")),
+        ),
+        (baseDir) =>
+          Effect.gen(function* () {
+            const port = Number(new URL(origin).port);
+            const corruptUserdataState = NodePath.join(baseDir, "userdata", "server-runtime.json");
+            NodeFS.mkdirSync(NodePath.dirname(corruptUserdataState), { recursive: true });
+            NodeFS.writeFileSync(corruptUserdataState, "{not-valid-json");
+
+            const devStatePath = NodePath.join(baseDir, "dev", "server-runtime.json");
+            yield* persistServerRuntimeState({
+              path: devStatePath,
+              state: yield* makePersistedServerRuntimeState({
+                config: { host: "127.0.0.1", devUrl: undefined },
+                port,
+              }),
+            });
+
+            const lines = yield* provideCliTestLayers(
+              Effect.gen(function* () {
+                yield* runCli(["pair", "--base-dir", baseDir, "--json"]);
+                return yield* TestConsole.logLines;
+              }),
+            );
+            const decoded = yield* decodePairCommandJsonOutput(lines.join("\n"));
+            expect(decoded.origin).toBe(origin);
+          }),
+        (baseDir) => Effect.sync(() => NodeFS.rmSync(baseDir, { recursive: true, force: true })),
+      ),
+    ).pipe(Effect.provide(layerCliRuntime)),
+  );
 });
 
 describe("auth session revoke", () => {
@@ -972,62 +1113,6 @@ describe("auth pairing create --base-url", () => {
 
         assert.equal(issued.pairUrl, `${new URL(baseUrl).origin}/pair#token=${issued.credential}`);
       }),
-  );
-
-  it.effect("supports --no-qr, --json, and --purpose/--intent on t3 pair", () =>
-    withDescriptorServer((origin) =>
-      Effect.gen(function* () {
-        const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pair-flags-test-"));
-        const port = Number(new URL(origin).port);
-        const statePath = NodePath.join(baseDir, "userdata", "server-runtime.json");
-        yield* persistServerRuntimeState({
-          path: statePath,
-          state: yield* makePersistedServerRuntimeState({
-            config: { host: "127.0.0.1", devUrl: undefined },
-            port,
-          }),
-        });
-
-        const noQrOutput = yield* captureStdout(
-          runCli(["pair", "--base-dir", baseDir, "--no-qr", "--purpose", "client"]),
-        );
-        expect(noQrOutput).toContain(`Pairing with ${testDescriptor.label} (${origin}).`);
-        expect(noQrOutput).toContain(`Pairing URL: ${origin}/pair#token=`);
-        expect(noQrOutput).toContain("Purpose: client");
-        expect(noQrOutput).not.toMatch(/[█▀▄]/u);
-
-        const unscopedJsonRaw = yield* captureStdout(
-          runCli(["pair", "--base-dir", baseDir, "--json"]),
-        );
-        const unscopedJson = yield* decodePairCommandJsonOutput(unscopedJsonRaw);
-        expect(unscopedJson.environmentId).toBe(testDescriptor.environmentId);
-        expect(unscopedJson.serverLabel).toBe(testDescriptor.label);
-        expect(unscopedJson.origin).toBe(origin);
-        expect(unscopedJson.pairingBaseUrl).toBe(origin);
-        expect(unscopedJson.pairingUrl).toBe(`${origin}/pair#token=${unscopedJson.token}`);
-        expect(unscopedJson.appLink).toBe(buildPairingAppLink(unscopedJson.pairingUrl));
-        expect(unscopedJson.scopes).toEqual(AuthStandardClientScopes);
-        expect(unscopedJson.purpose).toBeUndefined();
-        expect(unscopedJson.label).toBe("t3 pair");
-
-        const scopedJsonRaw = yield* captureStdout(
-          runCli([
-            "pair",
-            "--base-dir",
-            baseDir,
-            "--json",
-            "--intent",
-            "environment-link",
-            "--label",
-            "ci-runner",
-          ]),
-        );
-        const scopedJson = yield* decodePairCommandJsonOutput(scopedJsonRaw);
-        expect(scopedJson.purpose).toBe("environment-link");
-        expect(scopedJson.label).toBe("ci-runner");
-        expect(scopedJson.token).not.toBe(unscopedJson.token);
-      }),
-    ).pipe(Effect.provide(layerCliRuntime)),
   );
 });
 
