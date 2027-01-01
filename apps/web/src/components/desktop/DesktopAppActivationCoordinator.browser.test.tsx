@@ -185,4 +185,44 @@ describe("DesktopAppActivationCoordinator", () => {
       connections: [],
     });
   });
+
+  it("handles catalog readiness toggling without head-of-line blocking client-catalog requests behind open-workspace", async () => {
+    const { bridge, setReady, complete, dispatch } = setup();
+    using _desktopBridge = stubGlobal("desktopBridge", bridge);
+    // Coordinator renders null and does not read router state.
+    await using screen = await render(<DesktopAppActivationCoordinator />, { router: false });
+
+    await vi.waitFor(() => expect(setReady).toHaveBeenCalledWith(true));
+
+    // Queue an open-workspace while localWorkspaceReady is still false; list must complete right away.
+    dispatch(openRequest);
+    dispatch({ version: 1, requestId: "list-while-waiting", type: "list-client-connections" });
+
+    await vi.waitFor(() =>
+      expect(complete).toHaveBeenCalledWith(
+        expect.objectContaining({ requestId: "list-while-waiting", ok: true }),
+      ),
+    );
+    expect(state.openCalls).toEqual([]);
+
+    // Toggle catalog.isReady false -> true to simulate remounting subscription while open-workspace waited.
+    state.catalogReady = false;
+    await screen.rerender(<DesktopAppActivationCoordinator />);
+    await vi.waitFor(() => expect(setReady).toHaveBeenCalledWith(false));
+
+    state.catalogReady = true;
+    state.localWorkspaceReady = true;
+    await screen.rerender(<DesktopAppActivationCoordinator />);
+    await vi.waitFor(() => expect(setReady).toHaveBeenCalledTimes(3));
+
+    dispatch({ ...openRequest, requestId: "open-after-toggle" });
+    await vi.waitFor(() =>
+      expect(complete).toHaveBeenCalledWith(
+        expect.objectContaining({ requestId: "open-after-toggle", ok: true }),
+      ),
+    );
+    expect(state.openCalls).toEqual([
+      { readyAtRender: true, request: { ...openRequest, requestId: "open-after-toggle" } },
+    ]);
+  });
 });

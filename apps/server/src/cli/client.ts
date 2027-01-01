@@ -108,13 +108,14 @@ const sendClientCatalogRequest = Effect.fn("cli.client.sendRequest")(function* <
   const request = input.makeRequest(requestId);
 
   const response = yield* Effect.tryPromise({
-    try: () =>
+    try: (signal) =>
       sendDesktopAppControlRequest({
         address: address!,
         userId,
         ...(fallbackAddress === undefined ? {} : { fallbackAddress }),
         request,
         timeoutMs: input.timeoutMs ?? DEFAULT_DESKTOP_CONTROL_TIMEOUT_MS,
+        signal,
       }),
     catch: (cause) =>
       new ClientDesktopAppUnreachableError({

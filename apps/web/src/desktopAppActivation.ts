@@ -82,7 +82,7 @@ function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message.trim().length > 0 ? error.message : fallback;
 }
 
-export async function handleDesktopAppClientConnectionRequest(
+async function handleDesktopAppClientConnectionRequest(
   request: DesktopAppClientConnectionRequest,
   clientConnections: DesktopAppClientConnectionsDependencies | undefined,
 ): Promise<DesktopAppActivationResponse> {
@@ -161,11 +161,148 @@ export async function handleDesktopAppClientConnectionRequest(
   }
 }
 
+const OPEN_WORKSPACE_READY_WAIT_MS = 10_000;
+
+export interface DesktopAppActivationBridge {
+  readonly onRequest: (listener: (request: DesktopAppActivationRequest) => void) => () => void;
+  readonly setReady: (ready: boolean) => Promise<void>;
+  readonly complete: (response: DesktopAppActivationResponse) => Promise<void>;
+}
+
+export interface DesktopAppActivationController {
+  readonly setLocalWorkspaceReady: (ready: boolean) => void;
+  readonly attach: (
+    activation: DesktopAppActivationBridge,
+    handlers: {
+      readonly openLocalWorkspace: (
+        request: DesktopAppOpenWorkspaceRequest,
+      ) => Promise<DesktopAppActivationResponse>;
+    },
+  ) => () => void;
+}
+
+export function createDesktopAppActivationController(input: {
+  readonly initialLocalWorkspaceReady: boolean;
+  readonly clientConnections: DesktopAppClientConnectionsDependencies;
+  readonly readyWaitTimeoutMs?: number;
+}): DesktopAppActivationController {
+  const readyWaitTimeoutMs = input.readyWaitTimeoutMs ?? OPEN_WORKSPACE_READY_WAIT_MS;
+  let localWorkspaceReady = input.initialLocalWorkspaceReady;
+  const waiters = new Set<() => void>();
+
+  const setLocalWorkspaceReady = (ready: boolean) => {
+    localWorkspaceReady = ready;
+    if (!ready) return;
+    for (const wake of waiters) wake();
+  };
+
+  const awaitLocalWorkspaceReady = (subscriptionWaiters: Set<() => void>) => {
+    if (localWorkspaceReady) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        waiters.delete(done);
+        subscriptionWaiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, readyWaitTimeoutMs);
+      waiters.add(done);
+      subscriptionWaiters.add(done);
+    });
+  };
+
+  const attach: DesktopAppActivationController["attach"] = (activation, handlers) => {
+    let subscribed = true;
+    let announcedReady = false;
+    let openWorkspaceQueue = Promise.resolve();
+    const subscriptionWaiters = new Set<() => void>();
+
+    const completeIfSubscribed = async (response: DesktopAppActivationResponse) => {
+      if (!subscribed) return;
+      await activation.complete(response).catch(() => undefined);
+    };
+
+    const runOpenWorkspace = async (request: DesktopAppOpenWorkspaceRequest) => {
+      if (!subscribed) return;
+      await awaitLocalWorkspaceReady(subscriptionWaiters);
+      if (!subscribed) return;
+      let response: DesktopAppActivationResponse;
+      try {
+        response = await handlers.openLocalWorkspace(request);
+      } catch (error) {
+        response = failure(
+          request.requestId,
+          "internal-error",
+          errorMessage(error, "T3 Code could not open the workspace."),
+        );
+      }
+      await completeIfSubscribed(response);
+    };
+
+    const runClientConnection = async (request: DesktopAppClientConnectionRequest) => {
+      if (!subscribed) return;
+      let response: DesktopAppActivationResponse;
+      try {
+        response = await handleDesktopAppClientConnectionRequest(request, input.clientConnections);
+      } catch (error) {
+        response = failure(
+          request.requestId,
+          "internal-error",
+          errorMessage(error, "T3 Code could not process the client connection request."),
+        );
+      }
+      await completeIfSubscribed(response);
+    };
+
+    const unsubscribe = activation.onRequest((request) => {
+      if (!subscribed) return;
+      if (request.type === "open-workspace") {
+        openWorkspaceQueue = openWorkspaceQueue
+          .then(() => runOpenWorkspace(request))
+          .catch(() => undefined);
+        return;
+      }
+      void runClientConnection(request);
+    });
+
+    // Skip readiness if React runs cleanup before this subscription can receive requests.
+    queueMicrotask(() => {
+      if (!subscribed) return;
+      announcedReady = true;
+      void activation.setReady(true).catch(() => undefined);
+    });
+
+    return () => {
+      subscribed = false;
+      for (const wake of subscriptionWaiters) wake();
+      subscriptionWaiters.clear();
+      unsubscribe();
+      if (announcedReady) {
+        void activation.setReady(false).catch(() => undefined);
+      }
+    };
+  };
+
+  return { setLocalWorkspaceReady, attach };
+}
+
 export async function handleDesktopAppOpenWorkspaceRequest(
   request: DesktopAppOpenWorkspaceRequest,
   dependencies: DesktopAppOpenWorkspaceDependencies,
 ): Promise<DesktopAppActivationResponse> {
-  const target = dependencies.getTarget();
+  let target: DesktopAppActivationTarget | null;
+  try {
+    target = dependencies.getTarget();
+  } catch (error) {
+    return failure(
+      request.requestId,
+      "internal-error",
+      errorMessage(error, "T3 Code could not inspect the primary local environment."),
+    );
+  }
   if (target === null) {
     return failure(
       request.requestId,
@@ -183,7 +320,16 @@ export async function handleDesktopAppOpenWorkspaceRequest(
     );
   }
 
-  let projectId = dependencies.findProject(target.environmentId, request.workspaceRoot)?.id ?? null;
+  let projectId: ProjectId | null;
+  try {
+    projectId = dependencies.findProject(target.environmentId, request.workspaceRoot)?.id ?? null;
+  } catch (error) {
+    return failure(
+      request.requestId,
+      "internal-error",
+      errorMessage(error, "T3 Code could not look up the project."),
+    );
+  }
   if (projectId === null) {
     try {
       projectId = await dependencies.createProject(target.environmentId, request.workspaceRoot);

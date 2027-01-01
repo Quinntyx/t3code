@@ -1355,5 +1355,69 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
       ),
     );
+
+    it.effect(
+      "never burns a purpose-scoped pairing link during concurrent valid and purpose-mismatched redemptions",
+      () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+
+          const clientLink = yield* serverAuth.createPairingLink({ pairingPurpose: "client" });
+          const clientOutcomes = yield* Effect.all(
+            [
+              Effect.result(
+                serverAuth.consumeMcpApprovalCode(clientLink.credential, "read-only", true),
+              ),
+              Effect.result(
+                serverAuth.consumeMcpApprovalCode(clientLink.credential, "read-only", false),
+              ),
+              Effect.result(
+                serverAuth.exchangeBootstrapCredentialForAccessToken(
+                  clientLink.credential,
+                  undefined,
+                  requestMetadata,
+                ),
+              ),
+              Effect.result(
+                serverAuth.createBrowserSession(clientLink.credential, requestMetadata),
+              ),
+            ],
+            { concurrency: "unbounded" },
+          );
+          expect(clientOutcomes[0]?._tag).toBe("Failure");
+          expect(clientOutcomes[1]?._tag).toBe("Failure");
+          expect(
+            clientOutcomes.slice(2).filter((outcome) => outcome._tag === "Success"),
+          ).toHaveLength(1);
+
+          const envLink = yield* serverAuth.createPairingLink({
+            pairingPurpose: "environment-link",
+          });
+          const envLinkOutcomes = yield* Effect.all(
+            [
+              Effect.result(serverAuth.createBrowserSession(envLink.credential, requestMetadata)),
+              Effect.result(
+                serverAuth.exchangeBootstrapCredentialForAccessToken(
+                  envLink.credential,
+                  undefined,
+                  requestMetadata,
+                ),
+              ),
+              Effect.result(
+                serverAuth.consumeMcpApprovalCode(envLink.credential, "read-only", true),
+              ),
+              Effect.result(
+                serverAuth.consumeMcpApprovalCode(envLink.credential, "read-only", true),
+              ),
+            ],
+            { concurrency: "unbounded" },
+          );
+          expect(envLinkOutcomes[0]?._tag).toBe("Failure");
+          expect(envLinkOutcomes[1]?._tag).toBe("Failure");
+          expect(
+            envLinkOutcomes.slice(2).filter((outcome) => outcome._tag === "Success"),
+          ).toHaveLength(1);
+        }).pipe(Effect.provide(layerEnvironmentAuth())),
+    );
   },
 );

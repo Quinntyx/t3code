@@ -101,6 +101,7 @@ export class DesktopAppActivationBroker {
   }
 
   registerRenderer(send: RendererSender): void {
+    if (this.#closed) return;
     this.#renderer = send;
     this.#flush();
   }
@@ -108,7 +109,7 @@ export class DesktopAppActivationBroker {
   clearRenderer(): void {
     this.#renderer = null;
     for (const pending of this.#pending.values()) {
-      if (pending.dispatched) {
+      if (pending.dispatched || pending.request.type !== "open-workspace") {
         this.#settle(
           failure(
             pending.request.requestId,
@@ -121,6 +122,8 @@ export class DesktopAppActivationBroker {
   }
 
   complete(response: DesktopAppActivationResponse): void {
+    const pending = this.#pending.get(response.requestId);
+    if (!pending || !pending.dispatched) return;
     this.#settle(response);
   }
 
@@ -152,7 +155,7 @@ export class DesktopAppActivationBroker {
         renderer(pending.request);
       } catch {
         pending.dispatched = false;
-        this.#renderer = null;
+        this.clearRenderer();
       }
       return;
     }

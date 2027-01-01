@@ -29,6 +29,7 @@ import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
@@ -385,13 +386,17 @@ const PAIRING_TOKEN_PATTERN = new RegExp(
   "i",
 );
 
-const make = Effect.gen(function* () {
+/** @public */
+export const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const config = yield* ServerConfig.ServerConfig;
   const pairingLinks = yield* AuthPairingLinks.AuthPairingLinkRepository;
   const connectDevices = yield* AuthConnectDevices.AuthConnectDeviceRepository;
   const seededGrantsRef = yield* Ref.make(new Map<string, StoredBootstrapGrant>());
   const changesPubSub = yield* PubSub.unbounded<BootstrapCredentialChange>();
+  // Serializes SQLite pairing-link mutations with their PubSub change events so subscribers
+  // never observe an upsert after a concurrent consume or revoke already emitted removal.
+  const pairingLinksLock = yield* Semaphore.make(1);
   const generatePairingToken = Effect.gen(function* () {
     let credential = "";
     while (credential.length < PAIRING_CODE_LENGTH) {
@@ -424,16 +429,20 @@ const make = Effect.gen(function* () {
     });
 
   const emitUpsert = (pairingLink: AuthPairingLink) =>
-    PubSub.publish(changesPubSub, {
-      type: "pairingLinkUpserted",
-      pairingLink,
-    }).pipe(Effect.asVoid);
+    Effect.uninterruptible(
+      PubSub.publish(changesPubSub, {
+        type: "pairingLinkUpserted",
+        pairingLink,
+      }).pipe(Effect.asVoid),
+    );
 
   const emitRemoved = (id: string) =>
-    PubSub.publish(changesPubSub, {
-      type: "pairingLinkRemoved",
-      id,
-    }).pipe(Effect.asVoid);
+    Effect.uninterruptible(
+      PubSub.publish(changesPubSub, {
+        type: "pairingLinkRemoved",
+        id,
+      }).pipe(Effect.asVoid),
+    );
 
   // Accept tokens derived from the rotating desktop secret; older desktops send only a token.
   const desktopBootstrapSecret = config.desktopBootstrapSecret;
@@ -463,29 +472,39 @@ const make = Effect.gen(function* () {
     "PairingGrantStore.listActive",
   )(
     function* () {
-      const now = yield* DateTime.now;
-      const rows = yield* pairingLinks.listActive({ now });
-      // An approved request only waits for its device to come back and spend it.
-      return rows
-        .filter((row) => !(row.requiresConnectApproval === 1 && row.connectApproved === 1))
-        .map(toPairingLink);
+      return yield* pairingLinksLock.withPermits(1)(
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const rows = yield* pairingLinks.listActive({ now });
+          // An approved request only waits for its device to come back and spend it.
+          return rows
+            .filter((row) => !(row.requiresConnectApproval === 1 && row.connectApproved === 1))
+            .map(toPairingLink);
+        }),
+      );
     },
     Effect.mapError((cause) => new ActivePairingLinksLoadError({ cause })),
   );
 
   const revoke: PairingGrantStore["Service"]["revoke"] = Effect.fn("PairingGrantStore.revoke")(
     function* (id) {
-      const revokedAt = yield* DateTime.now;
-      const revoked = yield* pairingLinks
-        .revoke({
-          id,
-          revokedAt,
-        })
-        .pipe(Effect.mapError((cause) => new PairingLinkRevokeError({ pairingLinkId: id, cause })));
-      if (revoked) {
-        yield* emitRemoved(id);
-      }
-      return revoked;
+      return yield* pairingLinksLock.withPermits(1)(
+        Effect.gen(function* () {
+          const revokedAt = yield* DateTime.now;
+          const revoked = yield* pairingLinks
+            .revoke({
+              id,
+              revokedAt,
+            })
+            .pipe(
+              Effect.mapError((cause) => new PairingLinkRevokeError({ pairingLinkId: id, cause })),
+            );
+          if (revoked) {
+            yield* emitRemoved(id);
+          }
+          return revoked;
+        }),
+      );
     },
   );
 
@@ -507,63 +526,67 @@ const make = Effect.gen(function* () {
     const ttl =
       input?.ttl ??
       (isDevStartupToken ? DEV_STARTUP_TTL_HOURS : DEFAULT_ONE_TIME_TOKEN_TTL_MINUTES);
-    const now = yield* DateTime.now;
-    const expiresAt = DateTime.add(now, { milliseconds: Duration.toMillis(ttl) });
-    const issued: IssuedBootstrapCredential = {
-      id,
-      credential,
-      ...(input?.label ? { label: input.label } : {}),
-      ...(input?.proofKeyThumbprint ? { proofKeyThumbprint: input.proofKeyThumbprint } : {}),
-      expiresAt,
-    };
     const subject = mcpApproval
       ? `${AuthPairingLinks.MCP_APPROVAL_SUBJECT_PREFIX}${mcpApproval}`
       : (input?.subject ?? "one-time-token");
-    yield* pairingLinks
-      .create({
-        id,
-        credential,
-        method: "one-time-token",
-        scopes: input?.scopes ?? AuthStandardClientScopes,
-        subject,
-        label: input?.label ?? null,
-        proofKeyThumbprint: input?.proofKeyThumbprint ?? null,
-        ...(input?.requiresConnectApproval ? { requiresConnectApproval: true } : {}),
-        createdAt: now,
-        expiresAt: expiresAt,
-      })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new PairingCredentialIssueError({
-              pairingLinkId: id,
-              subject,
-              ...(input?.label ? { label: input.label } : {}),
-              cause,
-            }),
-        ),
-      );
-    // Access-bound approval codes stay out of the pairing links that clients show.
-    if (!AuthPairingLinks.isHiddenApprovalSubject(subject)) {
-      const purpose = AuthPairingLinks.pairingPurposeFromSubject(subject);
-      yield* emitUpsert({
-        id,
-        scopes: input?.scopes ?? AuthStandardClientScopes,
-        subject,
-        ...(purpose ? { purpose } : {}),
-        ...(input?.label ? { label: input.label } : {}),
-        createdAt: now,
-        expiresAt,
-        ...(input?.requiresConnectApproval && input.proofKeyThumbprint
-          ? {
-              connectDeviceRequest: {
-                verificationCode: connectDeviceVerificationCode(input.proofKeyThumbprint),
-              },
-            }
-          : {}),
-      });
-    }
-    return issued;
+    return yield* pairingLinksLock.withPermits(1)(
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const expiresAt = DateTime.add(now, { milliseconds: Duration.toMillis(ttl) });
+        const issued: IssuedBootstrapCredential = {
+          id,
+          credential,
+          ...(input?.label ? { label: input.label } : {}),
+          ...(input?.proofKeyThumbprint ? { proofKeyThumbprint: input.proofKeyThumbprint } : {}),
+          expiresAt,
+        };
+        yield* pairingLinks
+          .create({
+            id,
+            credential,
+            method: "one-time-token",
+            scopes: input?.scopes ?? AuthStandardClientScopes,
+            subject,
+            label: input?.label ?? null,
+            proofKeyThumbprint: input?.proofKeyThumbprint ?? null,
+            ...(input?.requiresConnectApproval ? { requiresConnectApproval: true } : {}),
+            createdAt: now,
+            expiresAt: expiresAt,
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new PairingCredentialIssueError({
+                  pairingLinkId: id,
+                  subject,
+                  ...(input?.label ? { label: input.label } : {}),
+                  cause,
+                }),
+            ),
+          );
+        // Access-bound approval codes stay out of the pairing links that clients show.
+        if (!AuthPairingLinks.isHiddenApprovalSubject(subject)) {
+          const purpose = AuthPairingLinks.pairingPurposeFromSubject(subject);
+          yield* emitUpsert({
+            id,
+            scopes: input?.scopes ?? AuthStandardClientScopes,
+            subject,
+            ...(purpose ? { purpose } : {}),
+            ...(input?.label ? { label: input.label } : {}),
+            createdAt: now,
+            expiresAt,
+            ...(input?.requiresConnectApproval && input.proofKeyThumbprint
+              ? {
+                  connectDeviceRequest: {
+                    verificationCode: connectDeviceVerificationCode(input.proofKeyThumbprint),
+                  },
+                }
+              : {}),
+          });
+        }
+        return issued;
+      }),
+    );
   });
 
   const consume: PairingGrantStore["Service"]["consume"] = Effect.fn("PairingGrantStore.consume")(
@@ -680,28 +703,42 @@ const make = Effect.gen(function* () {
         : (parseMcpApprovalCode(credential)?.code ?? credential);
 
       // Check scopes in the UPDATE so rejected requests cannot spend one-time links.
-      const consumed = yield* pairingLinks
-        .consumeAvailable({
-          credential: pairingCredential,
-          proofKeyThumbprint: input?.proofKeyThumbprint ?? null,
-          ...(input?.requestedScopes !== undefined
-            ? { requestedScopes: input.requestedScopes }
-            : {}),
-          ...(input?.requiredScopes !== undefined ? { requiredScopes: input.requiredScopes } : {}),
-          ...(input?.allowedSubject ? { allowedSubject: input.allowedSubject } : {}),
-          ...(input?.allowedSubjects ? { allowedSubjects: input.allowedSubjects } : {}),
-          ...(input?.allowClientPairing !== undefined
-            ? { allowClientPairing: input.allowClientPairing }
-            : {}),
-          consumedAt: now,
-          now,
-        })
-        .pipe(Effect.mapError((cause) => new BootstrapCredentialConsumeAvailableError({ cause })));
+      const { consumed, checkedAt } = yield* pairingLinksLock.withPermits(1)(
+        Effect.gen(function* () {
+          const checkedAt = yield* DateTime.now;
+          const consumed = yield* pairingLinks
+            .consumeAvailable({
+              credential: pairingCredential,
+              proofKeyThumbprint: input?.proofKeyThumbprint ?? null,
+              ...(input?.requestedScopes !== undefined
+                ? { requestedScopes: input.requestedScopes }
+                : {}),
+              ...(input?.requiredScopes !== undefined
+                ? { requiredScopes: input.requiredScopes }
+                : {}),
+              ...(input?.allowedSubject ? { allowedSubject: input.allowedSubject } : {}),
+              ...(input?.allowedSubjects ? { allowedSubjects: input.allowedSubjects } : {}),
+              ...(input?.allowClientPairing !== undefined
+                ? { allowClientPairing: input.allowClientPairing }
+                : {}),
+              consumedAt: checkedAt,
+              now: checkedAt,
+            })
+            .pipe(
+              Effect.mapError((cause) => new BootstrapCredentialConsumeAvailableError({ cause })),
+            );
+
+          if (
+            Option.isSome(consumed) &&
+            !AuthPairingLinks.isHiddenApprovalSubject(consumed.value.subject)
+          ) {
+            yield* emitRemoved(consumed.value.id);
+          }
+          return { consumed, checkedAt };
+        }),
+      );
 
       if (Option.isSome(consumed)) {
-        if (!AuthPairingLinks.isHiddenApprovalSubject(consumed.value.subject)) {
-          yield* emitRemoved(consumed.value.id);
-        }
         return {
           method: consumed.value.method,
           scopes: consumed.value.scopes,
@@ -729,7 +766,7 @@ const make = Effect.gen(function* () {
         return yield* new UnknownBootstrapCredentialError({});
       }
 
-      if (DateTime.isGreaterThanOrEqualTo(now, matching.value.expiresAt)) {
+      if (DateTime.isGreaterThanOrEqualTo(checkedAt, matching.value.expiresAt)) {
         return yield* new ExpiredBootstrapCredentialError({});
       }
 
@@ -809,19 +846,23 @@ const make = Effect.gen(function* () {
 
   const recordConnectRequestClient: PairingGrantStore["Service"]["recordConnectRequestClient"] =
     Effect.fn("PairingGrantStore.recordConnectRequestClient")(function* (pairingLinkId, client) {
-      const recorded = yield* pairingLinks
-        .recordConnectRequestClient({ id: pairingLinkId, client })
-        .pipe(
-          Effect.mapError(
-            (cause) => new ConnectDevicesError({ operation: "record-request", cause }),
-          ),
-        );
-      if (!recorded) return;
-      const now = yield* DateTime.now;
-      const row = yield* pairingLinks
-        .getActiveById({ id: pairingLinkId, now })
-        .pipe(Effect.mapError((cause) => new BootstrapCredentialLookupError({ cause })));
-      if (Option.isSome(row)) yield* emitUpsert(toPairingLink(row.value));
+      yield* pairingLinksLock.withPermits(1)(
+        Effect.gen(function* () {
+          const recorded = yield* pairingLinks
+            .recordConnectRequestClient({ id: pairingLinkId, client })
+            .pipe(
+              Effect.mapError(
+                (cause) => new ConnectDevicesError({ operation: "record-request", cause }),
+              ),
+            );
+          if (!recorded) return;
+          const now = yield* DateTime.now;
+          const row = yield* pairingLinks
+            .getActiveById({ id: pairingLinkId, now })
+            .pipe(Effect.mapError((cause) => new BootstrapCredentialLookupError({ cause })));
+          if (Option.isSome(row)) yield* emitUpsert(toPairingLink(row.value));
+        }),
+      );
     });
 
   const trustConnectDevice: PairingGrantStore["Service"]["trustConnectDevice"] = Effect.fn(
@@ -837,16 +878,20 @@ const make = Effect.gen(function* () {
   const approveConnectRequest: PairingGrantStore["Service"]["approveConnectRequest"] = Effect.fn(
     "PairingGrantStore.approveConnectRequest",
   )(function* (pairingLinkId) {
-    const now = yield* DateTime.now;
-    const approved = yield* connectDevices
-      .trustFromActiveConnectRequest({ pairingLinkId, approvedAt: now })
-      .pipe(Effect.mapError((cause) => new ConnectDevicesError({ operation: "trust", cause })));
-    if (!approved) {
-      return false;
-    }
-    yield* emitRemoved(pairingLinkId);
-    yield* emitConnectDevicesChanged;
-    return true;
+    return yield* pairingLinksLock.withPermits(1)(
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const approved = yield* connectDevices
+          .trustFromActiveConnectRequest({ pairingLinkId, approvedAt: now })
+          .pipe(Effect.mapError((cause) => new ConnectDevicesError({ operation: "trust", cause })));
+        if (!approved) {
+          return false;
+        }
+        yield* emitRemoved(pairingLinkId);
+        yield* emitConnectDevicesChanged;
+        return true;
+      }),
+    );
   });
 
   const isConnectDeviceTrusted: PairingGrantStore["Service"]["isConnectDeviceTrusted"] = (
@@ -874,11 +919,17 @@ const make = Effect.gen(function* () {
   const revokeUnspentLinks = Effect.fn("PairingGrantStore.revokeUnspentLinks")(function* (
     input: Omit<AuthPairingLinks.RevokeUnspentByProofKeyInput, "revokedAt">,
   ) {
-    const revokedAt = yield* DateTime.now;
-    const ids = yield* pairingLinks
-      .revokeUnspentByProofKey({ ...input, revokedAt })
-      .pipe(Effect.mapError((cause) => new ConnectDevicesError({ operation: "revoke", cause })));
-    yield* Effect.forEach(ids, emitRemoved, { discard: true });
+    yield* pairingLinksLock.withPermits(1)(
+      Effect.gen(function* () {
+        const revokedAt = yield* DateTime.now;
+        const ids = yield* pairingLinks
+          .revokeUnspentByProofKey({ ...input, revokedAt })
+          .pipe(
+            Effect.mapError((cause) => new ConnectDevicesError({ operation: "revoke", cause })),
+          );
+        yield* Effect.forEach(ids, emitRemoved, { discard: true });
+      }),
+    );
   });
 
   const revokeConnectDevice: PairingGrantStore["Service"]["revokeConnectDevice"] = Effect.fn(

@@ -25,7 +25,13 @@ export const pairClientConnectionCommand = createRuntimeCommand(connectionAtomRu
   scheduler: clientCatalogScheduler,
   concurrency: {
     mode: "singleFlight",
-    key: (input: ConnectionOnboarding.PairingConnectionInput) => JSON.stringify(input),
+    key: (input: ConnectionOnboarding.PairingConnectionInput) =>
+      JSON.stringify([
+        input.pairingUrl ?? null,
+        input.host ?? null,
+        input.pairingCode ?? null,
+        input.expectedEnvironmentId ?? null,
+      ]),
   },
   execute: (input: ConnectionOnboarding.PairingConnectionInput) => pairClientConnection(input),
 });

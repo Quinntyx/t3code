@@ -112,12 +112,13 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
   };
 
   const response = yield* Effect.tryPromise({
-    try: () =>
+    try: (signal) =>
       sendDesktopAppControlRequest({
         address: address!,
         userId,
         ...(fallbackAddress === undefined ? {} : { fallbackAddress }),
         request,
+        signal,
       }),
     catch: (cause) =>
       new DesktopAppUnreachableError({

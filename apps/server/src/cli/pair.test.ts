@@ -842,6 +842,108 @@ describe("t3 pair", () => {
       ),
     ).pipe(Effect.provide(layerCliRuntime)),
   );
+
+  it.effect("times out a descriptor probe when response headers arrive but the body stalls", () =>
+    Effect.acquireUseRelease(
+      Effect.sync(() =>
+        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pair-stalled-body-test-")),
+      ),
+      (baseDir) =>
+        Effect.gen(function* () {
+          const statePath = NodePath.join(baseDir, "userdata", "server-runtime.json");
+          yield* persistServerRuntimeState({
+            path: statePath,
+            state: yield* makePersistedServerRuntimeState({
+              config: { host: "127.0.0.1", devUrl: undefined },
+              port: 3773,
+            }),
+          });
+          const bodyStarted = Promise.withResolvers<void>();
+          const stalledFetch: typeof globalThis.fetch = async (_input, init) =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                start(controller) {
+                  bodyStarted.resolve();
+                  init?.signal?.addEventListener("abort", () =>
+                    controller.error(init.signal?.reason),
+                  );
+                },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+
+          const running = yield* provideCliTestLayers(
+            runCli(["pair", "--base-dir", baseDir, "--json"]).pipe(
+              Effect.provideService(FetchHttpClient.Fetch, stalledFetch),
+              Effect.exit,
+            ),
+          ).pipe(Effect.forkChild);
+
+          yield* Effect.promise(() => bodyStarted.promise);
+          yield* TestClock.adjust("3 seconds");
+          const exit = yield* Fiber.join(running);
+          expect(Exit.isFailure(exit)).toBe(true);
+          if (Exit.isFailure(exit)) {
+            expect(String(Cause.squash(exit.cause))).toContain("No running T3 Code server found.");
+          }
+        }),
+      (baseDir) => Effect.sync(() => NodeFS.rmSync(baseDir, { recursive: true, force: true })),
+    ).pipe(Effect.provide(layerCliRuntime)),
+  );
+
+  it.effect("handles concurrent t3 pair invocations against the same SQLite database", () =>
+    withDescriptorServer((origin) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() =>
+          NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pair-concurrent-test-")),
+        ),
+        (baseDir) =>
+          Effect.gen(function* () {
+            const port = Number(new URL(origin).port);
+            yield* persistServerRuntimeState({
+              path: NodePath.join(baseDir, "userdata", "server-runtime.json"),
+              state: yield* makePersistedServerRuntimeState({
+                config: { host: "127.0.0.1", devUrl: undefined },
+                port,
+              }),
+            });
+
+            // Prime the database schema once as a running server would before concurrent CLI mints.
+            yield* captureStdout(runCli(["pair", "--base-dir", baseDir, "--json"]));
+
+            const outputs = yield* Effect.all(
+              Array.from({ length: 6 }, (_, index) =>
+                captureStdout(
+                  runCli([
+                    "pair",
+                    "--base-dir",
+                    baseDir,
+                    "--json",
+                    "--label",
+                    `concurrent-${index}`,
+                  ]),
+                ).pipe(Effect.flatMap(decodePairCommandJsonOutput)),
+              ),
+              { concurrency: "unbounded" },
+            );
+
+            const ids = new Set(outputs.map((item) => item.id));
+            const tokens = new Set(outputs.map((item) => item.token));
+            expect(ids.size).toBe(6);
+            expect(tokens.size).toBe(6);
+
+            const listedRaw = yield* captureStdout(
+              runCli(["auth", "pairing", "list", "--base-dir", baseDir, "--json"]),
+            );
+            const listed = JSON.parse(listedRaw) as ReadonlyArray<{ readonly id: string }>;
+            for (const id of ids) {
+              expect(listed.some((entry) => entry.id === id)).toBe(true);
+            }
+          }),
+        (baseDir) => Effect.sync(() => NodeFS.rmSync(baseDir, { recursive: true, force: true })),
+      ),
+    ).pipe(Effect.provide(layerCliRuntime)),
+  );
 });
 
 describe("auth session revoke", () => {

@@ -282,14 +282,13 @@ const probeEnvironmentDescriptor: (
   baseUrl: string,
 ) => Effect.Effect<EnvironmentProbeResult, never, HttpClient.HttpClient> = Effect.fn(
   "pair.probeEnvironmentDescriptor",
-)(
-  function* (baseUrl: string) {
-    const client = yield* HttpClient.HttpClient;
-    const request = HttpClientRequest.get(new URL(WELL_KNOWN_ENVIRONMENT_PATH, baseUrl).toString());
-    const response = yield* client.execute(request).pipe(
-      Effect.timeout(PAIR_PROBE_TIMEOUT),
-      Effect.mapError(() => ({ _tag: "unreachable" }) as const),
-    );
+)(function* (baseUrl: string) {
+  const client = yield* HttpClient.HttpClient;
+  const request = HttpClientRequest.get(new URL(WELL_KNOWN_ENVIRONMENT_PATH, baseUrl).toString());
+  const probe = Effect.gen(function* () {
+    const response = yield* client
+      .execute(request)
+      .pipe(Effect.mapError(() => ({ _tag: "unreachable" }) as const));
     // Gateway errors identify stale proxy mappings that pairing may repair.
     if (response.status === 502 || response.status === 503 || response.status === 504) {
       return { _tag: "unreachable" } as const;
@@ -299,9 +298,15 @@ const probeEnvironmentDescriptor: (
       Effect.mapError(() => ({ _tag: "not-a-t3-server" }) as const),
     );
     return { _tag: "descriptor", descriptor } as const;
-  },
-  Effect.catch((outcome) => Effect.succeed(outcome)),
-);
+  }).pipe(Effect.catch((outcome) => Effect.succeed(outcome)));
+
+  return yield* probe.pipe(
+    Effect.timeoutOrElse({
+      duration: PAIR_PROBE_TIMEOUT,
+      orElse: () => Effect.succeed({ _tag: "unreachable" } as const),
+    }),
+  );
+});
 
 interface DiscoveredPairTarget {
   readonly baseDir: string;
