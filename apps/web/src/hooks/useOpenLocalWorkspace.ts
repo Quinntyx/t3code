@@ -4,10 +4,10 @@ import {
   inferProjectTitleFromPath,
 } from "@t3tools/client-runtime/state/projects";
 import { useAtomValue } from "@effect/atom-react";
-import type { DesktopAppActivationRequest } from "@t3tools/contracts";
+import type { DesktopAppOpenWorkspaceRequest } from "@t3tools/contracts";
 import { msg } from "gt-react";
 
-import { handleDesktopAppActivationRequest } from "../desktopAppActivation";
+import { handleDesktopAppOpenWorkspaceRequest } from "../desktopAppActivation";
 import { m } from "../i18n/messages";
 import { newProjectId } from "../lib/utils";
 import { readProjects, waitForProject } from "../state/entities";
@@ -39,8 +39,8 @@ export function useOpenLocalWorkspace() {
     localEnvironment.serverConfig !== null &&
     shellHasSnapshot;
 
-  const open = (request: DesktopAppActivationRequest) =>
-    handleDesktopAppActivationRequest(request, {
+  const open = (request: DesktopAppOpenWorkspaceRequest) =>
+    handleDesktopAppOpenWorkspaceRequest(request, {
       getTarget: () => {
         if (
           localEnvironment?.connection.phase !== "connected" ||

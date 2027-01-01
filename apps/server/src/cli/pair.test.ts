@@ -16,6 +16,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient } from "effect/http";
@@ -40,6 +41,7 @@ import {
 import { resolveHostCliCommand } from "./invocation.ts";
 import {
   DevServerNotProxiableError,
+  PairCommandJsonOutput,
   resolveTailscaleLocalTarget,
   ServePortOccupiedError,
   TailscaleServeTargetRefusedError,
@@ -80,6 +82,9 @@ describe("pair tailscale local target", () => {
 });
 
 const runCli = (args: ReadonlyArray<string>) => Command.runWith(cli, { version: "0.0.0" })(args);
+const decodePairCommandJsonOutput = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(PairCommandJsonOutput),
+);
 
 const provideCliTestLayers = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.provide(effect, Layer.mergeAll(layerCliRuntime, TestConsole.layer));
@@ -695,6 +700,249 @@ describe("t3 pair", () => {
       assert.include(String(error), "sudo tailscale set --operator=$USER");
       assert.notInclude(String(error), "by hand to see why");
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("supports --no-qr, --json, and --purpose/--intent on t3 pair", () =>
+    withDescriptorServer((origin) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() =>
+          NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pair-flags-test-")),
+        ),
+        (baseDir) =>
+          Effect.gen(function* () {
+            const port = Number(new URL(origin).port);
+            const statePath = NodePath.join(baseDir, "userdata", "server-runtime.json");
+            yield* persistServerRuntimeState({
+              path: statePath,
+              state: yield* makePersistedServerRuntimeState({
+                config: { host: "127.0.0.1", devUrl: undefined },
+                port,
+              }),
+            });
+
+            const noQrOutput = yield* captureStdout(
+              runCli(["pair", "--base-dir", baseDir, "--no-qr", "--purpose", "client"]),
+            );
+            expect(noQrOutput).toContain(`Pairing with ${testDescriptor.label} (${origin}).`);
+            expect(noQrOutput).toContain(`Pairing URL: ${origin}/pair#token=`);
+            expect(noQrOutput).toContain("Purpose: client");
+            expect(noQrOutput).not.toMatch(/[█▀▄]/u);
+
+            const envLinkTextOutput = yield* captureStdout(
+              runCli([
+                "pair",
+                "--base-dir",
+                baseDir,
+                "--purpose",
+                "environment-link",
+                "--label",
+                "worker-link",
+              ]),
+            );
+            expect(envLinkTextOutput).toContain(
+              `Environment link code for ${testDescriptor.label} (${origin}).`,
+            );
+            expect(envLinkTextOutput).toContain(`Server URL: ${origin}`);
+            expect(envLinkTextOutput).toContain("Purpose: environment-link");
+            expect(envLinkTextOutput).toContain(
+              `Link command: t3 environment link ${origin} --pairing-code `,
+            );
+            expect(envLinkTextOutput).not.toContain("Pairing URL:");
+            expect(envLinkTextOutput).not.toContain("App link:");
+            expect(envLinkTextOutput).not.toMatch(/[█▀▄]/u);
+
+            const unscopedJsonRaw = yield* captureStdout(
+              runCli(["pair", "--base-dir", baseDir, "--json"]),
+            );
+            const unscopedJson = yield* decodePairCommandJsonOutput(unscopedJsonRaw);
+            expect(unscopedJson.environmentId).toBe(testDescriptor.environmentId);
+            expect(unscopedJson.serverLabel).toBe(testDescriptor.label);
+            expect(unscopedJson.origin).toBe(origin);
+            expect(unscopedJson.pairingBaseUrl).toBe(origin);
+            expect(unscopedJson.pairingUrl).toBe(`${origin}/pair#token=${unscopedJson.token}`);
+            expect(unscopedJson.appLink).toBe(buildPairingAppLink(unscopedJson.pairingUrl));
+            expect(unscopedJson.scopes).toEqual(AuthStandardClientScopes);
+            expect(unscopedJson.purpose).toBeUndefined();
+            expect(unscopedJson.label).toBe("t3 pair");
+
+            const scopedJsonRaw = yield* captureStdout(
+              runCli([
+                "pair",
+                "--base-dir",
+                baseDir,
+                "--json",
+                "--intent",
+                "environment-link",
+                "--label",
+                "ci-runner",
+              ]),
+            );
+            const scopedJson = yield* decodePairCommandJsonOutput(scopedJsonRaw);
+            expect(scopedJson.purpose).toBe("environment-link");
+            expect(scopedJson.label).toBe("ci-runner");
+            expect(scopedJson.token).not.toBe(unscopedJson.token);
+
+            const listedRaw = yield* captureStdout(
+              runCli(["auth", "pairing", "list", "--base-dir", baseDir, "--json"]),
+            );
+            const listed = JSON.parse(listedRaw) as ReadonlyArray<{
+              readonly label?: string;
+              readonly purpose?: string;
+            }>;
+            expect(listed.some((entry) => entry.purpose === "client")).toBe(true);
+            expect(
+              listed.some(
+                (entry) => entry.label === "ci-runner" && entry.purpose === "environment-link",
+              ),
+            ).toBe(true);
+            expect(
+              listed.some(
+                (entry) => entry.label === "worker-link" && entry.purpose === "environment-link",
+              ),
+            ).toBe(true);
+            expect(listed.some((entry) => entry.purpose === undefined)).toBe(true);
+          }),
+        (baseDir) => Effect.sync(() => NodeFS.rmSync(baseDir, { recursive: true, force: true })),
+      ),
+    ).pipe(Effect.provide(layerCliRuntime)),
+  );
+
+  it.effect("keeps discovery warnings out of t3 pair --json stdout", () =>
+    withDescriptorServer((origin) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() =>
+          NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pair-json-quiet-test-")),
+        ),
+        (baseDir) =>
+          Effect.gen(function* () {
+            const port = Number(new URL(origin).port);
+            const corruptUserdataState = NodePath.join(baseDir, "userdata", "server-runtime.json");
+            NodeFS.mkdirSync(NodePath.dirname(corruptUserdataState), { recursive: true });
+            NodeFS.writeFileSync(corruptUserdataState, "{not-valid-json");
+
+            const devStatePath = NodePath.join(baseDir, "dev", "server-runtime.json");
+            yield* persistServerRuntimeState({
+              path: devStatePath,
+              state: yield* makePersistedServerRuntimeState({
+                config: { host: "127.0.0.1", devUrl: undefined },
+                port,
+              }),
+            });
+
+            const lines = yield* provideCliTestLayers(
+              Effect.gen(function* () {
+                yield* runCli(["pair", "--base-dir", baseDir, "--json"]);
+                return yield* TestConsole.logLines;
+              }),
+            );
+            const decoded = yield* decodePairCommandJsonOutput(lines.join("\n"));
+            expect(decoded.origin).toBe(origin);
+          }),
+        (baseDir) => Effect.sync(() => NodeFS.rmSync(baseDir, { recursive: true, force: true })),
+      ),
+    ).pipe(Effect.provide(layerCliRuntime)),
+  );
+
+  it.effect("times out a descriptor probe when response headers arrive but the body stalls", () =>
+    Effect.acquireUseRelease(
+      Effect.sync(() =>
+        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pair-stalled-body-test-")),
+      ),
+      (baseDir) =>
+        Effect.gen(function* () {
+          const statePath = NodePath.join(baseDir, "userdata", "server-runtime.json");
+          yield* persistServerRuntimeState({
+            path: statePath,
+            state: yield* makePersistedServerRuntimeState({
+              config: { host: "127.0.0.1", devUrl: undefined },
+              port: 3773,
+            }),
+          });
+          const bodyStarted = Promise.withResolvers<void>();
+          const stalledFetch: typeof globalThis.fetch = async (_input, init) =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                start(controller) {
+                  bodyStarted.resolve();
+                  init?.signal?.addEventListener("abort", () =>
+                    controller.error(init.signal?.reason),
+                  );
+                },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+
+          const running = yield* provideCliTestLayers(
+            runCli(["pair", "--base-dir", baseDir, "--json"]).pipe(
+              Effect.provideService(FetchHttpClient.Fetch, stalledFetch),
+              Effect.exit,
+            ),
+          ).pipe(Effect.forkChild);
+
+          yield* Effect.promise(() => bodyStarted.promise);
+          yield* TestClock.adjust("3 seconds");
+          const exit = yield* Fiber.join(running);
+          expect(Exit.isFailure(exit)).toBe(true);
+          if (Exit.isFailure(exit)) {
+            expect(String(Cause.squash(exit.cause))).toContain("No running T3 Code server found.");
+          }
+        }),
+      (baseDir) => Effect.sync(() => NodeFS.rmSync(baseDir, { recursive: true, force: true })),
+    ).pipe(Effect.provide(layerCliRuntime)),
+  );
+
+  it.effect("handles concurrent t3 pair invocations against the same SQLite database", () =>
+    withDescriptorServer((origin) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() =>
+          NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pair-concurrent-test-")),
+        ),
+        (baseDir) =>
+          Effect.gen(function* () {
+            const port = Number(new URL(origin).port);
+            yield* persistServerRuntimeState({
+              path: NodePath.join(baseDir, "userdata", "server-runtime.json"),
+              state: yield* makePersistedServerRuntimeState({
+                config: { host: "127.0.0.1", devUrl: undefined },
+                port,
+              }),
+            });
+
+            // Prime the database schema once as a running server would before concurrent CLI mints.
+            yield* captureStdout(runCli(["pair", "--base-dir", baseDir, "--json"]));
+
+            const outputs = yield* Effect.all(
+              Array.from({ length: 6 }, (_, index) =>
+                captureStdout(
+                  runCli([
+                    "pair",
+                    "--base-dir",
+                    baseDir,
+                    "--json",
+                    "--label",
+                    `concurrent-${index}`,
+                  ]),
+                ).pipe(Effect.flatMap(decodePairCommandJsonOutput)),
+              ),
+              { concurrency: "unbounded" },
+            );
+
+            const ids = new Set(outputs.map((item) => item.id));
+            const tokens = new Set(outputs.map((item) => item.token));
+            expect(ids.size).toBe(6);
+            expect(tokens.size).toBe(6);
+
+            const listedRaw = yield* captureStdout(
+              runCli(["auth", "pairing", "list", "--base-dir", baseDir, "--json"]),
+            );
+            const listed = JSON.parse(listedRaw) as ReadonlyArray<{ readonly id: string }>;
+            for (const id of ids) {
+              expect(listed.some((entry) => entry.id === id)).toBe(true);
+            }
+          }),
+        (baseDir) => Effect.sync(() => NodeFS.rmSync(baseDir, { recursive: true, force: true })),
+      ),
+    ).pipe(Effect.provide(layerCliRuntime)),
   );
 });
 

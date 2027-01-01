@@ -29,6 +29,20 @@ function failure(
   };
 }
 
+const PAIR_CLIENT_CONNECTION_TIMEOUT_MS = 25_000;
+
+function timeoutMessageFor(request: DesktopAppActivationRequest): string {
+  return request.type === "open-workspace"
+    ? "The desktop app did not finish opening the project in time."
+    : "The desktop app did not finish the client connection request in time.";
+}
+
+function closedRendererMessageFor(request: DesktopAppActivationRequest): string {
+  return request.type === "open-workspace"
+    ? "The T3 Code window closed before it opened the project."
+    : "The T3 Code window closed before finishing the client connection request.";
+}
+
 export class DesktopAppActivationBroker {
   readonly #pending = new Map<string, PendingActivation>();
   readonly #requestTimeoutMs: number;
@@ -52,17 +66,25 @@ export class DesktopAppActivationBroker {
         failure(request.requestId, "invalid-request", "The request id is already in use."),
       );
     }
+    if (request.type !== "open-workspace" && this.#renderer === null) {
+      return Promise.resolve(
+        failure(
+          request.requestId,
+          "renderer-unavailable",
+          "No T3 Code desktop window is open. Open a T3 Code window and try again.",
+        ),
+      );
+    }
+
+    const timeoutMs =
+      request.type === "pair-client-connection"
+        ? Math.max(this.#requestTimeoutMs, PAIR_CLIENT_CONNECTION_TIMEOUT_MS)
+        : this.#requestTimeoutMs;
 
     const response = new Promise<DesktopAppActivationResponse>((resolve) => {
       const timeout = setTimeout(() => {
-        this.#settle(
-          failure(
-            request.requestId,
-            "request-timeout",
-            "The desktop app did not finish opening the project in time.",
-          ),
-        );
-      }, this.#requestTimeoutMs);
+        this.#settle(failure(request.requestId, "request-timeout", timeoutMessageFor(request)));
+      }, timeoutMs);
       this.#pending.set(request.requestId, {
         request,
         resolve,
@@ -71,12 +93,15 @@ export class DesktopAppActivationBroker {
       });
     });
 
-    this.#activate();
+    if (request.type === "open-workspace") {
+      this.#activate();
+    }
     this.#flush();
     return response;
   }
 
   registerRenderer(send: RendererSender): void {
+    if (this.#closed) return;
     this.#renderer = send;
     this.#flush();
   }
@@ -84,12 +109,12 @@ export class DesktopAppActivationBroker {
   clearRenderer(): void {
     this.#renderer = null;
     for (const pending of this.#pending.values()) {
-      if (pending.dispatched) {
+      if (pending.dispatched || pending.request.type !== "open-workspace") {
         this.#settle(
           failure(
             pending.request.requestId,
             "renderer-unavailable",
-            "The T3 Code window closed before it opened the project.",
+            closedRendererMessageFor(pending.request),
           ),
         );
       }
@@ -97,6 +122,8 @@ export class DesktopAppActivationBroker {
   }
 
   complete(response: DesktopAppActivationResponse): void {
+    const pending = this.#pending.get(response.requestId);
+    if (!pending || !pending.dispatched) return;
     this.#settle(response);
   }
 
@@ -128,7 +155,7 @@ export class DesktopAppActivationBroker {
         renderer(pending.request);
       } catch {
         pending.dispatched = false;
-        this.#renderer = null;
+        this.clearRenderer();
       }
       return;
     }

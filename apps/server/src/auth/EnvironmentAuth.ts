@@ -14,6 +14,10 @@ import {
   type AuthEnvironmentScope,
   type AuthPairingLink,
   type AuthPairingCredentialResult,
+  AuthPairingPurpose,
+  type AuthPairingPurpose as AuthPairingPurposeType,
+  AuthPairingPurposeMismatch,
+  type AuthPairingPurposeMismatch as AuthPairingPurposeMismatchType,
   type AuthSessionId,
   type AuthSessionState,
   authScopeResponse,
@@ -53,7 +57,11 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import {
+  CLIENT_PAIRING_SUBJECT,
+  isHiddenApprovalSubject,
   MCP_APPROVAL_SUBJECT_PREFIX,
+  pairingPurposeFromSubject,
+  PEER_LINK_ANY_ACCESS_SUBJECT,
   PEER_LINK_PAIRING_SUBJECT_PREFIX,
 } from "../persistence/AuthPairingLinks.ts";
 import { requestUrl } from "../requestUrl.ts";
@@ -68,6 +76,7 @@ export interface IssuedPairingLink {
   readonly credential: string;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly subject: string;
+  readonly pairingPurpose?: AuthPairingPurposeType;
   readonly label?: string;
   readonly createdAt: DateTime.Utc;
   readonly expiresAt: DateTime.Utc;
@@ -408,10 +417,14 @@ export class ServerAuthInvalidCredentialError extends Schema.TaggedError<ServerA
   {
     diagnostic: Schema.optional(Schema.String),
     dpopFailureReason: Schema.optionalKey(DpopFailureReason),
+    pairingPurposeMismatch: Schema.optionalKey(AuthPairingPurposeMismatch),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override get message(): string {
+    if (this.pairingPurposeMismatch?.tokenPurpose === "environment-link") {
+      return "This pairing code is scoped for environment linking and cannot be used for client pairing. Mint a client pairing code with `t3 pair --purpose client` (or unscoped `t3 pair`).";
+    }
     return "Server authentication credential is invalid.";
   }
 }
@@ -431,6 +444,11 @@ export const serverAuthDpopFailureReason = (
   error: ServerAuthCredentialError,
 ): DpopFailureReasonType | undefined =>
   error._tag === "ServerAuthInvalidCredentialError" ? error.dpopFailureReason : undefined;
+
+export const serverAuthPairingPurposeMismatch = (
+  error: ServerAuthCredentialError,
+): AuthPairingPurposeMismatchType | undefined =>
+  error._tag === "ServerAuthInvalidCredentialError" ? error.pairingPurposeMismatch : undefined;
 
 export class ServerAuthInvalidScopeError extends Schema.TaggedError<ServerAuthInvalidScopeError>()(
   "ServerAuthInvalidScopeError",
@@ -473,9 +491,30 @@ export class ServerAuthConnectApprovalPendingError extends Schema.TaggedError<Se
 
 export class ServerAuthMcpApprovalCodeError extends Schema.TaggedError<ServerAuthMcpApprovalCodeError>()(
   "ServerAuthMcpApprovalCodeError",
-  { reason: Schema.Literals(["unknown_or_used", "not_a_pairing_code", "insufficient_scope"]) },
+  {
+    reason: Schema.Literals([
+      "unknown_or_used",
+      "not_a_pairing_code",
+      "insufficient_scope",
+      "wrong_purpose",
+    ]),
+    tokenPurpose: Schema.optionalKey(AuthPairingPurpose),
+    attemptedPurpose: Schema.optionalKey(Schema.Literals(["environment-link", "mcp-approval"])),
+  },
 ) {
   override get message(): string {
+    if (this.reason === "wrong_purpose") {
+      if (this.tokenPurpose === "client" && this.attemptedPurpose === "environment-link") {
+        return "That pairing code is scoped for client pairing and cannot be used to link an environment. Mint one with `t3 pair --purpose environment-link` (or unscoped `t3 pair`).";
+      }
+      if (this.tokenPurpose === "client") {
+        return "That pairing code is scoped for client pairing and cannot approve an external agent sign-in.";
+      }
+      if (this.tokenPurpose === "environment-link") {
+        return "That pairing code is scoped for environment linking and cannot approve an external agent sign-in.";
+      }
+      return "That pairing code cannot be used for this purpose.";
+    }
     return this.reason === "insufficient_scope"
       ? "That pairing code cannot grant this access. It has not been used, so choose an access level it grants, or create a code with the standard scopes."
       : this.reason === "not_a_pairing_code"
@@ -546,6 +585,7 @@ export class EnvironmentAuth extends Context.Service<
       readonly subject?: string;
       readonly proofKeyThumbprint?: string;
       readonly purpose?: "startup";
+      readonly pairingPurpose?: AuthPairingPurposeType;
       readonly mcpApproval?: AuthMcpClientAccess;
       readonly requiresConnectApproval?: boolean;
     }) => Effect.Effect<
@@ -713,6 +753,20 @@ function toBootstrapExchangeError(
 ): ServerAuthInvalidCredentialError | ServerAuthInternalError {
   if (PairingGrantStore.isBootstrapCredentialInternalError(cause)) {
     return new ServerAuthBootstrapCredentialValidationError({ cause });
+  }
+  if (PairingGrantStore.isBootstrapCredentialPurposeMismatchError(cause)) {
+    return new ServerAuthInvalidCredentialError({
+      diagnostic: cause.message,
+      ...(cause.attemptedPurpose !== "mcp-approval"
+        ? {
+            pairingPurposeMismatch: {
+              tokenPurpose: cause.tokenPurpose,
+              attemptedPurpose: cause.attemptedPurpose,
+            },
+          }
+        : {}),
+      cause,
+    });
   }
 
   return new ServerAuthInvalidCredentialError({
@@ -1055,6 +1109,9 @@ export const make = Effect.gen(function* () {
       readonly requestedScopes?: ReadonlyArray<AuthEnvironmentScope>;
       readonly requiredScopes?: ReadonlyArray<AuthEnvironmentScope>;
       readonly allowedSubject?: string;
+      readonly allowedSubjects?: ReadonlyArray<string>;
+      readonly allowClientPairing?: boolean;
+      readonly attemptedPurpose?: "client" | "environment-link" | "mcp-approval";
       /** Shown to approvers when the credential waits on T3 Connect device approval. */
       readonly requestMetadata?: AuthClientMetadata;
     },
@@ -1170,7 +1227,8 @@ export const make = Effect.gen(function* () {
               const renewable =
                 input?.proofKeyThumbprint !== undefined &&
                 grant.method === "one-time-token" &&
-                grant.subject === PAIRING_LINK_SUBJECT;
+                (grant.subject === PAIRING_LINK_SUBJECT ||
+                  grant.subject === CLIENT_PAIRING_SUBJECT);
               if (renewable && input?.consumeProof !== undefined) {
                 yield* input.consumeProof;
               }
@@ -1223,9 +1281,16 @@ export const make = Effect.gen(function* () {
   const issuePairingLink = Effect.fn("EnvironmentAuth.issuePairingLink")(
     function* (input: Parameters<EnvironmentAuth["Service"]["createPairingLink"]>[0]) {
       const createdAt = yield* DateTime.now;
+      const subject =
+        input?.subject ??
+        (input?.pairingPurpose === "client"
+          ? CLIENT_PAIRING_SUBJECT
+          : input?.pairingPurpose === "environment-link"
+            ? PEER_LINK_ANY_ACCESS_SUBJECT
+            : PAIRING_LINK_SUBJECT);
       const issued = yield* bootstrapCredentials.issueOneTimeToken({
         scopes: input?.scopes ?? AuthStandardClientScopes,
-        subject: input?.subject ?? "one-time-token",
+        subject,
         ...(input?.ttl ? { ttl: input.ttl } : {}),
         ...(input?.label ? { label: input.label } : {}),
         ...(input?.proofKeyThumbprint ? { proofKeyThumbprint: input.proofKeyThumbprint } : {}),
@@ -1233,11 +1298,13 @@ export const make = Effect.gen(function* () {
         ...(input?.mcpApproval ? { mcpApproval: input.mcpApproval } : {}),
         ...(input?.requiresConnectApproval ? { requiresConnectApproval: true } : {}),
       });
+      const pairingPurpose = pairingPurposeFromSubject(subject);
       return {
         id: issued.id,
         credential: issued.credential,
         scopes: input?.scopes ?? AuthStandardClientScopes,
-        subject: input?.subject ?? "one-time-token",
+        subject,
+        ...(pairingPurpose ? { pairingPurpose } : {}),
         ...(issued.label ? { label: issued.label } : {}),
         createdAt: DateTime.toUtc(createdAt),
         expiresAt: DateTime.toUtc(issued.expiresAt),
@@ -1269,7 +1336,7 @@ export const make = Effect.gen(function* () {
           .filter(
             (pairingLink) =>
               !excludedSubjects.includes(pairingLink.subject) &&
-              !pairingLink.subject.startsWith(MCP_APPROVAL_SUBJECT_PREFIX),
+              !isHiddenApprovalSubject(pairingLink.subject),
           )
           .map((link) => ({ ...link, ...authScopeResponse(link.scopes) }))
           .toSorted(
@@ -1749,11 +1816,28 @@ export const make = Effect.gen(function* () {
   ) =>
     resolveBootstrapGrant(code.trim(), {
       requiredScopes: mcpClientScopes(access),
-      allowedSubject: `${peerLink ? PEER_LINK_PAIRING_SUBJECT_PREFIX : MCP_APPROVAL_SUBJECT_PREFIX}${access}`,
+      allowClientPairing: false,
+      attemptedPurpose: peerLink ? "environment-link" : "mcp-approval",
+      allowedSubjects: peerLink
+        ? [`${PEER_LINK_PAIRING_SUBJECT_PREFIX}${access}`, PEER_LINK_ANY_ACCESS_SUBJECT]
+        : [`${MCP_APPROVAL_SUBJECT_PREFIX}${access}`],
     }).pipe(
       Effect.catchTags({
-        ServerAuthInvalidCredentialError: () =>
-          Effect.fail(new ServerAuthMcpApprovalCodeError({ reason: "unknown_or_used" })),
+        ServerAuthInvalidCredentialError: (error) => {
+          if (PairingGrantStore.isBootstrapCredentialPurposeMismatchError(error.cause)) {
+            return Effect.fail(
+              new ServerAuthMcpApprovalCodeError({
+                reason: "wrong_purpose",
+                tokenPurpose: error.cause.tokenPurpose,
+                attemptedPurpose:
+                  error.cause.attemptedPurpose === "mcp-approval"
+                    ? "mcp-approval"
+                    : "environment-link",
+              }),
+            );
+          }
+          return Effect.fail(new ServerAuthMcpApprovalCodeError({ reason: "unknown_or_used" }));
+        },
         ServerAuthConnectApprovalPendingError: () =>
           Effect.fail(new ServerAuthMcpApprovalCodeError({ reason: "unknown_or_used" })),
         ServerAuthScopeNotGrantedError: () =>
@@ -1840,7 +1924,10 @@ const revokePairedClientsThePolicyDisallows = Effect.fn(
 ) {
   const remoteAllowed = ManagedLimits.allowsRemoteClients(policy);
   const disallowed = new Set<string>();
-  if (!remoteAllowed) disallowed.add(LINK_PAIRED_SUBJECTS.link);
+  if (!remoteAllowed) {
+    disallowed.add(LINK_PAIRED_SUBJECTS.link);
+    disallowed.add(CLIENT_PAIRING_SUBJECT);
+  }
   if (!ManagedLimits.allowsConnect(policy)) disallowed.add(LINK_PAIRED_SUBJECTS.connect);
   if (disallowed.size === 0) return;
   const sessions = (yield* stores.sessions.listActive()).filter(

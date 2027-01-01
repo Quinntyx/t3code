@@ -206,10 +206,23 @@ If a server is already running, generate a fresh link without restarting it:
 t3 pair
 ```
 
+Pass `--no-qr` to omit the terminal QR code, or `--json` for machine-readable output containing the pairing URL, app link, token, scopes, and expiration. To restrict what a token can be used for, pass `--purpose client` (UI client pairing only) or `--purpose environment-link` (server-to-server linking only); omitting `--purpose` keeps the token valid for both.
+
 Scan the QR code on your phone or paste the pairing URL into **Add environment**
 in the receiving app. Connection settings are under **Settings → Environments**
 on web and desktop and **Settings → Environments** on mobile. A loopback address
 such as `127.0.0.1` reaches only the device opening the link.
+
+On a computer with the desktop app running, you can also manage saved remote servers from the command line:
+
+```bash
+t3 client pair <pairing-url>
+t3 client pair <server-url> --pairing-code <code>
+t3 client list
+t3 client remove <environment-id>
+```
+
+Each subcommand accepts `--json`. This manages the desktop client's connection catalog and is separate from `t3 environment link`, which links two servers for agent delegation.
 
 On a computer with the desktop app, you can open the printed `t3code://pair`
 app link instead. The desktop app asks you to confirm the server address, then

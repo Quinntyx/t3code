@@ -29,6 +29,7 @@ import {
   AuthMcpTokenRequest,
   AuthMcpTokenResult,
   AuthPairingCredentialResult,
+  AuthPairingPurposeMismatch,
   AuthRevokeClientSessionInput,
   AuthRevokePairingLinkInput,
   AuthApproveConnectDeviceInput,
@@ -184,6 +185,7 @@ export class EnvironmentAuthInvalidError extends Schema.TaggedError<EnvironmentA
     code: Schema.Literal("auth_invalid"),
     reason: EnvironmentAuthInvalidReason,
     dpopFailureReason: Schema.optionalKey(DpopFailureReason),
+    pairingPurposeMismatch: Schema.optionalKey(AuthPairingPurposeMismatch),
     traceId: TrimmedNonEmptyString,
   },
   { httpApiStatus: 401 },
@@ -193,6 +195,9 @@ export class EnvironmentAuthInvalidError extends Schema.TaggedError<EnvironmentA
   }
 
   override get message(): string {
+    if (this.pairingPurposeMismatch?.tokenPurpose === "environment-link") {
+      return "This pairing code is scoped for environment linking and cannot be used for client pairing. Mint a client pairing code with `t3 pair --purpose client` (or unscoped `t3 pair`).";
+    }
     return `The environment rejected this client's credentials (${this.reason}).`;
   }
 }

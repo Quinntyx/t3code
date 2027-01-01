@@ -3,8 +3,11 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as Queue from "effect/Queue";
@@ -15,7 +18,13 @@ import {
 } from "@t3tools/shared/desktopBootstrapToken";
 
 import * as ServerConfig from "../config.ts";
-import { MCP_APPROVAL_SUBJECT_PREFIX } from "../persistence/AuthPairingLinks.ts";
+import * as AuthConnectDevices from "../persistence/AuthConnectDevices.ts";
+import * as AuthPairingLinks from "../persistence/AuthPairingLinks.ts";
+import {
+  CLIENT_PAIRING_SUBJECT,
+  MCP_APPROVAL_SUBJECT_PREFIX,
+  PEER_LINK_ANY_ACCESS_SUBJECT,
+} from "../persistence/AuthPairingLinks.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
 
@@ -255,5 +264,229 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("PairingGrantStor
         expect(yield* Queue.take(changes)).toEqual({ type: "pairingLinkRemoved", id: issued.id });
       }
     }).pipe(Effect.scoped, Effect.provide(layerPairingGrantStore())),
+  );
+
+  it.effect("orders upsert before removal in streamChanges when revoke races with issue", () =>
+    Effect.gen(function* () {
+      const createdInDb = yield* Deferred.make<string>();
+      const releaseCreate = yield* Deferred.make<void>();
+      const baseRepo = yield* AuthPairingLinks.AuthPairingLinkRepository;
+      const wrappedRepo: AuthPairingLinks.AuthPairingLinkRepository["Service"] = {
+        ...baseRepo,
+        create: (input) =>
+          baseRepo.create(input).pipe(
+            Effect.tap(() => Deferred.succeed(createdInDb, input.id)),
+            Effect.tap(() => Deferred.await(releaseCreate)),
+          ),
+      };
+      const storeLayer = Layer.effect(
+        PairingGrantStore.PairingGrantStore,
+        PairingGrantStore.make,
+      ).pipe(
+        Layer.provide(Layer.succeed(AuthPairingLinks.AuthPairingLinkRepository, wrappedRepo)),
+        Layer.provide(AuthConnectDevices.layer),
+      );
+      const grants = yield* PairingGrantStore.PairingGrantStore.pipe(Effect.provide(storeLayer));
+
+      const changes = yield* Queue.unbounded<PairingGrantStore.BootstrapCredentialChange>();
+      yield* grants.streamChanges.pipe(
+        Stream.runForEach((change) => Queue.offer(changes, change)),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+
+      const issueFiber = yield* grants.issueOneTimeToken({ label: "raced" }).pipe(Effect.forkChild);
+      const createdId = yield* Deferred.await(createdInDb);
+
+      const revokeFiber = yield* grants
+        .revoke(createdId)
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.succeed(releaseCreate, undefined);
+
+      yield* Fiber.join(issueFiber);
+      const revoked = yield* Fiber.join(revokeFiber);
+      expect(revoked).toBe(true);
+
+      const first = yield* Queue.take(changes);
+      const second = yield* Queue.take(changes);
+      expect(first.type).toBe("pairingLinkUpserted");
+      expect(second).toEqual({ type: "pairingLinkRemoved", id: createdId });
+      expect(yield* grants.listActive()).toEqual([]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(AuthPairingLinks.layer, AuthConnectDevices.layer).pipe(
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+          Layer.provideMerge(layerServerConfig()),
+        ),
+      ),
+    ),
+  );
+
+  it.effect(
+    "preserves atomic single-use, purpose scoping, expiry, and event-log consistency across concurrent schedules",
+    () =>
+      Effect.gen(function* () {
+        const grants = yield* PairingGrantStore.PairingGrantStore;
+        const changes = yield* Queue.unbounded<PairingGrantStore.BootstrapCredentialChange>();
+        yield* grants.streamChanges.pipe(
+          Stream.runForEach((change) => Queue.offer(changes, change)),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+
+        // 1. Concurrent valid + purpose-mismatched redemptions never burn a purpose-scoped token.
+        const clientToken = yield* grants.issueOneTimeToken({ subject: CLIENT_PAIRING_SUBJECT });
+        const envLinkToken = yield* grants.issueOneTimeToken({
+          subject: PEER_LINK_ANY_ACCESS_SUBJECT,
+        });
+
+        const clientRace = yield* Effect.all(
+          [
+            Effect.result(
+              grants.consume(clientToken.credential, {
+                allowClientPairing: false,
+                attemptedPurpose: "environment-link",
+              }),
+            ),
+            Effect.result(
+              grants.consume(clientToken.credential, {
+                allowClientPairing: false,
+                attemptedPurpose: "mcp-approval",
+              }),
+            ),
+            Effect.result(grants.consume(clientToken.credential, { attemptedPurpose: "client" })),
+            Effect.result(grants.consume(clientToken.credential, { attemptedPurpose: "client" })),
+          ],
+          { concurrency: "unbounded" },
+        );
+        expect(clientRace.filter((result) => result._tag === "Success")).toHaveLength(1);
+        expect(clientRace[0]?._tag).toBe("Failure");
+        expect(clientRace[1]?._tag).toBe("Failure");
+
+        const envLinkRace = yield* Effect.all(
+          [
+            Effect.result(grants.consume(envLinkToken.credential, { attemptedPurpose: "client" })),
+            Effect.result(
+              grants.consume(envLinkToken.credential, {
+                allowClientPairing: false,
+                attemptedPurpose: "mcp-approval",
+              }),
+            ),
+            Effect.result(
+              grants.consume(envLinkToken.credential, {
+                allowClientPairing: false,
+                attemptedPurpose: "environment-link",
+                allowedSubjects: [PEER_LINK_ANY_ACCESS_SUBJECT],
+              }),
+            ),
+            Effect.result(
+              grants.consume(envLinkToken.credential, {
+                allowClientPairing: false,
+                attemptedPurpose: "environment-link",
+                allowedSubjects: [PEER_LINK_ANY_ACCESS_SUBJECT],
+              }),
+            ),
+          ],
+          { concurrency: "unbounded" },
+        );
+        expect(envLinkRace.filter((result) => result._tag === "Success")).toHaveLength(1);
+        expect(envLinkRace[0]?._tag).toBe("Failure");
+        expect(envLinkRace[1]?._tag).toBe("Failure");
+
+        // 2. Expiry boundary under TestClock: expiresAt - 1ms succeeds, exact expiresAt fails.
+        const shortLived = yield* grants.issueOneTimeToken({ ttl: Duration.seconds(10) });
+        const expiring = yield* grants.issueOneTimeToken({ ttl: Duration.seconds(10) });
+        yield* TestClock.adjust(Duration.millis(9_999));
+        const justInTime = yield* grants.consume(shortLived.credential);
+        expect(justInTime.method).toBe("one-time-token");
+
+        yield* TestClock.adjust(Duration.millis(1));
+        const atBoundary = yield* Effect.flip(grants.consume(expiring.credential));
+        expect(atBoundary._tag).toBe("ExpiredBootstrapCredentialError");
+
+        // 3. Seeded concurrent issue/consume/revoke workload: replay of streamChanges matches listActive.
+        let rng = 0x5eed1234;
+        const nextInt = (max: number) => {
+          rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+          return rng % max;
+        };
+        const issued = yield* Effect.all(
+          Array.from({ length: 12 }, (_, index) =>
+            grants.issueOneTimeToken({
+              ttl: Duration.minutes(10),
+              label: `batch-${index}`,
+              subject:
+                index % 3 === 0
+                  ? CLIENT_PAIRING_SUBJECT
+                  : index % 3 === 1
+                    ? PEER_LINK_ANY_ACCESS_SUBJECT
+                    : "one-time-token",
+            }),
+          ),
+          { concurrency: "unbounded" },
+        );
+
+        const operations = issued.flatMap((token, index) => {
+          const ops: Array<
+            Effect.Effect<string, PairingGrantStore.BootstrapCredentialInternalError>
+          > = [];
+          const consumeInput =
+            index % 3 === 1
+              ? {
+                  allowClientPairing: false,
+                  attemptedPurpose: "environment-link" as const,
+                  allowedSubjects: [PEER_LINK_ANY_ACCESS_SUBJECT],
+                }
+              : { attemptedPurpose: "client" as const };
+          if (nextInt(3) !== 0) {
+            ops.push(
+              Effect.result(grants.consume(token.credential, consumeInput)).pipe(
+                Effect.map((res) => (res._tag === "Success" ? `consumed:${token.id}` : "miss")),
+              ),
+            );
+            ops.push(
+              Effect.result(grants.consume(token.credential, consumeInput)).pipe(
+                Effect.map((res) => (res._tag === "Success" ? `consumed:${token.id}` : "miss")),
+              ),
+            );
+          }
+          if (nextInt(2) === 0) {
+            ops.push(
+              grants.revoke(token.id).pipe(Effect.map((ok) => (ok ? `revoked:${token.id}` : "no"))),
+            );
+          }
+          return ops;
+        });
+
+        const outcomes = yield* Effect.all(operations, { concurrency: "unbounded" });
+        const consumedCounts = new Map<string, number>();
+        for (const outcome of outcomes) {
+          if (outcome.startsWith("consumed:") || outcome.startsWith("revoked:")) {
+            const id = outcome.slice(outcome.indexOf(":") + 1);
+            consumedCounts.set(id, (consumedCounts.get(id) ?? 0) + 1);
+          }
+        }
+        // Every token can be consumed or revoked at most once in total.
+        for (const count of consumedCounts.values()) {
+          expect(count).toBe(1);
+        }
+
+        const drained = yield* Queue.takeAll(changes);
+        const now = yield* DateTime.now;
+        const replayed = new Map<string, boolean>();
+        for (const event of drained) {
+          if (event.type === "pairingLinkUpserted") {
+            if (DateTime.isGreaterThan(event.pairingLink.expiresAt, now)) {
+              replayed.set(event.pairingLink.id, true);
+            }
+          } else if (event.type === "pairingLinkRemoved") {
+            replayed.delete(event.id);
+          }
+        }
+        const activeIds = new Set((yield* grants.listActive()).map((link) => link.id));
+        expect(new Set(replayed.keys())).toEqual(activeIds);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(Layer.merge(layerPairingGrantStore(), TestClock.layer())),
+      ),
   );
 });

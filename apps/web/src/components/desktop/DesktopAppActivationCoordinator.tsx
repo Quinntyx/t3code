@@ -1,40 +1,80 @@
-import type { DesktopAppActivationRequest } from "@t3tools/contracts";
-import { useEffect, useEffectEvent, useRef } from "react";
+import { useAtomValue } from "@effect/atom-react";
+import { runAtomCommand, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import type { DesktopAppOpenWorkspaceRequest } from "@t3tools/contracts";
+import { useEffect, useEffectEvent, useState } from "react";
 
+import { environmentCatalog } from "../../connection/catalog";
+import {
+  listClientConnectionsCommand,
+  pairClientConnectionCommand,
+  removeClientConnectionCommand,
+} from "../../connection/clientCatalog";
+import {
+  createDesktopAppActivationController,
+  type DesktopAppClientConnectionsDependencies,
+} from "../../desktopAppActivation";
 import { useOpenLocalWorkspace } from "../../hooks/useOpenLocalWorkspace";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+
+const clientConnectionsDependencies: DesktopAppClientConnectionsDependencies = {
+  list: async () => {
+    const result = await runAtomCommand(appAtomRegistry, listClientConnectionsCommand, undefined, {
+      reportFailure: false,
+      reportDefect: false,
+    });
+    if (result._tag !== "Success") throw squashAtomCommandFailure(result);
+    return result.value;
+  },
+  pair: async (input) => {
+    const result = await runAtomCommand(appAtomRegistry, pairClientConnectionCommand, input, {
+      reportFailure: false,
+      reportDefect: false,
+    });
+    if (result._tag !== "Success") throw squashAtomCommandFailure(result);
+    return result.value;
+  },
+  remove: async (environmentId) => {
+    const result = await runAtomCommand(
+      appAtomRegistry,
+      removeClientConnectionCommand,
+      environmentId,
+      { reportFailure: false, reportDefect: false },
+    );
+    if (result._tag !== "Success") throw squashAtomCommandFailure(result);
+    return result.value;
+  },
+};
 
 export function DesktopAppActivationCoordinator() {
+  const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const openLocalWorkspace = useOpenLocalWorkspace();
-  const queueRef = useRef(Promise.resolve());
   const activation = window.desktopBridge?.appActivation;
-  const ready = activation !== undefined && openLocalWorkspace.ready;
+  const ready = activation !== undefined && catalog.isReady;
 
-  const processRequest = useEffectEvent(async (request: DesktopAppActivationRequest) =>
+  const [controller] = useState(() =>
+    createDesktopAppActivationController({
+      initialLocalWorkspaceReady: openLocalWorkspace.ready,
+      clientConnections: clientConnectionsDependencies,
+    }),
+  );
+
+  // Invoked after awaiting readiness so it reads the post-connect `openLocalWorkspace` closure.
+  const openLatestLocalWorkspace = useEffectEvent((request: DesktopAppOpenWorkspaceRequest) =>
     openLocalWorkspace.open(request),
   );
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks local workspace readiness and wakes queued open-workspace requests once connected
+  useEffect(() => {
+    controller.setLocalWorkspaceReady(openLocalWorkspace.ready);
+  }, [controller, openLocalWorkspace.ready]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to desktop activation requests over the bridge and marks the renderer ready
   useEffect(() => {
     if (!ready || activation === undefined) return;
-
-    let subscribed = true;
-    const unsubscribe = activation.onRequest((request) => {
-      queueRef.current = queueRef.current.then(async () => {
-        const response = await processRequest(request);
-        await activation.complete(response);
-      });
-      queueRef.current = queueRef.current.catch(() => undefined);
+    return controller.attach(activation, {
+      openLocalWorkspace: openLatestLocalWorkspace,
     });
-    // Skip readiness if React runs cleanup before this subscription can receive requests.
-    queueMicrotask(() => {
-      if (subscribed) void activation.setReady(true).catch(() => undefined);
-    });
-    return () => {
-      subscribed = false;
-      void activation.setReady(false).catch(() => undefined);
-      unsubscribe();
-    };
-  }, [activation, ready]);
+  }, [activation, controller, ready]);
 
   return null;
 }

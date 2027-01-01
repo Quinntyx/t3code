@@ -79,11 +79,14 @@ export class PrimaryEnvironmentPairingCredentialRejectedError extends Schema.Tag
   "PrimaryEnvironmentPairingCredentialRejectedError",
   {
     providedLength: Schema.Number,
+    purposeMismatch: Schema.optional(Schema.Boolean),
     cause: Schema.Defect(),
   },
 ) {
   override get message(): string {
-    return m(msg("Invalid pairing token. Check the token and try again."));
+    return this.purposeMismatch
+      ? m(msg("This pairing code is for linking environments, not pairing a client."))
+      : m(msg("Invalid pairing token. Check the token and try again."));
   }
 }
 
@@ -239,6 +242,9 @@ async function exchangeBootstrapCredential(credential: string): Promise<AuthBrow
       ) {
         throw new PrimaryEnvironmentPairingCredentialRejectedError({
           providedLength: credential.length,
+          ...(error.pairingPurposeMismatch?.tokenPurpose === "environment-link"
+            ? { purposeMismatch: true }
+            : {}),
           cause: error,
         });
       }

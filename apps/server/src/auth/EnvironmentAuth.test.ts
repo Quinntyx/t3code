@@ -764,6 +764,114 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
       }).pipe(Effect.provide(layerEnvironmentAuth())),
     );
 
+    it.effect(
+      "enforces pairingPurpose scoping without consuming mismatched tokens and keeps unscoped tokens compatible",
+      () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+
+          // Client-scoped token: rejected for environment linking & MCP, then still valid for client pairing.
+          const clientOnly = yield* serverAuth.createPairingLink({
+            pairingPurpose: "client",
+          });
+          expect(clientOnly.pairingPurpose).toBe("client");
+
+          const rejectedLink = yield* serverAuth
+            .consumeMcpApprovalCode(clientOnly.credential, "auto", true)
+            .pipe(Effect.flip);
+          expect(rejectedLink).toMatchObject({
+            _tag: "ServerAuthMcpApprovalCodeError",
+            reason: "wrong_purpose",
+            tokenPurpose: "client",
+            attemptedPurpose: "environment-link",
+          });
+          expect(rejectedLink.message).toContain("scoped for client pairing");
+
+          const rejectedMcp = yield* serverAuth
+            .consumeMcpApprovalCode(clientOnly.credential, "read-only", false)
+            .pipe(Effect.flip);
+          expect(rejectedMcp).toMatchObject({
+            _tag: "ServerAuthMcpApprovalCodeError",
+            reason: "wrong_purpose",
+            tokenPurpose: "client",
+            attemptedPurpose: "mcp-approval",
+          });
+
+          // Still unspent and accepted for client pairing.
+          const clientToken = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+            clientOnly.credential,
+            undefined,
+            requestMetadata,
+          );
+          expect(clientToken.token_type).toBe("Bearer");
+
+          // Environment-link-scoped token: visible for listing/revocation, rejected for client pairing (both token exchange & browser session), then valid for environment linking.
+          const envLinkOnly = yield* serverAuth.createPairingLink({
+            pairingPurpose: "environment-link",
+          });
+          expect(envLinkOnly.pairingPurpose).toBe("environment-link");
+          expect(
+            (yield* serverAuth.listPairingLinks()).find((link) => link.id === envLinkOnly.id),
+          ).toMatchObject({
+            id: envLinkOnly.id,
+            purpose: "environment-link",
+          });
+
+          // Explicit subject override derives pairingPurpose from the effective subject.
+          const overridden = yield* serverAuth.createPairingLink({
+            subject: "one-time-token",
+            pairingPurpose: "client",
+          });
+          expect(overridden.pairingPurpose).toBeUndefined();
+
+          const rejectedTokenExchange = yield* serverAuth
+            .exchangeBootstrapCredentialForAccessToken(
+              envLinkOnly.credential,
+              undefined,
+              requestMetadata,
+            )
+            .pipe(Effect.flip);
+          expect(rejectedTokenExchange).toMatchObject({
+            _tag: "ServerAuthInvalidCredentialError",
+            pairingPurposeMismatch: {
+              tokenPurpose: "environment-link",
+              attemptedPurpose: "client",
+            },
+          });
+          expect(rejectedTokenExchange.message).toContain("scoped for environment linking");
+
+          const rejectedBrowser = yield* serverAuth
+            .createBrowserSession(envLinkOnly.credential, requestMetadata)
+            .pipe(Effect.flip);
+          expect(rejectedBrowser).toMatchObject({
+            _tag: "ServerAuthInvalidCredentialError",
+            pairingPurposeMismatch: {
+              tokenPurpose: "environment-link",
+              attemptedPurpose: "client",
+            },
+          });
+
+          // Still unspent and accepted for environment linking at any access granted by its scopes.
+          expect(
+            yield* serverAuth.consumeMcpApprovalCode(envLinkOnly.credential, "full-access", true),
+          ).toBe("full-access");
+
+          // Unscoped tokens remain accepted by both client pairing and environment linking.
+          const unscopedForClient = yield* serverAuth.createPairingLink();
+          const unscopedClientToken = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+            unscopedForClient.credential,
+            undefined,
+            requestMetadata,
+          );
+          expect(unscopedClientToken.token_type).toBe("Bearer");
+
+          const unscopedForLink = yield* serverAuth.createPairingLink();
+          expect(
+            yield* serverAuth.consumeMcpApprovalCode(unscopedForLink.credential, "auto", true),
+          ).toBe("auto");
+        }).pipe(Effect.provide(layerEnvironmentAuth())),
+    );
+
     it.effect("narrows seeded desktop grants to the requested scopes", () =>
       Effect.gen(function* () {
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -1246,6 +1354,70 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
       }).pipe(
         Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
       ),
+    );
+
+    it.effect(
+      "never burns a purpose-scoped pairing link during concurrent valid and purpose-mismatched redemptions",
+      () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+
+          const clientLink = yield* serverAuth.createPairingLink({ pairingPurpose: "client" });
+          const clientOutcomes = yield* Effect.all(
+            [
+              Effect.result(
+                serverAuth.consumeMcpApprovalCode(clientLink.credential, "read-only", true),
+              ),
+              Effect.result(
+                serverAuth.consumeMcpApprovalCode(clientLink.credential, "read-only", false),
+              ),
+              Effect.result(
+                serverAuth.exchangeBootstrapCredentialForAccessToken(
+                  clientLink.credential,
+                  undefined,
+                  requestMetadata,
+                ),
+              ),
+              Effect.result(
+                serverAuth.createBrowserSession(clientLink.credential, requestMetadata),
+              ),
+            ],
+            { concurrency: "unbounded" },
+          );
+          expect(clientOutcomes[0]?._tag).toBe("Failure");
+          expect(clientOutcomes[1]?._tag).toBe("Failure");
+          expect(
+            clientOutcomes.slice(2).filter((outcome) => outcome._tag === "Success"),
+          ).toHaveLength(1);
+
+          const envLink = yield* serverAuth.createPairingLink({
+            pairingPurpose: "environment-link",
+          });
+          const envLinkOutcomes = yield* Effect.all(
+            [
+              Effect.result(serverAuth.createBrowserSession(envLink.credential, requestMetadata)),
+              Effect.result(
+                serverAuth.exchangeBootstrapCredentialForAccessToken(
+                  envLink.credential,
+                  undefined,
+                  requestMetadata,
+                ),
+              ),
+              Effect.result(
+                serverAuth.consumeMcpApprovalCode(envLink.credential, "read-only", true),
+              ),
+              Effect.result(
+                serverAuth.consumeMcpApprovalCode(envLink.credential, "read-only", true),
+              ),
+            ],
+            { concurrency: "unbounded" },
+          );
+          expect(envLinkOutcomes[0]?._tag).toBe("Failure");
+          expect(envLinkOutcomes[1]?._tag).toBe("Failure");
+          expect(
+            envLinkOutcomes.slice(2).filter((outcome) => outcome._tag === "Success"),
+          ).toHaveLength(1);
+        }).pipe(Effect.provide(layerEnvironmentAuth())),
     );
   },
 );

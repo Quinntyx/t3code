@@ -1,5 +1,6 @@
 import {
   AuthAccessWriteScope,
+  AuthPairingPurpose,
   AuthRevokePairingLinkInput,
   AuthSessionId,
   AuthStandardClientScopes,
@@ -100,11 +101,20 @@ const tokenOnlyFlag = Flag.Boolean("token-only").pipe(
   Flag.withDefault(false),
 );
 
+const purposeFlag = Flag.Literals("purpose", AuthPairingPurpose.literals).pipe(
+  Flag.withAlias("intent"),
+  Flag.withDescription(
+    "Optional intent scoping: `client` (UI client pairing only) or `environment-link` (server-to-server linking only).",
+  ),
+  Flag.optional,
+);
+
 const pairingCreateCommand = Command.make("create", {
   ...authLocationFlags,
   scopes: authScopesFlag(AuthStandardClientScopes),
   ttl: ttlFlag,
   label: labelFlag,
+  purpose: purposeFlag,
   baseUrl: baseUrlFlag,
   json: jsonFlag,
 }).pipe(
@@ -116,9 +126,9 @@ const pairingCreateCommand = Command.make("create", {
         Effect.gen(function* () {
           const issued = yield* environmentAuth.createPairingLink({
             scopes: flags.scopes,
-            subject: "one-time-token",
             ...(Option.isSome(flags.ttl) ? { ttl: flags.ttl.value } : {}),
             ...(Option.isSome(flags.label) ? { label: flags.label.value } : {}),
+            ...(Option.isSome(flags.purpose) ? { pairingPurpose: flags.purpose.value } : {}),
           });
           const output = formatIssuedPairingCredential(issued, {
             json: flags.json,

@@ -119,3 +119,46 @@ it.effect("links a file of environments, reports each line, and fails when one d
     }),
   ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
 );
+
+it.effect(
+  "enforces pairing purpose scoping during t3 environment link (rejects client-only, accepts environment-link)",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-environment-purpose-" });
+        const peer = yield* serveMachine(descriptorOf("environment-vm-purpose", "Purpose VM"));
+
+        const clientOnly = yield* peer.auth.createPairingLink({ pairingPurpose: "client" });
+        const rejected = yield* runCli([
+          "environment",
+          "link",
+          peer.url,
+          "--pairing-code",
+          clientOnly.credential,
+          "--access",
+          "auto",
+          "--base-dir",
+          baseDir,
+        ]).pipe(Effect.flip);
+        expect(rejected.message).toContain("scoped for client pairing");
+        expect(yield* peer.linkedSessions).toEqual([]);
+
+        const envLinkOnly = yield* peer.auth.createPairingLink({
+          pairingPurpose: "environment-link",
+        });
+        yield* runCli([
+          "environment",
+          "link",
+          peer.url,
+          "--pairing-code",
+          envLinkOnly.credential,
+          "--access",
+          "auto",
+          "--base-dir",
+          baseDir,
+        ]);
+        expect((yield* peer.linkedSessions).length).toBe(1);
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
+);
